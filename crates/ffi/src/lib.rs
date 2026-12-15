@@ -17,22 +17,25 @@ use std::fmt::Display;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use alloy::primitives::U256;
+use alloy::primitives::{Address, U256};
 use alloy::signers::local::PrivateKeySigner;
-use decdn_client::CredentialSlot;
 use decdn_client::session::{ChainConfig, GovernanceChain, PaymentPoolChain};
 use decdn_client::uri::DecdnUri;
 use decdn_common::config::DEFAULT_BUYER_WORKING_DEPOSIT_MICRO_USDC;
-use decdn_incentive::{Capability, CapabilityGrant, Deployment, SignedCapability};
+use decdn_incentive::{CapabilityGrant, Deployment, SignedCapability};
 use tokio::sync::mpsc;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 mod deposits;
+mod locks;
+mod payment;
 mod state;
 mod worker;
 
+use locks::Locks;
+use payment::Payment;
 use state::State;
-use worker::{Job, Payer, Settings};
+use worker::{Job, Settings};
 
 uniffi::setup_scaffolding!();
 
@@ -273,8 +276,9 @@ pub struct Progress {
     pub total: Option<u64>,
 }
 
-/// Downloads `decdn:` URIs. Its downloads run one at a time, in the order they
-/// were started; a bundle fetches several files at once.
+/// Downloads `decdn:` URIs. The downloads of one key run one at a time, in the
+/// order they were started, and those of different keys run at once. A bundle
+/// fetches several files at once.
 ///
 /// End with `shutdown`. A Python interpreter that exits with a client open can
 /// crash.
@@ -283,6 +287,8 @@ pub struct Client {
     jobs: mpsc::UnboundedSender<Job>,
     closed: CancellationToken,
     done: CancellationToken,
+    /// The keys its downloads pay with.
+    keys: Arc<Locks<Address>>,
     /// Stops the worker of a client nothing names any more.
     _on_drop: DropGuard,
 }
@@ -300,12 +306,13 @@ impl Client {
             jobs,
             closed,
             done,
+            keys: Arc::default(),
             _on_drop: on_drop,
         }))
     }
 
-    /// Start a download of the `decdn:` URI `uri`, after every download
-    /// started before it.
+    /// Start a download of the `decdn:` URI `uri`. It waits for every download
+    /// started before it with the same `key` or into the same `out`.
     ///
     /// A blob lands at the file `out`, and replaces one that is there. A
     /// bundle, or one file of a bundle, lands in the directory `out` at its
@@ -332,28 +339,16 @@ impl Client {
         listener: Option<Arc<dyn FundingListener>>,
     ) -> Result<Arc<Download>, GetError> {
         let uri: DecdnUri = parse("uri", uri)?;
-        let key = parse_key(key)?;
-        let payer = match capability {
-            None => Payer::Own(key),
-            Some(token) => Payer::Capability(
-                CredentialSlot::new(key, parse_capability(&token)?)
-                    .map_err(|e| invalid("capability", e))?,
-            ),
-        };
-        let state = Arc::new(State::new(self.closed.child_token()));
+        let handle = self.handle(key, capability)?;
         // A client that is shut down drops the job, which cancels it.
-        let _ = self.jobs.send(Job {
+        let _ = handle.client.jobs.send(Job {
             uri,
             out: out.into(),
-            payer: payer.clone(),
+            payment: Arc::clone(&handle.payment),
             listener,
-            state: Arc::clone(&state),
+            state: Arc::clone(&handle.state),
         });
-        Ok(Arc::new(Download {
-            state,
-            payer,
-            _client: self,
-        }))
+        Ok(Arc::new(Download { handle }))
     }
 
     /// Cancel every download and stop, which can take up to a minute. Once this
@@ -364,20 +359,49 @@ impl Client {
     }
 }
 
-/// One download of a [`Client`]. Releasing it cancels the download.
-#[derive(Debug, uniffi::Object)]
-pub struct Download {
-    state: Arc<State>,
-    payer: Payer,
-    /// Keeps the client running: a garbage collector may release the
-    /// application's own reference as soon as the download has started.
-    _client: Arc<Client>,
+impl Client {
+    /// A job of this client that `key` pays for.
+    fn handle(self: Arc<Self>, key: &[u8], capability: Option<String>) -> Result<Handle, GetError> {
+        Ok(Handle {
+            payment: Arc::new(Payment::new(key, capability, &self.keys)?),
+            state: Arc::new(State::new(self.closed.child_token())),
+            client: self,
+        })
+    }
 }
 
-impl Drop for Download {
+/// The application's hold on one job of a [`Client`]. Dropping it cancels the
+/// job.
+#[derive(Debug)]
+struct Handle {
+    state: Arc<State>,
+    payment: Arc<Payment>,
+    /// Keeps the client running: a garbage collector may release the
+    /// application's own reference as soon as the job has started.
+    client: Arc<Client>,
+}
+
+impl Drop for Handle {
     fn drop(&mut self) {
         self.state.cancel();
     }
+}
+
+impl Handle {
+    /// Pay with `capability` for `key` from now on ([`Payment::swap`]).
+    fn swap(&self, key: &[u8], capability: &str) -> Result<(), GetError> {
+        if self.state.is_over() {
+            // The job may still wait in the queue to be dropped.
+            self.payment.release();
+        }
+        self.payment.swap(key, capability)
+    }
+}
+
+/// One download of a [`Client`]. Releasing it cancels the download.
+#[derive(Debug, uniffi::Object)]
+pub struct Download {
+    handle: Handle,
 }
 
 #[uniffi::export]
@@ -385,57 +409,33 @@ impl Download {
     /// How far the download is.
     #[must_use]
     pub fn progress(&self) -> Progress {
-        self.state.progress()
+        self.handle.state.progress()
     }
 
     /// Stop the download. [`Self::wait`] returns once it has stopped, which
     /// can take up to a minute. What reached the disk is kept, and the same
     /// `get` resumes from it.
     pub fn cancel(&self) {
-        self.state.cancel();
+        self.handle.state.cancel();
     }
 
     /// The download's result, once it ends. Cancelling the wait leaves the
     /// download running: [`Self::cancel`] stops it.
     ///
     /// A download fails with [`GetError::NoProgress`] after 10 minutes without
-    /// a new byte, as when no node has its content, and those started after it
-    /// wait until then.
+    /// a new byte, as when no node has its content, and those of its key started
+    /// after it wait until then.
     pub async fn wait(&self) -> Result<(), GetError> {
-        self.state.ended().await
+        self.handle.state.ended().await
     }
 
     /// Pay with `capability` for `key` from now on. A capability for the same
     /// key must raise the cap or the expiry of the one before it, and lower
-    /// neither. What the key has spent counts against its cap. Fails for a
-    /// download that has ended, and for one without a capability, which pays by
-    /// itself.
+    /// neither. What the key has spent counts against its cap. Fails for a key
+    /// that another download pays with or waits for, for a download that has
+    /// ended, and for one without a capability, which pays by itself.
     pub fn swap(&self, key: &[u8], capability: &str) -> Result<(), GetError> {
-        let Payer::Capability(slot) = &self.payer else {
-            return Err(invalid(
-                "capability",
-                "this download pays from its key's own pool",
-            ));
-        };
-        if self.state.is_over() {
-            return Err(GetError::Other {
-                reason: "the download has ended: start it again with the capability".to_owned(),
-            });
-        }
-        let (key, capability) = (parse_key(key)?, parse_capability(capability)?);
-        let (old, new) = (slot.current().capability.capability, &capability.capability);
-        if (old.signer, old.pool_id) == (new.signer, new.pool_id) {
-            let terms = |of: &Capability| (of.spending_cap, of.expiry);
-            let lowers = new.spending_cap < old.spending_cap || new.expiry < old.expiry;
-            if lowers || terms(new) == terms(&old) {
-                return Err(invalid(
-                    "capability",
-                    "it must raise the cap or the expiry of the one before it, and lower neither",
-                ));
-            }
-        }
-        slot.swap(key, capability)
-            .map_err(|e| invalid("capability", e))
+        self.handle.swap(key, capability)
     }
 }
 

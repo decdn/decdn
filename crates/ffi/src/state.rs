@@ -70,6 +70,12 @@ impl State {
         });
     }
 
+    /// Whether the worker took the download from the queue.
+    #[cfg(test)]
+    pub(crate) fn has_begun(&self) -> bool {
+        self.now.borrow().started
+    }
+
     /// Whether the download has ended.
     pub(crate) fn is_over(&self) -> bool {
         self.now.borrow().result.is_some()

@@ -1,15 +1,14 @@
-//! The thread that runs a client's downloads, one at a time in start order.
+//! The thread that runs a client's downloads: those of one key one at a time,
+//! in start order, and those of different keys beside each other.
 //!
 //! It owns the client's runtime, payment store and endpoint. A pull's future
-//! is not `Send`, so it runs on this thread, under `block_on`. Two downloads
-//! at once on one key would sign competing vouchers.
+//! is not `Send`, so every one runs on this thread, under `block_on`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use alloy::primitives::U256;
-use alloy::signers::local::PrivateKeySigner;
 use anyhow::Context as _;
 use decdn_client::bundle::{
     BundleEnd, BundleManifest, BundlePuller, ForeignReason, Funding, foreign_paths, select_nodes,
@@ -23,18 +22,20 @@ use decdn_client::session::{
     ChainAdoption, ChainConfig, DepositPolicy, DiscoveryOptions, PoolOpen, PullSite,
 };
 use decdn_client::uri::{DecdnUri, UriTarget};
-use decdn_client::{
-    CredentialSlot, FundingEvent, FundingNeeded, GaveUp, NoAffordableSource, endpoint,
-};
+use decdn_client::{FundingEvent, FundingNeeded, GaveUp, NoAffordableSource, endpoint};
 use decdn_common::config::ResolvedDiscovery;
 use decdn_incentive::buyer_pool::BuyerPoolStore;
 use decdn_incentive::buyer_pool_redb::RedbBuyerPoolStore;
 use decdn_incentive::{Deployment, StoreError};
+use futures_util::StreamExt as _;
+use futures_util::stream::FuturesUnordered;
 use iroh::{Endpoint, RelayUrl};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::deposits::{Counts, Deposits};
+use crate::locks::Locks;
+use crate::payment::{Payer, Payment};
 use crate::state::{Observer, State};
 use crate::{FileFailure, FundingListener, GetError, RunningLow};
 
@@ -61,28 +62,28 @@ pub(crate) struct Settings {
     pub(crate) deposit: U256,
 }
 
-/// What a download pays from.
-#[derive(Debug, Clone)]
-pub(crate) enum Payer {
-    /// A capability the application can swap.
-    Capability(CredentialSlot),
-    /// The key's own pool.
-    Own(Arc<PrivateKeySigner>),
-}
-
 /// One download of the queue. One that is dropped unfinished was cancelled, or
 /// its worker died.
 pub(crate) struct Job {
     pub(crate) uri: DecdnUri,
     pub(crate) out: PathBuf,
-    pub(crate) payer: Payer,
+    pub(crate) payment: Arc<Payment>,
     pub(crate) listener: Option<Arc<dyn FundingListener>>,
     pub(crate) state: Arc<State>,
 }
 
+impl Job {
+    /// End with `result`, unless the job has ended. Whoever learns of it can
+    /// pay with the job's keys at once.
+    fn end(&self, result: Result<(), GetError>) {
+        self.payment.release();
+        self.state.end(result);
+    }
+}
+
 impl Drop for Job {
     fn drop(&mut self) {
-        self.state.end(Err(if self.state.cancel.is_cancelled() {
+        self.end(Err(if self.state.cancel.is_cancelled() {
             GetError::Cancelled
         } else {
             GetError::Other {
@@ -161,6 +162,8 @@ struct Worker {
     endpoint: Endpoint,
     store: Arc<dyn BuyerPoolStore>,
     deposits: Deposits,
+    /// The destinations in use: two downloads into one would share its files.
+    outs: Locks<PathBuf>,
 }
 
 impl Worker {
@@ -177,21 +180,54 @@ impl Worker {
             endpoint,
             store: Arc::new(store),
             deposits: Deposits::default(),
+            outs: Locks::default(),
         })
     }
 
+    /// Run the jobs of `jobs` until `closed` fires, and the ones it started to
+    /// their end.
     async fn serve(&self, mut jobs: mpsc::UnboundedReceiver<Job>, closed: &CancellationToken) {
-        while let Some(Some(job)) = closed.run_until_cancelled(jobs.recv()).await {
+        let mut running = FuturesUnordered::new();
+        loop {
+            tokio::select! {
+                biased;
+                () = closed.cancelled() => break,
+                Some(()) = running.next() => {}
+                job = jobs.recv() => match job {
+                    Some(job) => running.push(Box::pin(self.run(job))),
+                    None => break,
+                },
+            }
+        }
+        // Those that wait in the queue end now.
+        drop(jobs);
+        while running.next().await.is_some() {}
+    }
+
+    /// Run `job` once no job before it uses its key or its destination.
+    fn run(&self, job: Job) -> impl Future<Output = ()> + use<'_> {
+        // The key's queue is in the order of these calls.
+        let key = job.payment.hold();
+        async move {
+            let cancel = job.state.cancel.clone();
+            let ready = async {
+                key.await;
+                let out = std::path::absolute(&job.out).unwrap_or_else(|_| job.out.clone());
+                self.outs.hold(out).await
+            };
+            let Some(_out) = cancel.run_until_cancelled(ready).await else {
+                return;
+            };
             if job.state.begin() {
-                let result = self.download(&job).await;
-                job.state.end(result);
+                let result = Box::pin(self.download(&job)).await;
+                job.end(result);
             }
         }
     }
 
     async fn download(&self, job: &Job) -> Result<(), GetError> {
         let ready = async {
-            self.settle(&job.payer).await?;
+            self.settle(&job.payment.payer).await?;
             self.puller(job).await.map_err(|err| GetError::of(&err))
         };
         let mut puller = job
@@ -203,7 +239,7 @@ impl Worker {
         let escrows = puller.unconfirmed_escrows().clone();
         let result = {
             let fetch = self.fetch(&mut puller, job);
-            match (&job.payer, &job.listener) {
+            match (&job.payment.payer, &job.listener) {
                 (Payer::Capability(slot), Some(listener)) => {
                     let told = tell_running_low(
                         slot.funding_events(),
@@ -219,7 +255,7 @@ impl Worker {
             }
         };
         puller.finish().await;
-        if let Payer::Own(key) = &job.payer {
+        if let Payer::Own(key) = &job.payment.payer {
             self.deposits.hold(key.address(), escrows.pending());
         }
         result
@@ -251,7 +287,7 @@ impl Worker {
             ..DiscoveryOptions::default()
         };
         let nodes = select_nodes(&settings.chain, &site, &discovery).await?;
-        let funding = match &job.payer {
+        let funding = match &job.payment.payer {
             Payer::Capability(slot) => Funding::Delegated {
                 slot: slot.clone(),
                 pool: settings.pool,

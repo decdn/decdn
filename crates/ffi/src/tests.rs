@@ -10,6 +10,7 @@ use decdn_client::buyer_pool::UnconfirmedEscrows;
 use decdn_incentive::{Capability, operator_registry_domain};
 use tokio::sync::watch;
 
+use super::payment::Payer;
 use super::worker::{ended, refuse_foreign, tell_running_low};
 use super::*;
 
@@ -190,6 +191,7 @@ async fn a_download_of_a_client_that_died_is_not_cancelled() {
     let (closed, done) = (CancellationToken::new(), CancellationToken::new());
     let client = Arc::new(Client {
         jobs,
+        keys: Arc::default(),
         _on_drop: closed.clone().drop_guard(),
         closed,
         done,
@@ -211,7 +213,7 @@ async fn a_released_download_is_cancelled() {
     };
     let (running, queued) = (get(), get());
     for download in [queued, running] {
-        let state = Arc::clone(&download.state);
+        let state = Arc::clone(&download.handle.state);
         drop(download);
         assert_eq!(soon(state.ended()).await, Err(GetError::Cancelled));
     }
@@ -244,6 +246,111 @@ async fn a_cancel_ends_a_queued_and_a_running_download() {
     assert!(still.is_err(), "it runs on");
     running.cancel();
     assert_eq!(soon(running.wait()).await, Err(GetError::Cancelled));
+    client.shutdown().await;
+}
+
+/// Waits until `download` has left the queue.
+async fn begins(download: &Download) {
+    let state = &download.handle.state;
+    soon(async {
+        while !state.has_begun() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+/// `download` is still in the queue a while later.
+async fn stays_queued(download: &Download) {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let state = &download.handle.state;
+    assert!(!state.has_begun() && !state.is_over());
+}
+
+const OTHER_KEY: [u8; 32] = [9; 32];
+
+/// Two downloads at once on one key would sign competing payments.
+#[tokio::test]
+async fn downloads_of_one_key_queue_and_those_of_another_run_beside_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _rpc) = config_stuck(&dir);
+    let client = soon(Client::open(config)).await.unwrap();
+    let get = |key: &[u8; 32], out: &str, capability| {
+        let out = dir.path().join(out).display().to_string();
+        Arc::clone(&client)
+            .get(URI, out, key, capability, None)
+            .unwrap()
+    };
+    let first = get(&KEY, "1", None);
+    // The same key, although someone else's pool pays.
+    let second = get(&KEY, "2", Some(token(&KEY)));
+    let third = get(&KEY, "3", None);
+    let other = get(&OTHER_KEY, "4", None);
+    begins(&first).await;
+    begins(&other).await;
+    stays_queued(&second).await;
+
+    first.cancel();
+    assert_eq!(soon(first.wait()).await, Err(GetError::Cancelled));
+    begins(&second).await;
+    stays_queued(&third).await;
+    drop(second);
+    begins(&third).await;
+    client.shutdown().await;
+}
+
+/// Two downloads into one place would share its files.
+#[tokio::test]
+async fn downloads_into_one_place_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _rpc) = config_stuck(&dir);
+    let client = soon(Client::open(config)).await.unwrap();
+    let get = |key: &[u8; 32], out: &str| {
+        let out = dir.path().join(out).display().to_string();
+        Arc::clone(&client).get(URI, out, key, None, None).unwrap()
+    };
+    let first = get(&KEY, "out");
+    begins(&first).await;
+    let second = get(&OTHER_KEY, "./out/");
+    stays_queued(&second).await;
+    drop(first);
+    begins(&second).await;
+    client.shutdown().await;
+}
+
+/// A swap cannot put two downloads on one key either.
+#[tokio::test]
+async fn a_swap_takes_only_a_key_nothing_else_pays_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _rpc) = config_stuck(&dir);
+    let client = soon(Client::open(config)).await.unwrap();
+    let get = |key: &[u8; 32], out: &str| {
+        let out = dir.path().join(out).display().to_string();
+        Arc::clone(&client)
+            .get(URI, out, key, Some(token(key)), None)
+            .unwrap()
+    };
+    let (download, other) = (get(&KEY, "1"), get(&OTHER_KEY, "2"));
+    begins(&download).await;
+    begins(&other).await;
+    let err = download.swap(&OTHER_KEY, &token(&OTHER_KEY)).unwrap_err();
+    assert!(
+        matches!(&err, GetError::InvalidArgument { reason } if reason.contains("another")),
+        "{err:?}"
+    );
+    other.cancel();
+    soon(other.wait()).await.unwrap_err();
+    // It is free as soon as the other one has ended.
+    download.swap(&OTHER_KEY, &token(&OTHER_KEY)).unwrap();
+    let queued = get(&OTHER_KEY, "3");
+    stays_queued(&queued).await;
+    // Payments under the key before go on for a moment, so it is held too.
+    let before = get(&KEY, "4");
+    stays_queued(&before).await;
+    download.swap(&KEY, &token(&KEY)).unwrap();
+    drop(download);
+    begins(&queued).await;
+    begins(&before).await;
     client.shutdown().await;
 }
 
@@ -282,7 +389,7 @@ async fn only_a_download_with_a_capability_takes_another() {
         delegated.swap(&KEY, &token(&new_key)).is_err(),
         "another key's"
     );
-    let Payer::Capability(slot) = &delegated.payer else {
+    let Payer::Capability(slot) = &delegated.handle.payment.payer else {
         panic!("a capability pays")
     };
     let expected = PrivateKeySigner::from_slice(&new_key).unwrap().address();
