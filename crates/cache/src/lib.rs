@@ -28,7 +28,7 @@
 //! This crate has no payment logic, so it runs on its own for local
 //! development and tests. A paid node-to-node pull fills the store through
 //! [`CacheStore`]: the node's pull leg pays a peer over `cdn/client/v1` and
-//! the engine verifies what lands. The crate has no mode branching. The node's wiring layer picks the backends.
+//! the engine verifies what lands. The node's wiring layer picks the backends.
 //!
 //! # Features
 //!

@@ -89,7 +89,7 @@ pub enum RateError {
     #[error("voucher carries zero bytes_delta — cannot enforce rate")]
     ZeroBytes,
     /// Effective rate is below the advertised rate. The node should pause the
-    /// stream and (per ADR 003 §Voucher withholding) refuse further delivery.
+    /// stream and (per ADR 003 §Chunk Cadence) refuse further delivery.
     #[error("underpayment: paid {paid} for {bytes} bytes against rate {rate_per_mb}/MB")]
     Underpayment {
         /// The voucher's amount delta.

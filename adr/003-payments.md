@@ -113,7 +113,9 @@ Delivery is metered in **chunks**. One chunk is `chunk_bytes` = **1 MiB (1,048,5
 
 **The node MUST check the price it is being paid.** `chunk_price` is signed by the payer, and a preimage carries no price of its own. On every metering voucher the node MUST require `chunk_price` to equal its own quoted `rate_per_mb`, and reject `ChunkPriceMismatch` otherwise. A node's rate is fixed for its lifecycle, so this is a plain equality check. A sealed voucher meters no chunk and MUST carry `chunk_price = 0` ([The sealed voucher (zero-hash root)](#the-sealed-voucher-zero-hash-root)).
 
-**The cadence does not bound the payer.** The payer's [credit window](#credit-window) bounds how far payment runs ahead. The chunk is the meter's resolution, not the payer's exposure limit.
+**The node checks the rate of every voucher span.** The span a voucher adds over the lane's accepted watermark must pay at least the quoted rate. The payer prices each span as `ceil(bytes × rate_per_mb / 1 MiB)`, so an honest voucher never pays less, and the check has no tolerance. A voucher that pays less gets `Underpaid`: the node credits nothing for the span and ends the stream. An honest payer gets `Underpaid` only when its watermark has run ahead of the node's, so the rejection carries the node's watermark and the payer rebases to it ([ADR 005 § `VoucherRejected` semantics](005-protocol.md#voucherrejected-semantics)).
+
+**The cadence does not bound the payer.** A node pauses a stream when the stream's credit cannot cover the next frame. The payer's [credit window](#credit-window) bounds how far payment runs ahead, and it is payer-local policy. The chunk is the meter's resolution, not the payer's exposure limit.
 
 ### Hash-chain metering (PayWord)
 
@@ -376,9 +378,7 @@ A node rejects a payment proof (a `Voucher` or a `ChunkPreimage`) off-chain, bef
 
 #### Voucher withholding
 
-A client takes bytes and does not pay. The node sends a frame only when the stream's confirmed payment covers it ([Credit Window](#credit-window)), so a client that stops paying gets no more bytes. A new stream, a fresh signer key, a new pool and a reconnect all start with zero credit. A request whose pool cannot cover one chunk is refused before the node signs a success `StreamResponse`. The remaining exposure is a proof that does not redeem, which [Pool solvency and the refundable floor `M`](#pool-solvency-and-the-refundable-floor-m) bounds.
-
-The node checks that each voucher pays the quoted rate for the span it adds, exactly: the payer prices each span as `ceil(bytes × rate_per_mb / 1 MiB)`. A voucher that pays less gets `Underpaid` with the lane's accepted watermark, so an honest payer whose watermark ran ahead rebases once and resumes.
+A client takes bytes and does not pay for them. The client pays before it receives, so it cannot. The node sends a frame only against payment already on the stream ([Credit Window](#credit-window)), and every stream, key, pool and reconnect starts with zero credit. The node's remaining exposure is a proof that does not redeem, which [Pool solvency and the refundable floor `M`](#pool-solvency-and-the-refundable-floor-m) bounds.
 
 #### Owner reclaims before a node redeems
 

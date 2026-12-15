@@ -2895,7 +2895,7 @@ async fn build_endpoint(
     let bind_v4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, bind_port);
     let bind_v6 = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, bind_port, 0, 0);
 
-    // The wiring layer selects the discovery providers here (#818). Both branches start from
+    // Discovery provider selection (#818). Both branches start from
     // `presets::Minimal` (crypto provider only) and compose the lookup legs
     // explicitly, so the node's own pkarr publisher carries
     // `node_publish_filter` (relay URL plus public IPs) rather than iroh's

@@ -899,8 +899,7 @@ pub fn resolve_discovery(file: &FileConfig) -> anyhow::Result<ResolvedDiscovery>
 /// iroh `NodeId` — the canonical 64-char lowercase-hex form — and a parseable
 /// `SocketAddr`)
 /// using the same parsers the node uses; the authoritative build into iroh
-/// types happens in the `node` wiring layer (`build_endpoint`), which selects
-/// the discovery providers. Echoed
+/// types happens in the `node` wiring layer (`build_endpoint`). Echoed
 /// URLs are run through [`redact_userinfo`](crate::redact) so a credential-
 /// bearing typo never reaches an error string, matching the relay-URL path.
 ///

@@ -497,7 +497,7 @@ Each ALPN listed in [ADR 005](adr/005-protocol.md) (`cdn/client/v1`, `cdn/dht/v1
 The pieces live in two crates, in this order:
 
 1. **`crates/protocol/`** (leaf crate) — ALPN constant, wire message enum, request/response structs.
-2. **`crates/node/src/handlers/`** — handler struct + `ProtocolHandler` impl. The `node` crate is the wiring layer: domain crates stay free of mode branching, and the runtime in `crates/node/src/runtime/mod.rs` selects the concrete handler.
+2. **`crates/node/src/handlers/`** — handler struct + `ProtocolHandler` impl. The `node` crate is the wiring layer: the runtime in `crates/node/src/runtime/mod.rs` selects the concrete handler.
 
 ### Step-by-step recipe
 
