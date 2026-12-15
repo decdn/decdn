@@ -147,7 +147,7 @@ no site label. A request that redirects to a site with such a hint gets 400. A
 A publisher can run a gateway on its own hostname and keep its paths.
 `decdn gateway --public-url <origin> --namespace <ns>` makes the bare host
 serve namespace `<ns>` as `<ns>.<host>` serves it: the bundle its pointer
-names, as a website, with the site policy, `HEAD` and ranges. A path on the
+names, as a website, with `HEAD` and ranges. A path on the
 bare host is a path inside that bundle. Thus a publisher bundles the folder
 that was its old URL root, and every old link stays valid. The bare host
 then answers no raw `/<hash>`, so the namespace owns its whole path space.
@@ -178,6 +178,11 @@ store lives in a directory that the gateway removes when it stops, because
 the keys whose lanes it records live in memory. A pull keeps a small
 read-ahead, so a client that drops a response leaves little paid and not
 delivered.
+
+`--max-blob-mb` bounds the size of a blob that one pull fetches. A public
+gateway sets it to 10 when the flag is absent: an anonymous client asks, and
+the gateway's capabilities pay. A loopback gateway and `decdn get` set it to
+1048576 (1 TiB). An operator sets the flag to serve larger blobs.
 
 An entry's pull is capped at the size its manifest declares. A manifest
 cannot make the gateway pay for more than it says. An entry whose pull, by
@@ -210,10 +215,23 @@ gateway keeps up to 1024 such hashes. It drops the least recently used hash
 first. A repeat request for a kept hash as a bundle answers 404 and starts no
 pull. The gateway does not keep a pull that fails upstream or on funding.
 
+A blob that no node holds ends its pull in the first discovery round. The
+pull ends when every node that answers refuses with a signed `NotFound`. A
+node sends `NotFound` only when it does not hold the blob and its own
+upstream lookup finds no provider
+([ADR 005](005-protocol.md#adr-005-wire-protocol)). The answer
+is 404, and the pull frees its slot at once. A discovery that fails ends the
+pull with its failure. A round with an `Unfunded`, `Declined` or other
+refusal does not end the pull, because a node in that round can hold the
+blob. The gateway keeps the hash and the namespace of a missing blob for 30
+seconds, up to 1024 entries, oldest first out. A repeat request in that time
+answers 404 and starts no pull. A cache hit is served before this check.
+
 The answers:
 
 | Status | When | Carries |
 |--------|------|---------|
+| 404 | No node holds the blob. | A text body. |
 | 503 | No capability that the gateway holds can pay, and the cache does not hold the response. | `Retry-After: 60`, `Link: <decdn:…>; rel="alternate"`, JSON `{"error", "uri", "retry_after_secs"}` |
 | 502 | The upstream pull failed. | A bare body. The detail is in the log. |
 | 429 | The pull queue is full, or the manifest buffer budget is spent (see [Pull slots](#pull-slots)). | `Retry-After: 2`, a text body. |
@@ -336,8 +354,13 @@ are `GET, PUT`, and on `/_delegate` and `/_status` the method is `GET`. All
 these answers carry `Access-Control-Max-Age: 600`. A preflight on an API
 path of a site or namespace host answers 404.
 
-A site page has the policy `connect-src 'self'`. A page on another origin can
-read a site. A site page cannot read another origin.
+A site page has no `Content-Security-Policy` from the gateway. A web host
+serves a site the same way. A site page can read other origins, as a page on
+any web host can. A publisher that wants a policy ships it in its pages, as a
+`<meta http-equiv="Content-Security-Policy">` element. A site is its own
+origin, so a site page reads no other site's storage. The gateway pays only
+for `decdn:` content, so a site page that reads another origin spends nothing
+of the gateway.
 
 A loopback gateway takes no token. It checks the method and the browser
 headers of every request, on every route, after the `Host` check. A
@@ -493,6 +516,15 @@ start.
 
 The exposition is for the operator's scraper. The listener takes a loopback
 address only.
+
+Each request that a capability can pay for writes one `info` log line when
+its body ends. The line holds the `decdn:` URI, the `Host`, what answered it
+(`cache` or `pull`), the status, the bytes delivered, the bytes the pull was
+asked for, the signer and pool of the capability that paid, and the outcome:
+`complete`, `failed` with the error, `ended by client`, or `refused`. The
+client address stays in the proxy's log, which joins this line on time and
+path. Pulls under one capability share lanes, so the line gives the bytes a
+pull was asked for, not the bytes that its vouchers paid.
 
 ## State
 

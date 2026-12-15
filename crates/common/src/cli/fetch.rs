@@ -22,6 +22,9 @@ use std::time::Duration;
 
 use clap::Args;
 
+/// The `--max-blob-mb` a fetch runs with when the flag is unset: 1 TiB.
+pub const DEFAULT_MAX_BLOB_MB: u64 = 1_048_576;
+
 /// Validate `--region` at parse time, returning the NORMALIZED code so the
 /// value that reaches discovery is already canonical.
 ///
@@ -180,9 +183,11 @@ pub struct ClientFetchArgs {
     /// fetch that would hold more ends with `BlobTooLarge`. Defaults to 1 TiB
     /// (1,048,576 MiB) — far above any real blob, so `decdn get` downloads
     /// normal content by its hash without tuning, yet low enough to bound what a
-    /// provider's over-claimed `total_bytes` can cost locally. Lower it as a
-    /// tighter budget guard, or set `0` to disable the cap entirely. For a
-    /// bundle this is the per-entry cap.
+    /// provider's over-claimed `total_bytes` can cost locally. A public
+    /// gateway (`--public-url`) defaults it to 10, since an anonymous client
+    /// asks and its capabilities pay. Lower it as a tighter budget guard, or
+    /// set `0` to disable the cap entirely. For a bundle this is the
+    /// per-entry cap.
     ///
     /// The cost it bounds is on disk, not memory: the streaming pull buffers only
     /// received bytes in RAM, so RAM stays bounded whatever the claim, and a
@@ -193,8 +198,8 @@ pub struct ClientFetchArgs {
     /// or quota error before verification rejects it. This gate caps that pre-size
     /// (1 TiB → ~4 GiB) by clamping the claim to the furthest requested offset
     /// plus this cap first.
-    #[arg(long, value_name = "MB", default_value_t = 1_048_576)]
-    pub max_blob_mb: u64,
+    #[arg(long, value_name = "MB")]
+    pub max_blob_mb: Option<u64>,
 
     /// Refuse a provider that quotes a per-MB stream rate above this many USDC
     /// base units **before** paying any voucher (#1375). `0` (the default) = no
@@ -285,6 +290,13 @@ impl ClientFetchArgs {
             Some(secs) => Some(Duration::from_secs(secs)),
             None => None,
         }
+    }
+
+    /// The `--max-blob-mb` cap, or [`DEFAULT_MAX_BLOB_MB`] when the flag is
+    /// unset. `0` is no cap.
+    #[must_use]
+    pub fn max_blob_mb(&self) -> u64 {
+        self.max_blob_mb.unwrap_or(DEFAULT_MAX_BLOB_MB)
     }
 
     /// The `dcap1:` capability token this fetch adopts, if any: the inline

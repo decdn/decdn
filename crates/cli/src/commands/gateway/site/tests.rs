@@ -370,13 +370,6 @@ fn the_browser_gate_passes_own_origins_and_clients_outside_a_browser() {
 }
 
 #[test]
-fn the_policy_confines_a_page_to_its_origin() {
-    assert!(CONTENT_SECURITY_POLICY.starts_with("default-src 'self' "));
-    assert!(CONTENT_SECURITY_POLICY.ends_with("connect-src 'self'"));
-    assert!(!CONTENT_SECURITY_POLICY.contains("http"));
-}
-
-#[test]
 fn a_site_serves_markup_and_scripts_as_themselves() {
     assert_eq!(content_type("index.html"), "text/html; charset=utf-8");
     assert_eq!(content_type("site.css"), "text/css; charset=utf-8");

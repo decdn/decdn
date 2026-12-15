@@ -54,7 +54,7 @@ use decdn_client::session::{
     PoolOpen, ProxyWarmingParams, PullSite,
 };
 use decdn_client::targets::{
-    OpenOpts, OpenSpec, ResolveConfigFault, holders_or_none, resolve_target_node,
+    OpenOpts, OpenSpec, ResolveConfigFault, holders_or_end, holders_or_none, resolve_target_node,
 };
 use decdn_client::unseal::{KeySet, UnsealReader};
 use decdn_client::{
@@ -598,6 +598,7 @@ async fn fetch_target(
         size_cap: None,
         range: None,
         size_only: false,
+        end_without_holder: false,
         hash,
         namespace: uri.namespace,
         output: output.to_path_buf(),
@@ -898,7 +899,7 @@ async fn fetch_entry_hash(
     path: &str,
 ) -> anyhow::Result<[u8; 32]> {
     let mut common = args.common.clone();
-    common.max_blob_mb = manifest_cap_mb(common.max_blob_mb);
+    common.max_blob_mb = Some(manifest_cap_mb(common.max_blob_mb()));
     let manifest = BlobFetch {
         progress: None,
         estimate: false,
@@ -906,6 +907,7 @@ async fn fetch_entry_hash(
         size_cap: None,
         range: None,
         size_only: false,
+        end_without_holder: false,
         hash: uri.hash,
         namespace: uri.namespace,
         output: PathBuf::from("-"),
@@ -1020,6 +1022,13 @@ pub(crate) struct BlobFetch {
     /// ([`FetchHost::verified_size`]). A fault before it (such as no holder)
     /// fails the fetch. Never set with `range`.
     pub(crate) size_only: bool,
+    /// End at once when the first discovery round finds no holder: every node
+    /// that answered refused with a signed `NotFound`
+    /// ([`decdn_client::NoSourceHasBlob`]), or the round itself failed.
+    /// Without it the fetch starts on the nodes that refused and keeps
+    /// looking under the stop policy. Set by a gateway, whose request holds a
+    /// pull slot for as long as its fetch looks.
+    pub(crate) end_without_holder: bool,
     /// Print the fetch's one-line cost estimate on stderr before the first
     /// paid byte (#2600): set for the blob a user asked for, and not for a
     /// manifest or a gateway response.
@@ -1639,7 +1648,7 @@ pub(crate) async fn fetch_on(
         config.governance.operator_registry,
     );
 
-    let max_blob_bytes = held_cap(common.max_blob_mb, args.size_cap);
+    let max_blob_bytes = held_cap(common.max_blob_mb(), args.size_cap);
     // The namespace routing hint (ADR 005 § Namespace routing): the URI's
     // `?ns=<id>` → big-endian `uint256`; absent => `NO_NAMESPACE` (best-effort
     // cache/DHT).
@@ -1676,7 +1685,12 @@ pub(crate) async fn fetch_on(
     // The pool the discovery opens name. A failed chain read starts the
     // fetch with no holder, and the acquire loop's discovery asks again.
     let open_ctx = discovery_pool(host, &signer, &keys, passes.route().first()).await;
-    let resolved = holders_or_none(match &open_ctx {
+    let start_from = if args.end_without_holder {
+        holders_or_end
+    } else {
+        holders_or_none
+    };
+    let resolved = start_from(match &open_ctx {
         Ok(ctx) => {
             // A size an earlier fetch on the host proved is the first size,
             // and a pinned node is not opened for it.

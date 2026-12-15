@@ -29,7 +29,7 @@ fn common() -> cli::ClientFetchArgs {
         keystore_password_file: None,
         data_dir: Some(PathBuf::from("/tmp/d")),
         working_deposit_micro_usdc: None,
-        max_blob_mb: 1024,
+        max_blob_mb: Some(1024),
         max_rate_per_mb: 0,
         pay_ahead_cap: 640,
         pay_ahead_divisor: 2,

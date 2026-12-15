@@ -1244,7 +1244,7 @@ pub(crate) fn late_join(
             *best_holder_rtt_ms = best_holder_rtt_ms.min(holder.rtt_ms);
             Some(LateJoin::Holder(holder))
         }
-        OpenOutcome::NonHolder(candidate, _) => {
+        OpenOutcome::NonHolder(candidate, _) | OpenOutcome::Unfunded(candidate, _) => {
             let picked = warming.enabled
                 && !crate::discovery::proxy_warming_order(
                     *best_holder_rtt_ms,
