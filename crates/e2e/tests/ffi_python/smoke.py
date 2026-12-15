@@ -316,10 +316,10 @@ async def a_reader_reads_anywhere(client):
         assert await read_all(reader, offset, end) == blob[offset:end], (offset, end)
     assert await reader.read(size, 10) == b""
     assert await reader.read(0, 0) == b""
-    # A read that is given up, as a player that seeks does.
     try:
         await asyncio.wait_for(reader.read(20 << 20, 10), 0.001)
     except asyncio.TimeoutError:
+        # Given up on purpose, as a player that seeks does.
         pass
     assert await read_all(reader, 0, size) == blob
     assert len(readers()) == 1, readers()
@@ -395,6 +395,7 @@ async def a_reader_goes_on_after_a_late_swap():
             while True:
                 got += await reader.read(len(got), 1 << 20)
         except decdn.GetError.NewCapability:
+            # The capability is spent, and nobody swapped it in time.
             pass
         assert got and got == blob[: len(got)], len(got)
         # What it has is still there, with nothing to pay for more.
