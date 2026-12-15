@@ -186,8 +186,8 @@ impl ClientHandler {
         self.sign_response(body, StreamOutcome::Refused(error), None, coverage)
     }
 
-    /// Sign a `StreamResponse` body and assemble the frozen base plus its
-    /// unsigned extension (ADR 013 §Tier 1). The outcome and the origin
+    /// Sign a `StreamResponse` body and assemble the signed base plus its
+    /// unsigned extension (ADR 005 § Signed and unsigned fields). The outcome and the origin
     /// attestation ride in the extension, so the pair must be written
     /// together — see [`Self::write_stream_response`].
     fn sign_response(
@@ -229,10 +229,9 @@ impl ClientHandler {
 
     /// Write a `StreamResponse` and its trailing extension as one frame.
     ///
-    /// The two-phase encode is why this exists rather than a plain
+    /// The two-value encode is why this exists rather than a plain
     /// [`Self::write_message`]: the base and the extension are adjacent postcard
-    /// values, and a receiver that predates a future extension field stops at the
-    /// end of the base and discards the rest (ADR 013 §Tier 1).
+    /// values in one frame (ADR 005 § Wire framing).
     pub(super) async fn write_stream_response(
         &self,
         send: &mut SendStream,
@@ -503,7 +502,7 @@ impl ClientHandler {
 /// # Errors
 ///
 /// A frame past [`decdn_protocol::MAX_CHUNK_FRAME`] is refused one door further
-/// down, by `encode_chunk_frame_headers`' own ADR 013 ceiling; the ADR 005
+/// down, by `encode_chunk_frame_headers`' own ADR 005 frame ceiling; the ADR 005
 /// empty-frame floor lives there too. Neither is reachable while
 /// `payment.frame_target_bytes` is capped at one payment chunk.
 pub(super) fn chunk_frame_bufs(frame: &FrameChunks) -> anyhow::Result<Vec<Bytes>> {

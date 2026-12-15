@@ -1,7 +1,6 @@
 # ADR 008: Reputation System
 
-**Date:** 2026-03-29
-**Status:** Draft
+**Status:** Accepted
 
 ## Context
 
@@ -19,7 +18,7 @@ This is deliberate. Reputation is not the Sybil or corruption defense. The capac
 
 Each node maintains a per-peer score derived solely from its own interactions. No network propagation, no reporter weighting, no on-chain reputation state.
 
-The score is keyed by the peer's operator address: the address that the peer's signed answer recovers to ([ADR 005 § Signer binding](005-protocol.md#signer-binding)). A NodeId is a claim that several addresses can make ([ADR 003 § NodeId Claims](003-payments.md#nodeid-claims)), so it does not name one peer. A node scores an interaction only after an answer names the operator. A peer that never answers is never ranked, so a failed open records nothing.
+The score is keyed by the peer's operator address: the address that the peer's signed answer recovers to ([ADR 005 § Signer binding](005-protocol.md#signer-binding)). A NodeId is a claim that several addresses can make ([ADR 003 § OperatorRegistry and NodeId Claims](003-payments.md#operatorregistry-and-nodeid-claims)), so it does not name one peer. A node scores an interaction only after an answer names the operator. A peer that never answers is never ranked, so a failed open records nothing.
 
 - Score range: 0.0 to 1.0 (stored internally as u32, 0 to 1,000,000, for 6-decimal precision)
 - Initial score for new nodes: 0.5 (neutral)
@@ -43,7 +42,7 @@ Where interaction_score is:
 
 Formula: `interaction_score = 0.4 * speed_score + 0.4 * correctness + 0.2 * reachability`
 
-> **¹ Why 40% for data correctness — same as delivery speed?** Reputation measures *service quality*, not *honesty*. Data correctness is one quality signal among several; the primary corruption deterrent is **economic** (no payment for failed delivery) **plus traffic loss** (reputation-driven node selection), not an on-chain penalty. Content corruption is fully absorbed at the wire by progressive BLAKE3 verification at the client (mandatory in `cdn/client/v1` per [ADR 002](002-content-addressing.md#adr-002-content-addressing) / [ADR 005](005-protocol.md#adr-005-wire-protocol)) — a corrupt window yields no voucher, so the node is unpaid for the bandwidth shipping garbage; see [ADR 003 § Corrupted delivery](003-payments.md#corrupted-delivery). Reputation impact compounds on top: a single corruption event (a) zeros the correctness component (−0.4 on `interaction_score`), (b) drops `local_score` via EWMA, (c) degrades node selection via the quadratic reputation penalty (`1/max(reputation, 0.1)²` — [ADR 001](001-network.md#node-selection-algorithm)). Lost revenue plus the traffic-routing penalty make sustained corruption irrational. A higher reputation weight or an immediate local blacklist would over-penalize transient bao-pull failures that the EWMA already absorbs.
+> **¹** Correctness weighs no more than speed, because reputation measures service quality, not honesty. The corruption deterrent is that a corrupt window earns no voucher ([ADR 003 § Corrupted delivery](003-payments.md#corrupted-delivery)), plus the traffic loss of the selection penalty ([ADR 001](001-network.md#node-selection-algorithm)).
 
 Normalization: `speed_score = clamp(ln(1 + actual_bps) / ln(1 + reference_bps), 0.0, 1.0)`, where `reference_bps` is a node-local configurable throughput that scores ~1.0 (default: 1 GiB/s = 1,073,741,824 bytes/sec). The log curve does not saturate at a flat baseline. Throughput above ~80 Mbps scores strictly higher as it climbs, so a materially faster node earns a materially better speed score rather than tying with every other high-throughput node.
 
@@ -59,14 +58,9 @@ Scores decay toward neutral (0.5) over time without new data, so a peer that sto
 score_new = 0.5 + (score_old - 0.5) * 0.5 ^ (elapsed_secs / half_life_secs)
 ```
 
-Each half-life halves the distance between the score and neutral. `half_life_secs` is a node-local configurable value, default 3 days (259,200 seconds). A `half_life_secs` of `0` disables decay. Examples at the default half-life:
+Each half-life halves the distance between the score and neutral. `half_life_secs` is a node-local configurable value, default 3 days (259,200 seconds). A `half_life_secs` of `0` disables decay.
 
-- Score 1.0: +3 days = 0.75, +6 days = 0.625, +9 days = 0.5625
-- Score 0.0: +3 days = 0.25, +6 days = 0.375, +9 days = 0.4375
-
-Scores converge to 0.5 asymptotically, reaching within 0.05 of neutral after roughly 4.3 half-lives (about 13 days at the default).
-
-The half-life is deliberately sub-weekly. A transiently dinged node re-enters selection within days rather than weeks, and no incumbent coasts on a stale high score for weeks after it stops delivering — both widen the serving set. [`Outcome::Unreachable`] reachability failures ride this same decay as an ordinary negative sample. There is no separate hard-crater penalty for a peer that becomes briefly unreachable.
+The half-life is sub-weekly. A transiently dinged node re-enters selection within days, and no incumbent coasts on a stale high score for weeks after it stops delivering. Both widen the serving set. An unreachable peer gets an ordinary negative sample that rides the same decay, with no separate penalty.
 
 | Parameter | Value |
 |-----------|-------|
@@ -76,32 +70,16 @@ The half-life is deliberately sub-weekly. A transiently dinged node re-enters se
 
 ### Score Clamping
 
-A single interaction can move a peer's `local_score` by at most 0.05 in either direction. This per-report cap prevents one bad interaction from destroying a good node's standing.
+A single interaction can move a peer's `local_score` by at most 0.05 in either direction: the node computes the EWMA result, then caps the change. One bad interaction cannot destroy a good node's standing.
 
-**Interaction with EWMA:** clamping applies to the delta produced by the EWMA update — compute the EWMA result, then cap the change at ±0.05. With alpha=0.1 the EWMA itself limits deltas to `0.1 × |interaction_score − local_score|`, so the clamp only binds when the score gap exceeds 0.5 (e.g., a node at 0.9 receiving a 0.0 interaction).
-
-**Selection clamp:** independently of per-interaction clamping, the node selection formula in [ADR 001](001-network.md#node-selection-algorithm) clamps reputation to `max(reputation, 0.1)` to avoid division by zero. Nodes with reputation below 0.1 are scored identically (100× penalty vs. a perfect node) — effectively unselectable but not blacklisted.
+The selection formula in [ADR 001](001-network.md#node-selection-algorithm) clamps reputation to `max(reputation, 0.1)`. A node below 0.1 is effectively unselectable but not blacklisted.
 
 ### Tie-Breaking
 
 When multiple nodes have the same unified selection score (within 1% — see [ADR 001, Node Selection Algorithm](001-network.md#node-selection-algorithm)), select by:
 
-1. Geographic diversity (prefer operators whose declared regions are not already selected; [ADR 030 § Region is information, not a ranking signal](030-node-region-self-attestation.md#region-is-information-not-a-ranking-signal))
+1. Geographic diversity (prefer operators whose declared regions are not already selected; [ADR 001 § Node Region Metadata](001-network.md#node-region-metadata))
 2. Random (final tiebreaker)
-
-```mermaid
-flowchart TD
-    I[Interaction with node] --> M1["delivery_speed (40%)"]
-    I --> M2["data_correct (40%)"]
-    I --> M3["connection_success (20%)"]
-    M1 --> IS["interaction_score =<br/>0.4*speed + 0.4*correct + 0.2*reachable"]
-    M2 --> IS
-    M3 --> IS
-    IS --> EWMA1["local_score = EWMA(local, interaction, a=0.1)"]
-    EWMA1 --> CLAMP1["Per-interaction clamp: max ±0.05"]
-    CLAMP1 --> DECAY["Decay toward 0.5<br/>half-life 3d without data"]
-    DECAY --> SEL["Node selection<br/>(ADR 001, quadratic penalty)"]
-```
 
 ## Consequences
 

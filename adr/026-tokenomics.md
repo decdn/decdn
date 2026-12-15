@@ -70,9 +70,9 @@ Each redemption splits in two steps. The split runs on two chains ([ADR 016 § D
 1. **Operator share, payment chain.** `PaymentPool.redeemMany` pays `operatorBps` of the paid amount to the operator in the same transaction. The reference deployment sets `operatorBps` to 9000 (90%). `operatorBps` is an immutable of each pool, so governance cannot lower it.
 2. **Service fee, governance chain.** The rest of the redemption (10%) accrues in the pool. A permissionless `sweep` sends it over CCTP to `CctpSweepReceiver`. The receiver makes one `FeeRouter.deposit` for the sweep, which pays the whole amount to the fee recipient in the same call, and logs each operator's part with `SweepReceived`. `FeeRouter` holds no USDC.
 
-**The payment path is immutable.** `PaymentPool.sweepRecipient → CctpSweepReceiver.feeRouter → FeeRouter → OperatorRegistry`. Each pointer is an immutable, and the deploy checks the governance-chain part ([ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers)).
+**The payment path is immutable.** `PaymentPool.sweepRecipient → CctpSweepReceiver.feeRouter → FeeRouter`. Each pointer is an immutable ([ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers)).
 
-**The fee recipient.** `FeeRouter.feeRecipient` receives every deposit. It is never zero and never the Timelock ([ADR 009 § Other protocol parameters](009-governance.md#other-protocol-parameters)). The deploy takes it as `FEE_RECIPIENT`. Governance changes it with `setFeeRecipient`, which is a sensitive proposal ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)). The fee recipient is paid as the network's service provider. It pays nothing to TOKEN holders.
+**The fee recipient.** `FeeRouter.feeRecipient` receives every deposit. It is never zero and never the Timelock ([ADR 009 § Other protocol parameters](009-governance.md#other-protocol-parameters)). Governance changes it with `setFeeRecipient`, which is a sensitive proposal ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)). The fee recipient is paid as the network's service provider. It pays nothing to TOKEN holders.
 
 **A sweep earns no weight.** A deposit adds nothing to any operator's vote weight, so the receiver needs no check of the burn's sender. `DecdnGovernor` reads the capacity history in `OperatorRegistry` as the voting-weight source ([ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight)).
 
@@ -92,27 +92,7 @@ There is **no dedicated on-chain credit and no earmarked allocation** for testne
 
 ### Governance
 
-This is the design's strongest commitment.
-
-**Voting weight.**
-
-```
-vote_weight(op, t) = min(own, shareCap) × age_ramp(op, t)
-
-e        = endEpoch(t)                                                         // last fully-elapsed epoch; ∅ ⇒ weight 0
-own      = isParticipating(op, e) ? OperatorRegistry.declaredMbpsAtEpoch(op, e) × 1_000_000 : 0
-total    = OperatorRegistry.totalDeclaredMbpsAtEpoch(e) × 1_000_000
-shareCap = (total − own) × voteCapBps / (10_000 − voteCapBps)
-age_ramp = min((t − OperatorRegistry.participatingSince(op) × epochLength) / (age_ramp_months × seconds_per_month), 1.0)
-```
-
-[ADR 036 § Formula](036-capacity-voting-weight.md#formula) gives the full derivation.
-
-- A newly participating operator votes at zero. Full weight needs `age_ramp_months` of continuous participation.
-- Weight is bought with burned TOKEN: each epoch an operator burns for the capacity it declares ([ADR 042 § The burn](042-participation-and-capacity-burn.md#the-burn)). The share cap and `age_ramp` bound how fast anyone buys influence.
-- **Per-operator voting cap = 10% of the network capacity total.** The cap launches at the 10% ceiling and is decrease-only within `[1%, 10%]`. It is the primary concentration defense. Launching at the ceiling keeps quorum reachable while the operator set is thin, and every later move only decentralizes.
-
-**Non-operator TOKEN holders have zero voting weight.** A TOKEN holder votes only when it also participates as an operator. An operator holds weight only for the capacity it pays the burn for.
+This is the design's strongest commitment. **Only operators vote.** Vote weight is the declared capacity an operator pays the burn for, capped per operator and ramped by tenure ([ADR 036 § Formula](036-capacity-voting-weight.md#formula)). A TOKEN holder that does not participate as an operator has zero voting weight. [ADR 009](009-governance.md#adr-009-governance-model) specifies the Governor, the bootstrap-multisig phase and sensitive proposals, and [ADR 016 § Tunable Economics](016-contract-interactions.md#tunable-economics) lists every governance parameter.
 
 **Why this is right:**
 
@@ -120,32 +100,11 @@ age_ramp = min((t − OperatorRegistry.participatingSince(op) × epochLength) / 
 - Operator-only governance mirrors how Filecoin's storage-provider class and Helium's hotspot class are the voting constituency in those networks.
 - It enforces the consumed-input framing structurally rather than rhetorically.
 
-**Operator guarantee.** The operator guarantee is the immutable `operatorBps` on each `PaymentPool`. Governance cannot lower it.
+**The operator guarantee** is the immutable `operatorBps` on each `PaymentPool`. Governance cannot lower it.
 
-**Investor disposition is consistent with the existing entity design.** Per the entity-structure design § Pattern A (Legal Fiction Separation), the existing structure already excludes investors and other non-operator holders from DAO voting by structure: DAO governance is permissionless and no-KYC, and investor influence is routed to the Labs (C-Corp) equity layer (Series A+ board seats, standard preferred-stock protective provisions, indirect TOKEN exposure via Labs' TOKEN holdings). DAO voting is restricted to operators. Term-sheet language should not promise a passive-governance path, because that was never a designed-in investor right.
+**Investor disposition.** Per the entity-structure design § Pattern A (Legal Fiction Separation), the structure excludes investors and other non-operator holders from DAO voting: DAO governance is permissionless and no-KYC, and investor influence goes to the Labs (C-Corp) equity layer (Series A+ board seats, standard preferred-stock protective provisions, indirect TOKEN exposure through Labs' TOKEN holdings). Term-sheet language does not promise a passive-governance path, because it is not an investor right.
 
-**Governance parameters.**
-
-| Parameter | Value | Source |
-|---|---|---|
-| Voting source | `OperatorRegistry.declaredMbpsAtEpoch` for the last elapsed epoch, capped by the share cap against `OperatorRegistry.totalDeclaredMbpsAtEpoch`, × `age_ramp(OperatorRegistry.participatingSince)` | [ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight) |
-| Proposal threshold | 0.1% of the network capacity total | matches [ADR 009](009-governance.md#adr-009-governance-model) |
-| Quorum | 4% of the network capacity total | matches [ADR 009](009-governance.md#adr-009-governance-model) |
-| Sensitive proposals | `for ≥ 2/3 × (for + against + abstain)`, quorum 20% in votes for, 7-day Timelock delay | [ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals) |
-| Voting delay | 1 day | matches [ADR 009](009-governance.md#adr-009-governance-model) |
-| Voting period | 7 days | matches [ADR 009](009-governance.md#adr-009-governance-model) |
-| Timelock | 48 hours | matches [ADR 009](009-governance.md#adr-009-governance-model) |
-| Total governance latency | ≈10 days | matches [ADR 009](009-governance.md#adr-009-governance-model) |
-| Delegation | EIP-712 (Governor Bravo pattern): voting power is delegable; the deposit is not | this ADR |
-| Per-operator voting cap | 10% of the network capacity total (launch value; decrease-only) | this ADR ([ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight) for full formula) |
-
-**Bootstrap governance: temporary multisig phase.**
-
-The voting set is narrow at launch (likely <50 operators in the first 6–12 months). Capacity-weighted governance before the operator set is broad risks a hostile takeover through a cheap operator fleet.
-
-- For the first 6–12 months, a bootstrap multisig schedules governance proposals instead of operator vote, still subject to the standard Timelock delay (see [ADR 009 § Bootstrap-multisig phase](009-governance.md#bootstrap-multisig-phase)). It is separate from the emergency multisig and holds no pause power.
-- The transition to operator-weighted governance is a single Timelock batch that the multisig schedules when it judges the operator set broad enough. The batch moves the Timelock's `PROPOSER_ROLE` and `CANCELLER_ROLE` from the multisig to `DecdnGovernor` and grants `CANCELLER_ROLE` to the canceller multisig. After it, the bootstrap multisig can no longer schedule anything, including its own reinstatement (see [ADR 009 § Bootstrap-multisig phase](009-governance.md#bootstrap-multisig-phase)).
-- Before the transition, the multisig can execute parameter changes within the safety bounds in [§ Governable parameters with safety bounds](#governable-parameters-with-safety-bounds).
+**Bootstrap.** A bootstrap multisig schedules governance changes through the Timelock until it judges the operator set broad enough for operator voting ([ADR 009 § Bootstrap-multisig phase](009-governance.md#bootstrap-multisig-phase)).
 
 ### Operator economics
 
@@ -160,7 +119,6 @@ The voting set is narrow at launch (likely <50 operators in the first 6–12 mon
 - At `k = 10⁻⁹` and a 1,000,000,000 supply, the seat burns 100 TOKEN per epoch.
 - The operator buys 2,600 TOKEN on the market and funds 26 epochs (about six months), the CLI default.
 - The operator earns 90% of the bytes it serves in USDC, plus the off-chain pre-seed USDC subsidy in the first year.
-- At a 100 Mbps floor seat, the vote clamp is about 7.6 TB per epoch. A voting operator declares more only when it serves more than that.
 
 ### Incident recourse (no standing reserve)
 
@@ -168,34 +126,11 @@ There is no standing safety/insurance reserve and no `SafetyReserve` contract. R
 
 ### Bootstrap mechanism — pre-seed USDC
 
-Bootstrap supply-side incentive is **$1M+ pre-seed USDC capital** (planning target: $3M), externally raised. USDC denomination insulates subsidy purchasing power from TOKEN price. The protocol commits to the funding mechanism (USDC, externally raised) and the size floor ($1M). The operational program structure is tracked separately as an operational concern, not as a protocol decision.
-
-Approximate use of pre-seed USDC:
-
-| Use | Approx allocation | Notes |
-|---|---:|---|
-| Operator infrastructure subsidies (direct USDC) | ~85% | Covers VPS/bandwidth for the first 12 months for early operators; the primary lever that makes first-year operator unit economics positive (there is no on-chain TOKEN credit) |
-| Incident-contingency buffer (USDC) | ~10% | Discretionary buffer for incident restitution before fee inflows reach steady state; held outside any protocol contract |
-| Audits, legal, contingency | ~5% | Operational, not protocol-bound |
-
-[ADR 019](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow) is the canonical onboarding flow.
+Bootstrap supply-side incentive is **$1M+ pre-seed USDC capital** (planning target: $3M), externally raised. USDC denomination insulates subsidy purchasing power from TOKEN price. The protocol commits to the funding mechanism (USDC, externally raised) and the size floor ($1M). The program structure and the use of funds are operational, not protocol decisions. [ADR 019](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow) is the canonical onboarding flow.
 
 ### Governable parameters with safety bounds
 
-Every economic parameter is governable through the Timelock ([ADR 009](009-governance.md#adr-009-governance-model)) within bounds that the contracts enforce. [ADR 042 § Parameters](042-participation-and-capacity-burn.md#parameters) lists the burn parameters.
-
-| Parameter | Launch value | Bounds |
-|---|---:|---|
-| `k` (burn share per Mbps per epoch, on `OperatorRegistry`) | `LAUNCH_K` | Above 0; per epoch 50% to 120% of `k` at the epoch start; no fixed range |
-| `minDeclaredMbps` (on `OperatorRegistry`) | 100 Mbps | [100, 1000] Mbps |
-| `age_ramp_months` | 6 | [1, 24] |
-| Per-operator voting cap | 10% | [1%, 10%], decrease-only |
-| `feeRecipient` (on `FeeRouter`) | `FEE_RECIPIENT` | Never zero; sensitive proposal |
-| `operatorBps` (on each `PaymentPool`) | 9000 | Immutable per pool |
-
-#### Setter contract-level bound enforcement
-
-Parameter setters on `FeeRouter`, `OperatorRegistry` and `DecdnGovernor` are role-gated and bound-checked at the contract level. Bounds hold regardless of caller. Out-of-range writes revert.
+Every economic parameter is governable through the Timelock within bounds that the contracts enforce, whoever calls the setter. [ADR 016 § Tunable Economics](016-contract-interactions.md#tunable-economics) lists each parameter, its launch value and its bounds. `operatorBps` is immutable per pool.
 
 ## Consequences
 

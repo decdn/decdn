@@ -43,7 +43,7 @@
 //! # Shared claims
 //!
 //! A `NodeId` is its operator address's claim, and several addresses may
-//! claim one `NodeId` (ADR 003 § Node Registry). Every projection keyed by
+//! claim one `NodeId` (ADR 016 § `NodeId` claims). Every projection keyed by
 //! `NodeId` therefore folds the rows of all its claimants. A `NodeId` is
 //! active when any claimant participates. Its dial addresses are the union of
 //! its claimants' addresses: iroh authenticates the key on every dial, so an
@@ -821,7 +821,7 @@ fn canonical_region(raw: &str) -> Option<String> {
     Region::parse(raw).map(|r| r.as_str().to_owned())
 }
 
-/// Publish the participating operators per declared region (ADR 030) to
+/// Publish the participating operators per declared region (ADR 001 § Node Region Metadata) to
 /// `decdn_participating_set_by_region`.
 ///
 /// `regions` is unfiltered, so the count walks `participation` and looks each
@@ -850,7 +850,7 @@ fn publish_region_counts(
     metrics.participating_set_by_region(&counts, unknown);
 }
 
-/// Read an operator's self-attested region (ADR 030) straight from the
+/// Read an operator's self-attested region (ADR 001 § Node Region Metadata) straight from the
 /// registry's `operator address → regionHint` projection, or `None` when the
 /// registry holds no region for it. Poison-tolerant via [`with_read`]: a writer
 /// that panicked left the map structurally intact, so recover it and log once

@@ -1,4 +1,4 @@
-//! Wire types for the loopback admin JSON-RPC surface (`appendix-local-admin-http.md`).
+//! Wire types for the loopback admin JSON-RPC surface (`appendix-binaries.md` § Admin surface).
 //!
 //! Shared between the daemon (which implements `AdminRpcServer` over a
 //! local cache + peer table) and the user CLI (which speaks
@@ -861,7 +861,7 @@ pub trait AdminRpc {
     async fn reload(&self) -> RpcResult<ReloadResponse>;
 
     /// Trigger graceful shutdown via the same path SIGTERM exercises (issue
-    /// #244, `appendix-local-admin-http.md`). Stops the iroh router's accept loop and awaits
+    /// #244, `appendix-binaries.md` § Admin surface). Stops the iroh router's accept loop and awaits
     /// in-flight `ProtocolHandler::shutdown` calls; the subsequent task
     /// drain is bounded by the runtime's 15s `SHUTDOWN_DEADLINE` (the
     /// router-shutdown step itself is unbounded — a stuck handler hangs

@@ -123,7 +123,7 @@ async fn claims_of_one_node_stay_separate_candidates() {
 
 /// An unrecognized on-chain hint must cost the node its locality bonus, not
 /// its place in the candidate set — `OperatorRegistry` accepts any string up to
-/// 16 bytes and ADR 030 declines to tighten it (#1348).
+/// 16 bytes and checks only the length (#1348).
 #[test]
 fn an_unparseable_region_keeps_the_candidate_with_no_region() {
     let key = iroh::SecretKey::from_bytes(&[9u8; 32]).public();
@@ -157,7 +157,7 @@ const SHUFFLE_RUNS: usize = 16;
 
 #[test]
 fn select_puts_same_region_first_and_caps_at_k() {
-    // Regions are on-chain self-attested ISO 3166-1 alpha-2 codes (ADR 030);
+    // Regions are on-chain self-attested ISO 3166-1 alpha-2 codes (ADR 001 § Node Region Metadata);
     // seed 4 carries stray case + whitespace, which `Region::parse`
     // normalizes at the boundary so the comparison here is plain equality.
     let cands = vec![

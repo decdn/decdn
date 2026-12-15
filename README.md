@@ -289,7 +289,7 @@ and prints a go/no-go summary ([ADR 019](adr/019-node-onboarding.md)).
   passes `--multiaddr /ip6/<addr>/udp/4433/quic-v1`. Behind a port forward or a load balancer,
   set `[network] external_addrs = ["<public-ip>:<port>"]`: `decdn setup` registers it when no
   `--multiaddr` is given, and the node advertises it to peers. `--region` is an ISO 3166-1 alpha-2
-  country code ([ADR 030](adr/030-node-region-self-attestation.md)).
+  country code ([ADR 001 § Node Region Metadata](adr/001-network.md#node-region-metadata)).
 - **Your own content.** Your files stay where they are. Index them in place with
   `decdn origin index <dir>`, which writes one `.decdn/{hh}/{H}.meta` per distinct file, then
   write the node config with `decdn config init --origin file://<absolute-dir>` (`--force`
@@ -465,7 +465,7 @@ how they interact.
 | Tokenomics | USDC pays for bytes: the operator keeps 90% of each redemption, and the 10% fee goes in full to the fee recipient. Each epoch, an operator burns `max(declaredMbps, floor) × k × totalSupply` TOKEN from its deposit, so TOKEN supply only falls. Participation (a paid epoch) gates the DHT and vote weight. Governance moves `k` by at most 50% down or 20% up per epoch. Origins register free. | [026](adr/026-tokenomics.md), [042](adr/042-participation-and-capacity-burn.md), [016](adr/016-contract-interactions.md) |
 | Enforcement | Every `StreamResponse` carries a secp256k1 EIP-712 signature by the operator's Ethereum key, and the client pays the address that signature recovers to. The client protects itself: it verifies every byte and signs the price into each voucher. The Ed25519 NodeId authenticates connections. A node serves a hash only under a live origin attestation, so a publisher withdraws content network-wide. Each node follows its region's notice list of one-way content tags. An operator withdraws the unburned deposit at any time, also during a pause. Reputation is a local per-peer EWMA. | [005](adr/005-protocol.md#signer-binding), [011](adr/011-content-takedown.md), [042](adr/042-participation-and-capacity-burn.md#the-deposit), [008](adr/008-reputation.md) |
 | Governance | `DecdnGovernor` with a `TimelockController`. No TOKEN balance carries a vote. Vote weight is the capacity an operator pays the burn for, capped by a per-operator share of the network and ramped by tenure: the time since the operator's current run of participation began. A lapse ends the run. Weight counts only while the operator participates. Proposals that change the fee recipient or who may act on the protocol need two thirds of the votes cast and a 7-day delay. The process moves from admin key to bootstrap multisig to DAO; the contract set stays the same. | [009](adr/009-governance.md), [036](adr/036-capacity-voting-weight.md) |
-| Evolution | Varint-length framing, protocol enums, and a three-tier schema-evolution model. Governance runs on Ethereum L1 and payments run on any admitted chain. | [013](adr/013-schema-evolution.md), [chain admission appendix](adr/appendix-l2-deployment.md) |
+| Evolution | Varint-length framing with per-read frame ceilings and one protocol enum per ALPN; a wire change updates every side in one release. Governance runs on Ethereum L1 and payments run on any admitted chain. | [005](adr/005-protocol.md#serialization), [chain admission appendix](adr/appendix-l2-deployment.md) |
 
 </details>
 
@@ -477,7 +477,7 @@ how they interact.
 | User and operator docs | [docs.decdn.org](https://docs.decdn.org) |
 | Live testnet statistics | [stats.decdn.org](https://stats.decdn.org) |
 | Protocol specification (ADRs) and glossary | [`adr/`](adr/), [`adr/glossary.md`](adr/glossary.md) |
-| Operating a node | [Operator runbook](docs/runbook.md), [key rotation](adr/appendix-operator-key-rotation.md), [upgrade path](adr/appendix-operator-upgrade-path.md) |
+| Operating a node | [Operator runbook](docs/runbook.md), [key rotation](docs/runbook.md#rotating-operator-keys), [restarting a node safely](adr/appendix-binaries.md#restarting-a-node-safely) |
 | Monitoring | [Dashboards and alert rules](https://github.com/decdn/devops/tree/main/charts/decdn-node/files/monitoring) (in `decdn/devops`); [metric surface](adr/appendix-observability.md) |
 | Contracts | [`contracts/README.md`](contracts/README.md) |
 | Sponsored downloads | [`docs/sponsor.md`](docs/sponsor.md): sign capabilities in your backend; [decdn/onramp](https://github.com/decdn/onramp): the gate page and the `decdn.sh` / `decdn.ps1` installers |

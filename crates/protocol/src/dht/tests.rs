@@ -186,9 +186,9 @@ fn dht_message_find_node_response_discriminant_is_seven() -> Result<(), postcard
     Ok(())
 }
 
-// Pins `TopLevelEnum::VARIANT_COUNT` to the highest discriminant so a future
-// variant addition must update the count the ADR 013 unknown/known
-// classifier relies on.
+// Pins `TopLevelEnum::VARIANT_COUNT` to the highest discriminant so a
+// variant addition must update the count the unknown/known classifier
+// relies on (ADR 005 § Protocol enums).
 #[test]
 fn dht_message_variant_count_matches_discriminants() -> Result<(), postcard::Error> {
     use crate::framing::TopLevelEnum;
@@ -220,7 +220,7 @@ fn widest_coverage() -> Coverage {
 }
 
 /// Every `cdn/dht/v1` message at its widest legitimate encoding fits
-/// [`MAX_DHT_FRAME`] (ADR 013 § Wire Framing; sizes in ADR 022 § DHT Bandwidth
+/// [`MAX_DHT_FRAME`] (ADR 005 § Frame ceilings; sizes in ADR 022 § DHT Bandwidth
 /// Analysis): every list at its wire cap and every coverage bitmap at 200 bytes.
 /// Both reads (the server's request read and the client's response read) use
 /// that ceiling. The two largest messages are pinned exactly, so a wire-shape
@@ -495,9 +495,9 @@ fn attestation_ttl_bounds() {
 
 #[test]
 fn dht_message_trailing_bytes_tolerated() -> Result<(), postcard::Error> {
-    // ADR 013 Tier-1: extension bytes after the message are silently
-    // tolerated by `take_from_bytes`. Confirms the DHT enum behaves the
-    // same as ClientMessage under unknown-extension data.
+    // Bytes after the message come back as the remainder of
+    // `take_from_bytes` (ADR 005 § Wire framing). Confirms the DHT enum
+    // behaves the same as ClientMessage under trailing data.
     let msg = DhtMessage::FindValue(sample_find_value_request());
     let mut bytes = postcard::to_allocvec(&msg)?;
     bytes.extend_from_slice(&[0xAAu8, 0xBB, 0xCC]);

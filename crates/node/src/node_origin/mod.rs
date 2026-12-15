@@ -653,7 +653,7 @@ pub struct NodeOriginDeps {
     /// Node metrics for the paid-pull observability counters (#831).
     pub metrics: Arc<Metrics>,
     /// The `OperatorRegistry`'s `operator address → regionHint` projection
-    /// (ADR 030), read to fill each candidate's region for the selection
+    /// (ADR 001 § Node Region Metadata), read to fill each candidate's region for the selection
     /// geo-diversity tie-break.
     pub registry_regions: Arc<std::sync::RwLock<HashMap<Address, String>>>,
     /// Resolved pull tuning.
@@ -1643,7 +1643,7 @@ async fn open_candidate(
         rate_per_mb,
         rtt_ms: rtt,
         reputation: peer_reputation(deps, operator),
-        // The answering operator's self-attested region (ADR 030), read from
+        // The answering operator's self-attested region (ADR 001 § Node Region Metadata), read from
         // the `OperatorRegistry` projection; empty when it publishes none.
         // Drives the geo-diversity tie-break tier (selection.rs).
         region: crate::dht::operator_registry::region_of(&deps.registry_regions, operator)

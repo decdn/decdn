@@ -26,7 +26,7 @@ import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistr
 /// @title BaseProtocolDeploy
 /// @notice Abstract deploy primitive for the v3 contract surface. Performs the
 ///         seven-phase deploy described in ADR 016 § Deployment Order and
-///         Initialization Dependencies + § Post-Deployment Initialization, then
+///         Initialization Dependencies, then
 ///         asserts the deployer EOA holds no `DEFAULT_ADMIN_ROLE` or
 ///         `GOVERNANCE_ROLE` on any target, and no `FOUNDATION_ROLE` unless it
 ///         is the foundation. On Ethereum

@@ -78,7 +78,7 @@ pub struct PeerRecord {
     /// lane on the record's node pays it, and refuses a stream another
     /// operator signed.
     pub operator: Address,
-    /// The node's self-attested region (ADR 030), or `None` when unset/invalid.
+    /// The node's self-attested region (ADR 001 § Node Region Metadata), or `None` when unset/invalid.
     pub region_hint: Option<Region>,
     /// The node's registry-published, packed `multiaddrs` field, refreshed on
     /// every identity upsert. Persisting it lets a returning client dial a

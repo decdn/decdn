@@ -80,9 +80,9 @@ decdn-common = { workspace = true }
 decdn-config-types = { workspace = true }
 url = { workspace = true }
 # `key-gen` (this crate) and the runtime loader in `decdn-node` both load
-# the eth keystore via `decdn_incentive::eth_identity` (#406). Lives in
-# `incentive` per `appendix-poc-production-seams.md` §Seam 1 — clients
-# (voucher signers per ADR 003) and nodes share the keystore surface. The
+# the eth keystore via `decdn_incentive::eth_identity` (#406). It lives in
+# `incentive` because clients (voucher signers per ADR 003) and nodes share
+# the keystore surface. The
 # `redb` feature backs `decdn get`'s persistent buyer pool store (#940),
 # so a pool opens once and is reused (each lane's watermark resumed) across invocations.
 decdn-incentive = { workspace = true, features = ["redb"] }

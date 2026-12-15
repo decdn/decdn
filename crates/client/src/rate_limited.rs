@@ -1,6 +1,6 @@
 //! The requester side of the unsigned transport refusal codes
-//! `APP_ERR_RATE_LIMITED` and `APP_ERR_TIMESTAMP_SKEW` (ADR 013 §Application
-//! Error Codes).
+//! `APP_ERR_RATE_LIMITED` and `APP_ERR_TIMESTAMP_SKEW` (ADR 005 § Application
+//! error codes).
 //!
 //! A node that refuses at the transport closes the connection (or resets the
 //! stream) with the code before it sends any application message, so nothing
@@ -27,7 +27,7 @@ use iroh::endpoint::{ApplicationClose, ConnectionError, ReadError, VarInt, Write
 /// not fail to receive it — so it is no evidence of degradation. A consumer
 /// treats it the way it treats a handler-level `StreamError::NotFound`:
 /// suppress the `(peer, hash)` pair briefly and record no reputation outcome.
-/// Backpressure is respected, never punished (ADR 013 says a peer receiving `0x10` MUST NOT treat it as a
+/// Backpressure is respected, never punished (ADR 005 says a peer receiving `0x10` MUST NOT treat it as a
 /// protocol error).
 ///
 /// Built only by `rate_limit_shed`; the fields are public so a consumer can
@@ -55,7 +55,7 @@ impl fmt::Display for UpstreamRateLimited {
 /// Typed sentinel for a peer refusing this request's timestamp with
 /// `APP_ERR_TIMESTAMP_SKEW` (`0x04`): the request's `timestamp_us` sat more
 /// than 30 seconds from the node's clock, so it refused before signing
-/// anything (ADR 013 §Application Error Codes). The usual cause is this
+/// anything (ADR 005 § Application error codes). The usual cause is this
 /// machine's clock. If only one peer refuses, that peer's clock is wrong. So
 /// the `Display` text says to check the clock, and the failure does not read
 /// as a dead peer.

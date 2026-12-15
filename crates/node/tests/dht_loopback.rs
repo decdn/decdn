@@ -11,8 +11,8 @@
 //! - `Store` admission: holder/peer mismatch rejection, non-participating
 //!   rejection, and the full Store → `FindValue` round-trip for a participating
 //!   publisher.
-//! - ADR 013 application error codes on malformed / unsupported /
-//!   rate-limited streams (the `adr_013_error_codes` submodule).
+//! - ADR 005 application error codes on malformed / unsupported /
+//!   rate-limited streams (the `error_codes` submodule).
 
 #![allow(
     clippy::unwrap_used,
@@ -453,14 +453,14 @@ async fn find_node_does_not_insert_attacker_supplied_requester() -> anyhow::Resu
     Ok(())
 }
 
-// ADR 013 error-code mapping verification — three loopback tests that send
+// ADR 005 error-code mapping verification — three loopback tests that send
 // a deliberately malformed/unsupported request and assert the server
 // closes the stream with the expected QUIC application error code. The
 // codes themselves are protocol-wide constants in
 // `crates/protocol/src/lib.rs`; the mapping for `cdn/dht/v1` lives in `handlers/dht.rs::frame_err_code`
 // + `read_dht_request`.
 
-mod adr_013_error_codes {
+mod error_codes {
     use super::*;
     use decdn_protocol::APP_ERR_RATE_LIMITED;
     use iroh::endpoint::{ConnectionError, ReadError, ReadToEndError, VarInt};
@@ -519,7 +519,7 @@ mod adr_013_error_codes {
 
     /// Assert that a `read_to_end` on the client's `recv` stream surfaces
     /// `expected_code` as either a stream reset or a connection close
-    /// with that ADR 013 app error code.
+    /// with that ADR 005 app error code.
     fn assert_close_code(result: Result<Vec<u8>, ReadToEndError>, expected_code: u32) {
         let expected = VarInt::from_u32(expected_code);
         match result {
@@ -534,7 +534,7 @@ mod adr_013_error_codes {
     }
 
     /// A DHT response announced past [`decdn_protocol::MAX_DHT_FRAME`] fails the
-    /// requester's lookup on its length prefix alone (ADR 013 § Wire Framing).
+    /// requester's lookup on its length prefix alone (ADR 005 § Frame ceilings).
     /// The node queries peers it cannot trust, so it must not buffer toward the
     /// announced length or wait out `DHT_CLIENT_TIMEOUT` for it.
     #[tokio::test(flavor = "multi_thread")]
@@ -616,7 +616,7 @@ mod adr_013_error_codes {
 
     /// A request frame announced past [`decdn_protocol::MAX_DHT_FRAME`] →
     /// `APP_ERR_MESSAGE_TOO_LARGE` (0x02), refused on the length prefix alone
-    /// (ADR 013 § Wire Framing). The client writes the prefix and a few body
+    /// (ADR 005 § Frame ceilings). The client writes the prefix and a few body
     /// bytes, then stalls with its send side open: the server must not wait for
     /// the announced payload.
     #[tokio::test(flavor = "multi_thread")]
@@ -666,7 +666,7 @@ mod adr_013_error_codes {
         // Discriminant 0x00 is `FindValue`, a known variant, but its body
         // (`hash` + `requester`, 64 fixed bytes) is truncated to 3 bytes —
         // postcard hits end-of-input mid-struct. A genuine parse fault, so
-        // the ADR 013 code is MALFORMED, not UNSUPPORTED.
+        // the ADR 005 code is MALFORMED, not UNSUPPORTED.
         let truncated = [0x00u8, 0x01, 0x02];
         write_frame(&mut send, &truncated).await?;
         send.finish()?;
@@ -681,9 +681,9 @@ mod adr_013_error_codes {
     }
 
     /// Unknown enum discriminant → `APP_ERR_UNSUPPORTED_MESSAGE` (0x01), NOT
-    /// `MALFORMED_MESSAGE`. ADR 013 §Application Error Codes: a frame naming a
-    /// variant this build does not know is the Tier-2 graceful-evolution
-    /// signal, distinct from a genuine parse fault.
+    /// `MALFORMED_MESSAGE`. ADR 005 § Application error codes: a frame naming a
+    /// variant this build does not know is unsupported, distinct from a
+    /// genuine parse fault.
     #[tokio::test(flavor = "multi_thread")]
     async fn unknown_discriminant_returns_unsupported_message_code() -> anyhow::Result<()> {
         let (server_ep, server_addr, server_id, accept_task) = spin_up_dht_server().await?;

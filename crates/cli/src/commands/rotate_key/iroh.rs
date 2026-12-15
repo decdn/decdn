@@ -1,5 +1,5 @@
 //! `decdn node rotate-key --key iroh` — rebind the wire `NodeId`
-//! (`appendix-operator-key-rotation.md` § iroh node-key rotation only).
+//! (`docs/runbook.md` § Rotating operator keys, iroh key).
 //!
 //! One transaction. The registry's `bindNodeId` replaces the address's node-id
 //! claim in one call, so the operator always claims exactly one id

@@ -1120,7 +1120,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # log_format = "pretty"
 # metrics_port = 9090
 # metrics_bind = "127.0.0.1"               # IP the metrics HTTP server binds; default loopback only
-# admin_port = 9191                        # loopback-only; 0 disables (appendix-local-admin-http.md)
+# admin_port = 9191                        # loopback-only; 0 disables (appendix-binaries.md § Admin surface)
 # otlp_endpoint = "http://localhost:4317"  # OTLP gRPC collector (http:// only); enables span export
 
 [security]

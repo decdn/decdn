@@ -102,7 +102,7 @@ const fn accept_timeout(served: u32) -> Duration {
     }
 }
 
-// ADR 013 application error codes (protocol-wide constants, not per-ALPN
+// ADR 005 application error codes (protocol-wide constants, not per-ALPN
 // values).
 const APP_ERR_UNSUPPORTED_MESSAGE: u32 = 0x01;
 const APP_ERR_MESSAGE_TOO_LARGE: u32 = 0x02;
@@ -229,7 +229,7 @@ impl DhtHandler {
         Arc::clone(&self.routing)
     }
 
-    // Linear protocol sequence: keeps the ADR 013 error-code mapping and the
+    // Linear protocol sequence: keeps the ADR 005 error-code mapping and the
     // ADR 022 admission order in one auditable function.
     #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     async fn serve(&self, conn: Connection) -> anyhow::Result<()> {
@@ -363,7 +363,7 @@ impl DhtHandler {
                     Ok(Handled::Answered) => Some(send),
                     Ok(Handled::Refused) => None,
                     Err(e) => {
-                        // The per-request error already carries the ADR 013
+                        // The per-request error already carries the ADR 005
                         // app error code via the stream reset inside
                         // `handle_one` / `read_dht_request`; here we surface
                         // the failure to operators via a debug log AND a
@@ -495,8 +495,8 @@ impl DhtHandler {
                 return Ok(Handled::Refused);
             }
         };
-        // `FindValueResponse` carries a Tier-1 extension (ADR 013 §Tier 1), so it
-        // is encoded two-phase; every other variant is a single postcard value.
+        // `FindValueResponse` carries an extension (ADR 005 § Wire framing), so it
+        // is encoded as two values; every other variant is a single postcard value.
         let payload = match &resp {
             wire::DhtMessage::FindValueResponse(r) => {
                 wire::encode_find_value_response(r, Some(&wire::FindValueResponseExt::default()))
@@ -970,7 +970,7 @@ async fn read_dht_request(
     };
 
     // The largest request is a full `BatchStore`; the ceiling refuses a larger
-    // frame before it is buffered (ADR 013 § Wire Framing).
+    // frame before it is buffered (ADR 005 § Frame ceilings).
     let frame = match tokio::time::timeout(
         READ_TIMEOUT,
         read_frame(recv, decdn_protocol::MAX_DHT_FRAME),
@@ -997,7 +997,7 @@ async fn read_dht_request(
 
     match decode_message::<wire::DhtMessage>(&frame) {
         Err(e) => {
-            // ADR 013: an unknown enum discriminant closes with
+            // ADR 005: an unknown enum discriminant closes with
             // UNSUPPORTED_MESSAGE (0x01), not MALFORMED_MESSAGE (0x03). A
             // genuine parse fault (in-range discriminant, bad payload — e.g.
             // an over-cap `BatchStore` rejected by `deserialize_batch_hashes`)
@@ -1014,7 +1014,7 @@ async fn read_dht_request(
             })
         }
         Ok((msg, tail)) => {
-            // A `Store` carries a Tier-1 extension; parsing it here is what makes the
+            // A `Store` carries an extension; parsing it here is what makes the
             // seam real rather than a reserved name. Every other request leaves an
             // empty remainder, which reads back as the default.
             if matches!(msg, wire::DhtMessage::Store(_))

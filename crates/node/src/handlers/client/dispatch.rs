@@ -456,7 +456,7 @@ impl ClientHandler {
         // `respond_error` would itself sign the echoed timestamp — mirroring
         // the bad-binding arm below, but with its own code: the request
         // decodes fine, and the remedy is a clock fix, not a protocol fix
-        // (ADR 013 §Application Error Codes).
+        // (ADR 005 § Application error codes).
         let gate_now_us = crate::handlers::timestamp_skew::now_us();
         if let Some(skew_us) =
             crate::handlers::timestamp_skew::excessive_skew_us(req.timestamp_us, gate_now_us)

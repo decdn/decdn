@@ -102,7 +102,7 @@ pub const DEFAULT_METRICS_PORT: u16 = 9090;
 /// Default metrics bind address (loopback). Operators in containerised
 /// deployments override to `0.0.0.0` via CLI/env/config.
 const DEFAULT_METRICS_BIND: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-/// Default loopback admin HTTP port (`appendix-local-admin-http.md`). Exposed to the rest of
+/// Default loopback admin HTTP port (`appendix-binaries.md` § Admin surface). Exposed to the rest of
 /// the `node` crate so `decdn node <sub>` clients can fall back to the
 /// same default the server binds on, without duplicating the number.
 pub const DEFAULT_ADMIN_PORT: u16 = 9191;
@@ -373,8 +373,7 @@ pub const DEFAULT_SERVE_ECONOMICS_WARMING_REFILL: u64 = 58;
 /// § Signer binding).
 /// Arbitrum Sepolia — the initial network target; matches the chain id bound
 /// on the runtime `PrivateKeySigner` (`decdn_incentive::eth_identity`). To
-/// target a different chain, override via `blockchain.chain_id` (see
-/// `appendix-poc-production-seams.md` §Seam 8).
+/// target a different chain, override via `blockchain.chain_id`.
 pub const DEFAULT_CHAIN_ID: u64 = 421_614;
 
 /// Default and largest seconds between two blacklist ledger polls (ADR 011
@@ -758,10 +757,11 @@ fn resolve_identity_into(
 /// Normalize an operator-supplied region code: uppercase it and check it
 /// against the ISO 3166-1 alpha-2 allowlist in
 /// [`decdn_protocol::is_valid_region`] (assigned codes + the user-reserved
-/// ranges `AA`, `QM`–`QZ`, `XA`–`XZ`, `ZZ`). A bad value here would
-/// otherwise reach the ADR 030 region-latency penalty and region-accounting
-/// paths as an unrecognized code peers cannot compare against their own.
-/// Fail loudly at startup.
+/// ranges `AA`, `QM`–`QZ`, `XA`–`XZ`, `ZZ`). The region orders a client's
+/// first probes and names the operator's declared region
+/// ([ADR 001 § Node Region Metadata](https://github.com/decdn/decdn/blob/main/adr/001-network.md#node-region-metadata)).
+/// A bad value would reach those paths as a code that peers cannot compare
+/// against their own, so it fails loudly at startup.
 fn normalize_region(raw: &str) -> anyhow::Result<String> {
     let upper = raw.to_ascii_uppercase();
     anyhow::ensure!(
@@ -899,8 +899,8 @@ pub fn resolve_discovery(file: &FileConfig) -> anyhow::Result<ResolvedDiscovery>
 /// iroh `NodeId` — the canonical 64-char lowercase-hex form — and a parseable
 /// `SocketAddr`)
 /// using the same parsers the node uses; the authoritative build into iroh
-/// types happens in the `node` wiring layer (`build_endpoint`), per the
-/// discovery-provider seam in `adr/appendix-poc-production-seams.md`. Echoed
+/// types happens in the `node` wiring layer (`build_endpoint`), which selects
+/// the discovery providers. Echoed
 /// URLs are run through [`redact_userinfo`](crate::redact) so a credential-
 /// bearing typo never reaches an error string, matching the relay-URL path.
 ///

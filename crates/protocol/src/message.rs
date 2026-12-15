@@ -119,8 +119,8 @@ pub enum MessageValidationError {
     EmptyChunk,
     /// The postcard message body of a [`crate::client::ChunkData`] frame —
     /// discriminant + length prefix + payload, which is the length the framing prefix
-    /// announces — exceeds [`crate::client::MAX_CHUNK_FRAME`] (ADR 013 §Wire
-    /// Framing).
+    /// announces — exceeds [`crate::client::MAX_CHUNK_FRAME`] (ADR 005 § Frame
+    /// ceilings).
     ///
     /// The field is named for what it holds: this is always larger than the
     /// `payload_len` the caller passed in, so comparing it against that is a category

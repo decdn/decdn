@@ -8,7 +8,7 @@
 //! are offline, config-free work: no running daemon, no `node.toml`, no chain.
 //! They live in their own group rather than under `decdn node`, whose every
 //! subcommand talks to a running node over the loopback admin surface
-//! (`appendix-local-admin-http.md`).
+//! (`appendix-binaries.md` § Admin surface).
 
 use clap::{Args, Subcommand};
 

@@ -171,7 +171,7 @@ pub struct Candidate {
     /// Local reputation in `[0.0, 1.0]` of `operator`, from the reputation
     /// engine.
     pub reputation: f32,
-    /// ISO 3166-1 alpha-2 region `operator` self-attests on-chain (ADR 030),
+    /// ISO 3166-1 alpha-2 region `operator` self-attests on-chain (ADR 001 § Node Region Metadata),
     /// resolved from the `OperatorRegistry` projection. Informative: used only
     /// by the geo-diversity tie-break tier.
     pub region: String,
@@ -413,7 +413,7 @@ fn pick_best_in_group(
     // enforces it yet (#1470).
     //
     // Uniformly a no-op today: every production construction site passes `0`
-    // because on-chain integration is deferred (ADR 003 § Node Registry for the
+    // because on-chain integration is deferred (ADR 016 § Node registry for the
     // contract surface, ADR 019 for the operator-registry interface that will
     // populate it).
     let max_stake = pool

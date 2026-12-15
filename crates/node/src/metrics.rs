@@ -30,8 +30,7 @@ use tokio::sync::{Semaphore, oneshot};
 
 use crate::load_shed::RequestClass;
 
-/// Bucket upper bounds of `decdn_open_collection_latency_seconds`, per the
-/// registry row in `adr/appendix-observability.md`. One open has a 2 s
+/// Bucket upper bounds of `decdn_open_collection_latency_seconds`. One open has a 2 s
 /// ceiling (`selection::OPEN_CEILING`), and a round that reaches it lands a
 /// little past it. So a 5 s bucket sits above the ceiling, and a round at
 /// the ceiling does not fall into `+Inf`.
@@ -397,9 +396,10 @@ pub struct DecdnMetrics {
     pub lanes_open: Gauge,
     /// Raw USDC still recoverable from the pools currently paying this node:
     /// `Σ (deposit − totalRedeemed)` over the distinct pools the redeemer
-    /// planned lanes against, refreshed once per redeemer self-tick beside
-    /// [`Self::unredeemed_usdc`]. Already-redeemed funds have left the pool, so
-    /// this is the ceiling those pools can still pay — not their lifetime
+    /// planned lanes against, refreshed once per redeemer sweep (each self-tick
+    /// and each idle wake) beside [`Self::unredeemed_usdc`]. A sweep that plans
+    /// no lane keeps the last value. Already-redeemed funds have left the pool,
+    /// so this is the ceiling those pools can still pay — not their lifetime
     /// deposits. Operator-visible name: `decdn_pool_deposit_usdc`.
     pub pool_deposit_usdc: Gauge,
     /// Raw USDC in this node's own buyer wallet — what it can still escrow as a
@@ -417,7 +417,9 @@ pub struct DecdnMetrics {
     /// Zero is meaningful only on a node with
     /// `cache.node_to_node_pull_through_enabled` on, the default for a node
     /// with no origin backend; a node with it off never opens a pool and has
-    /// no reason to hold USDC.
+    /// no reason to hold USDC. A node with pull-through on logs a `warn!` at
+    /// each read of an empty wallet, and `decdn node status` shows the last
+    /// read on its `pull_through=` line.
     pub buyer_wallet_usdc: Gauge,
     /// `decdn_buyer_lane_seed_failures_total`: this node could not establish a
     /// lane's already-paid watermark, so it refused the pull rather than
@@ -454,7 +456,11 @@ pub struct DecdnMetrics {
     /// cannot answer, a pending transaction holds the open's nonce or an
     /// earlier one, or every
     /// re-send at that nonce fails: the wallet cannot fund the deposit or the
-    /// gas, or the contract refuses the open.
+    /// gas, or the contract refuses the open. A submit gets no tx hash when the
+    /// transport fails, or when the RPC node already holds the transaction,
+    /// counts its nonce as spent, or holds another transaction of this key at
+    /// that nonce. The repeating `warn!` names the last failure in its `last`
+    /// field.
     pub buyer_pool_open_unresolved: Gauge,
     /// `decdn_buyer_topup_unresolved`: 1 while this node holds its top-up slot
     /// for a `topUp` whose outcome the chain has not resolved.
@@ -466,13 +472,15 @@ pub struct DecdnMetrics {
     /// fault. A value that stays at 1 means the RPC cannot answer, a pending
     /// transaction holds the `topUp`'s nonce or an earlier one, or every re-send
     /// at that nonce fails: the wallet cannot fund the `topUp` amount or the
-    /// gas.
+    /// gas. A re-send that shows the pool closed also ends the wait. The
+    /// repeating `warn!` names the last failure in its `last` field.
     pub buyer_topup_unresolved: Gauge,
     /// Total raw USDC this node holds in accepted vouchers that it has not yet
     /// redeemed on-chain — the sum of `owed − paid` across every inbound lane
-    /// the redeemer plans to collect. Refreshed once per redeemer self-tick
-    /// (`redeem_interval_secs`), not on every voucher, so it lags live accrual
-    /// by up to one interval. Operator-visible name: `decdn_unredeemed_usdc`.
+    /// the redeemer plans to collect. Refreshed once per redeemer sweep (each
+    /// self-tick of `redeem_interval_secs` and each idle wake), not on every
+    /// voucher, so it lags live accrual by up to one interval. Operator-visible
+    /// name: `decdn_unredeemed_usdc`.
     pub unredeemed_usdc: Gauge,
     /// `cdn/client/v1` connections closed by the application-layer idle reaper
     /// (ADR 005 §Connection lifetime): no stream for `APP_IDLE_TIMEOUT` after the
@@ -488,17 +496,22 @@ pub struct DecdnMetrics {
     /// non-OK gRPC status, or timeout), counted at the batch exporter. Spans
     /// the batch queue drops when full, and spans a collector rejects inside
     /// an OK partial-success reply, are not counted: `0` does not mean no
-    /// traces were lost. Stays `0` when `observability.otlp_endpoint` is unset
+    /// traces were lost: the SDK logs queue drops as
+    /// `BatchSpanProcessor.SpanDroppingStarted` and
+    /// `BatchSpanProcessor.SpansDropped` under the `opentelemetry_sdk` target.
+    /// Stays `0` when `observability.otlp_endpoint` is unset
     /// or the node emits no spans. Operator-visible name:
     /// `decdn_otlp_export_failures_total`.
     pub otlp_export_failures: Counter,
-    /// Seconds since node start.
+    /// Seconds since node start. Mirrors `admin_v1_health`'s `uptime_s`; a
+    /// drop marks a restart.
     pub node_uptime_seconds: Gauge,
     /// `0` from process start until bring-up finishes, then `1`. The metrics
     /// listener serves before bring-up, so a node that stays at `0` is still in
     /// bring-up (most often retrying a boot chain read) or is about to exit on
     /// a failed step. Set once, just before the `node runtime ready` banner;
-    /// it stays `1` through drain and shutdown. Operator-visible name:
+    /// it stays `1` through drain and shutdown. A node that is down exports no
+    /// series at all; find it with `up == 0`. Operator-visible name:
     /// `decdn_node_boot_ready`.
     pub node_boot_ready: Gauge,
     /// JSON-RPC endpoint reachability per the watchdog task. `1` =
@@ -506,25 +519,46 @@ pub struct DecdnMetrics {
     /// the `decdn_*` family; this is the per-tick mirror of the startup
     /// `check_rpc_reachability` probe so dashboards/alerts can fire on
     /// a sustained outage rather than relying on a one-shot startup line.
+    ///
+    /// The probe is a `net_version` request on the watchdog's own HTTP client,
+    /// so it does not count in `decdn_rpc_requests_total`. A provider can pass
+    /// the probe and still fail many real reads; the error ratio of
+    /// `decdn_rpc_requests_total` shows that case.
     pub rpc_healthy: Gauge,
     /// New connections rejected because the dispatch work pool was
     /// exhausted. Field has no `_total` suffix because the `OpenMetrics`
     /// encoder appends it automatically; the operator-visible name is
-    /// `decdn_dispatch_rejected_global_total`.
+    /// `decdn_dispatch_rejected_global_total`. The node closes each such
+    /// connection with `global-full`. A sustained rate means new connections,
+    /// paying clients and DHT peers alike, are refused: raise
+    /// `security.max_concurrent_handlers` or add capacity.
     pub dispatch_rejected_global: Counter,
-    /// QUIC connections holding a dispatch work slot. A connection parked
-    /// between streams is not counted here; see `dispatch_parked`.
+    /// QUIC connections holding a dispatch work slot: a first-stream window, a
+    /// stream in service, or the short idle before a close (an unpaid
+    /// `cdn/client/v1` connection, or one the idle pool refused). The cap is
+    /// `security.max_concurrent_handlers`. A connection parked between streams
+    /// is not counted here; see `dispatch_parked`. `admin_v1_health` reports
+    /// this value as `in_flight_streams`.
     pub dispatch_in_flight: Gauge,
     /// QUIC connections a handler keeps open between streams, parked in the
-    /// dispatch idle pool with no work slot (#2541).
+    /// dispatch idle pool with no work slot (#2541). The idle pool's cap is
+    /// also `security.max_concurrent_handlers`. A value near the cap means warm
+    /// connections close after each request, so peers dial again more often.
     pub dispatch_parked: Gauge,
     /// Parks the dispatch idle pool refused. One connection can count more
     /// than once: a `cdn/client/v1` connection keeps its work slot for the
     /// unpaid idle and tries again after any stream that arrives meanwhile.
-    /// Operator-visible name: `decdn_dispatch_park_refused_total`.
+    /// On `cdn/dht/v1` the node then closes the connection with `idle-full`; on
+    /// `cdn/client/v1` it closes with `idle-full` when no stream arrives within
+    /// the unpaid idle (3 s). These closes do not count in
+    /// `decdn_client_idle_close_total`. A sustained rate means warm connections
+    /// close after each request: raise `security.max_concurrent_handlers` if
+    /// memory allows. Operator-visible name: `decdn_dispatch_park_refused_total`.
     pub dispatch_park_refused: Counter,
     /// Parked connections whose next stream found the dispatch work pool
-    /// exhausted; the handler closes the connection with `global-full`.
+    /// exhausted; the handler closes the connection with `global-full`. A new
+    /// connection refused at that moment counts in
+    /// `decdn_dispatch_rejected_global_total` instead.
     /// Operator-visible name: `decdn_dispatch_wake_refused_total`.
     pub dispatch_wake_refused: Counter,
     /// Inbound connections (all ALPNs) that arrived with a direct IP path.
@@ -533,9 +567,10 @@ pub struct DecdnMetrics {
     /// Inbound connections (all ALPNs) that arrived over the relay only, with
     /// no direct IP path at accept time. Expected on a node behind NAT; on a
     /// node with a public address it means dialers did not find or reach that
-    /// address. On a node with `network.external_addrs` set, also check that
-    /// the port forward or load balancer delivers UDP to this host.
-    /// Operator-visible name:
+    /// address: check the registry `multiaddrs` and the firewall. On a node
+    /// with `network.external_addrs` set, also check that the port forward or
+    /// load balancer delivers UDP to this host; the node does not probe a
+    /// configured address. Operator-visible name:
     /// `decdn_inbound_connections_relayed_total`.
     pub inbound_connections_relayed: Counter,
     /// `1` when `network.external_addrs` configures an address, or else when
@@ -578,6 +613,8 @@ pub struct DecdnMetrics {
     /// `decdn_serve_rate_limit_rejected_per_peer_total`.
     pub serve_rate_limit_rejected_per_peer: Counter,
     /// Sibling of `serve_rate_limit_rejected_per_peer` for the global bucket.
+    /// A rise while the per-peer sibling stays flat means aggregate load, or
+    /// one source that cycles node IDs.
     /// Operator-visible name: `decdn_serve_rate_limit_rejected_global_total`.
     pub serve_rate_limit_rejected_global: Counter,
     /// `retain_recent` sweeps of the per-peer serve keyed-limiter map that
@@ -585,7 +622,8 @@ pub struct DecdnMetrics {
     /// `decdn_serve_rate_limit_prune_sweeps_per_peer_total`.
     pub serve_rate_limit_prune_sweeps_per_peer: Counter,
     /// Current size of the per-peer serve keyed-limiter map after the most
-    /// recent prune. Operator-visible name:
+    /// recent prune. Unbounded growth against a flat sweep rate is a
+    /// memory-exhaustion signal. Operator-visible name:
     /// `decdn_serve_rate_limit_tracked_per_peer`.
     pub serve_rate_limit_tracked_per_peer: Gauge,
     /// `cdn/dht/v1` request handling failed after the request was admitted
@@ -611,20 +649,27 @@ pub struct DecdnMetrics {
     /// `Store` rejected because its origin attestation does not recover to a
     /// seated origin (ADR 022 § Origin Attestation): a holder advertising
     /// content no vetted origin served, or a record whose origin lost its
-    /// seat. Operator-visible name:
+    /// seat. An attestation that is not live or carries a TTL out of bounds
+    /// also counts here. A steady rate from one holder names a node advertising
+    /// content no vetted origin attests. Operator-visible name:
     /// `decdn_dht_store_rejected_unattested_total`.
     pub dht_store_rejected_unattested: Counter,
     /// DHT providers a lookup dropped because their origin attestation was
-    /// not valid (ADR 022 § Lookup integrity, invariant 4). Operator-visible
+    /// not valid (ADR 022 § Lookup integrity, invariant 4). A rate that rises
+    /// with every lookup says the receivers this node asks store records they
+    /// should have rejected. Operator-visible
     /// name: `decdn_dht_lookup_provider_unattested_total`.
     pub dht_lookup_provider_unattested: Counter,
     /// Operators that hold at least one origin seat, as this node's
     /// seated-origin set reads it (ADR 022 § Origin Attestation). `0` means
-    /// no DHT record is valid here. Operator-visible name:
+    /// no DHT record is valid here: the `OriginAssignment` address is unset,
+    /// or the boot read found no seat. Operator-visible name:
     /// `decdn_seated_origins`.
     pub seated_origins: Gauge,
     /// Origin-seat re-reads that could not read chain state and kept the set
-    /// the node already had. A persistently failing re-read leaves the set
+    /// the node already had. A read that pages fewer namespaces than the
+    /// `assignedNamespaceCount` it read also fails. A persistently failing
+    /// re-read leaves the set
     /// stale, so an unseated origin's records stay valid and a newly seated
     /// origin's records stay invalid. Pairs with the `warn!` in
     /// [`crate::origin_seat_watcher`] and with
@@ -776,7 +821,11 @@ pub struct DecdnMetrics {
     /// fetch does not count here either; it counts into
     /// `decdn_onchain_tx_receipt_failed_total` or
     /// `decdn_onchain_tx_timeout_total`. Nor does a chunk whose send may have
-    /// broadcast; it counts into `decdn_onchain_tx_maybe_broadcast_total`.
+    /// broadcast; it counts into `decdn_onchain_tx_maybe_broadcast_total`,
+    /// unless it is oversize and the redeemer cannot halve it further. A claim
+    /// the pool rejects inside a landed `redeemMany` counts into
+    /// `decdn_redemption_claims_rejected_total`. The claims of a failed step
+    /// stay and retry on the next sweep.
     /// Each failure is otherwise only a single `warn!`; a sustained rate means
     /// accrued earnings are not being redeemed and warrants investigating the
     /// RPC / wallet. Operator-visible name: `decdn_redemption_failures_total`.
@@ -802,8 +851,9 @@ pub struct DecdnMetrics {
     pub redemption_claims_rejected: Counter,
     /// Lanes the redeemer kept out of a submit because the pool already
     /// rejected their claim (`decdn_redemption_claims_rejected_total`). A lane
-    /// redeems again once a later voucher raises its claim. Counted once per
-    /// skipped lane per cycle. Operator-visible name:
+    /// redeems again once a later voucher raises its claim. The held-out set
+    /// lives in memory, so a restart sends each rejected claim once more.
+    /// Counted once per skipped lane per cycle. Operator-visible name:
     /// `decdn_redemption_skipped_rejected_total`.
     pub redemption_skipped_rejected: Counter,
     /// Lanes the redeemer kept out of a submit because their pool stayed
@@ -824,7 +874,8 @@ pub struct DecdnMetrics {
     pub serve_admit_read_slot_timeouts: Counter,
     /// Lanes dropped because they carried no voucher long after they were
     /// registered (#2770). Such a lane holds no claim, so dropping it loses
-    /// nothing. Operator-visible name: `decdn_lanes_dropped_voucherless_total`.
+    /// nothing. A steady rate shows capabilities that register lanes and never
+    /// pay. Operator-visible name: `decdn_lanes_dropped_voucherless_total`.
     pub lanes_dropped_voucherless: Counter,
     /// Lanes with value owed that the redeemer skipped because the signer's
     /// capability has expired, or expires within the redeemer's landing slack
@@ -907,7 +958,10 @@ pub struct DecdnMetrics {
     /// Funding `topUp`s whose nonce was spent with nothing escrowed, which the
     /// funding task answers with a fresh `topUp` (#2721). The node's seller
     /// redeemer signs `redeemMany` with the same key, so a redemption sent at
-    /// the same moment takes the `topUp`'s nonce. Each retry ticks this once;
+    /// the same moment takes the `topUp`'s nonce. No copy of the lost `topUp`
+    /// can mine, so the task sends a fresh one at a later nonce, at most twice
+    /// per funding call, and keeps the top-up slot meanwhile. Each retry ticks
+    /// this once;
     /// a funding call that runs out of retries also ticks
     /// `decdn_buyer_topup_failure_total`. A sustained rate means the redeemer
     /// and the buyer contend for the key's nonces. Operator-visible name:
@@ -944,7 +998,7 @@ pub struct DecdnMetrics {
     /// moving means the cache is frozen, not that the network lost operators.
     pub participating_set_count: Gauge,
     /// `decdn_participating_set_by_region{node_region}`: participating
-    /// operators per operator-declared region (ADR 030), the source of the
+    /// operators per operator-declared region (ADR 001 § Node Region Metadata), the source of the
     /// reference network map. Each node's registry holds the whole network, so
     /// one scrape maps every active operator; aggregate across nodes with `max`,
     /// not `sum`. A region that drops to zero loses its series rather than
@@ -991,7 +1045,7 @@ pub struct DecdnMetrics {
     /// (the hit is "the cache had something worth trying", not "the cache
     /// delivered"). Field has no `_total` suffix because the `OpenMetrics`
     /// encoder appends it. With `candidate_cache_misses` this is the hit ratio
-    /// the TTL exists to buy; a ratio near zero means the TTL is shorter than
+    /// the 30 s TTL (`DISCOVERY_ANSWER_TTL`) exists to buy; a ratio near zero means the TTL is shorter than
     /// the request inter-arrival time for hot blobs and the cache is pure
     /// overhead.
     pub candidate_cache_hits: Counter,
@@ -1125,13 +1179,15 @@ pub struct DecdnMetrics {
     /// [`Self::serve_economics_refused`] where the source still had warming
     /// allowance, so the ceiling was the market price `max(sell, amortized)` and
     /// the market itself is above it. Remedy: the market is too hot to relay
-    /// into — there is no local config fix. See [`ServeEconomicsRegime`].
+    /// into — there is no local config fix, so it is dashboard-only. See
+    /// [`ServeEconomicsRegime`].
     pub serve_economics_refused_warming: Counter,
     /// `decdn_serve_economics_refused_amortized_total` (ADR 041): the subset of
     /// [`Self::serve_economics_refused`] where the source's warming allowance was
     /// spent (or warming is off), so the ceiling was already the amortized floor.
     /// Remedy: this node's own sell rate or margin config is too tight. A rising
-    /// split toward this regime is the operator-actionable one. See
+    /// split toward this regime is the operator-actionable one, and the one the
+    /// reference `DecdnServeEconomicsTooTight` alert fires on. See
     /// [`ServeEconomicsRegime`].
     pub serve_economics_refused_amortized: Counter,
     /// `decdn_node_pull_timeout_total` (#857): a buyer→upstream pull hit one of this node's
@@ -1211,7 +1267,7 @@ pub struct DecdnMetrics {
     pub node_pull_refused_unattributable: Counter,
     /// `decdn_node_upstream_rate_limited_total` (#1986): a discovery open or pull
     /// to a candidate was shed at the transport with `APP_ERR_RATE_LIMITED`
-    /// (`0x10`, ADR 013 §Application Error Codes) — the upstream's connection
+    /// (`0x10`, ADR 005 § Application error codes) — the upstream's connection
     /// limiter, request limiter, or per-connection stream cap refused the work before any
     /// signed message existed. The transport-level twin of a load-shed `NotFound`
     /// refusal, treated the same way: NO reputation outcome is recorded, and the
@@ -1226,7 +1282,7 @@ pub struct DecdnMetrics {
     pub node_upstream_rate_limited: Counter,
     /// `decdn_node_upstream_timestamp_rejected_total`: a discovery open or pull to a
     /// candidate was refused at the transport with `APP_ERR_TIMESTAMP_SKEW`
-    /// (`0x04`, ADR 013 §Application Error Codes): the upstream found this
+    /// (`0x04`, ADR 005 § Application error codes): the upstream found this
     /// node's request `timestamp_us` more than 30 seconds from its own clock.
     /// NO reputation outcome is recorded, and the `(peer, hash)` pair is
     /// suppressed for the short refusal TTL, as for a rate-limit shed. A
@@ -1448,7 +1504,9 @@ pub struct DecdnMetrics {
     /// publishes a `.meta` that verifies. Incremented once per entry
     /// into `serve_via_backend_origin`, before any admission guard, so it also
     /// counts requests this tier later rejects (deposit/leech/size) — it marks
-    /// which SERVE TIER fired, not whether the fill ultimately succeeded.
+    /// which SERVE TIER fired, not whether the fill ultimately succeeded. Every
+    /// request shape enters it: a whole blob, a bounded range, a resumed tail.
+    /// A fill that faults counts on `decdn_cache_origin_range_faults_total`.
     pub local_outboard_serves: Counter,
     /// `decdn_serve_cache_hit_total`: paid serves the blob-availability gate
     /// classified as servable from a COMPLETE locally-held blob, before any fill
@@ -1506,18 +1564,25 @@ pub struct DecdnMetrics {
     /// for the payer's first proof; the clock leaves that wait out
     /// (`FirstByteClock`). The admission after the proof stays in: the
     /// load-shed admit and the `getPool` and `getAuthorization` chain reads on a
-    /// view miss. A stream that ends before any frame records nothing. Sibling
-    /// of `serve_first_byte_miss_seconds` on the cache-class axis.
+    /// view miss. A stream that ends before any frame records nothing: a
+    /// refusal, a reset, or an empty blob. The value does not depend on blob
+    /// size, so a latency SLO can use it. Sibling of
+    /// `serve_first_byte_miss_seconds` on the cache-class axis, because a slow
+    /// hit and a slow miss have different remedies.
     #[default(Histogram::new(FIRST_BYTE_BUCKETS.to_vec()))]
     pub serve_first_byte_hit_seconds: Histogram,
     /// `decdn_serve_first_byte_miss_seconds`: time to first byte of a paid serve
     /// the availability gate classed as a miss — the same window as
     /// `serve_first_byte_hit_seconds`, which here also covers the upstream or
     /// origin fill that produces the first frame. A pull-through miss runs
-    /// discovery and the upstream handshake before it answers. Every miss
-    /// admits at the payer's first proof, as a hit does, and the clock leaves
-    /// its wait for that proof out. The window-paced fill streams its first
-    /// frame early.
+    /// funding admission, discovery and the upstream handshake before it
+    /// answers. An own-origin miss admits at the payer's first proof, as a hit
+    /// does, and the clock leaves its wait for that proof out. The availability
+    /// gate sets the class, not the serve loop: a buffered fill serves through
+    /// the cache-hit delivery loop and still records here. The window-paced
+    /// fill streams its first frame early. A buffered fill completes the whole
+    /// blob before its first frame, so on that tier the value grows with blob
+    /// size.
     #[default(Histogram::new(FIRST_BYTE_BUCKETS.to_vec()))]
     pub serve_first_byte_miss_seconds: Histogram,
     /// `decdn_serve_admission_seconds`: the first phase of a paid serve's time
@@ -1533,13 +1598,16 @@ pub struct DecdnMetrics {
     #[default(Histogram::new(FIRST_BYTE_BUCKETS.to_vec()))]
     pub serve_admission_seconds: Histogram,
     /// `decdn_serve_signer_auth_cached_total`: admit-path signer confirms the
-    /// signer-auth cache answered, with no `getAuthorization`. A `Registered`
-    /// read answers for good; an `Unregistered` one for a short window.
+    /// signer-auth cache answered, with no `getAuthorization`. A held read of
+    /// either kind, `Registered` or `Unregistered`, answers while it is younger
+    /// than `POOL_REFRESH_INTERVAL` (30 s). With its two siblings
+    /// (`first_read`, `reread`) it sums to every admit-path signer confirm.
     pub serve_signer_auth_cached: Counter,
     /// `decdn_serve_signer_auth_first_read_total`: admit-path signer confirms for
     /// a `(pool, signer)` the node holds no read of: a new signer, or one
     /// evicted from the bounded cache. Each waits on a batched
-    /// `getAuthorizations` read.
+    /// `getAuthorizations` read; concurrent confirms for one pair in one batch
+    /// share one read.
     pub serve_signer_auth_first_read: Counter,
     /// `decdn_serve_signer_auth_reread_total`: admit-path signer confirms that
     /// re-read a `(pool, signer)` whose held read is older than
@@ -1554,8 +1622,11 @@ pub struct DecdnMetrics {
     pub serve_response_hit_seconds: Histogram,
     /// `decdn_serve_response_miss_seconds`: the response phase of a paid miss,
     /// from the tier pick to the signed `StreamResponse` written. It covers the
-    /// own-origin size and range probes. On a node-to-node fill it also covers
-    /// the upstream discovery, pool open and handshake.
+    /// own-origin size and range probes. On a pull-through miss it also covers
+    /// the load-shed admit, the funding gates with their chain reads and the
+    /// pre-spend deposit gate. On a node-to-node fill it also covers the
+    /// upstream discovery, pool open and handshake. A buffered fill imports the
+    /// whole blob in this phase. Sibling of `serve_response_hit_seconds`.
     #[default(Histogram::new(FIRST_BYTE_BUCKETS.to_vec()))]
     pub serve_response_miss_seconds: Histogram,
     /// `decdn_serve_first_frame_hit_seconds`: the first-frame phase of a paid
@@ -1581,26 +1652,33 @@ pub struct DecdnMetrics {
     /// reason — like the `dispatch_rejected_*` convention — because a plain counter
     /// field carries no label dimension, and the wire `StreamError` deliberately
     /// conflates the three `NotFound` reasons (`cache_miss`, `unknown_lane`,
-    /// `owner_mismatch`) (#876). Visible name:
-    /// `decdn_serve_stream_rejected_withdrawn_total`.
+    /// `owner_mismatch`) (#876). Signed as `Declined`. Not a compliance risk: a
+    /// sustained rate means frequent operator evicts or corrupt stored bytes.
+    /// Visible name: `decdn_serve_stream_rejected_withdrawn_total`.
     pub serve_stream_rejected_withdrawn: Counter,
     /// `serve_stream` requests refused because the blob is absent and
     /// pull-through was unavailable or failed to fill it, or because the own-origin
     /// range probe after a deferred admission finds the range unusable. A miss on a request
     /// with no lane in the pool counts here too: the node does not pull for it.
-    /// Visible name:
+    /// So does a miss for a participating operator, for which pull-through does
+    /// not run, and a pull-through fill that finds no upstream or cannot run.
+    /// Wire class `NotFound` (ADR 005 § Open-time refusal classes). Visible name:
     /// `decdn_serve_stream_rejected_cache_miss_total`.
     /// A deferred admission (ADR 005 §Deferred admission) sends the refusal as a
     /// `StreamError` after the signed answer, not as a signed `ok: false`.
     pub serve_stream_rejected_cache_miss: Counter,
     /// `serve_stream` requests refused because their `payment_pool` names a
     /// pool this node does not accept (ADR 005 § Payment pool routing). Signed
-    /// `Declined` with the accepted pools listed. Visible name:
+    /// `Declined` with the accepted pools listed, at admission, before any pool
+    /// read. A requester that follows that `payment_pools` hint adds none.
+    /// Visible name:
     /// `decdn_serve_stream_rejected_unaccepted_pool_total`.
     pub serve_stream_rejected_unaccepted_pool: Counter,
     /// `serve_stream` requests refused by a local store fault (`has`/`inspect`
     /// error, a present blob reporting no size, or a faulted own-origin range
-    /// probe after a deferred admission). Wire class `Declined`, never an absence. Visible name:
+    /// probe after a deferred admission), or by a fill that faults on this
+    /// node's own side. Wire class `Declined`, never an absence. A sustained
+    /// rate points to a local store or backend problem. Visible name:
     /// `decdn_serve_stream_rejected_internal_error_total`.
     /// A deferred admission (ADR 005 §Deferred admission) sends the refusal as a
     /// `StreamError` after the signed answer, not as a signed `ok: false`.
@@ -1618,20 +1696,27 @@ pub struct DecdnMetrics {
     /// `serve_stream` requests refused because they carry no verified client
     /// binding, so they cannot name a lane (#327). A binding for a signer with no
     /// lane counts as `unknown_lane` when the node holds the blob, and as
-    /// `cache_miss` when it does not. Visible name:
+    /// `cache_miss` when it does not. Wire class `NotFound`, so a client cannot
+    /// learn which lanes exist. Visible name:
     /// `decdn_serve_stream_rejected_owner_mismatch_total`.
     /// A deferred admission (ADR 005 §Deferred admission) sends the refusal as a
     /// `StreamError` after the signed answer, not as a signed `ok: false`.
     pub serve_stream_rejected_owner_mismatch: Counter,
     /// `serve_stream` requests reset because the client binding failed to
     /// verify: the signature is invalid, or it recovers a different address
-    /// than the one claimed. No signed response is sent. Visible name:
+    /// than the one claimed. No signed response is sent. Any peer can cause
+    /// these, so the matching `warn!` is throttled; this counter records every
+    /// event. Visible name:
     /// `decdn_serve_stream_rejected_bad_binding_total`.
     pub serve_stream_rejected_bad_binding: Counter,
     /// `serve_stream` requests reset because the request's `timestamp_us`
     /// differs from this node's clock by more than
     /// [`crate::handlers::timestamp_skew::MAX_REQUEST_TIMESTAMP_SKEW_US`].
-    /// No signed response is sent. Visible name:
+    /// The reset code is `TIMESTAMP_SKEW`. No signed response is sent, because
+    /// every signed body echoes that timestamp. The throttled `warn!` names the
+    /// peer: if one peer causes most refusals, that peer's clock is wrong; if
+    /// the counter rises with every inbound request, this node's clock is
+    /// wrong. Visible name:
     /// `decdn_serve_stream_rejected_timestamp_skew_total`.
     pub serve_stream_rejected_timestamp_skew: Counter,
     /// `serve_stream` requests refused before any bytes are served because the
@@ -1678,7 +1763,8 @@ pub struct DecdnMetrics {
     /// `getAuthorization` fault never counts here (see `pool_unconfirmed`), and
     /// an expired registration counts on `capability_expired`. Wire class
     /// `Unfunded`: the requester holds a verified binding for a registered
-    /// signer, so it is proven (ADR 005 §Open-time refusal classes). A rising
+    /// signer, so it is proven (ADR 005 §Open-time refusal classes). The
+    /// `serve_stream` span `reason` is `signer_cap_exhausted`. A rising
     /// value flags capabilities presented whose signer has drained its shared
     /// `cap` at other nodes; the owner raises the signer's cap or delegates a
     /// fresh capability. Visible name:
@@ -1720,7 +1806,12 @@ pub struct DecdnMetrics {
     /// cross-node cap drain on long streams — the large-blob over-delivery this
     /// re-check bounds — rather than an open-time refusal. The stream stops in-band
     /// with a `VoucherRejected { SignerCapExhausted }`, which the requester treats
-    /// as `Unfunded` from this node. Visible name:
+    /// as `Unfunded` from this node. `signer_spent` folds the signer's
+    /// redemptions at every node, this one included, and can run high, so the
+    /// node can stop a stream before the signer really spends its `cap`; it
+    /// never over-delivers. The `serve_stream` span ends `stopped` with reason
+    /// `signer_cap_exhausted`, and a `warn!` names each stopped stream. The
+    /// owner raises the signer's cap or delegates a fresh capability. Visible name:
     /// `decdn_serve_stream_midstream_signer_cap_exhausted_total`.
     pub serve_stream_midstream_signer_cap_exhausted: Counter,
     /// A pull-through serve stopped MID-STREAM because its fill ended at this
@@ -1738,7 +1829,8 @@ pub struct DecdnMetrics {
     /// ADR 005 §`max_blob_size` enforcement). Pass-through bytes are verified
     /// against `H` like stored ones. A rising value means clients fetch more of
     /// this node's own-origin blobs than its cap lets it keep, and each such
-    /// stream costs origin egress.
+    /// stream costs origin egress. Not a refusal and not a fault; an `info!`
+    /// line names each such stream with the blob size and the bytes passed.
     pub serve_origin_passthrough_streams: Counter,
     /// `decdn_serve_origin_passthrough_bytes_total`: the leaf bytes those serves
     /// passed through. The origin egress itself is in
@@ -1755,12 +1847,14 @@ pub struct DecdnMetrics {
     /// (ADR 005 §`max_blob_size` enforcement). The node refuses before it
     /// commits to the stream, so no byte is bought upstream. Signed as
     /// `Declined`. A rising value means clients ask this node for more of a
-    /// blob than its cap lets it hold. Visible name:
+    /// blob than its cap lets it hold. An own-origin stream is never refused
+    /// for this: it passes the range through from origin
+    /// (`decdn_serve_origin_passthrough_streams_total`). Visible name:
     /// `decdn_serve_stream_rejected_blob_too_large_total`.
     pub serve_stream_rejected_blob_too_large: Counter,
     /// Delivery refused because the blob is on this operator's local denylist
     /// (ADR 011 §Local Denylist). Signed as `Declined`. Deliberately
-    /// counts ONLY the local list; the governance blacklist has its own
+    /// counts ONLY the local list; the regional notice lists have their own
     /// counter, [`Self::serve_stream_rejected_chain_hash_denied`]. Splitting
     /// them here is safe where the wire code must not: this is the operator's
     /// own gauge of their own denylist, not something a client can probe. A
@@ -1774,15 +1868,16 @@ pub struct DecdnMetrics {
     /// A relayed client shows no address and is not counted here. Visible
     /// name: `decdn_serve_stream_rejected_region_denied_total`.
     pub serve_stream_rejected_region_denied: Counter,
-    /// Delivery refused because the blob is on the *governance* blacklist (ADR
-    /// 011 §On Blacklist Event). Also signed as `Declined` — identically
+    /// Delivery refused because the blob's deny tag is on a regional notice
+    /// list this node follows (ADR 011 § Enforcement). Also signed as
+    /// `Declined` — identically
     /// to the local list, which is the ADR's requirement — so this counter is
     /// the only place the two are distinguishable, and it is readable by the
     /// operator alone. Visible name:
     /// `decdn_serve_stream_rejected_chain_hash_denied_total`.
     ///
     /// Not to be confused with `serve_stream_rejected_withdrawn`,
-    /// which sees only evictions with no blacklist entry behind them (corruption
+    /// which sees only evictions with no list entry behind them (corruption
     /// recovery, a manual `decdn node evict`).
     pub serve_stream_rejected_chain_hash_denied: Counter,
     /// Delivery declined by the origin-only policy (#1759,
@@ -1798,26 +1893,36 @@ pub struct DecdnMetrics {
     /// Delivery declined because the node holds the blob but no live, valid
     /// origin attestation for it, and cannot sign its own (ADR 022 § Origin
     /// Attestation). Signed as `Declined`. A rise after a takedown is the
-    /// withdrawn hash leaving this node. Visible name:
+    /// withdrawn hash leaving this node. A rise with
+    /// `decdn_attestation_expired_total` and no takedown says the namespace's
+    /// origins were offline longer than their TTL. Visible name:
     /// `decdn_serve_stream_rejected_unattested_total`.
     pub serve_stream_rejected_unattested: Counter,
     /// Held origin attestations refreshed from a fresher one in the DHT
-    /// records for the hash (ADR 022 § Origin Attestation). Visible name:
+    /// records for the hash (ADR 022 § Origin Attestation, refresh source 2).
+    /// On a cache node this is the usual source. Visible name:
     /// `decdn_attestation_refreshed_dht_total`.
     pub attestation_refreshed_dht: Counter,
     /// Held origin attestations refreshed from a voucher-less stream open to
-    /// a seated origin of the attested namespace. Visible name:
-    /// `decdn_attestation_refreshed_origin_total`.
+    /// a seated origin of the attested namespace (refresh source 3). A high
+    /// share against the DHT source says the DHT records lag the origin.
+    /// Visible name: `decdn_attestation_refreshed_origin_total`.
     pub attestation_refreshed_origin: Counter,
     /// Held origin attestations this node re-signed as the seated origin of
-    /// the content. Visible name: `decdn_attestation_refreshed_self_total`.
+    /// the content, whose own backend holds the hash (refresh source 1).
+    /// Visible name: `decdn_attestation_refreshed_self_total`.
     pub attestation_refreshed_self: Counter,
     /// Attestation refreshes that found nothing fresher; the node retries
-    /// later. Visible name: `decdn_attestation_refresh_failed_total`.
+    /// after `REFRESH_RETRY_US` (10 minutes). A sustained rate says the seated
+    /// origins of a namespace do not answer. Visible name:
+    /// `decdn_attestation_refresh_failed_total`.
     pub attestation_refresh_failed: Counter,
     /// Held origin attestations that expired with no fresher one found,
     /// counted once per expiry: the node stops serving and publishing the
-    /// hash. It keeps retrying while it holds the blob. Visible name:
+    /// hash. It keeps retrying while it holds the blob, and drops the
+    /// attestation once it no longer holds the blob. A rise after a takedown
+    /// is the withdrawn hash leaving this node; a rise with no takedown says a
+    /// namespace's origins were offline longer than their TTL. Visible name:
     /// `decdn_attestation_expired_total`.
     pub attestation_expired: Counter,
     /// A serve refused because the node has been unable to reach the chain for
@@ -1831,10 +1936,11 @@ pub struct DecdnMetrics {
     /// `decdn_serve_stream_rejected_chain_stale_total`.
     pub serve_stream_rejected_chain_stale: Counter,
     /// An ALREADY-RUNNING delivery reset before its next frame because the blob
-    /// or the pool's funder became refused after the stream opened (ADR 011 §On
-    /// Blacklist Event): the blob is on the local denylist or the governance
-    /// blacklist, or the node evicted or quarantined it, or the funder is on an
-    /// origin blacklist. Visible name:
+    /// became refused after the stream opened (ADR 011 § Enforcement): the blob
+    /// is on the local denylist, its tag is on a followed regional notice list,
+    /// or the node evicted or quarantined it. The node checks before every
+    /// frame. A client that resumes gets the signed refusal from the open-time
+    /// gate. Visible name:
     /// `decdn_serve_stream_terminated_takedown_total`.
     ///
     /// Distinct from the `rejected_*` family above, which counts refusals at
@@ -1853,10 +1959,15 @@ pub struct DecdnMetrics {
     /// which counts the refusals at stream open.
     pub serve_stream_terminated_unattested: Counter,
     /// `decdn_serve_stream_rejected_load_shed_hit_total`: cache-hit serves shed
-    /// under node overload (egress saturation).
+    /// under node overload: egress saturation, or per-client fairness while
+    /// the node is pressured. Concurrency pressure alone never sheds a hit.
+    /// This is the cache-class split of a shed; the reason split is the
+    /// `decdn_load_shed_refused_*` siblings.
     pub serve_stream_rejected_load_shed_hit: Counter,
     /// `decdn_serve_stream_rejected_load_shed_miss_total`: cache-miss serves shed
-    /// under node overload (concurrency pressure or per-client fairness).
+    /// under node overload, for any of the three shed reasons (concurrency
+    /// pressure, egress saturation, or per-client fairness). Sibling of
+    /// `serve_stream_rejected_load_shed_hit` on the cache-class axis.
     pub serve_stream_rejected_load_shed_miss: Counter,
     /// `decdn_serve_frame_accounting_fault_total`: a serve leg refused to cut or
     /// frame a `ChunkData` because its own byte accounting did not add up — a zero
@@ -1882,7 +1993,7 @@ pub struct DecdnMetrics {
     /// the four classes on its own.
     pub serve_stream_node_fault: Counter,
     /// `decdn_serve_stream_proof_budget_exhausted_total`: a `cdn/client/v1`
-    /// delivery ended because the payer sent `MAX_PROOFS_PER_CHUNK` proofs for one
+    /// delivery ended because the payer sent `MAX_PROOFS_PER_CHUNK` (8) proofs for one
     /// chunk and none of them settled it. Counted for both the cache-hit and the
     /// miss serve loop; on the miss loop the same exit also counts on
     /// `decdn_node_pull_through_client_abandoned_total`.
@@ -1929,7 +2040,9 @@ pub struct DecdnMetrics {
     /// (a discovery open, a quote it declines, a header handshake a downstream
     /// node's miss pull does not adopt), and an open it cancels or lets time
     /// out while the node waits for its first proof. Peer-side, logged at
-    /// `debug!`.
+    /// `debug!`. A discovery round leaves one unclaimed stream on each
+    /// candidate it does not pay, so this counter tracks discovery traffic,
+    /// not faults.
     pub serve_stream_unclaimed: Counter,
     /// `decdn_serve_stream_client_abandoned_total`: paying `cdn/client/v1`
     /// streams the requester left or broke the protocol on after at least one
@@ -1939,14 +2052,17 @@ pub struct DecdnMetrics {
     /// `decdn_streams_completed_total{direction="inbound"}` flags clients that
     /// give up mid-delivery.
     pub serve_stream_client_abandoned: Counter,
-    /// `decdn_load_shed_egress_bps`: current measured egress EWMA, bytes/sec.
+    /// `decdn_load_shed_egress_bps`: current measured egress EWMA, bytes/sec:
+    /// the live value the `ResourcePressure` policy checks against
+    /// `egress_budget_mbps`.
     pub load_shed_egress_bps: Gauge,
     /// `decdn_load_shed_pressure_active`: 1 while the load-shed policy considers
     /// the node pressured, else 0.
     pub load_shed_pressure_active: Gauge,
     /// `decdn_load_shed_streams_in_flight`: node-wide serves in flight, sampled
     /// from the shed controller's live counter beside the egress EWMA. Read it
-    /// against the configured high-water mark to see how close the node is to
+    /// against the high-water mark `max_concurrent_serves_high` to see how
+    /// close the node is to
     /// shedding on concurrency — the `pressure_active` gauge only says whether
     /// the mark is crossed, not the headroom.
     pub load_shed_streams_in_flight: Gauge,
@@ -1968,7 +2084,8 @@ pub struct DecdnMetrics {
     /// `decdn_load_shed_refused_client_at_capacity_total`: new serves shed
     /// because one client already held its fair share while the node was
     /// pressured ([`crate::load_shed::ShedReason::ClientAtCapacity`]). This is
-    /// fairness working as designed, not node distress — remedy is usually none.
+    /// fairness working as designed, not node distress — remedy is usually none,
+    /// so it is dashboard- and log-only and carries no alert.
     /// See [`Self::load_shed_refused_node_at_capacity`].
     pub load_shed_refused_client_at_capacity: Counter,
     /// `decdn_warming_speculative_blocked_total` (ADR 041): times an above-floor
@@ -1989,7 +2106,8 @@ pub struct DecdnMetrics {
     // ---- Chain-state refresh liveness ----
     /// `decdn_operator_registry_last_resync_timestamp_seconds`: Unix time
     /// of the operator registry's last successful read of
-    /// `getRegisteredNodes`, the boot snapshot included. A dead or failing
+    /// `getRegisteredNodes`, the boot snapshot included. Reads `0` until
+    /// bootstrap completes. A dead or failing
     /// refresh loop stops advancing it; alert when it trails `time()` by more
     /// than a few refresh intervals (5 min each).
     pub operator_registry_last_resync_timestamp_seconds: Gauge,
@@ -1998,10 +2116,15 @@ pub struct DecdnMetrics {
     /// (`projectedDeposit / (effectiveMbps × currentRate)`), set on each
     /// registry read. `i64::MAX` when an epoch burns nothing, and for a
     /// seated origin with no run, which pays no burn. Reads `0` until the
-    /// first read of a registered operator.
+    /// first read of a registered operator. Below
+    /// `blockchain.deposit_warn_epochs` (default 4) the node also logs a
+    /// `warn!` (ADR 042 § The burn).
     pub operator_deposit_epochs_remaining: Gauge,
     /// `decdn_operator_participating`: `1` while the node's own operator
     /// participates in the current epoch, else `0`. Set on each registry read.
+    /// A registered operator at `0` with no origin seat has no run: it lapsed,
+    /// left, or never funded a deposit. Peers then do not admit it to the DHT,
+    /// and the node logs a `warn!`.
     pub operator_participating: Gauge,
     /// `decdn_origin_seat_last_reseed_timestamp_seconds`: Unix time of the
     /// origin-seat set's last successful read, the boot read included. Reads
@@ -2012,9 +2135,9 @@ pub struct DecdnMetrics {
     pub origin_seat_last_reseed_timestamp_seconds: Gauge,
     /// `decdn_blacklist_watcher_last_tick_timestamp_seconds` (#1316, #1320): Unix
     /// time of the blacklist sync's last successful ledger poll, the boot
-    /// snapshot included. It is the signal that tells a live blacklist loop from
-    /// a dead one — a dead loop keeps serving content blacklisted after the
-    /// failure.
+    /// snapshot included. Reads `0` until bootstrap completes. It is the signal
+    /// that tells a live blacklist loop from a dead one — a dead loop keeps
+    /// serving content blacklisted after the failure.
     pub blacklist_watcher_last_tick_timestamp_seconds: Gauge,
     /// `decdn_chain_boot_read_retries_total` (#2159): retries of a boot-time
     /// chain read (the `PaymentPool` deployment preflight, the registry,
@@ -2033,17 +2156,23 @@ pub struct DecdnMetrics {
     /// block; a single count can also come from a passing provider error. A
     /// head-pinned read has no upstream-lag protection (#2164). A lagged block
     /// with no contract code (a contract deployed inside the margin) also pins
-    /// at the head, and does not count.
+    /// at the head, and does not count. Pairs with the `warn!` in
+    /// `chain_events::snapshot`.
     pub chain_snapshot_head_fallbacks: Counter,
 
     /// `decdn_blacklist_enforcement_failures_total` (#1319): distinct hashes an
     /// enforcement pass could NOT evict (a disk error). They stay refused
-    /// through the governance deny and the next pass retries them. A boot whose
+    /// through the tag refusal, but the bytes stay on disk until a later pass
+    /// evicts them. This can rise while
+    /// `decdn_blacklist_watcher_last_tick_timestamp_seconds` is fresh: the two
+    /// answer different questions (tag set enforced, chain readable). Each
+    /// failed evict also logs a `warn!` naming the hash. A boot whose
     /// pass fails also adds to it; the node serves only after a clean pass, so
     /// that increase does not mean a served blob.
     pub blacklist_enforcement_failures: Counter,
     /// `decdn_blacklist_ledger_poll_failures_total`: blacklist ledger polls that
-    /// could not read the chain and kept the deny index they already had. A
+    /// could not read the chain and kept the deny index they already had. The
+    /// next poll retries from the same cursor, so no record is lost. A
     /// rising count with a stale `decdn_blacklist_watcher_last_tick_timestamp_seconds`
     /// is an RPC outage; past `chain_staleness_grace_sec` the node stops
     /// serving. Pairs with the `warn!` in `blacklist_watcher`.
@@ -2076,7 +2205,9 @@ pub struct DecdnMetrics {
     /// nodes, over chunk-group-aligned ranges), the unit payment meters (ADR
     /// 038 § Payment metering). Counted per frame when the send stream accepts
     /// it, so it includes frames written past the requester's last payment,
-    /// such as when it stops the stream.
+    /// such as when it stops the stream. On a whole-blob pull it runs about
+    /// 0.4% above the content bytes: one 64-byte proof pair per 16 KiB chunk
+    /// group.
     pub bytes_served: Counter,
     /// `decdn_bytes_received_total`: payload bytes this node admitted from
     /// upstream nodes in paid node-to-node pulls, counted per verified range
@@ -2112,7 +2243,9 @@ pub struct DecdnMetrics {
     /// `send`, whose send request never reached it, or whose chain reads before
     /// the send failed — none was issued.
     /// An oversize `redeemMany` the redeemer then halves and retries counts
-    /// here once too.
+    /// here once too. So does a `redeemMany` whose gas estimate reverts; that
+    /// revert is batch-wide, so the redeemer leaves the claims for the next
+    /// sweep.
     pub onchain_tx_send_failed: Counter,
     /// `decdn_onchain_tx_maybe_broadcast_total`: settlement transactions
     /// (`redeemMany`) whose send request failed with no answer (a timeout, a
@@ -2121,17 +2254,22 @@ pub struct DecdnMetrics {
     /// earlier copy that reached a mempool. No hash is known; the transaction
     /// may have mined or may still mine. A collision with this node's buyer
     /// service at the same nonce gives the same answers, and then nothing was
-    /// broadcast. A steady rate shows an RPC that loses send responses, a
-    /// lagging backend that hands out a stale nonce, or seller/buyer nonce
-    /// collisions.
+    /// broadcast. The claims stay: if the transaction mined, the next sweep
+    /// finds the lanes paid and does not send them again. An oversize
+    /// `redeemMany` counts here once when its send fails with a 5xx that names
+    /// the oversize cause, before the redeemer halves it. A steady rate shows
+    /// an RPC that loses send responses, a lagging backend that hands out a
+    /// stale nonce, or seller/buyer nonce collisions.
     pub onchain_tx_maybe_broadcast: Counter,
     /// `decdn_onchain_tx_receipt_failed_total`: issued node transactions whose
-    /// receipt wait failed and whose receipt no by-hash fetch found. The
-    /// transaction is unconfirmed and may still mine.
+    /// receipt wait failed and whose receipt none of the three by-hash fetches
+    /// found. The transaction is unconfirmed and may still mine; its hash is
+    /// in the `warn!` line.
     pub onchain_tx_receipt_failed: Counter,
     /// `decdn_onchain_tx_timeout_total`: issued node transactions whose receipt
-    /// did not arrive inside the caller's bound and whose receipt no by-hash
-    /// fetch found. The transaction is unconfirmed and may still mine.
+    /// did not arrive inside the caller's bound and whose receipt none of the
+    /// three by-hash fetches found. The transaction is unconfirmed and may
+    /// still mine; its hash is in the `warn!` line.
     pub onchain_tx_timeout: Counter,
     /// `decdn_onchain_tx_receipt_recovered_total`: node transactions whose
     /// receipt wait failed or timed out but whose receipt a by-hash fetch then
@@ -2154,7 +2292,7 @@ pub struct DecdnMetrics {
     /// per node per cooldown, not one per lookup.
     pub dht_lookup_dial_timeouts: Counter,
     /// `decdn_dht_store_published_total`: DHT `STORE` records a peer accepted
-    /// from this node.
+    /// from this node. A batched `STORE` adds one per accepted hash.
     pub dht_store_published: Counter,
     /// `decdn_dht_routing_table_size`: distinct entries in the local Kademlia
     /// routing table, set after bootstrap and on every bucket-refresh tick.
@@ -2176,13 +2314,19 @@ pub struct DecdnMetrics {
     /// node stopped mid-delivery because the pool's remaining deposit, minus
     /// the refundable floor `M`, can no longer fund the next chunk. The
     /// pool-level sibling of
-    /// `serve_stream_midstream_signer_cap_exhausted`.
+    /// `serve_stream_midstream_signer_cap_exhausted`. The owner must top up. A
+    /// stream on a closed pool also gets `PoolExhausted` on the wire, but
+    /// counts in `serve_stream_midstream_pool_closed`.
     pub serve_stream_midstream_pool_exhausted: Counter,
     /// `decdn_serve_stream_midstream_pool_closed_total`: paying streams stopped
     /// mid-delivery because their pool is `Closing` or closed: the node holds
-    /// the admission rule for the whole stream. The wire reason is `PoolExhausted`; this
-    /// counter separates the close from a drained pool
-    /// (`serve_stream_midstream_pool_exhausted`).
+    /// the admission rule for the whole stream. A pool the view no longer
+    /// holds counts here too: the view keeps each admitted stream's pool until
+    /// a refresh read finds it closed or absent. The wire reason is
+    /// `PoolExhausted`; this counter separates the close from a drained pool
+    /// (`serve_stream_midstream_pool_exhausted`). A nonzero rate means owners
+    /// call `initiateClose` under live streams instead of draining the pool
+    /// first; the owner opens a new pool. A `warn!` names each stopped stream.
     pub serve_stream_midstream_pool_closed: Counter,
     /// `decdn_serve_pool_recheck_stale_total`: mid-stream pool-solvency
     /// re-checks that read the wired pool view while the node's chain reads
@@ -2191,7 +2335,9 @@ pub struct DecdnMetrics {
     /// landed on-chain since does not show. The staleness itself stops no
     /// stream; the re-check's usual verdict on the frozen data applies. Counted
     /// per re-check, so one affected stream adds about one count per re-check
-    /// interval, and a slow batch re-checked between its proofs adds more.
+    /// interval, and a slow batch re-checked between its proofs adds more. The
+    /// admit gate refuses a new stream while the node is stale, so only streams
+    /// admitted before the outage count. A throttled `warn!` names the stream.
     pub serve_pool_recheck_stale: Counter,
 }
 
@@ -2212,7 +2358,9 @@ struct RpcMetrics {
     ///
     /// Labelled rather than split into sibling counters because every outcome
     /// shares one aggregate: the error ratio is a sum over `outcome` divided by
-    /// the total. See [`RpcOutcome`] for each value.
+    /// the total. The provider error ratio is the rate of every outcome except
+    /// `ok` and `reverted`, divided by the rate of all outcomes. See
+    /// [`RpcOutcome`] for each value.
     rpc_requests: Family<RpcRequestLabels, Counter>,
     /// `decdn_rpc_request_duration_seconds{method}`: time from sending one
     /// JSON-RPC request to its reply or transport error. A request the caller
@@ -3452,8 +3600,8 @@ recorders! {
 /// Emits a `WARN` if `addr` is non-loopback (#579). The `OpenMetrics`
 /// surface exposes pull-through byte volumes and GC/connection stats —
 /// useful reconnaissance for anyone who can reach it. The default config
-/// binds loopback (`appendix-local-admin-http` calls metrics
-/// "loopback-only"), but `observability.metrics_bind` is operator-
+/// binds loopback (the observability export contract in
+/// `adr/appendix-observability.md` keeps it off public interfaces), but `observability.metrics_bind` is operator-
 /// settable to `0.0.0.0` for containerised deployments
 /// (`crates/common/src/config/types.rs` — `ObservabilityConfig::metrics_bind`).
 /// We warn but do not reject so that documented container workflows

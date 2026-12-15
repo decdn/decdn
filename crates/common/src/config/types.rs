@@ -963,7 +963,7 @@ pub struct SecurityConfig {
     /// `APP_ERR_RATE_LIMITED`. The idle pool caps warm connections that a
     /// handler keeps open between streams; with it full, such a connection
     /// closes soon after its last answer. So at most twice this many
-    /// connections are live (ADR 013 § Wire Framing). A reload that changes
+    /// connections are live (ADR 005 § Frame ceilings). A reload that changes
     /// the value builds new pools; a connection from before it holds its old
     /// slot, uncounted by the new pools, until it closes or next moves between
     /// pools. Default: 256.
@@ -1105,7 +1105,7 @@ pub struct ObservabilityConfig {
     /// IP address to bind the metrics HTTP server on. Defaults to
     /// `127.0.0.1`. Set to `0.0.0.0` for containerised deployments.
     pub metrics_bind: Option<std::net::IpAddr>,
-    /// Loopback admin HTTP port (`appendix-local-admin-http.md`). Explicit `0` disables the
+    /// Loopback admin HTTP port (`appendix-binaries.md` § Admin surface). Explicit `0` disables the
     /// admin server; if the key is absent, resolution defaults to
     /// `9191`. Any positive value binds on `127.0.0.1:<port>`.
     pub admin_port: Option<u16>,

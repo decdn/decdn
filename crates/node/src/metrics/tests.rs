@@ -350,17 +350,10 @@ fn exported_series(text: &str) -> std::collections::HashSet<String> {
         .collect()
 }
 
-/// Every `live` row in the ADR metric registry must resolve to an exported
-/// series. `adr/appendix-observability.md` calls itself the canonical
-/// registry, so a row naming a series the node never emits sends operators
-/// off to build a dashboard that renders `(no data)` — which is what a
-/// stale registry row did until #1513.
-///
-/// Rows whose Status column says `planned` are skipped: the registry is
-/// allowed to record design intent, it is just not allowed to do so
-/// silently. That column is the allowlist, and it is the reason this gate
-/// can be absolute rather than carrying a hand-maintained skip list that
-/// would rot the same way the names did.
+/// Every row of the required-metric registry in
+/// `adr/appendix-observability.md` names a series the node exports. A row
+/// naming a series the node never emits sends operators to build a dashboard
+/// or an alert that renders `(no data)`.
 #[test]
 fn adr_registry_names_are_exported() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -370,12 +363,9 @@ fn adr_registry_names_are_exported() {
     let mut checked = 0usize;
     let mut stale: Vec<String> = Vec::new();
     for line in text.lines() {
-        // A registry row is `| <name> | <Type> | <Tier> | <Status> | … |`.
-        // Keying on the *Type* cell is what separates registry rows from
-        // the other `decdn_*`-bearing tables in this file — the alert
-        // thresholds (`| Metric | Warning | Critical | Action |`), the
-        // health-endpoint JSON mapping, and the informal-name
-        // cross-reference — without hard-coding section boundaries.
+        // A registry row is `| <name> | <Type> | <Tier> | <Status> |`. The
+        // Type cell separates it from the alert table
+        // (`| Metric | Warning | Critical | Action |`) in the same file.
         let cells: Vec<&str> = line.split('|').map(str::trim).collect();
         let (Some(metric), Some(kind), Some(status)) = (cells.get(1), cells.get(2), cells.get(4))
         else {
@@ -387,19 +377,9 @@ fn adr_registry_names_are_exported() {
         let Some(name) = metric.strip_prefix('`').and_then(|m| m.split('`').next()) else {
             continue;
         };
-        // Documentation forms, not single series: label suffixes and
-        // brace-expanded shorthand (`..._{per_peer,global}_total`), and
-        // `<...>` templates, which stand in for one row per instance rather
-        // than naming one.
-        if name.contains('{') || name.contains('<') {
-            continue;
-        }
-        if *status == "planned" {
-            continue;
-        }
         assert_eq!(
             *status, "live",
-            "row for {name} has Status {status:?}; the only values are `live` and `planned`"
+            "row for {name} has Status {status:?}; a required metric is exported"
         );
         checked += 1;
         if !exported.contains(name) {
@@ -407,19 +387,17 @@ fn adr_registry_names_are_exported() {
         }
     }
 
-    // Floor sized just under the real count (47 live rows today). `> 20`
-    // would tolerate a table-shape change that silently dropped more than
-    // half the registry — the exact rot this gate exists to catch.
+    // Floor just under the real count (30 rows). A table-shape change that
+    // stops the parse from matching rows fails here instead of passing empty.
     assert!(
-        checked >= 40,
-        "only {checked} registry rows parsed — the table shape changed and this \
-         gate silently stopped covering the registry"
+        checked >= 28,
+        "only {checked} registry rows parsed: the table shape changed and this \
+         gate stopped covering the registry"
     );
     assert!(
         stale.is_empty(),
-        "adr/appendix-observability.md documents series the exporter does not emit: \
-         {stale:?}\nEither correct the name or mark the row `planned` in its Status \
-         column."
+        "adr/appendix-observability.md lists series the exporter does not emit: \
+         {stale:?}"
     );
 }
 

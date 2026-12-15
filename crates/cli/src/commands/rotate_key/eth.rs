@@ -1,6 +1,6 @@
 //! `decdn node rotate-key --key eth` — move the operator's on-chain identity
-//! to a new Ethereum address (`appendix-operator-key-rotation.md` § EOA → EOA
-//! migration).
+//! to a new Ethereum address (`docs/runbook.md` § Rotating operator keys,
+//! Ethereum key).
 //!
 //! One `migrate` transaction moves the identity. The current address calls
 //! `migrate(newAddress, acceptance)`, and the registry moves the registration,

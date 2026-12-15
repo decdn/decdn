@@ -66,73 +66,15 @@ One effect follows, bounded by one epoch (1 week). A declaration, a join or a le
 
 ### The network capacity total
 
-`OperatorRegistry` keeps `total` as an aggregate. It writes the aggregate for epoch `e + 1` when the capacity of any operator changes in epoch `e`. Five events change it:
+`total` is the registry's network capacity aggregate, `totalDeclaredMbpsAtEpoch` ([ADR 042 § The capacity total](042-participation-and-capacity-burn.md#the-capacity-total)). A lapsed operator that nobody has poked stays in `total`. That error only raises the quorum, so it never lowers a threshold, and anyone removes it with `poke` for the gas.
 
-- A join or a rejoin adds the operator's capacity.
-- A declaration replaces the operator's old capacity with the new one.
-- A leave removes the operator's capacity.
-- A lapse removes the operator's capacity.
-- A `migrate` moves the run and leaves the total unchanged.
+`quorum(t)` and `proposalThreshold(t)` return 0 before the first epoch elapses. `DecdnGovernor` reads weight from `OperatorRegistry` only, through the views in [ADR 016 § Contract: OperatorRegistry](016-contract-interactions.md#contract-operatorregistry). It uses no `IVotes` source.
 
-A lapse counts only after someone settles the operator. `poke(operator)` is permissionless and settles the operator's charges through the current epoch. A lapse that the settlement finds ends the run, and the aggregate drops from the next epoch. An operator with no run settles nothing. A lapsed operator that nobody has poked stays in `total`. That error only raises the quorum, so it never lowers a threshold. The sum is therefore at least the sum of the participating operators' capacity. Each operator's own deposit pays the charge, so no party can raise `total` for free. A party that wants a lapsed operator out of `total` calls `poke` and pays only the gas. `poke(address[])` settles a batch in one call. Nodes have no incentive to settle a lapsed peer, and no node-side keeper does it. The foundation, or anyone, pokes lapsed operators in a batch.
-
-### Sensitive proposals
-
-A proposal is sensitive when it changes the fee recipient or who may act on the protocol ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)). The classification rules are:
-
-- A call to the Timelock.
-- A call to `DecdnGovernor`. This includes `setVoteCapBps`, because a lower cap lowers every capped vote but not the quorum ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)).
-- A call to `setFeeRecipient`.
-- A call to `grantRole`, `revokeRole` or `renounceRole`, with no exemption for any role.
-
-A regional-body call on `ContentBlacklist` is a `FOUNDATION_ROLE` call. It is not in this list.
-
-### Contracts and surface
-
-The full Solidity surface is documented in [ADR 016 § Contract: OperatorRegistry](016-contract-interactions.md#contract-operatorregistry) and [ADR 016 § Contract Inventory](016-contract-interactions.md#contract-inventory).
-
-**`OperatorRegistry` reads the Governor uses:**
-
-- `function declaredMbpsAtEpoch(address op, uint64 epoch) external view returns (uint256);`
-- `function totalDeclaredMbpsAtEpoch(uint64 epoch) external view returns (uint256);`
-- `function isParticipating(address op, uint64 epoch) external view returns (bool);`
-- `function participatingSince(address op) external view returns (uint64);`
-- `function poke(address operator) external;`
-- `function poke(address[] calldata operators) external;`
-
-**`DecdnGovernor._getVotes`** (pseudocode):
-
-```solidity
-function _getVotes(address op, uint256 timepoint, bytes memory) override returns (uint256) {
-    uint64 cur = uint64(timepoint / EPOCH_LENGTH);
-    if (cur == 0) return 0;                       // no elapsed epoch yet
-    uint64 e = cur - 1;
-    if (!operatorRegistry.isParticipating(op, e)) return 0;
-    uint256 own    = operatorRegistry.declaredMbpsAtEpoch(op, e) * 1e6;
-    uint256 total  = operatorRegistry.totalDeclaredMbpsAtEpoch(e) * 1e6;
-    uint256 others = total > own ? total - own : 0;
-    uint256 cap    = (others * voteCapBps) / (10_000 - voteCapBps);
-    uint256 capped = own < cap ? own : cap;
-    uint256 start  = operatorRegistry.participatingSince(op) * EPOCH_LENGTH; // 0 ⇒ ramp 0
-    uint256 ramp   = ageRampScaled(start, timepoint, ageRampMonths);
-    return (capped * ramp) / 1e18;
-}
-```
-
-`quorum(t)` and `proposalThreshold(t)` return 0 before the first epoch elapses.
-
-`IVotes`/IERC-5805 is not used. Voting weight comes from the registry's capacity history, not from per-account checkpoint structures, so `GovernorVotes` and `GovernorVotesQuorumFraction` are unused. `DecdnGovernor` takes the registry and the Timelock as constructor inputs and reads no other contract for weight.
-
-`FeeRouter` is only the fee-recipient router ([ADR 016 § Contract: FeeRouter](016-contract-interactions.md#contract-feerouter)). It carries no weight state.
+A cut to `voteCapBps` is a sensitive proposal, because a lower cap lowers every capped vote but not the quorum ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)).
 
 ### Governable parameters with safety bounds
 
-| Parameter           | Default | Min | Max  | Rationale |
-| ------------------- | ------: | --: | ---: | --------- |
-| `voteCapBps`        |   1000  | 100 | 1000 | Launches at the 10% ceiling and is decrease-only. Governance can lower it toward the 1% floor but never raise it, so the cap only ever decentralizes vote weight. A higher launch value keeps quorum reachable while the operator set is thin. The cap applies against the network capacity total |
-| `age_ramp_months`   |      6  |   1 |   24 | Carry forward from [ADR 009](009-governance.md#governable-parameters-with-safety-bounds) and [ADR 026 § Governable parameters](026-tokenomics.md#governable-parameters-with-safety-bounds) |
-
-The capacity burn parameters `k` and `minDeclaredMbps` set the price of weight ([ADR 042 § Parameters](042-participation-and-capacity-burn.md#parameters)).
+`voteCapBps` (launch 1000, bounds [100, 1000]) and `age_ramp_months` (launch 6, bounds [1, 24]) are the weight parameters ([ADR 016 § Tunable Economics](016-contract-interactions.md#tunable-economics)). `voteCapBps` is decrease-only, so the cap only ever decentralizes vote weight, and launching at the 10% ceiling keeps quorum reachable while the operator set is thin. [ADR 009 § Governable Parameters with Safety Bounds](009-governance.md#governable-parameters-with-safety-bounds) gives the rationale for each bound. The capacity burn parameters `k` and `minDeclaredMbps` set the price of weight ([ADR 042 § Parameters](042-participation-and-capacity-burn.md#parameters)).
 
 ## Threat Model
 
@@ -177,7 +119,7 @@ The share cap (`voteCapBps`, launch 10%) is the concentration defense. The cap l
 - **Weight comes from a fact the chain checks.** The registry records capacity and participation, so no off-chain claim enters a vote.
 - **The sweep path moves only USDC.** `FeeRouter` and `CctpSweepReceiver` move USDC to the fee recipient and carry no weight data.
 - **Weight is stable.** A declaration changes weight from the next epoch. A traffic week changes nothing. Governance proposers can rely on a slow-moving voting set.
-- **Small contract surface.** One aggregate, one `poke`, and one weight read replace the byte counters and their parameters.
+- **Small contract surface.** One aggregate, one `poke`, and one weight read.
 
 ### Negative
 
@@ -193,9 +135,9 @@ The share cap (`voteCapBps`, launch 10%) is the concentration defense. The cap l
 
 ## Cross-ADR Impact
 
-- **[ADR 009: Governance Model](009-governance.md#adr-009-governance-model):** Production governance sources voting weight from this ADR's formula. Sensitive proposals follow the classification above.
+- **[ADR 009: Governance Model](009-governance.md#adr-009-governance-model):** Production governance sources voting weight from this ADR's formula. It classifies sensitive proposals ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)).
 - **[ADR 016: Smart Contract Interaction Model](016-contract-interactions.md#adr-016-smart-contract-interaction-model):** The `DecdnGovernor` row reads `OperatorRegistry` for vote weight. The `FeeRouter` section carries only the fee-recipient router.
-- **[ADR 026: Tokenomics](026-tokenomics.md#adr-026-tokenomics):** The Governance section states the `vote_weight` formula and points its `Voting source` row at this ADR.
+- **[ADR 026: Tokenomics](026-tokenomics.md#adr-026-tokenomics):** The Governance section states operator-only voting and links here for the formula.
 - **[ADR 042: Participation and the Capacity Burn](042-participation-and-capacity-burn.md#adr-042-participation-and-the-capacity-burn):** Supplies participation per epoch, `declaredMbpsAtEpoch`, `totalDeclaredMbpsAtEpoch`, `poke` and `participatingSince`.
 
 ## References

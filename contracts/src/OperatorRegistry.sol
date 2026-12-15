@@ -161,7 +161,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     Checkpoints.Trace208 internal _totalMbpsHistory;
 
     // -----------------------------------------------------------------
-    // Storage: node registry (ADR 003 § Node Registry, ADR 019)
+    // Storage: node registry (ADR 016 § Node registry, ADR 019)
     // -----------------------------------------------------------------
 
     struct NodeInfo {
@@ -219,7 +219,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     event NodeDeregistered(bytes32 indexed nodeId);
     /// @notice `from` moved its registration, deposit and declaration to `to`.
     event Migrated(address indexed from, address indexed to);
-    // ADR 030: region self-attestation.
+    // Region self-attestation (ADR 001 § Node Region Metadata).
     event RegionUpdated(bytes32 indexed nodeId, string oldRegion, string newRegion);
     /// @notice The operator's declared capacity changed. The paid capacity
     ///         follows from the next epoch (`EffectiveMbpsUpdated`).
@@ -408,7 +408,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     }
 
     // -----------------------------------------------------------------
-    // Region self-attestation (ADR 030)
+    // Region self-attestation (ADR 001 § Node Region Metadata)
     // -----------------------------------------------------------------
 
     /// @notice Update the caller's self-attested region.
@@ -424,7 +424,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     }
 
     // -----------------------------------------------------------------
-    // Node registry (ADR 003 § Node Registry)
+    // Node registry (ADR 016 § Node registry)
     // -----------------------------------------------------------------
 
     /// @notice Register the caller's node. Needs no deposit: an origin

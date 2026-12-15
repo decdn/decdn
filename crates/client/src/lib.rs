@@ -260,7 +260,7 @@ pub mod ranged_store;
 /// The per-MiB rate a lane pays its node at most in one fetch.
 mod rate_ceiling;
 /// The `APP_ERR_RATE_LIMITED` (`0x10`) transport shed, typed for the pull
-/// orchestrator (ADR 013 §Application Error Codes).
+/// orchestrator (ADR 005 § Application error codes).
 pub(crate) mod rate_limited;
 /// The funding recovery step at the exhausted candidate set (ADR 003 § Funding
 /// recovery): the per-fetch [`recovery::RecoveryGate`] and its progress rule.
@@ -4545,11 +4545,12 @@ fn verify_response(
     byte_offset: u64,
     byte_len: u64,
 ) -> anyhow::Result<(Option<ProvenSize>, Address)> {
-    // Rate upper bound + operator_sig length checks on the frozen base...
+    // Rate upper bound + operator_sig length checks on the signed base...
     resp.validate()
         .map_err(|e| anyhow::anyhow!("invalid stream response: {e}"))?;
     // ...and the ok/error agreement, which spans the signed base and the unsigned
-    // extension, so neither validator can see it alone (ADR 013 §Tier 1).
+    // extension, so neither validator can see it alone (ADR 005 § Signed and
+    // unsigned fields).
     ext.validate(resp.body.ok)
         .map_err(|e| anyhow::anyhow!("invalid stream response: {e}"))?;
     // Echoed-field correlation (ADR 005).
@@ -4604,8 +4605,8 @@ async fn write_message(send: &mut SendStream, msg: &ClientMessage) -> anyhow::Re
     let payload = encode_message(msg)
         .map_err(|e| anyhow::anyhow!("encode failed: {e}").context(LocalPullFault))?;
     // A mid-stream voucher write, past the open handshake: `APP_ERR_RATE_LIMITED`
-    // (`0x10`) is only ever sent before any application stream exists (ADR 013
-    // §Application Error Codes), so it cannot reach this site. Keep the plain text
+    // (`0x10`) is only ever sent before any application stream exists (ADR 005
+    // § Application error codes), so it cannot reach this site. Keep the plain text
     // rather than route through `transport_error` — typing a shed here would trust
     // that invariant instead of scoping the recovery to the open-stage sites.
     write_frame(send, &payload)
@@ -4614,7 +4615,7 @@ async fn write_message(send: &mut SendStream, msg: &ClientMessage) -> anyhow::Re
 }
 
 /// Read the open-stage `StreamResponse` together with its trailing
-/// [`StreamResponseExt`] (ADR 013 §Tier 1, two-phase).
+/// [`StreamResponseExt`] (ADR 005 § Wire framing).
 ///
 /// Separate from [`read_client_message`] because only this message carries an
 /// extension: every mid-stream variant is a single postcard value, and widening
@@ -4645,7 +4646,7 @@ async fn read_client_message<R: tokio::io::AsyncRead + Unpin>(
     // A mid-stream read, past the open handshake. `0x10` reaches only the
     // open-stage sites (`connect` / `open_bi` / the initial request write and
     // [`read_stream_response`]), never here — the limiters shed before any stream
-    // exists (ADR 013 §Application Error Codes). Plain text, not `transport_error`.
+    // exists (ADR 005 § Application error codes). Plain text, not `transport_error`.
     // Capped at one full `ChunkData` interval, the largest message after the open.
     let frame = read_frame(recv, decdn_protocol::MAX_CHUNK_FRAME)
         .await

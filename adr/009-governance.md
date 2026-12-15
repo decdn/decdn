@@ -9,68 +9,53 @@
 1. `OperatorRegistry` holds each operator's TOKEN deposit, burns `d × k × totalSupply` from it each epoch, and exposes `participatingSince(operator)` as the source of the `age_ramp` tenure factor ([ADR 042](042-participation-and-capacity-burn.md#adr-042-participation-and-the-capacity-burn)).
 2. The governance-chain `FeeRouter` receives sweeps from payment-chain pools and pays each swept service fee to the fee recipient. It holds no weight state. Voting weight comes from `OperatorRegistry` capacity data ([ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight)).
 
-Governance is a separate concern: how protocol parameters change, who can change them, and which safety mechanisms exist. The governance contracts (`DecdnGovernor`, `TimelockController`) ship in the day-one single-audit-pass surface ([ADR 016 § Contract Inventory](016-contract-interactions.md#contract-inventory)). What differs by phase is the governance process, not the contract surface. In the PoC, a single admin key changes parameters. At launch, a bootstrap multisig schedules changes while the operator set is too thin for operator-weighted DAO voting to be safe. When the bootstrap multisig judges the operator set broad enough, it executes a one-shot transition to operator-weighted DAO governance.
+Governance is a separate concern: how protocol parameters change, who can change them, and which safety mechanisms exist. The governance contracts (`DecdnGovernor`, `TimelockController`) ship in the day-one single-audit-pass surface ([ADR 016 § Contract Inventory](016-contract-interactions.md#contract-inventory)). What differs by phase is the governance process, not the contract surface. At launch, a bootstrap multisig schedules changes while the operator set is too thin for operator-weighted DAO voting to be safe. When the bootstrap multisig judges the operator set broad enough, it executes a one-shot transition to operator-weighted DAO governance.
 
 This ADR covers:
 
-1. The PoC governance model (admin key)
-2. The bootstrap-multisig phase (first 6–12 months post-launch, until the operator set is large enough)
-3. The production governance model (OpenZeppelin Governor with capacity weight)
-4. Sensitive proposals and the canceller multisig
-5. Governable parameters and their hardcoded safety bounds
-6. Emergency multisig design
+1. The bootstrap-multisig phase
+2. The production governance model (OpenZeppelin Governor with capacity weight)
+3. Sensitive proposals and the canceller multisig
+4. The rationale for the safety bounds on governable parameters
+5. The foundation and the emergency multisig
 
 ## Decision
 
-### PoC: Admin Key
-
-A single deployer address (EOA or multisig) has admin rights on all contracts. It can update any parameter. There is no voting and no timelock.
-
 ### Bootstrap-multisig phase
 
-Post-launch, the voting set is narrow (likely <50 participating operators in the first 6–12 months). Capacity-weighted DAO voting at that size risks a hostile takeover through a cheap operator fleet. The multisig takes the PoC admin key's place in this phase and operates the protocol within the safety bounds in [§ Governable Parameters with Safety Bounds](#governable-parameters-with-safety-bounds).
+Post-launch, the voting set is narrow (likely <50 participating operators in the first 6–12 months). Capacity-weighted DAO voting at that size risks a hostile takeover through a cheap operator fleet. The bootstrap multisig operates the protocol in this phase, within the safety bounds in [ADR 016 § Tunable Economics](016-contract-interactions.md#tunable-economics).
 
 **Composition.** 5-of-9 multisig (separate from the [emergency multisig](#emergency-multisig)) with geographically and organizationally diverse signers. Signer set publicly disclosed.
 
-**Capabilities.** All parameter updates within the safety bounds, scheduled through the Timelock with its 48-hour delay: `OperatorRegistry.scaleK` and `setMinDeclaredMbps`, `FeeRouter.setFeeRecipient`, the `DecdnGovernor` setters, and the other setters in [§ Governable Parameters with Safety Bounds](#governable-parameters-with-safety-bounds).
+**Capabilities.** All parameter updates within the safety bounds, scheduled through the Timelock with its 48-hour delay.
 
-**Mechanism.** The multisig never holds `GOVERNANCE_ROLE` on the role-gated contracts. The `TimelockController` holds it from deployment onward, in this phase and in production alike. This puts the Timelock delay on every parameter change, whoever requested it. The bootstrap phase confines the right to schedule. `DeployProtocol` (run with `BOOTSTRAP_MULTISIG` set) grants the bootstrap multisig the Timelock's `PROPOSER_ROLE` and `CANCELLER_ROLE`, and grants `DecdnGovernor` neither. No operator vote can reach execution while the voting set is too thin to be safe. `DecdnGovernor.propose` reverts `GovernorNotProposer` until the Governor holds the Timelock's `PROPOSER_ROLE`, so no proposal from the thin early electorate waits to execute after the transition. The Governor is deployed and its vote-weight sources are wired at deployment (the `OperatorRegistry` capacity reads and `participatingSince`, [ADR 036 § Formula](036-capacity-voting-weight.md#formula)). On Ethereum mainnet the deploy reverts `BootstrapMultisigRequired` without `BOOTSTRAP_MULTISIG`, because the Governor would otherwise be proposer at genesis while its proposal threshold and quorum are zero. On a testnet, a deploy without `BOOTSTRAP_MULTISIG` skips the phase and seats the Governor as proposer at genesis.
+**Mechanism.** The multisig never holds `GOVERNANCE_ROLE`. The `TimelockController` holds it from deployment onward, so the Timelock delay applies to every parameter change, whoever requested it. The bootstrap phase confines the right to schedule: the bootstrap multisig holds the Timelock's `PROPOSER_ROLE` and `CANCELLER_ROLE`, and `DecdnGovernor` holds neither. `DecdnGovernor.propose` reverts until the Governor holds `PROPOSER_ROLE`, so no proposal from the thin early electorate waits to execute after the transition. The Governor's vote-weight sources are wired at deployment. On Ethereum mainnet the deploy requires a bootstrap multisig, because the Governor would otherwise propose at genesis while its proposal threshold and quorum are zero. A testnet deploy may skip the phase.
 
-**Transition.** The bootstrap-multisig phase ends when the bootstrap multisig schedules a single Timelock batch. It is a manual decision. The multisig takes it when it judges the operator set broad and diverse enough for operator-weighted DAO voting. It publishes the evidence it weighs, for example how many independent operators have participated for several months and how much traffic they carry. No threshold on operator count or declared capacity triggers it, because anyone can declare capacity to cross such a threshold and leave after the handover. There is no bespoke contract: the batch targets the `TimelockController` itself, which administers its own roles. `contracts/script/TransitionToGovernor.s.sol` prints the exact `scheduleBatch` / `executeBatch` calldata and refuses to emit a batch against a chain that is not mid-bootstrap. The batch has five legs, in this order:
+**Transition.** The phase ends when the bootstrap multisig schedules one Timelock batch. It is a manual decision. The multisig takes it when it judges the operator set broad and diverse enough, and it publishes the evidence it weighs, for example how many independent operators have participated for several months and how much traffic they carry. No threshold on operator count or declared capacity triggers it, because anyone can declare capacity to cross such a threshold and leave after the handover. The batch targets the `TimelockController` itself, which administers its own roles. It has five legs, in this order:
 
 1. Grant `PROPOSER_ROLE` to `DecdnGovernor`.
 2. Grant `CANCELLER_ROLE` to `DecdnGovernor`.
 3. Revoke `PROPOSER_ROLE` from the bootstrap multisig.
 4. Revoke `CANCELLER_ROLE` from the bootstrap multisig.
-5. Grant `CANCELLER_ROLE` to the canceller multisig ([§ Canceller](#canceller)).
+5. Grant `CANCELLER_ROLE` to the canceller multisig ([§ Canceller](#canceller)), which must hold code.
 
-The script takes the canceller multisig as `CANCELLER_MULTISIG` and refuses an address that holds no code. The canceller grant comes last, so it holds also when the canceller multisig is the bootstrap multisig. `executeBatch` runs all five legs in one transaction. No standing party can reverse the transition. Executing the batch strips the bootstrap multisig's `PROPOSER_ROLE`, so it can no longer schedule anything, including a proposal that restores itself. Only the DAO could re-grant the role, by its own vote, and that vote is a sensitive proposal.
+The canceller grant comes last, so it holds also when the canceller multisig is the bootstrap multisig. `executeBatch` runs all five legs in one transaction. No standing party can reverse the transition: the bootstrap multisig loses `PROPOSER_ROLE`, so it can no longer schedule anything, including its own reinstatement. Only the DAO could re-grant the role, through a sensitive proposal.
 
-**Duration.** About 6–12 months expected. The multisig executes the transition when it judges the operator set ready, not on a fixed calendar.
+**Duration.** About 6–12 months expected, not a fixed calendar.
 
 ### Production: Operator-Weighted DAO Governance
 
-Governance runs on OpenZeppelin `Governor` on the governance chain (Ethereum L1, [ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers)). It sources voting weight from `OperatorRegistry` capacity and participation data ([ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight)):
+Governance runs on OpenZeppelin `Governor` on the governance chain (Ethereum L1, [ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers)). Voting weight is the declared capacity an operator pays the burn for, capped per operator and ramped by tenure ([ADR 036 § Formula](036-capacity-voting-weight.md#formula)). The voting delay, period, threshold, quorum, Timelock delay and per-operator cap are listed in [ADR 016 § Tunable Economics](016-contract-interactions.md#tunable-economics). Voting power is delegable by EIP-712 signature (Governor Bravo pattern); the deposit is not.
 
-| Parameter | Value |
-| --- | --- |
-| Voting source | `OperatorRegistry.declaredMbpsAtEpoch(operator, e)` for the last fully elapsed epoch `e`, counted only if `isParticipating(operator, e)`, per-operator-capped, multiplied by `age_ramp` from `OperatorRegistry.participatingSince(operator)`. Full formula in [ADR 036 § Formula](036-capacity-voting-weight.md#formula) |
-| Voting weight | `min(declared capacity, share cap) × age_ramp(op)`: zero at registration; ramps with tenure. The capacity burn is the price of weight |
-| Voting delay | 1 day between proposal creation and the vote snapshot |
-| Proposal threshold | 0.1% of the network capacity total at the proposal snapshot |
-| Voting period | 7 days |
-| Quorum | 4% of the network capacity total at the proposal snapshot, in votes for and abstain. A sensitive proposal needs 20% in votes for ([§ Sensitive proposals](#sensitive-proposals)) |
-| Timelock | 48 hours between vote passing and execution; 7 days for a sensitive proposal |
-| Per-operator voting cap | 10% of the network capacity total (applied against the other operators' capacity); launches at the 10% ceiling and only ever decreases |
-| Vote delegation | EIP-712 signed delegation (Governor Bravo pattern): voting power is delegable; the deposit is not |
+The clock is timestamp-based to align with the epoch-keyed capacity history in `OperatorRegistry`. The Governor computes weight from `OperatorRegistry` directly, not through an `IVotes` surface.
 
-The clock is timestamp-based (ERC-6372 `mode=timestamp`) to align with `OperatorRegistry`'s epoch-keyed capacity history (epoch length immutable, 1 week, [ADR 042 § Epochs](042-participation-and-capacity-burn.md#epochs)). The Governor computes voting weight from `OperatorRegistry`'s `declaredMbpsAtEpoch`, `totalDeclaredMbpsAtEpoch`, `isParticipating` and `participatingSince` directly, not through an `IVotes`/IERC-5805 surface. It supplies the vote source, quorum and per-operator cap as thin overrides, not through OZ's `GovernorVotes` / `GovernorVotesQuorumFraction` modules.
+**Timelock plumbing.** `DecdnGovernor` takes the Timelock in its constructor as an immutable and schedules every proposal as one Timelock batch. A queued proposal follows its Timelock operation: pending reads `Queued`, done reads `Executed`, and a cancellation in the Timelock reads `Canceled`. The Governor has no timelock setter, and `relay` is disabled, so a proposal acts only through the Timelock.
 
-**Timelock plumbing.** `DecdnGovernor` takes the Timelock in its constructor as an immutable. Every proposal needs queuing, and the Governor schedules it as one Timelock batch. A queued proposal follows its Timelock operation: pending reads `Queued`, done reads `Executed`, and a cancellation in the Timelock reads `Canceled`. The Governor has no timelock setter. `relay` reverts `RelayDisabled`, so a proposal acts only through the Timelock.
+**Quorum and threshold are calibrated against the network capacity total**, `OperatorRegistry.totalDeclaredMbpsAtEpoch`, not against TOKEN supply or the capped-and-ramped weighted total. The unramped total is a tractable upper bound for the weighted sum, which would cost O(operators) to compute, so quorum and threshold are mildly conservative. A lapsed operator that nobody has poked stays in the total, which only raises the quorum ([ADR 036 § The network capacity total](036-capacity-voting-weight.md#the-network-capacity-total)).
 
-Quorum and proposal threshold are calibrated against `OperatorRegistry.totalDeclaredMbpsAtEpoch(endEpoch)`: the network sum of the capacity operators pay for in the last fully elapsed epoch. They are not calibrated against TOKEN supply or against the per-operator-capped weighted total. The unramped total is a tractable upper bound for the capped-and-ramped sum, which would cost O(operators) to compute. The resulting quorum and threshold are mildly conservative. A lapsed operator that nobody has poked stays in the total, which only raises the quorum ([ADR 036 § The network capacity total](036-capacity-voting-weight.md#the-network-capacity-total)). Voting weight tracks the capacity operators pay the burn for, not passive holdings.
+**Timing.** The 7-day voting period balances responsiveness with participation. With the 1-day delay and the 48-hour Timelock, the total governance delay is about 10 days, longer than the OpenZeppelin defaults, to fit operator-class participation cadence. A sensitive proposal takes at least about 15 days.
 
-**Non-operator TOKEN holders carry zero voting weight.** Traders, passive holders, vesting recipients (Core Contributors, Advisors, Seed, Private, Treasury, Public Sale, Airdrop / Testnet, Marketing), and any holder that does not participate as an operator have no vote. Per [ADR 026 § Governance](026-tokenomics.md#governance), passive holding earns nothing: neither revenue nor governance privilege.
+**Non-operator TOKEN holders carry zero voting weight.** Traders, passive holders, vesting recipients and any holder that does not participate as an operator have no vote. Passive holding earns neither revenue nor governance privilege ([ADR 026 § Governance](026-tokenomics.md#governance)).
 
 #### Non-operator holder protection
 
@@ -78,11 +63,7 @@ The operator guarantee is contract-level. Each `PaymentPool` fixes `operatorBps`
 
 #### Investor disposition
 
-The entity design already excludes investors and other non-operator holders from DAO voting by structure. DAO governance is permissionless and no-KYC, with investor influence routed to the Labs (C-Corp) equity layer (Series A+ board seats, standard preferred-stock protective provisions, indirect TOKEN exposure through Labs' allocation).
-
-DAO voting is restricted to operators. Term-sheet language for Private Investors should not promise a passive-governance path, because that was never a designed-in investor right.
-
-Any TOKEN holder that also operates a node votes like any other operator. This path is open to investors, team, treasury and seed equally.
+Investors vote only as operators. The disposition is canonical in [ADR 026 § Governance](026-tokenomics.md#governance).
 
 ### Sensitive proposals
 
@@ -93,15 +74,15 @@ A proposal is sensitive when it changes who is paid the service fee or who may a
 - calls `setFeeRecipient(address)` on any target;
 - calls `grantRole`, `revokeRole` or `renounceRole` on any target, for every role.
 
-A regional-body call on `ContentBlacklist` is a `FOUNDATION_ROLE` call. It is not in this list. A cut to the vote cap is sensitive. A lower cap lowers every capped vote, but the quorum stays a share of the network capacity. At the 1% floor, ten equal operators that all vote for cast about 9% of that capacity, short of the 20% sensitive quorum. A cut can therefore stop all sensitive proposals, and the cap never rises again. Only voters who can pass a sensitive proposal can make the cut. All other parameter changes, `scaleK` and `setMinDeclaredMbps` included, are ordinary.
+A regional-body call on `ContentBlacklist` is a `FOUNDATION_ROLE` call, not in this list. A cut to the vote cap is sensitive, because it targets the Governor. A lower cap lowers every capped vote, but the quorum stays a share of the network capacity. At the 1% floor, ten equal operators that all vote for cast about 9% of that capacity, short of the 20% sensitive quorum. A cut can therefore stop all sensitive proposals, and the cap never rises again, so only voters who can pass a sensitive proposal can make the cut. All other parameter changes, `scaleK` and `setMinDeclaredMbps` included, are ordinary.
 
 A sensitive proposal passes only when:
 
 - **Majority.** `for ≥ 2/3 × (for + against + abstain)`, and `for > 0`.
-- **Quorum.** Votes for reach 20% of the network capacity total at the snapshot (`totalDeclaredMbpsAtEpoch`), five times the ordinary 4% base.
-- **Delay.** The Governor schedules it with a Timelock delay of `max(minDelay, 7 days)` (`SENSITIVE_DELAY`).
+- **Quorum.** Votes for reach 20% of the network capacity total at the snapshot, five times the ordinary 4% base.
+- **Delay.** The Governor schedules it with a Timelock delay of `max(minDelay, 7 days)`.
 
-The Timelock and the Governor are the levers that could bypass every other rule, so a change to either is sensitive. `relay` is disabled and the Governor has no timelock setter, so no ordinary proposal reaches the Timelock through the Governor. Until a fee-recipient change passes, every `FeeRouter` deposit pays the current recipient.
+The Timelock and the Governor are the levers that could bypass every other rule, so a change to either is sensitive. Until a fee-recipient change passes, every `FeeRouter` deposit pays the current recipient.
 
 ### Canceller
 
@@ -132,52 +113,22 @@ The one capability retained on-chain in perpetuity is the **narrow unlawful-cont
 
 ### Governable Parameters with Safety Bounds
 
-All economic parameters across the protocol are governable within hardcoded safety bounds. Safety bounds are immutable: even a governance attack cannot set parameters outside these ranges.
-
-#### Fee recipient (per [ADR 026 § Fee split](026-tokenomics.md#fee-split))
-
-| Parameter | Contract | Rule |
-| --- | --- | --- |
-| `feeRecipient` | `FeeRouter` | Never zero. Never the Timelock. `setFeeRecipient` is a sensitive proposal |
-| `operatorBps` | each `PaymentPool` | Immutable per pool; 9000 in the reference deployment |
-
-#### Burn and governance parameters (per [ADR 042 § Parameters](042-participation-and-capacity-burn.md#parameters))
-
-| Parameter | Default | Min | Max |
-| --- | ---: | ---: | ---: |
-| `k` (burn share per Mbps per epoch, `scaleK`) | `LAUNCH_K` | above 0; 50% of `k` at epoch start, per epoch | 120% of `k` at epoch start, per epoch |
-| `minDeclaredMbps` | 100 | 100 | 1000 |
-| `age_ramp_months` | 6 | 1 | 24 |
-| Per-operator voting cap | 10% | 1% | 10% |
-
-`k` has no fixed range. `scaleK(bps, epoch)` must name the current epoch, and the result must stay within 50% to 120% of `k` at the start of that epoch ([ADR 042 § k](042-participation-and-capacity-burn.md#k)). A raise of `minDeclaredMbps` reaches only operators that join after it ([ADR 042 § The floor](042-participation-and-capacity-burn.md#the-floor)). The per-operator voting cap launches at its 10% ceiling and is decrease-only within `[1%, 10%]`; it is the primary concentration defense per [ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight). The vote parameters are pinned in [ADR 036 § Governable parameters with safety bounds](036-capacity-voting-weight.md#governable-parameters-with-safety-bounds).
+All economic parameters are governable within hardcoded safety bounds. The bounds are immutable: even a governance attack cannot set a parameter outside its range. [ADR 016 § Tunable Economics](016-contract-interactions.md#tunable-economics) lists every parameter, its launch value and its bounds. [ADR 042 § Parameters](042-participation-and-capacity-burn.md#parameters) covers the burn.
 
 #### Other protocol parameters
 
-| Parameter | Contract | Rule |
-| --- | --- | --- |
-| Max multiaddr size | OperatorRegistry | Constant, 1024 bytes |
-| Max origins per namespace | OriginAssignment | Constant, 10. It bounds the `getOrigins` copy that nodes read with `eth_call` |
+The multiaddr size and the per-namespace origin count are contract constants, not parameters ([ADR 016 § Tunable Economics](016-contract-interactions.md#tunable-economics)). `PaymentPool` has no governance parameters: its dispute window and operator share are immutables of each deployment. There is no settlement-time fee skim or discount-stake mechanic. The only TOKEN-side requirement on operators is the deposit ([ADR 042 § The deposit](042-participation-and-capacity-burn.md#the-deposit)).
 
-No contract caps the namespaces of a publisher, and none rate-limits `updateMultiaddrs`.
-
-`PaymentPool` has no governance parameters. Its dispute window and operator share are immutables fixed per deployment (the payment-chain admission rule is in [ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers)). There is no settlement-time fee skim or discount-stake mechanic on the payment contract. The only TOKEN-side requirement on operators is the deposit ([ADR 042 § The deposit](042-participation-and-capacity-burn.md#the-deposit)).
-
-The 7-day voting period balances responsiveness with participation. Combined with the 1-day voting delay and the 48-hour timelock, the total governance delay is ~10 days minimum, longer than the standard OpenZeppelin Governor defaults, reflecting operator-class participation cadence. A sensitive proposal takes at least ~15 days.
-
-The burn parameters are defined in [ADR 042](042-participation-and-capacity-burn.md#adr-042-participation-and-the-capacity-burn); the fee recipient in [ADR 026 § Fee split](026-tokenomics.md#fee-split). Payment pool mechanics are defined in [ADR 003](003-payments.md#adr-003-payment-model). This ADR defines the governance mechanism that controls them.
-
-**No protocol treasury.** No protocol contract holds the service fee: `FeeRouter` pays it to the fee recipient in the call it arrives. Governance therefore has no treasury to spend. The fee recipient is never the Timelock. Every proposal executes through the Timelock. A call that moves USDC out of the Timelock targets the USDC contract, so it is an ordinary proposal. The deploy refuses the Timelock as the fee recipient (`FeeRecipientIsTimelock`). `setFeeRecipient` refuses its caller, which is the Timelock (`RecipientIsGovernance`). The emergency multisig has no fund-movement authority ([§ Emergency Multisig](#emergency-multisig)).
+**No protocol treasury.** No protocol contract holds the service fee: `FeeRouter` pays it to the fee recipient in the call it arrives. Governance therefore has no treasury to spend. The fee recipient is never the Timelock: the deploy refuses it, and `setFeeRecipient` refuses its caller. Every proposal executes through the Timelock, so a call that moves USDC out of the Timelock targets the USDC contract and is an ordinary proposal. The emergency multisig has no fund-movement authority ([§ Emergency Multisig](#emergency-multisig)).
 
 **Safety bound rationale:**
 
-- **Grace window per payment chain:** The `disputeWindow` of each pool is an immutable set per deployment. It must stay above that chain's censorship window so censorship cannot burn the whole window. A window that is too long locks owner funds for an unacceptably long period. See [ADR 003](003-payments.md#adr-003-payment-model).
-- **Max origins per namespace 1–50:** Upper bound prevents storage-cost griefing and unbounded gas in `getOrigins` view calls.
-- **Max namespaces per publisher 1–1000:** Anti-squatting limit.
-- **`k` step 50%–120% per epoch, no fixed range:** TOKEN's price can move by orders of magnitude, so a fixed range would block a needed correction. The step limit keeps the seat price smooth. A fall in `k` is fast (tenfold in 4 epochs), because a high seat price hits every operator at once. A rise is slow (tenfold in 13 epochs), so the seat never jumps on operators that planned around it.
-- **`minDeclaredMbps` 100–1000:** The floor sets the least an identity pays. A raise reaches only new runs, so no participating operator's charge changes.
-- **`age_ramp_months` 1–24:** The age ramp defends against "buy your way to instant governance" attacks. 1 month is the operational floor; 24 months is high enough to delay hostile-fleet votes but low enough that legitimate new operators reach full weight in a reasonable time. The ramp counts only continuous participation. A lapse, deregistration or `migrate` ends the run, and the next run restarts the ramp ([ADR 036 § Behaviors that follow from the formula](036-capacity-voting-weight.md#behaviors-that-follow-from-the-formula)).
-- **Per-operator voting cap, decrease-only within 1%–10%:** The cap launches at its 10% ceiling and governance can only lower it, so it only ever decentralizes vote weight. Launching at the ceiling keeps quorum reachable while the operator set is thin. The 1% floor prevents governance from making any single operator's vote vanishingly small. Lowering the cap toward its 1% floor is the first tightening lever if observed concentration warrants per [ADR 036 § Threat Model — Concentration](036-capacity-voting-weight.md#concentration).
+- **Grace window per payment chain.** The `disputeWindow` of each pool is an immutable set per deployment. It must stay above that chain's censorship window, so censorship cannot burn the whole window. A window that is too long locks owner funds for too long ([ADR 003 § L2 sequencer censorship](003-payments.md#l2-sequencer-censorship)).
+- **Max origins per namespace, constant 10.** It prevents storage-cost griefing and bounds the gas of the `getOrigins` copy that nodes read.
+- **`k` step 50%–120% per epoch, no fixed range.** TOKEN's price can move by orders of magnitude, so a fixed range would block a needed correction. The step limit keeps the seat price smooth. A fall in `k` is fast, because a high seat price hits every operator at once. A rise is slow, so the seat never jumps on operators that planned around it ([ADR 042 § k](042-participation-and-capacity-burn.md#k)).
+- **`minDeclaredMbps` 100–1000.** The floor sets the least an identity pays. A raise reaches only new runs, so no participating operator's charge changes.
+- **`age_ramp_months` 1–24.** The age ramp defends against "buy your way to instant governance" attacks. 1 month is the operational floor. 24 months delays hostile-fleet votes, while legitimate new operators still reach full weight in a reasonable time. The ramp counts only continuous participation ([ADR 036 § Behaviors that follow from the formula](036-capacity-voting-weight.md#behaviors-that-follow-from-the-formula)).
+- **Per-operator voting cap, decrease-only within 1%–10%.** The cap launches at its 10% ceiling and governance can only lower it, so it only ever decentralizes vote weight. Launching at the ceiling keeps quorum reachable while the operator set is thin. The 1% floor keeps any single operator's vote from vanishing. Lowering the cap is the first tightening lever if concentration warrants ([ADR 036 § Concentration](036-capacity-voting-weight.md#concentration)).
 
 ### Foundation
 
@@ -190,41 +141,40 @@ The foundation holds the legal and operational levers that no operator vote shou
 - `setCurrentTermsHash` on `OperatorRegistry`.
 - The admin of `EMERGENCY_ROLE` on `OriginAssignment`, the admin of `VETTER_ROLE` on `ManualVettingPolicy`, and the admin of `PAUSER_ROLE` on `OperatorRegistry` and `FeeRouter`.
 
-The foundation cannot set a fee recipient, change a burn or vote parameter, or move funds. `setFeeRecipient` stays with `GOVERNANCE_ROLE`, so the foundation cannot set its own payee. The deployer holds `FOUNDATION_ROLE` during the deploy and revokes it at the handoff. The deploy takes the holder from `FOUNDATION`.
+The foundation cannot set a fee recipient, change a burn or vote parameter, or move funds. `setFeeRecipient` stays with `GOVERNANCE_ROLE`, so the foundation cannot set its own payee. The deployer holds `FOUNDATION_ROLE` only during the deploy.
 
 ### Emergency Multisig
 
-- 3-of-5 multisig with known, trusted signers (separate from the bootstrap-governance multisig and the canceller multisig). On Ethereum the deploy refuses an emergency multisig that is the deployer or holds no code; testnet deploys may seat the deployer. The same multisig is the immutable `pauser` of each payment-chain `PaymentPool`. That pauser blocks only `openPool` and `topUp`.
+This section is the canonical home of the emergency multisig.
+
+- 3-of-5 multisig with known, trusted, geographically and organizationally diverse signers, separate from the bootstrap multisig and the canceller multisig. On Ethereum the deploy refuses an emergency multisig that is the deployer or holds no code. The same multisig is the immutable `pauser` of each payment-chain `PaymentPool`.
 - Capabilities (exhaustive list):
-  1. **Pause contracts:** halt new intake and serving for exploit response and critical bug mitigation. Pause never halts an exit. A paused `OperatorRegistry` still accepts `fund`, `withdraw`, `rejoin` and `deregisterNode`, so no operator lapses or loses its deposit because of a pause ([ADR 042 § Pause](042-participation-and-capacity-burn.md#pause)). A paused `PaymentPool` still accepts `reclaim`, `closePool`, `redeemMany` and `sweep`, so a captured PAUSER cannot trap client deposits.
-  2. **Namespace suspension:** suspend one namespace with `OriginAssignment.suspendNamespace(namespaceId, noticeDigest)` (see [ADR 011 § Namespace suspension](011-content-takedown.md#namespace-suspension)). While the namespace is suspended, its origin seats do not count, so no node accepts its origin attestations. The suspension lapses after 14 days. The multisig can suspend each namespace one time only. Only governance can keep a namespace off the network longer. Governance or the multisig can lift a suspension at any time. A lift does not give the multisig a second suspension of that namespace. Each suspension commits to a notice document through `noticeDigest`. The multisig holds this power through `EMERGENCY_ROLE` on `OriginAssignment`. The foundation administers that role, so it assigns and rotates the holder.
-- Cannot change parameters, withdraw funds, or bypass governance for non-emergency actions
-- Used for exploit response, critical bug mitigation, and time-critical removal of unlawful content when the publisher does not withdraw it
-- Sunset (capability-split): the emergency authority sunsets **by capability**, because some emergency powers discharge time-bound launch risk while others discharge permanent legal duties. The two are decoupled at the contract layer rather than sharing one deadline.
-  - **Exploit-response pause sunsets hard.** `pauseDeadline` is fixed at each contract's own construction time (`block.timestamp + 365 days`) as an immutable value; after the deadline `pause()` reverts with the custom error `PauseExpired`. A pause in force at the deadline also ends: after the deadline `paused()` returns false, so every pause-gated function runs again without an `unpause()` call. The pause is a protocol-wide brake, the most centralization-sensitive emergency power, so it is the capability that expires, for every caller including governance itself: there is no role carve-out on the deadline, so a timelock/governance `pause()` reverts identically once the window closes. Post-sunset exploit response routes through deploying a new contract version with a fresh deadline via the standard timelock + governance upgrade path. Governance cannot modify the immutable deadline, so the sunset cannot be silently extended.
-  - **Unlawful-content removal does not sunset.** Namespace suspension (`suspendNamespace`) discharges a permanent legal duty: the removal of court-ordered, sanctions-driven and other unlawful content. That duty has no expiry and is time-critical, because a removal order can carry a clock that the ~10-day governance cycle cannot meet. The authority is narrow. It suspends one namespace once, for a fixed 14-day term, and nothing else. It has no parameter, fund-movement or governance-veto power, so a permanent grant does not re-centralize protocol control. A wrongful suspension ends through `liftSuspension` (see [ADR 011 § Namespace suspension](011-content-takedown.md#namespace-suspension)). The legal entity that holds this authority and its appeal-override duties are specified in `internal/Legal/entity-structure-design.md` § Pattern A.
-  - **Contract-layer enforcement.** Every pausable protocol contract inherits a shared `SunsettingPausable` base that fixes `pauseDeadline = block.timestamp + 365 days` as an immutable at its own construction and reverts `PauseExpired` from `pause()` once that deadline passes. The base overrides `paused()` to return false once that deadline passes, so a pause in force cannot outlive the sunset. Namespace suspension carries no such deadline. It lives on the non-pausable `OriginAssignment`, so the suspension path and the pause path hold independent lifetimes by construction. The regional notice lists on `ContentBlacklist` are not pausable either, and they are not an emergency power.
-- Signers should be geographically and organizationally diverse
+  1. **Pause contracts.** Halt new intake and serving for exploit response and critical bug mitigation. A pause never halts an exit. A paused `OperatorRegistry` still accepts `fund`, `withdraw`, `rejoin` and `deregisterNode`, so no operator lapses or loses its deposit because of a pause ([ADR 042 § Pause](042-participation-and-capacity-burn.md#pause)). A paused `PaymentPool` blocks only `openPool` and `topUp`, so a captured pauser cannot trap client deposits.
+  2. **Namespace suspension.** Suspend one namespace with `OriginAssignment.suspendNamespace(namespaceId, noticeDigest)` ([ADR 011 § Namespace suspension](011-content-takedown.md#namespace-suspension)). While suspended, its origin seats do not count, so no node accepts its origin attestations. The suspension lapses after 14 days. The multisig can suspend each namespace once. Only governance can keep a namespace off the network longer. Governance or the multisig can lift a suspension at any time, and a lift does not grant a second suspension. Each suspension commits to a notice document through `noticeDigest`. The multisig holds this power through `EMERGENCY_ROLE`, which the foundation administers.
+- It cannot change parameters, move funds, grant roles, hold a role on `ContentBlacklist`, or bypass governance for non-emergency actions.
+- **The emergency authority sunsets by capability.** Some emergency powers discharge time-bound launch risk, and others discharge permanent legal duties, so the contracts give them independent lifetimes.
+  - **The exploit-response pause sunsets hard.** Every pausable contract inherits `SunsettingPausable`, which fixes `pauseDeadline = block.timestamp + 365 days` as an immutable at construction. After the deadline `pause()` reverts `PauseExpired` for every caller, governance included, and `paused()` returns false, so a pause in force ends at the deadline. Governance cannot extend the deadline. Post-sunset exploit response deploys a new contract version through the governance path.
+  - **Unlawful-content removal does not sunset.** Namespace suspension discharges a permanent, time-critical legal duty: a removal order can carry a clock that the ~10-day governance cycle cannot meet. The authority is narrow: one suspension per namespace, for a fixed 14-day term, with no parameter, fund or governance power. It lives on the non-pausable `OriginAssignment`. A wrongful suspension ends through `liftSuspension`. The legal entity that holds this authority and its appeal duties are specified in `internal/Legal/entity-structure-design.md` § Pattern A.
+  - The regional notice lists on `ContentBlacklist` are not pausable, and they are not an emergency power.
 
 ## Consequences
 
 ### Positive
 
 - Hardcoded safety bounds on all governable parameters limit the damage a governance attack can cause.
-- Emergency multisig provides rapid exploit response without giving any party unilateral control over funds or parameters.
+- The emergency multisig gives rapid exploit response without unilateral control over funds or parameters.
 - The governance handoff is irreversible. After it, only operator votes schedule changes. The canceller multisig can stop a queued operation on narrow, published grounds, and cannot propose or execute.
 - Sensitive proposals need a two-thirds majority, a 20% quorum in votes for and a 7-day delay, so a narrow capture cannot quickly change the fee recipient, the roles or the governance machinery.
-- Capability-split sunset: the protocol-wide pause expires, while the only permanent on-chain emergency authority is the narrow unlawful-content-removal power.
-- The bootstrap-multisig phase prevents a hostile takeover during the thin-operator-set launch window without locking the operator set out of governance forever.
-- Operator-only DAO voting structurally enforces the consumed-input regulatory posture; operator revenue is protected at the contract level by the immutable `operatorBps`.
-- PoC can operate with a simple admin key; the governance contracts ship day-one in the single-audit-pass surface ([ADR 016](016-contract-interactions.md#adr-016-smart-contract-interaction-model)).
+- The protocol-wide pause expires. The only permanent on-chain emergency authority is the narrow unlawful-content-removal power.
+- The bootstrap-multisig phase prevents a hostile takeover during the thin-operator-set launch window without locking operators out of governance.
+- Operator-only DAO voting enforces the consumed-input regulatory posture. The immutable `operatorBps` protects operator revenue at the contract level.
 
 ### Negative
 
-- Capacity-weighted governance shifts capture risk from large TOKEN holders to operators that pay the burn for large capacity. Safety bounds limit damage but cannot prevent rent-seeking within allowed parameter ranges. The 10% per-operator voting cap and the age ramp partly mitigate concentration. The cap may need tightening toward the 1% floor during early mainnet per [ADR 036 § Risks](036-capacity-voting-weight.md#risks).
-- Weight is bought with burned TOKEN. A party that pays the burn for capacity holds weight up to the cap per identity, and nothing on the chain checks that the capacity is real. The per-operator cap and `age_ramp` bound how fast influence grows. Per [ADR 036 § Threat Model — Buying weight](036-capacity-voting-weight.md#buying-weight).
-- 1-day voting delay + 7-day voting period + 48-hour timelock means ~10 days minimum to respond to non-emergency issues via governance, and ~15 days for a sensitive proposal.
-- Governance participation typically skews low; 4% quorum (against the network capacity total) may be difficult to reach consistently, and the 20% sensitive quorum harder still.
-- Non-operator TOKEN holders, including investors, team and vesting recipients, have zero DAO vote unless they also operate a node. This narrows the political base of the DAO. See [§ Investor disposition](#investor-disposition).
+- Capacity-weighted governance shifts capture risk from large TOKEN holders to operators that pay the burn for large capacity. Safety bounds cannot prevent rent-seeking within allowed ranges. The per-operator cap and the age ramp partly mitigate concentration, and the cap may need tightening during early mainnet ([ADR 036 § Risks](036-capacity-voting-weight.md#risks)).
+- Weight is bought with burned TOKEN, and nothing on the chain checks that declared capacity is real ([ADR 036 § Buying weight](036-capacity-voting-weight.md#buying-weight)).
+- Non-emergency governance takes about 10 days, and about 15 days for a sensitive proposal.
+- Governance participation typically skews low. The 4% quorum may be hard to reach consistently, and the 20% sensitive quorum harder still.
+- Non-operator TOKEN holders, including investors, team and vesting recipients, have zero DAO vote unless they also operate a node. This narrows the political base of the DAO ([§ Investor disposition](#investor-disposition)).
 - The canceller multisig is a residual off-chain-governed check. Its grounds are bound in the holder's articles, not in the contract, and every cancellation is public.
-- The permanent on-chain unlawful-content-removal power is a residual centralization surface. It is bounded: it suspends one namespace once for a fixed term, moves no funds, and governance or the emergency authority lifts a wrongful suspension ([ADR 011 § Namespace suspension](011-content-takedown.md#namespace-suspension)). Counsel must confirm at deployment that a perpetual narrow compliance capability is distinguishable from managerial control.
+- The permanent unlawful-content-removal power is a residual centralization surface, bounded to one suspension per namespace for a fixed term with no fund movement ([ADR 011 § Namespace suspension](011-content-takedown.md#namespace-suspension)). Counsel must confirm at deployment that a perpetual narrow compliance capability is distinguishable from managerial control.

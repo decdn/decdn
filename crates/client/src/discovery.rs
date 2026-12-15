@@ -112,14 +112,14 @@ pub struct NodeCandidate {
     /// refutes the row. `Address::ZERO` for a pinned node with no row, which
     /// takes the operator its answer names.
     pub operator: Address,
-    /// The node's self-attested region (ADR 030), used for locality-aware
-    /// selection. `None` when the node registered without one, or with a code
-    /// outside [`Region`]'s accepted set.
+    /// The node's self-attested region (ADR 001 § Node Region Metadata), used
+    /// for locality-aware selection. `None` when the node registered without
+    /// one, or with a code outside [`Region`]'s accepted set.
     ///
     /// An unrecognized code parses to `None` and sorts into the "rest" bucket
     /// rather than dropping the candidate: `OperatorRegistry` permits any string up
-    /// to 16 bytes and ADR 030 § Cross-ADR Impact explicitly declines to
-    /// tighten it, so rejecting a node over a purely advisory field would be
+    /// to 16 bytes and the contract checks only its length (ADR 001 § Node
+    /// Region Metadata), so rejecting a node over a purely advisory field would be
     /// stricter than the source of truth and would silently shrink the
     /// fetchable set. Parsing at this boundary is what makes the derived `Eq`
     /// above correct and keeps an unbounded operator-submitted string off the
@@ -717,8 +717,8 @@ pub struct DiscoveredHolder {
     /// assignment, never a commitment. This may be a proper subset of the
     /// blob rather than the whole thing — a **partial holder** is admitted
     /// here exactly like a full one; nothing in this module treats the two
-    /// differently. The requester-side consistency check (ADR 013 §Tier 1,
-    /// `StreamResponseExt::consistent_with`) runs before a `DiscoveredHolder`
+    /// differently. The requester-side consistency check (ADR 005 § Signed and
+    /// unsigned fields, `StreamResponseExt::consistent_with`) runs before a `DiscoveredHolder`
     /// is ever constructed, so a malformed pairing never reaches this field. Empty here only for the empty root, which spans no
     /// block (#2471).
     pub coverage: Coverage,

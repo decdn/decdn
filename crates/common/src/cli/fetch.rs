@@ -92,7 +92,7 @@ pub struct ClientFetchArgs {
 
     /// Client region used to prefer same-region nodes when auto-discovering
     /// (#936). Matched against each node's on-chain self-attested region
-    /// (`OperatorRegistry` `regionHint`, ISO 3166-1 alpha-2 per ADR 030 — e.g. `US`,
+    /// (`OperatorRegistry` `regionHint`, ISO 3166-1 alpha-2 per ADR 001 § Node Region Metadata, e.g. `US`,
     /// `DE`); case and surrounding whitespace are normalized away, so any
     /// spelling of a valid code works. Overrides `identity.region`; when unset
     /// (and no config region), discovery skips the region-first ordering.

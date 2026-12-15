@@ -1150,7 +1150,7 @@ impl ChainFixture {
     }
 
     /// Change an operator's self-attested region via `OperatorRegistry.updateRegion`
-    /// (ADR 030). Sent by the operator itself. Moves the notice list the node
+    /// (ADR 001 § Node Region Metadata). Sent by the operator itself. Moves the notice list the node
     /// follows without any `ContentBlacklist` write.
     pub async fn update_region(
         &self,

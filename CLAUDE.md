@@ -18,7 +18,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for build commands, ADR conventions, pre-
 
 - The next ADR number is 042. Name each file `NNN-topic.md`. Use a 3-digit prefix.
 - List `adr/` and find the highest number before you make a new ADR. Do not trust this note for the current number.
-- Do not use these numbers again: 004, 006, 007, 010, 014, 015, 018, 020, 021, 023, 025, 027, 028, 029, 031, 032, 033, 034, 035. Each one is retired or reclassified.
+- Do not use these numbers again: 004, 006, 007, 010, 013, 014, 015, 018, 020, 021, 023, 025, 027, 028, 029, 030, 031, 032, 033, 034, 035. Each one is retired or reclassified.
 - Delete a retired ADR. Git history keeps it. Do not add the history to this file.
 - Write ADRs in ASD-STE100 Simplified Technical English: short sentences, active voice, present tense, one idea per sentence. Every ADR follows this. Keep new ADRs and edits the same.
 
@@ -99,4 +99,4 @@ The two node binaries share `common` for config schema, identity, and admin wire
 - TOKEN for participation (a per-epoch burn from each operator's deposit, ADR 042), USDC for payments (dual-currency model)
 - Payment is content-agnostic by design — no on-chain content gates. Compliance is enforced by the content blacklist that nodes follow, not by gating delivery on content.
 - "Unnecessary at tens of nodes but earns its keep at scale" is not a valid reason to drop a feature. Drop-cases must hold at all scales.
-- Domain crates (`cache`, `reputation`, etc.) are "leaf" — no mode branching or `#[cfg(feature = "poc")]`. The `node` crate's wiring layer selects backends/implementations. See [adr/appendix-poc-production-seams.md](adr/appendix-poc-production-seams.md) for the full Rust implementation pattern.
+- Domain crates (`cache`, `reputation`, etc.) are "leaf" — no mode branching or `#[cfg(feature = "poc")]`. The `node` crate's wiring layer selects backends/implementations.

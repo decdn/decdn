@@ -3,10 +3,12 @@
 //! pool keeper's are (a registry crate would add a shape of its own for ten
 //! series).
 //!
-//! One unlabeled sibling counter per outcome, as `adr/appendix-observability.md`
-//! § Reason splits prefers: each outcome has its own operator remedy (no
-//! capability that can pay, an upstream fault), so no alert spans the
-//! family. Every series exports
+//! Each series is `decdn_gateway_<field>` of [`Counters`] (`_total` on the
+//! counters; `pulls_active` is a gauge). One unlabeled sibling counter per
+//! outcome, as the reason-split rule of
+//! [Observability](https://github.com/decdn/decdn/blob/main/adr/appendix-observability.md#reason-splits-sibling-counters-not-labels)
+//! prefers: each outcome has its own operator remedy (no capability that can
+//! pay, an upstream fault), so no alert spans the family. Every series exports
 //! from the start, at zero.
 
 use std::fmt::Write as _;
@@ -34,14 +36,18 @@ pub(super) struct Metrics {
 /// series without the `decdn_gateway_` prefix and the `_total` suffix.
 #[derive(Debug, Default, Serialize, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Counters {
-    /// Content bytes handed to responses.
+    /// Content bytes handed to responses. A node counts bao wire bytes in
+    /// `decdn_bytes_served_total`, for every requester: about 0.4% more than
+    /// this counter for one whole-blob pull, the wire bytes of the
+    /// chunk-group-aligned span for a range, and manifest pulls too.
     pub(super) bytes_served: u64,
     /// Requests answered with success or a redirect.
     pub(super) requests_ok: u64,
-    /// Requests for a path, entry or manifest that does not exist.
+    /// Requests answered 404: a path, entry or manifest that does not exist.
     pub(super) requests_not_found: u64,
-    /// Requests refused, a missing token's 401 and a busy gateway's 429 among
-    /// them.
+    /// Requests refused before a pull (an unknown host, a refused browser
+    /// request, a bad URI or method, a range past the end, a missing token's
+    /// 401), and every 429 of a busy gateway.
     pub(super) requests_refused: u64,
     /// Requests answered 402: a loopback gateway holds no capability that
     /// can pay.
@@ -49,11 +55,12 @@ pub(super) struct Counters {
     /// Requests answered 503: a public gateway holds no capability that can
     /// pay.
     pub(super) pull_failures_funding: u64,
-    /// Requests answered 502.
+    /// Requests answered 502: a pull that failed for a reason other than
+    /// funding.
     pub(super) pull_failures_other: u64,
     /// Pulls handed to the worker and not yet ended.
     pub(super) pulls_active: u64,
-    /// Namespace pointers stored.
+    /// Namespace pointers stored through `PUT /_pointer`.
     pub(super) pointer_updates: u64,
     /// Responses read whole out of the cache, with no pull.
     pub(super) cache_hits: u64,

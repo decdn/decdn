@@ -1,7 +1,6 @@
 # ADR 019: Node Onboarding and Bootstrapping Flow
 
-**Date:** 2026-04-08
-**Status:** Draft
+**Status:** Accepted
 
 ## Context
 
@@ -31,9 +30,7 @@ Before any on-chain or protocol activity:
 
 2. **Synchronize clock.** The node MUST run NTP (or equivalent) and MUST verify the local clock offset is within 10 seconds of UTC before proceeding. A correct clock underpins voucher freshness and the request timestamp window: a node refuses a request whose timestamp is more than 30 seconds from its clock ([ADR 005 § Signer binding](005-protocol.md#signer-binding)). A skewed clock produces stale vouchers and refused requests.
 
-3. **Generate iroh identity.** Run the node binary's `keys generate` (or equivalent) subcommand. This produces an **ed25519 key pair** whose public key is the iroh `NodeId`. The private key MUST be stored securely:
-   - **PoC:** encrypted file on disk (passphrase-protected or operator-managed).
-   - **Production:** platform keychain or HSM. See [ADR 012](012-client.md#adr-012-client-architecture-bootstrap-and-trust-model) for key management guidance (the same tiers apply to node keys).
+3. **Generate iroh identity.** Run `decdn key-gen` (or let `decdn setup` do it). This produces an **ed25519 key pair** whose public key is the iroh `NodeId`. The operator MUST store the private key securely.
 
 4. **Prepare Ethereum key.** The operator needs an Ethereum address (`ethAddress`) with sufficient funds:
    - **TOKEN:** enough for the deposit. Each epoch the registry burns `d × k × totalSupply` from it, where `d = max(declaredMbps, floor)` and the floor is at least 100 Mbps ([ADR 042 § The burn](042-participation-and-capacity-burn.md#the-burn), [ADR 042 § The floor](042-participation-and-capacity-burn.md#the-floor)). The deposit must cover at least one epoch at the current rate for the operator to participate. `decdn setup` funds 26 epochs by default. With `k = 10⁻⁹` and a 1,000,000,000 TOKEN supply, a 100 Mbps seat burns 100 TOKEN per epoch. The deposit earns nothing, and the operator withdraws the unburned rest at any time. Operators may qualify for externally funded operator-onboarding programs (see [ADR 026 § Bootstrap mechanism — pre-seed USDC](026-tokenomics.md#bootstrap-mechanism--pre-seed-usdc)).
@@ -41,9 +38,9 @@ Before any on-chain or protocol activity:
    - **Payment-chain gas:** the operator also holds the native gas token on each payment chain where it redeems and sweeps.
    - **Optional USDC:** only required if the operator intends to open outbound payment pools immediately on a payment chain (e.g., to pay origin-backed nodes for cache-miss pulls). Clients open pools that pay the node without any USDC on the node side.
 
-   - **Wallet.** A plain EOA keystore is the documented default, and it is the only wallet that can sign `operator_sig` — a paying client verifies the `StreamResponse` signature off-chain by recovering the signer against the node's registered address, so a Safe-addressed operator cannot complete a paid delivery. A Safe is supported on the cold paths (fund, register, pool open/close, withdraw) because every contract verifies through `SignatureChecker`, but a node cannot serve traffic from a Safe: separating a hot serving key from Safe-custodied funds is unimplemented ([ADR 024 § Unimplemented — Operator Custody While Serving](024-account-abstraction.md#unimplemented--operator-custody-while-serving)). Operators hold the native gas token for gas, the same assumption as the fees above. See [ADR 024](024-account-abstraction.md#adr-024-account-abstraction-and-safe-smart-wallet-support) for the full design and the [Operator Key-Rotation Runbook](appendix-operator-key-rotation.md#appendix-operator-key-rotation-runbook) for the optional EOA → Safe migration and its constraints.
+   - **Wallet.** A plain EOA keystore is the documented default, and it is the only wallet that can sign `operator_sig` — a paying client verifies the `StreamResponse` signature off-chain by recovering the signer against the node's registered address, so a Safe-addressed operator cannot complete a paid delivery. A Safe is supported on the cold paths (fund, register, pool open/close, withdraw) because every contract verifies through `SignatureChecker`, but a node cannot serve traffic from a Safe: separating a hot serving key from Safe-custodied funds is unimplemented ([ADR 024 § Unimplemented — Operator Custody While Serving](024-account-abstraction.md#unimplemented--operator-custody-while-serving)). Operators hold the native gas token for gas, the same assumption as the fees above. See [ADR 024](024-account-abstraction.md#adr-024-account-abstraction-and-safe-smart-wallet-support) for the full design and [ADR 016 § Operator keys and rotation](016-contract-interactions.md#operator-keys-and-rotation) for the optional EOA → Safe migration and its constraints.
 
-5. **Choose region.** Determine the ISO 3166-1 alpha-2 country code best representing the node's physical location. Self-reported, accepted at face value as the production posture ([ADR 001](001-network.md#adr-001-network-topology-and-peer-mesh), [ADR 011](011-content-takedown.md#adr-011-content-takedown-and-origin-assignment), [ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation)). Submitted on-chain as `regionHint`. The node follows the notice list of this region, plus any regions in `[content] regions` ([ADR 011 § Followed regions](011-content-takedown.md#followed-regions)).
+5. **Choose region.** Determine the ISO 3166-1 alpha-2 country code best representing the node's physical location. Self-reported, accepted at face value as the production posture ([ADR 001](001-network.md#adr-001-network-topology-and-peer-mesh), [ADR 011](011-content-takedown.md#adr-011-content-takedown-and-origin-assignment), [ADR 001 § Node Region Metadata](001-network.md#node-region-metadata)). Submitted on-chain as `regionHint`. The node follows the notice list of this region, plus any regions in `[content] regions` ([ADR 011 § Followed regions](011-content-takedown.md#followed-regions)).
 
 6. **Configure origin backend (optional).** If the node will act as an origin-backed
    node (serving specific content from S3/R2/B2/NFS/local disk), configure backend
@@ -96,22 +93,16 @@ Call `OperatorRegistry.registerNode(nodeId, multiaddrs, regionHint, termsHash)` 
 
 This single transaction atomically:
 
-- Requires `termsHash == currentTermsHash` and records `nodeId` as the claim of `msg.sender` ([ADR 003 § NodeId Claims](003-payments.md#nodeid-claims)). The operator's transaction carries `termsHash`, so it records the operator's terms acceptance ([§ Operator Safety Obligations](#operator-safety-obligations)).
+- Requires `termsHash == currentTermsHash` and records `nodeId` as the claim of `msg.sender` ([ADR 003 § OperatorRegistry and NodeId Claims](003-payments.md#operatorregistry-and-nodeid-claims)). The operator's transaction carries `termsHash`, so it records the operator's terms acceptance ([§ Operator Safety Obligations](#operator-safety-obligations)).
 - Records `NodeInfo` and sets `active = true` in the registry. When the NodeId is new to the address, it records the current epoch as the NodeId bind epoch ([ADR 042 § NodeId bind epoch](042-participation-and-capacity-burn.md#nodeid-bind-epoch)).
 - Joins the operator from the next epoch when its deposit covers one epoch at the current rate. The join fixes the operator's floor and starts its tenure ([ADR 042 § Participation](042-participation-and-capacity-burn.md#participation)). A node registered without such a deposit joins later through its own `fund` or through `rejoin()`.
 - Emits `TermsAccepted(nodeId, termsHash, timestamp)`.
 
-**Constructing `multiaddrs`:** The operator passes each address with `--multiaddr`. Without `--multiaddr`, `decdn setup` and `decdn node register` read `network.external_addrs` from the config file. When the list holds any address, the CLI registers `/ip4|ip6/<address>/udp/<port>/quic-v1` for each entry, with the entry's own port. The CLI does not add the host's addresses to this set. The CLI expands `${VAR}` in an entry, as the daemon does. On a node with no key, a bad entry stops `decdn setup` before key generation. On a node with a key, a bad entry stops `decdn setup` only when a registration is due. It stops the command before the terms prompt and before any transaction. A bad entry stops `decdn node register` before the password prompt. When `network.external_addrs` is not set or is empty, the CLI uses the host's public addresses. For each address family, the CLI reads the source address of the default route. It keeps the address when it is a public IP, and registers `/ip4|ip6/<address>/udp/<network.bind_port>/quic-v1`. The CLI prints the addresses it chose.
+**`multiaddrs`** are the public QUIC addresses that peers dial: the configured external addresses when set, else the host's public addresses ([§ NAT and Multiaddr Handling](#nat-and-multiaddr-handling)). A host behind NAT registers none, and peers reach it through the relay and hole-punching.
 
-- **Hosts with a public IP** (dedicated and cloud servers): the default registers the public address.
-- **Hosts behind a port forward or a load balancer** (a NAT forward, a cloud load balancer, a Kubernetes `LoadBalancer` service): the operator sets the public address in `network.external_addrs`. The port is the one peers dial. It can differ from `network.bind_port`. The default registers this address.
-- **Hosts behind NAT** (home connections): the route source is a private address, so the default registers no address. Peers reach the node through the relay and hole-punching. An operator who forwards UDP `network.bind_port` sets the forwarded address in `network.external_addrs` or passes it with `--multiaddr`.
+The Ethereum key signs only the transaction. The iroh key signs nothing. Rebinding a NodeId later (`bindNodeId`, key rotation) carries no `termsHash`.
 
-See [NAT and Multiaddr Handling](#nat-and-multiaddr-handling) below.
-
-`decdn node register` prints the parameters and submits the transaction. The Ethereum key signs only the transaction. The iroh key signs nothing. That transaction carries `termsHash`, so registration records the operator's acceptance of the current operator terms — see [§ Operator Safety Obligations](#operator-safety-obligations). `registerNode` requires `termsHash == currentTermsHash` and emits `TermsAccepted(nodeId, termsHash, timestamp)` ([ADR 003 § NodeId Binding](003-payments.md#nodeid-to-ethereum-binding)). Rebinding a NodeId later (`bindNodeId`, key rotation) carries no `termsHash`.
-
-**Gas:** about 310k–390k governance-chain gas ([ADR 003 § Gas Costs](003-payments.md#gas-costs)).
+**Gas:** about 310k–390k governance-chain gas.
 
 **Emitted events:** `NodeRegistered`, `NodeIdBound(ethAddress, nodeId, boundEpoch)`, and `Joined` when the deposit covers an epoch. Off-chain indexers and other nodes' registry caches pick them up from the governance chain.
 
@@ -121,11 +112,7 @@ The node process MUST complete all of the following steps before opening any QUI
 
 #### Step 3.1 — Sync regional notice lists
 
-Snapshot the followed regional lists from the `ContentBlacklist` contract at the governance chain's `safe` block. The node reads the ledger cursor (`mutationCount`) and its own `regionHint` from `OperatorRegistry`. It then pages `tags(region, …)` for each followed region, checked against `tagCount(region)`. The node MUST NOT accept connections until it enforces this snapshot ([ADR 011 § Enumerating the deny-set](011-content-takedown.md#enumerating-the-deny-set)).
-
-The snapshot and its enforcement pass retry on a transient RPC failure. See [Boot-time chain reads](#boot-time-chain-reads) below.
-
-After the snapshot, the node polls the contract's mutation ledger at the `safe` block and applies the new records in order ([ADR 011 § Following the mutation ledger](011-content-takedown.md#following-the-mutation-ledger)). The node keeps its cursor in memory only: every boot builds a complete new snapshot, so a node returning from any downtime is immediately current.
+The node snapshots its followed regional lists as [ADR 011 § Enumerating the deny-set](011-content-takedown.md#enumerating-the-deny-set) specifies, then follows the mutation ledger ([ADR 011 § Following the mutation ledger](011-content-takedown.md#following-the-mutation-ledger)). The node MUST NOT accept connections until it enforces this snapshot. The snapshot and its enforcement pass retry on a transient RPC failure ([§ Boot-time chain reads](#boot-time-chain-reads)).
 
 #### Step 3.2 — Build initial node view from on-chain registry
 
@@ -196,39 +183,14 @@ A node satisfying all four criteria is ready to:
 
 #### How criterion 1 is enforced
 
-The daemon does **not** refuse paid delivery when criterion 1 is false. This is
-deliberate. The check would be a node reading its own registration status and
-choosing to stop selling. An operator who wants to sell without registering
-removes the check and rebuilds. A rule that only the honest party obeys is not
-an enforcement mechanism, and writing it into the daemon hides that fact.
-
-Criterion 1 is a readiness condition for the operator. It is not a permission
-the software grants itself.
-
-Two external mechanisms do the actual work, and both are already in place.
-
-**No governance weight.** Vote weight is the capacity an operator pays the
-burn for, counted only while the operator participates ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates)).
-An operator that never registered never participates, so it holds zero weight.
-
-**No counterparty.** A client selects an upstream from the on-chain registry.
-It recovers each signed answer to the operator address that the registry binds
-to the node, and drops an answer that does not recover
-([ADR 005 § Signer binding](005-protocol.md#signer-binding)). A node that is
-absent from the on-chain registry is absent from the set peers route through,
-so the traffic does not arrive.
-
-Both constraints sit outside the seller's process. Neither can be removed by
-patching the daemon.
-
-The bring-up binding self-check (§ Operator Safety Obligations) stays advisory
-for the same reason. It tells an operator that peers cannot attribute their
-node's signed answers and so drop them, which is information they need. It does not gate anything.
-
-**Do not add a serve-side registration gate.** It reads as defence in depth and
-is not: it constrains only operators who were never the threat, and it adds a
-code path that must be maintained and tested for a condition the protocol
-already answers elsewhere.
+Criterion 1 is a readiness condition for the operator, not a gate in the
+daemon: a node does not refuse paid delivery when it is false, because only an
+honest node obeys such a check. Two external mechanisms enforce it. An operator
+that does not participate holds no vote weight ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates)).
+A node absent from the registry gets no traffic, because clients route from the
+registry and drop an answer that does not recover to a registered operator
+([ADR 005 § Signer binding](005-protocol.md#signer-binding)). The bring-up
+binding self-check is advisory for the same reason.
 
 ### NAT and Multiaddr Handling
 
@@ -241,13 +203,13 @@ iroh handles NAT traversal transparently via QUIC hole-punching and relay fallba
 3. At bring-up, the node logs its reachability once and sets `decdn_node_public_address`. A node with a public address on its default route is public. A node with a `network.external_addrs` address is public too. Its public addresses are then the configured addresses only, and the host's own addresses do not count. A public node warns when its registry `multiaddrs` do not carry one of these addresses. The warning names each missing address with its own port. A node without a public address is behind NAT, and relayed inbound is expected for it.
 4. If hole-punching fails, iroh uses a relay server as fallback. The relay URL is not registered on-chain.
 
-**Multiaddr registration:** registration writes the addresses from [Constructing `multiaddrs`](#phase-2--on-chain-setup). The registry record needs no update on a stable host.
+**Multiaddr registration:** registration writes the addresses from [Step 2.3](#phase-2--on-chain-setup). The registry record needs no update on a stable host.
 
 **Multiaddr refresh:**
 
 - The operator runs `decdn node update-multiaddrs` when the host's public address changes, or when the bring-up line names a missing address. The node does not submit the update itself. The pkarr record carries the new address in the meantime.
 - When a forwarded or load-balancer address changes, the operator updates `network.external_addrs` and restarts the node. The pkarr record then carries the new address. The operator also runs `decdn node update-multiaddrs` for the registry record.
-- No contract limits the update rate. An update costs about 30k–36k gas and changes only what clients dial first, so a compromised key gains no spend from a flip ([ADR 003 § Gas Costs](003-payments.md#gas-costs)).
+- No contract limits the update rate. An update costs about 30k–36k gas and changes only what clients dial first, so a compromised key gains no spend from a flip.
 
 **Multiaddr encoding:** `multiaddrs` is a packed `bytes` field: a sequence of `(uint16 length, bytes data)` entries. Each entry is a QUIC multiaddr string (e.g., `/ip4/203.0.113.10/udp/4433/quic-v1`). A dual-stack node registers one entry per family on the same port (e.g., `/ip4/203.0.113.10/udp/4433/quic-v1` and `/ip6/2001:db8::10/udp/4433/quic-v1`). Maximum total size: 1,024 bytes (a contract constant).
 
@@ -263,34 +225,16 @@ A node that deregistered must re-onboard. The flow is identical to initial onboa
 
 A lapse is different from a deregistration. A lapsed operator stays registered but out of the participating set, also when the rate later falls. It comes back only through its own `fund` or `rejoin()` (`decdn node deposit fund` from the operator's key, or `decdn node deposit rejoin`), from the next epoch, with a new tenure ([ADR 042 § Lapse](042-participation-and-capacity-burn.md#lapse)).
 
-The address keeps its NodeId claim through deregistration. If the node's iroh identity changed (key rotation), call `OperatorRegistry.bindNodeId()` with the new `nodeId` before `registerNode`. Otherwise `registerNode` reverts `AddressAlreadyBound` ([ADR 003 § Rebinding](003-payments.md#rebinding)). The address then claims only the new NodeId.
+The address keeps its NodeId claim through deregistration. If the node's iroh identity changed (key rotation), call `OperatorRegistry.bindNodeId()` with the new `nodeId` before `registerNode`. Otherwise `registerNode` reverts `AddressAlreadyBound` ([ADR 016 § NodeId claims](016-contract-interactions.md#nodeid-claims)). The address then claims only the new NodeId.
 
 ### Operator Safety Obligations
 
-Cache-and-serve operators handle third-party content the network does not inspect. The protocol is content-agnostic by design: it defines no on-chain content gate and no protocol offense for failing to run any particular content-screening pipeline, because there is no on-chain ground truth for whether an off-chain pipeline runs — the same reason region attestation rejects an oracle ([ADR 030 § Self-attestation is canonical](030-node-region-self-attestation.md#self-attestation-is-canonical)). Leaving safety duties wholly discretionary is nonetheless a hazard: an operator that runs no screening is more exposed to the criminal-content statutes that copyright safe harbors do not reach, and one operator's incident damages the whole network's standing. Onboarding therefore records an **acknowledged operator duty** rather than a silent discretion, without adding any content primitive to the protocol.
+The protocol is content-agnostic: it has no on-chain content gate and no protocol offense for a missing screening pipeline. Onboarding instead records an acknowledged operator duty.
 
-**Acceptance at registration.** Accepting the network's operator terms is a precondition of registration. The terms ship as text embedded in the node software; `decdn node register` (and `decdn setup`) displays them and requires an explicit affirmative acknowledgement before proceeding — registration does not continue without it. Acceptance is carried in the registration transaction the operator signs at [Step 2.3](#step-23--register-node): its calldata carries `termsHash = keccak256(termsText)`, and the contract emits `TermsAccepted(nodeId, termsHash, timestamp)`. The displayed text is the exact preimage of the hash, so the operator assents to precisely the bytes recorded on-chain — there is no external document to fetch or substitute.
-
-**Foundation-canonical terms version.** `OperatorRegistry` holds the canonical `currentTermsHash`, swapped through `setCurrentTermsHash` under `FOUNDATION_ROLE`. The foundation is the legal representative that authors the terms, so it publishes each revision with no vote and no timelock delay. Registration enforces the current version: `registerNode` reverts if the submitted `termsHash` does not equal `currentTermsHash`. A hash carries no `[floor, ceiling]` safety rail because it has no monotonic direction; the rail is instead a norm that every revision of `currentTermsHash` references the document text and its review record. A terms revision is therefore a single foundation call: the network may launch with an initial version and adopt a reviewed successor later by bumping the hash, with no contract migration.
-
-Enforcement is evaluated **at registration only**. A later bump of `currentTermsHash` binds new registrants; operators already registered under a prior version keep their recorded acceptance, which continues to evidence notice and assent at the time they joined. Tooling may prompt existing operators to re-accept a new version, but the cache-serving role does not require it.
-
-Registration-time-only on-chain enforcement does not freeze an operator's obligations at their accepted version. The terms bind each operator to revisions adopted through the canonical governance process, so governance retains authority to act on a breach of the *current* terms, for example by unseating a breaching origin ([ADR 011 § Origin Assignment Authority](011-content-takedown.md#origin-assignment-authority)), regardless of which `termsHash` an operator's on-chain record carries. The recorded hash fixes the version a node *assented to*, not the ceiling of what governance may enforce.
-
-**Globally applicable terms.** The terms bind operators across jurisdictions without prescribing any single jurisdiction's mechanism. Three layers carry this:
-
-1. **Acknowledgement of applicable law.** The operator represents awareness of, and commitment to comply with, the content laws applicable to them, including any mandatory reporting obligations for illegal content in their jurisdiction. This incorporates each operator's own law by reference rather than naming one regime, so the same text is valid everywhere.
-2. **Region-routed obligations.** Jurisdiction-specific duties attach through the operator's declared `regionHint` ([ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation)) and the notice list of the corresponding regional body ([ADR 011 § Followed regions](011-content-takedown.md#followed-regions)). An operator with obligations in more than one jurisdiction follows each of their lists through `[content] regions`. The region declaration is the routing key; the universal text stays generic.
-3. **Universal knowledge-triggered floor.** The operator commits that, on actual knowledge that specific content is illegal, they will cease serving it and report it where their law requires. The floor is knowledge-triggered, not a mandate to run proactive scanning — proactive scanning is lawful in some jurisdictions and constrained in others, so it is not imposed in the universal text.
-
-Mechanism-specific guidance — particular hash-match databases, reporting endpoints such as national CSAM hotlines — is region-scoped operator documentation, deliberately kept out of the hashed terms so the canonical text and its hash stay stable across jurisdictions. Every clause is phrased as an operator duty ("the operator will…"), never as a network guarantee; the network does not represent that any content is screened.
-
-**Two compliance paths.** The duty is universal, but operators meet it through different postures:
-
-- **Cache operators** accept the terms; their content surface is governed reactively — content that lands in cache leaves it when its publisher withdraws the origin attestation, when the operator's region lists its tag in [`ContentBlacklist`](011-content-takedown.md#regional-notice-lists), or when the operator adds it to its own local denylist. The cache role itself is content-addressed and permissionless: a node does not pre-authorize a serve by inspecting which namespace a request names (the `namespaceId` is a routing hint, [ADR 002 § Hash-to-namespace association](002-content-addressing.md#hash-to-namespace-association)).
-- **Authorized origins** are seated by a governance-vetted publisher through [ADR 011 § Origin Assignment Authority](011-content-takedown.md#origin-assignment-authority); the network can condition that authorization on continued acceptance of the current terms, concentrating the heavier ongoing duty on the smaller, accountable origin set rather than on every cache operator.
-
-**What the record is and is not.** The on-chain `TermsAccepted` record is evidence of notice and assent and a basis for governance to act on a breach. It is not proof that any screening runs — the protocol cannot verify off-chain behavior and deliberately does not try. Its value is to foreclose the unaware-operator posture and give the network a documented operator-duty floor, while substantive enforcement remains with the operator's own jurisdiction.
+- **Acceptance at registration.** The operator terms ship as text in the node software. Registration shows them and needs an explicit acknowledgement. The registration transaction carries `termsHash = keccak256(termsText)`, and the contract emits `TermsAccepted(nodeId, termsHash, timestamp)`. The text shown is the exact preimage of the hash.
+- **Current version.** `OperatorRegistry` holds `currentTermsHash`, which `FOUNDATION_ROLE` sets with no vote. `registerNode` reverts when the submitted hash differs. The check runs at registration only. An operator registered under an earlier version keeps its recorded acceptance. Each revision of `currentTermsHash` references the terms text and its review record.
+- **The duty.** The operator complies with the content law that applies to it. It follows the notice lists of its regions ([ADR 011 § Followed regions](011-content-takedown.md#followed-regions)). On actual knowledge that content is illegal, it stops serving it and reports it where its law requires.
+- **The record.** `TermsAccepted` is evidence of notice and assent. It is not proof that any screening runs.
 
 ## Consequences
 
@@ -300,7 +244,7 @@ Mechanism-specific guidance — particular hash-match databases, reporting endpo
 - A node participates from the epoch after its deposit covers one epoch, so every peer sees the same participating set for a whole epoch.
 - All startup prerequisites (notice lists, registry) are explicitly ordered, eliminating a silent-failure class.
 - The acceptance criteria table (Phase 4) provides a machine-checkable health signal for readiness probes and operational monitoring.
-- Re-onboarding after deregistration is explicitly covered, preventing nonce confusion.
+- Re-onboarding after deregistration is explicitly covered.
 - Onboarding records an explicit operator-duty floor, foreclosing the unaware-operator posture without adding any on-chain content gate.
 - Terms versioning is a foundation-set value (`currentTermsHash`), so the network can launch with an initial version and adopt a reviewed successor by a hash bump, with no contract migration.
 
@@ -314,5 +258,4 @@ Mechanism-specific guidance — particular hash-match databases, reporting endpo
 
 ## Deferred & Open
 
-- **Node onboarding CLI tool.** A `decdn setup` command that walks through Phases 1–2 interactively, generates keys, builds the `registerNode` calldata, and submits the transactions would reduce operator error significantly.
 - **Automated multiaddr refresh.** The node runtime should watch `Endpoint::direct_addresses()` and call `updateMultiaddrs` automatically on change.

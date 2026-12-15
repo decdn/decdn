@@ -53,7 +53,7 @@ pub(super) enum ResetCause {
     /// The client binding failed to verify (`MALFORMED_MESSAGE`).
     BadBinding,
     /// The request's `timestamp_us` was beyond the clock-skew bound
-    /// (`TIMESTAMP_SKEW`, ADR 013 §Application Error Codes). Reset with no signed response,
+    /// (`TIMESTAMP_SKEW`, ADR 005 § Application error codes). Reset with no signed response,
     /// because every signed body echoes that timestamp into the
     /// EIP-712 signed set.
     TimestampSkew,

@@ -1,8 +1,7 @@
 //! Ethereum keystore: generate, persist, and load a Web3 Secret Storage v3
 //! file into a live `alloy::signers::local::PrivateKeySigner`.
 //!
-//! Lives in `decdn-incentive` (per `appendix-poc-production-seams.md`
-//! §Seam 1) because the keystore surface is shared between nodes (stream
+//! Lives in `decdn-incentive` because the keystore surface is shared between nodes (stream
 //! response signing, on-chain settlement) and clients (voucher signing per ADR 003
 //! §EIP-712 Voucher Signature).
 //!
@@ -287,7 +286,7 @@ impl StagedKeystore {
     pub fn commit(mut self) -> anyhow::Result<Option<PathBuf>> {
         // Archiving (inside `install_staged`) keeps the prior ciphertext rather
         // than destroying it: the operator key-rotation runbook
-        // (`appendix-operator-key-rotation.md` §5) relies on rollback to the prior
+        // (`docs/runbook.md` § Rotating operator keys) relies on rollback to the prior
         // key, and the offline-archive requirement applies symmetrically here.
         let bak = decdn_common::identity::install_staged(&self.tmp, &self.target)?;
         self.committed = true;

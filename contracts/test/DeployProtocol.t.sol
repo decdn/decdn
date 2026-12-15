@@ -226,7 +226,7 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
     }
 
     // -----------------------------------------------------------------
-    // Cross-contract wiring (ADR 016 § Post-Deployment Initialization)
+    // Cross-contract wiring (ADR 016 § Deployment Order and Initialization Dependencies)
     // -----------------------------------------------------------------
 
     function test_crossContractWiring_peerBindings() public view {

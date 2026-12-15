@@ -8554,7 +8554,7 @@ async fn client_binding_address_mismatch_resets() -> anyhow::Result<()> {
 /// Clock-skew gate (`handlers::timestamp_skew`): a stream request whose
 /// `timestamp_us` sits beyond the node's clock-skew bound — in either
 /// direction — is a client fault. The node resets the stream with
-/// `TIMESTAMP_SKEW` (0x04, ADR 013) and NO signed response (every signed
+/// `TIMESTAMP_SKEW` (0x04, ADR 005) and NO signed response (every signed
 /// `StreamResponseBody`, refusals included, echoes the requester's timestamp
 /// into the EIP-712 signed set, ADR 005 § Signer binding). A fresh-stamped request on the
 /// same handler then draws a signed response, pinning the resets to the
@@ -11436,7 +11436,7 @@ async fn a_zero_byte_voucher_after_paying_counts_as_rejected() -> anyhow::Result
 
 /// A payment-proof frame announced past
 /// [`decdn_protocol::MAX_CLIENT_CONTROL_FRAME`] ends the stream on its length
-/// prefix alone (ADR 013 § Wire Framing). A proof is at most about 130 bytes,
+/// prefix alone (ADR 005 § Frame ceilings). A proof is at most about 130 bytes,
 /// so the node does not buffer toward the announced length or wait out the
 /// 10 s voucher wait for it. The fault is the payer's, not the node's.
 #[tokio::test(flavor = "multi_thread")]
@@ -12135,8 +12135,8 @@ async fn a_rate_limited_stream_is_reset_before_its_request_is_read() -> anyhow::
 }
 
 /// A request frame announced past [`decdn_protocol::MAX_CLIENT_CONTROL_FRAME`]
-/// is reset with `MESSAGE_TOO_LARGE` (`0x02`) on its length prefix alone (ADR 013
-/// § Wire Framing). The handler does not buffer the payload or wait for it, so an
+/// is reset with `MESSAGE_TOO_LARGE` (`0x02`) on its length prefix alone (ADR 005
+/// § Frame ceilings). The handler does not buffer the payload or wait for it, so an
 /// oversized frame cannot pin memory for the request-read timeout.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_oversized_request_frame_is_refused_on_its_prefix() -> anyhow::Result<()> {
@@ -12959,7 +12959,7 @@ async fn client_pays_only_its_opening_window_for_garbage() -> anyhow::Result<()>
 
 /// A `StreamResponse` frame announced past
 /// [`decdn_protocol::MAX_STREAM_RESPONSE_FRAME`] fails the pull on its length
-/// prefix alone (ADR 013 § Wire Framing). The buyer does not buffer toward the
+/// prefix alone (ADR 005 § Frame ceilings). The buyer does not buffer toward the
 /// announced length or wait out its pull deadline for it, and pays nothing. The
 /// daemon reads every upstream response through this path.
 #[tokio::test(flavor = "multi_thread")]
@@ -13053,7 +13053,7 @@ async fn client_spend_on_a_garbage_stream_is_bounded_by_one_frame() -> anyhow::R
 }
 
 /// A frame past [`decdn_protocol::MAX_CHUNK_FRAME`] never reaches the decoder or
-/// the meter (ADR 013 § Wire Framing): the payer refuses it on its length prefix,
+/// the meter (ADR 005 § Frame ceilings): the payer refuses it on its length prefix,
 /// so a provider cannot make the buyer buffer an oversized frame or pay past the
 /// window the payer fronted. Here a 3 MiB garbage frame fails the fetch.
 #[tokio::test(flavor = "multi_thread")]

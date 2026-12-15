@@ -217,10 +217,9 @@ pub fn ensure_data_dir(data_dir: &Path) -> anyhow::Result<()> {
 }
 
 /// Rename `path` to `<filename>.bak.<unix_ts>` so an in-place key rotation
-/// preserves the prior key material rather than destroying it. Required by
-/// `appendix-operator-key-rotation.md` §1 step 9 ("Archive the old iroh
-/// keystore offline. Retain it for at least `MAX_EVIDENCE_AGE_US`") and the
-/// §5 rollback path ("Repoint config at old keystore"). The operator can
+/// preserves the prior key material rather than destroying it. The operator
+/// runbook (`docs/runbook.md` § Rotating operator keys) keeps the old key
+/// offline and restores `node.secret.bak.<ts>` on a bad install. The operator can
 /// later move the `.bak` file offline; deleting it is up to them.
 ///
 /// Bails if the bak path already exists (two `key-gen` invocations within
@@ -300,7 +299,7 @@ pub fn install_staged(tmp: &Path, target: &Path) -> anyhow::Result<Option<PathBu
         Err(restore_err) => Err(anyhow::Error::new(rename_err).context(format!(
             "{base}, AND restoring the archived prior file failed ({restore_err}): {} is now \
              MISSING — its only surviving copy is the archive at {}. Move it back manually before \
-             starting the node (appendix-operator-key-rotation.md §5 rollback)",
+             starting the node (docs/runbook.md § Rotating operator keys)",
             target.display(),
             bak_path.display()
         ))),

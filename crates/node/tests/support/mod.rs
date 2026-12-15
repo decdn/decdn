@@ -842,7 +842,7 @@ impl BufferedClientReader {
 }
 
 /// Read one length-framed `StreamResponse` together with its trailing
-/// [`StreamResponseExt`] (ADR 013 §Tier 1, two-phase).
+/// [`StreamResponseExt`] (ADR 005 § Wire framing).
 ///
 /// The open-stage twin of [`read_client_msg`], which drops the remainder because
 /// every mid-stream variant is a single postcard value. Use this wherever a test
