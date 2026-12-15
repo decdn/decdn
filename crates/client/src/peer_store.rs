@@ -78,13 +78,13 @@ pub struct PeerRecord {
     /// lane on the record's node pays it, and refuses a stream another
     /// operator signed.
     pub operator: Address,
-    /// The node's self-attested region (ADR 030), or `None` when unset/invalid.
+    /// The node's self-attested region (ADR 001 § Node Region Metadata), or `None` when unset/invalid.
     pub region_hint: Option<Region>,
     /// The node's registry-published, packed `multiaddrs` field, refreshed on
     /// every identity upsert. Persisting it lets a returning client dial a
     /// known-good peer directly when it can reach neither the chain (RPC outage)
     /// nor iroh discovery — the fully-decentralized fallback (ADR 001 § Node
-    /// Discovery, ADR 012 § Bootstrap step 5). Additive and self-attested: a
+    /// Discovery, ADR 012 § Bootstrap Procedure, step 5). Additive and self-attested: a
     /// stale cached address loses the iroh path race but never fails a dial that
     /// live infrastructure would have served, since on the outage path there is
     /// no discovery to fall back to anyway.
@@ -177,7 +177,7 @@ impl PeerRecord {
     /// Project the identity half back into a [`NodeCandidate`] for
     /// selection/fallback, carrying the cached `multiaddrs` so a registry-outage
     /// fallback dial can reach a reachable peer directly, without iroh discovery
-    /// (ADR 012 § Bootstrap step 5).
+    /// (ADR 012 § Bootstrap Procedure, step 5).
     #[must_use]
     pub fn as_candidate(&self) -> NodeCandidate {
         NodeCandidate {

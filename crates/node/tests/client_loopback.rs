@@ -6,7 +6,8 @@
 //! lane state advances; the error paths prove a zero-rate response is
 //! rejected on receive (#252), an unknown lane is cleanly refused pre-serve
 //! with `NotFound` (the #327 boundary), and a transient
-//! persist-write failure cleanly ABORTS the stream (ADR 003 §332) — no in-band
+//! persist-write failure cleanly ABORTS the stream (ADR 003 § Off-chain voucher
+//! state persistence) — no in-band
 //! reject reason, just a clean finish — so the client resends the same voucher
 //! on a fresh stream.
 //!
@@ -2915,7 +2916,7 @@ async fn concurrent_same_lane_streams_aggregate_across_the_chunk_boundary() -> a
 /// A SKIP-AHEAD voucher — one whose cumulative `bytes_delivered` assumes
 /// another same-lane stream's bytes are already settled, sent before that
 /// stream is paid — is accepted. The voucher's cumulative bytes come from the
-/// WIRE (ADR 005 §Voucher wire format), self-described and signed by the
+/// WIRE (ADR 005 § Payment lanes and concurrent streams), self-described and signed by the
 /// client, so the node verifies it directly against the lane's pinned signer
 /// instead of reconstructing a per-stream cumulative from the shared lane
 /// counter plus this stream's delivered delta. Such a reconstruction would make
@@ -7972,7 +7973,7 @@ fn denied_hashes(hashes: &[Hash]) -> decdn_cache::DeniedHashes {
     )
 }
 
-/// ADR 011 §Local Denylist / §On Blacklist Event step 2: a denied hash is
+/// ADR 011 § Local Denylist: a denied hash is
 /// refused even though the node still physically holds the bytes.
 ///
 /// Two properties in one test. `CacheEngine::refuses` makes the blob report
@@ -8287,8 +8288,8 @@ async fn regionally_listed_hash_is_refused_as_declined() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// ADR 011 §On Blacklist Event: "In-flight streams for a blacklisted hash are
-/// terminated at the next MB boundary."
+/// ADR 011 § Enforcement: an in-flight stream for a listed hash ends at the
+/// next chunk boundary.
 ///
 /// The open-time gates cannot cover this: a takedown that lands *after* a stream
 /// opens would otherwise let a multi-GB blob run to completion minutes into a
@@ -8554,7 +8555,7 @@ async fn client_binding_address_mismatch_resets() -> anyhow::Result<()> {
 /// Clock-skew gate (`handlers::timestamp_skew`): a stream request whose
 /// `timestamp_us` sits beyond the node's clock-skew bound — in either
 /// direction — is a client fault. The node resets the stream with
-/// `TIMESTAMP_SKEW` (0x04, ADR 013) and NO signed response (every signed
+/// `TIMESTAMP_SKEW` (0x04, ADR 005) and NO signed response (every signed
 /// `StreamResponseBody`, refusals included, echoes the requester's timestamp
 /// into the EIP-712 signed set, ADR 005 § Signer binding). A fresh-stamped request on the
 /// same handler then draws a signed response, pinning the resets to the
@@ -11227,7 +11228,7 @@ async fn assert_stream_reset(recv: &mut RecvStream, code: u32) -> anyhow::Result
 
 /// An underpaying closing voucher (correct cumulative bytes, an amount far below
 /// the quoted-rate minimum) stops delivery with a clean `Underpaid` rejection
-/// (ADR 003 §Voucher withholding). The lane has accepted no voucher yet, so there
+/// (ADR 003 §Chunk Cadence). The lane has accepted no voucher yet, so there
 /// is no watermark to hand back and the rejection carries no bundle. The money
 /// half: the lane watermark never advances, so the underpaid bytes are never
 /// credited.
@@ -11436,7 +11437,7 @@ async fn a_zero_byte_voucher_after_paying_counts_as_rejected() -> anyhow::Result
 
 /// A payment-proof frame announced past
 /// [`decdn_protocol::MAX_CLIENT_CONTROL_FRAME`] ends the stream on its length
-/// prefix alone (ADR 013 § Wire Framing). A proof is at most about 130 bytes,
+/// prefix alone (ADR 005 § Frame ceilings). A proof is at most about 130 bytes,
 /// so the node does not buffer toward the announced length or wait out the
 /// 10 s voucher wait for it. The fault is the payer's, not the node's.
 #[tokio::test(flavor = "multi_thread")]
@@ -12135,8 +12136,8 @@ async fn a_rate_limited_stream_is_reset_before_its_request_is_read() -> anyhow::
 }
 
 /// A request frame announced past [`decdn_protocol::MAX_CLIENT_CONTROL_FRAME`]
-/// is reset with `MESSAGE_TOO_LARGE` (`0x02`) on its length prefix alone (ADR 013
-/// § Wire Framing). The handler does not buffer the payload or wait for it, so an
+/// is reset with `MESSAGE_TOO_LARGE` (`0x02`) on its length prefix alone (ADR 005
+/// § Frame ceilings). The handler does not buffer the payload or wait for it, so an
 /// oversized frame cannot pin memory for the request-read timeout.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_oversized_request_frame_is_refused_on_its_prefix() -> anyhow::Result<()> {
@@ -12959,7 +12960,7 @@ async fn client_pays_only_its_opening_window_for_garbage() -> anyhow::Result<()>
 
 /// A `StreamResponse` frame announced past
 /// [`decdn_protocol::MAX_STREAM_RESPONSE_FRAME`] fails the pull on its length
-/// prefix alone (ADR 013 § Wire Framing). The buyer does not buffer toward the
+/// prefix alone (ADR 005 § Frame ceilings). The buyer does not buffer toward the
 /// announced length or wait out its pull deadline for it, and pays nothing. The
 /// daemon reads every upstream response through this path.
 #[tokio::test(flavor = "multi_thread")]
@@ -13053,7 +13054,7 @@ async fn client_spend_on_a_garbage_stream_is_bounded_by_one_frame() -> anyhow::R
 }
 
 /// A frame past [`decdn_protocol::MAX_CHUNK_FRAME`] never reaches the decoder or
-/// the meter (ADR 013 § Wire Framing): the payer refuses it on its length prefix,
+/// the meter (ADR 005 § Frame ceilings): the payer refuses it on its length prefix,
 /// so a provider cannot make the buyer buffer an oversized frame or pay past the
 /// window the payer fronted. Here a 3 MiB garbage frame fails the fetch.
 #[tokio::test(flavor = "multi_thread")]

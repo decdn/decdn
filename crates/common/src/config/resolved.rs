@@ -44,8 +44,7 @@ pub struct ResolvedNetwork {
 /// Resolved discovery providers (#818). Strings are already shape-validated at
 /// resolution (`pkarr_url` a parseable URL, `dns_origin` non-empty, each peer
 /// `node_id` a valid iroh `NodeId`, each `addr` a `SocketAddr`); the node wiring
-/// layer parses them into iroh types — the discovery-provider seam, per
-/// `adr/appendix-poc-production-seams.md`.
+/// layer (`build_endpoint`) parses them into iroh types.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ResolvedDiscovery {
     /// pkarr relay URL to publish this node's address record to.
@@ -560,7 +559,7 @@ pub struct ResolvedObservability {
     pub metrics_port: u16,
     /// IP address to bind the metrics HTTP server on.
     pub metrics_bind: std::net::IpAddr,
-    /// Loopback admin HTTP port (`appendix-local-admin-http.md`). `None` disables the admin
+    /// Loopback admin HTTP port (`appendix-binaries.md` § Admin surface). `None` disables the admin
     /// server entirely; `Some(port)` binds on `127.0.0.1:<port>`.
     pub admin_port: Option<u16>,
     /// OTLP gRPC collector endpoint (if set, span export is enabled). Resolution

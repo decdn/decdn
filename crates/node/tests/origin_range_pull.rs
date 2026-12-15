@@ -631,7 +631,8 @@ async fn cold_range_request_pulls_only_the_range_from_origin() -> anyhow::Result
     );
 
     // The blob is held only as a partial: a range pull does not promote a
-    // complete blob, so `has` stays false (ADR 037 §partial-not-advertised).
+    // complete blob, so `has` stays false (ADR 037 § Node serving:
+    // window-paced pull-through).
     anyhow::ensure!(
         !cache.has(hash).await?,
         "a range pull must leave the blob partial, not a full holder"
@@ -1203,7 +1204,8 @@ fn span_of(blob: &[u8], a: u64, b: u64) -> anyhow::Result<&[u8]> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn own_origin_serves_a_blob_past_the_cap() -> anyhow::Result<()> {
-    // ADR 005 §`max_blob_size` enforcement, own origin: a blob twice the cap
+    // ADR 005 § Error Handling and Retry Semantics (`max_blob_size`), own
+    // origin: a blob twice the cap
     // serves in full. The node stores bytes until it holds the cap's worth and
     // passes the rest through from the origin without storing it.
     let cap = MB_BYTES;

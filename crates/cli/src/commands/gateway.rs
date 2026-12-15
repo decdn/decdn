@@ -285,7 +285,11 @@ const MAX_CACHED_MANIFESTS: usize = 16;
 /// entry stays even when it alone exceeds this.
 const MANIFEST_CACHE_BYTES: usize = 64 << 20;
 
-/// The most hashes the gateway remembers as no bundle manifest.
+/// The most hashes the gateway remembers as no bundle manifest. A blob that
+/// is no manifest never becomes one, since its hash fixes its bytes, so a
+/// repeat bundle request for a kept hash answers `404` with no pull. Only a
+/// verdict on verified bytes or a proven size is kept: a pull that fails
+/// upstream or on funding leaves no entry.
 const MAX_NOT_MANIFESTS: usize = 1024;
 
 /// The manifest bytes the gateway buffers at once over every fill in flight:
@@ -296,7 +300,8 @@ const MAX_NOT_MANIFESTS: usize = 1024;
 /// that waited would keep its pull's worker slot idle, and two fills that
 /// each hold part of the budget would wait on each other. The budget counts
 /// manifest buffers only: a fill's worker slot and its first-chunk read
-/// buffer fall outside it.
+/// buffer fall outside it. The refusal is the busy `429` ([`busy`]), and it
+/// comes after the pull has started and read its first frame.
 const MANIFEST_BUFFER_BYTES: usize = 4 * MAX_MANIFEST_BYTES;
 
 /// The most bytes of text a not-manifest verdict keeps. A parse error quotes
@@ -313,7 +318,13 @@ const PULL_BOUNDS: Bounds = Bounds {
     queued: MAX_QUEUED_PULLS,
 };
 
-/// The read size for response chunks.
+/// The read size for response chunks: one frame. Each running or waiting
+/// pull holds one such buffer for its first frame, so the pulls hold at most
+/// `(MAX_PULLS + MAX_QUEUED_PULLS) * CHUNK_BYTES` (20 MiB) of them. A
+/// response keeps its pull while it reads each frame within the stall limit
+/// ([`GIVE_UP_AFTER_SECS`] by default), so a response that reads slower than
+/// about 2 KiB/s loses its slot; clients that each read a little faster can
+/// still hold every slot, and a per-client limit belongs on the proxy.
 const CHUNK_BYTES: usize = 256 * 1024;
 
 /// The read-ahead window of a public gateway's pulls: how far a pull runs,
@@ -478,8 +489,14 @@ async fn open_cache(
 
 /// Run the cache's eviction loop (#1173, ADR 040) under `cache_mb`, with the
 /// node's default marks, sweep budget, tick and free-disk margin. The loop
-/// stops at its next tick once the returned sender fires or drops; the
-/// returned task ends with it.
+/// releases the least recently used blobs first, and a hit counts as a use.
+/// It releases no blob that a pull is filling or a hit is reading: a release
+/// lets GC remove the blob, and GC that removes a blob under a fill loses the
+/// writes that follow. Concurrent pulls of one blob fill one cache entry, and
+/// each fetches the chunk groups missing when it plans its range, so two of
+/// them can each pay for the same chunk group. The loop stops at its next
+/// tick once the returned sender fires or drops; the returned task ends with
+/// it.
 fn start_eviction(
     engine: &CacheEngine,
     metrics: &Arc<CacheMetrics>,

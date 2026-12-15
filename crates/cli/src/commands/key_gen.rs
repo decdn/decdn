@@ -92,7 +92,7 @@ pub fn key_gen(args: &cli::KeyGenArgs) -> anyhow::Result<()> {
     // all key generation, encryption, and RNG already succeeded during staging,
     // so the half-rotation hazard is bounded to this window. Existing files are
     // archived rather than destroyed so the operator key-rotation runbook
-    // (`appendix-operator-key-rotation.md` §1 step 9 / §5 rollback) has the prior
+    // (`docs/runbook.md` § Rotating operator keys: offline archive, rollback) has the prior
     // key material to fall back on.
     //
     // The window is narrow but NOT crash-only: a commit can still return an error
@@ -115,7 +115,7 @@ pub fn key_gen(args: &cli::KeyGenArgs) -> anyhow::Result<()> {
     let keystore_bak = staged_keystore.commit().context(
         "the node key was already rotated but committing the new eth keystore failed — the key \
          pair is now HALF-ROTATED. Restore node.secret from its `.bak` archive per \
-         appendix-operator-key-rotation.md §5, or re-run `decdn key-gen --force` once the cause \
+         docs/runbook.md § Rotating operator keys, or re-run `decdn key-gen --force` once the cause \
          (e.g. disk space) is resolved",
     )?;
     if let Some(bak) = keystore_bak {

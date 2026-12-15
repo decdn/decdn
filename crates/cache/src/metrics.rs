@@ -93,7 +93,9 @@ pub struct CacheMetrics {
     /// copies too; a
     /// cached outboard is not re-counted. Distinguishes 'serving from cache'
     /// vs. 'paying origin egress' when paired with the node's
-    /// `decdn_bytes_served_total`.
+    /// `decdn_bytes_served_total`: a ratio just under 1.0 means pure
+    /// pass-through, and a ratio near 0 means the cache re-serves what it
+    /// pulled (see the module docs for why the ceiling sits below 1.0).
     pub pull_through_bytes: Counter,
     /// iroh-blobs GC sweep cycles observed (#518). Bumped once per
     /// `add_protected` callback fire, after the pre-sweep snapshot
@@ -175,9 +177,12 @@ pub struct CacheMetrics {
     /// retry-eligible fault keeps whatever entry an earlier pass indexed, so a
     /// sustained nonzero rate means the node may still be advertising content
     /// the origin has since stopped holding — every request for it is then a
-    /// refusal. A candidate first seen inside the fault window has no earlier
-    /// entry and is simply absent until a later rescan resolves it. Correlate
-    /// with the origin backend's own error rate.
+    /// refusal. A permanent fault (an HTTP 403, a symlink escape) reads the
+    /// same on every pass, so it carries no earlier entry. A candidate first
+    /// seen inside the fault window has no earlier entry and is simply absent
+    /// until a later rescan resolves it. Each read runs once under its root's
+    /// circuit breaker: the rescan does not retry it, and the next rescan
+    /// reads it again. Correlate with the origin backend's own error rate.
     ///
     /// Field name omits `_total`: the `OpenMetrics` encoder appends it
     /// automatically, so the emitted name is
@@ -355,8 +360,9 @@ pub struct CacheMetrics {
     pub evicted_operator: Counter,
     /// Held hashes quarantined because a serve export failed bao validation
     /// against the content root: the stored bytes or outboard diverged after
-    /// admission. Bumped once per quarantine, not once per failed serve.
-    /// Distinct from `evicted_operator`: a quarantine is not durable, it
+    /// admission. Bumped once per quarantine, not once per failed serve. The
+    /// node stops serving and announcing the hash from the moment it is
+    /// quarantined. Distinct from `evicted_operator`: a quarantine is not durable, it
     /// releases the entry to GC, and the hash is re-acquirable once the sweep
     /// reclaims it.
     ///
@@ -381,9 +387,10 @@ pub struct CacheMetrics {
     /// `decdn_cache_origin_range_timeouts_total`.
     pub origin_range_timeouts: Counter,
     /// Ranged origin reads (the outboard or a data window) that faulted after
-    /// a `.meta` header proved the blob present: an outboard cut short, a
-    /// missing or stale source, an origin that ignores `Range`, a window that
-    /// fails verification, or a read that failed past its retries or budget.
+    /// a `.meta` header proved the blob present: an outboard cut short, a root
+    /// with no source left, a source that changed after `decdn origin index`
+    /// ran, an origin that ignores `Range`, a window that fails verification,
+    /// or a read that failed past its retries or budget.
     /// Each one memoises an origin fault for the root and the hash, so the
     /// next open does not serve it from that root until the fault TTL
     /// expires.
@@ -399,7 +406,8 @@ pub struct CacheMetrics {
     /// `MAX_CONCURRENT_RANGE_PULLS` permits full and waited for one. Every
     /// draw of every fill shares the pool, and a hung origin holds a permit
     /// for a whole draw, so a starved fill shows here and not only as a client
-    /// stall. A wait past `RANGE_PULL_PERMIT_WARN_AFTER` also logs a warning.
+    /// stall. A wait past `RANGE_PULL_PERMIT_WARN_AFTER` (10 s) also logs a
+    /// warning.
     ///
     /// Operator-actionable: a sustained rate means more concurrent own-origin
     /// fills than the pool serves, or an origin slow enough to hold permits.

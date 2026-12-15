@@ -43,15 +43,14 @@ const EVICT_NEUTRAL_BAND: f64 = 0.05;
 /// longer than the ~10 days a score now needs to reach the neutral band, so
 /// eviction only drops entries already reading neutral.
 const EVICT_IDLE_WEEKS: f64 = 26.0;
-// ADR 008 §14a excludes per-report clamping from the local scoring rule. The
-// clamp logic is kept so callers can opt into §8's ±0.05 cap by overriding this
-// field, but the default is `1.0` — a no-op cap given EWMA delta cannot exceed
-// 1.0 when prev, sample ∈ [0,1] and alpha ∈ [0,1]. The production node wiring
-// opts in via [`LocalReputationConfig::with_max_delta_per_update`] +
-// [`LOCAL_SCORE_MAX_DELTA_PER_REPORT`]; the library default stays a no-op.
+// ADR 008 § Score Clamping caps each interaction's score move at ±0.05. The
+// library default is `1.0`, a no-op cap given EWMA delta cannot exceed 1.0 when
+// prev, sample ∈ [0,1] and alpha ∈ [0,1]. The production node wiring applies the
+// ADR cap via [`LocalReputationConfig::with_max_delta_per_update`] +
+// [`LOCAL_SCORE_MAX_DELTA_PER_REPORT`].
 const DEFAULT_MAX_DELTA_PER_UPDATE: f64 = 1.0;
 
-/// ADR 008 §8 per-report score-movement cap (±0.05). The library default is a
+/// ADR 008 § Score Clamping per-report score-movement cap (±0.05). The library default is a
 /// no-op cap of `1.0`; the node opts into this value via
 /// [`LocalReputationConfig::with_max_delta_per_update`] so a single bad
 /// interaction cannot over-penalize an otherwise good peer.
@@ -92,7 +91,7 @@ pub enum ConfigError {
 
 /// Outcome of a single delivery interaction with a peer.
 ///
-/// Encodes the three outcome classes ADR 008 §3 scores. Speed
+/// Encodes the three outcome classes ADR 008 § Local Score Calculation scores. Speed
 /// contributes only when the peer actually delivered bytes; the
 /// [`Outcome::Unreachable`] and [`Outcome::Corruption`] variants implicitly
 /// score speed as 0.
@@ -120,14 +119,14 @@ pub enum Outcome {
 
 /// Tunable parameters for the local EWMA score.
 ///
-/// Defaults follow ADR 008 §3 (α=0.1, initial=0.5, weights 40/40/20).
+/// Defaults follow ADR 008 § Local Score Calculation (α=0.1, weights 40/40/20)
+/// and § Local Scoring (initial=0.5).
 /// Validation runs at [`LocalReputation::new`]; constructing an invalid
 /// config in isolation is allowed but installing it returns
 /// [`ConfigError`].
 ///
-/// `max_delta_per_update` defaults to `1.0` (no clamping) per ADR 008 §14a;
-/// operators can set it to `0.05` to enforce §8's per-report cap without
-/// code changes.
+/// `max_delta_per_update` defaults to `1.0` (no clamping); set it to `0.05`
+/// to enforce the per-report cap of ADR 008 § Score Clamping, as the node does.
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct LocalReputationConfig {
@@ -225,8 +224,8 @@ struct Entry {
 ///
 /// Cheap to share across tasks via [`std::sync::Arc`]; reads use a
 /// read-lock, writes a write-lock. Idle scores decay toward neutral lazily at
-/// read time (ADR 008 §Score Decay). No persistence and no network
-/// aggregation per ADR 008 §14a.
+/// read time (ADR 008 § Score Decay). No persistence and no network
+/// aggregation per ADR 008 § Local Scoring.
 ///
 /// The peer map is split into `SHARD_COUNT` independently-locked shards so
 /// per-candidate reads during ranking and the periodic maintenance sweep do not

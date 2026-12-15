@@ -741,7 +741,8 @@ fn failover_order_keeps_holders_in_answer_order_when_warming_off() {
 
 /// When warming engages, a nearer non-holder leads the list, the rest of the
 /// proxies follow nearest first, and the holders form the tail — so a walker
-/// gets proxy → … → direct holder (ADR 037 § Fallback).
+/// gets proxy → … → direct holder (ADR 037 § Client selection policy:
+/// latency-driven proxy preference).
 #[test]
 fn failover_order_prepends_proxies_then_holders() {
     // Holders are all distant (>150ms threshold); two proxies beat the best

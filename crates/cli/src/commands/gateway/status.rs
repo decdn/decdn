@@ -14,7 +14,8 @@ use super::pointer::Held;
 use super::worker::PoolSnapshot;
 use super::{ActivePullView, Capability, Gateway};
 
-/// How long `/_status` waits for the worker to read the store.
+/// How long `/_status` waits for the worker to read the store. A read past
+/// it fills `pool_error` and leaves `pools` `null`.
 const POOL_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Which gateway answers.

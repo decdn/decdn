@@ -171,7 +171,7 @@ async fn run_rotation() -> anyhow::Result<()> {
     );
 
     // ---- 2b. The real rotation, with the daemon stopped as the runbook's "Stop"
-    // step says (adr/appendix-operator-key-rotation.md). SIGTERM runs the final
+    // step says (docs/runbook.md § Rotating operator keys). SIGTERM runs the final
     // redeem sweep, so the step-1 voucher settles even if the hint path had not
     // sent it yet. A SIGKILL skips that sweep, and the restarted daemon redeems
     // only at its next full interval, well past step 7's poll. A stopped daemon

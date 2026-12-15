@@ -490,8 +490,8 @@ struct OpenTally {
     holders: Vec<discovery::DiscoveredHolder>,
     /// Asked participating nodes that answered a signed `NotFound` — reachable, with
     /// a measured RTT, but not holding the blob in their cache store. They
-    /// serve two roles: the proxy-warming candidate pool (ADR 037 § Candidate
-    /// pool) when a holder exists but is distant, and — when NO holder answers
+    /// serve two roles: the proxy-warming candidate pool (ADR 037 § Client
+    /// selection policy: latency-driven proxy preference) when a holder exists but is distant, and — when NO holder answers
     /// — the pull-through serve targets a cold blob's first fetch bootstraps
     /// from (#1911), since a cache miss does not mean the node cannot serve
     /// via its own origin. Always collected, because the second role does not
@@ -765,7 +765,8 @@ pub(crate) fn classify_open(
 }
 
 /// Open `hash` on every one of `candidates` and return the ordered
-/// provider-failover list (#1174, ADR 037 § Fallback): the sequence `fetch`
+/// provider-failover list (#1174, ADR 037 § Client selection policy:
+/// latency-driven proxy preference): the sequence `fetch`
 /// tries in turn, each entry a fallback for the one before it, until one
 /// delivers the blob. Errors only when no asked candidate is reachable to
 /// serve at all — a cache holder OR a participating non-holder that can pull through
@@ -1095,8 +1096,8 @@ pub(crate) fn failover_order(
         node_id: proxy.node_id,
         operator: proxy.operator,
         // Region deliberately dropped rather than carried over: ADR 037
-        // §"Ranking key is measured RTT only" forbids region from influencing
-        // warming, and `region_hint` is only ever read by `select_candidates`'
+        // § Client selection policy: latency-driven proxy preference ranks by
+        // measured RTT only, which forbids region from influencing warming, and `region_hint` is only ever read by `select_candidates`'
         // shortlist and operator logging. Leaving it unset keeps a spoofed
         // region from riding along.
         region_hint: None,
@@ -1741,7 +1742,8 @@ pub async fn resolve_target_node(
     //
     // The bound is applied INSIDE `bootstrap_nodes` (around the read alone)
     // rather than wrapped around discovery from out here. Wrapping from out
-    // here also cancels the ADR 012 § Bootstrap step 4 peer-store fallback,
+    // here also cancels the peer-store fallback of ADR 012 § Bootstrap
+    // Procedure, step 4,
     // so a client with a usable peer store would be handed a hard failure
     // instead of the degraded-but-working fetch the store exists to provide.
     let mut order = discover_provider((chain, site), relays.first(), hash, opts, open).await?;

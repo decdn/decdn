@@ -111,10 +111,10 @@ it reads, so a settlement that the chain does not show stays out.
 
 A receipt links a content hash to a lane signer, a pool and the nodes that
 served it. The chain already links the signer, the pool and the provider at
-redemption ([ADR 017](017-privacy.md#payment-and-identity-linkability-p-02-p-03-p-07)).
+redemption ([ADR 017](017-privacy.md#privacy-surface-inventory)).
 The chain does not link them to a hash. A published receipt adds that link.
 A node's `operator_sig` already proves what that node holds
-([ADR 017](017-privacy.md#operator_sig-as-content-inventory-proof-p-23)). A
+([ADR 017](017-privacy.md#privacy-surface-inventory)). A
 published receipt shows that proof to everyone.
 
 `decdn get` writes a receipt only to the local file that `--receipt` names.

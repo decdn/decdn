@@ -1127,8 +1127,8 @@ impl Publisher {
 }
 
 /// #2186: a node that fills a blob only through ranged admits must publish a
-/// provider record once it verifies the first 64 MiB block (ADR 022 §STORE
-/// Flow, AC 21), and must not re-publish on every later block.
+/// provider record once it verifies the first 64 MiB block
+/// (ADR 022 § Range-keyed partial-holder discovery), and must not re-publish on every later block.
 ///
 /// Drives the real chain — `CacheEngine::admit_bao` → `subscribe_inserts` →
 /// `run_republish` → `Store` → the server's `RecordStore` — with no pull-through

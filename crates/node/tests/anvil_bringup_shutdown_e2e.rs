@@ -267,8 +267,8 @@ async fn run_deploy_script(
                 "FEE_RECIPIENT",
                 "0x000000000000000000000000000000000000fee0",
             )
-            // ADR 019 § Terms Acceptance — DeployProtocol requires a non-zero
-            // genesis terms hash (OperatorRegistry rejects the zero sentinel).
+            // ADR 016 § Operator-terms acceptance: DeployProtocol requires a
+            // non-zero genesis terms hash (OperatorRegistry rejects the zero sentinel).
             .env(
                 "CURRENT_TERMS_HASH",
                 "0x0000000000000000000000000000000000000000000000000000000000000001",

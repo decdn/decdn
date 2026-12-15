@@ -158,7 +158,7 @@ boot chain reads retry. The RPC preflight's own retries show only in its
     otherwise.)
 
   This loop is **not** covered by `decdn_rpc_healthy`. See
-  [appendix-observability § Chain Refresh Metrics](../adr/appendix-observability.md#chain-refresh-metrics).
+  [ADR 019 § Chain state reads](../adr/019-node-onboarding.md#chain-state-reads).
 
 **Remediate:**
 
@@ -227,8 +227,7 @@ decrypt.
 - Recreate the keystore with `decdn key-gen --force` only as a last resort: it
   archives the prior ciphertext to `keystore.json.bak.<ts>` but the node's
   on-chain identity changes with the key. Follow
-  [the operator key-rotation appendix](../adr/appendix-operator-key-rotation.md)
-  instead.
+  [Rotating operator keys](#rotating-operator-keys) instead.
 
 ## ContentBlacklist compliance
 
@@ -938,8 +937,8 @@ identity rotation, host clock skew breaking TLS.
    `network.relay_urls`, `network.external_addrs`, and `network.discovery`;
    the optional `network.discovery.peers` address book is keyed by `NodeId`,
    so a rotated key orphans its entry rather than bridging the rotation); follow
-   [`adr/appendix-operator-key-rotation.md`](../adr/appendix-operator-key-rotation.md)
-   for the staged-rotation procedure that keeps connectivity continuous.
+   [Rotating operator keys](#rotating-operator-keys) for the drained
+   rotation procedure.
 3. Inspect `decdn_iroh_socket_*` metrics for connect failures; high
    failure rates with low success rates indicate NAT/firewall problems
    rather than gossip-layer issues.
@@ -1128,6 +1127,95 @@ Governance needs no action during the outage.
    new contract.
 3. A share still unswept in the old pool stays there. Frequent batched sweeps
    keep that amount small.
+
+## Rotating operator keys
+
+An operator holds two keys: the iroh node key (the `NodeId`) and the
+Ethereum key (the operator address, which also signs `operator_sig`). ADR 016
+§ Operator keys and rotation lists what each rotation keeps and what it
+resets. Rotate on a suspected leak (today), on a schedule, or on a host move.
+
+**Order.** To rotate both keys, rotate the iroh key first, then the Ethereum
+key, inside one drain. On a suspected Ethereum-key compromise, rotate the
+Ethereum key at once and skip the iroh rotation unless that key is suspect
+too.
+
+**Drain first.** Before either rotation, run `decdn node drain` and wait for
+`decdn_streams_active{direction="inbound"} == 0`. The gauge counts unpaid
+discovery opens too. A stop before it reaches zero cuts requesters that were
+about to pay, which costs local reputation with them.
+
+### iroh key
+
+`decdn node rotate-key --key iroh` generates the key, sends
+`OperatorRegistry.bindNodeId(newNodeId)` from the operator address, and
+installs the key at `node.secret` only after the `NodeIdBound` event
+confirms. A failed transaction leaves the old key in place. The command does
+not drain, stop or restart the node, and it works with the daemon down.
+
+1. Drain, then stop the node.
+2. Run `decdn node rotate-key --key iroh`. `--dry-run` prints a node id and
+   writes nothing; that id belongs to a discarded key (`preview_key=true`).
+3. Restart. Confirm `admin_v1_health` answers with `registry_active` true and
+   `decdn_node_uptime_seconds` advances. Peers reach the new NodeId once
+   their registry view has the `NodeIdBound` event.
+4. Un-drain. Keep the old key offline for forensics only.
+
+The deposit, run, tenure, declaration, lanes and reputation stay. The bind
+epoch and the DHT routing-table position reset.
+
+### Ethereum key
+
+`decdn node rotate-key --key eth --new-keystore <PATH>` sends
+`OperatorRegistry.migrate(newAddress, acceptance)` from the current
+keystore. The new keystore signs the acceptance, which also accepts the
+current operator terms (`--accept-terms` for a headless run). Both keystores
+unlock from the same password source. The command checks the target before it
+asks for confirmation. It then sends `OriginAssignment.pruneInactiveOrigin`
+for each namespace that seats the old address, which needs
+`--origin-assignment-address` or `blockchain.origin_assignment_address`.
+Without one it moves no seat and warns. A re-run after a landed migration
+reports `phase=complete` and moves any seat that is left.
+
+1. Drain, then stop the node.
+2. Redeem every lane that pays the old address, watching `decdn_lanes_open`.
+   Then run `decdn node sweep` and `decdn node receive-sweeps` so the old
+   address's protocol share is not left behind.
+3. Create the new keystore and give the new address a small ETH float. It
+   needs no TOKEN: the deposit moves with the call.
+4. Run the command. Check the `Migrated` and `NodeIdBound` events. Each entry
+   under `seats` has a `state`: `confirmed`, `gone` (another caller moved the
+   seat first), `in_flight` or `maybe_broadcast`. Check the transaction of an
+   `in_flight` or `maybe_broadcast` prune before a re-run. A namespace that is
+   suspended has no seats to read; re-run after the suspension ends.
+5. Keep the old keystore until every pool it owns or signs vouchers for is
+   redeemed, closed and reclaimed, or its capabilities have expired. Pools do
+   not move. Issue capabilities from the new key on every new pool.
+6. Restart on the new keystore. Confirm `admin_v1_health` reports
+   `registry_active` true. `decdn_pool_deposit_usdc` reads zero until the new
+   key is paid on a pool.
+7. Un-drain, and open outbound pools from the new address as needed.
+
+Tenure restarts in the current epoch, and the new address holds no capacity
+in that epoch. Local reputation at other nodes resets, because it is keyed by
+the operator address.
+
+A Safe can hold the operator address for the cold paths only, because
+requesters verify `operator_sig` by EOA recovery (ADR 024 § Unimplemented —
+Operator Custody While Serving). Rotating a Safe owner (`swapOwner`) changes
+no address and keeps everything.
+
+### Failure modes
+
+| Symptom | Cause | Action |
+| --- | --- | --- |
+| `rotate-key --key iroh` exits non-zero with `parked_key=<path>` (`submitted=unknown` when the transaction may still be pending) | No receipt read within the 3-minute bound, an unreadable receipt, or no decodable `NodeIdBound` | The new key waits at `node.secret.pending.<node_id>`, not installed. If the transaction confirmed, move it over `node.secret`: no second transaction is needed. If not, delete it and re-run. An ABI-drift diagnosis means the binding probably moved |
+| `decdn node health` reports `binding=mismatch`; the daemon logs a WARN at start | The key on disk was replaced with no `bindNodeId`. No participating address claims the served NodeId, so the DHT does not admit it | Run `decdn node rotate-key --key iroh --bind-existing`, or restore the key the binding names. Restart and confirm `binding=bound` |
+| The node does not start after `bindNodeId` | Bad key install | Restore `node.secret.bak.<ts>`, run `rotate-key --key iroh --bind-existing`, restart |
+| `bindNodeId` or `migrate` reverts `AddressMigrated` or `EnforcedPause` | The address migrated away, or the registry is paused | Rotate from the address `migratedTo` names, or wait for the unpause |
+| `migrate` reverts `MigrationTargetUsed` | The new address registered, claims a NodeId, or migrated before | Create a fresh keystore and re-run |
+| `migrate` reverts `InvalidAcceptance` | Wrong signing key, or the terms hash changed after signing | Re-run; the command signs a fresh digest |
+| `rotate-key --key eth` exits non-zero after sending | The command did not confirm the migration | Check the transaction, then re-run. A landed migration reports `phase=complete` |
 
 ## Testnet funds
 

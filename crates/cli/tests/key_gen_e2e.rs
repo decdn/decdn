@@ -97,7 +97,7 @@ fn force_replaces_existing_keystore() {
 
 /// `--force` must archive both prior keys to `<name>.bak.<ts>` so the
 /// runbook's offline-archive and rollback paths
-/// (`appendix-operator-key-rotation.md` §1 step 9, §5) remain available.
+/// (`docs/runbook.md` § Rotating operator keys) remain available.
 #[test]
 fn force_archives_both_prior_keys() {
     let tmp = TempDir::new().unwrap();

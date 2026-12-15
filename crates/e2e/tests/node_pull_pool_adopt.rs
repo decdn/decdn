@@ -7,8 +7,8 @@
 //! from that opens a *second* deposit beside the first, forgets that one too,
 //! and once its wallet is drained every cache-miss pull fails
 //! `ERC20: transfer amount exceeds balance` with its own escrow sitting idle
-//! on-chain — against ADR 003 §node→node, which says a pool is opened once and
-//! reused and that owner funds are never stranded.
+//! on-chain — against ADR 003 § Deposit Economics, which says a pool is opened once,
+//! reused and fully refundable.
 //!
 //! The unit tests in `crates/node/src/buyer_pool.rs` cover the adoption
 //! DECISION (newest `Open` wins, a `Closing` pool is skipped, an unreachable

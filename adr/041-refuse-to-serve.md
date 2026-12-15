@@ -30,22 +30,15 @@ outcome, not an error.
 
 ### A node-local economics gate on the buy path
 
-`ServeEconomicsPolicy` is a node-local, config-selectable trait. It is a sibling
+The serve-economics policy is node-local and config-selectable. It is a sibling
 to the cache policies of [ADR 040](040-cache-policy.md#adr-040-pluggable-cache-admission-and-eviction-policies), not part of them. Cache
 policy decides what a node keeps; this policy decides what a node buys to serve.
 The gate lives in the node buy path, next to route discovery and ranking. The
 cache engine holds no price logic.
 
-The policy returns a price, not a verdict:
-
-```rust
-pub trait ServeEconomicsPolicy: Send + Sync + std::fmt::Debug {
-    /// The most the node pays upstream, per MB, for this blob now.
-    /// `None` means no economic ceiling; only the static ceiling then applies.
-    /// `Some(v)` bounds the buy; `v` may be zero, which refuses every paid route.
-    fn max_buy_per_mb(&self, ctx: &ServeEconomicsCtx) -> Option<u64>;
-}
-```
+The policy returns a price, not a verdict: the most the node pays upstream,
+per MB, for this blob now. No price means no economic ceiling, so only the
+static ceiling applies. A price of zero refuses every paid route.
 
 Refusal is emergent. The node scans the ranked candidates and buys from the
 first whose quoted rate is at or below the ceiling. When candidates exist but
@@ -106,18 +99,11 @@ profit and loss. A speculative buy of a blob from a source — one that clears o
 because of the market-price band, not the profit-guarantee price — debits that
 source's allowance by the buy cost and tags the blob with its source. Every serve
 of a tagged blob credits the source's allowance the realized margin, capped at
-`B`. The node applies that credit off the serve path. A serve puts the credit on
-a bounded queue. A background task takes it off the queue and applies it. The
-serve's last step then never waits on the allowance ledger. A full queue drops
-the credit. A drop leaves the source's allowance lower than its true profit and
-loss. It can only throttle warming from that source. It can never over-fund the
-source, and the time refill forgives it.
-`decdn_warming_credits_dropped_total` counts every drop, and
-`decdn_warming_credits_applied_total` counts every credit that reaches the
-ledger. An operator reads the two together. A node that is not wired to a
-credit sink enqueues nothing, so it also drops nothing. Zero drops beside a
-climbing apply count is a healthy node. Zero of both is a node that never
-credits at all. Eviction forgets the tag. A blob re-served two or more times
+`B`. The node applies credits off the serve path, through a bounded queue, so a
+serve never waits on the ledger. A full queue or a shutdown drops a credit. A
+drop is conservative: it leaves the allowance lower than its true profit and
+loss, so it can only throttle warming from that source, and the time refill
+forgives it. Eviction forgets the tag. A blob re-served two or more times
 fully refunds its buy, so an honest source stays warm; a blob served once nets the fee skim as a
 loss and stays drained, so a source that keeps selling duds is cut off. A slow
 time refill forgives a transient bad patch. While a source's allowance is
@@ -132,6 +118,22 @@ This caps grief to `B` per source per refill window and keeps the operational
 deposit untouchable. The allowance is node-local state; it is not a wire or
 governance concern.
 
+The gate bounds the forced-loss attack in both buy regimes. The attacker
+controls a sink node that is the sole holder of some blobs, and the clients
+that request them from a victim node.
+
+- **Overpriced route.** The ceiling is at most `max(sell, amortized)`, so a
+  quote above it is refused. To lift `amortized`, the attacker must lift heat,
+  and heat rises only on served, paid requests
+  ([§ Signals](#signals)). So the attacker pays the victim real margin first,
+  and a hot blob stays cached and triggers no second buy. `n_max` and
+  `discount` bound the residual gap between the estimate and realized serves.
+- **At-market dud flood.** The attacker plants many one-hit blobs at the market
+  price. After the sink spends its allowance `B` on duds, the victim buys from
+  it only at the profit-guarantee price. The pool deposit stays protected by
+  the hard solvency floor ([ADR 003](003-payments.md#adr-003-payment-model)),
+  and the TOKEN deposit is never at stake.
+
 ### Signals
 
 - **Sell rate.** The node's configured `payment.rate_per_mb`. The node signs
@@ -140,9 +142,9 @@ governance concern.
 - **Operator share.** The operator basis points are the payment-chain
   pool's immutable `operatorBps`. The node reads the value at startup.
   The node holds no hardcoded split.
-- **Heat.** The frequency estimate from the [ADR 040](040-cache-policy.md#adr-040-pluggable-cache-admission-and-eviction-policies)
-  `FrequencyEstimator`. That estimator observes one sighting per served request
-  at the serve chokepoint. Fills and discovery opens that end without a serve emit no sighting. A node therefore
+- **Heat.** The estimate of the shared frequency estimator
+  ([ADR 040 § The hit signal and its shared estimator](040-cache-policy.md#the-hit-signal-and-its-shared-estimator)).
+  It observes one sighting per served request. Fills and discovery opens that end without a serve emit no sighting. A node therefore
   cannot raise a blob's heat without serving, and paying for, real requests.
 - **Candidate prices.** The signed per-MB rate each candidate returns on its
   discovery open, or that the candidate cache holds from a recent one. The
@@ -208,14 +210,10 @@ loss per source. `policy = "off"` returns no ceiling, so only
 `cache.max_rate_per_mb` applies; that reproduces the static-ceiling-only
 behavior.
 
-The margin policy and the cache policies of [ADR 040](040-cache-policy.md#adr-040-pluggable-cache-admission-and-eviction-policies) share
-one frequency estimator, but each enables it on its own. The node builds the
-estimator when any consumer asks for it: a `tinylfu` admission selector, a
-`tinylfu` eviction selector, or a `margin` serve-economics policy. No feature is
-inert for want of another. A node that runs `margin` alone still gets a live
-heat signal, so a warming blob earns its amortized premium instead of staying
-pinned at the market price. The estimator reads its sketch size from the existing
-`cache.tinylfu.sketch_bytes`.
+The `margin` policy alone makes the node build the shared frequency estimator
+([ADR 040 § The hit signal and its shared estimator](040-cache-policy.md#the-hit-signal-and-its-shared-estimator)),
+so a warming blob earns its amortized premium with the default cache
+selectors.
 
 The `node` layer owns the name-to-implementation mapping and validates the
 values. An unknown policy name is a config error at load, with no silent
@@ -225,37 +223,6 @@ error.
 The policy is node-local. A node's margin target is its own commercial choice.
 The fee split it reads is governed on-chain; the margin policy over that split is
 not. This matches the node-local stance of [ADR 040](040-cache-policy.md#adr-040-pluggable-cache-admission-and-eviction-policies).
-
-### Adversarial reasoning
-
-The gate bounds the forced-loss attack; it does not relocate it. An attacker
-controls a sink node that is the sole holder of blobs and quotes a rate, and
-controls the clients that request them from a victim node.
-
-There are two attacks, one for each buy regime.
-
-**Overpriced route.** The attacker's sink quotes far above the market rate. The
-buy ceiling is at most `max(sell, amortized)`, so a quote above that is refused.
-At a cold `n_hat = 1` the ceiling is the market price. To lift it, the attacker
-must lift `n_hat`, and heat rises only on served, paid requests: the
-[ADR 040](040-cache-policy.md#adr-040-pluggable-cache-admission-and-eviction-policies) estimator observes one sighting per serve at the
-serve chokepoint, never on a fill or a discovery open that ends without a serve. Inflating `n_hat` therefore forces
-the attacker to pay the victim real margin first, and heat and eviction read the
-same signal, so a hot blob stays cached and triggers no second buy. `n_max` and
-`discount` bound the residual gap between the estimate and realized serves.
-
-**At-market dud flood.** The attacker plants many distinct one-hit blobs on its
-sink at the market price. Each clears the warming band and costs the victim the
-fee skim. The per-source warming allowance bounds this: after the sink has spent
-its allowance `B` on duds that never re-serve, the victim buys from it only at
-the profit-guarantee price and stops speculating on it. The allowance is keyed
-on the sink's participating node identity, so the attacker cannot reset it with
-fresh client identities, and a multi-source flood costs one participating seat
-per source. Grief is bounded to `B` per source per refill window, and the
-operational pool deposit, which the hard solvency floor
-([ADR 003](003-payments.md#adr-003-payment-model)) already protects, is never
-the target. A node cannot lose its TOKEN deposit this way, and the allowance
-keeps it from losing its pool deposit.
 
 ## Consequences
 
@@ -282,16 +249,12 @@ keeps it from losing its pool deposit.
   runs; a blob commands only the market price until it warms.
 - Neither the estimate nor the allowance is durable. After a restart a hot blob
   re-enters at the market price and each source's allowance resets to full.
-- Serve credits are best-effort. A full queue drops a credit. A shutdown
-  discards the credits that the drain deadline does not reach. Every drop is
-  conservative, and the node counts it. A source can still read as more drained
-  than its true profit and loss. `decdn_warming_credits_applied_total` is the
-  counter that makes a zero drop count readable, because a serve path that
-  reaches no ledger drops nothing either.
+- Serve credits are best-effort, so a source can read as more drained than its
+  true profit and loss.
 
 ## Acceptance Criteria
 
-1. `ServeEconomicsPolicy` is defined in the `node` buy path, selectable by
+1. The serve-economics policy sits in the node buy path, selectable by
    `cache.serve_economics.policy`, and defaults to a shape that preserves the
    static-ceiling-only behavior when set to `off`.
 2. The margin policy computes `amortized = (operator_bps / 10_000) * n_hat *
@@ -312,16 +275,12 @@ keeps it from losing its pool deposit.
    enforced at buy commit, so a higher rate in a signed response aborts the leg.
 6. The operator share is the pool's immutable `operatorBps`, read at startup;
    the node holds no hardcoded split.
-7. The heat signal comes from the shared `FrequencyEstimator`
-   ([ADR 040](040-cache-policy.md#adr-040-pluggable-cache-admission-and-eviction-policies)), which observes only served requests. The
-   node builds the estimator when any of `tinylfu` admission, `tinylfu`
-   eviction, or `margin` serve-economics is active; each feature enables it
-   independently and none is inert without another.
+7. The heat signal comes from the shared frequency estimator, which observes
+   only served requests, and `margin` alone builds it
+   ([ADR 040 § The hit signal and its shared estimator](040-cache-policy.md#the-hit-signal-and-its-shared-estimator)).
 8. When no candidate clears the ceiling, or discovery finds no holder, the node
    returns `NotFound` and emits no route hint.
 9. Own-origin legs, which buy at rate zero, bypass the gate.
 10. An unknown policy name, a `discount` outside `(0, 1]`, an `n_max` of zero, or
     a non-positive `warming_budget` is a config error at load, with no silent
     fallback.
-11. The workspace builds clean under the anti-panic clippy lints
-    (`unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, `todo`, `unimplemented` denied).

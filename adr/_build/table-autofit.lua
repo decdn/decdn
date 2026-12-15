@@ -19,7 +19,7 @@
 --
 -- Pairs with the page-density config (`_build/book-density.typ` /
 -- `_build/book-margins.yaml`); see the presentational-config note in
--- adr/README.md § Building a single PDF. Wired into both PDF builds.
+-- the adr/Makefile header. Wired into both PDF builds.
 
 function Table(t)
   for i, colspec in ipairs(t.colspecs) do

@@ -1305,7 +1305,7 @@ contract PaymentPoolTest is Test {
     }
 
     // -----------------------------------------------------------------
-    // redeem — unclamped bytes (ADR 003 § Redemption behavior)
+    // redeem — unclamped bytes (ADR 003 § Pool price and bytes)
     //
     // The pool clamps no bytes. A fully paid voucher credits every byte it
     // signs, whatever its per-byte rate, and the bytes ride to the governance
@@ -1786,7 +1786,7 @@ contract PaymentPoolTest is Test {
     }
 
     // -----------------------------------------------------------------
-    // redeemMany — register-batch then redeem-batch (ADR 003 § Batch redemption)
+    // redeemMany — register-batch then redeem-batch (ADR 003 § Redemption and Close)
     // -----------------------------------------------------------------
 
     /// @notice Any caller is a payee for the vouchers addressed to it: the pool

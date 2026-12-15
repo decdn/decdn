@@ -456,7 +456,7 @@ impl ClientHandler {
         // `respond_error` would itself sign the echoed timestamp — mirroring
         // the bad-binding arm below, but with its own code: the request
         // decodes fine, and the remedy is a clock fix, not a protocol fix
-        // (ADR 013 §Application Error Codes).
+        // (ADR 005 § Application error codes).
         let gate_now_us = crate::handlers::timestamp_skew::now_us();
         if let Some(skew_us) =
             crate::handlers::timestamp_skew::excessive_skew_us(req.timestamp_us, gate_now_us)
@@ -583,8 +583,8 @@ impl ClientHandler {
                 .await;
         }
 
-        // Local-denylist gate (ADR 011 §Local Denylist, §On Blacklist Event
-        // step 2: "reject any new StreamRequest for the hash immediately").
+        // Local-denylist gate (ADR 011 § Local Denylist): refuse any new
+        // `StreamRequest` for a listed hash at once.
         //
         // This sits ABOVE the availability check on purpose. `is_evicted` below
         // is only consulted on the `Ok(false)` arm — it answers "we used to have

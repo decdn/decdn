@@ -17,14 +17,14 @@
 //! | Cache misses | [`node_origin`] (the paid node-to-node pull-through origin), [`selection`] (provider choice), [`dht`] (the content DHT) |
 //! | Payment | [`payment_settlement`] (seller-side redemption), [`buyer_pool`] and [`buyer_ledgers`] (buyer-side pools and lanes), [`pool_store`] and [`pool_view`] (lane state), [`onchain_tx`] (transaction submission) |
 //! | Chain watchers | [`chain_events`], [`blacklist_watcher`], [`chain_freshness`], [`binding_check`] |
-//! | Operations | [`admin`] (the loopback admin JSON-RPC server, [Local Admin HTTP]), [`metrics`], [`systemd_watchdog`] |
+//! | Operations | [`admin`] (the loopback admin JSON-RPC server, [Admin surface]), [`metrics`], [`systemd_watchdog`] |
 //!
 //! Wire types live in [`decdn_protocol`]. The config schema and admin RPC types
 //! that the daemon shares with the CLI live in [`decdn_common`].
 //!
 //! [`decdn-client`]: https://docs.rs/decdn-client
 //! [`decdn-cli`]: https://docs.rs/decdn-cli
-//! [Local Admin HTTP]: https://github.com/decdn/decdn/blob/main/adr/appendix-local-admin-http.md
+//! [Admin surface]: https://github.com/decdn/decdn/blob/main/adr/appendix-binaries.md#admin-surface
 
 pub mod admin;
 pub mod attestations;

@@ -555,7 +555,8 @@ async fn a_rejected_non_rolling_voucher_leaves_the_chain_alone() -> anyhow::Resu
 /// has proved on top. A signer that re-seeded from the anchor alone would open
 /// a fresh root beside a frontier the node is still metering, and every reveal
 /// after that would fold nothing — the resume would never converge. The fold
-/// is the node's documented side of the bargain (ADR 005 §Watermark bundle).
+/// is the node's documented side of the bargain (ADR 005 § `VoucherRejected`
+/// semantics).
 #[test]
 fn a_bundle_decodes_with_its_proved_frontier_folded_in() {
     let bundle = WatermarkBundle {

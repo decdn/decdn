@@ -130,8 +130,8 @@ const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const QUIC_MAX_CONCURRENT_BIDI_STREAMS: u32 = 100;
 
 /// Per-stream QUIC receive window on the endpoint: the most unread data a peer
-/// may send on one stream of a connection it opened to this node (ADR 013
-/// § Wire Framing).
+/// may send on one stream of a connection it opened to this node (ADR 005
+/// § Frame ceilings).
 ///
 /// No peer sends bulk data to a node on a connection the peer opened: the
 /// largest frame a node reads there is one [`decdn_protocol::MAX_DHT_FRAME`]. So the endpoint's
@@ -873,7 +873,7 @@ struct ChainHandlers<P: Provider + Clone + 'static> {
     dht_handler: Arc<DhtHandler>,
     dht_routing: Arc<std::sync::Mutex<crate::dht::RoutingTable>>,
     /// The `OperatorRegistry`'s `operator address → regionHint` projection
-    /// (ADR 030), threaded to the node-origin pull path for candidate regions.
+    /// (ADR 001 § Node Region Metadata), threaded to the node-origin pull path for candidate regions.
     registry_regions: Arc<std::sync::RwLock<std::collections::HashMap<Address, String>>>,
     client_handler: Arc<ClientHandler>,
     /// Shared with the reload state (`attach_load_shed`) and the egress-EWMA
@@ -1045,8 +1045,8 @@ async fn build_chain_and_handlers(
     let registered_operators =
         crate::dht::attestation::RegisteredOperators::new(Arc::clone(&operator_to_node))
             .with_refresh(registry.unknown_operator.clone());
-    // Registry multiaddrs as an endpoint address lookup (ADR 001 § Node
-    // Discovery): every bare-`NodeId` dial resolves the node's registry
+    // Registry multiaddrs as an endpoint address lookup
+    // (ADR 001 § Node Discovery (Registry)): every bare-`NodeId` dial resolves the node's registry
     // addresses alongside its pkarr record, so a peer stays directly dialable
     // when the pkarr server is unreachable or its record is not yet published.
     // The same registry snapshot keeps the lookup current.
@@ -1986,7 +1986,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         None
     };
 
-    // Admin HTTP surface (`appendix-local-admin-http.md`). Bind here so startup fails fast on a port
+    // Admin HTTP surface (`appendix-binaries.md` § Admin surface). Bind here so startup fails fast on a port
     // collision rather than after side-effectful subscriptions have
     // registered. The `serve` task itself is spawned later, once the rest of
     // the runtime state it reads is wired.
@@ -2642,8 +2642,7 @@ async fn shutdown<P: Provider + Clone + 'static>(
     //   - `Early` (the default, including SIGTERM/SIGINT and plain
     //     `admin_v1_drain`): stop admin *before* `router.shutdown` so
     //     admin doesn't keep accepting fresh loopback connections
-    //     during drain. This is the original ordering (see
-    //     `appendix-local-admin-http`).
+    //     during drain.
     //   - `AfterRouter` (only when an `admin_v1_drain` call carried
     //     `wait_admin: true`, i.e. `decdn node drain --wait`): keep
     //     admin alive *through* `router.shutdown` so a polling client
@@ -2896,8 +2895,7 @@ async fn build_endpoint(
     let bind_v4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, bind_port);
     let bind_v6 = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, bind_port, 0, 0);
 
-    // Discovery selection is the discovery-provider seam (#818, see
-    // adr/appendix-poc-production-seams.md). Both branches start from
+    // Discovery provider selection (#818). Both branches start from
     // `presets::Minimal` (crypto provider only) and compose the lookup legs
     // explicitly, so the node's own pkarr publisher carries
     // `node_publish_filter` (relay URL plus public IPs) rather than iroh's

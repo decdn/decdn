@@ -1,6 +1,6 @@
 //! `decdn node rotate-key --key eth` — move the operator's on-chain identity
-//! to a new Ethereum address (`appendix-operator-key-rotation.md` § EOA → EOA
-//! migration).
+//! to a new Ethereum address (`docs/runbook.md` § Rotating operator keys,
+//! Ethereum key).
 //!
 //! One `migrate` transaction moves the identity. The current address calls
 //! `migrate(newAddress, acceptance)`, and the registry moves the registration,
@@ -623,7 +623,7 @@ async fn migrate<P: Provider + Clone, S: Signer + Sync>(
     tx: &mut Option<B256>,
 ) -> anyhow::Result<()> {
     let registry_addr = plan.registry;
-    // ADR 019 § Terms Acceptance: the acceptance digest commits to the current
+    // ADR 016 § Operator-terms acceptance: the acceptance digest commits to the current
     // terms hash, so the operator accepts those terms here.
     let terms_hash = registry
         .currentTermsHash()

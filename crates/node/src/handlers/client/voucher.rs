@@ -7,8 +7,8 @@
 //! under the per-lane lock, and records it; a pre-redeem flush covers the
 //! settlement path.
 //!
-//! A proof is one of two things, and they cost very differently (ADR 003 §Two
-//! payment resolutions). A **voucher** is signed: it settles any residual
+//! A proof is one of two things, and they cost very differently
+//! (ADR 003 § Two payment resolutions). A **voucher** is signed: it settles any residual
 //! exactly, and costs an `ecrecover` on this path. A **`ChunkPreimage`** is not:
 //! it advances the lane's claim by one whole chunk for the price of a single
 //! keccak, with no signature to recover and nothing to acknowledge. That
@@ -679,7 +679,7 @@ impl ClientHandler {
                 // aggregate span it covers (`applied.*_delta()` is measured against
                 // the lane watermark, so it is order-independent).
                 //
-                // Advertised-rate check (ADR 003 §Voucher withholding). Match every
+                // Advertised-rate check (ADR 003 §Chunk Cadence). Match every
                 // `RateError` arm (#845) so a future variant is a build failure here.
                 match verify_rate(applied.amount_delta(), applied.bytes_delta(), rate_per_mb) {
                     Ok(()) => {}
@@ -800,7 +800,7 @@ impl ClientHandler {
             // would drop the frontier: it would re-sign from `amount` alone and
             // discard `verified_index` chunks the node has already proved. With
             // it, the signer folds `verified_index × chunk_price` back in — the
-            // same fold a rollover does (ADR 005 §Watermark bundle).
+            // same fold a rollover does (ADR 003 § Resumption folds).
             chain_root: chain.chain_root.into(),
             verified_index: chain.verified_index,
             tip: chain.tip.into(),

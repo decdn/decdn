@@ -22,7 +22,7 @@
 //!
 //! A live connection always holds at least one slot, and two only for the
 //! instant it moves between pools, so at most twice the cap of connections
-//! are live (ADR 013 § Wire Framing). The bound is per pool generation: a
+//! are live (ADR 005 § Frame ceilings). The bound is per pool generation: a
 //! reload that changes the cap builds new pools, and a connection from before
 //! it keeps its old slot until it closes or next parks or wakes, which takes
 //! the new slot from the new pools. A warm connection that waits in the idle

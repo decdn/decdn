@@ -1012,7 +1012,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # redeem_interval_secs = 300                      # redeemer self-tick sweep cadence, the backstop beside the per-voucher hints (#327/#751); default 300s, must be > 0
 # buyer_working_deposit_micro_usdc = 10000000    # deposit when OPENING a pool and refill target on reuse or mid-transfer shortfall; must be > 0; default 10 USDC
 # buyer_max_approve = true                       # unlimited USDC approval for PaymentPool (#744); node default true, decdn client default false (exact deposit-sized approval); set true on the client to opt into unlimited
-# pool_min_remaining_deposit_micro_usdc = 1000000 # refundable floor M the node keeps in reserve on a pool it serves (ADR 003 § Sizing); default 1 USDC
+# pool_min_remaining_deposit_micro_usdc = 1000000 # refundable floor M the node keeps in reserve on a pool it serves (ADR 003 § Pool solvency and the refundable floor `M`); default 1 USDC
 # deposit_warn_epochs = 4            # warn (and see decdn_operator_deposit_epochs_remaining) when the OperatorRegistry deposit pays fewer epochs than this; 0 turns the warning off; default 4
 # CLI-only [blockchain] keys — consumed by the CLI, NOT the daemon.
 # They live here because [blockchain] denies unknown fields and a node's node.toml is
@@ -1120,7 +1120,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # log_format = "pretty"
 # metrics_port = 9090
 # metrics_bind = "127.0.0.1"               # IP the metrics HTTP server binds; default loopback only
-# admin_port = 9191                        # loopback-only; 0 disables (appendix-local-admin-http.md)
+# admin_port = 9191                        # loopback-only; 0 disables (appendix-binaries.md § Admin surface)
 # otlp_endpoint = "http://localhost:4317"  # OTLP gRPC collector (http:// only); enables span export
 
 [security]
