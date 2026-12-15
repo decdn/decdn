@@ -77,7 +77,7 @@ pub const MAX_CLOSER_NODES: usize = 20;
 /// reject here surfaces as that error code via the framing layer.
 pub const MAX_BATCH_STORE_HASHES: usize = 192;
 
-/// Frame ceiling for `cdn/dht/v1`, in payload bytes (ADR 013 § Wire Framing).
+/// Frame ceiling for `cdn/dht/v1`, in payload bytes (ADR 005 § Frame ceilings).
 ///
 /// Every DHT read passes this to [`crate::read_frame`], for requests and
 /// responses alike. The largest legitimate message is a full
@@ -253,12 +253,11 @@ impl<'a> IntoIterator for &'a CloserNodes {
 }
 
 /// Top-level protocol enum for `cdn/dht/v1`. Variant order matches ADR 022
-/// §Message Types and is frozen per ADR 013.
+/// §Message Types and ADR 005 § Protocol enums.
 ///
-/// ⚠️ **VARIANT ORDER FROZEN — ADR 013 §Protocol Enums**
-/// Postcard encodes each variant as its declaration-order index. Reordering,
-/// inserting, or removing a variant is a wire-breaking change requiring an
-/// ALPN version bump (`cdn/dht/v2`). Discriminants are pinned by the
+/// Postcard encodes each variant as its declaration-order index, so the order
+/// is the wire format. Reordering, inserting or removing a variant changes it,
+/// and every side changes in the same release. Discriminants are pinned by the
 /// `dht_message_*_discriminant_is_*` tests in this module — if you change this
 /// enum, those tests will fail and tell you why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,14 +377,11 @@ pub struct StoreRequest {
 }
 
 /// Optional [`FindValueResponse`] extension fields, carried as trailing bytes
-/// after the message via the two-phase pattern (ADR 013 §Tier 1; see
+/// after the message in the same frame (ADR 005 § Wire framing; see
 /// [`encode_find_value_response`] / [`parse_find_value_response_ext`]).
 ///
-/// Empty today. It names the append site for the first field a responder needs —
-/// a coverage hint, a record age, a freshness bound — so that field lands as a
-/// pure append rather than a `cdn/dht/v2` bump. Postcard fills no defaults for
-/// absent trailing fields, which is why the field must go in a separately encoded
-/// extension rather than onto [`FindValueResponse`] itself.
+/// It holds no fields. It is the site for a field a responder needs, such as
+/// a coverage hint, a record age or a freshness bound.
 ///
 /// Anything added here is UNSIGNED and responder-controlled. DHT records carry
 /// no per-record signature (see the module docs), so an extension field is a
@@ -394,17 +390,16 @@ pub struct StoreRequest {
 pub struct FindValueResponseExt {}
 
 /// Optional [`StoreRequest`] extension fields, carried as trailing bytes after
-/// the message via the two-phase pattern (ADR 013 §Tier 1; see
+/// the message in the same frame (ADR 005 § Wire framing; see
 /// [`encode_store_request`] / [`parse_store_request_ext`]).
 ///
-/// Empty today, for the same reason as [`FindValueResponseExt`]: the publisher
-/// side is where a record would gain a TTL hint or a partial-holding range, and
-/// that append must stay Tier-1 after launch.
+/// It holds no fields. It is the site where a record would gain a TTL hint or
+/// a partial-holding range from the publisher side.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct StoreRequestExt {}
 
 /// Encode a [`DhtMessage::FindValueResponse`] with its optional trailing
-/// [`FindValueResponseExt`] (ADR 013 §Tier 1, two-phase).
+/// [`FindValueResponseExt`] (ADR 005 § Wire framing).
 ///
 /// Typed per variant rather than taking pre-serialized bytes, so an extension
 /// cannot be attached to a message it does not belong to.
@@ -424,7 +419,7 @@ pub fn encode_find_value_response(
 }
 
 /// Encode a [`DhtMessage::Store`] with its optional trailing [`StoreRequestExt`]
-/// (ADR 013 §Tier 1, two-phase). Typed per variant, as above.
+/// (ADR 005 § Wire framing). Typed per variant, as above.
 ///
 /// # Errors
 ///
@@ -443,15 +438,15 @@ pub fn encode_store_request(
 /// Parse the trailing [`FindValueResponseExt`] bytes returned as the remainder
 /// by [`crate::decode_message`] after a `DhtMessage::FindValueResponse`.
 ///
-/// An empty remainder ⇒ [`FindValueResponseExt::default`]. Trailing bytes beyond
-/// the known fields are tolerated for forward compatibility (ADR 013 §Tier 1).
+/// An empty remainder ⇒ [`FindValueResponseExt::default`]. Bytes after the
+/// known fields are ignored.
 ///
 /// # Errors
 ///
 /// Returns a [`postcard::Error`] if a non-empty remainder is not a valid
 /// `FindValueResponseExt` prefix. While [`FindValueResponseExt`] holds no fields it consumes
-/// no bytes and cannot fail; the signature carries the error so that adding the
-/// first field is a pure append here too.
+/// no bytes and cannot fail; the signature carries the error so that a field
+/// added to it needs no signature change here.
 pub fn parse_find_value_response_ext(
     remainder: &[u8],
 ) -> Result<FindValueResponseExt, postcard::Error> {
@@ -465,15 +460,15 @@ pub fn parse_find_value_response_ext(
 /// Parse the trailing [`StoreRequestExt`] bytes returned as the remainder by
 /// [`crate::decode_message`] after a `DhtMessage::Store`.
 ///
-/// An empty remainder ⇒ [`StoreRequestExt::default`]. Trailing bytes beyond the
-/// known fields are tolerated for forward compatibility (ADR 013 §Tier 1).
+/// An empty remainder ⇒ [`StoreRequestExt::default`]. Bytes after the known
+/// fields are ignored.
 ///
 /// # Errors
 ///
 /// Returns a [`postcard::Error`] if a non-empty remainder is not a valid
 /// `StoreRequestExt` prefix. While [`StoreRequestExt`] holds no fields it consumes
-/// no bytes and cannot fail; the signature carries the error so that adding the
-/// first field is a pure append here too.
+/// no bytes and cannot fail; the signature carries the error so that a field
+/// added to it needs no signature change here.
 pub fn parse_store_request_ext(remainder: &[u8]) -> Result<StoreRequestExt, postcard::Error> {
     if remainder.is_empty() {
         Ok(StoreRequestExt::default())
@@ -537,7 +532,7 @@ pub struct BatchStoreRequest {
     /// `(hash, coverage, attestation)` entries being published in this batch.
     /// Capped at [`MAX_BATCH_STORE_HASHES`] (ADR 022 §STORE Flow); oversize
     /// values fail decode (the handler maps that to `MALFORMED_MESSAGE` 0x03
-    /// per ADR 013).
+    /// per ADR 005 § Application error codes).
     #[serde(deserialize_with = "deserialize_batch_entries")]
     pub entries: Vec<(ContentHash, Coverage, OriginAttestation)>,
     /// Single holder for the batch. Per ADR 022 §STORE Flow the receiver

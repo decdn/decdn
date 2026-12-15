@@ -3,7 +3,7 @@
 //! Pairs with the `decdn-node` daemon: this binary carries every command
 //! a human types in a terminal (probe, get, pools, publishing, node
 //! admin). The `node` subcommand group talks to a running daemon over the
-//! loopback admin RPC surface (`appendix-local-admin-http.md`) and fails
+//! loopback admin RPC surface (`appendix-binaries.md` § Admin surface) and fails
 //! cleanly on a publisher's laptop where no daemon is running.
 //!
 //! Its one direct write is the top-level error boundary in `main`; everything

@@ -143,8 +143,8 @@ fn min_payment_clears_rate_check() -> anyhow::Result<()> {
 }
 
 /// One chunk prices to exactly the advertised per-MB rate with no rounding
-/// at any rate, because `CHUNK_BYTES == BYTES_PER_MB` — the identity ADR 003
-/// §Chunk sizing rests on.
+/// at any rate, because `CHUNK_BYTES == BYTES_PER_MB`, the identity ADR 003
+/// § Chunk Cadence rests on.
 #[test]
 fn one_chunk_is_exactly_the_per_mb_rate() {
     let f = min_payment(decdn_protocol::client::CHUNK_BYTES, 100);

@@ -115,8 +115,8 @@ struct Bucket {
 }
 
 impl Bucket {
-    /// A source's first ledger entry holds the full allowance (ADR 041 §The
-    /// per-source warming allowance), the same state a never-touched source
+    /// A source's first ledger entry holds the full allowance
+    /// (ADR 041 § The per-source warming allowance), the same state a never-touched source
     /// reads as.
     fn full(budget: i64) -> Self {
         Self {

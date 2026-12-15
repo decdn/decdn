@@ -464,7 +464,7 @@ async fn run_journey() -> anyhow::Result<()> {
 }
 
 /// A node id is a claim by its operator address, so a second address may
-/// claim one that another address already claims (ADR 003 § Node Registry).
+/// claim one that another address already claims (ADR 016 § `NodeId` claims).
 ///
 /// The second claim takes nothing from the first. Peers and clients attribute
 /// a node's responses to the address its `operator_sig` recovers to on the

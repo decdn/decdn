@@ -1,4 +1,4 @@
-//! `decdn node deregister` — leave the registry (ADR 003 § Node Registry).
+//! `decdn node deregister` — leave the registry (ADR 016 § Node registry).
 //!
 //! The reverse of `decdn node register`. `deregisterNode()` ends the
 //! operator's run and removes the node from the registered set. The deposit

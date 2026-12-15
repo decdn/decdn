@@ -28,10 +28,11 @@
 //! Every message is a postcard encoding behind a varint length prefix. Each read
 //! caps the prefix at its frame ceiling — [`MAX_CLIENT_CONTROL_FRAME`],
 //! [`MAX_STREAM_RESPONSE_FRAME`], [`MAX_CHUNK_FRAME`] or [`MAX_DHT_FRAME`]
-//! ([ADR 013 § Wire Framing]). A signed message has a frozen
-//! base: the fields its signature covers. Unsigned fields travel as trailing
-//! bytes after the base. [`decode_message`] returns them as a remainder, and the
-//! `parse_*_ext` functions read them ([ADR 013 § Three Tiers of Evolution]).
+//! ([ADR 005 § Frame ceilings]). A signed message has a
+//! base: the fields its signature covers. Unsigned fields travel as an
+//! extension after the base in the same frame. [`decode_message`] returns them
+//! as a remainder, and the `parse_*_ext` functions read them
+//! ([ADR 005 § Wire framing]).
 //!
 //! ```
 //! use decdn_protocol::{ClientMessage, StreamRequest, decode_message, encode_message};
@@ -59,8 +60,8 @@
 //!
 //! [ADR 005]: https://github.com/decdn/decdn/blob/main/adr/005-protocol.md
 //! [ADR 022]: https://github.com/decdn/decdn/blob/main/adr/022-content-discovery.md
-//! [ADR 013 § Wire Framing]: https://github.com/decdn/decdn/blob/main/adr/013-schema-evolution.md#wire-framing
-//! [ADR 013 § Three Tiers of Evolution]: https://github.com/decdn/decdn/blob/main/adr/013-schema-evolution.md#three-tiers-of-evolution
+//! [ADR 005 § Frame ceilings]: https://github.com/decdn/decdn/blob/main/adr/005-protocol.md#frame-ceilings
+//! [ADR 005 § Wire framing]: https://github.com/decdn/decdn/blob/main/adr/005-protocol.md#wire-framing
 //! [`decdn-incentive`]: https://docs.rs/decdn-incentive
 
 pub mod chain_id;
@@ -116,7 +117,7 @@ pub const ALPN_CLIENT: &[u8] = b"cdn/client/v1";
 pub const ALPN_DHT: &[u8] = b"cdn/dht/v1";
 
 /// Connection or stream rejected by a node's concurrency cap or rate limiter
-/// (ADR 013 §0x10).
+/// (ADR 005 § Application error codes).
 ///
 /// A node that sheds a whole connection (the connection cap or a per-connection
 /// limiter, before any application stream exists) sends it as
@@ -132,8 +133,8 @@ pub const ALPN_DHT: &[u8] = b"cdn/dht/v1";
 pub const APP_ERR_RATE_LIMITED: u32 = 0x10;
 
 /// Request refused because its `timestamp_us` differs from the node's clock
-/// by more than 30 seconds (ADR 013 §Application Error Codes; ADR 005
-/// §`cdn/client/v1`). The signed response body echoes the requester's
+/// by more than 30 seconds (ADR 005 § Application error codes, ADR 005
+/// § Signer binding). The signed response body echoes the requester's
 /// timestamp into the EIP-712 signed set, so a node refuses such a request
 /// with no signed response.
 ///

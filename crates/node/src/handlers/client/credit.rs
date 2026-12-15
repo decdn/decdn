@@ -86,8 +86,8 @@ impl ClientHandler {
     /// latency; § Pool solvency, re-checks).
     ///
     /// - The takedown check runs before every frame. A takedown that lands
-    ///   mid-stream stops delivery at the next frame (ADR 011 § On Blacklist
-    ///   Event). It resets the stream, and a client that resumes gets the signed
+    ///   mid-stream stops delivery at the next frame (ADR 011 § Enforcement).
+    ///   It resets the stream, and a client that resumes gets the signed
     ///   refusal from the open-time gate.
     /// - The attestation check runs before every frame too. A node serves a
     ///   hash only while it holds a live origin attestation for it (ADR 005

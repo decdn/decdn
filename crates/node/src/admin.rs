@@ -1,4 +1,4 @@
-//! Loopback-only admin JSON-RPC server (`appendix-local-admin-http.md`).
+//! Loopback-only admin JSON-RPC server (`appendix-binaries.md` § Admin surface).
 //!
 //! Wire types (the `AdminRpc` trait, DTOs, error codes, [`parse_hash_arg`]) live
 //! in [`decdn_common::admin`] so the user-facing `decdn` CLI can speak the

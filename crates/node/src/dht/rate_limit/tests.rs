@@ -120,8 +120,8 @@ fn disabled_layer_admits_all() {
     }
 }
 
-// ---- #648: two-stage batch token accounting (ADR 022 §Batch token
-// accounting). `admit_batch_extra` is stage 2: after `check` has
+// ---- #648: two-stage batch token accounting (ADR 022 § DHT Rate
+// Limiting). `admit_batch_extra` is stage 2: after `check` has
 // charged the stage-1 frame token, it consumes up to `extra` (= n-1)
 // more units narrowest-first with short-circuit, exactly as `extra`
 // separate `StoreRequest` admissions would. ----

@@ -286,7 +286,7 @@ impl StagedKeystore {
     pub fn commit(mut self) -> anyhow::Result<Option<PathBuf>> {
         // Archiving (inside `install_staged`) keeps the prior ciphertext rather
         // than destroying it: the operator key-rotation runbook
-        // (`appendix-operator-key-rotation.md` §5) relies on rollback to the prior
+        // (`docs/runbook.md` § Rotating operator keys) relies on rollback to the prior
         // key, and the offline-archive requirement applies symmetrically here.
         let bak = decdn_common::identity::install_staged(&self.tmp, &self.target)?;
         self.committed = true;

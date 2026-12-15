@@ -154,10 +154,8 @@ fn stream_request_two_phase_with_ext() -> Result<(), crate::framing::FrameError>
     Ok(())
 }
 
-/// Forward compatibility (ADR 013 §Tier 1): a future field appended to
-/// `StreamRequestExt` shows up as extra trailing bytes; an old parser reads
-/// the known fields and ignores the rest rather than failing on EOF. This is
-/// exactly what embedding `ext` as a struct field would have broken.
+/// Bytes after the known `StreamRequestExt` fields are ignored: the parser
+/// reads the known fields and does not fail on the rest.
 #[test]
 fn stream_request_ext_tolerates_future_trailing_bytes() -> Result<(), postcard::Error> {
     let ext = sample_ext();
@@ -403,9 +401,9 @@ fn only_the_gate_stops_keep_the_last_proof() {
     }
 }
 
-// Pins `TopLevelEnum::VARIANT_COUNT` to the highest discriminant so a future
-// variant addition must update the count the ADR 013 unknown/known
-// classifier relies on.
+// Pins `TopLevelEnum::VARIANT_COUNT` to the highest discriminant so a
+// variant addition must update the count the unknown/known classifier
+// relies on (ADR 005 § Protocol enums).
 #[test]
 fn client_message_variant_count_matches_discriminants() -> Result<(), postcard::Error> {
     use crate::framing::TopLevelEnum;
@@ -723,15 +721,16 @@ fn encode_chunk_frame_golden_bytes() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn encode_chunk_frame_rejects_an_empty_payload() {
-    // The floor moved off `ChunkData::new` for this path, so it needs its own pin:
-    // ADR 005 §Non-empty chunk must hold for every frame the crate can emit.
+    // This path builds no `ChunkData`, so the floor needs its own pin: the
+    // non-empty chunk rule of ADR 005 § Per-stream states must hold for every
+    // frame the crate can emit.
     assert_eq!(
         crate::client::encode_chunk_frame(&[]),
         Err(MessageValidationError::EmptyChunk)
     );
 }
 
-/// The public single-buffer door carries the ADR 013 ceiling too, and reports the
+/// The public single-buffer door carries the ADR 005 frame ceiling too, and reports the
 /// FRAME length it refused rather than the payload length it was handed.
 ///
 /// Without this the ceiling is only pinned on the two hot-path encoders, and this
@@ -813,8 +812,9 @@ async fn encode_chunk_frame_headers_matches_framed_encode_chunk_frame()
 /// The floor and the ceiling of the hot-path encoders, which inherit neither
 /// from `encode_chunk_frame`.
 ///
-/// The floor is ADR 005 §Non-empty chunk (#1088): `encode_chunk_frame_headers` is
-/// the door the serve paths use and it is built on `encode_chunk_data_header`, so
+/// The floor is the non-empty chunk rule of ADR 005 § Per-stream states (#1088):
+/// `encode_chunk_frame_headers` is the door the serve paths use and it is built
+/// on `encode_chunk_data_header`, so
 /// the invariant the pull-side inactivity deadline rests on is only as good as
 /// their own rejection.
 ///
@@ -1447,7 +1447,7 @@ fn widest_bundle() -> WatermarkBundle {
 }
 
 /// The widest legitimate `StreamResponse` fits [`MAX_STREAM_RESPONSE_FRAME`]
-/// (ADR 013 § Wire Framing): a served outcome with a full size proof, an
+/// (ADR 005 § Frame ceilings): a served outcome with a full size proof, an
 /// origin attestation, a full [`MAX_COVERAGE_BYTES`] coverage bitmap and
 /// eight full-width payment pools. The widest refusal is far smaller. The
 /// payer reads every response against that ceiling. Both sizes are pinned
@@ -1517,7 +1517,7 @@ fn stream_response_frame_ceiling_holds_the_largest_response()
 }
 
 /// Every `cdn/client/v1` message the node reads, at its widest legitimate
-/// encoding, fits [`MAX_CLIENT_CONTROL_FRAME`] (ADR 013 § Wire Framing). The
+/// encoding, fits [`MAX_CLIENT_CONTROL_FRAME`] (ADR 005 § Frame ceilings). The
 /// node reads the request and every payment proof against that ceiling, so a
 /// message that outgrew it would be refused on the wire. The `StreamRequest`
 /// size is pinned exactly so the ceiling's headroom stays visible.

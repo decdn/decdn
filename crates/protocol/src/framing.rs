@@ -1,4 +1,4 @@
-//! Length-prefixed wire framing for deCDN ALPNs (ADR 013).
+//! Length-prefixed wire framing for deCDN ALPNs (ADR 005 § Wire framing).
 //!
 //! Every message on every QUIC stream is `varint(len) || postcard_bytes[0..len]`.
 //! The varint uses postcard's native continuation-bit encoding (7 data bits per
@@ -7,11 +7,11 @@
 //! Receivers read the varint length, reject anything above the ALPN's frame
 //! ceiling before allocation, allocate exactly that many bytes, then deserialize
 //! the frame with [`decode_message`] (a thin wrapper over
-//! [`postcard::take_from_bytes`] that preserves the trailing remainder for
-//! future Tier-1 extension fields).
+//! [`postcard::take_from_bytes`] that returns the trailing remainder, which
+//! holds a message's extension fields).
 //!
 //! Every read names its own ceiling, sized to the largest legitimate message
-//! that can arrive at that read (ADR 013 § Wire Framing). The ceilings live
+//! that can arrive at that read (ADR 005 § Frame ceilings). The ceilings live
 //! beside the messages they bound: [`crate::client::MAX_CLIENT_CONTROL_FRAME`],
 //! [`crate::client::MAX_STREAM_RESPONSE_FRAME`], [`crate::client::MAX_CHUNK_FRAME`]
 //! and [`crate::dht::MAX_DHT_FRAME`]. There is no global ceiling, so no read can
@@ -56,7 +56,7 @@ pub fn encode_message<M: Serialize>(msg: &M) -> Result<Vec<u8>, FrameError> {
 }
 
 /// Decode a frame into a message and the unconsumed remainder. The remainder
-/// is reserved for Tier-1 extension fields (ADR 013 §Tier 1).
+/// holds the message's extension fields (ADR 005 § Wire framing).
 pub fn decode_message<M: DeserializeOwned>(frame: &[u8]) -> Result<(M, &[u8]), FrameError> {
     Ok(postcard::take_from_bytes::<M>(frame)?)
 }
@@ -68,7 +68,7 @@ pub fn decode_message<M: DeserializeOwned>(frame: &[u8]) -> Result<(M, &[u8]), F
 ///
 /// Implementors expose their declared-variant count so the framing layer can
 /// tell an *unknown* discriminant (a variant this build does not know —
-/// ADR 013 `UNSUPPORTED_MESSAGE`, `0x01`) apart from a genuine parse fault
+/// ADR 005 `UNSUPPORTED_MESSAGE`, `0x01`) apart from a genuine parse fault
 /// (`MALFORMED_MESSAGE`, `0x03`) after a failed [`decode_message`].
 pub trait TopLevelEnum {
     /// Number of declared variants. Postcard assigns discriminants
@@ -77,7 +77,7 @@ pub trait TopLevelEnum {
     const VARIANT_COUNT: u32;
 }
 
-/// Classify a failed top-level-enum decode per ADR 013: return `true` iff the
+/// Classify a failed top-level-enum decode per ADR 005 § Protocol enums: return `true` iff the
 /// frame's leading discriminant names a variant at or beyond
 /// `M::VARIANT_COUNT` — i.e. an unknown/unsupported variant the receiver must
 /// answer with `UNSUPPORTED_MESSAGE` (`0x01`) rather than `MALFORMED_MESSAGE`
@@ -193,7 +193,7 @@ fn decode_varint_prefix(buf: &[u8]) -> Result<Option<(u32, usize)>, FrameError> 
 /// The length prefix is validated against `max` *before* any payload
 /// allocation, so a peer cannot make the reader buffer more than `max` bytes.
 /// Pass the frame ceiling for the messages that can arrive at this read
-/// (ADR 013 § Wire Framing): a ceiling sized to the largest legitimate message
+/// (ADR 005 § Frame ceilings): a ceiling sized to the largest legitimate message
 /// keeps a stalled oversized frame from pinning memory.
 ///
 /// # Errors

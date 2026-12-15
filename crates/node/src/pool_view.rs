@@ -1,4 +1,5 @@
-//! `getPool`-fed pool view for the serve path (ADR 003 §Sizing).
+//! `getPool`-fed pool view for the serve path (ADR 003 § Pool solvency and the
+//! refundable floor `M`).
 //!
 //! The `cdn/client/v1` serve handler holds no RPC client, but two of its gates
 //! need a pool-level chain quantity per request:
@@ -45,7 +46,7 @@ use decdn_incentive::payment_pool::SignerAuthorization;
 use tokio::time::Instant;
 
 /// Wall-clock cadence for the serve loops' mid-stream pool-solvency re-check
-/// (ADR 003 §Pool solvency policy).
+/// (ADR 003 § Pool solvency and the refundable floor `M`).
 ///
 /// The re-check reads the held pool read to catch a pool other lanes drain
 /// `remaining` down on mid-stream. Per-stream throughput is bounded (credit
@@ -146,8 +147,8 @@ pub trait PoolView: Send + Sync + std::fmt::Debug {
     /// chain call. The serve loop pairs it with the `cap` the node already holds on
     /// the lane to test `held_cap − spent` headroom at the [`POOL_RECHECK_INTERVAL`]
     /// cadence, so a signer draining its shared `cap` at another node mid-stream stops
-    /// this stream before it over-delivers unredeemable bytes (ADR 003 §Pool
-    /// solvency).
+    /// this stream before it over-delivers unredeemable bytes
+    /// (ADR 003 § Pool solvency and the refundable floor `M`).
     ///
     /// - `Some(spent)` — the `spent` of the latest held read, `0` for a signer
     ///   that read unregistered.

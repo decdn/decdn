@@ -145,7 +145,7 @@ const FIRST_FRAME_BYTES: u64 = 4 * decdn_bao_range::CHUNK_GROUP_BYTES;
 /// the rule reduces to purely stream-idle.
 pub(crate) const APP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-// QUIC application error codes (ADR 013 §Application Error Codes). A clean
+// QUIC application error codes (ADR 005 § Application error codes). A clean
 // voucher rejection does NOT use these — it writes a `StreamError` frame and
 // finishes the stream so the reason survives.
 const APP_ERR_NO_ERROR: u32 = 0x00;
@@ -547,7 +547,7 @@ enum ServeRejectReason {
     /// [`StreamError::Declined`] (ADR 005 §Open-time refusal classes).
     RangeNotSatisfiable,
     /// A pull-through request this node cannot land under its `max_blob_size`
-    /// cap on bytes held for one blob (ADR 005 §`max_blob_size` enforcement):
+    /// cap on bytes held for one blob (ADR 005 § Error Handling and Retry Semantics):
     /// the node already holds the cap's worth before it commits, or its fill
     /// ends at the cap mid-stream. The node reads only its own store, never
     /// the upstream's `total_bytes` (#1895), and never the request's offset. Ships the wire [`StreamError::Declined`] (see
@@ -790,8 +790,8 @@ pub struct ClientHandlerDeps {
     /// The served per-MB price, fixed at startup. Reprice by restarting the
     /// daemon (see `runtime::reload::warn_restart_required_sections`).
     pub rate_per_mb: u64,
-    /// Peers this node quotes zero (`payment.free_peers`, ADR 005 § Quote
-    /// rules). A hot reload swaps the set in place, and each request reads
+    /// Peers this node quotes zero (`payment.free_peers`,
+    /// ADR 005 § Quote rules). A hot reload swaps the set in place, and each request reads
     /// it once. Empty quotes `rate_per_mb` to every peer.
     pub free_peers: FreePeers,
     /// Cap on concurrently served streams within one connection — the
@@ -2176,7 +2176,7 @@ impl ClientHandler {
     /// client's cue here is the absence of the `StreamEnd` sentinel — the same
     /// convention every other mid-stream fault uses. The QUIC code is
     /// [`APP_ERR_NO_ERROR`] because this is a compliance action, not a protocol
-    /// fault by either party, and ADR 013 §Application Error Codes reserves
+    /// fault by either party, and ADR 005 § Application error codes reserves
     /// `0x03` for peers that misbehaved; coding it as a fault would have the
     /// client penalise this node's reputation for discharging a takedown. A
     /// client that re-requests the hash gets the signed `Declined`
@@ -2281,7 +2281,7 @@ impl ProtocolHandler for ClientProtocol {
     }
 }
 
-/// Error from the request read path carrying the ADR 013 app error code to
+/// Error from the request read path carrying the ADR 005 app error code to
 /// propagate to the peer.
 struct StreamReadError {
     err: anyhow::Error,
@@ -2334,14 +2334,14 @@ enum FirstMessage {
 
 /// Read the first framed [`ClientMessage`] on a stream with a timeout. A
 /// [`ClientMessage::StreamRequest`] yields [`FirstMessage::Delivery`] (with its
-/// [`StreamRequestExt`] parsed from the trailing bytes — the ADR 005 two-phase
-/// pattern; an absent extension yields `StreamRequestExt::default()`). Any other
+/// [`StreamRequestExt`] parsed from the trailing bytes,
+/// ADR 005 § Wire framing; an absent extension yields `StreamRequestExt::default()`). Any other
 /// variant is a protocol fault.
 ///
 /// The read is capped at [`decdn_protocol::MAX_CLIENT_CONTROL_FRAME`]. A request
 /// is a few hundred bytes, so a length prefix past the ceiling is refused with
 /// `MESSAGE_TOO_LARGE` before the payload is buffered: a stalled oversized
-/// frame cannot pin memory for the read timeout (ADR 013 § Wire Framing).
+/// frame cannot pin memory for the read timeout (ADR 005 § Frame ceilings).
 async fn read_first_message(recv: &mut RecvStream) -> Result<FirstMessage, StreamReadError> {
     let frame = match tokio::time::timeout(
         REQUEST_READ_TIMEOUT,
@@ -2372,8 +2372,8 @@ async fn read_first_message(recv: &mut RecvStream) -> Result<FirstMessage, Strea
                     app_code: APP_ERR_MALFORMED_MESSAGE,
                 }
             })?;
-            // Value checks are kept out of the parse so forward-compatible
-            // trailing bytes don't couple to them (ADR 005 two-phase). Gate here
+            // Value checks are kept out of the parse so decode does not
+            // couple to them (ADR 005 § Wire framing). Gate here
             // rather than at each use: a malformed client binding or capability
             // signature is a protocol error, and this wire boundary is its only
             // enforcement point.
@@ -2388,7 +2388,7 @@ async fn read_first_message(recv: &mut RecvStream) -> Result<FirstMessage, Strea
             app_code: APP_ERR_UNSUPPORTED_MESSAGE,
         }),
         Err(e) => {
-            // ADR 013: an unknown enum discriminant closes with
+            // ADR 005: an unknown enum discriminant closes with
             // UNSUPPORTED_MESSAGE (0x01), not MALFORMED_MESSAGE (0x03). A
             // genuine parse fault (in-range discriminant, bad payload) stays
             // MALFORMED.

@@ -1,4 +1,4 @@
-//! The CAIP-2 chain identifier (ADR 005 § Pool identifier). It is the chain
+//! The CAIP-2 chain identifier (ADR 005 § Payment pool routing). It is the chain
 //! part of the [`crate::PoolAccount`] that names a payment pool on the wire.
 //!
 //! A [`ChainId`] is a namespace, a colon and a reference, such as
@@ -45,8 +45,8 @@ pub enum ChainIdError {
     BadReference,
 }
 
-/// A CAIP-2 chain identifier, such as `eip155:42161` (ADR 005 § Pool
-/// identifier).
+/// A CAIP-2 chain identifier, such as `eip155:42161` (ADR 005 § Payment
+/// pool routing).
 ///
 /// The value is always well formed: [`ChainId::new`], [`FromStr`] and the
 /// serde decoder refuse a string that breaks the CAIP-2 rules. It is `Copy`

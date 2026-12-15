@@ -1197,8 +1197,8 @@ async fn cache_still_holds(cache: &decdn_cache::CacheEngine, hash: &ContentHash)
 /// nothing: the record would advertise no block a requester can fetch. That
 /// covers a cache event for a hash the store no longer holds, a partial with no
 /// whole block, a coverage query that faulted, and the empty blob, which spans
-/// no block and is discoverable by a stream open alone (ADR 022 § Consistency
-/// rule).
+/// no block and is discoverable by a stream open alone (ADR 005 § Coverage
+/// consistency).
 ///
 /// A hash with no live origin attestation sends nothing either (ADR 022
 /// § Origin Attestation): it stays scheduled, and publishes once the node

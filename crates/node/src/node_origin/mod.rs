@@ -653,7 +653,7 @@ pub struct NodeOriginDeps {
     /// Node metrics for the paid-pull observability counters (#831).
     pub metrics: Arc<Metrics>,
     /// The `OperatorRegistry`'s `operator address → regionHint` projection
-    /// (ADR 030), read to fill each candidate's region for the selection
+    /// (ADR 001 § Node Region Metadata), read to fill each candidate's region for the selection
     /// geo-diversity tie-break.
     pub registry_regions: Arc<std::sync::RwLock<HashMap<Address, String>>>,
     /// Resolved pull tuning.
@@ -1643,7 +1643,7 @@ async fn open_candidate(
         rate_per_mb,
         rtt_ms: rtt,
         reputation: peer_reputation(deps, operator),
-        // The answering operator's self-attested region (ADR 030), read from
+        // The answering operator's self-attested region (ADR 001 § Node Region Metadata), read from
         // the `OperatorRegistry` projection; empty when it publishes none.
         // Drives the geo-diversity tie-break tier (selection.rs).
         region: crate::dht::operator_registry::region_of(&deps.registry_regions, operator)
@@ -2472,9 +2472,9 @@ fn classify_pull_failure(
         // A throughput-floor abort is non-attributable (#1797), the same class as
         // `OurDeadline`: a stream that falls below the floor may be slow because of the link,
         // congestion, or our own slow consumption, none of which the peer can be blamed for,
-        // and a throughput signal is spoofable in both directions (ADR 005 §Non-empty, ADR
-        // 008). So it is metered and the `(peer, hash)` pair is suppressed — which stops a
-        // peer that accepts a stream and then stalls from burning a candidate slot on every
+        // and a throughput signal is spoofable in both directions
+        // (ADR 008 § Local Score Calculation). So it is metered and the `(peer, hash)` pair is
+        // suppressed — which stops a peer that accepts a stream and then stalls from burning a candidate slot on every
         // miss — but no `Outcome` is recorded and reputation is untouched. `PullStalled` and
         // `PullTimeout` stay distinct metrics; the only difference from `OurDeadline` here is
         // the counter.
@@ -2625,7 +2625,7 @@ pub(super) fn warn_leg_no_progress(
 /// consumes. Reputation is local-only (ADR 008) and keyed by operator address:
 /// each node ranks operators from its own observations, with no network
 /// aggregation. An unseen operator scores neutral (local `initial_score`), so a
-/// cold provider ranks neither favoured nor excluded (ADR 008 §Cold-Start).
+/// cold provider ranks neither favoured nor excluded (ADR 008 § Local Scoring).
 #[allow(clippy::cast_possible_truncation)] // reputation ∈ [0,1]; f32 has ample precision for a ranking weight.
 fn peer_reputation(deps: &NodeOriginDeps, operator: Address) -> f32 {
     deps.local_rep.score(operator) as f32

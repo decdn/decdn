@@ -549,8 +549,8 @@ fn a_correctly_folded_rollover_preserves_the_total() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// ADR 003 §Rollover: a payer that folds LESS than the frontier the node
-/// proved is REFUSED. Adopting the new root would retire the old chain and
+/// ADR 003 § Chain length and rollover: a payer that folds LESS than the
+/// frontier the node proved is REFUSED. Adopting the new root would retire the old chain and
 /// discard the difference, so the voucher is rejected before anything is
 /// adopted and the lane's claim is exactly as strong afterwards as before.
 ///
@@ -936,7 +936,7 @@ fn a_non_advancing_voucher_cannot_retire_a_proved_chain() -> anyhow::Result<()> 
 /// A node that rejects mid-chain reports its anchor AND the frontier its chain
 /// has proved, and the payer's side of the bargain is to fold
 /// `verified_index × chunk_price` into the amount it re-signs (ADR 005
-/// §Watermark bundle). A voucher that does fold is no longer stale: it pays
+/// § `VoucherRejected` semantics). A voucher that does fold is no longer stale: it pays
 /// for every chunk the frontier proved, so it may retire the chain and open a
 /// fresh one — and this is the ONLY way out, since a payer that re-signed the
 /// anchor alone would be refused by the test above and every reveal it sent

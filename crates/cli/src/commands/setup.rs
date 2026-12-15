@@ -467,8 +467,8 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
     //      slate from the list parsed at the top of `run`), so a set over the
     //      on-chain size ceiling, or on a keyed node a bad
     //      `network.external_addrs` entry, fails before the terms prompt and
-    //      any transaction. ADR 019
-    //      § Terms Acceptance: the operator accepts the current terms *before*
+    //      any transaction. ADR 016
+    //      § Operator-terms acceptance: the operator accepts the current terms *before*
     //      any transaction, so a refusal / stale-client abort happens before
     //      any TOKEN moves. ----
     let registration = if already_registered {
@@ -727,8 +727,8 @@ fn registration_status(
     }
 }
 
-/// ADR 019 § Terms Acceptance for `setup`: read the network's current terms
-/// hash and require the operator to accept it. Returns the hash to feed a due
+/// ADR 016 § Operator-terms acceptance for `setup`: read the network's
+/// current terms hash and require the operator to accept it. Returns the hash to feed a due
 /// registration.
 async fn accept_current_terms<P: Provider + Clone>(
     registry: &OperatorRegistry::OperatorRegistryInstance<P>,

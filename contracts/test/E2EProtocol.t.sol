@@ -329,7 +329,7 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
     ) internal view returns (bytes32, bytes32) {
         // The cooperative close: a sealed voucher (zero root, zero price)
         // settling exactly `amount`, which is the shape a finalized delivery
-        // actually redeems (ADR 003 §The chain walk is fallback-only).
+        // actually redeems (ADR 003 § Two payment resolutions).
         bytes32 structHash = keccak256(
             abi.encode(VOUCHER_TYPEHASH, poolId, signer_, provider_, amount, bytesDelivered, bytes32(0), uint256(0))
         );

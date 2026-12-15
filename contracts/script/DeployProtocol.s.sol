@@ -33,8 +33,8 @@ import { IMessageTransmitterV2 } from "../src/interfaces/ICctpV2.sol";
 ///           - `INITIAL_TOKEN_HOLDER`      — 1B TOKEN recipient at genesis; for a
 ///                                            `BETA_TOKEN` deploy, the distributor,
 ///                                            which must be the `--sender`
-///           - `CURRENT_TERMS_HASH`        — genesis terms hash per ADR 019
-///                                            § Terms Acceptance; no default, and
+///           - `CURRENT_TERMS_HASH`        — genesis terms hash per ADR 016
+///                                            § Operator-terms acceptance; no default, and
 ///                                            `OperatorRegistry` rejects the zero sentinel
 ///           - `LAUNCH_K`                  — launch burn share per Mbps per epoch,
 ///                                            18 decimals (ADR 042 § k); no default
@@ -151,7 +151,7 @@ contract DeployProtocol is BaseProtocolDeploy {
         // withhold the role from `DecdnGovernor` until the transition batch runs
         // (see `script/TransitionToGovernor.s.sol`, issue #1175).
         cfg.bootstrapMultisig = vm.envOr("BOOTSTRAP_MULTISIG", address(0));
-        // ADR 019 § Terms Acceptance — genesis operator-terms hash
+        // ADR 016 § Operator-terms acceptance: genesis operator-terms hash
         // (keccak256 of the shipped TERMS.md). REQUIRED, no default: genesis
         // must commit to a real (possibly draft) terms version, and
         // `OperatorRegistry`'s constructor rejects the zero sentinel. This forbids

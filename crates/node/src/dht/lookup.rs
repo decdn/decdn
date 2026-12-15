@@ -1,5 +1,5 @@
-//! Requester-side iterative `FindValue` lookup (ADR 022
-//! §`FIND_VALUE` Flow + §Lookup integrity).
+//! Requester-side iterative `FindValue` lookup and its lookup-integrity filters
+//! (ADR 022 § `FIND_VALUE` Flow (Cache Miss → DHT Lookup)).
 //!
 //! Wraps the per-RPC primitive [`super::client::find_value`] in a
 //! standard Kademlia iteration with α=3 parallelism, three response
@@ -19,7 +19,7 @@
 //! convergence case lets the caller fall back to the on-chain
 //! origin-directory ([`super::OriginDirectory`]) per ADR 022 § `FIND_VALUE` Flow.
 //!
-//! ## Three filters (ADR 022 § Lookup integrity)
+//! ## Lookup-integrity filters (ADR 022 § `FIND_VALUE` Flow (Cache Miss → DHT Lookup))
 //!
 //! Applied in order to **every** `FindValueResponse`:
 //! 1. **XOR-distance** — drop `closer_nodes` entries whose distance
@@ -44,8 +44,9 @@
 //! from.
 //!
 //! After filtering, the surviving provider set is **randomised**
-//! before return. ADR 022 § Lookup integrity: "Randomization on the requester is
-//! the load-bearing defense against ordering manipulation."
+//! before return. ADR 022 § `FIND_VALUE` Flow (Cache Miss → DHT Lookup):
+//! "Randomization on the requester is the defense against ordering
+//! manipulation."
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -526,7 +527,7 @@ fn fold_response(
 }
 
 // ============================================================
-// Filter helpers (ADR 022 § Lookup integrity) — pure free functions.
+// Filter helpers, pure free functions (ADR 022 § FIND_VALUE Flow (Cache Miss → DHT Lookup)).
 // ============================================================
 
 /// Filter 1: drop `closer_nodes` entries whose XOR distance to
@@ -548,7 +549,7 @@ fn filter_xor_closer(closer_nodes: Vec<NodeId>, target: &Hash, responder: &NodeI
 /// Filter 2: drop non-participating `NodeId`s. Applies symmetrically to
 /// `closer_nodes` and `providers` (the caller invokes once per
 /// field). The DHT routing pool is restricted to participating nodes per
-/// ADR 022 § Lookup integrity.
+/// ADR 022 § `FIND_VALUE` Flow (Cache Miss → DHT Lookup).
 #[must_use]
 fn filter_participating(
     nodes: Vec<NodeId>,
@@ -799,8 +800,8 @@ impl LookupState {
     }
 
     /// Consume state, return the surviving provider set with order
-    /// randomised, then truncated to K. ADR 022 § Lookup integrity requires
-    /// randomisation of the *surviving* set — shuffle precedes
+    /// randomised, then truncated to K. ADR 022 § `FIND_VALUE` Flow (Cache
+    /// Miss → DHT Lookup) requires randomisation of the *surviving* set — shuffle precedes
     /// truncation so the truncated K is a random sample, not a
     /// deterministic prefix.
     fn into_lookup(self) -> Lookup {

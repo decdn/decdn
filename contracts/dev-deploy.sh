@@ -103,7 +103,7 @@ log "CCTP = $CCTP"
 
 # --- Deploy protocol ---------------------------------------------------------
 log "deploying governance-chain suite (DeployProtocol)"
-# ADR 019 § Terms Acceptance — DeployProtocol requires a non-zero genesis
+# ADR 016 § Operator-terms acceptance: DeployProtocol requires a non-zero genesis
 # operator-terms hash (OperatorRegistry rejects the zero sentinel). For local dev
 # any non-zero placeholder is fine; production supplies keccak256(TERMS.md).
 # DeployProtocol also requires INITIAL_VETTER (a deploy with no genesis

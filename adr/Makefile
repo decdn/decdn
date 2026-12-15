@@ -1,11 +1,11 @@
-# adr/Makefile — build the ADR PDFs without copy-pasting pandoc from README.md
+# adr/Makefile: build the ADR PDFs and run the reference-hygiene guards.
 #
 #   make              # build both PDFs (mermaid-rendered, the canonical build)
 #   make book         # reading-order adrs-book.pdf only
 #   make numeric      # numeric adrs.pdf only
 #   make MERMAID=0    # build without mermaid-filter (content-soundness /
 #                     # environments lacking mmdc/puppeteer); diagrams ship
-#                     # as raw source text — see README "Building a single PDF"
+#                     # as raw source text
 #   make clean        # remove the generated PDFs
 #   make check-book-list   # fail if a numbered/appendix .md is missing from
 #                          # the reading-order list — or listed but not on disk
@@ -15,8 +15,26 @@
 #   make check-no-section-numbers # fail on numeric §N refs or numbered headings
 #   make check-refs             # all four reference-hygiene guards above
 #
-# This Makefile is the single source of truth for the build invocation;
-# README.md documents *what* the builds are and points here for *how*.
+# Dependencies: pandoc, typst (the PDF engine) and, for the canonical build,
+# mermaid-filter (`npm install -g mermaid-filter`; it pulls in headless
+# Chromium through puppeteer, about 150 MB). The canonical build takes about a
+# minute, most of it rendering diagrams, and adds npm's global bin to PATH.
+#
+# adrs.pdf is the numeric build: architecture.md, every numbered ADR, every
+# appendix, then glossary.md. adrs-book.pdf is the reading-order build: the
+# files of architecture.md § Reading Order in that order, with the
+# _build/part-*.md dividers and the _build/preface.md notice. It runs
+# _build/strip-meta-sections.lua, which drops "Deferred & Open" and
+# "Alternatives Considered" sections and the overview's Reading Order (the
+# book's part dividers and TOC are the reading order). "Cross-ADR Impact" stays.
+# The numeric build keeps every section.
+#
+# DENSITY (_build/book-margins.yaml + _build/book-density.typ: 1.6/1.8 cm
+# margins, 10 pt, linestretch 1.0) and TABLEFIT (_build/table-autofit.lua:
+# content-aware typst column widths) change whitespace only, no content. They
+# take the book from about 430 to about 260 pages (MERMAID=0). Drop either flag
+# to render the same content at pandoc's defaults.
+#
 # Recipes run from the adr/ directory, so every path below is adr/-relative.
 
 DATE    := $(shell date +%F)
@@ -53,8 +71,9 @@ NUMERIC_SRCS  := $(sort $(wildcard [0-9]*.md))
 APPENDIX_SRCS := $(sort $(wildcard appendix-*.md))
 
 # Reading-order build: hand-maintained thematic order with part dividers.
-# MUST stay in lockstep with architecture.md § Reading Order — there is no
-# auto-generation (see README and `make check-book-list`).
+# MUST stay in lockstep with architecture.md § Reading Order. Nothing
+# generates it; `make check-book-list` catches a file on disk that the list
+# misses, or a listed file that is gone.
 BOOK_SRCS := \
   _build/preface.md \
   architecture.md \
@@ -70,19 +89,15 @@ BOOK_SRCS := \
   026-tokenomics.md 042-participation-and-capacity-burn.md \
   _build/part-5-verification.md \
   008-reputation.md 011-content-takedown.md \
-  030-node-region-self-attestation.md \
   _build/part-6-governance.md \
   009-governance.md 036-capacity-voting-weight.md 016-contract-interactions.md \
   _build/part-7-operations.md \
   019-node-onboarding.md 040-cache-policy.md 041-refuse-to-serve.md \
   _build/part-8-supporting.md \
-  013-schema-evolution.md 017-privacy.md \
+  017-privacy.md \
   _build/part-9-appendices.md \
   appendix-bundles.md appendix-observability.md \
-  appendix-l2-deployment.md \
-  appendix-binaries.md \
-  appendix-local-admin-http.md appendix-operator-key-rotation.md \
-  appendix-operator-upgrade-path.md appendix-gateway.md \
+  appendix-l2-deployment.md appendix-binaries.md appendix-gateway.md \
   appendix-pull-receipts.md \
   glossary.md
 

@@ -1695,7 +1695,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
     }
 
     // -----------------------------------------------------------------
-    // Multiaddrs and region (ADR 030)
+    // Multiaddrs and region (ADR 001 § Node Region Metadata)
     // -----------------------------------------------------------------
 
     function test_updateMultiaddrs_sizeAndBackToBack() public {

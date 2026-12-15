@@ -29,7 +29,7 @@
 //! The signatures mirror the server-side message types: callers
 //! provide the request fields, get back the response struct. Error
 //! handling surfaces via `anyhow::Result`; a peer that closes the
-//! stream with an ADR 013 application error code (rate-limited,
+//! stream with an ADR 005 application error code (rate-limited,
 //! malformed) surfaces as an `anyhow` error the caller logs and retries
 //! on its next cycle.
 
@@ -132,7 +132,7 @@ pub async fn store(
         coverage,
         attestation,
     };
-    // Encode through the typed two-phase helper (ADR 013 §Tier 1) so the
+    // Encode through the typed extension helper (ADR 005 § Wire framing) so the
     // client half mirrors the server's `parse_store_request_ext` seam: the
     // `StoreRequestExt` is appended here (empty today) and the payload is
     // sent as pre-encoded bytes via `exchange_payload`.

@@ -77,7 +77,7 @@ use clap::{Parser, Subcommand};
                   origin index and bundle, node admin, key-gen, config). The \
                   `node` subcommand group talks to a running daemon over \
                   the loopback admin RPC surface \
-                  (`appendix-local-admin-http.md`) and fails cleanly on a \
+                  (`appendix-binaries.md` § Admin surface) and fails cleanly on a \
                   host with no daemon running."
 )]
 pub struct Cli {
@@ -142,7 +142,7 @@ pub enum Command {
     /// submits no transaction the primitives don't.
     Setup(SetupArgs),
     /// Operator-local admin commands that query a running node
-    /// over its loopback HTTP surface (`appendix-local-admin-http.md`).
+    /// over its loopback HTTP surface (`appendix-binaries.md` § Admin surface).
     Node(NodeArgs),
     /// Index an origin root in place (`index`) and write the manifest of one
     /// of its folders (`bundle`): offline, config-free work on a directory or

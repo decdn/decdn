@@ -18,22 +18,23 @@
 //!     `decdn_incentive`.
 //!     The outcome (the size proof or the refusal class) is unsigned.
 //!   - `Voucher.signature` — an EIP-712 secp256k1 voucher signature; the wire
-//!     carries `{signature, amount}` and the receiver reconstructs the full typed
-//!     data `{poolId, signer, provider, amount, bytesDelivered}` from stream
-//!     context (ADR 005 §Voucher wire format, `decdn_incentive::Voucher`).
+//!     carries `{signature, amount, bytes_delivered, chain_root, chunk_price}`
+//!     and the receiver reconstructs the full typed data `{poolId, signer,
+//!     provider, amount, bytesDelivered, chainRoot, chunkPrice}` from stream
+//!     context (ADR 005 § Client identity binding, `decdn_incentive::Voucher`).
 //!
-//! # Signed-field freezing (ADR 013 §Signed Field Freezing)
+//! # Signed and unsigned fields (ADR 005 § Signed and unsigned fields)
 //!
-//! The signed set on [`StreamResponseBody`] is the `cdn/client/v1` v1 baseline.
-//! Any change to it is a Tier-3 ALPN bump. New unsigned fields go on
-//! [`StreamResponseExt`].
+//! [`StreamResponseBody`] holds the signed set. Unsigned fields go on
+//! [`StreamResponseExt`]. A change to the signed set changes the signer and
+//! every verifier in the same release.
 //!
 //! # Variant order
 //!
-//! [`ClientMessage`], [`StreamError`], and [`VoucherRejectReason`] all have
-//! **frozen** variant order — postcard encodes each variant as its
-//! declaration-order index. Reordering is a wire-breaking change; the
-//! `*_discriminant_is_*` / `*_variant_order` tests lock the assignments.
+//! Postcard encodes each variant of [`ClientMessage`], [`StreamError`] and
+//! [`VoucherRejectReason`] as its declaration-order index, so the order is the
+//! wire format. The `*_discriminant_is_*` / `*_variant_order` tests lock the
+//! assignments.
 
 use serde::{Deserialize, Serialize};
 
@@ -66,13 +67,13 @@ pub const CHUNK_BYTES: u64 = MB_BYTES;
 pub const MAX_CHAIN_LENGTH: u8 = 255;
 
 /// Frame ceiling for every `cdn/client/v1` message the node reads, in payload
-/// bytes (ADR 013 § Wire Framing).
+/// bytes (ADR 005 § Frame ceilings).
 ///
 /// The node reads a [`StreamRequest`] and every later payment proof against it.
 /// The largest legitimate message is a [`StreamRequest`] with a
 /// [`crate::MAX_POOL_ACCOUNT_LEN`]-byte pool account, a client binding and a
 /// capability: 473 bytes, since every signature on the wire is a 65-byte EOA
-/// signature. The ceiling leaves headroom for Tier-1 extension fields and
+/// signature. The ceiling leaves headroom for new extension fields and
 /// refuses a larger frame before the reader buffers it. It is also the wire
 /// bound on `owner_signature`, which decode checks only for being non-empty.
 /// The `client_control_frame_ceiling_holds_the_largest_message` test pins the
@@ -80,13 +81,13 @@ pub const MAX_CHAIN_LENGTH: u8 = 255;
 pub const MAX_CLIENT_CONTROL_FRAME: u32 = 4 * 1024;
 
 /// Frame ceiling for the [`StreamResponse`] a payer reads, in payload bytes
-/// (ADR 013 § Wire Framing).
+/// (ADR 005 § Frame ceilings).
 ///
 /// The largest legitimate response carries a full [`crate::MAX_SIZE_PROOF_BYTES`]
 /// size proof, an origin attestation, a
 /// [`crate::coverage::MAX_COVERAGE_BYTES`] coverage bitmap and
 /// [`crate::MAX_PAYMENT_POOLS`] full-width payment pools: 6,299 bytes. The
-/// ceiling leaves headroom for Tier-1 extension fields and refuses a larger
+/// ceiling leaves headroom for new extension fields and refuses a larger
 /// frame before the reader buffers it. The node reads no response, so this
 /// ceiling adds nothing to the node's reader buffers. The
 /// `stream_response_frame_ceiling_holds_the_largest_response` test pins the
@@ -94,7 +95,7 @@ pub const MAX_CLIENT_CONTROL_FRAME: u32 = 4 * 1024;
 pub const MAX_STREAM_RESPONSE_FRAME: u32 = 8 * 1024;
 
 /// Frame ceiling for the node → payer delivery stream, in payload bytes
-/// (ADR 013 § Wire Framing): one [`ClientMessage::ChunkData`] that carries a
+/// (ADR 005 § Frame ceilings): one [`ClientMessage::ChunkData`] that carries a
 /// full [`CHUNK_BYTES`] payload — 1,048,580 bytes.
 ///
 /// ADR 005 §`cdn/client/v1` forbids a sender to cross a [`CHUNK_BYTES`] payment
@@ -121,14 +122,12 @@ pub const VOUCHER_SIG_LEN: usize = 65;
 /// [`ClientBinding::validate`].
 pub const BINDING_SIG_LEN: usize = 65;
 
-/// Top-level protocol enum for `cdn/client/v1`. Variant order is frozen per
-/// ADR 013 — new variants MUST be appended at the end.
+/// Top-level protocol enum for `cdn/client/v1` (ADR 005 § Protocol enums).
 ///
-/// ⚠️ **VARIANT ORDER FROZEN — ADR 013 §Protocol Enums**
-/// Postcard encodes each variant as its declaration-order index. Reordering,
-/// inserting, or removing a variant is a wire-breaking change requiring an ALPN
-/// version bump (`cdn/client/v2`). The discriminant assignments are locked by
-/// the `client_message_*_discriminant_is_*` tests.
+/// Postcard encodes each variant as its declaration-order index, so the order
+/// is the wire format. Reordering, inserting or removing a variant changes it,
+/// and every side changes in the same release. The discriminant assignments
+/// are locked by the `client_message_*_discriminant_is_*` tests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMessage {
     /// discriminant 0 — payer → node, opens a delivery.
@@ -224,17 +223,12 @@ impl ClientMessage {
 /// serve time (ADR 005 § Signer binding). `byte_offset` supports seek/resume on failover — the requester
 /// reconnects to another node and resumes from the last BLAKE3-verified byte.
 ///
-/// This struct holds **only the frozen base fields** (ADR 013 §Tier 1). The
-/// optional [`StreamRequestExt`] is carried as **separate trailing bytes** after
-/// this message in the frame, parsed via [`parse_stream_request_ext`] — *not* as
-/// an embedded field. This is the ADR 005 §Client identity binding two-phase
-/// deserialization pattern: keeping the base frozen and parsing extension bytes
-/// separately means a future field added to [`StreamRequestExt`] stays
-/// backward-compatible (old senders simply emit fewer trailing bytes; new
-/// optional fields are appended and old receivers skip them). Embedding `ext` as
-/// a nested struct field instead would break old `Some(...)` senders the moment
-/// a field is added (postcard would hit EOF inside the nested struct). Use
-/// [`encode_stream_request`] to build the wire payload with an optional `ext`.
+/// This struct holds **only the base fields** (ADR 005 § Wire framing). The
+/// optional [`StreamRequestExt`] is a second postcard value after this message
+/// in the same frame, parsed via [`parse_stream_request_ext`], not an embedded
+/// field. A frame with no bytes after the message carries the default
+/// extension. Use [`encode_stream_request`] to build the wire payload with an
+/// optional `ext`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamRequest {
     /// BLAKE3 hash of the requested blob (iroh `Hash`, 32 bytes).
@@ -249,7 +243,7 @@ pub struct StreamRequest {
     /// corrupt delivery. The node layer converts this to an alloy `U256`;
     /// keeping it `[u8; 32]` here (like `hash`/`pool_id`) leaves `protocol`
     /// alloy-free. Billing-agnostic but load-bearing for routing, so it lives in
-    /// the frozen base — every node reads it for origin routing (a node with no
+    /// the base: every node reads it for origin routing (a node with no
     /// chain origin directory configured resolves nothing from it).
     pub namespace_id: [u8; 32],
     /// The `PaymentPool` contract that holds `pool_id` (ADR 005 § Payment pool
@@ -269,7 +263,7 @@ pub struct StreamRequest {
     /// non-zero `byte_len` lets a node scope a cache-miss origin fetch to exactly
     /// the requested bytes and meters payment over the range (ADR 005 §Bounded
     /// byte ranges, ADR 037 §Origin-tier pull-through). Billing-relevant, so it
-    /// lives in the frozen base — every node must understand it.
+    /// lives in the base: every node must understand it.
     pub byte_len: u64,
     /// Requester-generated microseconds since the Unix epoch, echoed back.
     /// Read from the requester's current wall clock. It must lie within 30
@@ -284,8 +278,9 @@ pub struct StreamRequest {
 pub const NO_NAMESPACE: [u8; 32] = [0u8; 32];
 
 /// Optional [`StreamRequest`] extension fields (ADR 005 §Client identity
-/// binding), carried as trailing bytes after the `StreamRequest` message via the
-/// two-phase pattern (see [`encode_stream_request`] / [`parse_stream_request_ext`]).
+/// binding), carried as a second postcard value after the `StreamRequest`
+/// message in the same frame (ADR 005 § Wire framing; see
+/// [`encode_stream_request`] / [`parse_stream_request_ext`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct StreamRequestExt {
     /// Off-chain client identity binding (address + attesting signature). Grouped
@@ -382,8 +377,7 @@ impl WireCapability {
 impl StreamRequestExt {
     /// Validate the (if present) client binding and capability. Called by the
     /// node on the receive path after [`parse_stream_request_ext`]; kept
-    /// separate from parsing so forward-compatible trailing bytes don't couple
-    /// to value checks.
+    /// separate from parsing so decode does not couple to value checks.
     ///
     /// # Errors
     ///
@@ -409,7 +403,7 @@ impl StreamRequestExt {
 }
 
 /// Encode a `cdn/client/v1` `StreamRequest` frame payload with an optional
-/// trailing [`StreamRequestExt`] (ADR 005 §Client identity binding, two-phase).
+/// trailing [`StreamRequestExt`] (ADR 005 § Wire framing).
 ///
 /// The result is the full frame payload to pass to [`crate::write_frame`]: the
 /// postcard-encoded `ClientMessage::StreamRequest(req)` followed, when `ext` is
@@ -435,9 +429,7 @@ pub fn encode_stream_request(
 /// [`crate::decode_message`] after a `ClientMessage::StreamRequest`.
 ///
 /// An empty remainder ⇒ [`StreamRequestExt::default`] (no client binding, no
-/// capability, no pull-through). Trailing bytes beyond the known fields are tolerated for
-/// forward compatibility (ADR 013 §Tier 1): a future optional field appended to
-/// [`StreamRequestExt`] is read by new receivers and skipped by old ones.
+/// capability, no pull-through). Bytes after the known fields are ignored.
 ///
 /// # Errors
 ///
@@ -453,7 +445,7 @@ pub fn parse_stream_request_ext(remainder: &[u8]) -> Result<StreamRequestExt, po
 
 /// Node → payer response to a [`StreamRequest`] (ADR 005 §`cdn/client/v1`).
 ///
-/// **This struct holds only the frozen base** (ADR 013 §Tier 1): the signed
+/// **This struct holds only the base** (ADR 005 § Signed and unsigned fields): the signed
 /// [`StreamResponseBody`] and the `operator_sig` covering it. Unsigned fields live
 /// in [`StreamResponseExt`], which travels as separate trailing bytes — see
 /// [`encode_stream_response`] / [`parse_stream_response_ext`].
@@ -463,7 +455,7 @@ pub fn parse_stream_request_ext(remainder: &[u8]) -> Result<StreamRequestExt, po
 /// (enforced via [`StreamResponse::validate`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamResponse {
-    /// Signed body. Its wire layout is frozen per ADR 013.
+    /// Signed body: the field set `operator_sig` covers.
     pub body: StreamResponseBody,
     /// EIP-712 secp256k1 signature over `body`'s signed fields (ADR 005
     /// § Signer binding; produced by the `decdn_incentive` stream signer). Always exactly
@@ -472,12 +464,11 @@ pub struct StreamResponse {
 }
 
 /// Optional [`StreamResponse`] extension fields, carried as trailing bytes after
-/// the `StreamResponse` message via the two-phase pattern (ADR 013 §Tier 1; see
+/// the `StreamResponse` message in the same frame (ADR 005 § Wire framing; see
 /// [`encode_stream_response`] / [`parse_stream_response_ext`]).
 ///
-/// Nothing here is covered by `operator_sig`. New fields are appended to the END
-/// and MUST be `Option<T>` or have a meaningful `Default`; insertions and
-/// reordering are Tier-3.
+/// Nothing here is covered by `operator_sig`. Postcard is positional, so the
+/// field order is the wire format.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct StreamResponseExt {
     /// What the node answered: the blob's size with its proof, or a refusal.
@@ -660,10 +651,9 @@ impl StreamResponseExt {
     /// proof; `ok == false` ⇒ a delivery-side refusal, never the
     /// mid-stream-only [`StreamError::VoucherRejected`].
     ///
-    /// Separate from parsing so forward-compatible trailing bytes do not couple
-    /// to value checks, and separate from [`StreamResponse::validate`] because
-    /// the rule spans the frozen base and the extension — a receiver holds both
-    /// and must call each.
+    /// Separate from parsing so decode does not couple to value checks, and
+    /// separate from [`StreamResponse::validate`] because the rule spans the
+    /// signed base and the extension: a receiver holds both and must call each.
     ///
     /// # Errors
     ///
@@ -683,8 +673,7 @@ impl StreamResponseExt {
 }
 
 /// Encode a [`StreamResponse`] with its optional trailing [`StreamResponseExt`]
-/// (ADR 013 §Tier 1, two-phase). See [`encode_stream_request`] for why the two
-/// values are encoded separately.
+/// (ADR 005 § Wire framing), the same layout as [`encode_stream_request`].
 ///
 /// # Errors
 ///
@@ -704,8 +693,8 @@ pub fn encode_stream_response(
 /// [`crate::decode_message`] after a `ClientMessage::StreamResponse`.
 ///
 /// An empty remainder ⇒ [`StreamResponseExt::default`] (no error code, which is
-/// only valid alongside `ok == true`). Trailing bytes beyond the known fields
-/// are tolerated for forward compatibility (ADR 013 §Tier 1).
+/// only valid alongside `ok == true`). Bytes after the known fields are
+/// ignored.
 ///
 /// # Errors
 ///
@@ -719,9 +708,8 @@ pub fn parse_stream_response_ext(remainder: &[u8]) -> Result<StreamResponseExt, 
     }
 }
 
-/// Signed fields of a [`StreamResponse`] (ADR 005 § Signer binding). Layout is frozen per
-/// ADR 013 — future additions go on [`StreamResponse`] as optional unsigned
-/// fields, not here.
+/// Signed fields of a [`StreamResponse`] (ADR 005 § Signer binding). Unsigned
+/// fields go on [`StreamResponseExt`], not here.
 ///
 /// `rate_per_mb` is bounded by [`MAX_RATE_PER_MB`] at the wire boundary via the
 /// shared `deserialize_rate_per_mb` hook (#378), keeping the bound bilateral
@@ -933,8 +921,8 @@ pub const CHUNK_FRAME_HEADERS_MAX: usize = 11;
 /// ([`encode_chunk_frame_headers`]) and send the payload uncopied beside them.
 ///
 /// The non-empty floor is checked here rather than inherited from [`ChunkData::new`],
-/// since no [`ChunkData`] is built. That keeps the ADR 005 §Non-empty chunk invariant
-/// true of every frame this crate can emit, by either door.
+/// since no [`ChunkData`] is built. That keeps the non-empty chunk rule of ADR 005
+/// § Per-stream states true of every frame this crate can emit, by either door.
 ///
 /// # Errors
 ///
@@ -1104,7 +1092,7 @@ pub(crate) const fn chunk_frame_postcard_len(payload_len: usize) -> usize {
     1usize.saturating_add(varint).saturating_add(payload_len)
 }
 
-/// Payer → node cumulative payment voucher (ADR 005 §Voucher wire format).
+/// Payer → node cumulative payment voucher (ADR 005 § Client identity binding).
 ///
 /// The wire carries `{signature, amount, bytes_delivered, chain_root,
 /// chunk_price}`; the receiver reconstructs the full EIP-712 typed data
@@ -1251,7 +1239,7 @@ pub struct WatermarkBundle {
     /// The preimage bytes at `verified_index`; all-zero when the node has
     /// verified none. Echoed so a re-seeding signer folds
     /// `verified_index × chunk_price` back into the amount it re-signs rather
-    /// than dropping the frontier (ADR 005 §Watermark bundle).
+    /// than dropping the frontier (ADR 005 § `VoucherRejected` semantics).
     pub tip: [u8; 32],
     /// The `chunk_price` the node's last-accepted voucher was signed at.
     pub chunk_price: u64,
@@ -1364,7 +1352,7 @@ impl StreamError {
 /// mirror `decdn_incentive::PoolError` ∪ `VoucherError` one-to-one; the
 /// handler-side conversion `voucher_reject_reason` matches those exhaustively
 /// so a new `PoolError` variant fails to compile until this enum is extended
-/// (ADR 005 §Mirror obligation). The other variants are emitted directly by the
+/// (ADR 005 § `VoucherRejected` semantics). The other variants are emitted directly by the
 /// `cdn/client/v1` handler: [`Self::CapabilityExpired`] fires when the signer's
 /// capability has passed its expiry; [`Self::PoolExhausted`] fires when the
 /// pool's remaining deposit can no longer fund further credit;

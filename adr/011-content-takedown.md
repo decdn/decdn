@@ -1,6 +1,5 @@
 # ADR 011: Content Takedown and Origin Assignment
 
-**Date:** 2026-03-30
 **Status:** Accepted
 
 ## Context
@@ -42,62 +41,27 @@ The list informs honest operators. It does not punish. An operator who ignores i
 tag = blake3::derive_key("decdn deny-tag v1", H)
 ```
 
-`H` is the 32-byte BLAKE3 content hash. The node computes the tag of each hash it looks up and tests it against its local tag set. A regional body computes the tag from the hash in the notice it acts on, so it never fetches the content. The derivation lives in `decdn_protocol::deny_tag`.
+`H` is the 32-byte BLAKE3 content hash. The node computes the tag of each hash it looks up and tests it against its local tag set. A regional body computes the tag from the hash in the notice it acts on, so it never fetches the content.
 
 ### Region key
 
-A region key is the canonical region code, left-aligned and zero-padded in `bytes32`, the same packing as Solidity's `bytes32("DE")`. The canonical code is an ISO 3166-1 alpha-2 code: trimmed, uppercased and checked against the allowlist in `decdn_protocol::region`. `bytes32(0)` is never a valid region. The contract stores `bytes32` keys at every layer, so the value a body writes is byte-identical to the value a node reads.
+A region key is the canonical region code, an ISO 3166-1 alpha-2 code, left-aligned and zero-padded in `bytes32`, the same packing as Solidity's `bytes32("DE")`. `bytes32(0)` is never a valid region. The contract stores `bytes32` keys at every layer, so the value a body writes is byte-identical to the value a node reads.
 
 ### Contract: ContentBlacklist
 
-```solidity
-interface IContentBlacklist {
-    // Regional lists. Only the body registered for `region` calls these.
-    // addTag on a listed tag emits TagAdded with the new notice digest and
-    // appends no ledger record. removeTag reverts TagNotListed on an absent tag.
-    function addTag(bytes32 region, bytes32 tag, bytes32 noticeDigest) external;
-    function removeTag(bytes32 region, bytes32 tag) external;
+The Solidity sources in `contracts/src` are canonical for every signature, event and revert in this ADR. The table gives each function's role.
 
-    // Regional bodies. FOUNDATION_ROLE only.
-    // One body per region, one region per body. Deregistration leaves the
-    // region's tags listed.
-    function registerRegionalBody(bytes32 region, address body) external;
-    function deregisterRegionalBody(bytes32 region) external;
+| Function | Caller | Effect |
+|----------|--------|--------|
+| `addTag(region, tag, noticeDigest)` | The body registered for `region` | Lists the tag. A re-add of a listed tag emits `TagAdded` with the new digest and appends no ledger record. |
+| `removeTag(region, tag)` | The body registered for `region` | Removes the tag. Reverts on an absent tag. |
+| `registerRegionalBody(region, body)`, `deregisterRegionalBody(region)` | `FOUNDATION_ROLE` | Binds or unbinds the one body of a region ([§ Regional bodies](#regional-bodies)). |
+| `tagCount(region)`, `tags(region, offset, limit)`, `isTagged`, `regionalBodyOf`, `regionOfBody` | Anyone | Views. Order is not stable across mutations, so a reader pages at one pinned block. |
+| `mutationCount()`, `getMutations(from, limit)` | Anyone | The mutation ledger ([§ Following the mutation ledger](#following-the-mutation-ledger)). |
 
-    // Views.
-    function isTagged(bytes32 region, bytes32 tag) external view returns (bool);
-    function tagCount(bytes32 region) external view returns (uint256);
-    // A page shorter than `limit` means the end of the set. Order is not
-    // stable across mutations (swap-and-pop), so page at one pinned block.
-    function tags(bytes32 region, uint256 offset, uint256 limit) external view returns (bytes32[] memory);
-    function regionalBodyOf(bytes32 region) external view returns (address);
-    function regionOfBody(address body) external view returns (bytes32);
+The contract holds no funds, makes no external calls, and has no pause and no emergency role. Its events serve indexers and audit. A node does not read them.
 
-    // Mutation ledger (see § Following the mutation ledger).
-    function mutationCount() external view returns (uint256);
-    function getMutations(uint256 from, uint256 limit) external view returns (Mutation[] memory);
-
-    // Events serve indexers and audit. A node does not read them.
-    event TagAdded(bytes32 indexed region, bytes32 indexed tag, bytes32 noticeDigest);
-    event TagRemoved(bytes32 indexed region, bytes32 indexed tag);
-    event RegionalBodyRegistered(bytes32 indexed region, address indexed body);
-    event RegionalBodyDeregistered(bytes32 indexed region, address indexed body);
-}
-
-// Order is ABI-frozen.
-enum MutationKind { TAG_ADD, TAG_REMOVE, BODY_REGISTER, BODY_DEREGISTER }
-
-struct Mutation {             // kind and at share one storage slot
-    MutationKind kind;
-    uint64  at;               // block timestamp of the write
-    bytes32 region;           // the region key
-    bytes32 key;              // the tag, or the body address left-padded to 32 bytes
-}
-```
-
-The constructor takes one `admin`, which receives `DEFAULT_ADMIN_ROLE` and `GOVERNANCE_ROLE`. `GOVERNANCE_ROLE` administers `FOUNDATION_ROLE`, which the deploy grants. The contract holds no funds, makes no external calls and has no pause. It has no emergency role.
-
-`noticeDigest` is the body's digest of the notice it acts on. It is non-zero; `addTag` reverts `ZeroNoticeDigest` on zero. It binds the entry to a notice document for audit. It says nothing about the content. The document stays off-chain.
+`noticeDigest` is the body's non-zero digest of the notice it acts on. It binds the entry to a notice document for audit and says nothing about the content. The document stays off-chain.
 
 ### Regional bodies
 
@@ -148,16 +112,7 @@ This split preserves one guarantee. The network, through the policy that the fou
 
 ### The vetting seam
 
-The whole dependency between `OriginAssignment` and any policy is one view function:
-
-```solidity
-interface IVettingPolicy {
-    // True iff `publisher` may currently seat origins.
-    function isVetted(address publisher) external view returns (bool);
-}
-```
-
-A policy is free to add its own surface, for example a publisher-initiated on-chain application, a timelocked notice window or an attestation read. None of it is part of the seam, and `OriginAssignment` does not depend on it.
+The whole dependency between `OriginAssignment` and any policy is one view function, `IVettingPolicy.isVetted(publisher)`: true when the publisher may seat origins now. A policy is free to add its own surface, for example a publisher-initiated on-chain application, a timelocked notice window or an attestation read. None of it is part of the seam, and `OriginAssignment` does not depend on it.
 
 ### Vetting policies
 
@@ -173,113 +128,27 @@ The foundation installs one policy at genesis and swaps it at any time with `set
 
 ### Contract: OriginAssignment
 
-```solidity
-interface IOriginAssignment {
-    // ---- Vetting: delegated to a swappable policy ----
+| Function | Caller | Effect |
+|----------|--------|--------|
+| `setVettingPolicy(policy)` | `FOUNDATION_ROLE` | Installs a vetting policy. Rejects the zero address, so a policy is always present and `addOrigin` fails closed. |
+| `addOrigin(namespaceId, operator)` | Vetted namespace owner | Seats one origin at once. Checks only the operator it adds: registered, not already seated, within `MAX_ORIGINS_PER_NAMESPACE` (a constant of 10, which bounds the `getOrigins` copy a node reads). |
+| `removeOrigin(namespaceId, operator)` | Namespace owner, or `FOUNDATION_ROLE` | Unseats one origin. Reverts on a non-member. An empty set leaves the namespace unassigned. |
+| `pruneInactiveOrigin(namespaceId, operator)` | Anyone | Reverts while the operator is registered. Moves the seat to the registered end of the operator's `migratedTo` chain when that address is not seated, else removes the seat. |
+| `suspendNamespace(namespaceId, noticeDigest)` | `EMERGENCY_ROLE` | Suspends the namespace for one term, once per namespace ([§ Namespace suspension](#namespace-suspension)). |
+| `liftSuspension(namespaceId)` | `FOUNDATION_ROLE` or `EMERGENCY_ROLE` | Ends a live suspension. The one use stays spent. |
+| `getOrigins`, `isAuthorizedOrigin` | Anyone | The seated set. Empty or false for namespace 0 and while the namespace is suspended. |
+| `assignedNamespaceCount`, `assignedNamespaces(offset, limit)` | Anyone | Enumerates the namespaces with origins, so a directory needs no event replay. A reader pages at one pinned block. |
+| `isVettedPublisher(publisher)` | Anyone | Passthrough to the installed policy. |
 
-    // The installed vetting authority. addOrigin seats an origin only when
-    // vettingPolicy.isVetted(msg.sender) is true.
-    function vettingPolicy() external view returns (IVettingPolicy);
-
-    // Install a different vetting policy, changing the vetting procedure without
-    // changing this contract. Rejects address(0): a policy is always present, so
-    // addOrigin needs no zero branch and fails closed. FOUNDATION_ROLE only.
-    function setVettingPolicy(IVettingPolicy newPolicy) external;
-
-    // ---- Hot plane: origin seating (publisher self-serve, instant) ----
-
-    // Vetted namespace owner seats one more authorized origin. Effective
-    // immediately. Reverts if msg.sender does not own the namespace, is not
-    // vetted (per the installed policy), or if the operator is not registered
-    // in OperatorRegistry (OperatorNotRegistered), is already seated, or would
-    // exceed MAX_ORIGINS_PER_NAMESPACE.
-    // Validation covers ONLY the operator being added: operators already in the
-    // set are never re-checked, so a transient failure on a live origin cannot
-    // block seating a new one.
-    function addOrigin(uint256 namespaceId, address operator) external;
-
-    // Removal paths:
-    //  - Publisher may unseat a single operator from its own namespace at any time.
-    //  - The foundation may unseat an operator from any namespace.
-    // Reverts if `operator` is not a member of the active set for `namespaceId`
-    // (typo protection: unseating a non-member is always a programming error).
-    // Removal may drop the active set to zero; the namespace then enters the
-    // unassigned state until the publisher seats another origin.
-    function removeOrigin(uint256 namespaceId, address operator) external;
-
-    // Permissionless. Reverts OperatorStillRegistered while
-    // OperatorRegistry.isRegistered(operator) is true, so a caller cannot grief
-    // by naming a registered operator. The contract performs the lookup itself
-    // rather than trusting the caller.
-    // The call follows OperatorRegistry.migratedTo from operator to the end of
-    // the chain. When that address is registered and not seated, the seat
-    // moves to it and the call emits OriginMigrated. Consumers route to the
-    // new address only after this move.
-    // Otherwise the call removes the seat and emits InactiveOriginPruned. That
-    // removal is storage hygiene, not security: consumers already skip an
-    // unregistered operator at routing time, so its latency does not affect
-    // delivery. It keeps the on-chain set from accumulating dead entries
-    // against MAX_ORIGINS_PER_NAMESPACE.
-    function pruneInactiveOrigin(uint256 namespaceId, address operator) external;
-
-    // ---- Suspension: emergency authority, bounded (see § Namespace suspension) ----
-
-    // EMERGENCY_ROLE only. Suspends the namespace for SUSPENSION_TERM (14 days).
-    // Reverts on a zero noticeDigest, and if the emergency authority already
-    // suspended this namespace once.
-    function suspendNamespace(uint256 namespaceId, bytes32 noticeDigest) external;
-    // FOUNDATION_ROLE or EMERGENCY_ROLE. Ends a live suspension. Reverts if
-    // the namespace is not suspended. A lift leaves emergencySuspensionUsed set.
-    function liftSuspension(uint256 namespaceId) external;
-    function isSuspended(uint256 namespaceId) external view returns (bool);
-    function suspendedUntil(uint256 namespaceId) external view returns (uint64);
-    function emergencySuspensionUsed(uint256 namespaceId) external view returns (bool);
-
-    // The per-namespace origin cap is the constant MAX_ORIGINS_PER_NAMESPACE (10).
-    // Vetting-related parameters, if any, live on the installed policy, not here.
-    function MAX_ORIGINS_PER_NAMESPACE() external view returns (uint256);
-
-    // Views. For namespaceId == 0 these return empty / false: namespace 0
-    // has no authorized origins. While a namespace is suspended these return
-    // empty / false too.
-    function isAuthorizedOrigin(uint256 namespaceId, address operator) external view returns (bool);
-    function getOrigins(uint256 namespaceId) external view returns (address[] memory);
-    // Passthrough to vettingPolicy().isVetted(publisher), so a caller reading
-    // vetting status need not know the policy address.
-    function isVettedPublisher(address publisher) external view returns (bool);
-
-    // Namespace key-set enumeration, so an off-chain directory can discover
-    // which namespaces have origins without replaying events. Order is not
-    // stable across mutations, so page at one pinned block height.
-    function assignedNamespaceCount() external view returns (uint256);
-    function assignedNamespaces(uint256 offset, uint256 limit) external view returns (uint256[] memory);
-
-    // Events.
-    event VettingPolicyUpdated(address indexed oldPolicy, address indexed newPolicy);
-    event OriginAdded(uint256 indexed namespaceId, address indexed operator, address indexed by);
-    event OriginRemoved(uint256 indexed namespaceId, address indexed operator, address indexed by);
-    event InactiveOriginPruned(uint256 indexed namespaceId, address indexed operator, address indexed pruner);
-    // to is the registered end of from's migratedTo chain.
-    event OriginMigrated(uint256 indexed namespaceId, address indexed from, address indexed to, address pruner);
-    event NamespaceSuspended(uint256 indexed namespaceId, uint64 until, bytes32 noticeDigest, address indexed by);
-    event NamespaceSuspensionLifted(uint256 indexed namespaceId, address indexed by);
-}
-```
-
-`OriginAdded` is the only "origin seated" event. An off-chain consumer treats each event as a signal to re-read `getOrigins(namespaceId)`, not as a delta to apply. See [ADR 022 § FIND_VALUE Flow](022-content-discovery.md#adr-022--content-discovery-at-scale). The vetting lifecycle emits from the installed policy, not from `OriginAssignment`. A consumer that tracks vetting grants follows `VettingPolicyUpdated` to know which policy is current.
+An off-chain consumer treats each seat event as a signal to re-read `getOrigins(namespaceId)`, not as a delta to apply ([ADR 022 § FIND_VALUE Flow](022-content-discovery.md#find_value-flow-cache-miss--dht-lookup)). The vetting lifecycle emits from the installed policy.
 
 ### Edge cases
 
-- **Vetting lifecycle**: internal to the installed policy. Request expiry, cancellation, timelock bounds and the entry conditions for a request are all defined by the policy, not by `OriginAssignment`. The manual policy has no request at all. A timelocked policy holds a pending request until it is granted or cancelled, with no expiry timer.
-- **Swapping the policy**: takes effect for future seating only. A wallet vetted under the old policy may not be vetted under the new one, so its next `addOrigin` reverts `PublisherNotVetted`. Origins it already seated stay (the same bounded-work reasoning as un-vetting below).
-- **Un-vetting a publisher with live origins**: the seated origins stay. The policy marking a wallet un-vetted stops new `addOrigin` calls immediately. The foundation then removes the live origins one at a time with `removeOrigin`. Eviction from every namespace in one call is unbounded in the publisher's namespace count.
-- **Namespace transferred to an unvetted owner**: the origins already seated for it keep serving. The new owner can call `removeOrigin` but not `addOrigin` until the installed policy vets them. Transfers do not interrupt delivery.
-- **`addOrigin` for an operator that is already seated**: reverts `DuplicateOperator`, whatever the current set size. The duplicate check precedes the cap check, so a re-add never reports `TooManyOrigins`.
-- **Origin cap**: `MAX_ORIGINS_PER_NAMESPACE` is a constant of 10. It bounds the `getOrigins` copy that nodes read with `eth_call`, so no setter exists.
-- **A reverting or misconfigured policy**: `addOrigin` reverts and fails closed. The foundation owns the policy address, so a loud failure is preferable to silently denying every publisher.
-- **A seated origin leaves the registry**: nothing on `OriginAssignment` reacts. The seat set is a routing hint, and consumers of `getOrigins` drop an unregistered operator. `pruneInactiveOrigin` clears the stale entry.
-- **A seated origin migrates**: `OperatorRegistry.migrate` moves the registration to a new address ([ADR 042 § Migrate](042-participation-and-capacity-burn.md#migrate)). The seat stays on the old address until a prune, and consumers drop the old address. `pruneInactiveOrigin` moves the seat to the registered end of the `migratedTo` chain when that address is not seated. The namespace then keeps its origin. If the new address already holds a seat, the prune only removes the old one. The publisher does not need to seat the new address. Only a `migrate` that the operator sends and the new address signs sets the target, so a prune caller cannot choose it. The publisher can unseat the new address with `removeOrigin`. The move swaps one seat for another, so it succeeds when the set is at the cap. `decdn node rotate-key --key eth` sends the prune for each namespace that seats the old address, right after the migration. It needs an `OriginAssignment` address for this step. It finds seats through `getOrigins`, which is empty while a namespace is suspended, so it skips a suspended namespace. Any later prune, during or after the suspension, moves that seat.
-- **`removeOrigin` of a non-member operator**: reverts. This is typo protection: the explicit error surfaces an address mismatch that would otherwise pass silently.
+- **Swapping the policy or un-vetting a publisher** affects future seating only. Seated origins stay, and the foundation removes them one at a time. Eviction from every namespace in one call is unbounded in the publisher's namespace count.
+- **A namespace transferred to an unvetted owner** keeps its seated origins. The new owner can remove origins but not add them until the policy vets it.
+- **A reverting or misconfigured policy** makes `addOrigin` revert. A loud failure is preferable to silently denying every publisher.
+- **A seated origin that leaves the registry** needs no reaction from `OriginAssignment`. Consumers drop an unregistered operator, and a prune clears the entry.
+- **A seated origin that migrates** ([ADR 042 § Migrate](042-participation-and-capacity-burn.md#migrate)) keeps its seat on the old address until a prune moves it, so the namespace keeps its origin with no publisher action. Only a `migrate` that the operator sends and the new address signs sets the target, so a prune caller cannot choose it. The move swaps one seat for another, so it succeeds at the cap.
 
 ### Lifecycle
 
@@ -335,16 +204,16 @@ The contract rejects an `addOrigin` for an operator already seated in the namesp
 
 A node follows the list of each region in this set:
 
-- The canonical region of its own on-chain `regionHint`. The node reads `regionHint` from `OperatorRegistry` at the pinned block of each poll, so a region change takes effect at the next poll ([ADR 030 § Region update](030-node-region-self-attestation.md#region-update)).
+- The canonical region of its own on-chain `regionHint`. The node reads `regionHint` from `OperatorRegistry` at the pinned block of each poll, so a region change takes effect at the next poll ([ADR 001 § Node Region Metadata](001-network.md#node-region-metadata)).
 - Each region in `[content] regions` in local config. The list holds ISO 3166-1 alpha-2 codes, and the node applies it at restart. It serves an operator with obligations in more than one jurisdiction.
 
 When `regionHint` is not a valid region code, the node follows only its configured regions. The set is local. It has no contract surface. A list outside the set does not change what the node serves. Regional compliance is the operator's legal obligation for its own node.
 
-Node region is self-reported and unverified at the protocol level. Self-attested regions are the production posture ([ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation)). A node that declares a false region stays out of its real region's list. The backstop is the operator's legal exposure in its real jurisdiction. See [ADR 030 § Misdeclaration is operator legal exposure, not a protocol offense](030-node-region-self-attestation.md#misdeclaration-is-operator-legal-exposure-not-a-protocol-offense).
+Node region is self-reported and unverified at the protocol level ([ADR 001 § Node Region Metadata](001-network.md#node-region-metadata)). A node that declares a false region stays out of its real region's list. The backstop is the operator's legal exposure in its real jurisdiction, not a protocol offense.
 
 ### Enumerating the deny-set
 
-The node keeps a local tag set: the tags of every followed list. It reads all chain state by `eth_call` and reads no event logs.
+The node keeps a local tag set: the tags of every followed list. It reads all chain state by `eth_call` and reads no event logs. This section and [§ Following the mutation ledger](#following-the-mutation-ledger) are the canonical specification of the notice-list sync.
 
 On boot, the node builds the tag set from a snapshot. It pins the governance chain's `safe` block and does all of these reads at that block:
 
@@ -358,7 +227,7 @@ A fail-closed readiness gate keeps every ALPN listener shut until the node enfor
 
 ### Following the mutation ledger
 
-`ContentBlacklist` keeps an append-only mutation ledger. Each state change appends one `Mutation` record: `TAG_ADD`, `TAG_REMOVE`, `BODY_REGISTER` or `BODY_DEREGISTER`. A call that leaves the state as it was appends nothing. A re-add of a listed tag emits `TagAdded` with the new notice digest and appends no record. Each record carries all that a node needs to apply it, with no other read.
+`ContentBlacklist` keeps an append-only mutation ledger. Each state change appends one `Mutation` record: `TAG_ADD`, `TAG_REMOVE`, `BODY_REGISTER` or `BODY_DEREGISTER`, with the block timestamp, the region key and the tag or body address. A call that leaves the state as it was appends nothing. A re-add of a listed tag emits `TagAdded` with the new notice digest and appends no record. Each record carries all that a node needs to apply it, with no other read.
 
 While running, the node polls every `blockchain.content_blacklist_poll_interval_sec`, at most 5 minutes. Each poll pins the governance chain's `safe` block and does all of its reads at that block. A record at or below the `safe` block does not change, so a reorg cannot replace a record that the node applied.
 
@@ -372,7 +241,7 @@ A successful poll stamps the chain-freshness clock, whether or not the count mov
 
 ### Enforcement
 
-The cache holds the live tag set. Every "will this node serve, announce or acquire `H`" check goes through one predicate, `CacheEngine::refuses`. Its consumers are the serve path, the DHT republisher, the fill paths and the per-MB in-flight re-check. Each computes `tag(H)` and tests it against the tag set. The node never sends a content hash to its RPC provider: it makes no per-hash `eth_call`.
+The cache holds the live tag set. Every "will this node serve, announce or acquire `H`" check goes through one predicate. Its consumers are the serve path, the DHT republisher, the fill paths and the per-MB in-flight re-check. Each computes `tag(H)` and tests it against the tag set. The node never sends a content hash to its RPC provider: it makes no per-hash `eth_call`.
 
 When the tag set changes, and at boot, the node does these steps in order:
 
@@ -381,7 +250,7 @@ When the tag set changes, and at boot, the node does these steps in order:
 
 Eviction is one-way. A later `removeTag` lifts the tag refusal and leaves the eviction in place.
 
-An in-flight stream for a listed hash ends at the next chunk boundary, after the node reveals the preimage for the chunk it already delivered. Termination is a stream reset with no `StreamEnd` sentinel, not an error frame. [ADR 005 § `VoucherRejected` semantics](005-protocol.md#voucherrejected-semantics) makes `VoucherRejected` the only `StreamError` that travels mid-stream. The QUIC code is `NO_ERROR`, so the client does not score the node as faulty for a takedown ([ADR 013 § Application Error Codes](013-schema-evolution.md#application-error-codes)). A client that asks for the hash again gets `Declined` from the open-time gate and tries other nodes.
+An in-flight stream for a listed hash ends at the next chunk boundary, after the node reveals the preimage for the chunk it already delivered. Termination is a stream reset with no `StreamEnd` sentinel, not an error frame. [ADR 005 § `VoucherRejected` semantics](005-protocol.md#voucherrejected-semantics) makes `VoucherRejected` the only `StreamError` that travels mid-stream. The QUIC code is `NO_ERROR`, so the client does not score the node as faulty for a takedown ([ADR 005 § Application error codes](005-protocol.md#application-error-codes)). A client that asks for the hash again gets `Declined` from the open-time gate and tries other nodes.
 
 ### Serving while chain-stale
 
@@ -411,7 +280,7 @@ denied_hashes = [
 
 Hashes take the same bare 64-character lowercase-hex form as `cache.pinned_hashes`, so an operator has one hash spelling across the whole config file. An invalid entry fails startup. A typo in a takedown must not silently leave content served.
 
-The denylist holds plaintext hashes. It is local to the node and needs no chain action. It covers an operator that receives a direct legal notice for its own node, and an operator that removes content it finds objectionable. `CacheEngine::refuses` consults it beside the tag set, so a local entry refuses the hash on the serve path, the DHT republisher, the fill paths and the in-flight re-check. Removing an entry and reloading lifts the refusal.
+The denylist holds plaintext hashes. It is local to the node and needs no chain action. It covers an operator that receives a direct legal notice for its own node, and an operator that removes content it finds objectionable. The refusal predicate consults it beside the tag set, so a local entry refuses the hash on the serve path, the DHT republisher, the fill paths and the in-flight re-check. Removing an entry and reloading lifts the refusal.
 
 The list is hot-reloadable (`decdn node reload` or SIGHUP). This is load-bearing: [§ One-hour removal orders](#one-hour-removal-orders) makes this the only mechanism sized to a sub-day statutory deadline, and a restart-only denylist would put a daemon bounce, which drops every in-flight paid stream, on the critical path of a legal order.
 

@@ -46,17 +46,17 @@ use crate::provider::is_permanent_contract_error;
 /// loop preserves the pattern for production scale.
 const PAGE_SIZE: u64 = 100;
 
-/// Backoff before each retry of a failed `getRegisteredNodes` page call — ADR 012
-/// § Bootstrap step 3: "retry 3× exponential backoff (1 s, 5 s, 30 s)". The
-/// length of the table is the retry count, so a fully-failing page costs
+/// Backoff before each retry of a failed `getRegisteredNodes` page call: the
+/// bounded retry budget of ADR 012 § Bootstrap Procedure, step 3. The length of
+/// the table is the retry count, so a fully-failing page costs
 /// 1 + 5 + 30 = 36 s across four attempts.
 ///
 /// The budget is **aggregate across the whole read**, not per page:
 /// [`paginate_with_retry`] carries one attempt counter across pagination, so a
 /// multi-page read still costs at most 36 s of sleeping in total rather than
-/// 36 s × N (#1349). The ADR's "retry 3×" is read as a property of the read,
-/// which is the unit the caller waits on — a per-page reset made the worst case
-/// scale with a number the caller cannot see or bound.
+/// 36 s × N (#1349). The ADR bounds the budget of the whole read, which is the
+/// unit the caller waits on; a per-page reset would scale the worst case with a
+/// number the caller cannot see or bound.
 ///
 /// The wait is silent from the caller's point of view — nothing streams
 /// progress out of this loop — so it is time `decdn get` appears to hang.
@@ -75,14 +75,14 @@ const REGISTRY_RETRY_BACKOFF: [Duration; 3] = [
     Duration::from_secs(30),
 ];
 
-/// The outermost context on a failed bootstrap — the wording pinned by ADR 012
-/// § Bootstrap step 4. `decdn`'s error boundary renders `{err:#}`
-/// (`sanitize_err_chain`), so the user sees this sentence followed by the
-/// underlying cause chain.
+/// The outermost context on a failed bootstrap with no stored peer identity
+/// (ADR 012 § Bootstrap Procedure, step 4: exit with an error). `decdn`'s error
+/// boundary renders `{err:#}` (`sanitize_err_chain`), so the user sees this
+/// sentence followed by the underlying cause chain.
 ///
-/// Applied on *any* registry read failure with no usable cache, which is wider
-/// than the ADR's "all retries exhausted": a malformed `rpc_url` fails in
-/// `active_nodes` before the retry loop is ever entered.
+/// Applied on *any* registry read failure with no usable cache, including a
+/// malformed `rpc_url`, which fails in `active_nodes` before the retry loop is
+/// ever entered.
 pub const BOOTSTRAP_UNREACHABLE: &str =
     "Cannot reach bootstrap sources. Check network connectivity and RPC endpoint configuration.";
 
@@ -93,7 +93,7 @@ pub const BOOTSTRAP_UNREACHABLE: &str =
 ///
 /// Serializable so the resolved set can be projected into [`crate::PeerStore`]
 /// identity records and reloaded from the store when the registry is
-/// unreachable (ADR 012 § Bootstrap step 4).
+/// unreachable (ADR 012 § Bootstrap Procedure, step 4).
 ///
 /// That encoding is a private implementation detail of the peer store, **not**
 /// a stable format: the JSON keys are the field names, and the bytes are
@@ -112,14 +112,14 @@ pub struct NodeCandidate {
     /// refutes the row. `Address::ZERO` for a pinned node with no row, which
     /// takes the operator its answer names.
     pub operator: Address,
-    /// The node's self-attested region (ADR 030), used for locality-aware
-    /// selection. `None` when the node registered without one, or with a code
-    /// outside [`Region`]'s accepted set.
+    /// The node's self-attested region (ADR 001 § Node Region Metadata), used
+    /// for locality-aware selection. `None` when the node registered without
+    /// one, or with a code outside [`Region`]'s accepted set.
     ///
     /// An unrecognized code parses to `None` and sorts into the "rest" bucket
     /// rather than dropping the candidate: `OperatorRegistry` permits any string up
-    /// to 16 bytes and ADR 030 § Cross-ADR Impact explicitly declines to
-    /// tighten it, so rejecting a node over a purely advisory field would be
+    /// to 16 bytes and the contract checks only its length (ADR 001 § Node
+    /// Region Metadata), so rejecting a node over a purely advisory field would be
     /// stricter than the source of truth and would silently shrink the
     /// fetchable set. Parsing at this boundary is what makes the derived `Eq`
     /// above correct and keeps an unbounded operator-submitted string off the
@@ -190,7 +190,7 @@ fn candidate_from(info: &OperatorRegistry::NodeInfo, is_active: bool) -> Option<
 }
 
 /// Drive `fetch_page` across the paginated `getRegisteredNodes` read, retrying on
-/// the ADR 012 § Bootstrap step 3 schedule ([`REGISTRY_RETRY_BACKOFF`]) and
+/// the ADR 012 § Bootstrap Procedure step 3 budget ([`REGISTRY_RETRY_BACKOFF`]) and
 /// distilling every entry through [`candidate_from`].
 ///
 /// The retry budget is **aggregate**, spent across the whole read rather than
@@ -358,7 +358,7 @@ fn now_secs() -> u64 {
 }
 
 /// Turn a registry read outcome into the bootstrap peer set (ADR 012
-/// § Bootstrap steps 4 and 7 — step 6, building the peer table, is
+/// § Bootstrap Procedure, steps 4 and 7; step 6, building the node list, is
 /// `select_candidates` in the callers): on a live read, refresh every
 /// candidate's identity into the [`crate::PeerStore`] under `data_dir` and
 /// prune/cap the store, or on failure fall back to the store's
@@ -717,19 +717,20 @@ pub struct DiscoveredHolder {
     /// assignment, never a commitment. This may be a proper subset of the
     /// blob rather than the whole thing — a **partial holder** is admitted
     /// here exactly like a full one; nothing in this module treats the two
-    /// differently. The requester-side consistency check (ADR 013 §Tier 1,
-    /// `StreamResponseExt::consistent_with`) runs before a `DiscoveredHolder`
+    /// differently. The requester-side consistency check (ADR 005 § Signed and
+    /// unsigned fields, `StreamResponseExt::consistent_with`) runs before a `DiscoveredHolder`
     /// is ever constructed, so a malformed pairing never reaches this field. Empty here only for the empty root, which spans no
     /// block (#2471).
     pub coverage: Coverage,
     /// The `payment_pools` hint of its answer: the `PaymentPool`
-    /// contracts it accepts, or `None` when it gave none (ADR 005 § Accepted
-    /// payment pools). Unsigned, like `coverage`.
+    /// contracts it accepts, or `None` when it gave none (ADR 005 § Payment
+    /// pool routing). Unsigned, like `coverage`.
     pub payment_pools: Option<Vec<decdn_protocol::PoolAccount>>,
 }
 
 /// A participating non-holder the client has a measured RTT for, and could route a
-/// warming request through (ADR 037 § Candidate pool). Distinct from
+/// warming request through (ADR 037 § Client selection policy: latency-driven
+/// proxy preference). Distinct from
 /// [`DiscoveredHolder`], which is a confirmed blob-holder.
 #[derive(Debug, Clone)]
 #[doc(hidden)]
@@ -742,8 +743,8 @@ pub struct WarmingCandidate {
     /// Measured round-trip time in milliseconds, from the **live discovery
     /// open issued for this request**.
     ///
-    /// The persisted peer knowledge base (ADR 037 § RTT source,
-    /// `decdn_client::peer_store`) does not track which peers hold which
+    /// The persisted peer knowledge base (ADR 037 § Client RTT map and latency
+    /// discovery, `decdn_client::peer_store`) does not track which peers hold which
     /// blobs, only identity, latency, and price — it cannot tell a non-holder
     /// from a holder for this hash. So this warming candidate pool still comes
     /// only from nodes this request actually opened (`NotFound` answers),
@@ -754,8 +755,8 @@ pub struct WarmingCandidate {
     /// (see [`NodeCandidate::multiaddrs`]). Never read by ranking.
     pub multiaddrs: Bytes,
     /// The `payment_pools` hint of its answer: the `PaymentPool`
-    /// contracts it accepts, or `None` when it gave none (ADR 005 § Accepted
-    /// payment pools).
+    /// contracts it accepts, or `None` when it gave none (ADR 005 § Payment
+    /// pool routing).
     pub payment_pools: Option<Vec<decdn_protocol::PoolAccount>>,
 }
 
@@ -775,7 +776,7 @@ pub struct WarmingCandidate {
 ///
 /// The full ordered list is returned so the caller falls back from a proxy that
 /// declines to the next candidate and finally to the direct holder, per ADR 037
-/// § Fallback. The CLI `fetch` loop iterates this whole list: each provider is
+/// § Client selection policy: latency-driven proxy preference. The CLI `fetch` loop iterates this whole list: each provider is
 /// its own lane on the same shared payment pool, so a fallback escrows no new
 /// on-chain deposit and resumes the partial it already has. Proxy warming is
 /// therefore default-on, and a declining proxy never regresses a fetch.

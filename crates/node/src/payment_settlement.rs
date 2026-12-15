@@ -8,7 +8,7 @@
 //! lane's capability or raises the signer's registered terms.
 //!
 //! The node reads every `PaymentPool` quantity by `eth_call`; it reads no event
-//! log (ADR 003 § Tracking owed vs. paid).
+//! log (ADR 003 § `PaymentPool`).
 //!
 //! - **Paid watermarks.** The paid side of every lane comes from the node's own
 //!   `redeemMany` receipts: each `PoolRedeemed` the receipt carries for this
@@ -390,7 +390,7 @@ impl RejectedClaims {
 
 /// In-memory index of every lane's paid-cumulative watermark, keyed by
 /// [`LaneKey`], read by the redeemer to compute `unredeemed = owed − paid`
-/// (ADR 003 § Tracking owed vs. paid), through `lane_paid`, which takes the
+/// (ADR 003 § `PaymentPool`), through `lane_paid`, which takes the
 /// higher of this cache and the lane row. The node's own `redeemMany` receipts
 /// and each pre-submit `getWatermarks` read raise the row (`record_paid`);
 /// bootstrap rehydrates this cache from the rows
@@ -1117,8 +1117,8 @@ impl<P: Provider + Clone> ResolvingPoolView<P> {
 }
 
 impl<P: Provider + Clone + 'static> ResolvingPoolView<P> {
-    /// Re-read every pool and signer with a live lane (ADR 003 § Pool
-    /// solvency): one `getPool` per live pool and one `getAuthorizations` batch
+    /// Re-read every pool and signer with a live lane
+    /// (ADR 003 § Pool solvency and the refundable floor `M`): one `getPool` per live pool and one `getAuthorizations` batch
     /// over every live `(pool, signer)`. A pool found `Closed` is dropped and
     /// queued for lane cleanup; an absent one is dropped. Then drop the old
     /// reads of every pool with no live lane. A failed read keeps the held one,
@@ -2145,7 +2145,7 @@ fn plan_lane(
     // the redemption floor and never be swept.
     //
     // There is only ever one claim to weigh. A rollover that folded less than
-    // the frontier it retires is refused outright (ADR 003 §Rollover), so the
+    // the frontier it retires is refused outright (ADR 003 § Chain length and rollover), so the
     // lane never holds a retired voucher worth more than its live one.
     //
     // In the cooperative case the strongest claim is always a signed voucher at

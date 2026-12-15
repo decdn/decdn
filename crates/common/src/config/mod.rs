@@ -102,7 +102,7 @@ pub const DEFAULT_METRICS_PORT: u16 = 9090;
 /// Default metrics bind address (loopback). Operators in containerised
 /// deployments override to `0.0.0.0` via CLI/env/config.
 const DEFAULT_METRICS_BIND: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-/// Default loopback admin HTTP port (`appendix-local-admin-http.md`). Exposed to the rest of
+/// Default loopback admin HTTP port (`appendix-binaries.md` § Admin surface). Exposed to the rest of
 /// the `node` crate so `decdn node <sub>` clients can fall back to the
 /// same default the server binds on, without duplicating the number.
 pub const DEFAULT_ADMIN_PORT: u16 = 9191;
@@ -757,10 +757,11 @@ fn resolve_identity_into(
 /// Normalize an operator-supplied region code: uppercase it and check it
 /// against the ISO 3166-1 alpha-2 allowlist in
 /// [`decdn_protocol::is_valid_region`] (assigned codes + the user-reserved
-/// ranges `AA`, `QM`–`QZ`, `XA`–`XZ`, `ZZ`). A bad value here would
-/// otherwise reach the ADR 030 region-latency penalty and region-accounting
-/// paths as an unrecognized code peers cannot compare against their own.
-/// Fail loudly at startup.
+/// ranges `AA`, `QM`–`QZ`, `XA`–`XZ`, `ZZ`). The region orders a client's
+/// first probes and names the operator's declared region
+/// ([ADR 001 § Node Region Metadata](https://github.com/decdn/decdn/blob/main/adr/001-network.md#node-region-metadata)).
+/// A bad value would reach those paths as a code that peers cannot compare
+/// against their own, so it fails loudly at startup.
 fn normalize_region(raw: &str) -> anyhow::Result<String> {
     let upper = raw.to_ascii_uppercase();
     anyhow::ensure!(
@@ -1632,7 +1633,8 @@ fn resolve_blockchain_into(
     // pools without a manual approve step (ADR 003 § Deposit Economics).
     let buyer_max_approve = file.and_then(|b| b.buyer_max_approve).unwrap_or(true);
 
-    // The node's refundable floor `M` (ADR 003 § Sizing). No `> 0` check — `0`
+    // The node's refundable floor `M` (ADR 003 § Pool solvency and the
+    // refundable floor `M`). No `> 0` check — `0`
     // is a legal (if aggressive) operator choice that keeps no reserve at all.
     let pool_min_remaining_deposit_micro_usdc = file
         .and_then(|b| b.pool_min_remaining_deposit_micro_usdc)

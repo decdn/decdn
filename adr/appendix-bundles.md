@@ -3,31 +3,26 @@
 > **This is an appendix, not a core protocol ADR.** Bundles are a
 > publisher-side convenience for grouping multiple BLAKE3-content-addressed
 > blobs into a single JSON manifest file. Nodes do not require bundle
-> support — they deliver individual hashes. Alternative grouping
+> support: they deliver individual hashes. Alternative grouping
 > mechanisms (tarballs and the like) remain valid for their own use
 > cases.
 
-**Date:** 2026-05-07. **Status:** Accepted (`decdn origin bundle`
-generates manifests and `decdn get` consumes them; both ship).
-**Touches:** `decdn` CLI, `decdn-client` bundle API, content publishing
-workflow.
+**Date:** 2026-05-07
+**Status:** Accepted
 
 ## Context
 
-[ADR 002](002-content-addressing.md#adr-002-content-addressing) makes the network single-blob
-content-addressed: every byte stream is identified by its BLAKE3 hash,
-and the protocol is "content-agnostic … applications may define their
-own metadata or manifest layers on top". Multi-file publishing is one
-such layer. Hand-authoring `path → hash` JSON is error-prone, so `decdn
-origin bundle` ships a deterministic manifest generator alongside the
-on-disk format spec it produces — the format is validated by its own
-generator and publishers never write a bundle file by hand.
+[ADR 002](002-content-addressing.md#adr-002-content-addressing) makes the
+network single-blob content-addressed, and leaves metadata and manifest
+layers to applications. Multi-file publishing is one such layer. A
+deterministic generator writes every manifest, so publishers never write a
+bundle file by hand.
 
-The deterministic-emit requirement (see [Determinism](#determinism)) is
-what makes single-hash distribution viable: a bundle file is just bytes,
-so it has its own BLAKE3 like any other blob. **Publishers announce a
-single bundle hash**, clients fetch the bundle blob first, parse it, then
-fetch every entry by hash. No out-of-band file distribution.
+The deterministic output (see [Determinism](#determinism)) makes
+single-hash distribution possible. A bundle file is bytes, so it has its own
+BLAKE3 like any other blob. **Publishers announce a single bundle hash.**
+Clients fetch the bundle blob first, parse it, then fetch every entry by
+hash.
 
 ## Bundle JSON v1 schema
 
@@ -35,29 +30,22 @@ fetch every entry by hash. No out-of-band file distribution.
 {"version":1,"entries":[{"path":"a/b.txt","hash":"b3:abc...","size":12},{"path":"a/c.txt","hash":"b3:def...","size":34},{"path":"index.html","hash":"b3:123...","size":4096}]}
 ```
 
-Top-level keys are `version` (integer, currently `1`) and `entries`
-(array). Each entry's keys come in this order: `path` (string), `hash`
-(string), `size` (integer). `path` and `hash` are required. `origin
-bundle` always emits `size`, but a reader treats it as optional and
-informational (see the `size` bullet). When a key is present it holds
-this order — field declaration order is load-bearing, see
-[Determinism](#determinism). A reader ignores any key it does not know.
+The top-level keys are `version` (integer, `1`) and `entries` (array), in
+that order. Each entry's keys come in this order: `path` (string), `hash`
+(string), `size` (integer). `path` and `hash` are required. The generator
+always writes `size`. A reader treats `size` as optional. A reader ignores
+any key it does not know.
 
 - `path`: relative POSIX path (`/` separator on every platform), UTF-8.
-  `..`, absolute paths, root prefixes, and non-UTF-8 components are
-  rejected at create time.
+  See [Path-safety rules](#path-safety-rules-creation-time-invariants).
 - `hash`: `b3:` followed by the 64-character lowercase hex of the
   file's BLAKE3. See [Hash format](#hash-format).
-- `size`: file size in bytes, unsigned 64-bit integer. Optional and
-  declared, not proven, on the read side. A bundle pull uses it for the
-  dry-run plan and progress totals, and fetches without it. It sizes no
-  store and plans no range.
-  The first holder that serves the entry proves the true size with its size
-  proof ([ADR 005 § Bounded byte ranges](005-protocol.md#bounded-byte-ranges)),
-  and the fetch works to the proven size
-  ([ADR 039](039-multi-source-parallel-fetch.md#adr-039-multi-source-parallel-fetch-scheduling-on-cdnclientv1)).
-  When the proven size differs from `size`, the entry succeeds and the
-  pull prints `<path>: manifest says X bytes, the blob is Y bytes`.
+- `size`: file size in bytes, unsigned 64-bit integer. On the read side it
+  is declared, not proven. It sizes no store and plans no range. The first
+  holder that serves the entry proves the true size
+  ([ADR 005 § Bounded byte ranges](005-protocol.md#bounded-byte-ranges)),
+  and the fetch works to the proven size. An entry whose proven size
+  differs from `size` succeeds with a warning.
 
 Each entry is one whole-file blob, which a node stores and serves under
 `hash`.
@@ -65,114 +53,74 @@ Each entry is one whole-file blob, which a node stores and serves under
 ## Hash format
 
 Bundle entries use a `b3:<64-hex>` prefix on every hash. The prefix
-makes the hash function explicit and leaves room for a later
-`<algorithm>:<hex>` tag if a different hash function ever needs to live
-at this layer. **This is a bundle-format convention**, not a
-project-wide rename: on-wire fields elsewhere carry bare hex (e.g.
-`decdn node evict <hash>`), and that stays unchanged. Bundles are
-publisher-side and free to set their own conventions.
+makes the hash function explicit. This is a bundle-format convention. Wire
+fields carry bare hex.
 
 A reader also accepts a `0x` prefix, no prefix, and uppercase hex
 digits. A reader checks `version` first. Then it rejects a manifest
 when an entry hash is not 64 hex characters after an optional `b3:` or
-`0x` prefix. One bad hash makes the whole manifest invalid. A retry
-does not help. The manifest is content-addressed, so every read gets
-the same bytes. A reader also rejects a
-manifest with two entry paths that name one file (§ Path-safety rules,
-rule 7), or with a path segment that is not a portable file name (rule 8).
+`0x` prefix. One bad hash makes the whole manifest invalid. A reader also
+rejects a manifest that breaks path rule 7 or 8.
 
 ## Path-safety rules (creation-time invariants)
 
-`origin bundle` enforces every rule below; consumers SHOULD re-validate
-on read.
+The generator enforces every rule below. A reader re-validates rules 7 and
+8, and rejects the whole manifest when either fails.
 
 1. **Contain.** Every entry is a file that the listing of the origin
    root finds under `<folder>/`. The entry `path` is the path relative
    to the folder.
 2. **No `..`, root, or current-directory components.** Each component
-   of the produced relative path must be `Component::Normal`.
-3. **No absolute paths.** Falls out of the no-root rule.
-4. **UTF-8 only.** A path with a non-UTF-8 component under the folder
-   stops the run with an error. There is no `to_string_lossy`
-   substitution.
+   of the relative path is a normal file name.
+3. **No absolute paths.** This follows from rule 2.
+4. **UTF-8 only.** A path with a non-UTF-8 component stops the run with an
+   error. No lossy substitution occurs.
 5. **Symlinks.** The directory walk does not follow symlinks and lists
    only regular files, so a symlink never enters a manifest.
 6. **Directory state.** A folder that holds no file is an error. A
-   folder that the listing cannot read completely is an error, because
-   the manifest could miss a file.
-7. **Unique paths.** Two entries must not name one file. By default,
-   macOS and Windows file systems ignore case. macOS also ignores
-   Unicode normalization. On these systems, `README` and `readme` are
-   one file. A composed `é` and a decomposed `é` are also one file.
-   Two paths name one file when their keys are equal. The key of a
-   path is its NFD form, mapped to lower case, then to upper case,
-   then to lower case again, then put in NFC form. The key joins `ẞ`,
-   `ß` and `ss`. It also joins some pairs that a file system keeps
-   apart, for example dotless `ı` and `i`. `origin bundle` checks the
-   manifest before it writes it. It refuses such a tree and writes
-   nothing. A reader rejects the whole manifest, the same as a
-   bad hash (§ Hash format). A pull of entries that a caller builds
-   without this check fails each colliding entry. It writes none of
-   them.
-8. **Portable segments.** Each segment of a path must be a file name
-   that names one file on every supported platform. The rule applies on
-   every platform, so a manifest reads the same on all of them. A
-   segment must not:
-   - contain a control character (C0, DEL or C1). A terminal that
-     prints the path interprets it.
-   - contain a character that Windows reserves: `\ : * ? " < > |`. A
-     `:` names an NTFS stream, so `README::$DATA` is `README`.
-   - end in `.` or a space. Windows removes them, so `README.`, and
-     `README` with a trailing space, are `README`.
+   folder that the listing cannot read completely is an error.
+7. **Unique paths.** Two entries must not name one file. Two paths name
+   one file when their keys are equal. The key of a path is its NFD form,
+   mapped to lower case, then to upper case, then to lower case again, then
+   put in NFC form.
+8. **Portable segments.** Each segment of a path must name one file on
+   every supported platform. A segment must not:
+   - contain a control character (C0, DEL or C1).
+   - contain a character that Windows reserves: `\ : * ? " < > |`.
+   - end in `.` or a space.
    - have a Windows device name as its stem, the part before the first
      `.`: `CON`, `PRN`, `AUX`, `NUL`, `COM0` to `COM9`, `LPT0` to
      `LPT9`, or `COM` or `LPT` with a superscript `¹`, `²` or `³`, in any
-     case. Windows opens the device, not a file.
+     case.
    - have a stem that ends in `~` and digits after at least one other
-     character, for example `LONGFI~1.TXT`. This is the form of an 8.3
-     short name. Windows resolves it to the long name it was made for,
-     which another entry can hold.
+     character, for example `LONGFI~1.TXT` (an 8.3 short name).
 
-   `origin bundle` refuses such a tree and writes nothing. A
-   reader rejects the whole manifest, the same as a bad hash. A pull of
-   entries that a caller builds without this check fails each such
-   entry. The CLI also escapes control characters in every entry path
-   that it prints.
+A pull of entries that a caller builds without rules 7 and 8 fails each
+entry that breaks them.
 
 ## Determinism
 
-Same input directory → byte-identical bundle bytes → byte-identical
-bundle BLAKE3. A publisher and an independent verifier producing the
-bundle from the same source tree get the same hash. The exact axes:
+The same input directory gives byte-identical bundle bytes, and thus the
+same bundle BLAKE3. A publisher and an independent verifier that build the
+bundle from the same source tree get the same hash. The rules:
 
-- **Sort.** `entries` is sorted by `path.as_bytes()` ascending. Bytewise
-  on UTF-8 paths equals Unicode codepoint order under UTF-8's prefix-free
-  encoding, and matches every other content-addressed sort in the
-  workspace.
-- **Key order.** Outer `(version, entries)`; per-entry `(path, hash,
-  size)`. `serde_json` serializes structs in declaration order — the
-  Rust struct definitions are the canonical key-order spec.
+- **Sort.** `entries` is sorted by the UTF-8 bytes of `path`, ascending.
+- **Key order.** The top-level keys are `version`, then `entries`. The
+  entry keys are `path`, then `hash`, then `size`.
 - **Encoding.** UTF-8, no BOM.
 - **Single-line compact.** No whitespace between tokens, no indentation,
-  no internal newlines. `jq .` pretty-prints when humans need it; the
-  bytes themselves are content-addressed.
-- **No trailing newline.** The last byte is the closing `}`. Trailing
-  whitespace is the most common source of byte-identical drift across
-  editors and shells; omitting it removes the foot-gun.
+  no internal newlines.
+- **No trailing newline.** The last byte is the closing `}`.
 
 ## Bundle as blob
 
-A bundle file is just bytes — it has a BLAKE3 like any other blob.
-Origins serve the bundle bytes as one regular blob; publishers announce
-the bundle hash; clients fetch the bundle hash, parse the JSON, then
-fetch every `entries[].hash` separately. The bundle is leaf data, not a
-manifest in the protocol sense.
+Origins serve the bundle bytes as one regular blob. The bundle is leaf
+data, not a manifest in the protocol sense.
 
 ## `decdn:` URIs
 
 A `decdn:` URI is one string that names a blob, a whole bundle, or one
-entry of a bundle. `decdn get <URI>` takes it. The parser is
-`decdn_client::uri::DecdnUri`.
+entry of a bundle.
 
 ```text
 decdn:<hash>[/<path>][?ns=<id>]
@@ -217,289 +165,50 @@ A URI with the wrong form gives a clear result:
   parses the manifest.
 - `decdn:<hash>/` or `decdn:<hash>/<path>` on a manifest with a bad hash
   fails. The error names the entry.
-- `decdn:<hash>` on a manifest returns the manifest JSON bytes. Use this
-  form to fetch a raw manifest.
+- `decdn:<hash>` on a manifest returns the manifest JSON bytes.
 
-## Relationship to [ADR 002](002-content-addressing.md#adr-002-content-addressing) / [ADR 013](013-schema-evolution.md#adr-013-schema-evolution)
+## Relationship to the protocol
 
-- [ADR 002](002-content-addressing.md#adr-002-content-addressing) declares multi-file an
-  application concern. This appendix is that concern, layered above the
-  protocol — the network sees only the bundle blob and (later) each
-  entry blob, never the bundle's structure.
-- [ADR 013](013-schema-evolution.md#adr-013-schema-evolution) bounds *wire-format* evolution
-  (varint framing, ALPN tiers, `#[serde(default)]` rules for signed
-  payloads). Bundles are a **file format**, never on the wire, so those
-  rules do not apply. Future versions bump `version` directly; parsers
-  dispatch on the literal integer.
+- [ADR 002](002-content-addressing.md#adr-002-content-addressing) declares
+  multi-file an application concern. This appendix is that concern, above
+  the protocol. The network sees only the bundle blob and each entry blob,
+  never the bundle's structure.
+- Bundles are a file format, never on the wire, so the wire serialization
+  rules of [ADR 005 § Serialization](005-protocol.md#serialization) do not
+  apply. A new version changes `version`, and parsers dispatch on the
+  literal integer.
 
 ## Non-Goals
 
-- `bundle inspect`, signing/attestation, encryption, compression,
-  nested bundles, network publishing of the produced file — all v2+
-  concerns, none of which the bundle BLAKE3 invariant depends on.
-- This appendix does not add a wire format. Bundles never ride an ALPN;
-  they exist only as on-disk JSON or as opaque blob bytes when published
-  through the regular content path.
+- Signing, encryption, compression and nested bundles. The bundle BLAKE3
+  invariant depends on none of them.
+- A wire format. Bundles never ride an ALPN.
 
 ## Generation
 
 `decdn origin bundle <root> <folder>` lists every file under `<folder>/`
-in an origin root and emits the canonical bundle manifest for it (see
-[Determinism](#determinism)). The root is a local directory or
-`s3://bucket[/prefix]`. `<folder>` is a relative POSIX path under the
-root, and it obeys the same path-safety rules as an entry path. Each
-file becomes one whole-file blob, addressed by `hash`, at its path
-relative to the folder. The command takes the hash of a file from the
-`.meta` index when the index lists the file with the fingerprint that
-the listing reports. It reads and hashes every other file once.
-
-The command writes the manifest to `<folder>/.decdn-bundle`, an ordinary
-file under the root. `decdn origin index` then indexes it like any other
-file, so the manifest hash serves like any other blob. The command
-prints `decdn:<hex>` of the manifest, or one JSON object with `--json`.
-
-A bundle never lists a file named `.decdn-bundle`, at any depth, and
-never lists the `.decdn/` index. So a second run over the same folder
-gives the same manifest, and the manifest of an inner folder never
-enters the manifest of an outer one.
-
-A publish runs the steps in this order:
-
-1. `decdn origin bundle ./dist releases/v2` (optional) writes the
-   manifest.
-2. `decdn origin index ./dist` writes the `.meta` index, the manifest
-   included.
-3. `rclone sync ./dist remote:bucket` (or any copy tool) uploads the
-   files and the index.
-4. `decdn publish point` (optional) points a namespace's gateway host at
-   the bundle ([namespace pointer](appendix-gateway.md#namespace-pointer)).
+in an origin root and writes the canonical manifest for it to
+`<folder>/.decdn-bundle`, an ordinary file under the root. `decdn origin
+index` then indexes it like any other file. A bundle never lists a file
+named `.decdn-bundle`, at any depth, and never lists the `.decdn/` index.
+Thus a second run over the same folder gives the same manifest, and the
+manifest of an inner folder never enters the manifest of an outer one.
 
 ## Pull
 
-The pull engine is `decdn_client::bundle::BundlePuller` in the client SDK.
-`decdn get` is one caller of it, and an application that embeds
-deCDN is another. The engine takes typed inputs: the chain, the local data
-directory, a buyer-pool store, and the funding source. The funding source is
-the buyer's own pool, or a delegated `CredentialSlot` that the application
-owns. The engine reports progress to an observer, stops when a cancel token
-fires, and returns a typed outcome. The rules below apply to every caller.
-The flags name the CLI's form of each input.
+A pull fetches the manifest blob by its hash, then every entry over the paid
+`cdn/client/v1` path. `decdn:<hash>/<path>` keeps only the entry whose
+`path` is `<path>`. A URI path that names no entry is an error.
 
-With a delegated slot, every lane reads the slot's current credential when
-the engine builds the lane. During the pull, the application can swap a new
-capability into the slot, for the same key or for a new one. The swap applies as
-[ADR 039 § Client SDK funding signal](039-multi-source-parallel-fetch.md#client-sdk-funding-signal)
-describes. The running-low signal prices the work that the whole bundle has
-left, not the work of one entry. The CLI swaps in no new credential.
-
-`decdn get decdn:<hash>/` fetches the manifest blob by its hash. It then
-fetches every entry over the paid `cdn/client/v1` path, with the same
-kernel as the blob fetch of `decdn get decdn:<hash>`.
-`decdn get decdn:<hash>/<path>` keeps only the entry whose `path` is
-`<path>` (see [`decdn:` URIs](#decdn-uris)). A URI path that names no
-entry is an error.
-
-`decdn get decdn:<hash>/<path> -o -` does not use the pull engine. It
-fetches the manifest blob into memory, with a limit of 64 MiB. The manifest
-fetch requests no bytes past that limit. The command then finds the entry
-whose `path` is `<path>` and streams the entry's blob to stdout as one blob
-fetch. The two fetches use one payer. The command takes no bundle flag, and
-it has no manifest cache and no skip cache. `-o -` on a whole bundle is an
-error.
-
-The rules below apply to every pull:
-
-- **Node selection is per distinct blob.** With an explicit `--node-id`
-  every entry is pulled from that one node; otherwise each distinct blob
-  independently discovers a holder among the region-nearest participating
-  nodes (`OperatorRegistry`, read once), so different blobs may come from different
-  nodes. The `[client] region_allowlist` narrows each blob's candidate
-  sample. The sample widens to every region when fewer than three
-  candidates remain. A list the peer store supplied during a registry
-  outage is not narrowed.
-- **Duplicate blobs are fetched once.** A bundle may hold one file's
-  content at two paths (nothing dedupes `entries[]` by `hash`). Entries
-  sharing a `hash` are grouped and the blob is fetched — and **paid for**
-  — a single time; the first destination receives the materialized bytes
-  and every other destination is a hard link (or a copy, on a
-  cross-device target) of it. Skip-existing and `--overwrite` are still
-  evaluated **per destination**, so an already-present duplicate path
-  triggers no fetch of its own (the group still fetches once if any
-  sibling path needs bytes).
-- **Concurrency** is bounded by `--jobs` (over distinct blobs). Fetches share a
-  `LaneLedger` per `(pool, signer, provider)` lane. `--max-lane-streams`
-  (default 4) caps how many streams run at once on one lane. The shared
-  ledger keeps voucher issuance monotonic across concurrent streams on a
-  lane. The serving node credits each stream's delivered bytes from the
-  lane's one cumulative watermark, so a fast stream does not starve a slow
-  co-stream. Distinct lanes proceed in parallel. Every entry runs the
-  acquire loop of
-  [ADR 039](039-multi-source-parallel-fetch.md#adr-039-multi-source-parallel-fetch-scheduling-on-cdnclientv1)
-  over the holders that answer its discovery opens. An entry fetches its
-  whole blob. A lane of an entry can go to a proxy-warming non-holder,
-  and `--max-sources` counts such a node as one of its sources. The loop
-  admits one node per
-  operator. Each lane holds one permit of its provider while its own stream
-  runs. A lane takes a permit only when a permit is free. When no permit is
-  free, the lane build backs off and tries again. A lane gives its permit
-  back when its own stream stops. A lane that starts again takes a free
-  permit first. When no permit is free, the lane tries again each second.
-  All lanes of an entry write into one ranged store, which promotes the
-  blob only when the loop fetched every byte. A pull is one fetch, so all entries share one
-  [funding recovery](003-payments.md#funding-recovery) state. A verified
-  byte of any entry counts as progress for a further recovery step.
-- **Failover and retry.** All entries of a pull share one holder health
-  table and one progress clock. The manifest fetch uses the same table and
-  the same clock. When a holder faults, the holder cools, and the loop gives
-  its ranges to the other holders. When the cooldown ends, the holder comes
-  back into the same loop. A holder that faults for one entry also cools for
-  every other entry. A failed entry does not retry in rounds. The size in
-  the manifest is declared and not proven, and the entry's fetch works to
-  the size its holders prove. A holder that proves a size other than the
-  manifest's stays a holder of the entry. A holder that states a size it
-  cannot prove is a fault of that holder. An entry
-  whose proven size differs from its manifest size succeeds with a warning
-  line. A blob over the client's size cap fails only its entry.
-  A node's refusal never stops the pull. It removes, parks, or cools that
-  holder by the rules of
-  [ADR 039 § Failure handling](039-multi-source-parallel-fetch.md#failure-handling-reassign-only-tail).
-  A `Declined` refusal removes the holder for that entry's hash only. For the
-  other entries the holder only cools, as for any delivery fault, and stays
-  a candidate. An `Unfunded` refusal
-  parks the holder in the shared health table for every entry until a
-  funding recovery step.
-  A local fault that only the user can fix stops all entries: an escrow
-  that no local record credits, a local store or disk fault, or a keystore
-  failure. "Funding needed" also stops all entries. The pull then starts no new entry, stops the entries that run,
-  and exits with code 1. The clock measures the time since the last verified byte of any
-  entry, so a stuck entry waits while other entries make progress. A pull in
-  a terminal has no limit. A pull in a script stops after 10 minutes with no
-  verified byte. `--give-up-after-secs` overrides both limits. When the limit
-  expires, the pull stops all entries and exits with code 75. The pull
-  keeps one download store for all its entries
-  (`.decdn-partial/store/`), and the store keeps what each entry fetched, so
-  a rerun pays for no byte twice. A pull that lands every entry removes the
-  staging directory (`.decdn-partial/`) with the store. The bytes of an entry
-  that the pull did not select go with it.
-- **Output** files are written under the output directory at each entry's
-  relative path, resolved with the § Path-safety rules above (`..`,
-  absolute, and escaping paths rejected). The pull holds the output
-  directory open and resolves each entry's path beneath that handle. A
-  symlink in the entry's parent directories that leads out of the output
-  directory fails that entry. A relative symlink that stays inside the
-  output directory is followed. A symlink with an absolute target is an
-  escape, even when it points back inside. The output directory itself may
-  be a symlink. The pull reads its staging directory (`.decdn-partial/`) by
-  its own path. A staging directory that is a symlink the handle refuses
-  still lands entries, by a copy. Writes are atomic
-  (temp-then-rename after the BLAKE3 check the fetch path already
-  performs), so a present file is verified-good: pull **skips existing
-  files** by default (re-runs resume), and `--overwrite` forces a re-fetch.
-  The skip check accepts a file by its hash. A saved record whose size and
-  mtime match is a fast path. Without a match, the pull hashes the file
-  against the manifest. Each saved record also names its source: the
-  manifest hash and the entry's manifest path.
-- **Output directory.** `-o <dir>` names the output directory. A
-  whole-bundle pull without `-o` writes to `./<hash>/`, in lowercase hex.
-  The bundle lands in its own directory, not among the current directory's
-  files. An entry URI without `-o` uses `.` as the output directory and
-  writes the entry to `./<name>`. `<name>` is the last segment of the
-  entry's path. The pull does not make the entry's parent directories.
-  A blob pull without `-o` writes a file at the same `./<hash>`. When
-  `./<hash>` exists and is not a directory, a whole-bundle pull without
-  `-o` stops before any network call. `--dry-run` does the same.
-  A pull without `-o` refuses a hidden landed path. A hidden landed path
-  has a component that starts with `.`. This includes the entry's `<name>`.
-  This check splits components at `\` and at `/`. Thus the refusal is the
-  same on every platform, and it comes before any fetch. A hidden path can
-  be configuration that other programs read. A directory the user did not
-  name must not gain such a file. `--overwrite` does not lift this refusal.
-  Only an explicit `-o` takes hidden paths. A pull without `-o` also
-  refuses an entry path that holds a file, directory or link with no
-  skip-cache record, because the user did not choose that directory. It
-  also refuses a path whose record does not vouch for it. A record vouches
-  for a path when the file has the recorded size and mtime, and the record
-  names the same manifest hash and manifest path or the same file hash. The
-  error names the cause. When the record names an earlier source, the error
-  names it as a `decdn:` URI. A skip-cache that the pull cannot read vouches
-  for no path. `--overwrite` disables this check.
-  The manifest cache (`.decdn-bundles/`), the skip-cache
-  (`.decdn-manifest.json`) and the staging directory (`.decdn-partial/`) go
-  into the output directory. An entry at one of these paths fails. Without
-  `-o`, `--json` and `--dry-run`, the command writes the absolute
-  destination to stderr before the pull starts. A blob URI without `-o`
-  writes the blob to `./<hash>`, in lowercase hex.
-- **`--dry-run`** reports the plan and its price. It unlocks the keystore
-  and names the pool, as a pull does, because each discovery open carries
-  the pool and the client binding. It reads the node registry when the peer
-  store cannot supply it. It sends one round of discovery opens. It cancels
-  each open before any voucher. The plan lists the entries of the bundle
-  manifest that an earlier pull or dry run cached in the output directory
-  under `.decdn-bundles/`. Without that cache, the dry run lists no entries
-  and pays nothing. With `--fetch-manifest`, the dry run fetches the
-  manifest with a small paid pull from the buyer's open pool and caches it.
-  That fetch is the only payment a dry run makes. When the buyer has no
-  open pool to reuse or adopt, the dry run sends no `openPool` unless the
-  user adds `--open-pool`. The buyer's own open pool still gets a `topUp`
-  when it runs low. A quote that fails under `--fetch-manifest` fails the
-  dry run. A dry run without `-o` refuses a hidden landed path. It also
-  refuses an entry path that holds a file with no record that vouches for
-  it. A real pull refuses the same paths. On a blob URI, the dry run prints
-  the destination and the price. A cache file that the dry run cannot read,
-  or that fails its hash check, fails the dry run. A pull caches each
-  manifest it fetches, keyed by its hash.
-  A later pull of the same bundle into the same directory reads the
-  cache. `--overwrite` makes a real pull fetch the manifest again.
-
-Verification is intrinsic: content addressing means every fetched blob
-is BLAKE3-checked against its `entries[].hash` by the fetch path, so
-there is no separate verify toggle.
-
-### Report
-
-At the end of a pull, the report states these totals. `downloaded` is the
-content bytes that this pull fetched and paid for. `reconstructed` is the
-bytes that this pull wrote to disk. The totals differ when one blob goes to
-several paths.
-
-`paid_bytes` is the wire bytes that the vouchers and hash-chain reveals of
-this pull paid for, summed over every lane. It is the growth of the claims
-that the nodes can redeem. It includes the bao proof overhead, so a clean
-pull pays a little more than `downloaded`. Content that a lane delivers two
-times counts two times. An entry that fails counts in `paid_bytes` but not
-in `downloaded`.
-
-`wire_bytes` is the sum, over all lanes of this pull, of the `ChunkData`
-wire bytes that the streams read. It includes the bao proof overhead. A
-stream counts each frame when it reads the frame, before the client
-verifies it. Thus `wire_bytes` also counts bytes that the client reads but
-does not verify. Examples are frames past a steal split
-([ADR 039 § Dynamic segmentation and tail-stealing](039-multi-source-parallel-fetch.md#dynamic-segmentation-and-tail-stealing))
-and frames past the verified bytes of a stream that faults. The client paid
-ahead for these frames, within its credit window
-([ADR 038 § Payment metering](038-bao-verified-range-streaming.md#payment-metering)).
-A stream that ends early leaves no delivered byte unpaid
-([ADR 003 § Funding recovery](003-payments.md#funding-recovery)). `paid_bytes` can exceed `wire_bytes` for two
-reasons. A stream that ends early leaves credit that it paid ahead and never
-received. A voucher from before the pull can confirm during the pull.
-
-The report shows `downloaded X (paid P) → reconstructed Y`. When
-`downloaded` and `reconstructed` are equal, the report omits the
-`→ reconstructed Y` part. When the pull downloads and pays nothing, the
-report omits the `(paid P)` part.
-
-When `wire_bytes` is more than `paid_bytes`, the report adds the line
-`received W on the wire, U more than paid for`. `U` is `wire_bytes` minus
-`paid_bytes`.
-
-A pull can resume the bytes that an earlier, interrupted pull fetched into
-its download store. The earlier pull paid for those bytes, so they are not in
-`downloaded`. The report states them separately, as `resumed_bytes`.
-`downloaded` is a sum of content lengths. It is not an exact count of
-on-wire bytes.
-
-### Deferred
-
-- Coverage is limited to the region-nearest candidate set opened per
-  distinct blob; a blob no opened node holds fails every entry naming it
-  (re-runnable). Broadening beyond that set is a follow-up.
+- **Duplicate blobs are fetched once.** Entries that share a `hash` are
+  fetched and paid for once. Every other destination gets the same bytes.
+- **Concurrency and failover.** Each entry runs the acquire loop of
+  [ADR 039](039-multi-source-parallel-fetch.md#adr-039-multi-source-parallel-fetch-scheduling-on-cdnclientv1).
+  All entries of a pull, and the manifest fetch, share one holder health
+  table, one progress clock and one
+  [funding recovery](003-payments.md#funding-recovery) state. A holder that
+  faults for one entry cools for every entry.
+- **Output.** Writes are atomic and BLAKE3-verified, so a rerun skips
+  present files. Each entry lands at its path under the output directory,
+  resolved by the path-safety rules, and a path that escapes the output
+  directory fails that entry.

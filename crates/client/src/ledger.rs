@@ -23,7 +23,7 @@ use crate::receipt::LaneEvidence;
 /// A lane's cumulative voucher state: the absolute totals carried by the most
 /// recent voucher. Both advance monotonically over the lane's lifetime. There
 /// is no nonce — `amount` is the sole monotone ordering and replay key (ADR 005
-/// §Voucher wire format).
+/// § Client identity binding).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cumulative {
     /// Cumulative lane bytes paid for.
@@ -80,7 +80,7 @@ impl From<&WatermarkBundle> for Cumulative {
     /// It is the same fold a rollover performs — `amount + verified_index ×
     /// chunk_price`, `bytes + verified_index × CHUNK_BYTES` — and the node's
     /// `watermark_bundle_for_reject` documents it as the signer's side of the
-    /// bargain (ADR 005 §Watermark bundle). A bundle carrying no chain
+    /// bargain (ADR 005 § `VoucherRejected` semantics). A bundle carrying no chain
     /// (`verified_index == 0`, the sealed or never-metered case) folds nothing
     /// and decodes to the anchor alone.
     ///
@@ -921,8 +921,8 @@ impl PoolLedger {
         // into `amount` is what retires the chain that proved it, so the voucher
         // MUST carry a fresh root — otherwise the node keeps the old root's
         // frontier alongside an amount that already folded it in, and the same
-        // chunks are counted twice (ADR 003 §Rollover: the fold and the fresh
-        // root are one step, not two).
+        // chunks are counted twice (ADR 003 § Chain length and rollover: the
+        // fold and the fresh root are one step, not two).
         //
         // A voucher with nothing accrued folds nothing, so it commits to
         // whatever the caller asked for: an opening anchor, a free re-anchor

@@ -49,7 +49,7 @@ pub async fn run(args: &cli::RegisterArgs, global_config: Option<&Path>) -> anyh
     // too: the signatures a dry run prints would only revert on submission.
     ensure_multiaddrs_fit(&registry, registry_addr, &multiaddrs).await?;
 
-    // ADR 019 § Terms Acceptance — read the network's current terms hash, then
+    // ADR 016 § Operator-terms acceptance: read the network's current terms hash, then
     // require the operator to accept the matching embedded terms before
     // registering. Enforced on `--dry-run` too, so a dry run never shows a
     // registration over terms the operator hasn't seen.
@@ -263,7 +263,7 @@ pub(crate) async fn submit_registration<P: Provider + Clone>(
     let operator = signer.address();
     let registry = OperatorRegistry::new(registry_addr, provider);
 
-    // ADR 019 § Terms Acceptance — `terms_hash` is the accepted (and staleness-
+    // ADR 016 § Operator-terms acceptance: `terms_hash` is the accepted (and staleness-
     // checked) `currentTermsHash` the caller obtained via `terms::ensure_accepted`.
     // The operator's transaction carries it, and the on-chain contract enforces
     // `termsHash == currentTermsHash`.

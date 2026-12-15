@@ -1,5 +1,5 @@
 //! `decdn node rotate-key` — the operator key-rotation runbook
-//! (`adr/appendix-operator-key-rotation.md`) as a command (#1034).
+//! (`docs/runbook.md` § Rotating operator keys) as a command (#1034).
 //!
 //! The runbook's decision tree branches on *which* key is being rotated, and
 //! the branches share almost nothing: one is a single transaction that changes
