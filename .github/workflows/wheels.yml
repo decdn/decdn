@@ -32,6 +32,13 @@ on:
 permissions:
   contents: read
 
+# A re-pushed PR supersedes its own builds. Any other run has a group to itself:
+# a release's build runs on main's ref, as the weekly one does, and must not be
+# cancelled by it or by another release's.
+concurrency:
+  group: wheels-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
