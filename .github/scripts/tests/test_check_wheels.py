@@ -72,16 +72,21 @@ def test_another_version_fails() -> None:
 
 @pytest.mark.parametrize(
     ("tag", "python"),
-    [("0.4.0-rc.1", "0.4.0rc1"), ("0.4.0-rc1", "0.4.0rc1"), ("1.0.0-alpha.2", "1.0.0a2"),
-     ("1.0.0-beta.3", "1.0.0b3")],
+    [("0.4.0-rc.1", "0.4.0rc1"), ("0.4.0-rc.0", "0.4.0rc0"), ("1.0.0-alpha.2", "1.0.0a2"),
+     ("1.0.0-beta.10", "1.0.0b10")],
 )
 def test_a_pre_release_is_spelled_as_python_does(tag: str, python: str) -> None:
     assert check_wheels.check(wheels(python), tag) == []
 
 
 # maturin builds some of these: `-1` as 0.4.0.post1, which pip takes for a final
-# release, and `-rc` as 0.4.0rc0.
-@pytest.mark.parametrize("version", ["0.4.0-test-one", "0.4.0-1", "0.4.0-rc", "0.4.0-dev.1"])
+# release, and `-rc` as 0.4.0rc0. `-rc1` and `-rc01` are other tags than `-rc.1`
+# with the same wheel names, so an upload of one would keep the other's wheels.
+@pytest.mark.parametrize(
+    "version",
+    ["0.4.0-test-one", "0.4.0-1", "0.4.0-rc", "0.4.0-dev.1", "0.4.0-rc1", "0.4.0-rc01",
+     "0.4.0-rc.01", "0.4.0-alpha2", "0.4.0-beta3"],
+)
 def test_another_pre_release_is_refused(
     version: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

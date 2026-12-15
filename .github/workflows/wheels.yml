@@ -19,6 +19,9 @@ on:
     branches: [main]
     paths:
       - 'crates/ffi/**'
+      # The workspace's dependencies and the release profile every wheel is built
+      # with: `strip = "symbols"` removes what UniFFI reads.
+      - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/wheels.yml'
       - '.github/scripts/build-wheel-linux.sh'

@@ -126,8 +126,8 @@ gh run list --workflow wheels.yml --branch main --limit 1
 ```
 
 A platform that does not build at the tag keeps the whole version off PyPI. Name
-a pre-release `-alpha.N`, `-beta.N` or `-rc.N`: any other goes to crates.io but
-not to PyPI.
+a pre-release `-alpha.N`, `-beta.N` or `-rc.N`, with the dot: any other, such as
+`-rc1`, goes to crates.io but not to PyPI.
 
 The workspace reads `0.0.0` until the first release is cut. That is a
 statement, not a placeholder: `0.0.0` is never tagged, and the first cut is
@@ -301,7 +301,7 @@ entirely on the fork. Point `DECDN_DOCKERHUB_REPO` somewhere else only if the
 Docker Hub namespace genuinely differs from the GitHub one.
 
 For a stable version the promoted tags are `latest`, `<version>` and
-`<major>.<minor>`. A prerelease (`v1.2.0-rc1`) gets only its exact version tag:
+`<major>.<minor>`. A prerelease (`v1.2.0-rc.1`) gets only its exact version tag:
 moving `latest` to a candidate would hand it to every unpinned pull, and
 `<major>.<minor>` would clobber the stable minor tag. It is also published with
 `--prerelease`, so it is never GitHub's "latest" release (what
@@ -469,7 +469,7 @@ asks crates.io for every crate, for up to five minutes, and warns about any it
 does not serve yet (normally index lag) or could not ask about.
 
 Pre-releases go to crates.io too: `sign-release.sh` dispatches the upload for
-every release, so `v1.2.0-rc1` is uploaded as `1.2.0-rc1`. cargo resolves a
+every release, so `v1.2.0-rc.1` is uploaded as `1.2.0-rc.1`. cargo resolves a
 pre-release version only for a requirement that names a pre-release, but the
 version is as immutable as any other.
 
@@ -573,8 +573,9 @@ every other platform, which needs a Rust and a C toolchain. The wheels are not
 attached to the GitHub release; PyPI serves each with an attestation that names
 `publish-pypi.yml`.
 
-`wheels.yml` also runs weekly, and on a PR that touches the package or
-`Cargo.lock`. No other job builds `decdn-ffi` for macOS, Windows or ARM64.
+`wheels.yml` also runs weekly, and on a PR that touches the package,
+`Cargo.toml` or `Cargo.lock`. No other job builds `decdn-ffi` for macOS, Windows
+or ARM64.
 
 Pre-releases are uploaded too, spelled as Python does: `v1.2.0-rc.1` becomes
 `1.2.0rc1`, which pip installs only when asked to.

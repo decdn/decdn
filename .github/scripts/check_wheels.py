@@ -31,7 +31,9 @@ PLATFORMS = {
     "Windows ARM64": r"win_arm64",
 }
 WHEEL = re.compile(r"decdn-([^-]+)-py3-none-([^-]+)\.whl")
-SEMVER = re.compile(r"(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.?(\d+))?")
+# One spelling for each Python version. `-rc1` would share its wheel names with
+# `-rc.1`, and an upload skips a name PyPI already has.
+SEMVER = re.compile(r"(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.(0|[1-9]\d*))?")
 PRE = {"alpha": "a", "beta": "b", "rc": "rc"}
 
 
@@ -41,7 +43,7 @@ def pep440(version: str) -> str | None:
     if m is None:
         return None
     base, pre, number = m.groups()
-    return f"{base}{PRE[pre]}{int(number)}" if pre else base
+    return f"{base}{PRE[pre]}{number}" if pre else base
 
 
 def check(names: list[str], version: str | None) -> list[str]:
