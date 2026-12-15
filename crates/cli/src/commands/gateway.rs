@@ -14,8 +14,10 @@
 //! isolated from every other bundle and from the gateway, with no extension.
 //! `/` serves the bundle's `index.html` (or a file list), `/<path>` the entry
 //! at `<path>`, and a directory path its `index.html`; HTML, SVG and scripts
-//! are served as themselves, under a policy that confines the page to its
-//! origin. A site's `decdn:` URIs are rewritten as the page streams
+//! are served as themselves, with no `Content-Security-Policy`, as a web
+//! host serves a site: a page calls the APIs and loads the assets it names,
+//! and a publisher who wants a policy ships it in the page as a `<meta
+//! http-equiv>`. A site's `decdn:` URIs are rewritten as the page streams
 //! (`rewrite`) to `/_decdn/<hash>…` on the site's own origin, which serves
 //! that content (and, for a directory, its `index.html`) to the page's own
 //! requests and redirects a navigation to the other bundle's site. The
@@ -181,6 +183,7 @@ use decdn_client::bundle::{BundleManifest, MalformedManifest};
 use decdn_client::session::ChainConfig;
 use decdn_client::uri::{DecdnUri, UriTarget};
 use decdn_common::address::parse_nonzero_address;
+use decdn_common::cli::fetch::DEFAULT_MAX_BLOB_MB;
 use decdn_common::cli::{self, ClientFetchArgs, GatewayArgs};
 use decdn_common::config::{FileConfig, inside_capability_expiry_margin, load_file_config};
 use decdn_common::redact::{sanitize_err_chain, sanitize_error_sources};
@@ -211,6 +214,7 @@ mod metrics;
 pub(crate) mod pointer;
 mod rewrite;
 pub(crate) mod scope;
+mod served;
 mod site;
 mod status;
 mod worker;
@@ -261,6 +265,12 @@ const CAPABILITY_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// frees its slot.
 const GIVE_UP_AFTER_SECS: u64 = 120;
 
+/// A public gateway's default for `--max-blob-mb`: an anonymous client asks
+/// and the gateway's capabilities pay, so a response that would pull more
+/// than this answers 413 unless the operator raises the flag. A loopback
+/// gateway keeps [`DEFAULT_MAX_BLOB_MB`]: its user is the one who pays.
+const PUBLIC_MAX_BLOB_MB: u64 = 10;
+
 /// The most pulls that run at once; a request past it waits for a slot, up to
 /// [`MAX_QUEUED_PULLS`]. Each pull stripes across up to `--max-sources`
 /// holders, so this also bounds the streams the gateway opens on one node's
@@ -291,6 +301,14 @@ const MANIFEST_CACHE_BYTES: usize = 64 << 20;
 /// verdict on verified bytes or a proven size is kept: a pull that fails
 /// upstream or on funding leaves no entry.
 const MAX_NOT_MANIFESTS: usize = 1024;
+
+/// How long the gateway remembers a blob no node holds ([`Missing`]): a
+/// repeat request inside it answers 404 and starts no pull. Short, since a
+/// `NotFound` also means "not now" (a node that sheds load says it too).
+const MISSING_FOR: Duration = Duration::from_secs(30);
+
+/// The most blobs the gateway remembers as missing.
+const MAX_MISSING: usize = 1024;
 
 /// The manifest bytes the gateway buffers at once over every fill in flight:
 /// four buffers at the manifest cap ([`MAX_MANIFEST_BYTES`]). A fill takes
@@ -367,6 +385,7 @@ pub async fn gateway(args: &GatewayArgs, config_path: Option<&Path>) -> anyhow::
     // A gateway on the wrong chain fails at startup, not on its first pull.
     chain.verify().await?;
     let stall = Duration::from_secs(*common.give_up_after_secs.get_or_insert(GIVE_UP_AFTER_SECS));
+    fill_blob_cap(&mut common, public_url.is_some());
     let root = common
         .data_dir
         .clone()
@@ -379,7 +398,7 @@ pub async fn gateway(args: &GatewayArgs, config_path: Option<&Path>) -> anyhow::
     let listener = TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("listen on {}", args.listen))?;
-    let cache = open_cache(&root, args.cache_mb, common.max_blob_mb).await?;
+    let cache = open_cache(&root, args.cache_mb, common.max_blob_mb()).await?;
     let eviction = cache
         .as_ref()
         .map(|(engine, metrics)| start_eviction(engine, metrics, args.cache_mb, &root));
@@ -403,6 +422,7 @@ pub async fn gateway(args: &GatewayArgs, config_path: Option<&Path>) -> anyhow::
         cache: cache.clone(),
         manifests: std::sync::Mutex::new(ManifestCache::default()),
         not_manifests: std::sync::Mutex::new(NotManifests::default()),
+        missing: std::sync::Mutex::default(),
         manifest_fills: Flights::default(),
         manifest_buffer: Semaphore::new(MANIFEST_BUFFER_BYTES),
         hosts: allowed_hosts(args.listen),
@@ -726,6 +746,16 @@ fn fetch_flags(common: &ClientFetchArgs) -> anyhow::Result<ClientFetchArgs> {
     Ok(common)
 }
 
+/// An unset `--max-blob-mb` takes the gateway's default: [`PUBLIC_MAX_BLOB_MB`]
+/// on a `public` gateway, [`DEFAULT_MAX_BLOB_MB`] on a loopback one.
+fn fill_blob_cap(common: &mut ClientFetchArgs, public: bool) {
+    common.max_blob_mb.get_or_insert(if public {
+        PUBLIC_MAX_BLOB_MB
+    } else {
+        DEFAULT_MAX_BLOB_MB
+    });
+}
+
 /// Chain coordinates neither a flag nor the config file sets come from the
 /// built-in testnet, so `decdn gateway` runs with no config.
 fn fill_chain_defaults(common: &mut ClientFetchArgs, file: &FileConfig) -> anyhow::Result<()> {
@@ -805,6 +835,9 @@ struct Gateway {
     /// Hashes a pull found to be no manifest, so a repeat request pays for
     /// no second pull.
     not_manifests: std::sync::Mutex<NotManifests>,
+    /// Blobs a pull found no node to hold, so a repeat request inside
+    /// [`MISSING_FOR`] answers 404 and starts no pull.
+    missing: std::sync::Mutex<Missing>,
     /// The fill locks of the manifests being pulled, one per hash and routing
     /// namespace: held while that missing manifest is pulled, so concurrent
     /// requests for it pull and pay once, and a stalled pull delays no other
@@ -1051,6 +1084,35 @@ struct Flight {
     failed: Mutex<Option<String>>,
 }
 
+/// Blobs a pull found no node to hold, by hash and the namespace the pull
+/// routed through, each until [`MISSING_FOR`] after its pull ended, within
+/// [`MAX_MISSING`] entries, oldest first out. A cache hit is served before
+/// this is read, so it never hides a blob the gateway holds.
+#[derive(Default)]
+struct Missing {
+    /// When each entry lapses, oldest first.
+    entries: std::collections::VecDeque<(FlightKey, Instant)>,
+}
+
+impl Missing {
+    /// Whether `key` is missing at `now`. Lapsed entries leave first.
+    fn contains(&mut self, key: &FlightKey, now: Instant) -> bool {
+        while self.entries.front().is_some_and(|(_, until)| *until <= now) {
+            self.entries.pop_front();
+        }
+        self.entries.iter().any(|(k, _)| k == key)
+    }
+
+    /// Remember `key` as missing from `now` for [`MISSING_FOR`].
+    fn insert(&mut self, key: FlightKey, now: Instant) {
+        self.entries.retain(|(k, _)| *k != key);
+        if self.entries.len() >= MAX_MISSING {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, now + MISSING_FOR));
+    }
+}
+
 /// Hashes found to be no bundle manifest, with their verdicts, least recently
 /// used first out, within [`MAX_NOT_MANIFESTS`] entries.
 #[derive(Default)]
@@ -1102,6 +1164,10 @@ enum PullError {
     /// The gateway holds as many pulls as it runs and queues, or as many
     /// manifest bytes as it buffers. A retry can succeed.
     Busy,
+    /// No node holds the blob: every node that answered the pull's discovery
+    /// refused with a signed `NotFound` ([`decdn_client::NoSourceHasBlob`]),
+    /// now or within [`MISSING_FOR`] ([`Missing`]).
+    Missing(anyhow::Error),
     Other(anyhow::Error),
 }
 
@@ -1118,8 +1184,8 @@ impl From<Refused> for PullError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Present {
     /// On the gateway origin: active types as plain text, a bundle as a list
-    /// of `decdn:` links. The origin has no site policy, so a blob response
-    /// carries `Content-Security-Policy: sandbox`: a type
+    /// of `decdn:` links. A blob response carries
+    /// `Content-Security-Policy: sandbox`: a type
     /// [`is_active_type`] misses still cannot run on the gateway's origin.
     Bare,
     /// On a site origin: each type as itself, `decdn:` URIs in HTML and CSS
@@ -1137,8 +1203,9 @@ impl Gateway {
     }
 
     /// Answer `req` and count the answer, unless it is a dashboard's poll
-    /// ([`Self::operator_request`]). On a public gateway, make it readable by
-    /// every origin ([`readable_anywhere`]).
+    /// ([`Self::operator_request`]). A paid request logs one line when its
+    /// body ends ([`served::logged`]). On a public gateway, make it readable
+    /// by every origin ([`readable_anywhere`]).
     async fn handle<B>(self: Arc<Self>, req: Request<B>) -> Response<Body>
     where
         B: HttpBody<Data = Bytes>,
@@ -1146,8 +1213,9 @@ impl Gateway {
     {
         let public = self.public.is_some();
         let counted = !self.operator_request(&req);
+        let host = host_header(req.headers()).to_owned();
         let gateway = Arc::clone(&self);
-        let response = self.answer(req).await;
+        let response = served::logged(self.answer(req).await, &host);
         if counted {
             gateway.metrics.request(response.status());
         }
@@ -1161,15 +1229,13 @@ impl Gateway {
     /// span of its one `Range`), passes `--max-blob-mb` (`0` for no cap): the
     /// pull would end at the cap, so the gateway pays for no byte of it.
     fn over_blob_cap(&self, span: Option<u64>) -> Option<Response<Body>> {
-        let cap = self.common.max_blob_mb.saturating_mul(1024 * 1024);
+        let cap_mb = self.common.max_blob_mb();
+        let cap = cap_mb.saturating_mul(1024 * 1024);
         let span = span?;
         (cap != 0 && span > cap).then(|| {
             text(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                &format!(
-                    "the response pulls {span} bytes, past this gateway's {} MiB cap\n",
-                    self.common.max_blob_mb
-                ),
+                &format!("the response pulls {span} bytes, past this gateway's {cap_mb} MiB cap\n"),
             )
         })
     }
@@ -1206,9 +1272,7 @@ impl Gateway {
             );
         }
         match route {
-            Some(Route::Site(site)) => {
-                return Self::with_policy(self.site(req, site, None).await);
-            }
+            Some(Route::Site(site)) => return self.site(req, site, None).await,
             Some(Route::Namespace(ns)) => {
                 let Some(root) = self.public.as_ref().and_then(|p| p.pointers.root(ns)) else {
                     return text(
@@ -1220,7 +1284,7 @@ impl Gateway {
                     hash: root,
                     namespace: Some(ns),
                 };
-                return Self::with_policy(self.site(req, site, Some(ns)).await);
+                return self.site(req, site, Some(ns)).await;
             }
             Some(Route::Bare) | None => {}
         }
@@ -1303,18 +1367,6 @@ impl Gateway {
             && req.method() == Method::GET
             && self.hosts.iter().any(|allowed| allowed == host)
             && path == "/_status"
-    }
-
-    /// The site policy on `response`, unless it carries its own (the
-    /// interstitial's, `consent::POLICY`).
-    fn with_policy(mut response: Response<Body>) -> Response<Body> {
-        response
-            .headers_mut()
-            .entry(header::CONTENT_SECURITY_POLICY)
-            .or_insert(header::HeaderValue::from_static(
-                site::CONTENT_SECURITY_POLICY,
-            ));
-        response
     }
 
     /// A request on a site origin: the site's own entries, and `/_decdn/` for
@@ -1874,20 +1926,30 @@ impl Gateway {
         // nothing left that can pay, a response the cache holds whole is
         // still served.
         let mut tried = Vec::new();
+        // Each answer is tagged with the request and its payer, for its log
+        // line ([`served::logged`]).
+        let asked = |response: Response<Body>, payer: Option<&Credential>| {
+            let mut response = response;
+            response.extensions_mut().insert(served::Asked {
+                uri: uri.to_string(),
+                payer: payer.map(PayerLabel::of),
+            });
+            response
+        };
         loop {
             let Some(paying) = self.paying(namespace, &tried) else {
                 if let Some(response) = self.cached_only(uri, present, ask).await {
-                    return response;
+                    return asked(response, None);
                 }
                 return self.nothing_pays(uri);
             };
             match self.serve(uri, &paying, present, ask).await {
-                Ok(response) => return response,
+                Ok(response) => return asked(response, Some(&paying)),
                 Err(e @ (PullError::Funding(_) | PullError::Other(_)))
                     if self
                         .next_pays(&paying, matches!(e, PullError::Funding(_)), &mut tried)
                         .await => {}
-                Err(e) => return pull_failed(e, uri, self.public()),
+                Err(e) => return asked(pull_failed(e, uri, self.public()), Some(&paying)),
             }
         }
     }
@@ -1931,7 +1993,7 @@ impl Gateway {
                 UriTarget::Bundle if present == Present::Site => "index.html",
                 _ => return None,
             };
-            let cap_mb = manifest_cap_mb(self.common.max_blob_mb);
+            let cap_mb = manifest_cap_mb(self.common.max_blob_mb());
             manifest = self.known_manifest(uri.hash, cap_mb).await?.ok()?;
             let entry = manifest.entries.iter().find(|e| e.path == wanted)?;
             (entry.hash, Some(entry.path.as_str()), entry.size)
@@ -2072,6 +2134,7 @@ impl Gateway {
         uri: &DecdnUri,
         paying: &Credential,
     ) -> Result<Option<u64>, PullError> {
+        self.not_missing(uri.hash, uri.namespace)?;
         // The lookup writes nothing; the reader is held to its end, so the
         // pipe never reads as closed.
         let (writer, _reader) = tokio::io::duplex(1);
@@ -2089,6 +2152,7 @@ impl Gateway {
                 size_cap: None,
                 range: None,
                 size_only: true,
+                end_without_holder: true,
             },
             paying: paying.clone(),
             writer,
@@ -2096,13 +2160,15 @@ impl Gateway {
             // A size lookup is not a pull in flight.
             listing: Box::new(()),
         })?;
-        match ended.await {
-            Ok(Ok(())) => Ok(self.pulls.size(uri.hash).await),
+        let looked = match ended.await {
+            Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(classify(e)),
             Err(_) => Err(PullError::Other(anyhow::anyhow!(
                 "the size lookup ended without a result"
             ))),
-        }
+        };
+        self.note_missing(uri.hash, uri.namespace, looked)?;
+        Ok(self.pulls.size(uri.hash).await)
     }
 
     /// One bundle entry, by its literal manifest path. A path the manifest
@@ -2290,11 +2356,12 @@ impl Gateway {
         namespace: Option<u64>,
         paying: &Credential,
     ) -> Result<Arc<BundleManifest>, PullError> {
-        let cap_mb = manifest_cap_mb(self.common.max_blob_mb);
+        let blob_cap_mb = self.common.max_blob_mb();
+        let cap_mb = manifest_cap_mb(blob_cap_mb);
         let raw = raw_blob_hint(hash, namespace);
         // The raw blob pulls under the gateway's own cap, so it is a way past
         // the manifest cap only when that cap is higher.
-        let raw_past_cap = self.common.max_blob_mb == 0 || cap_mb < self.common.max_blob_mb;
+        let raw_past_cap = blob_cap_mb == 0 || cap_mb < blob_cap_mb;
         let not_manifest = |verdict: &NotManifest| {
             PullError::NotManifest(verdict.error(cap_mb, &raw, raw_past_cap))
         };
@@ -2435,7 +2502,7 @@ impl Gateway {
                 hash,
                 namespace,
                 paying,
-                self.common.max_blob_mb,
+                self.common.max_blob_mb(),
                 extent.size,
                 extent.window,
             )
@@ -2451,7 +2518,11 @@ impl Gateway {
         };
         let held = Arc::new(paying.clone());
         let body = futures_util::stream::unfold(state, move |s| next_frame(s, Arc::clone(&held)));
-        streamed_response(&name, &content_type, present, &extent, body)
+        let mut response = streamed_response(&name, &content_type, present, &extent, body)?;
+        response.extensions_mut().insert(served::Answered::Pull {
+            span: extent.billable(),
+        });
+        Ok(response)
     }
 
     /// The cache entry of `hash` when it holds every byte `extent` streams,
@@ -2508,7 +2579,9 @@ impl Gateway {
             ended: false,
         };
         let body = futures_util::stream::unfold(state, next_cached_frame);
-        streamed_response(&name, &content_type, present, extent, body)
+        let mut response = streamed_response(&name, &content_type, present, extent, body)?;
+        response.extensions_mut().insert(served::Answered::Cache);
+        Ok(response)
     }
 
     /// `HEAD` on the public bare host, or under a site's `/_decdn/`: a blob's
@@ -2578,7 +2651,7 @@ impl Gateway {
         };
         // The manifest is a paid pull, unless the gateway holds it. As in
         // `paid`: a capability that cannot pay hands the pull to the next.
-        let cap_mb = manifest_cap_mb(self.common.max_blob_mb);
+        let cap_mb = manifest_cap_mb(self.common.max_blob_mb());
         let mut tried = Vec::new();
         let manifest = loop {
             let Some(paying) = self.paying(pointer, &tried) else {
@@ -2659,10 +2732,11 @@ impl Gateway {
         ),
         PullError,
     > {
+        self.not_missing(hash, namespace)?;
         let (writer, mut reader) = tokio::io::duplex(PIPE_BYTES);
         let (done_tx, done_rx) = oneshot::channel();
         let mut common = self.common.clone();
-        common.max_blob_mb = max_blob_mb;
+        common.max_blob_mb = Some(max_blob_mb);
         // Listed before the worker has the job, so a pull waiting for its
         // slot shows as in flight.
         let guard = PullGuard::new(Arc::clone(self), paying, hash, namespace, range);
@@ -2680,14 +2754,51 @@ impl Gateway {
                 size_cap,
                 range,
                 size_only: false,
+                end_without_holder: true,
             },
             paying: paying.clone(),
             writer,
             done: done_tx,
             listing: Box::new(guard),
         })?;
-        let (first, done_rx) = first_chunk(&mut reader, done_rx).await?;
+        let first = first_chunk(&mut reader, done_rx).await;
+        let (first, done_rx) = self.note_missing(hash, namespace, first)?;
         Ok((first, reader, done_rx, delivered))
+    }
+
+    /// `Err(`[`PullError::Missing`]`)` when a pull of `hash` through
+    /// `namespace` found no node to hold it within [`MISSING_FOR`], so the
+    /// request starts no pull.
+    fn not_missing(&self, hash: [u8; 32], namespace: Option<u64>) -> Result<(), PullError> {
+        let missing = self
+            .missing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&(hash, namespace), Instant::now());
+        if missing {
+            return Err(PullError::Missing(anyhow::anyhow!(
+                "a pull within the last {}s found no node to hold this blob",
+                MISSING_FOR.as_secs()
+            )));
+        }
+        Ok(())
+    }
+
+    /// `pulled`, the result of a pull of `hash` through `namespace`, after
+    /// remembering the blob as missing when no node holds it.
+    fn note_missing<T>(
+        &self,
+        hash: [u8; 32],
+        namespace: Option<u64>,
+        pulled: Result<T, PullError>,
+    ) -> Result<T, PullError> {
+        if let Err(PullError::Missing(_)) = &pulled {
+            self.missing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert((hash, namespace), Instant::now());
+        }
+        pulled
     }
 }
 
@@ -3104,10 +3215,13 @@ async fn finished(done: oneshot::Receiver<anyhow::Result<()>>) -> Result<(), Pul
 }
 
 /// A pull error is a funding stop when [`decdn_client::FundingNeeded`] is
-/// attached anywhere on it, as context or as the error itself.
+/// attached anywhere on it, as context or as the error itself, and a missing
+/// blob when [`decdn_client::NoSourceHasBlob`] is.
 fn classify(e: anyhow::Error) -> PullError {
     if e.downcast_ref::<decdn_client::FundingNeeded>().is_some() {
         PullError::Funding(e)
+    } else if e.downcast_ref::<decdn_client::NoSourceHasBlob>().is_some() {
+        PullError::Missing(e)
     } else {
         PullError::Other(e)
     }
@@ -3193,9 +3307,10 @@ fn raw_blob_hint(hash: [u8; 32], namespace: Option<u64>) -> String {
 
 fn pull_error_text(e: &PullError) -> String {
     match e {
-        PullError::Funding(e) | PullError::NotManifest(e) | PullError::Other(e) => {
-            format!("{e:#}")
-        }
+        PullError::Funding(e)
+        | PullError::NotManifest(e)
+        | PullError::Missing(e)
+        | PullError::Other(e) => format!("{e:#}"),
         PullError::Busy => BUSY.trim_end().to_owned(),
     }
 }
@@ -3512,10 +3627,11 @@ fn head_response(
 }
 
 /// The answer to a request for `uri` whose pull ended with `e`: a blob that
-/// is no manifest is not found, a capability that cannot pay asks the client
-/// to pay elsewhere, and anything else failed upstream. A `public` gateway
-/// keeps the upstream detail (node ids, addresses, chain errors) in its log
-/// and answers a bare 502; a loopback gateway shows its own user the detail.
+/// is no manifest, or that no node holds, is not found, a capability that
+/// cannot pay asks the client to pay elsewhere, and anything else failed
+/// upstream. A `public` gateway keeps the upstream detail (node ids,
+/// addresses, chain errors) in its log and answers a bare 502; a loopback
+/// gateway shows its own user the detail.
 fn pull_failed(e: PullError, uri: &DecdnUri, public: bool) -> Response<Body> {
     match e {
         PullError::NotManifest(e) => {
@@ -3523,6 +3639,7 @@ fn pull_failed(e: PullError, uri: &DecdnUri, public: bool) -> Response<Body> {
             tracing::info!(%error, %uri, "a bundle URI names no manifest");
             text(StatusCode::NOT_FOUND, &format!("{error}\n"))
         }
+        PullError::Missing(e) => missing(&e, uri),
         PullError::Funding(e) => {
             tracing::warn!(error = %e, "the gateway's capability cannot pay");
             cannot_pay(uri)
@@ -3546,6 +3663,15 @@ fn stale_pointer(current: u64) -> Response<Body> {
             "seq": current,
         }),
     )
+}
+
+/// The body of a 404 for a blob no node holds ([`PullError::Missing`]).
+const MISSING: &str = "no node holds this blob\n";
+
+/// The 404 for `uri`, whose pull found no node to hold it (`e`).
+fn missing(e: &anyhow::Error, uri: &DecdnUri) -> Response<Body> {
+    tracing::info!(error = format!("{e:#}"), %uri, "no node holds the blob");
+    text(StatusCode::NOT_FOUND, MISSING)
 }
 
 /// The body of [`busy`].

@@ -117,6 +117,44 @@ fn a_round_tallies_a_timestamp_refusal_apart_from_silence() {
     );
 }
 
+/// A round holds none only when a node answered and every verified answer
+/// was a signed `NotFound`: silence says nothing of the blob, and a holder,
+/// an `Unfunded` or a `Declined` answer is not a miss.
+#[test]
+fn a_round_holds_none_only_when_every_answer_is_not_found() {
+    let sample = (harvest_key(7), 5.0, 1, Address::repeat_byte(7));
+    let miss = || discovery::WarmingCandidate {
+        node_id: harvest_key(7),
+        operator: Address::repeat_byte(7),
+        rtt_ms: 5.0,
+        multiaddrs: Bytes::new(),
+        payment_pools: None,
+    };
+    let holds_none = |outcomes: Vec<OpenOutcome>| {
+        let n = outcomes.len();
+        OpenTally::of(n, outcomes.into_iter().map(|o| (o, None)).collect()).only_not_found()
+    };
+    assert!(holds_none(vec![
+        OpenOutcome::NonHolder(miss(), sample),
+        OpenOutcome::NonHolder(miss(), sample),
+        OpenOutcome::Unreachable,
+        OpenOutcome::Unverifiable,
+    ]));
+    assert!(!holds_none(vec![OpenOutcome::Unreachable]));
+    for other in [
+        OpenOutcome::Unfunded(miss(), sample),
+        OpenOutcome::Holder(holder(8, 5.0), sample),
+        OpenOutcome::Declined,
+        OpenOutcome::OverCeiling,
+        OpenOutcome::Unusable,
+    ] {
+        assert!(!holds_none(vec![
+            OpenOutcome::NonHolder(miss(), sample),
+            other
+        ]));
+    }
+}
+
 /// An open outcome after `ms` on the paused clock: `(id, lane)`.
 async fn answer_after(ms: u64, id: u32, lane: bool) -> (u32, bool) {
     tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -1241,6 +1279,16 @@ async fn an_answer_routes_its_node_by_its_hint() -> anyhow::Result<()> {
     )
     .await?;
     assert_eq!(targets.pool_hints.get(&cand.node_id), Some(&accepted));
+    // Its one answer was a signed `NotFound`: a caller that ends without a
+    // holder ends here, and every other caller starts on the node.
+    assert!(targets.holds_none);
+    let ended = holders_or_end(Ok(targets))
+        .err()
+        .context("no holder ends")?;
+    assert!(
+        ended.downcast_ref::<crate::NoSourceHasBlob>().is_some(),
+        "{ended:#}"
+    );
     client.close().await;
     Ok(())
 }

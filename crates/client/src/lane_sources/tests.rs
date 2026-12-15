@@ -138,6 +138,7 @@ fn a_node_with_no_answered_operator_is_no_holder() {
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
+        holds_none: false,
     };
     let mut nodes = std::collections::HashMap::new();
     let holders = holders_from(&targets, &no_stream(), &mut nodes);
@@ -167,6 +168,7 @@ fn one_operator_yields_one_holder_the_nearer_by_rank() {
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
+        holds_none: false,
     };
     let mut nodes = std::collections::HashMap::new();
     let holders = holders_from(&targets, &no_stream(), &mut nodes);
@@ -238,6 +240,7 @@ fn a_holder_with_a_stream_starts_first() {
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
+        holds_none: false,
     };
     let rtt_of = |holders: &[crate::Holder], who: &crate::discovery::NodeCandidate| {
         holders
@@ -408,6 +411,7 @@ fn a_rediscovery_refreshes_an_operators_node() {
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
+        holds_none: false,
     };
     let mut nodes = std::collections::HashMap::new();
     holders_from(&targets(node(1)), &no_stream(), &mut nodes);
@@ -895,6 +899,7 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
             (on_b.node_id, vec![pool_b.deployment.pool_account()]),
         ]),
         refuted: Vec::new(),
+        holds_none: false,
     };
     assert_eq!(targets.first_pass(&passes), pool_a.deployment);
 
@@ -1697,6 +1702,7 @@ async fn a_built_lane_carries_the_fetch_rate_ceiling() -> anyhow::Result<()> {
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
+        holds_none: false,
     };
     let holders = sources.holders_from(&targets);
     let holder = holders
@@ -1762,6 +1768,7 @@ async fn a_built_lane_seeds_from_the_watermark_writes_queued_before_it() -> anyh
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
+        holds_none: false,
     };
     let holders = sources.holders_from(&targets);
     let holder = holders
@@ -1940,6 +1947,7 @@ async fn a_lane_built_on_the_runs_context_presents_the_swapped_capability() -> a
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
+        holds_none: false,
     };
     let holders = sources.holders_from(&targets);
     let holder = holders

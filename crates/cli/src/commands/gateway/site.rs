@@ -260,12 +260,6 @@ pub(super) fn is_navigation(headers: &HeaderMap) -> bool {
     header(headers, "sec-fetch-mode").is_none_or(|mode| mode == "navigate")
 }
 
-/// The policy every site response carries: a page loads only from its own
-/// origin, so it reaches no content outside what the gateway serves it.
-/// Inline code comes from the same bundle as the page, so it runs.
-pub(super) const CONTENT_SECURITY_POLICY: &str =
-    "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; connect-src 'self'";
-
 /// The `Content-Type` for an entry on a site origin: the type its name
 /// gives, text in UTF-8, and bytes for a name with no known extension.
 pub(super) fn content_type(name: &str) -> String {

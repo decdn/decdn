@@ -382,7 +382,8 @@ pub(crate) fn tally(
                 coverage: holder.coverage,
                 payment_pools: holder.payment_pools,
             }),
-            OpenOutcome::NonHolder(warming, (_, _, rate_per_mb, _)) => {
+            OpenOutcome::NonHolder(warming, (_, _, rate_per_mb, _))
+            | OpenOutcome::Unfunded(warming, (_, _, rate_per_mb, _)) => {
                 entry.answers.push(NodeAnswer {
                     candidate: NodeCandidate {
                         operator: warming.operator,

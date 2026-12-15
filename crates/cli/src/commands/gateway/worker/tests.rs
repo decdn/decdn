@@ -226,6 +226,7 @@ fn try_send(
             size_cap: None,
             range: None,
             size_only: false,
+            end_without_holder: true,
         },
         paying,
         writer,

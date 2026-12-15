@@ -249,6 +249,7 @@ async fn test_gateway_cached(
         cache,
         manifests: std::sync::Mutex::new(ManifestCache::default()),
         not_manifests: std::sync::Mutex::new(NotManifests::default()),
+        missing: std::sync::Mutex::default(),
         manifest_fills: decdn_cache::Flights::default(),
         manifest_buffer: Semaphore::new(MANIFEST_BUFFER_BYTES),
         hosts: allowed_hosts("127.0.0.1:8484".parse().unwrap()),
@@ -466,6 +467,9 @@ enum Reply {
     BytesThenTooLarge(Vec<u8>),
     /// The pull writes these bytes and succeeds.
     Bytes(Vec<u8>),
+    /// The size proof and the pull end as a discovery whose every answer was
+    /// a signed `NotFound` ends them.
+    Missing,
 }
 
 /// A shared, appended log of what the pulls carried.
@@ -523,6 +527,7 @@ impl worker::Backend for Recording {
                     ));
                 }
                 Some(Reply::HoldProof) => std::future::pending().await,
+                Some(Reply::Missing) => return Err(decdn_client::NoSourceHasBlob.into()),
                 Some(_) => {}
             }
             if let Some(&size) = self.proves.get(&blob.hash) {
@@ -530,13 +535,13 @@ impl worker::Backend for Recording {
             }
             return Ok(());
         }
-        self.caps.lock().unwrap().push(blob.common.max_blob_mb);
+        self.caps.lock().unwrap().push(blob.common.max_blob_mb());
         self.size_caps.lock().unwrap().push(blob.size_cap);
         self.ranges.lock().unwrap().push(blob.range);
         let too_large = || {
             anyhow::Error::new(decdn_client::BlobTooLarge {
-                reached: (blob.common.max_blob_mb << 20) + 1,
-                ceiling: blob.common.max_blob_mb << 20,
+                reached: (blob.common.max_blob_mb() << 20) + 1,
+                ceiling: blob.common.max_blob_mb() << 20,
             })
         };
         let super::super::fetch::Sink::Writer(writer) = sink else {
@@ -563,6 +568,7 @@ impl worker::Backend for Recording {
                 tokio::io::AsyncWriteExt::write_all(writer, bytes).await?;
                 Err(too_large())
             }
+            Some(Reply::Missing) => Err(decdn_client::NoSourceHasBlob.into()),
             Some(Reply::Bytes(bytes)) => {
                 // A pull of a window writes the window, as the client does.
                 let window = match blob.range {
@@ -697,13 +703,61 @@ async fn a_cap_stop_after_the_first_bytes_is_not_found() {
     assert_eq!(*caps.lock().unwrap(), [10], "the cap stop is remembered");
 }
 
+/// A blob no node holds answers 404 as soon as its pull's discovery finds no
+/// holder, and a repeat request inside [`MISSING_FOR`] starts no pull. A
+/// bundle URI under it, whose manifest is that blob, is missing too.
+#[tokio::test]
+async fn a_blob_no_node_holds_is_not_found_and_remembered() {
+    let (gateway, caps, proofs) = recording_gateway_proving(
+        HashMap::from([(BLOB, Reply::Missing)]),
+        HashMap::new(),
+        &[],
+        1,
+    )
+    .await;
+    let blob = alloy::hex::encode(BLOB);
+    for _ in 0..2 {
+        let (status, body) = get(&gateway, &format!("/{blob}")).await;
+        assert_eq!((status, body.as_str()), (StatusCode::NOT_FOUND, MISSING));
+    }
+    assert_eq!(proofs.lock().unwrap().len(), 1, "the repeat starts no pull");
+    let (status, body) = get(&gateway, &format!("/{blob}/")).await;
+    assert_eq!((status, body.as_str()), (StatusCode::NOT_FOUND, MISSING));
+    assert!(caps.lock().unwrap().is_empty(), "no manifest pull either");
+    // Another namespace routes another pull.
+    let (status, _) = get(&gateway, &format!("/{blob}?ns=9")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(proofs.lock().unwrap().len(), 2);
+}
+
+/// A missing blob lapses [`MISSING_FOR`] after its pull, and the oldest
+/// entry leaves first once [`MAX_MISSING`] are held.
+#[test]
+fn a_missing_blob_lapses() {
+    let now = Instant::now();
+    let mut missing = Missing::default();
+    missing.insert((BLOB, None), now);
+    assert!(missing.contains(&(BLOB, None), now));
+    assert!(!missing.contains(&(BLOB, Some(9)), now));
+    let just_before = (now + MISSING_FOR)
+        .checked_sub(Duration::from_millis(1))
+        .unwrap();
+    assert!(missing.contains(&(BLOB, None), just_before));
+    assert!(!missing.contains(&(BLOB, None), now + MISSING_FOR));
+    for i in 0..=MAX_MISSING {
+        missing.insert(([0; 32], Some(u64::try_from(i).unwrap())), now);
+    }
+    assert_eq!(missing.entries.len(), MAX_MISSING);
+    assert!(!missing.contains(&([0; 32], Some(0)), now));
+}
+
 #[tokio::test]
 async fn a_raw_blob_pull_keeps_the_gateway_cap() {
     let (gateway, caps) = recording_gateway(Reply::Bytes(b"raw".to_vec()), &[]).await;
     let (status, _) = get(&gateway, &format!("/{}", alloy::hex::encode(BLOB))).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(*caps.lock().unwrap(), [flags(&[]).max_blob_mb]);
-    assert_ne!(flags(&[]).max_blob_mb, MAX_MANIFEST_MB);
+    assert_eq!(*caps.lock().unwrap(), [flags(&[]).max_blob_mb()]);
+    assert_ne!(flags(&[]).max_blob_mb(), MAX_MANIFEST_MB);
 }
 
 #[tokio::test]
@@ -762,7 +816,7 @@ async fn a_bundle_serves_its_index_and_entries() {
     assert!(body.contains("a.bin"), "{body}");
     assert_eq!(
         *caps.lock().unwrap(),
-        [MAX_MANIFEST_MB, flags(&[]).max_blob_mb],
+        [MAX_MANIFEST_MB, flags(&[]).max_blob_mb()],
         "the index reads the cached manifest"
     );
 }
@@ -975,8 +1029,8 @@ async fn a_site_serves_its_index_as_html_with_uris_rewritten() {
     assert!(!page.body.contains("decdn:"), "{}", page.body);
     assert!(!page.body.contains("8484"), "{}", page.body);
     assert_eq!(page.header(header::CONTENT_LENGTH), None);
-    let policy = page.header(header::CONTENT_SECURITY_POLICY).unwrap();
-    assert!(policy.starts_with("default-src 'self'"), "{policy}");
+    // A site page loads what it names, as on any web host.
+    assert_eq!(page.header(header::CONTENT_SECURITY_POLICY), None);
 
     let style = request(&gateway, &host, "/css/site.css", SAME_ORIGIN).await;
     assert_eq!(style.status, StatusCode::OK);
@@ -1007,11 +1061,6 @@ async fn a_site_directory_serves_its_index() {
     assert_eq!(queried.header(header::LOCATION), Some("docs/?tab=2"));
     let missing = request(&gateway, &host, "/nope.html", CLICK).await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
-    assert!(
-        missing
-            .headers
-            .contains_key(header::CONTENT_SECURITY_POLICY)
-    );
 }
 
 /// A directory in a bundle under `/_decdn/` serves its `index.html`, as a
@@ -1154,8 +1203,6 @@ async fn decdn_paths_serve_a_pages_requests_and_redirect_its_navigation() {
             .unwrap()
             .starts_with("attachment"),
     );
-    let policy = download.header(header::CONTENT_SECURITY_POLICY).unwrap();
-    assert!(policy.starts_with("default-src 'self'"), "{policy}");
 }
 
 #[tokio::test]
@@ -1499,6 +1546,19 @@ fn flags(args: &[&str]) -> cli::ClientFetchArgs {
     <Flags as clap::Parser>::try_parse_from(std::iter::once("gateway").chain(args.iter().copied()))
         .unwrap()
         .common
+}
+
+#[test]
+fn a_public_gateway_caps_blobs_at_ten_mib_unless_the_flag_says_otherwise() {
+    let filled = |args: &[&str], public: bool| {
+        let mut common = flags(args);
+        fill_blob_cap(&mut common, public);
+        common.max_blob_mb
+    };
+    assert_eq!(filled(&[], true), Some(PUBLIC_MAX_BLOB_MB));
+    assert_eq!(filled(&[], false), Some(DEFAULT_MAX_BLOB_MB));
+    assert_eq!(filled(&["--max-blob-mb", "2048"], true), Some(2048));
+    assert_eq!(filled(&["--max-blob-mb", "0"], true), Some(0));
 }
 
 #[test]
@@ -2097,9 +2157,7 @@ async fn a_public_site_serves_to_anyone() {
         page.header(header::CONTENT_TYPE),
         Some("text/html; charset=utf-8")
     );
-    let policy = page.header(header::CONTENT_SECURITY_POLICY).unwrap();
-    assert!(policy.ends_with("connect-src 'self'"), "{policy}");
-    assert!(!policy.contains("http"), "{policy}");
+    assert_eq!(page.header(header::CONTENT_SECURITY_POLICY), None);
 }
 
 /// A public gateway answers its capability API on its bare host, to any
@@ -4269,7 +4327,7 @@ async fn a_scoped_capability_pays_only_on_its_namespace_host() {
 }
 
 /// With `--namespace 7`, the bare host serves namespace 7's bundle as
-/// `7.<host>` does, under the site policy, and a capability scoped to 7 pays
+/// `7.<host>` does, as a site, and a capability scoped to 7 pays
 /// for it. A raw `/<hash>` there is a path inside the bundle, so it pulls no
 /// other blob. The API keeps its `/_` paths, and the other hosts are
 /// unchanged.
@@ -4292,10 +4350,8 @@ async fn a_bare_host_namespace_serves_its_pointer_on_the_bare_host() {
     let entry = request(&gateway, "decdn.test", "/a.txt", &[]).await;
     assert_eq!(entry.status, StatusCode::OK, "{}", entry.body);
     assert_eq!(entry.body, "abc");
-    assert_eq!(
-        entry.header(header::CONTENT_SECURITY_POLICY),
-        Some(site::CONTENT_SECURITY_POLICY)
-    );
+    // A site entry, not the bare host's sandboxed raw content.
+    assert_eq!(entry.header(header::CONTENT_SECURITY_POLICY), None);
     let index = request(&gateway, "decdn.test", "/", &[]).await;
     assert_eq!(index.status, StatusCode::OK, "{}", index.body);
     assert_eq!(index.body, "<p>hi</p>");

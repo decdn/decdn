@@ -280,6 +280,11 @@ pub(crate) enum OpenOutcome {
     /// A verified answer that does not hold the blob (a signed `NotFound`),
     /// with its peer-store sample: a proxy-warming or pull-through candidate.
     NonHolder(discovery::WarmingCandidate, Sample),
+    /// A verified `Unfunded`, with its peer-store sample: it speaks of the
+    /// payer's funding, not the blob, so the node is a serve target as a
+    /// [`Self::NonHolder`] is, and its lane meets the refusal again with a
+    /// funding recovery behind it.
+    Unfunded(discovery::WarmingCandidate, Sample),
     /// No answer.
     Unreachable,
     /// The candidate shed the request.
@@ -310,7 +315,9 @@ impl OpenOutcome {
     /// The peer-store sample of a verified answer.
     pub(crate) const fn sample(&self) -> Option<Sample> {
         match self {
-            Self::Holder(_, sample) | Self::NonHolder(_, sample) => Some(*sample),
+            Self::Holder(_, sample) | Self::NonHolder(_, sample) | Self::Unfunded(_, sample) => {
+                Some(*sample)
+            }
             Self::Unreachable
             | Self::RateLimited
             | Self::ClockSkewed
@@ -497,6 +504,10 @@ struct OpenTally {
     /// via its own origin. Always collected, because the second role does not
     /// depend on warming being on.
     non_holders: Vec<discovery::WarmingCandidate>,
+    /// How many of `non_holders` answered `Unfunded` rather than `NotFound`.
+    unfunded: usize,
+    /// How many verified answers were unusable ([`OpenOutcome::Unusable`]).
+    unusable: usize,
     /// One sample for each verified responder, with the connection it
     /// answered on: the fetch files it in the peer store once its lanes have
     /// run.
@@ -520,6 +531,8 @@ impl OpenTally {
         let mut tally = Self {
             holders: Vec::new(),
             non_holders: Vec::new(),
+            unfunded: 0,
+            unusable: 0,
             answers: Vec::new(),
             dropouts: Dropouts {
                 asked,
@@ -538,6 +551,11 @@ impl OpenTally {
                     tally.answers.push((sample, conn));
                     tally.non_holders.push(candidate);
                 }
+                OpenOutcome::Unfunded(candidate, sample) => {
+                    tally.answers.push((sample, conn));
+                    tally.non_holders.push(candidate);
+                    tally.unfunded += 1;
+                }
                 OpenOutcome::Unreachable => d.unreachable += 1,
                 OpenOutcome::RateLimited => d.rate_limited += 1,
                 OpenOutcome::ClockSkewed => d.clock_skewed += 1,
@@ -548,10 +566,24 @@ impl OpenTally {
                 }
                 OpenOutcome::Declined => d.declined += 1,
                 OpenOutcome::OverCeiling => d.over_ceiling += 1,
-                OpenOutcome::Unusable => {}
+                OpenOutcome::Unusable => tally.unusable += 1,
             }
         }
         tally
+    }
+
+    /// Whether at least one node answered, and every verified answer was a
+    /// signed `NotFound` that names no held block: a miss whose own upstream
+    /// lookup found no provider (ADR 005 § Pull-through). Answers that
+    /// never arrived or did not verify say nothing of the blob and do not
+    /// count.
+    const fn only_not_found(&self) -> bool {
+        self.holders.is_empty()
+            && !self.non_holders.is_empty()
+            && self.unfunded == 0
+            && self.unusable == 0
+            && self.dropouts.declined == 0
+            && self.dropouts.over_ceiling == 0
     }
 }
 
@@ -727,14 +759,12 @@ pub(crate) fn classify_open(
                 };
                 (OpenOutcome::Holder(holder, sample), None)
             }
-            // `Unfunded` speaks of the payer's funding, not the blob: the node
-            // is a serve target, and the lane's open meets the refusal again
-            // with a funding recovery behind it.
-            Some(
-                decdn_protocol::client::StreamError::NotFound
-                | decdn_protocol::client::StreamError::Unfunded,
-            ) => (
+            Some(decdn_protocol::client::StreamError::NotFound) => (
                 OpenOutcome::NonHolder(warming_candidate(cand, rtt_ms, payment_pools), sample),
+                None,
+            ),
+            Some(decdn_protocol::client::StreamError::Unfunded) => (
+                OpenOutcome::Unfunded(warming_candidate(cand, rtt_ms, payment_pools), sample),
                 None,
             ),
             Some(decdn_protocol::client::StreamError::Declined) => (OpenOutcome::Declined, None),
@@ -853,13 +883,16 @@ pub async fn open_and_order(
             (outcome, conn)
         })
         .collect();
+    let tally = OpenTally::of(candidates.len(), outcomes);
+    let holds_none = tally.only_not_found();
     let OpenTally {
         holders,
         non_holders,
         answers,
         dropouts,
         refuted,
-    } = OpenTally::of(candidates.len(), outcomes);
+        ..
+    } = tally;
 
     // Terminal only when NOTHING can serve — no holder AND no reachable
     // non-holder to pull through. An empty holder set alone is not terminal: a
@@ -912,6 +945,7 @@ pub async fn open_and_order(
         opened: OpenedSlot::new(opened),
         pool_hints,
         refuted,
+        holds_none,
     })
 }
 
@@ -1266,6 +1300,7 @@ fn store_fast_path(
         opened: OpenedSlot::default(),
         pool_hints: HashMap::new(),
         refuted: Vec::new(),
+        holds_none: false,
     })
 }
 
@@ -1548,9 +1583,33 @@ pub fn holders_or_none(
                 opened: OpenedSlot::default(),
                 pool_hints: HashMap::new(),
                 refuted: Vec::new(),
+                holds_none: false,
             })
         }
     }
+}
+
+/// The holders a command starts from, for a caller that ends at once when
+/// no node holds the blob: a public gateway, whose request holds a pull slot
+/// for as long as its fetch looks. A round in which every node that answered
+/// refused with a signed `NotFound` ends with [`crate::NoSourceHasBlob`]:
+/// each such node also asked its own upstream and found no provider (ADR 005
+/// § Pull-through). Any failure of the resolution ends the command with that
+/// failure. A round with a holder, a partial holder or any other answer
+/// starts as [`holders_or_none`] starts it.
+///
+/// # Errors
+///
+/// [`crate::NoSourceHasBlob`] when every answer was a signed `NotFound`, or
+/// the resolution's own error.
+pub fn holders_or_end(
+    resolved: anyhow::Result<ResolvedTargets>,
+) -> anyhow::Result<ResolvedTargets> {
+    let targets = resolved?;
+    if targets.holds_none {
+        return Err(anyhow::Error::new(crate::NoSourceHasBlob));
+    }
+    Ok(targets)
 }
 
 /// The ordered holder list plus what discovery learned about each holder.
@@ -1599,6 +1658,10 @@ pub struct ResolvedTargets {
     /// ([`OpenOutcome::Refuted`]): the fetch records a failure against each in
     /// the peer store.
     pub(crate) refuted: Vec<Address>,
+    /// Every node that answered this round refused with a signed `NotFound`
+    /// that names no held block ([`holders_or_end`]). `false` on every path
+    /// that asked no node.
+    pub(crate) holds_none: bool,
 }
 
 impl std::fmt::Debug for ResolvedTargets {
@@ -1689,6 +1752,8 @@ pub(crate) fn pinned_targets(node_id: PublicKey, operator: Address) -> ResolvedT
         opened: OpenedSlot::default(),
         pool_hints: HashMap::new(),
         refuted: Vec::new(),
+        // A pinned node is the one holder, asked again on a refusal.
+        holds_none: false,
     }
 }
 
@@ -1848,7 +1913,10 @@ pub(crate) async fn open_pinned(
     .await;
     log_open_result(&cand, &res, started);
     let (outcome, opened) = classify_open(&cand, res, open.spec.max_rate_per_mb);
-    if matches!(outcome, OpenOutcome::NonHolder(..)) {
+    if matches!(
+        outcome,
+        OpenOutcome::NonHolder(..) | OpenOutcome::Unfunded(..)
+    ) {
         tracing::info!(
             node = %pinned.node_id,
             "the pinned node did not serve this blob at its open; the lane asks it again"
@@ -1856,7 +1924,9 @@ pub(crate) async fn open_pinned(
     }
     let operator = match &outcome {
         OpenOutcome::Holder(holder, _) => holder.candidate.operator,
-        OpenOutcome::NonHolder(candidate, _) => candidate.operator,
+        OpenOutcome::NonHolder(candidate, _) | OpenOutcome::Unfunded(candidate, _) => {
+            candidate.operator
+        }
         _ => known,
     };
     let mut targets = pinned_targets(pinned.node_id, operator);
@@ -1866,7 +1936,9 @@ pub(crate) async fn open_pinned(
     }
     let hint = match outcome {
         OpenOutcome::Holder(holder, _) => holder.payment_pools,
-        OpenOutcome::NonHolder(candidate, _) => candidate.payment_pools,
+        OpenOutcome::NonHolder(candidate, _) | OpenOutcome::Unfunded(candidate, _) => {
+            candidate.payment_pools
+        }
         _ => None,
     };
     if let Some(hint) = hint {

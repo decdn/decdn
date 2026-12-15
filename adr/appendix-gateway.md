@@ -158,6 +158,11 @@ Each pull pays with the first [capability](#capabilities) that can pay. A
 pull keeps a small read-ahead, so a client that drops a response leaves
 little paid and not delivered.
 
+`--max-blob-mb` bounds the size of a blob that one pull fetches. A public
+gateway sets it to 10 when the flag is absent: an anonymous client asks, and
+the gateway's capabilities pay. A loopback gateway and `decdn get` set it to
+1048576 (1 TiB). An operator sets the flag to serve larger blobs.
+
 An entry's pull is capped at the size its manifest declares. A manifest
 cannot make the gateway pay for more than it says. An entry whose pull, by
 that size, passes `--max-blob-mb` answers 413 before any pull of the entry.
@@ -186,10 +191,23 @@ after `--give-up-after-secs` with no verified byte, or when its response
 does not read for that time. A public gateway sees its proxy, not the
 client, so a limit per client belongs on the proxy.
 
+A blob that no node holds ends its pull in the first discovery round. The
+pull ends when every node that answers refuses with a signed `NotFound`. A
+node sends `NotFound` only when it does not hold the blob and its own
+upstream lookup finds no provider
+([ADR 005](005-protocol.md#adr-005-wire-protocol)). The answer
+is 404, and the pull frees its slot at once. A discovery that fails ends the
+pull with its failure. A round with an `Unfunded`, `Declined` or other
+refusal does not end the pull, because a node in that round can hold the
+blob. The gateway keeps the hash and the namespace of a missing blob for 30
+seconds, up to 1024 entries, oldest first out. A repeat request in that time
+answers 404 and starts no pull. A cache hit is served before this check.
+
 The answers:
 
 | Status | When | Carries |
 |--------|------|---------|
+| 404 | No node holds the blob. | A text body. |
 | 503 | No capability that the gateway holds can pay, and the cache does not hold the response. | `Retry-After: 60`, `Link: <decdn:…>; rel="alternate"`, JSON `{"error", "uri", "retry_after_secs"}` |
 | 502 | The upstream pull failed. | A bare body. The detail is in the log. |
 | 429 | The pull queue is full, or the manifest buffer budget is spent. | `Retry-After`, a text body. |
@@ -288,8 +306,13 @@ are `GET, PUT`, and on `/_delegate` and `/_status` the method is `GET`. All
 these answers carry `Access-Control-Max-Age: 600`. A preflight on an API
 path of a site or namespace host answers 404.
 
-A site page has the policy `connect-src 'self'`. A page on another origin can
-read a site. A site page cannot read another origin.
+A site page has no `Content-Security-Policy` from the gateway. A web host
+serves a site the same way. A site page can read other origins, as a page on
+any web host can. A publisher that wants a policy ships it in its pages, as a
+`<meta http-equiv="Content-Security-Policy">` element. A site is its own
+origin, so a site page reads no other site's storage. The gateway pays only
+for `decdn:` content, so a site page that reads another origin spends nothing
+of the gateway.
 
 A loopback gateway takes no token. It checks the method and the browser
 headers of every request, on every route, after the `Host` check. A
@@ -331,6 +354,15 @@ listener answers only its own loopback names in `Host` and refuses every
 other `Host` with 403, so a page that rebinds its name to the loopback
 address cannot read `/_status`. The series follow
 [Observability and Metrics § Naming Convention](appendix-observability.md#naming-convention).
+
+Each request that a capability can pay for writes one `info` log line when
+its body ends. The line holds the `decdn:` URI, the `Host`, what answered it
+(`cache` or `pull`), the status, the bytes delivered, the bytes the pull was
+asked for, the signer and pool of the capability that paid, and the outcome:
+`complete`, `failed` with the error, `ended by client`, or `refused`. The
+client address stays in the proxy's log, which joins this line on time and
+path. Pulls under one capability share lanes, so the line gives the bytes a
+pull was asked for, not the bytes that its vouchers paid.
 
 ## State
 
