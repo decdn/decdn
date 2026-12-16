@@ -147,7 +147,7 @@ async fn a_malformed_argument_is_refused_at_once() {
     let err = get(URI, b"short", Funds::Own);
     assert!(err.contains("key"), "{err}");
     let err = get(URI, &KEY, capability("nonsense".to_owned()));
-    assert!(err.contains("capability"), "{err}");
+    assert!(err.contains("capability: "), "{err}");
     let err = get(URI, &KEY, capability(token(&[8; 32])));
     assert!(err.contains("capability"), "another key's: {err}");
     client.shutdown().await;
@@ -803,4 +803,21 @@ async fn a_swap_inside_the_call_is_not_reported_as_low() {
         never = told => match never {},
     }
     assert_eq!(listener.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_token_parses_to_the_capability_it_holds() {
+    let signed = Capability {
+        signer: Address::repeat_byte(1),
+        spending_cap: CAP,
+        pool_id: B256::repeat_byte(0x11),
+        expiry: EXPIRY,
+    }
+    .sign(
+        &PrivateKeySigner::random(),
+        &operator_registry_domain(1, Address::ZERO),
+    )
+    .unwrap();
+    let token = CapabilityGrant::from_signed_capability(&signed).to_token();
+    assert_eq!(parse_capability(&token).unwrap(), signed);
 }

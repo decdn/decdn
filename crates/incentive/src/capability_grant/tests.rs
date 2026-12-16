@@ -107,11 +107,13 @@ fn the_adr_vectors_encode_and_decode() {
 fn a_high_s_signature_is_refused_by_the_decoder_and_normalized_by_the_encoder() {
     assert_eq!(
         CapabilityGrant::from_token(HIGH_S_TOKEN),
-        Err(GrantError::BadSignature)
+        Err(GrantError::HighS)
     );
-    let mut grant = CapabilityGrant::from_signed_capability(&signed(V27.expiry));
-    grant.owner_signature = high_s_twin(&grant.owner_signature);
-    assert_eq!(grant.to_token(), V27.token);
+    for vector in [V27, V28] {
+        let mut grant = CapabilityGrant::from_signed_capability(&signed(vector.expiry));
+        grant.owner_signature = high_s_twin(&grant.owner_signature);
+        assert_eq!(grant.to_token(), vector.token);
+    }
 }
 
 #[test]
@@ -148,6 +150,7 @@ fn a_body_that_is_not_canonical_base64url_is_refused() {
     for token in [
         format!("{token}=="),
         format!("{token}\n"),
+        token.replace("dcap1:", "dcap1: "),
         token.replace('_', "/"),
         trailing_bits,
         "dcap1:not*base64*".to_owned(),
@@ -175,13 +178,12 @@ fn a_payload_of_another_length_is_refused() {
 
 #[test]
 fn a_recovery_byte_other_than_27_or_28_is_refused() {
-    for v in [0, 1, 26, 29, 37, 255] {
+    for v in (0..=u8::MAX).filter(|v| !matches!(v, 27 | 28)) {
         let mut bytes = v27_bytes();
         *bytes.last_mut().unwrap() = v;
         assert_eq!(
             CapabilityGrant::from_token(&token_of(&bytes)),
-            Err(GrantError::BadSignature),
-            "v = {v}"
+            Err(GrantError::BadRecoveryByte(v))
         );
     }
 }

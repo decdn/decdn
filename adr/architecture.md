@@ -237,7 +237,7 @@ The system relies on several infrastructure-level assumptions beyond the cryptog
 
 - **Payment-token behavior stability.** The payment token is native USDC, fixed per pool deployment as an immutable constructor argument. USDC is a standard ERC-20 (no fee-on-transfer, rebase, or transfer hooks). A Circle-side change to USDC semantics or an address/contract freeze is outside protocol control and is the accepted counterparty risk noted in [ADR 003](003-payments.md#adr-003-payment-model).
 
-- **secp256k1 holds.** Pools, vouchers, operator signatures and the chain accounts behind them all rest on secp256k1. A quantum computer that breaks it lets an attacker drain a pool and take over an operator. deCDN has no defence of its own: it relies on the payment chain to move its accounts to a post-quantum scheme, and then deploys a new `PaymentPool` ([ADR 003 § Quantum-capable attacker](003-payments.md#quantum-capable-attacker)).
+- **secp256k1 holds.** Pools, vouchers, operator signatures and the chain accounts behind them all rest on secp256k1. A quantum computer that breaks it lets an attacker drain pools and take over operators. deCDN has no defence of its own. It relies on the payment chain and the governance chain to move their accounts to a post-quantum scheme, and on a new `PaymentPool` that owners move to before the attack is practical ([ADR 003 § Quantum-capable attacker](003-payments.md#quantum-capable-attacker)).
 
 - **iroh relay availability.** iroh relays broker NAT traversal and relay end-to-end encrypted traffic when a direct connection fails. They cannot inspect, cache, or modify content, and the protocol pays them nothing; deployments self-host relays as operational infrastructure.
 

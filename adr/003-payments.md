@@ -465,17 +465,22 @@ The voucher state binds to one `PaymentPool` deployment, the `(chainId, verifyin
 
 #### Quantum-capable attacker
 
-An attacker with a large quantum computer derives a secp256k1 private key from its public key, and every signature reveals the public key of its signer. **The payment path does not resist this attacker.** The loss for each key is:
+An attacker with a large quantum computer derives a secp256k1 private key from its public key, and every signature reveals the public key of its signer. **The payment path does not resist this attacker.** Requests show the keys to nodes, also to nodes that the client asks and does not pay. Each redemption then publishes the capability and the voucher signatures in its calldata, where everyone sees them. The loss for each key is:
 
-- **Owner or issuer key.** Each capability shows this key to the client that holds it and to the nodes that it pays. The attacker signs a capability for its own signer, pays its own address, and drains the pool. The loss is the pool balance and each later top-up. The owner's account is an ordinary account of the payment chain, so an attacker with the owner key also takes what that account holds.
-- **Capability signer key.** The first voucher shows this key to the node that receives it. That node signs itself a larger voucher. The loss is the rest of the capability's cap, until its `expiry`.
-- **Operator key.** Each `StreamResponse` shows this key, and discovery answers are free. The attacker controls the operator's account: its earnings, its TOKEN deposit and its NodeId claim. It also signs origin attestations in the namespaces where the operator holds a seat, until that seat is removed.
+- **Issuer key.** Each request of a delegated client carries the capability, which shows this key. The attacker signs a capability for its own signer, pays its own address, and drains every pool that names the issuer. The loss is the balance of those pools and each later top-up, until the revocation of the issuer takes effect ([Revocation](#revocation)).
+- **Owner key.** The capabilities that the owner signs show this key as they show an issuer key. An owner that is an EOA also shows it in each transaction, so a cold owner key is not a hidden one. The attacker drains or reclaims every pool of the owner and takes what the owner's account holds.
+- **Capability signer key.** The client binding in the first request on a connection shows this key, before any payment. The attacker signs itself a voucher. The loss is the rest of the cap of each capability for this key, renewals included, until its `expiry`. A client's default lane key has no cap and no expiry, so its loss is the balance of every pool that authorized it ([ADR 012 § Identity Lifecycle](012-client.md#identity-lifecycle)).
+- **Operator key.** Each `StreamResponse` shows this key, and discovery answers are free. The transaction that registers the node shows it too. The attacker controls the operator's account: its earnings, its TOKEN deposit, its NodeId claim, and the pool that pays for the node's own cache misses. It also signs origin attestations in the namespaces where the operator holds a seat, until that seat is removed. A seat follows a migrated operator to its new address, so the removal names the address that holds the seat.
 
-**deCDN's own signatures are not the weakest part, so a change to them alone protects no funds.** Owners, operators and USDC holders authorize their transactions with the same curve. The defence starts when the payment chain authenticates accounts with a post-quantum scheme.
+**New deCDN signatures alone do not stop this attacker.** Operators, and owners that are EOAs, authorize their transactions with the same curve. A smart-account owner can use another scheme, but its pool still accepts secp256k1 capabilities and vouchers. The defence needs two parts: the payment chain and the governance chain authenticate accounts with a post-quantum scheme, and the pools move to a `PaymentPool` that verifies one.
 
-**The formats reserve no room for a second scheme.** `PaymentPool` is immutable, so a new scheme always needs a new deployment. That deployment brings its own signature domain, token prefix and wire format. Each owner closes its pool, waits for the grace window and opens a new pool. An unused scheme field protects nobody before that.
+**The formats reserve no room for a second scheme.** `PaymentPool` is immutable and verifies secp256k1 only, so a new scheme for capabilities and vouchers always needs a new deployment, with its own signature domain. The scheme takes its own token prefix and wire format. Each owner closes its pool, waits for the grace window, reclaims the rest and opens a new pool. An unused scheme field protects nobody before that.
 
-**The hashes need no change.** BLAKE3 content addresses and the keccak-256 payment chain keep about 128 bits of preimage resistance against a quantum search. The attacker cannot forge content or a preimage.
+**The migration must end before the attack is practical.** A `Closing` pool accepts capabilities and vouchers until its grace window ends, so an attacker can still drain it. To close a pool after that day is not a safe recovery.
+
+**The hashes need no change.** BLAKE3 content addresses and the keccak-256 hash chain keep about 128 bits of preimage resistance against a quantum search. The attacker cannot forge content or a preimage.
+
+**NodeIds are Ed25519 keys, which this attacker also breaks.** It can impersonate any node or client on the network. That alone moves no funds, because a NodeId key signs no voucher and no capability.
 
 ## Contract Interfaces
 
@@ -590,7 +595,7 @@ bytes32 constant VOUCHER_TYPEHASH = keccak256(
 
 #### Capability token (`dcap1:`)
 
-A capability travels from its issuer to its client as one text token. Any language with an EIP-712 signer can write one. The token is the six characters `dcap1:`, then the base64url form (RFC 4648 § 5, no padding) of exactly 133 bytes. That form is always 178 characters.
+A capability travels from the key that signs it to its client as one text token. Any language with an EIP-712 signer can write one. The token is the six characters `dcap1:`, then the base64url form (RFC 4648 § 5, no padding) of exactly 133 bytes. That form is always 178 characters, so a token is always 184.
 
 | Offset | Bytes | Field | Contents |
 | --- | --- | --- | --- |

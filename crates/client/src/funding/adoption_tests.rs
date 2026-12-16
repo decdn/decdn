@@ -3764,3 +3764,23 @@ async fn a_replacement_open_after_an_untracked_escrow_is_refused() {
     );
     assert!(opens.is_empty(), "the refusal sends no openPool");
 }
+
+/// A delegated lane presents the capability its grant holds, signature
+/// included: the node registers the signer from it.
+#[tokio::test]
+async fn a_delegated_lane_presents_the_grants_capability() -> anyhow::Result<()> {
+    let store = decdn_incentive::MemoryBuyerPoolStore::default();
+    let owner = PrivateKeySigner::random();
+    let delegate = Arc::new(PrivateKeySigner::random());
+    let signed = decdn_incentive::Capability {
+        signer: delegate.address(),
+        spending_cap: 1_000_000,
+        pool_id: PoolId::repeat_byte(0x11),
+        expiry: u64::MAX,
+    }
+    .sign(&owner, &DEPLOYMENT.voucher_domain())?;
+    let grant = CapabilityGrant::from_signed_capability(&signed);
+    let ctx = delegated_ctx(&store, owner.address(), &delegate, &grant).await?;
+    anyhow::ensure!(ctx.capability == Some(signed));
+    Ok(())
+}

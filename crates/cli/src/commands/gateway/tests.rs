@@ -4559,3 +4559,13 @@ async fn a_scope_is_checked_before_the_chain_is_read() {
     let (status, body) = put_scoped(&gateway, &grant, serde_json::json!(own)).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
 }
+
+/// A token that does not decode is the caller's fault, and the answer names it.
+#[tokio::test]
+async fn a_malformed_token_is_refused_with_its_fault() {
+    let gateway = test_gateway().await;
+    let body = serde_json::json!({ "capability": "dcap1:AAAA", "scope": "any" }).to_string();
+    let (status, _, body) = exchange(&gateway, Method::PUT, "/_capability", &[], &body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("3 bytes, not 133"), "{body}");
+}

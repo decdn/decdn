@@ -1458,8 +1458,7 @@ impl Payer {
     ///
     /// # Errors
     ///
-    /// The capability's owner signature is malformed, or it names another
-    /// signer.
+    /// The capability names another signer.
     pub(crate) fn held(credential: Credential) -> anyhow::Result<Self> {
         let slot = delegated_slot(&credential.grant, Arc::clone(&credential.signer))?;
         Ok(Self {
