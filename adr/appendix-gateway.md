@@ -149,8 +149,8 @@ host on the Public Suffix List.
 
 The API (`/_delegate`, `/_capability`, `/_pointer` and [`/_status`](#state))
 answers on the bare host only, also with `--namespace`. On every other host
-it answers 404. The browser's `Sec-Fetch-*` headers decide nothing: the
-gateway pays. A `/_decdn/` request with no `Sec-Fetch-Mode` is a navigation.
+it answers 404. The [challenge](#challenge) routes answer on every host. The
+browser's `Sec-Fetch-*` headers decide nothing: the gateway pays. A `/_decdn/` request with no `Sec-Fetch-Mode` is a navigation.
 
 ## Payment
 
@@ -207,6 +207,7 @@ The answers:
 
 | Status | When | Carries |
 |--------|------|---------|
+| 403 | A public gateway's request with no [clearance](#challenge) would start a pull. | For a browser's navigation, the interstitial page. Otherwise `Link: <decdn:…>; rel="alternate"` and JSON `{"error", "uri"}`. Both carry `Cache-Control: no-store`. |
 | 404 | No node holds the blob. | A text body. |
 | 451 | A regional notice list that the gateway follows names the blob (see [Notice lists](#notice-lists)). | A text body. |
 | 503 | No capability that the gateway holds can pay, and the cache does not hold the response. | `Retry-After: 60`, `Link: <decdn:…>; rel="alternate"`, JSON `{"error", "uri", "retry_after_secs"}` |
@@ -215,6 +216,58 @@ The answers:
 
 A paying client continues from the `decdn:` URI on its own. A loopback
 gateway answers 402 with a text body when no capability can pay.
+
+## Challenge
+
+A cache miss on a public gateway takes a pull slot, a network search and
+the money of a capability. A public gateway therefore starts a pull only for
+a client with a clearance. A request that the cache answers needs no
+clearance. `--no-challenge` turns the challenge off, and a loopback gateway
+has none.
+
+- **Browser.** A navigation with no clearance gets an interstitial page. The
+  page runs the [ALTCHA](https://altcha.org) widget, which solves a
+  PBKDF2/SHA-256 proof of work. It posts the solution to `/_challenge` on the
+  same host. The gateway checks it and sets a clearance cookie. The page then
+  reloads.
+- **Other clients.** A subresource, `curl` or a read from another origin
+  gets 403 with the `decdn:` URI (see [Payment](#payment)). A paying client
+  continues on its own.
+
+The routes answer on every host of the gateway, so each site solves on its
+own origin:
+
+| Route | Answer |
+|-------|--------|
+| `GET /_challenge` | A new challenge, signed with the gateway's HMAC key. It expires after 10 minutes. |
+| `POST /_challenge` | The body is the widget's base64 payload. 204 with the cookie, 400 for a body that is not a payload, 403 for an expired, foreign, wrong or reused solution, 503 with `Retry-After` when the store of solved challenges is full. |
+| `GET /_challenge/altcha.js` | The widget (`altcha` 3.9.0), from the binary. |
+
+A bundle entry at one of these paths is not served on a gateway with the
+challenge on.
+
+- **Work.** Each attempt is `--challenge-cost` PBKDF2 iterations (1000 by
+  default). A solution needs `--challenge-difficulty` leading hex zeros in
+  its derived key (3 by default), so a browser makes 16 to that power
+  attempts on average. With the defaults, a browser with eight workers on a
+  recent laptop solves in about 0.35 s on average. The gateway checks one
+  solution with one derivation, about 0.3 ms.
+- **Clearance.** The cookie is `decdn_clearance`, `HttpOnly`,
+  `SameSite=Lax`, and `Secure` on an HTTPS origin. It lasts 24 hours and
+  holds for its host only. It carries its expiry and a keyed BLAKE3 signature
+  over the host and the expiry, so the gateway checks it with no store.
+- **Replay.** The gateway keeps each solved challenge until it expires, up
+  to 65536 entries. A solved challenge earns one clearance.
+- **Keys.** The gateway makes both keys at start and keeps them in memory, as
+  it keeps its delegate keys. A restart makes every client solve again.
+- **Widget.** The page loads nothing from another origin. The widget's
+  behavioural signal collector is off.
+
+The challenge prices a cache miss. It does not tell a person from a program:
+a headless browser solves it as a visitor does, and the cache makes that
+traffic cheap. A browser with JavaScript off, a crawler on a cold site, and
+a page on another origin that reads content the cache does not hold all get
+the 403.
 
 ## Namespace pointer
 

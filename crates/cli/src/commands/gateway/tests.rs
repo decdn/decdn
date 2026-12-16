@@ -1,6 +1,7 @@
 use super::*;
 use crate::commands::fetch::{MALFORMED_MANIFEST, MAX_MANIFEST_MB};
 use alloy::signers::local::PrivateKeySigner;
+use base64::Engine as _;
 use decdn_cache::flights::PRUNE_FLOOR;
 use http_body_util::Full;
 
@@ -189,6 +190,7 @@ fn public_with(pointers_dir: &Path) -> Public {
         namespace: None,
         lookups: std::sync::Mutex::new(Budgets::default()),
         pointer_writes: Mutex::new(()),
+        challenge: None,
     }
 }
 
@@ -1832,6 +1834,28 @@ async fn public_gateway_serving(
     common: cli::ClientFetchArgs,
     namespace: Option<u64>,
 ) -> (Arc<Gateway>, Logs, String) {
+    public_gateway_gated(found, proves, common, namespace, None).await
+}
+
+/// [`public_gateway`] whose cache misses need the proof of work of an easy
+/// `challenge` gate.
+async fn public_gateway_challenging() -> (Arc<Gateway>, Logs, String) {
+    let gate = challenge::Gate::new(1, 1, true);
+    let (gateway, logs, host) =
+        public_gateway_gated(HashMap::new(), HashMap::new(), flags(&[]), None, Some(gate)).await;
+    hold_capability(&gateway, 0);
+    (gateway, logs, host)
+}
+
+/// [`public_gateway_serving`] whose cache misses need `challenge`, when
+/// set.
+async fn public_gateway_gated(
+    found: HashMap<[u8; 32], u64>,
+    proves: HashMap<[u8; 32], u64>,
+    common: cli::ClientFetchArgs,
+    namespace: Option<u64>,
+    challenge: Option<challenge::Gate>,
+) -> (Arc<Gateway>, Logs, String) {
     let replies = HashMap::from([
         (BLOB, Reply::Bytes(public_manifest())),
         (ENTRY, Reply::Bytes(b"abc".to_vec())),
@@ -1865,6 +1889,7 @@ async fn public_gateway_serving(
     };
     let public = Public {
         namespace,
+        challenge,
         ..public_with(logs.pointers_dir.path())
     };
     let gateway = test_gateway_in(backend, common, sites, Some(public), 1).await;
@@ -4700,4 +4725,187 @@ async fn a_malformed_token_is_refused_with_its_fault() {
     let (status, _, body) = exchange(&gateway, Method::PUT, "/_capability", &[], &body).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(body.contains("3 bytes, not 133"), "{body}");
+}
+
+/// Solve a challenge from `host`'s `/_challenge` and post it back: the
+/// answer to the post.
+async fn solve_on(gateway: &Arc<Gateway>, host: &str) -> Answer {
+    let issued = request(gateway, host, "/_challenge", &[]).await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    assert_eq!(issued.header(header::CACHE_CONTROL), Some("no-store"));
+    let challenge: altcha::Challenge = serde_json::from_str(&issued.body).unwrap();
+    let solution = altcha::solve_challenge(altcha::SolveChallengeOptions::new(&challenge))
+        .unwrap()
+        .unwrap();
+    let payload = serde_json::to_vec(&altcha::Payload {
+        challenge,
+        solution,
+    })
+    .unwrap();
+    let body = base64::engine::general_purpose::STANDARD.encode(payload);
+    send_body(gateway, Method::POST, host, "/_challenge", &body).await
+}
+
+/// The `Cookie` header that sends back the clearance `answer` set.
+fn clearance_of(answer: &Answer) -> String {
+    let set = answer.header(header::SET_COOKIE).unwrap();
+    set.split(';').next().unwrap().to_owned()
+}
+
+/// A cache miss with no clearance starts no pull: a browser's navigation
+/// gets the interstitial, anything else a 403 that names the URI.
+#[tokio::test]
+async fn a_miss_with_no_clearance_starts_no_pull() {
+    let (gateway, logs, host) = public_gateway_challenging().await;
+    let other = request(&gateway, &host, "/a.txt", SAME_ORIGIN).await;
+    assert_eq!(other.status, StatusCode::FORBIDDEN, "{}", other.body);
+    let uri = format!("decdn:{}/a.txt", alloy::hex::encode(BLOB));
+    assert_eq!(
+        other.header(header::LINK),
+        Some(format!("<{uri}>; rel=\"alternate\"").as_str())
+    );
+    let body: serde_json::Value = serde_json::from_str(&other.body).unwrap();
+    assert_eq!(body["uri"], uri.as_str());
+    assert_eq!(other.header(header::CACHE_CONTROL), Some("no-store"));
+
+    let page = request(&gateway, &host, "/a.txt", TYPED).await;
+    assert_eq!(page.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        page.header(header::CONTENT_TYPE),
+        Some("text/html; charset=utf-8")
+    );
+    assert!(page.body.contains("<altcha-widget"), "{}", page.body);
+    assert!(
+        page.body.contains("src=\"/_challenge/altcha.js\""),
+        "{}",
+        page.body
+    );
+    assert!(!page.body.contains("https://"), "no third-party request");
+
+    let head = send(&gateway, Method::HEAD, &host, "/a.txt", &[]).await;
+    assert_eq!(head.status, StatusCode::FORBIDDEN);
+    let bare = format!("/{}", alloy::hex::encode(ENTRY));
+    let blob = request(&gateway, "decdn.test", &bare, &[]).await;
+    assert_eq!(blob.status, StatusCode::FORBIDDEN);
+    assert!(logs.caps.lock().unwrap().is_empty(), "no pull");
+    assert!(logs.proofs.lock().unwrap().is_empty(), "no size lookup");
+}
+
+/// A solved challenge sets a clearance for its host, which starts pulls; a
+/// second post of the same solution earns nothing.
+#[tokio::test]
+async fn a_solved_challenge_clears_its_host_for_pulls() {
+    let (gateway, logs, host) = public_gateway_challenging().await;
+    let solved = solve_on(&gateway, &host).await;
+    assert_eq!(solved.status, StatusCode::NO_CONTENT, "{}", solved.body);
+    let cookie = clearance_of(&solved);
+
+    let answer = request(&gateway, &host, "/a.txt", &[("cookie", &cookie)]).await;
+    assert_eq!(
+        (answer.status, answer.body.as_str()),
+        (StatusCode::OK, "abc")
+    );
+    assert!(
+        !logs.caps.lock().unwrap().is_empty(),
+        "the cleared miss pulls"
+    );
+
+    // The clearance is the site's own: the bare host asks again.
+    let bare = format!("/{}", alloy::hex::encode(OTHER));
+    let elsewhere = request(&gateway, "decdn.test", &bare, &[("cookie", &cookie)]).await;
+    assert_eq!(elsewhere.status, StatusCode::FORBIDDEN);
+}
+
+/// One solution earns one clearance, and a solution from another gateway
+/// earns none.
+#[tokio::test]
+async fn a_solution_is_redeemed_once() {
+    let (gateway, _logs, host) = public_gateway_challenging().await;
+    let issued = request(&gateway, &host, "/_challenge", &[]).await;
+    let challenge: altcha::Challenge = serde_json::from_str(&issued.body).unwrap();
+    let solution = altcha::solve_challenge(altcha::SolveChallengeOptions::new(&challenge))
+        .unwrap()
+        .unwrap();
+    let body = base64::engine::general_purpose::STANDARD.encode(
+        serde_json::to_vec(&altcha::Payload {
+            challenge,
+            solution,
+        })
+        .unwrap(),
+    );
+    let first = send_body(&gateway, Method::POST, &host, "/_challenge", &body).await;
+    assert_eq!(first.status, StatusCode::NO_CONTENT);
+    let again = send_body(&gateway, Method::POST, &host, "/_challenge", &body).await;
+    assert_eq!(again.status, StatusCode::FORBIDDEN, "{}", again.body);
+    assert!(again.header(header::SET_COOKIE).is_none());
+
+    let (stranger, _logs, _) = public_gateway_challenging().await;
+    let foreign = send_body(&stranger, Method::POST, &host, "/_challenge", &body).await;
+    assert_eq!(foreign.status, StatusCode::FORBIDDEN);
+    let junk = send_body(&gateway, Method::POST, &host, "/_challenge", "junk!").await;
+    assert_eq!(junk.status, StatusCode::BAD_REQUEST);
+}
+
+/// The challenge routes answer on the bare host and on every site host, and
+/// serve the vendored widget.
+#[tokio::test]
+async fn the_challenge_routes_answer_on_every_host() {
+    let (gateway, _logs, host) = public_gateway_challenging().await;
+    for on in [host.as_str(), "decdn.test"] {
+        let issued = request(&gateway, on, "/_challenge", &[]).await;
+        assert_eq!(issued.status, StatusCode::OK, "{on}: {}", issued.body);
+        let widget = request(&gateway, on, "/_challenge/altcha.js", &[]).await;
+        assert_eq!(widget.status, StatusCode::OK);
+        assert_eq!(
+            widget.header(header::CONTENT_TYPE),
+            Some("text/javascript; charset=utf-8")
+        );
+        assert!(widget.body.contains("altcha-widget"));
+        let other = request(&gateway, on, "/_challenge/other", &[]).await;
+        assert_eq!(other.status, StatusCode::NOT_FOUND);
+    }
+    // A gateway with the challenge off has no such routes.
+    let (open, _logs, host) = public_gateway().await;
+    let none = request(&open, &host, "/_challenge", &[]).await;
+    assert_ne!(none.status, StatusCode::OK);
+}
+
+/// What the cache holds whole needs no clearance.
+#[tokio::test]
+async fn a_cache_hit_needs_no_clearance() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = cached_text();
+    let len = u64::try_from(text.len()).unwrap();
+    let (cache, hash) = cache_holding(&dir.path().join("cache"), text.as_bytes(), (0, len)).await;
+    let sites = SiteDomain::Public {
+        origin: "https://decdn.test".parse().unwrap(),
+    };
+    let public = Public {
+        challenge: Some(challenge::Gate::new(1, 1, true)),
+        ..public_with(dir.path())
+    };
+    let gateway = test_gateway_cached(
+        NoPulls,
+        flags(&[]),
+        sites,
+        Some(public),
+        slots(1),
+        Some(cache),
+    )
+    .await;
+
+    let held = request(
+        &gateway,
+        "decdn.test",
+        &format!("/{}", alloy::hex::encode(hash)),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        (held.status, held.body.as_str()),
+        (StatusCode::OK, text.as_str())
+    );
+    let missed = format!("/{}", alloy::hex::encode(OTHER));
+    let answer = request(&gateway, "decdn.test", &missed, &[]).await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN);
 }

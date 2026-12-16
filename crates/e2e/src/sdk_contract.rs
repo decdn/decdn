@@ -49,7 +49,7 @@ use crate::chain::ChainFixture;
 use crate::cli::{decdn_command, ensure_decdn_cli_built};
 use crate::node::NodeFixture;
 use crate::pool_owner::{
-    CAP_MICRO_USDC, PoolOwner, chain_flags, node_flags, notice_list_flags, private_tempdir,
+    CAP_MICRO_USDC, PoolOwner, chain_flags, node_flags, private_tempdir, public_gateway_flags,
     register_capability,
 };
 use crate::ports::PortReservation;
@@ -624,7 +624,7 @@ async fn public<S: Suite>(suite: &S) -> anyhow::Result<()> {
                     &registry,
                 ]),
                 chain_flags(&chain),
-                notice_list_flags(&chain),
+                public_gateway_flags(&chain),
                 node_flags(&chain, &node),
             ]
             .concat(),

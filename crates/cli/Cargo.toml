@@ -133,6 +133,10 @@ rand = { workspace = true }
 walkdir = { workspace = true }
 globset = { workspace = true }
 blake3 = { workspace = true }
+# A public `decdn gateway` asks a browser for an ALTCHA proof of work before a
+# cache miss; the solved payload arrives base64-encoded.
+altcha = { workspace = true }
+base64 = { workspace = true }
 tempfile = { workspace = true }
 # `decdn get` (#1118) renders a delivery progress bar to stderr. TTY-aware, so
 # a piped/redirected fetch stays silent. Small dep tree (console, unicode-width),
