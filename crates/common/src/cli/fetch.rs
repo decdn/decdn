@@ -99,6 +99,8 @@ pub struct ClientFetchArgs {
     /// `DE`); case and surrounding whitespace are normalized away, so any
     /// spelling of a valid code works. Overrides `identity.region`; when unset
     /// (and no config region), discovery skips the region-first ordering.
+    /// `decdn gateway` also follows this region's `ContentBlacklist` notice
+    /// list (ADR 011 § Gateways).
     ///
     /// Rejected at parse time if it is not an accepted code, so a request for
     /// locality never silently degrades to round-robin selection with the flag

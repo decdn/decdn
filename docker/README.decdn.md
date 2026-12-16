@@ -43,8 +43,13 @@ secret and you can replace it with nothing to tear down:
 docker run -d --name decdn-gateway -p 127.0.0.1:8080:8080 \
   -v ~/.decdn:/home/decdn/.decdn \
   decdn/decdn gateway --public-url https://decdn.link --listen 0.0.0.0:8080 \
-  --metrics-listen 127.0.0.1:9100
+  --region DE --metrics-listen 127.0.0.1:9100
 ```
+
+`--region` is where the gateway runs. A public gateway follows the regional notice lists
+of `ContentBlacklist` for that region and for each region in `[content] regions`, and
+does not start without one. A listed blob answers `451` and leaves the cache. See
+[`adr/appendix-gateway.md`](https://github.com/decdn/decdn/blob/main/adr/appendix-gateway.md#notice-lists).
 
 Fund it from the pool owner's machine: read the gateway's pending key, issue it a
 capability scoped to your namespaces, and register that. `--namespace` (repeatable) signs
@@ -97,7 +102,7 @@ file, or the built-in testnet. See
 [`adr/appendix-gateway.md`](https://github.com/decdn/decdn/blob/main/adr/appendix-gateway.md#namespace-pointer).
 
 To keep your own hostname and paths, run the gateway on that hostname with
-`--namespace <ns>`: `decdn gateway --public-url https://downloads.example.com --namespace 7`.
+`--namespace <ns>`: `decdn gateway --public-url https://downloads.example.com --region DE --namespace 7`.
 The bare host then serves namespace 7's pointed bundle, so
 `https://downloads.example.com/<path>` is `<path>` inside the bundle. Bundle the folder
 that was your old URL root, and every old link keeps working. The gateway API keeps its

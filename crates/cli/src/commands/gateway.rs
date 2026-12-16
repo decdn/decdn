@@ -208,6 +208,7 @@ use super::fetch::{
 use super::local_http::{Body, allowed_hosts, full, host_header, json, private_dir, text, typed};
 use crate::known_chains;
 
+mod blacklist;
 mod consent;
 mod delegates;
 mod metrics;
@@ -381,7 +382,14 @@ pub async fn gateway(args: &GatewayArgs, config_path: Option<&Path>) -> anyhow::
     let mut common = fetch_flags(&args.common)?;
     let file = load_file_config(config_path)?;
     fill_chain_defaults(&mut common, &file)?;
-    let chain = resolve_chain(&common, &file)?.config;
+    let resolved = resolve_chain(&common, &file)?;
+    let flags = ListFlags {
+        region: resolved.site.region.as_deref(),
+        content_blacklist: args.content_blacklist_address.as_deref(),
+        public: public_url.is_some(),
+    };
+    let follow = follow_lists(flags, &file, &resolved.config)?;
+    let chain = resolved.config;
     // A gateway on the wrong chain fails at startup, not on its first pull.
     chain.verify().await?;
     let stall = Duration::from_secs(*common.give_up_after_secs.get_or_insert(GIVE_UP_AFTER_SECS));
@@ -403,6 +411,8 @@ pub async fn gateway(args: &GatewayArgs, config_path: Option<&Path>) -> anyhow::
         .as_ref()
         .map(|(engine, metrics)| start_eviction(engine, metrics, args.cache_mb, &root));
     let cache = cache.map(|(engine, _)| engine);
+    let listed = Arc::new(blacklist::Listed::default());
+    let lists = start_lists(follow, &listed, cache.as_ref()).await?;
     let pulls = PullWorker::start(
         FetchBackend {
             common: common.clone(),
@@ -423,6 +433,7 @@ pub async fn gateway(args: &GatewayArgs, config_path: Option<&Path>) -> anyhow::
         manifests: std::sync::Mutex::new(ManifestCache::default()),
         not_manifests: std::sync::Mutex::new(NotManifests::default()),
         missing: std::sync::Mutex::default(),
+        listed,
         manifest_fills: Flights::default(),
         manifest_buffer: Semaphore::new(MANIFEST_BUFFER_BYTES),
         hosts: allowed_hosts(args.listen),
@@ -444,6 +455,9 @@ pub async fn gateway(args: &GatewayArgs, config_path: Option<&Path>) -> anyhow::
     }
     announce(&gateway);
     let served = serve(&gateway, &listener).await;
+    if let Some(lists) = lists {
+        lists.abort();
+    }
     // The worker's queued lane writes land before the store dir is removed.
     gateway.pulls.stop().await;
     drop(temp_store);
@@ -756,6 +770,109 @@ fn fill_blob_cap(common: &mut ClientFetchArgs, public: bool) {
     });
 }
 
+/// Where the gateway's notice lists come from, as its flags give them.
+#[derive(Debug, Clone, Copy)]
+struct ListFlags<'a> {
+    /// `--region` or `identity.region`: the gateway's own region.
+    region: Option<&'a str>,
+    /// `--content-blacklist-address`.
+    content_blacklist: Option<&'a str>,
+    /// Whether the gateway is public (`--public-url`).
+    public: bool,
+}
+
+/// The regional notice lists the gateway follows: those of its own region
+/// and of every region in `[content] regions`, read from the
+/// `ContentBlacklist` that `--content-blacklist-address`,
+/// `blockchain.content_blacklist_address` or the known chain names, every
+/// `blockchain.content_blacklist_poll_interval_sec`. `None` when a loopback
+/// gateway follows no region.
+///
+/// # Errors
+///
+/// A public gateway follows no region, a region code is invalid, the poll
+/// interval is outside 1 to 300 seconds, or a region is followed with no
+/// `ContentBlacklist` address.
+fn follow_lists(
+    flags: ListFlags<'_>,
+    file: &FileConfig,
+    chain: &ChainConfig,
+) -> anyhow::Result<Option<blacklist::Follow>> {
+    let region = flags.region;
+    let mut regions = Vec::new();
+    for code in region.into_iter().map(str::to_owned).chain(
+        file.content
+            .as_ref()
+            .and_then(|c| c.regions.clone())
+            .into_iter()
+            .flatten(),
+    ) {
+        let parsed = decdn_protocol::Region::parse(&code)
+            .with_context(|| format!("{code:?} is not an ISO 3166-1 alpha-2 region"))?;
+        if !regions.contains(&parsed) {
+            regions.push(parsed);
+        }
+    }
+    if regions.is_empty() {
+        // A public gateway serves anyone's content under its own hostname,
+        // so it answers to the lists of where it runs.
+        anyhow::ensure!(
+            !flags.public,
+            "a public gateway follows the regional notice lists of where it runs: set --region \
+             (or identity.region) or [content] regions"
+        );
+        return Ok(None);
+    }
+    let bc = file.blockchain.as_ref();
+    let configured = flags
+        .content_blacklist
+        .map(str::to_owned)
+        .or_else(|| bc.and_then(|b| b.content_blacklist_address.clone()));
+    let address = match configured {
+        Some(address) => address,
+        None => known_chains::resolve(None)?
+            .map(|known| known.addresses().map(|a| a.content_blacklist))
+            .transpose()?
+            .context(
+                "the gateway follows a regional notice list but no ContentBlacklist is known: \
+                 set --content-blacklist-address or blockchain.content_blacklist_address",
+            )?,
+    };
+    let content_blacklist = parse_nonzero_address(&address, "content_blacklist_address")?;
+    let poll = bc
+        .and_then(|b| b.content_blacklist_poll_interval_sec)
+        .unwrap_or(decdn_common::config::DEFAULT_CONTENT_BLACKLIST_POLL_INTERVAL_SEC);
+    anyhow::ensure!(
+        (1..=decdn_common::config::DEFAULT_CONTENT_BLACKLIST_POLL_INTERVAL_SEC).contains(&poll),
+        "blockchain.content_blacklist_poll_interval_sec must be between 1 and 300 seconds"
+    );
+    Ok(Some(blacklist::Follow {
+        content_blacklist,
+        rpc_url: chain.governance.rpc_url.clone(),
+        regions,
+        poll: Duration::from_secs(poll),
+    }))
+}
+
+/// Follow the notice lists `follow` names into `listed` and `cache`
+/// ([`blacklist::follow`]); `None` when it names none.
+///
+/// # Errors
+///
+/// The first snapshot of the lists cannot be read.
+async fn start_lists(
+    follow: Option<blacklist::Follow>,
+    listed: &Arc<blacklist::Listed>,
+    cache: Option<&CacheEngine>,
+) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
+    let Some(follow) = follow else {
+        return Ok(None);
+    };
+    Ok(Some(
+        blacklist::follow(follow, Arc::clone(listed), cache.cloned()).await?,
+    ))
+}
+
 /// Chain coordinates neither a flag nor the config file sets come from the
 /// built-in testnet, so `decdn gateway` runs with no config.
 fn fill_chain_defaults(common: &mut ClientFetchArgs, file: &FileConfig) -> anyhow::Result<()> {
@@ -838,6 +955,9 @@ struct Gateway {
     /// Blobs a pull found no node to hold, so a repeat request inside
     /// [`MISSING_FOR`] answers 404 and starts no pull.
     missing: std::sync::Mutex<Missing>,
+    /// The deny tags of the regional notice lists the gateway follows: a
+    /// request for a hash they name answers 451 ([`blacklist`]).
+    listed: Arc<blacklist::Listed>,
     /// The fill locks of the manifests being pulled, one per hash and routing
     /// namespace: held while that missing manifest is pulled, so concurrent
     /// requests for it pull and pay once, and a stalled pull delays no other
@@ -1936,6 +2056,9 @@ impl Gateway {
             });
             response
         };
+        if self.listed.names(&uri.hash) {
+            return asked(listed(uri.hash), None);
+        }
         loop {
             let Some(paying) = self.paying(namespace, &tried) else {
                 if let Some(response) = self.cached_only(uri, present, ask).await {
@@ -2493,6 +2616,9 @@ impl Gateway {
         extent: Extent,
         present: Present,
     ) -> Result<Response<Body>, PullError> {
+        if self.listed.names(&hash) {
+            return Ok(listed(hash));
+        }
         let name = served_name(hash, path);
         let (content_type, rewrite) = presentation(present, &name);
         // The pull holds no more than the size the manifest declares or a
@@ -2562,6 +2688,9 @@ impl Gateway {
         extent: &Extent,
         present: Present,
     ) -> Result<Response<Body>, PullError> {
+        if self.listed.names(&hash) {
+            return Ok(listed(hash));
+        }
         let name = served_name(hash, path);
         let (content_type, rewrite) = presentation(present, &name);
         let size = extent.size.unwrap_or_default();
@@ -3667,6 +3796,19 @@ fn stale_pointer(current: u64) -> Response<Body> {
 
 /// The body of a 404 for a blob no node holds ([`PullError::Missing`]).
 const MISSING: &str = "no node holds this blob\n";
+
+/// The 451 for `hash`, which a regional notice list the gateway follows
+/// names ([`blacklist`]).
+fn listed(hash: [u8; 32]) -> Response<Body> {
+    tracing::info!(
+        hash = alloy::hex::encode(hash),
+        "refused a blob a regional notice list names"
+    );
+    text(
+        StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+        "a regional notice list names this blob\n",
+    )
+}
 
 /// The 404 for `uri`, whose pull found no node to hold it (`e`).
 fn missing(e: &anyhow::Error, uri: &DecdnUri) -> Response<Body> {
