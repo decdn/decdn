@@ -4692,6 +4692,33 @@ async fn a_scope_is_checked_before_the_chain_is_read() {
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
 }
 
+/// A loopback gateway shows its user why a pull failed, without the RPC URL
+/// of a failed chain read, which can hold an API key.
+#[tokio::test]
+async fn a_failed_pull_hides_the_rpc_url() {
+    let uri = DecdnUri::new([1; 32], UriTarget::Blob, None);
+    let cause =
+        || anyhow::anyhow!("error sending request for url (https://rpc.example/v2/SECRETKEY)");
+    let answer = pull_failed(
+        PullError::Other(cause().context("read the node directory")),
+        &uri,
+        false,
+    );
+    assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
+    let body = answer.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.contains("read the node directory"), "{body}");
+    assert!(!body.contains("SECRETKEY"), "{body}");
+    for e in [
+        PullError::Funding(cause()),
+        PullError::Missing(cause()),
+        PullError::Other(cause()),
+    ] {
+        let text = pull_error_text(&e);
+        assert!(!text.contains("SECRETKEY"), "{text}");
+    }
+}
+
 /// A token that does not decode is the caller's fault, and the answer names it.
 #[tokio::test]
 async fn a_malformed_token_is_refused_with_its_fault() {

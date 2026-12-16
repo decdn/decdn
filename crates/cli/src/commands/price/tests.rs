@@ -456,6 +456,83 @@ async fn a_required_quote_fails_where_a_plain_one_warns() {
     );
 }
 
+/// An RPC that names its chain and drops the connection of every other
+/// request, so a later read fails with a transport error that holds its URL.
+async fn rpc_that_drops_reads() -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut request = String::new();
+                let mut buf = [0; 4096];
+                while !request.ends_with('}') {
+                    match conn.read(&mut buf).await {
+                        Ok(n) if n > 0 => {
+                            request.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        }
+                        _ => return,
+                    }
+                }
+                if !request.contains("eth_chainId") {
+                    return;
+                }
+                let body = request.split("\r\n\r\n").nth(1).unwrap();
+                let id = serde_json::from_str::<serde_json::Value>(body).unwrap()["id"].clone();
+                let answer = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": "0x66eee" })
+                    .to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n",
+                    answer.len()
+                );
+                let _ = conn.write_all((head + &answer).as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
+/// The reason prints on stdout and stderr, so it names a failed chain read
+/// without the RPC URL, which can hold an API key.
+#[tokio::test]
+async fn a_dry_run_quote_failure_hides_the_rpc_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let rpc = format!("http://{}/v2/SECRETKEY", rpc_that_drops_reads().await);
+    std::fs::write(
+        &config,
+        format!(
+            "[blockchain]\nrpc_url = \"{rpc}\"\nchain_id = 421614\n\
+             payment_chains = [{{ rpc_url = \"{rpc}\", chain_id = 421614, \
+             payment_pools = [\"0x3333333333333333333333333333333333333333\"] }}]\n\
+             operator_registry_address = \"0x4444444444444444444444444444444444444444\"\n"
+        ),
+    )
+    .unwrap();
+    let capability = decdn_incentive::Capability {
+        signer: Address::repeat_byte(1),
+        spending_cap: 1,
+        pool_id: alloy::primitives::B256::repeat_byte(2),
+        expiry: u64::MAX,
+    }
+    .sign(
+        &alloy::signers::local::PrivateKeySigner::random(),
+        &decdn_incentive::voucher_domain(421_614, Address::repeat_byte(0x33)),
+    )
+    .unwrap();
+    let token = decdn_incentive::CapabilityGrant::from_signed_capability(&capability).to_token();
+    let common = get_args(&["decdn:00", "--dry-run", "--capability", &token]).common;
+    let plan = Plan::Blob([1; 32]);
+    let reason = dry_run_quote(&common, Some(&config), &plan, None, (None, false))
+        .await
+        .expect("a plain dry run warns")
+        .expect_err("the pool read fails");
+    assert!(reason.contains("could not read"), "{reason}");
+    assert!(!reason.contains("SECRETKEY"), "{reason}");
+}
+
 /// The `GetArgs` of `decdn get <argv>`.
 fn get_args(argv: &[&str]) -> GetArgs {
     let argv = ["decdn", "get"].into_iter().chain(argv.iter().copied());

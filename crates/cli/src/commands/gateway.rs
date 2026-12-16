@@ -3439,7 +3439,7 @@ fn pull_error_text(e: &PullError) -> String {
         PullError::Funding(e)
         | PullError::NotManifest(e)
         | PullError::Missing(e)
-        | PullError::Other(e) => format!("{e:#}"),
+        | PullError::Other(e) => sanitize_err_chain(e),
         PullError::Busy => BUSY.trim_end().to_owned(),
     }
 }
@@ -3760,7 +3760,8 @@ fn head_response(
 /// cannot pay asks the client to pay elsewhere, and anything else failed
 /// upstream. A `public` gateway keeps the upstream detail (node ids,
 /// addresses, chain errors) in its log and answers a bare 502; a loopback
-/// gateway shows its own user the detail.
+/// gateway shows its own user the detail. Neither names an RPC URL, which can
+/// hold an API key.
 fn pull_failed(e: PullError, uri: &DecdnUri, public: bool) -> Response<Body> {
     match e {
         PullError::NotManifest(e) => {
@@ -3770,15 +3771,18 @@ fn pull_failed(e: PullError, uri: &DecdnUri, public: bool) -> Response<Body> {
         }
         PullError::Missing(e) => missing(&e, uri),
         PullError::Funding(e) => {
-            tracing::warn!(error = %e, "the gateway's capability cannot pay");
+            tracing::warn!(error = %sanitize_err_chain(&e), "the gateway's capability cannot pay");
             cannot_pay(uri)
         }
         PullError::Busy => busy(),
         PullError::Other(e) if public => {
-            tracing::warn!(error = format!("{e:#}"), %uri, "an upstream pull failed");
+            tracing::warn!(error = %sanitize_err_chain(&e), %uri, "an upstream pull failed");
             text(StatusCode::BAD_GATEWAY, "the upstream pull failed\n")
         }
-        PullError::Other(e) => text(StatusCode::BAD_GATEWAY, &format!("{e:#}\n")),
+        PullError::Other(e) => text(
+            StatusCode::BAD_GATEWAY,
+            &format!("{}\n", sanitize_err_chain(&e)),
+        ),
     }
 }
 
@@ -3812,7 +3816,7 @@ fn listed(hash: [u8; 32]) -> Response<Body> {
 
 /// The 404 for `uri`, whose pull found no node to hold it (`e`).
 fn missing(e: &anyhow::Error, uri: &DecdnUri) -> Response<Body> {
-    tracing::info!(error = format!("{e:#}"), %uri, "no node holds the blob");
+    tracing::info!(error = %sanitize_err_chain(e), %uri, "no node holds the blob");
     text(StatusCode::NOT_FOUND, MISSING)
 }
 

@@ -752,7 +752,11 @@ pub(crate) async fn dry_run_quote(
         {
             Err(e)
         }
-        Err(e) => Ok(Err(format!("quote unavailable: {e:#}"))),
+        // Printed on stdout and stderr, past `main`'s redaction.
+        Err(e) => Ok(Err(format!(
+            "quote unavailable: {}",
+            decdn_common::redact::sanitize_err_chain(&e)
+        ))),
     }
 }
 
