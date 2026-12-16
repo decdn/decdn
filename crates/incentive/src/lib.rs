@@ -108,7 +108,7 @@ pub use buyer_pool::{
     BuyerProgressError, DepositOutcome, MemoryBuyerPoolStore,
 };
 pub use capability::{Capability, CapabilityError, SignedCapability};
-pub use capability_grant::{CapabilityGrant, GrantError, GrantOwnerError};
+pub use capability_grant::{CapabilityGrant, GrantError};
 pub use chain::{
     CHUNK_BYTES, ChainMeterError, MAX_CHAIN_LENGTH, pack_chain_meter, preimage_at, random_seed,
     root_from_seed, verify_forward,

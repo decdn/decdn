@@ -75,12 +75,12 @@ Sign it for the address of the app's download key:
 - **Other languages**: sign the `Capability` struct under the `PaymentPool`
   domain with any EIP-712 signer. The contract checks the signature with
   `ecrecover`, so the key must be an EOA, and the signature must be low-`s`:
-  normalize it when your signer, such as a KMS, does not. The token is
-  `dcap1:` followed by the base64url, without padding, of the postcard
-  encoding of `CapabilityGrant`, which carries the 65-byte `r‖s‖v` signature.
-  Only `decdn-incentive` writes that encoding.
-  [#3147](https://github.com/decdn/decdn/issues/3147) tracks a fixed byte
-  layout for it.
+  normalize it when your signer, such as a KMS, does not. Then write the
+  token: `dcap1:` followed by the base64url, without padding, of 133 bytes,
+  which are the pool id (32), the signer (20), the cap and the expiry (8 each,
+  big-endian) and the `r‖s‖v` signature (65), with `v` 27 or 28.
+  [ADR 003 § Capability token](../adr/003-payments.md#capability-token-dcap1)
+  specifies it and has test vectors to check your code against.
 
 `spending_cap` is in micro-USDC (`1000000` is $1). `expiry` is a Unix time in
 seconds.

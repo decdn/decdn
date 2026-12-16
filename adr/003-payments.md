@@ -463,6 +463,25 @@ No positive voucher acknowledgement travels the wire. The node's continued deliv
 
 The voucher state binds to one `PaymentPool` deployment, the `(chainId, verifyingContract)` pair of the voucher domain. A pool id repeats across deployments, so every key in the store starts with the deployment. A lane of one deployment never takes over a lane on another, and the node never redeems one deployment's signatures against another contract. When the node stops accepting a pool, its rows stay and come back into use if the pool is accepted again.
 
+#### Quantum-capable attacker
+
+An attacker with a large quantum computer derives a secp256k1 private key from its public key, and every signature reveals the public key of its signer. **The payment path does not resist this attacker.** Requests show the keys to nodes, also to nodes that the client asks and does not pay. Each redemption then publishes the capability and the voucher signatures in its calldata, where everyone sees them. The loss for each key is:
+
+- **Issuer key.** Each request of a delegated client carries the capability, which shows this key. The attacker signs a capability for its own signer, pays its own address, and drains every pool that names the issuer. The loss is the balance of those pools and each later top-up, until the revocation of the issuer takes effect ([Revocation](#revocation)).
+- **Owner key.** The capabilities that the owner signs show this key as they show an issuer key. An owner that is an EOA also shows it in each transaction, so a cold owner key is not a hidden one. The attacker drains or reclaims every pool of the owner and takes what the owner's account holds.
+- **Capability signer key.** The client binding in the first request on a connection shows this key, before any payment. The attacker signs itself a voucher. The loss is the rest of the cap of each capability for this key, renewals included, until its `expiry`. A client's default lane key has no cap and no expiry, so its loss is the balance of every pool that authorized it ([ADR 012 § Identity Lifecycle](012-client.md#identity-lifecycle)).
+- **Operator key.** Each `StreamResponse` shows this key, and discovery answers are free. The transaction that registers the node shows it too. The attacker controls the operator's account: its earnings, its TOKEN deposit, its NodeId claim, and the pool that pays for the node's own cache misses. It also signs origin attestations in the namespaces where the operator holds a seat, until that seat is removed. A seat follows a migrated operator to its new address, so the removal names the address that holds the seat.
+
+**New deCDN signatures alone do not stop this attacker.** Operators, and owners that are EOAs, authorize their transactions with the same curve. A smart-account owner can use another scheme, but its pool still accepts secp256k1 capabilities and vouchers. The defence needs two parts: the payment chain and the governance chain authenticate accounts with a post-quantum scheme, and the pools move to a `PaymentPool` that verifies one.
+
+**The formats reserve no room for a second scheme.** `PaymentPool` is immutable and verifies secp256k1 only, so a new scheme for capabilities and vouchers always needs a new deployment, with its own signature domain. The scheme takes its own token prefix and wire format. Each owner closes its pool, waits for the grace window, reclaims the rest and opens a new pool. An unused scheme field protects nobody before that.
+
+**The migration must end before the attack is practical.** A `Closing` pool accepts capabilities and vouchers until its grace window ends, so an attacker can still drain it. To close a pool after that day is not a safe recovery.
+
+**The hashes need no change.** BLAKE3 content addresses and the keccak-256 hash chain keep about 128 bits of preimage resistance against a quantum search. The attacker cannot forge content or a preimage.
+
+**NodeIds are Ed25519 keys, which this attacker also breaks.** It can impersonate any node or client on the network. That alone moves no funds, because a NodeId key signs no voucher and no capability.
+
 ## Contract Interfaces
 
 ### PaymentPool
@@ -573,6 +592,51 @@ bytes32 constant VOUCHER_TYPEHASH = keccak256(
 `provider` is signed but not sent: the contract substitutes `msg.sender` when it rebuilds the hash. `chain_length` and `chunk_bytes` are protocol constants and are not signed.
 
 **Verification.** The capability is verified by ECDSA only: `ECDSA.tryRecover(digest, r, vs)` over the EIP-2098 compact pair, which rejects a high-`s` signature. The recovered key must be `pool.owner` or an issuer with `block.timestamp <= issuerValidUntil[poolId][key]`. There is no ERC-1271 path, so a capability stays valid after nodes serve against it, and a node verifies it by recovery plus one cached `getIssuers` read. A key that is neither the owner nor a key the owner ever named is rejected `InvalidCapabilitySignature`. A revoked issuer past its deadline registers nothing and is not reported, so a node that misses the deadline loses only that lane. A node accepts a new capability from an issuer only while the issuer is active.
+
+#### Capability token (`dcap1:`)
+
+A capability travels from the key that signs it to its client as one text token. Any language with an EIP-712 signer can write one. The token is the six characters `dcap1:`, then the base64url form (RFC 4648 § 5, no padding) of exactly 133 bytes. That form is always 178 characters, so a token is always 184.
+
+| Offset | Bytes | Field | Contents |
+| --- | --- | --- | --- |
+| 0 | 32 | `poolId` | the pool that the capability draws from |
+| 32 | 20 | `signer` | the address that the capability authorizes |
+| 52 | 8 | `spendingCap` | `uint64`, big-endian, in USDC base units |
+| 60 | 8 | `expiry` | `uint64`, big-endian, in Unix seconds |
+| 68 | 65 | signature | `r` (32), `s` (32) and `v` (1) of the owner or the issuer over the capability type |
+
+**A signed capability has one token.** A writer sets `v` to 27 or 28. It replaces a high `s` with `n − s` and flips `v`, where `n` is the secp256k1 group order. A reader refuses a token with any of these faults:
+
+- The prefix is not `dcap1:`.
+- The body has padding, white space, a character outside base64url, or non-zero unused bits in its last character.
+- The body does not decode to 133 bytes.
+- `v` is not 27 or 28, or `s` is high.
+
+A valid token is not a valid capability. The token does not name its chain or its `PaymentPool`, so the reader recovers the signing key under the domain of the pool that it expects.
+
+**The prefix is the version.** A different layout or signature scheme takes a different prefix, so an old reader refuses the token and never misreads it.
+
+**Test vectors.** Both vectors use the private key `0x2222…22` (32 bytes of `0x22`), whose address is `0x1563915e194D8CfBA1943570603F7606A3115508`. The domain has chain id `421614` and verifying contract `0x0000000000000000000000000000000000001234`. The terms are:
+
+- `poolId`: `0x11223344556677889900aabbccddeeff00112233445566778899aabbccddeeff`
+- `signer`: `0x00000000000000000000000000000000000000a1`
+- `spendingCap`: `10000000`
+
+Vector 1 has `expiry` `1900000000`, and its signature has `v` = 27:
+
+```text
+digest     0xbf282eeb39df6de4a401d1e0d6d7fce7f3b3c75e26d510b7811c68a2357d8af2
+signature  0x61b59bacc92e68dfe92f56fcbfaf6c4cf6ca5235b2bf6a6e36e1a4ee7029ecaf1554d639772c8c23560656e22d11aa0c37bdef7cf269b61d93ebee1958015b0d1b
+token      dcap1:ESIzRFVmd4iZAKq7zN3u_wARIjNEVWZ3iJmqu8zd7v8AAAAAAAAAAAAAAAAAAAAAAAAAoQAAAAAAmJaAAAAAAHE_swBhtZusyS5o3-kvVvy_r2xM9spSNbK_am424aTucCnsrxVU1jl3LIwjVgZW4i0Rqgw3ve988mm2HZPr7hlYAVsNGw
+```
+
+Vector 2 has `expiry` `1900000001`, and its signature has `v` = 28:
+
+```text
+digest     0xf57344a39c94884c08b91fda57db455406b9a8d6520c32f019ef9556c4b341be
+signature  0x1198e313cef1b4f8c8772d7dc77c6efe20fb8e38fdbbb30d92bb8b478e6803bf5af0098949e7547d9ccc1c3e44159db34c80ec4de0c53fa5aa77d10795e85f551c
+token      dcap1:ESIzRFVmd4iZAKq7zN3u_wARIjNEVWZ3iJmqu8zd7v8AAAAAAAAAAAAAAAAAAAAAAAAAoQAAAAAAmJaAAAAAAHE_swERmOMTzvG0-Mh3LX3HfG7-IPuOOP27sw2Su4tHjmgDv1rwCYlJ51R9nMwcPkQVnbNMgOxN4MU_pap30QeV6F9VHA
+```
 
 #### Voucher signatures are compact, and their signers are EOAs
 

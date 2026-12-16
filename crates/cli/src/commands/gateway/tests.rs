@@ -100,7 +100,11 @@ fn grant(signer: Address, pool: u8, expiry: u64) -> CapabilityGrant {
         signer,
         spending_cap: 1,
         expiry,
-        owner_signature: vec![0; 65],
+        owner_signature: alloy::primitives::Signature::new(
+            alloy::primitives::U256::ZERO,
+            alloy::primitives::U256::ZERO,
+            false,
+        ),
     }
 }
 
@@ -4581,4 +4585,14 @@ async fn a_failed_pull_hides_the_rpc_url() {
         let text = pull_error_text(&e);
         assert!(!text.contains("SECRETKEY"), "{text}");
     }
+}
+
+/// A token that does not decode is the caller's fault, and the answer names it.
+#[tokio::test]
+async fn a_malformed_token_is_refused_with_its_fault() {
+    let gateway = test_gateway().await;
+    let body = serde_json::json!({ "capability": "dcap1:AAAA", "scope": "any" }).to_string();
+    let (status, _, body) = exchange(&gateway, Method::PUT, "/_capability", &[], &body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("3 bytes, not 133"), "{body}");
 }

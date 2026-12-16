@@ -31,12 +31,12 @@ features = ["redb"]
 # outright ("optional dependency `redb` is not included in any feature"), and
 # the explicit `redb` feature below shadows the name so it cannot serve that
 # role itself.
-buyer-store-core = ["dep:redb"]
+buyer-store-core = ["dep:redb", "dep:postcard", "dep:serde"]
 # Persistent buyer-only store (`buyer_pool_redb`): adds `RedbBuyerPoolStore`
 # (its own `buyer-pools.redb` file + open guards) on top of the shared table.
 # Off by default so the contracts/voucher logic doesn't link `redb`; the CLI
 # (`decdn get`, #940) enables it for cross-invocation pool reuse. (Only
-# `redb` is avoided — `postcard` arrives unconditionally via
+# `redb` is avoided — `postcard` and `serde` arrive unconditionally via
 # `decdn-protocol` no matter what is enabled here.)
 redb = ["buyer-store-core"]
 # Exposes `BuyerPoolTable::insert_raw`, which writes raw bytes past the
@@ -62,15 +62,13 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
-serde = { workspace = true }
 rand = { workspace = true }
 rpassword = { workspace = true }
 zeroize = { workspace = true }
 redb = { workspace = true, optional = true }
-# Non-optional: the `capability_grant` delegation-token codec postcard-encodes
-# the grant on every build. `decdn-protocol` already links postcard, so a direct
-# dependency here adds no binary weight.
-postcard = { workspace = true }
+# The `buyer_pool_table` record codec.
+postcard = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 # `dcap1:` delegation-token base64url alphabet (`capability_grant`).
 base64 = { workspace = true }
 # `test-util` only: the `tower::Service` RPC transport in `test_rpc` and the

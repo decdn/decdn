@@ -1563,3 +1563,45 @@ async fn a_streamed_fetch_whose_writer_fails_returns_without_waiting_on_the_driv
     );
     Ok(())
 }
+
+/// A `--capability` that does not decode fails the command. Ignored, it would
+/// leave the fetch paying from the user's own pool.
+#[tokio::test]
+async fn a_malformed_capability_fails_the_command() {
+    let file = config(
+        "[blockchain]\nrpc_url = \"http://127.0.0.1:1\"\n\
+         payment_chains = [{ rpc_url = \"http://127.0.0.1:1\", payment_pools = [\"0x3333333333333333333333333333333333333333\"] }]\n\
+         operator_registry_address = \"0x4444444444444444444444444444444444444444\"\n",
+    );
+    let mut args = common();
+    let mut chain = resolve_chain(&args, &file).unwrap();
+    args.capability = Some("dcap1:AAAA".to_owned());
+    let err = resolve_delegation(&args, &mut chain)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("invalid --capability token") && err.contains("3 bytes, not 133"),
+        "{err}"
+    );
+}
+
+/// A delegated command's slot pays under the capability its grant holds.
+#[test]
+fn a_delegated_slot_pays_under_the_grants_capability() {
+    let delegate = PrivateKeySigner::random();
+    let signed = decdn_incentive::Capability {
+        signer: delegate.address(),
+        spending_cap: 1_000,
+        pool_id: B256::repeat_byte(0x11),
+        expiry: u64::MAX,
+    }
+    .sign(
+        &PrivateKeySigner::random(),
+        &operator_registry_domain(1, Address::ZERO),
+    )
+    .unwrap();
+    let grant = CapabilityGrant::from_signed_capability(&signed);
+    let slot = delegated_slot(&grant, Arc::new(delegate)).unwrap();
+    assert_eq!(slot.current().capability, signed);
+}

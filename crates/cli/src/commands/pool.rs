@@ -1731,9 +1731,10 @@ async fn assign(args: &cli::PoolAssignArgs, config_path: Option<&Path>) -> anyho
     let token = grant.to_token();
 
     // The owner the node will recover from the token — by construction this is
-    // the keystore we just signed with, so it doubles as a codec round-trip
-    // check before the token ever leaves the machine.
-    let recovered = grant
+    // the keystore we just signed with, so decoding the token doubles as a codec
+    // round-trip check before it ever leaves the machine.
+    let recovered = CapabilityGrant::from_token(&token)
+        .map_err(|e| anyhow::anyhow!("the fresh token does not decode: {e}"))?
         .owner(&domain)
         .map_err(|e| anyhow::anyhow!("re-recovering the owner from the fresh token failed: {e}"))?;
 

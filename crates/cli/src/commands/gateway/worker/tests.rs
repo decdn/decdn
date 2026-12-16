@@ -165,7 +165,7 @@ fn credential_on(signer: &Arc<PrivateKeySigner>, pool: PoolId) -> Credential {
             signer: signer.address(),
             spending_cap: 1,
             expiry: u64::MAX,
-            owner_signature: vec![0; 65],
+            owner_signature: alloy::primitives::Signature::new(U256::ZERO, U256::ZERO, false),
         },
         pool: DEPLOYMENT,
     }
