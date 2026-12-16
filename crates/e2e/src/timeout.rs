@@ -50,8 +50,8 @@
 //!   removal convergence), the `g_node_07` Ethereum leg (four sequential CLI
 //!   invocations, a daemon restart and a new registration), both
 //!   `node_pull_pool_redeploy` journeys (60s bootstrap, log, and store waits
-//!   around two 60s redemption waits), the `ffi_python` journey (a 90s warm-up,
-//!   then a Python program with 60s for each of its parts), and the
+//!   around two 60s redemption waits), the `ffi_python` and `ffi_node` journeys (a
+//!   90s warm-up, then a program with 60s for each of its parts), and the
 //!   `gateway_sdk` and `gateway_sdk_python` contract runs (90s warm-up and 60s token waits, then a
 //!   vitest or pytest run).
 //!

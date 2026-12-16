@@ -1,0 +1,62 @@
+[package]
+name = "decdn-napi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Node.js bindings for the deCDN client SDK"
+publish = false
+
+[lib]
+# Node.js loads it. Nothing links it, and its tests are JavaScript.
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+decdn-ffi = { workspace = true }
+# `async` runs an `async fn` on a runtime of napi's own and settles its promise.
+napi = { workspace = true, features = ["async"] }
+napi-derive = { workspace = true }
+
+[build-dependencies]
+napi-build = { workspace = true }
+
+# The workspace's lints, with `unsafe_code` denied and not forbidden: `#[napi]`
+# expands to `#[allow(unsafe_code)]`. check_workspace_manifests.py holds the
+# rest equal, and keeps this crate's source from allowing any `unsafe`.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+elided_lifetimes_in_paths = "warn"
+unreachable_pub = "warn"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_precision_loss = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+cognitive_complexity = "warn"
+needless_pass_by_value = "warn"
+missing_const_for_fn = "warn"
+semicolon_if_nothing_returned = "warn"
+uninlined_format_args = "warn"
+trivially_copy_pass_by_ref = "warn"
+unused_self = "warn"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+unused_async_trait_impl = "allow"
+assert_is_empty = "allow"

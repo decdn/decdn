@@ -90,11 +90,13 @@ seconds.
 The app pays with its download key and the token:
 
 - **CLI**: `decdn get <uri> --capability <token> --keystore <download key>`.
-- **App bindings** (the `decdn` package for Python, and `decdn-ffi` for Kotlin
-  and Swift, built as its crate docs show):
+- **App bindings** (the `decdn` package for Python, the `@decdn/client` package
+  for Node.js ([its readme](../crates/napi/README.md)), and `decdn-ffi` for
+  Kotlin and Swift, built as its crate docs show):
   `Client.get(uri, out, key, funds, listener)`, where
   `funds` is `Funds.CAPABILITY(token)`. (Names here are the Python ones.
-  Kotlin has `Funds.Capability(token)`, and Swift `.capability(token: token)`.)
+  Kotlin has `Funds.Capability(token)`, Swift `.capability(token: token)`, and
+  Node.js `{ capability: token }`.)
   The app asks your backend for the token with the key's address,
   `address_of(key)`.
   `funds` has no default: an app that got no token cannot spend the key's own

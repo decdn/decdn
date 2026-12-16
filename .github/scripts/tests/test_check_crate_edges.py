@@ -64,6 +64,7 @@ GRAPH: dict[str, list[str]] = {
         "decdn-seal",
     ],
     "decdn-ffi": ["decdn-client", "decdn-common", "decdn-incentive"],
+    "decdn-napi": ["decdn-ffi"],
     "decdn-e2e": [
         "decdn-bao-range",
         "decdn-cache",
@@ -187,7 +188,7 @@ def test_leaf_gaining_an_external_looking_internal_edge_is_an_error():
     [
         ("decdn-node", "decdn-cli"),
         ("decdn-node", "decdn-e2e"),
-        ("decdn-node", "decdn-ffi"),
+        ("decdn-node", "decdn-napi"),
     ],
 )
 def test_nothing_may_depend_on_a_sink(dependant, sink):
@@ -235,12 +236,29 @@ def test_client_sdk_may_link_the_blob_store():
     assert run(external_edges=ext) == []
 
 
+def test_only_the_node_addon_may_build_on_the_bindings():
+    graph = {k: list(v) for k, v in GRAPH.items()}
+    graph["decdn-cli"].append("decdn-ffi")
+    errors = run(graph=graph)
+    assert len(errors) == 1, errors
+    assert "decdn-cli → decdn-ffi" in errors[0], errors[0]
+
+
 def test_bindings_only_leak_does_not_blame_the_sdk():
     ext = {k: list(v) for k, v in EXTERNAL_EDGES.items()}
     ext["decdn-ffi"] = ["aws-sdk-s3"]
     errors = run(external_edges=ext)
-    assert len(errors) == 1, errors
+    assert len(errors) == 2, errors
     assert errors[0].startswith("decdn-ffi links aws-sdk-s3"), errors[0]
+    assert errors[1].startswith("decdn-napi links aws-sdk-s3"), errors[1]
+
+
+def test_node_addon_only_leak_blames_it_alone():
+    ext = {k: list(v) for k, v in EXTERNAL_EDGES.items()}
+    ext["decdn-napi"] = ["aws-sdk-s3"]
+    errors = run(external_edges=ext)
+    assert len(errors) == 1, errors
+    assert errors[0].startswith("decdn-napi links aws-sdk-s3"), errors[0]
 
 
 def test_client_sdk_is_guarded_without_the_cli():
@@ -293,10 +311,11 @@ def test_cli_closure_leak_two_hops_through_an_external_crate(forbidden):
     ext = {k: list(v) for k, v in EXTERNAL_EDGES.items()}
     ext["decdn-incentive"] = ["origin-sdk"]
     errors = run(external_edges=ext, external=external)
-    assert len(errors) == 3, errors
+    assert len(errors) == 4, errors
     assert f"{forbidden} ← origin-sdk ← decdn-incentive ← decdn-cli" in errors[0], errors[0]
     assert f"{forbidden} ← origin-sdk ← decdn-incentive ← decdn-client" in errors[1], errors[1]
     assert f"{forbidden} ← origin-sdk ← decdn-incentive ← decdn-ffi" in errors[2], errors[2]
+    assert "← decdn-incentive ← decdn-ffi ← decdn-napi" in errors[3], errors[3]
 
 
 def test_ring_reached_through_rustls_is_an_error():
@@ -305,8 +324,8 @@ def test_ring_reached_through_rustls_is_an_error():
     ext = {k: list(v) for k, v in EXTERNAL_EDGES.items()}
     ext["decdn-common"].append("rustls")
     errors = run(external_edges=ext, external=external)
-    # One for each of the CLI, the SDK and the bindings.
-    assert len(errors) == 3, errors
+    # One for each of the CLI, the SDK, the bindings and the Node.js addon.
+    assert len(errors) == 4, errors
     assert "ring ← rustls ← decdn-common ← decdn-client" in "\n".join(errors)
 
 

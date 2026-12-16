@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use alloy::primitives::{Address, B256, TxHash};
+use alloy::primitives::{Address, TxHash};
 use decdn_client::FundingEvent;
 use decdn_client::bundle::{BundleEnd, BundleManifest, ManifestEntry};
 use decdn_client::buyer_pool::{UnconfirmedEscrows, escrowed_but_untracked};
@@ -153,6 +153,39 @@ async fn a_malformed_argument_is_refused_at_once() {
     client.shutdown().await;
 }
 
+/// A host whose process ends has no minute for a `shutdown`, and must not go on
+/// with a client's threads up.
+#[tokio::test]
+async fn a_halt_stops_the_clients_under_it_and_waits_for_their_threads() {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ((stuck, _rpc), (elsewhere, _rpc2)) = (config_stuck(&dir), config_stuck(&other));
+    let halt = Arc::new(Halt::default());
+    let client = soon(Client::open_under(stuck.clone(), &halt))
+        .await
+        .unwrap();
+    let outside = soon(Client::open(elsewhere)).await.unwrap();
+    let out = dir.path().join("out").display().to_string();
+    let get = Arc::clone(&client)
+        .get(URI, out.clone(), &KEY, Funds::Own, None)
+        .unwrap();
+
+    let halting = Arc::clone(&halt);
+    soon(tokio::task::spawn_blocking(move || halting.now()))
+        .await
+        .unwrap();
+    // The data directory goes with the thread that held it.
+    assert!(client.done.is_cancelled());
+    assert_eq!(soon(get.wait()).await, Err(GetError::Cancelled));
+    let after = client.get(URI, out, &KEY, Funds::Own, None).unwrap();
+    assert_eq!(soon(after.wait()).await, Err(GetError::Cancelled));
+
+    // Nothing opens under it any more, and a client outside it goes on.
+    let late = soon(Client::open_under(stuck, &halt)).await;
+    assert!(late.is_err(), "{late:?}");
+    assert!(!outside.closed.is_cancelled());
+    soon(outside.shutdown()).await;
+}
+
 /// The address an application names to its backend. The key is the first
 /// account of anvil's, whose address is published.
 #[test]
@@ -163,7 +196,8 @@ fn a_key_has_its_address() {
         address_of(&key.unwrap()).unwrap(),
         "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
     );
-    for bad in [&b"hunter2"[..], &[0; 32]] {
+    // One that lost a byte is not another key.
+    for bad in [&b"hunter2"[..], &[0; 32], &[7; 31], &[7; 33]] {
         // The whole message: the key is a secret, in any spelling.
         let reason = "key: not a 32-byte secp256k1 private key".to_owned();
         assert_eq!(address_of(bad), Err(GetError::InvalidArgument { reason }));

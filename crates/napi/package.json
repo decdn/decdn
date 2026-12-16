@@ -1,0 +1,57 @@
+{
+  "name": "@decdn/client",
+  "version": "0.0.0",
+  "description": "deCDN client: download and stream content-addressed files from a decentralized CDN, and pay per megabyte.",
+  "license": "MIT OR Apache-2.0",
+  "homepage": "https://decdn.org",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/decdn/decdn.git",
+    "directory": "crates/napi"
+  },
+  "bugs": "https://github.com/decdn/decdn/issues",
+  "keywords": [
+    "decdn",
+    "cdn",
+    "blake3",
+    "content-addressed",
+    "p2p"
+  ],
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.34.9",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist"
+  ],
+  "napi": {
+    "binaryName": "decdn"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "lint": "eslint . && prettier --check .",
+    "format": "prettier --write .",
+    "test": "node --test 'test/*.test.mjs'",
+    "check-readme": "node scripts/check-readme.mjs"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@napi-rs/cli": "^3.12.0",
+    "@types/node": "^22.12.0",
+    "eslint": "^10.16.0",
+    "eslint-config-prettier": "^10.1.9",
+    "globals": "^17.15.0",
+    "prettier": "^3.10.2",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.75.0"
+  }
+}

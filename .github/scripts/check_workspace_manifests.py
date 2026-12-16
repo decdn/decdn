@@ -13,7 +13,9 @@ the tag exists; without this check nothing catches the second.
 Per member:
 
 * `version`, `edition`, `license`, `rust-version` are `{ workspace = true }`.
-* `[lints] workspace = true` is present.
+* `[lints] workspace = true` is present. A member in DENIES_UNSAFE carries a
+  table of its own instead, which is the workspace's with `unsafe_code = "deny"`
+  in place of `"forbid"`, and nothing in its `src/` names `unsafe_code`.
 * A publishable member (no `publish = false`) also inherits `repository`,
   `homepage`, `keywords`, `categories`, and carries its own `description` and
   `readme` — the crates.io landing page is per crate, so those two are never
@@ -57,6 +59,12 @@ import tomllib  # noqa: E402  (must follow the version guard)
 INHERITED_ALWAYS = ("version", "edition", "license", "rust-version")
 INHERITED_IF_PUBLISHABLE = ("repository", "homepage", "keywords", "categories")
 LOCAL_IF_PUBLISHABLE = ("description", "readme")
+# The members whose macros expand to `#[allow(unsafe_code)]`, which `forbid`
+# rejects even from a macro: `#[napi]` does, through the `ctor` crate. Under
+# `deny` an `unsafe` written by hand is still an error, as long as the source
+# does not allow it. Cargo has no way to override one lint of an inherited
+# table, so such a member copies the table.
+DENIES_UNSAFE = frozenset({"decdn-napi"})
 DEP_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 
 
@@ -77,6 +85,24 @@ def workspace_members(repo_root: Path, manifest: dict) -> list[Path]:
 
 def inherits(table: dict, key: str) -> bool:
     return table.get(key) == {"workspace": True}
+
+
+def check_denies_unsafe(crate_root: Path, rel: Path, lints: dict, workspace_lints: dict) -> list[str]:
+    """What is wrong with the lints of `crate_root`, a member in DENIES_UNSAFE."""
+    errors: list[str] = []
+    rust = {**workspace_lints.get("rust", {}), "unsafe_code": "deny"}
+    if lints != {**workspace_lints, "rust": rust}:
+        errors.append(
+            f'{rel}: its lint tables must be those of [workspace.lints] with `unsafe_code = "deny"` '
+            "in [lints.rust], and differ in nothing else"
+        )
+    for source in sorted((crate_root / "src").rglob("*.rs")):
+        if "unsafe_code" in source.read_text():
+            errors.append(
+                f"{rel.parent / source.relative_to(crate_root)}: names `unsafe_code` — this crate "
+                "denies it only for the sake of its macros, and allows no `unsafe` of its own"
+            )
+    return errors
 
 
 def check(repo_root: Path) -> list[str]:
@@ -117,7 +143,12 @@ def check(repo_root: Path) -> list[str]:
                     f"{rel}: `{key}` must be `{key}.workspace = true` — a member that "
                     "restates it compiles green and ships its own value"
                 )
-        if manifest.get("lints", {}).get("workspace") is not True:
+        lints = manifest.get("lints", {})
+        if name in DENIES_UNSAFE:
+            errors.extend(
+                check_denies_unsafe(crate_root, rel, lints, workspace.get("lints", {}))
+            )
+        elif lints.get("workspace") is not True:
             errors.append(
                 f"{rel}: missing `[lints] workspace = true` — the workspace lint table "
                 "(anti-panic, cast safety, print lints) does not reach this crate"
