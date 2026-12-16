@@ -1267,9 +1267,11 @@ jobs:
       # already tagged and a crates.io failure has no clean recovery.
       #
       # Must be --workspace: `cargo package -p decdn-cli` alone fails, because
-      # the internal path deps are not on crates.io yet.
+      # the internal path deps are not on crates.io yet. decdn-napi is left out:
+      # it depends on decdn-ffi, which is not published and so has no version
+      # requirement for a packaged manifest to name. Neither crate is uploaded.
       - name: Every crate still packages
-        run: cargo package --workspace --no-verify --locked --allow-dirty
+        run: cargo package --workspace --exclude decdn-napi --no-verify --locked --allow-dirty
 
   # Nothing validated the Dockerfile until a release tag was cut, which is how
   # `EXPOSE 4433 9090  # comment` — a hard parse error, since Dockerfile `#`
