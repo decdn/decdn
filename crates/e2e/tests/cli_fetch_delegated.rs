@@ -839,9 +839,7 @@ async fn run_raise(narrow: NarrowCapability) -> anyhow::Result<()> {
             .redeemMany(vec![PaymentPool::PoolBatch {
                 poolId: pool_id,
                 capabilities: vec![{
-                    let compact = alloy::primitives::Signature::from_raw(&grant_a.owner_signature)
-                        .context("parse capability A's owner signature")?
-                        .as_erc2098();
+                    let compact = grant_a.owner_signature.as_erc2098();
                     let (r, vs) = compact.split_at(32);
                     PaymentPool::CapabilityReg {
                         signer: delegate_addr,
