@@ -6,9 +6,8 @@
 //! addresses) all derive from one paginated `getRegisteredNodes` read at a
 //! pinned block, beside the per-operator participation history
 //! ([`Participation`]). The node re-reads that snapshot every
-//! `REGISTRY_REFRESH_INTERVAL`, and early when the participating set or the
-//! attestation check meets a node or operator it does not hold, at most once
-//! per `UNKNOWN_NODE_REFRESH_GAP`. It reads no event log.
+//! `REGISTRY_REFRESH_INTERVAL`, and early when the participating set meets a
+//! node it does not hold, at most once per `UNKNOWN_NODE_REFRESH_GAP`. It reads no event log.
 //!
 //! Participation changes only at an epoch boundary (`epoch =
 //! block.timestamp / EPOCH_LENGTH_SECS`, chain time). An epoch watch reads the
@@ -46,9 +45,10 @@
 //! claim one `NodeId` (ADR 016 § `NodeId` claims). Every projection keyed by
 //! `NodeId` therefore folds the rows of all its claimants. A `NodeId` is
 //! active when any claimant participates. Its dial addresses are the union of
-//! its claimants' addresses: iroh authenticates the key on every dial, so an
-//! address a claimant publishes for a node it does not run only loses the path
-//! race. Projections keyed by operator address (the region map, the reverse
+//! its claimants' addresses, capped per node by `DialClaims`, which keeps
+//! those of participating and earliest-bound claimants first: iroh
+//! authenticates the key on every dial, so an address a claimant publishes for
+//! a node it does not run only loses the path race. Projections keyed by operator address (the region map, the reverse
 //! map, participation) hold one row per address: a region is informative, and
 //! it belongs to the operator that publishes it, so a candidate takes the
 //! region of the operator its answer recovered to.
@@ -83,7 +83,7 @@ use crate::chain_events::snapshot::snapshot_block;
 use crate::chain_events::timed;
 use crate::dht::chain_participating_set::ChainParticipatingSet;
 use crate::dht::chain_projection::{with_read, with_write};
-use crate::dht::dial_addrs::DialAddrDirectory;
+use crate::dht::dial_addrs::{DialAddrDirectory, DialClaims};
 use crate::dht::participating_set::ParticipatingSet;
 use crate::dht::routing::NodeId;
 use crate::dht::seated_origins::SeatedOrigins;
@@ -143,10 +143,6 @@ pub struct RegistryHandles {
     /// operator, always built. Node-side admission policy reads it; the
     /// protocol sets no wait.
     pub participation: Arc<RwLock<HashMap<Address, Participation>>>,
-    /// Asks the refresh loop for an early re-read, rate limited like a
-    /// participating-set miss. The attestation check pulls it when a seated signer has no
-    /// binding.
-    pub(crate) unknown_operator: RefreshTrigger,
     /// The refresh loop and the epoch watch. The runtime stops them after
     /// `router.shutdown`, because the participating set gates DHT admission during
     /// drain.
@@ -310,8 +306,8 @@ pub(crate) struct RegistrySnapshot {
     /// `operator address → canonical regionHint`, unfiltered; an empty or
     /// invalid hint has no entry.
     pub(crate) regions: HashMap<Address, String>,
-    /// `NodeId → decoded registry multiaddrs`, the union over its claimants;
-    /// a node with none has no entry.
+    /// `NodeId → decoded registry multiaddrs`, merged over its claimants by
+    /// [`DialClaims`]; a node with none has no entry.
     pub(crate) dial_addrs: HashMap<NodeId, Vec<SocketAddr>>,
 }
 
@@ -324,12 +320,6 @@ impl RegistrySnapshot {
         self.operator_to_node.insert(node.ethAddress, node_id);
         if let Some(region) = canonical_region(&node.regionHint) {
             self.regions.insert(node.ethAddress, region);
-        }
-        for sock in decode_dial_addrs(&node.multiaddrs) {
-            let dial = self.dial_addrs.entry(node_id).or_default();
-            if !dial.contains(&sock) {
-                dial.push(sock);
-            }
         }
         if participation.active {
             self.active.insert(node_id);
@@ -648,6 +638,7 @@ where
     P: Provider + Clone,
 {
     let mut snap = RegistrySnapshot::default();
+    let mut claims = DialClaims::default();
     let mut offset = 0u64;
     loop {
         let resp = timed(
@@ -692,9 +683,17 @@ where
                 bound_epoch,
             };
             snap.add_row(node, participation);
+            claims.add(
+                NodeId::from_bytes(node.nodeId.0),
+                node.ethAddress,
+                active,
+                bound_epoch,
+                decode_dial_addrs(&node.multiaddrs),
+            );
         }
         offset = offset.saturating_add(page_len);
     }
+    snap.dial_addrs = claims.merge();
     Ok(snap)
 }
 
@@ -772,7 +771,7 @@ where
 
 /// Build the projections from a boot snapshot read at `boot_block`. Returns
 /// the handles (with an idle refresh task), the sync that refreshes them and
-/// the trigger the participating set and the attestation check pull on a miss.
+/// the trigger the participating set pulls on a miss.
 fn assemble<R: RegistryChainReads>(
     reads: R,
     own: Option<OwnOperator>,
@@ -805,7 +804,6 @@ fn assemble<R: RegistryChainReads>(
         operator_to_node: Arc::clone(&sync.operator_to_node),
         dial_addrs: sync.dial_addrs.clone(),
         participation: Arc::clone(&sync.participation),
-        unknown_operator: trigger.clone(),
         refresh: Box::pin(std::future::ready(())),
     };
     (handles, sync, trigger)

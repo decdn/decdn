@@ -512,6 +512,37 @@ async fn a_node_id_two_addresses_claim_is_active_when_either_participates() {
     assert_eq!(swapped.active, HashSet::from([nid(7)]));
 }
 
+/// A `NodeId` with more claimants than dial places keeps the addresses of the
+/// participating claimant and of the earliest-bound others.
+#[tokio::test]
+async fn a_crowded_node_id_dials_on_capped_ranked_addresses() {
+    use crate::dht::dial_addrs::MAX_DIAL_ADDRS_PER_NODE;
+    let sock = |op: u8| -> std::net::SocketAddr { format!("192.0.2.{op}:4433").parse().unwrap() };
+    let claimants: Vec<u8> = (1..=20).collect();
+    let rows = claimants
+        .iter()
+        .map(|&op| {
+            let packed = decdn_incentive::node_register::pack_multiaddrs(&[format!(
+                "/ip4/192.0.2.{op}/udp/4433/quic-v1"
+            )])
+            .unwrap();
+            row(7, op, "", Bytes::from(packed))
+        })
+        .collect();
+    // Operator 20 participates; the rest bind in reverse order, so 19 is the
+    // earliest-bound of them.
+    let active = claimants.iter().map(|&op| op == 20).collect();
+    let bound = claimants.iter().map(|&op| 100 - u64::from(op)).collect();
+    let snap = snapshot_from_page(rows, active, vec![1; 20], bound).await;
+
+    let expected: Vec<std::net::SocketAddr> = std::iter::once(20)
+        .chain((1..=19).rev())
+        .take(MAX_DIAL_ADDRS_PER_NODE)
+        .map(sock)
+        .collect();
+    assert_eq!(snap.dial_addrs.get(&nid(7)), Some(&expected));
+}
+
 /// A shared `NodeId` dials on the union of its claimants' addresses, and each
 /// claimant keeps its own region. The region count is per active operator.
 #[tokio::test]

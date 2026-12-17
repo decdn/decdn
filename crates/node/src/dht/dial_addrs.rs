@@ -13,11 +13,19 @@
 //! The addresses are self-attested and additive. A stale or wrong address
 //! loses the path race to the relay, and the QUIC handshake authenticates the
 //! node id, so an address cannot redirect a dial to a different node.
+//!
+//! Several operators may claim one `NodeId`, and an origin claims one with no
+//! deposit, so the claimant count has no on-chain bound. `DialClaims` merges
+//! the claimants' addresses into at most [`MAX_DIAL_ADDRS_PER_NODE`] per node,
+//! participating claimants first and then the earliest-bound, so claims added
+//! on a seated origin's `NodeId` cannot make every dialer send handshakes to
+//! a long list of junk or third-party addresses.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 
+use alloy::primitives::Address;
 use iroh::address_lookup::MemoryLookup;
 use iroh::{EndpointAddr, PublicKey};
 use tracing::debug;
@@ -31,6 +39,78 @@ const PROVENANCE: &str = "operator_registry";
 
 /// Lock label for [`with_read`] / [`with_write`] poison recovery logs.
 const LABEL: &str = "chain dial-address directory";
+
+/// The most registry addresses one `NodeId` dials on.
+pub const MAX_DIAL_ADDRS_PER_NODE: usize = 8;
+
+/// One claimant's published addresses for a `NodeId`, with the facts that
+/// rank it among the other claimants.
+#[derive(Debug, Clone)]
+struct DialClaim {
+    participating: bool,
+    bound_epoch: u64,
+    operator: Address,
+    addrs: Vec<SocketAddr>,
+}
+
+impl DialClaim {
+    /// Participating claimants first, then the earliest `boundEpoch`; the
+    /// operator address breaks a tie so the order is the same on every node.
+    const fn rank(&self) -> (bool, u64, Address) {
+        (!self.participating, self.bound_epoch, self.operator)
+    }
+}
+
+/// The claims of one registry snapshot, merged per `NodeId` by
+/// [`Self::merge`].
+#[derive(Debug, Default)]
+pub(crate) struct DialClaims {
+    by_node: HashMap<NodeId, Vec<DialClaim>>,
+}
+
+impl DialClaims {
+    /// Record that `operator`, bound to `node` since `bound_epoch`, publishes
+    /// `addrs` for it. A claim with no address adds nothing.
+    pub(crate) fn add(
+        &mut self,
+        node: NodeId,
+        operator: Address,
+        participating: bool,
+        bound_epoch: u64,
+        addrs: Vec<SocketAddr>,
+    ) {
+        if addrs.is_empty() {
+            return;
+        }
+        self.by_node.entry(node).or_default().push(DialClaim {
+            participating,
+            bound_epoch,
+            operator,
+            addrs,
+        });
+    }
+
+    /// Each node's distinct addresses in claimant rank order, at most
+    /// [`MAX_DIAL_ADDRS_PER_NODE`] of them.
+    pub(crate) fn merge(self) -> HashMap<NodeId, Vec<SocketAddr>> {
+        self.by_node
+            .into_iter()
+            .map(|(node, mut claims)| {
+                claims.sort_by_key(DialClaim::rank);
+                let mut merged: Vec<SocketAddr> = Vec::new();
+                for sock in claims.into_iter().flat_map(|c| c.addrs) {
+                    if merged.len() == MAX_DIAL_ADDRS_PER_NODE {
+                        break;
+                    }
+                    if !merged.contains(&sock) {
+                        merged.push(sock);
+                    }
+                }
+                (node, merged)
+            })
+            .collect()
+    }
+}
 
 /// The registry's `NodeId → direct dial addresses` projection and the iroh
 /// lookup it feeds. Cloning shares both.

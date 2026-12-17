@@ -30,18 +30,18 @@ use alloy::dyn_abi::Eip712Domain;
 use alloy::primitives::{Address, U256};
 use decdn_protocol::OriginAttestation;
 
-use crate::chain_events::refresh::RefreshTrigger;
 use crate::dht::routing::NodeId;
 use crate::dht::seated_origins::SeatedOrigins;
 
 /// The node's current registered set, read per operator from the registry
 /// snapshot's `operator → NodeId` binding. The snapshot holds every registered
 /// node, origins and lapsed operators included, and the binding is live, so a
-/// registry refresh takes effect at the next check.
+/// registry refresh takes effect at the next check. A miss asks for no early
+/// re-read: any key can sign an attestation, so a miss costs the signer
+/// nothing, and the registry's periodic re-read admits a new registration.
 #[derive(Clone)]
 pub struct RegisteredOperators {
     operator_to_node: Arc<RwLock<HashMap<Address, NodeId>>>,
-    on_miss: Option<RefreshTrigger>,
 }
 
 impl std::fmt::Debug for RegisteredOperators {
@@ -61,18 +61,7 @@ impl RegisteredOperators {
     /// The registered set over the registry snapshot's reverse projection.
     #[must_use]
     pub const fn new(operator_to_node: Arc<RwLock<HashMap<Address, NodeId>>>) -> Self {
-        Self {
-            operator_to_node,
-            on_miss: None,
-        }
-    }
-
-    /// Ask `trigger` for an early registry re-read when a lookup finds no
-    /// binding: the operator may have registered since the last snapshot.
-    #[must_use]
-    pub(crate) fn with_refresh(mut self, trigger: RefreshTrigger) -> Self {
-        self.on_miss = Some(trigger);
-        self
+        Self { operator_to_node }
     }
 
     /// Whether the registry snapshot binds `operator` to a `NodeId`.
@@ -85,17 +74,11 @@ impl RegisteredOperators {
     /// it holds no binding for it.
     #[must_use]
     pub fn node_of(&self, operator: &Address) -> Option<NodeId> {
-        let node = crate::dht::chain_projection::with_read(
+        crate::dht::chain_projection::with_read(
             &self.operator_to_node,
             "chain operator reverse map",
             |rev| rev.get(operator).copied(),
-        );
-        if node.is_none()
-            && let Some(trigger) = &self.on_miss
-        {
-            trigger.request();
-        }
-        node
+        )
     }
 }
 
@@ -170,12 +153,15 @@ impl AttestationVerifier {
     }
 
     /// Whether `signer` may attest in `namespace` now: the namespace is not
-    /// 0, `signer` holds a seat in it, and `signer` is in the registered set.
+    /// 0, `signer` is in the registered set, and `signer` holds a seat in it.
+    /// Registration is checked first: a seat miss asks for an early seat
+    /// re-read, and registration is a paid on-chain act, so an unknown key
+    /// cannot pull seat re-reads forward.
     #[must_use]
     pub fn admits(&self, namespace: U256, signer: &Address) -> bool {
         !namespace.is_zero()
-            && self.seated.is_seated_in(namespace, signer)
             && self.registered.is_registered(signer)
+            && self.seated.is_seated_in(namespace, signer)
     }
 
     /// The signer of `attestation` for `hash` when it is valid at `now_us`,

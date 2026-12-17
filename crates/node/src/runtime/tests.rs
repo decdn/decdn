@@ -1179,6 +1179,45 @@ async fn a_peer_cannot_park_more_than_the_connection_receive_window() {
     server.close().await;
 }
 
+/// No ALPN reads a unidirectional stream, so a peer may open none: its
+/// `open_uni` waits for stream credit the node never grants, and it parks no
+/// unread data on one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_cannot_open_a_unidirectional_stream() {
+    const ALPN: &[u8] = b"decdn/test/no-uni";
+    let (server, target) =
+        loopback_endpoint_with_transport(vec![ALPN.to_vec()], quic_transport_config().unwrap())
+            .await;
+    let server_task = {
+        let server = server.clone();
+        tokio::spawn(async move {
+            let conn = server
+                .accept()
+                .await
+                .unwrap()
+                .accept()
+                .unwrap()
+                .await
+                .unwrap();
+            // Hold the connection open until the peer goes away.
+            let _ = conn.accept_bi().await;
+        })
+    };
+
+    let (client, _) = loopback_endpoint(vec![]).await;
+    let conn = client.connect(target, ALPN).await.unwrap();
+    // A bidirectional stream opens at once, so the connection is up and the
+    // wait below is the uni limit alone.
+    let _bi = conn.open_bi().await.unwrap();
+    let opened = tokio::time::timeout(Duration::from_millis(500), conn.open_uni()).await;
+    assert!(opened.is_err(), "the peer opened a unidirectional stream");
+
+    conn.close(0u32.into(), b"done");
+    server_task.abort();
+    client.close().await;
+    server.close().await;
+}
+
 /// How many bytes an upstream delivers on [`PULL_WINDOW_STREAMS`] streams of a
 /// connection that a node's [`Connections`] map dials with `transport`, while the
 /// node reads none of them. The node's endpoint runs [`quic_transport_config`],
