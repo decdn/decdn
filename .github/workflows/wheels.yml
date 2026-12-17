@@ -5,8 +5,11 @@ name: Wheels
 # a signed release and uploads the result.
 #
 # It also runs on a PR that touches the package and once a week, because no
-# other job builds the Python package for macOS, Windows or ARM64. A dependency
-# that breaks one of them shows here before a release does.
+# other job builds the Python package for macOS, Windows or ARM64. A change
+# outside the package does not start it, be it to a crate the package links or to
+# the workspace's `Cargo.toml` or `Cargo.lock`: six release builds are too much
+# for every PR that moves a dependency. A change that breaks a platform shows in
+# the weekly run, or in the run that RELEASING.md asks for before a tag.
 on:
   workflow_call:
     inputs:
@@ -19,16 +22,13 @@ on:
     branches: [main]
     paths:
       - 'crates/ffi/**'
-      # The workspace's dependencies and the release profile every wheel is built
-      # with: `strip = "symbols"` removes what UniFFI reads.
-      - 'Cargo.toml'
-      - 'Cargo.lock'
       - '.github/workflows/wheels.yml'
       - '.github/scripts/build-wheel-linux.sh'
       - '.github/scripts/pypa-image.sh'
       - '.github/scripts/check_wheels.py'
   schedule:
-    - cron: '17 4 * * 1'
+    # Thursdays: Dependabot opens its updates on Mondays, so most are merged.
+    - cron: '17 4 * * 4'
 
 permissions:
   contents: read

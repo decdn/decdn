@@ -578,9 +578,13 @@ every other platform, which needs a Rust and a C toolchain. The wheels are not
 attached to the GitHub release; PyPI serves each with an attestation that names
 `publish-pypi.yml`.
 
-`wheels.yml` also runs weekly, and on a PR that touches the package,
-`Cargo.toml` or `Cargo.lock`. No other job builds the Python package for macOS,
-Windows or ARM64.
+`wheels.yml` also runs weekly, and on a PR that touches the package. No other job
+builds the Python package for macOS, Windows or ARM64. A change outside the
+package does not start it, be it to a crate the package links or to the
+workspace's `Cargo.toml` or `Cargo.lock`. If such a change breaks one of those
+platforms, the weekly run or the one before a tag shows it. To check a PR that
+moves `uniffi` or `napi`, or edits the release profile, start both workflows on
+its branch with `gh workflow run <workflow> --ref <branch>`.
 
 Pre-releases are uploaded too, spelled as Python does: `v1.2.0-rc.1` becomes
 `1.2.0rc1`, which pip installs only when asked to.
@@ -646,8 +650,9 @@ eight platforms, on the oldest Node.js the package supports. `npm_packages.py`
 refuses the upload unless there are exactly the nine, at the tag's version. npm
 serves each with an attestation that names `publish-npm.yml`.
 
-`addons.yml` also runs weekly, and on a PR that touches the package, `decdn-ffi`,
-`Cargo.toml` or `Cargo.lock`.
+`addons.yml` also runs weekly, and on a PR that touches the package, `decdn-ffi` or
+the Rust toolchain. As with `wheels.yml`, a change to another crate or to the
+workspace's `Cargo.toml` or `Cargo.lock` does not start it.
 
 The platform packages go up first. npm
 [scans a new version](https://github.blog/changelog/2026-07-28-npm-publish-time-malware-scanning-and-dual-use-metadata/)

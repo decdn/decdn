@@ -6,8 +6,12 @@ name: Addons
 # with the commit of a signed release and uploads the result.
 #
 # It also runs on a PR that touches the package and once a week, because no
-# other job builds `decdn-napi` for macOS, Windows, ARM64 or musl. A dependency
-# that breaks one of them shows here before a release does.
+# other job builds `decdn-napi` for macOS, Windows, ARM64 or musl. A change
+# outside `decdn-napi` and `decdn-ffi` does not start it, be it to a crate they
+# link or to the workspace's `Cargo.toml` or `Cargo.lock`: eight release builds
+# are too much for every PR that moves a dependency. A change that breaks a
+# platform shows in the weekly run, or in the run that RELEASING.md asks for
+# before a tag.
 on:
   workflow_call:
     inputs:
@@ -21,15 +25,14 @@ on:
     paths:
       - 'crates/napi/**'
       - 'crates/ffi/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
       - 'rust-toolchain.toml'
       - '.github/workflows/addons.yml'
       - '.github/scripts/build-addon-linux.sh'
       - '.github/scripts/pypa-image.sh'
       - '.github/scripts/npm_packages.py'
   schedule:
-    - cron: '47 4 * * 1'
+    # Thursdays: Dependabot opens its updates on Mondays, so most are merged.
+    - cron: '47 4 * * 4'
 
 permissions:
   contents: read
