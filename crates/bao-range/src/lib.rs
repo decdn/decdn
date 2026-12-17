@@ -555,47 +555,45 @@ pub fn expected_outboard_len(blob_size: u64) -> u64 {
     BaoTree::new(blob_size, IROH_BLOCK_SIZE).outboard_size()
 }
 
-/// Whether the first chunk group of `window` verifies against `root` through
-/// the untrusted pre-order `outboard` of a `blob_size`-byte blob. `window`
+/// The chunk ranges of the first chunk group of a window of `held` bytes that
+/// starts at `start`, a chunk-group boundary, in a `blob_size`-byte blob:
+/// the group [`first_group_verifies`] checks. `None` when the window holds no
+/// blob bytes.
+#[must_use]
+pub fn first_group_ranges(blob_size: u64, start: u64, held: u64) -> Option<ChunkRanges> {
+    let end = start
+        .saturating_add(held.min(CHUNK_GROUP_BYTES))
+        .min(blob_size);
+    (end > start).then(|| ChunkRanges::from(ChunkNum::full_chunks(start)..ChunkNum::chunks(end)))
+}
+
+/// Whether the first chunk group of `window` verifies against the root of the
+/// untrusted pre-order `outboard`, whose tree states the blob size. `window`
 /// holds the blob bytes from `start`, a chunk-group boundary. This is one
-/// chunk-group verify and reads no other data, so a caller checks that a
-/// source still holds the blob before it commits to the source. An empty
-/// `window` verifies: it holds no bytes to check.
+/// chunk-group verify: it reads no other data, and from `outboard` only the
+/// nodes on the group's path to the root. So a caller checks that a source
+/// still holds the blob before it commits to the source. An empty `window`
+/// verifies: it holds no bytes to check.
 ///
-/// It is `false` when `outboard` has the wrong length for `blob_size`, or the
-/// group or its path to `root` does not hash to `root`.
+/// It is `false` when `outboard` lacks a node on the path, or the group or its
+/// path does not hash to the root.
 pub fn first_group_verifies(
-    root: [u8; 32],
-    blob_size: u64,
-    outboard: Bytes,
+    outboard: impl bao_tree::io::sync::Outboard,
     start: u64,
     window: &[u8],
 ) -> bool {
     if window.is_empty() {
         return true;
     }
-    let tree = BaoTree::new(blob_size, IROH_BLOCK_SIZE);
-    if u64::try_from(outboard.len()).ok() != Some(tree.outboard_size()) {
-        return false;
-    }
     let held = u64::try_from(window.len()).unwrap_or(u64::MAX);
-    let end = start
-        .saturating_add(held.min(CHUNK_GROUP_BYTES))
-        .min(blob_size);
-    if end <= start {
+    let Some(ranges) = first_group_ranges(outboard.tree().size(), start, held) else {
         return false;
-    }
-    let ranges = ChunkRanges::from(ChunkNum::full_chunks(start)..ChunkNum::chunks(end));
-    let ob = PreOrderMemOutboard {
-        root: bao_tree::blake3::Hash::from(root),
-        tree,
-        data: outboard,
     };
     let reader = OffsetReadAt {
         base: start,
         data: window,
     };
-    encode_ranges_validated(&reader, &ob, ranges.as_ref(), std::io::sink()).is_ok()
+    encode_ranges_validated(&reader, &outboard, ranges.as_ref(), std::io::sink()).is_ok()
 }
 
 #[cfg(test)]

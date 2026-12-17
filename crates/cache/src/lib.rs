@@ -49,6 +49,7 @@ pub mod fill_session;
 pub mod flights;
 pub mod metrics;
 pub mod origin;
+mod origin_outboard;
 pub mod origin_probe;
 pub mod origin_range;
 mod outboard_cache;

@@ -694,11 +694,17 @@ async fn a_fill_in_progress_keeps_its_origin() -> anyhow::Result<()> {
     let wire = engine
         .origin_range_wire(object.hash, ANY_NAMESPACE, &aligned)
         .await?;
-    anyhow::ensure!(engine.cached_outboard(object.hash, object.size).is_some());
+    anyhow::ensure!(
+        engine
+            .cached_outboard_head(object.hash, object.size)
+            .is_some()
+    );
 
     let _swap = engine.set_origins(Vec::new());
     anyhow::ensure!(
-        engine.cached_outboard(object.hash, object.size).is_none(),
+        engine
+            .cached_outboard_head(object.hash, object.size)
+            .is_none(),
         "the removed root's outboard is dropped"
     );
     let (bytes, fault) = drain(wire).await;
@@ -848,7 +854,9 @@ async fn an_outboard_fetch_that_outlives_a_swap_caches_nothing() -> anyhow::Resu
     fetch.await?;
 
     anyhow::ensure!(
-        engine.cached_outboard(object.hash, object.size).is_none(),
+        engine
+            .cached_outboard_head(object.hash, object.size)
+            .is_none(),
         "no outboard cached under the removed root"
     );
     Ok(())

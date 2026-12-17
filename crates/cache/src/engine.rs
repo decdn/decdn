@@ -34,15 +34,16 @@ use crate::flights::Flights;
 use crate::metrics::CacheMetrics;
 #[cfg(test)]
 use crate::origin::Origin;
-use crate::origin::{
-    ANY_NAMESPACE, NamespaceId, OriginKind, OriginRangeFetch, OriginRangeRequest, OriginRoot,
-};
+use crate::origin::{ANY_NAMESPACE, NamespaceId, OriginKind, OriginRoot};
+use crate::origin_outboard::{OriginOutboard, OutboardFault, OutboardSource, SparseOutboard};
 use crate::origin_probe::{MemoAnswer, OriginProbeMemo, OriginProbePolicy, Presence};
 use crate::origin_range::{
     MAX_CONCURRENT_RANGE_PULLS, OriginRangeCursor, OriginRangeWire, OriginReadBudget,
-    RANGE_PULL_PERMIT_WARN_AFTER, guarded_origin_read,
+    RANGE_PULL_PERMIT_WARN_AFTER,
 };
-use crate::outboard_cache::{OUTBOARD_CACHE_BYTES, OUTBOARD_CACHE_ENTRIES, OutboardCache};
+use crate::outboard_cache::{
+    OUTBOARD_CACHE_BYTES, OUTBOARD_CACHE_ENTRIES, OUTBOARD_PAGE_BYTES, OutboardCache,
+};
 use crate::range_pull::{AlignedRange, align_range_clamped};
 use crate::retry::{Deadline, ReadFailure, ReadGuard};
 use crate::size_proofs::{SIZE_PROOF_ENTRIES, SizeProofMemo};
@@ -587,15 +588,16 @@ struct Inner {
     /// per-hash captured outboard every serve leg reads. Purely synchronous range
     /// math; holds no blob bytes. Driven through [`CacheEngine::claim_fill`].
     fill_registry: Arc<FillRegistry>,
-    /// Bounds the [`CacheEngine::origin_range_wire`] encodes that run at once
-    /// (#2065); each holds a permit for its whole span and `O(window + outboard)`
-    /// bytes, so the bound caps their sum.
+    /// Bounds the [`CacheEngine::origin_range_wire`] data reads that run at
+    /// once (#2065); each holds a permit from its first data window to the
+    /// end of its span, and about two windows of bytes, so the bound caps
+    /// their sum.
     own_origin_range_pulls: Arc<tokio::sync::Semaphore>,
-    /// Origin outboards already read from behind a `.meta` header, keyed by
-    /// hash, tagged with the serving root, and bounded by bytes. Every
-    /// [`CacheEngine::origin_range_wire`] draw reads it and fills it. Each
-    /// [`OriginRangeWire`] holds a handle and evicts the copy it used when the
-    /// range fails bao verification.
+    /// Origin outboard pages already read from behind a `.meta` header, keyed
+    /// by hash and page, tagged with the serving root, and bounded by bytes.
+    /// Every [`CacheEngine::origin_range_wire`] draw reads it and fills it.
+    /// Each [`OriginRangeWire`] holds a handle and evicts the pages it used
+    /// when the range fails bao verification.
     outboards: OutboardCache,
     /// In-memory cache of the verified size proofs the engine keeps
     /// ([`CacheEngine::size_proof`]), including the ones
@@ -611,10 +613,10 @@ struct Inner {
     /// access times name every blob it holds. The orphan proof sweep runs only
     /// then ([`CacheEngine::sweep_orphan_size_proofs`]).
     recency_seeded: AtomicBool,
-    /// One async lock per hash whose outboard an origin read is fetching, so
-    /// concurrent cold misses of one hash wait for the first read and reuse its
-    /// cached copy instead of each downloading it. The lock lives while a
-    /// fetch holds or waits on it.
+    /// One async lock per hash whose first outboard pages a draw open is
+    /// reading, so concurrent cold opens of one hash wait for the first read
+    /// and reuse its cached pages instead of each downloading them. The lock
+    /// lives while an open holds or waits on it.
     outboard_flights: Flights<Hash, tokio::sync::Mutex<()>>,
     /// Head start, in milliseconds, of the time budget for one origin read of
     /// the range-pull path. `0` means no budget. Set once at bring-up by
@@ -1540,14 +1542,16 @@ fn append_evicted_log(path: &Path, hash: Hash) -> std::io::Result<()> {
     Ok(())
 }
 
-/// One origin's answer to an outboard read, after the exact-length gate.
-enum GatedOutboard {
-    /// The origin served an outboard of the exact length.
-    Found(Bytes),
-    /// The origin has no outboard for the hash.
-    Declined,
-    /// The origin served an outboard of the wrong length, which cannot verify.
-    WrongLength,
+/// A range open that found a root serving it: everything a draw's wire needs.
+struct OpenedRange {
+    /// The serving root.
+    root: RootId,
+    /// The data source, its first window fetched and verified.
+    cursor: OriginRangeCursor,
+    /// The root's outboard, read page by page as the encode needs it.
+    outboard: OriginOutboard,
+    /// The range-pull permit the draw holds until its wire ends.
+    permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 /// One root's answer to a range open over the sources of its `.meta`.
@@ -1566,12 +1570,16 @@ enum SourceOpen {
     },
 }
 
-/// Why the first window of `cursor` cannot verify against `H` for a
-/// `blob_size`-byte blob, or `None` when its first chunk group verifies.
-fn first_window_fault(cursor: &OriginRangeCursor, blob_size: u64) -> Option<&'static str> {
+/// Why the first window of `cursor` cannot verify against `H` through
+/// `outboard`, the nodes on its first chunk group's path, or `None` when its
+/// first chunk group verifies.
+fn first_window_fault(
+    cursor: &OriginRangeCursor,
+    outboard: &SparseOutboard,
+) -> Option<&'static str> {
     if cursor.first_is_wrong_length() {
         Some("the source served a wrong-length first window")
-    } else if !cursor.first_window_verifies(blob_size) {
+    } else if !cursor.first_window_verifies(outboard) {
         Some(
             "the first chunk group fails bao verification: the source changed since it was indexed",
         )
@@ -1845,7 +1853,11 @@ impl CacheEngine {
                 own_origin_range_pulls: Arc::new(tokio::sync::Semaphore::new(
                     MAX_CONCURRENT_RANGE_PULLS,
                 )),
-                outboards: OutboardCache::new(OUTBOARD_CACHE_BYTES, OUTBOARD_CACHE_ENTRIES),
+                outboards: OutboardCache::new(
+                    OUTBOARD_CACHE_BYTES,
+                    OUTBOARD_CACHE_ENTRIES,
+                    OUTBOARD_PAGE_BYTES,
+                ),
                 size_proofs: SizeProofMemo::new(SIZE_PROOF_ENTRIES),
                 presence_flights: Flights::default(),
                 recency_seeded: AtomicBool::new(false),
@@ -3922,21 +3934,18 @@ impl CacheEngine {
         })
     }
 
-    /// The cached outboard for `hash`, if it has the length a `total_bytes`-byte
-    /// blob needs.
+    /// The cached first page of the outboard of the `total_bytes`-byte blob
+    /// `hash`, whichever root served it.
     #[cfg(test)]
-    fn cached_outboard(&self, hash: Hash, total_bytes: u64) -> Option<Bytes> {
+    fn cached_outboard_head(&self, hash: Hash, total_bytes: u64) -> Option<Bytes> {
         self.inner
             .outboards
-            .get(hash, expected_outboard_len(total_bytes))
-            .map(|c| c.bytes)
-    }
-
-    /// The async lock that serializes origin outboard reads of `hash`
-    /// ([`Inner::outboard_flights`]). The caller locks it, re-checks the cache,
-    /// and only then reads from the origin.
-    fn outboard_flight(&self, hash: Hash) -> Arc<tokio::sync::Mutex<()>> {
-        self.inner.outboard_flights.get(hash)
+            .peek(crate::outboard_cache::PageKey {
+                hash,
+                outboard_len: expected_outboard_len(total_bytes),
+                page: 0,
+            })
+            .map(|(bytes, _)| bytes)
     }
 
     /// The origin read budget as `(head_start, min_bps)`, or `None` when
@@ -3948,115 +3957,75 @@ impl CacheEngine {
         self.origin_read_budget().map(|b| (b.head_start, b.min_bps))
     }
 
-    /// [`Self::fetch_gated_outboard`] under `hash`'s flight lock: a concurrent
-    /// draw that already cached this root's copy answers from the cache.
-    async fn flighted_outboard(
+    /// The outboard of the `blob_size`-byte blob `hash` behind the `.meta`
+    /// header `meta` of the root `live`, read page by page through the
+    /// outboard cache, under the read budget. A page is cached only while
+    /// the root still serves: a read that finishes after a swap removed the
+    /// root caches nothing under the removed id.
+    fn origin_outboard(
         &self,
         live: &LiveRoot,
         hash: Hash,
         meta: &RootMeta,
-        expected_len: u64,
-    ) -> CacheResult<GatedOutboard> {
-        let flight = self.outboard_flight(hash);
-        let _reading = flight.lock().await;
-        match self.inner.outboards.get(hash, expected_len) {
-            Some(c) if c.root == live.id => Ok(GatedOutboard::Found(c.bytes)),
-            _ => {
-                self.fetch_gated_outboard(live, hash, meta, expected_len)
-                    .await
-            }
-        }
+        blob_size: u64,
+    ) -> OriginOutboard {
+        let engine = self.clone();
+        let id = live.id;
+        let source = OutboardSource {
+            origin: Arc::clone(&live.root.origin),
+            root: id,
+            key: meta.key.clone(),
+            base: meta.header_len,
+            guard: self.read_guard(live),
+            live: Arc::new(move || {
+                engine
+                    .inner
+                    .origins
+                    .load()
+                    .iter()
+                    .any(|serving| serving.id == id)
+            }),
+        };
+        OriginOutboard::new(
+            source,
+            hash,
+            blob_size,
+            self.origin_read_budget(),
+            self.inner.metrics.clone(),
+            self.inner.outboards.clone(),
+        )
     }
 
-    /// Read `hash`'s outboard from behind the `.meta` header `meta` of the
-    /// root `live`, under the read budget, and gate it on `expected_len`. A
-    /// copy of that exact length is cached, tagged with the root's id. An
-    /// empty outboard (a blob of one chunk group) needs no read. Meters every
-    /// outboard byte the origin sends as `pull_through_bytes`, before the
-    /// gate, because that egress is paid either way. Logs an origin fault or
-    /// timeout at `warn`.
+    /// Read the outboard nodes on the path of the first chunk group of
+    /// `aligned` from `outboard`, under `hash`'s flight lock
+    /// ([`Inner::outboard_flights`]): concurrent cold opens wait for the first
+    /// read and take its cached pages. Reads `O(log n)` pages, whatever the
+    /// blob size. An empty range needs no node. Logs a fault at `warn`.
     ///
     /// # Errors
     ///
-    /// [`CacheError::OriginError`] for an origin fault (a `.meta` cut short
-    /// of its outboard among them) or a read past the budget.
-    async fn fetch_gated_outboard(
+    /// The [`OutboardFault`] of the first page read that failed.
+    async fn first_group_nodes(
         &self,
-        live: &LiveRoot,
+        outboard: &mut OriginOutboard,
         hash: Hash,
-        meta: &RootMeta,
-        expected_len: u64,
-    ) -> CacheResult<GatedOutboard> {
-        if expected_len == 0 {
-            return Ok(GatedOutboard::Found(Bytes::new()));
-        }
-        let origin = &live.root.origin;
-        let req = OriginRangeRequest {
-            fetch_start: meta.header_len,
-            fetch_end: meta.header_len.saturating_add(expected_len),
-        };
-        let fetched = guarded_origin_read(
-            &self.read_guard(live),
-            self.origin_read_budget(),
-            expected_len,
-            hash,
-            "outboard fetch",
-            self.inner.metrics.as_deref(),
-            || origin.read_range(&meta.key, req),
+        aligned: &AlignedRange,
+    ) -> Result<SparseOutboard, OutboardFault> {
+        let ranges = decdn_bao_range::first_group_ranges(
+            aligned.blob_size(),
+            aligned.fetch_start(),
+            aligned.fetch_end().saturating_sub(aligned.fetch_start()),
         )
-        .await;
-        let ob = match fetched {
-            Ok(OriginRangeFetch::Ranged { data }) => data,
-            Ok(OriginRangeFetch::NotFound) => return Ok(GatedOutboard::Declined),
-            Err(e) => {
-                tracing::warn!(
-                    %hash,
-                    kind = ?origin.kind(),
-                    error = %e.display_chain(),
-                    "origin outboard fetch failed; trying next origin",
-                );
-                return Err(e);
-            }
-        };
-        if let Some(m) = &self.inner.metrics {
-            m.pull_through_bytes
-                .inc_by(u64::try_from(ob.len()).unwrap_or(u64::MAX));
-        }
-        // Exact-length gate. A wrong-length outboard (an origin that ignores
-        // `Range`) can never verify against `H`, and a broken root here must
-        // not shadow a healthy later one.
-        if u64::try_from(ob.len()).unwrap_or(u64::MAX) != expected_len {
+        .unwrap_or_default();
+        let flight = self.inner.outboard_flights.get(hash);
+        let _reading = flight.lock().await;
+        outboard.load_nodes(&ranges).await.inspect_err(|fault| {
             tracing::warn!(
                 %hash,
-                kind = ?origin.kind(),
-                got = ob.len(),
-                expected = expected_len,
-                "origin served a wrong-length outboard; trying next origin",
+                error = %fault,
+                "origin outboard fetch failed; trying next origin",
             );
-            return Ok(GatedOutboard::WrongLength);
-        }
-        // Same liveness check as `memoise_root`: a fetch that finishes after
-        // a swap removed this root caches nothing under the removed id.
-        let still_live = || {
-            self.inner
-                .origins
-                .load()
-                .iter()
-                .any(|serving| serving.id == live.id)
-        };
-        if !self
-            .inner
-            .outboards
-            .insert_if_live(hash, ob.clone(), live.id, still_live)
-        {
-            tracing::debug!(
-                %hash,
-                len = ob.len(),
-                budget = OUTBOARD_CACHE_BYTES,
-                "outboard is larger than the outboard cache; each draw reads it again",
-            );
-        }
-        Ok(GatedOutboard::Found(ob))
+        })
     }
 
     /// Install the shared frequency estimator. Called once at bring-up when a
@@ -4207,21 +4176,24 @@ impl CacheEngine {
     /// Each root serves both halves of its own attempt: the outboard behind
     /// its `.meta` header and the data at one of the source paths the header
     /// names. A root's header comes from the per-root memo a presence walk
-    /// filled, or one prefix read. The root whose outboard is cached goes
-    /// first and reuses that copy, so a draw reads no outboard from the
-    /// origin while the hash stays cached. Every other routed root, in order,
-    /// reads its own outboard through the exact-length gate and caches it.
-    /// The data comes from the first source whose first window the origin
+    /// filled, or one prefix read. The draw reads only the outboard pages
+    /// that hold the nodes of its span and their paths to the root, each
+    /// through the exact-length gate, and caches them. So its origin egress
+    /// and memory follow the span, never the blob (ADR 005). The root whose
+    /// first outboard page is cached goes first and reuses its pages. The
+    /// data comes from the first source whose first window the origin
     /// serves; later windows of the draw read the same path. A missing source
     /// advances to the next source, and a root with no source left, a
     /// decline or a transport fault advances to the next root. Each origin
     /// read runs under [`Self::set_origin_read_budget`]'s budget. A verify
-    /// fault evicts the copy the draw used, so the next draw reads the
-    /// outboard again. The wire is produced
-    /// window by window ([`crate::RANGE_PULL_WINDOW_BYTES`]) by a background
-    /// encode that holds a permit from the engine-wide pool of
-    /// [`crate::MAX_CONCURRENT_RANGE_PULLS`], so memory stays
-    /// `O(window + outboard)` whatever the span (#2065).
+    /// fault evicts the pages the draw used, so the next draw reads them
+    /// again. The wire is produced window by window
+    /// ([`crate::RANGE_PULL_WINDOW_BYTES`]) by a background encode that holds
+    /// a permit from the engine-wide pool of
+    /// [`crate::MAX_CONCURRENT_RANGE_PULLS`] from the first data window on,
+    /// so memory stays about two windows plus the pages read, whatever the
+    /// span (#2065). The `.meta` header and the first outboard nodes are read
+    /// before the permit, so a slow outboard read holds no permit.
     ///
     /// Every failure here is a HARD fault: the ranged draw is the only way a
     /// node serves its own origin, and by the time this runs the node has
@@ -4247,26 +4219,20 @@ impl CacheEngine {
         ns: NamespaceId,
         aligned: &AlignedRange,
     ) -> CacheResult<OriginRangeWire> {
-        let permit = self.range_pull_permit().await?;
-        let (ix, cursor) = match self.open_range_cursor(hash, ns, aligned).await {
+        let opened = match self.open_range_cursor(hash, ns, aligned).await {
             Ok(opened) => opened,
             Err(e) => {
                 self.memoise_range_fault(hash, None, &e);
                 return Err(e);
             }
         };
-        // The wire owns the cursor, and with it the root's backend and
-        // breaker: a `set_origins` from here on leaves this draw on its root.
-        match OriginRangeWire::spawn(cursor, aligned, permit, self.inner.outboards.clone()) {
-            Ok(wire) => {
-                let engine = self.clone();
-                Ok(wire.on_fault(move |fault| engine.memoise_range_fault(hash, Some(ix), fault)))
-            }
-            Err(e) => {
-                self.memoise_range_fault(hash, Some(ix), &e);
-                Err(e)
-            }
-        }
+        // The wire owns the cursor and the outboard, and with them the root's
+        // backend and breaker: a `set_origins` from here on leaves this draw
+        // on its root.
+        let ix = opened.root;
+        let wire = OriginRangeWire::spawn(opened.cursor, opened.outboard, aligned, opened.permit);
+        let engine = self.clone();
+        Ok(wire.on_fault(move |fault| engine.memoise_range_fault(hash, Some(ix), fault)))
     }
 
     /// Remember a fault that a ranged read of `hash` found in an origin
@@ -4573,31 +4539,31 @@ impl CacheEngine {
     }
 
     /// Open a cursor on the first root routing `ns` that serves both the
-    /// outboard and a first window of `aligned` of the right length, whose
-    /// first chunk group verifies, from one of its sources, with that root's
-    /// id. The walk reads one snapshot of the roots. The root whose outboard
-    /// is cached goes first and reuses the cached copy. Every other routed
-    /// root, in order, reads its own outboard through the exact-length gate.
-    /// A per-root miss, transport fault, `.meta` that does not parse or
-    /// verify, wrong-length outboard, or first window that cannot verify
-    /// advances to the next root, so a broken root never shadows a healthy
-    /// later one. A root whose `.meta` is present but serves no range is held
-    /// `Fault` in the per-root header memo, and roots held `Fault` are tried
-    /// after every other routed root. Errors as [`Self::origin_range_wire`].
+    /// outboard nodes of the first chunk group of `aligned` and a first
+    /// window of the right length, whose first chunk group verifies, from one
+    /// of its sources. The walk reads one snapshot of the roots. The root
+    /// whose first outboard page is cached goes first. Each root reads its
+    /// own pages through the exact-length gate. A per-root miss, transport
+    /// fault, `.meta` that does not parse or verify, wrong-length outboard
+    /// page, or first window that cannot verify advances to the next root, so
+    /// a broken root never shadows a healthy later one. A root whose `.meta`
+    /// is present but serves no range is held `Fault` in the per-root header
+    /// memo, and roots held `Fault` are tried after every other routed root.
+    /// Each root takes the range-pull permit after its outboard nodes, just
+    /// before its first data window, and the opened draw keeps it. Errors as
+    /// [`Self::origin_range_wire`].
     async fn open_range_cursor(
         &self,
         hash: Hash,
         ns: NamespaceId,
         aligned: &AlignedRange,
-    ) -> CacheResult<(RootId, OriginRangeCursor)> {
-        let expected_len = expected_outboard_len(aligned.blob_size());
+    ) -> CacheResult<OpenedRange> {
         let roots = self.inner.origins.load_full();
         let cached = self
             .inner
             .outboards
-            .get(hash, expected_len)
-            .map(|c| (c.root, c.bytes));
-        let order = self.range_order(&roots, hash, cached.as_ref().map(|(id, _)| *id));
+            .cached_root(hash, expected_outboard_len(aligned.blob_size()));
+        let order = self.range_order(&roots, hash, cached);
         let mut last_err: Option<CacheError> = None;
         let mut wrong_length = false;
         for live in order {
@@ -4631,41 +4597,42 @@ impl CacheEngine {
                 wrong_length = true;
                 continue;
             }
-            let outboard = match &cached {
-                Some((cached_ix, bytes)) if *cached_ix == ix => bytes.clone(),
-                _ => match self
-                    .flighted_outboard(live, hash, &meta, expected_len)
-                    .await
-                {
-                    Ok(GatedOutboard::Found(ob)) => ob,
-                    Ok(GatedOutboard::Declined) => {
-                        let e = no_range(hash, "its `.meta` was gone when the outboard was read");
-                        self.mark_root_fault(hash, ix, e.display_chain().to_string());
-                        last_err = Some(e);
-                        continue;
-                    }
-                    Ok(GatedOutboard::WrongLength) => {
-                        self.mark_root_fault(hash, ix, "a wrong-length outboard".to_owned());
-                        wrong_length = true;
-                        continue;
-                    }
-                    Err(e) => {
-                        self.mark_root_fault(hash, ix, e.display_chain().to_string());
-                        last_err = Some(e);
-                        continue;
-                    }
-                },
+            let mut outboard = self.origin_outboard(live, hash, &meta, aligned.blob_size());
+            let nodes = match self.first_group_nodes(&mut outboard, hash, aligned).await {
+                Ok(nodes) => nodes,
+                Err(fault @ OutboardFault::WrongLength { .. }) => {
+                    self.mark_root_fault(hash, ix, fault.to_string());
+                    wrong_length = true;
+                    continue;
+                }
+                Err(fault) => {
+                    let e = fault.into_cache_error(hash);
+                    self.mark_root_fault(hash, ix, e.display_chain().to_string());
+                    last_err = Some(e);
+                    continue;
+                }
             };
+            // A root that fails here drops the permit before the next root
+            // reads its outboard.
+            let held = self.range_pull_permit().await?;
             match self
-                .open_source_cursor(live, hash, &meta, aligned, outboard.clone())
+                .open_source_cursor(live, hash, &meta, aligned, &nodes)
                 .await
             {
-                SourceOpen::Opened(cursor) => return Ok((ix, cursor)),
+                SourceOpen::Opened(cursor) => {
+                    return Ok(OpenedRange {
+                        root: ix,
+                        cursor,
+                        outboard,
+                        permit: held,
+                    });
+                }
                 SourceOpen::Failed { err, wrong } => {
+                    drop(held);
                     if wrong {
                         // No source verified, so the outboard may be the bad
-                        // half: the next draw reads it from the origin again.
-                        self.inner.outboards.evict_if_same(hash, &outboard);
+                        // half: the next draw reads its pages again.
+                        outboard.evict();
                     }
                     wrong_length |= wrong;
                     let cause = err.as_ref().map_or_else(
@@ -4721,7 +4688,8 @@ impl CacheEngine {
 
     /// Open a cursor on the first source of `meta` whose first window the
     /// root `live` serves at the right length and whose first chunk group
-    /// verifies against `H` through `outboard`. A missing source, a source
+    /// verifies against `H` through `nodes`, the outboard nodes on that
+    /// group's path. A missing source, a source
     /// that faults, a wrong-length first window and a first chunk group that
     /// fails verification each advance to the next source. A source that
     /// changed only past its first chunk group opens here, and its draw
@@ -4733,7 +4701,7 @@ impl CacheEngine {
         hash: Hash,
         meta: &RootMeta,
         aligned: &AlignedRange,
-        outboard: Bytes,
+        nodes: &SparseOutboard,
     ) -> SourceOpen {
         let origin = &live.root.origin;
         let budget = self.origin_read_budget();
@@ -4745,14 +4713,13 @@ impl CacheEngine {
                 hash,
                 source.path.as_str().to_owned(),
                 aligned,
-                outboard.clone(),
                 budget,
                 self.read_guard(live),
                 self.inner.metrics.clone(),
             )
             .await;
             match opened {
-                Ok(Some(cursor)) => match first_window_fault(&cursor, aligned.blob_size()) {
+                Ok(Some(cursor)) => match first_window_fault(&cursor, nodes) {
                     None => return SourceOpen::Opened(cursor),
                     Some(why) => {
                         tracing::warn!(

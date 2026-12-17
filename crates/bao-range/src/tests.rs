@@ -166,24 +166,18 @@ fn first_group_verifies_only_the_blob_bytes() {
         .map(|i| u8::try_from(i % 251).expect("fits"))
         .collect();
     let encoded = encode_outboard(data.as_slice(), BLOB_SIZE).expect("encode");
-    let root = *bao_tree::blake3::hash(&data).as_bytes();
+    let root = bao_tree::blake3::hash(&data);
     let outboard = Bytes::from(encoded.outboard);
+    let tree = BaoTree::new(BLOB_SIZE, IROH_BLOCK_SIZE);
+    let ob = |data: Bytes| PreOrderMemOutboard { root, tree, data };
     let from = |offset: u64| {
         data.get(usize::try_from(offset).expect("fits")..)
             .expect("in range")
     };
-    assert!(first_group_verifies(
-        root,
-        BLOB_SIZE,
-        outboard.clone(),
-        0,
-        &data
-    ));
+    assert!(first_group_verifies(ob(outboard.clone()), 0, &data));
     for start in [2 * CHUNK_GROUP_BYTES, 5 * CHUNK_GROUP_BYTES] {
         assert!(first_group_verifies(
-            root,
-            BLOB_SIZE,
-            outboard.clone(),
+            ob(outboard.clone()),
             start,
             from(start)
         ));
@@ -192,15 +186,51 @@ fn first_group_verifies_only_the_blob_bytes() {
     if let Some(byte) = stale.get_mut(7) {
         *byte ^= 1;
     }
-    assert!(!first_group_verifies(
-        root,
-        BLOB_SIZE,
-        outboard.clone(),
-        0,
-        &stale
-    ));
-    let short = outboard.slice(..outboard.len() - 1);
-    assert!(!first_group_verifies(root, BLOB_SIZE, short, 0, &data));
+    assert!(!first_group_verifies(ob(outboard.clone()), 0, &stale));
+    assert!(
+        !first_group_verifies(NoNodes(ob(outboard)), 0, &data),
+        "an outboard that lacks a node on the path fails"
+    );
+}
+
+/// An outboard that holds no node.
+struct NoNodes<O>(O);
+
+impl<O: bao_tree::io::sync::Outboard> bao_tree::io::sync::Outboard for NoNodes<O> {
+    fn root(&self) -> bao_tree::blake3::Hash {
+        self.0.root()
+    }
+
+    fn tree(&self) -> BaoTree {
+        self.0.tree()
+    }
+
+    fn load(
+        &self,
+        _node: bao_tree::TreeNode,
+    ) -> std::io::Result<Option<(bao_tree::blake3::Hash, bao_tree::blake3::Hash)>> {
+        Ok(None)
+    }
+}
+
+/// The first group of a window is one chunk group long, clamped to the blob
+/// end, and an empty window or a start at the blob end has none.
+#[test]
+fn first_group_ranges_cover_one_group() {
+    let group = |start: u64, end: u64| {
+        ChunkRanges::from(ChunkNum::full_chunks(start)..ChunkNum::chunks(end))
+    };
+    assert_eq!(
+        first_group_ranges(BLOB_SIZE, 0, BLOB_SIZE),
+        Some(group(0, CHUNK_GROUP_BYTES))
+    );
+    let last = BLOB_SIZE / CHUNK_GROUP_BYTES * CHUNK_GROUP_BYTES;
+    assert_eq!(
+        first_group_ranges(BLOB_SIZE, last, CHUNK_GROUP_BYTES),
+        Some(group(last, BLOB_SIZE))
+    );
+    assert_eq!(first_group_ranges(BLOB_SIZE, 0, 0), None);
+    assert_eq!(first_group_ranges(BLOB_SIZE, BLOB_SIZE, 10), None);
 }
 
 // The mirror case: a truncated 206 body is a typed error, not an opaque

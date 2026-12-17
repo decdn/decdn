@@ -1,8 +1,9 @@
 //! Windowed origin range pulls (#2065): the requested span of a source path is
 //! fetched in bounded windows of [`RANGE_PULL_WINDOW_BYTES`] against the
-//! outboard behind the blob's `.meta` header, which the engine caches per
-//! hash, so a range pull holds `O(window + outboard)` bytes whatever its
-//! length. Each origin read runs under a time budget (see
+//! outboard behind the blob's `.meta` header, read page by page as the encode
+//! needs its nodes (`OriginOutboard` in `origin_outboard`). So a range
+//! pull holds about two windows plus the pages it reads, whatever the length
+//! of the span or the blob. Each origin read runs under a time budget (see
 //! [`crate::CacheEngine::set_origin_read_budget`]).
 //!
 //! [`crate::CacheEngine::origin_range_wire`] (the own-origin serve-miss spine's
@@ -20,10 +21,10 @@ use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use bao_tree::ChunkRanges;
 use bao_tree::io::EncodeError;
 use bao_tree::io::fsm::encode_ranges_validated;
-use bao_tree::io::outboard::PreOrderMemOutboard;
-use bao_tree::{BaoTree, ChunkRanges};
+use bao_tree::io::outboard::PreOrderOutboard;
 use bytes::{Bytes, BytesMut};
 use futures_util::FutureExt;
 use iroh_blobs::Hash;
@@ -34,11 +35,11 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::error::{CacheError, CacheResult, OriginPullError};
 use crate::metrics::CacheMetrics;
 use crate::origin::{Origin, OriginKind, OriginRangeFetch, OriginRangeRequest};
-use crate::outboard_cache::OutboardCache;
+use crate::origin_outboard::{OriginOutboard, OutboardFault, SparseOutboard};
 use crate::retry::{Deadline, ReadFailure, ReadGuard};
 
-/// The time budget for one origin read of the range-pull path — an outboard
-/// fetch or one data window. A read of `len` bytes gets
+/// The time budget for one origin read of the range-pull path — one outboard
+/// page or one data window. A read of `len` bytes gets
 /// `head_start + len / min_bps`, so the budget scales with the read and never
 /// caps the blob size (see [`crate::CacheEngine::set_origin_read_budget`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,13 +60,13 @@ impl OriginReadBudget {
         ))
     }
 }
-use crate::range_pull::{AlignedRange, IROH_BLOCK_SIZE};
+use crate::range_pull::AlignedRange;
 
 /// Largest data span one [`Origin::read_range`] call of a source fetches. A multiple
 /// of the 16 KiB chunk group, and windows start on the group-aligned
 /// `fetch_start`, so no bao leaf straddles two windows. A range pull holds about
-/// two windows (the fetched span and its encoding) plus the outboard, whatever
-/// the requested length.
+/// two windows (the fetched span and its encoding) plus the outboard pages it
+/// reads, whatever the requested length.
 pub const RANGE_PULL_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 
 /// [`crate::CacheEngine::origin_range_wire`] draws that run at once. A caller
@@ -192,14 +193,13 @@ pub(crate) enum WindowFetch {
 }
 
 /// One origin source serving the data of `hash`, walking the windows of the
-/// span it was opened for, in order. The outboard is UNTRUSTED until a window
+/// span it was opened for, in order. The data is UNTRUSTED until a window
 /// verifies against the root `H`.
 pub(crate) struct OriginRangeCursor {
     origin: Arc<dyn Origin>,
     hash: Hash,
     /// The source path every window reads.
     key: String,
-    outboard: Bytes,
     /// Time budget for each window fetch; `None` is unbounded.
     budget: Option<OriginReadBudget>,
     /// The origin's breaker and the retry policy each window fetch runs
@@ -212,27 +212,25 @@ pub(crate) struct OriginRangeCursor {
 }
 
 impl OriginRangeCursor {
-    /// Open a cursor on the source `key` of `origin` for `aligned` against the
-    /// already-read `outboard`, and fetch the first window. `Ok(None)` when
-    /// the source is missing, so the caller can try the next source or root
-    /// before it commits to this one. Each window fetch runs under `budget`
-    /// and under `guard`, which retries a transient fault within the budget
-    /// ([`guarded_origin_read`]).
+    /// Open a cursor on the source `key` of `origin` for `aligned`, and fetch
+    /// the first window. `Ok(None)` when the source is missing, so the caller
+    /// can try the next source or root before it commits to this one. Each
+    /// window fetch runs under `budget` and under `guard`, which retries a
+    /// transient fault within the budget ([`guarded_origin_read`]).
     ///
-    /// Meters every fetched window as `pull_through_bytes`. The outboard read
-    /// is metered where it happens, in the engine's outboard fetch.
+    /// Meters every fetched window as `pull_through_bytes`. The outboard
+    /// pages are metered where they are read, in
+    /// [`crate::origin_outboard::OriginOutboard`].
     ///
     /// # Errors
     ///
     /// [`CacheError::OriginError`] for an origin transport fault or a window
     /// fetch past its budget.
-    #[allow(clippy::too_many_arguments)] // one per cursor part
     pub(crate) async fn open(
         origin: Arc<dyn Origin>,
         hash: Hash,
         key: String,
         aligned: &AlignedRange,
-        outboard: Bytes,
         budget: Option<OriginReadBudget>,
         guard: ReadGuard,
         metrics: Option<Arc<CacheMetrics>>,
@@ -241,7 +239,6 @@ impl OriginRangeCursor {
             origin,
             hash,
             key,
-            outboard,
             budget,
             guard,
             metrics,
@@ -257,11 +254,6 @@ impl OriginRangeCursor {
         }
     }
 
-    /// The untrusted pre-order outboard this cursor was opened with.
-    pub(crate) fn outboard(&self) -> Bytes {
-        self.outboard.clone()
-    }
-
     /// The kind of origin this cursor reads from.
     pub(crate) fn origin_kind(&self) -> OriginKind {
         self.origin.kind()
@@ -273,20 +265,16 @@ impl OriginRangeCursor {
     }
 
     /// Whether the first chunk group of the first window verifies against
-    /// `H` through the cursor's outboard, for a `blob_size`-byte blob. One
-    /// chunk-group verify, CPU only: a source whose first chunk group changed
-    /// since it was indexed fails here, so the caller tries the next source
-    /// before it commits. A change past the first chunk group passes here and
-    /// faults the draw.
-    pub(crate) fn first_window_verifies(&self, blob_size: u64) -> bool {
+    /// `H` through `outboard`, which holds the nodes on that group's path.
+    /// One chunk-group verify, CPU only: a source whose first chunk group
+    /// changed since it was indexed fails here, so the caller tries the next
+    /// source before it commits. A change past the first chunk group passes
+    /// here and faults the draw.
+    pub(crate) fn first_window_verifies(&self, outboard: &SparseOutboard) -> bool {
         match &self.pending {
-            Some(WindowFetch::Window(w)) => decdn_bao_range::first_group_verifies(
-                *self.hash.as_bytes(),
-                blob_size,
-                self.outboard.clone(),
-                w.start,
-                &w.data,
-            ),
+            Some(WindowFetch::Window(w)) => {
+                decdn_bao_range::first_group_verifies(outboard, w.start, &w.data)
+            }
             _ => false,
         }
     }
@@ -635,42 +623,26 @@ impl std::fmt::Debug for OriginRangeWire {
 impl OriginRangeWire {
     /// Start the encode of `aligned` over `cursor`, whose first window has the
     /// right length (the caller advances the origin chain past one that does
-    /// not). Checks the outboard length up front: a wrong length cannot verify,
-    /// so it is [`CacheError::VerifyFailed`] at once, before any wire. A
-    /// wrong-length outboard or a failed bao verification evicts the cursor's
-    /// outboard from `outboards`, so the next draw reads it from the origin
-    /// again instead of reusing a copy that may be the bad half.
+    /// not), and `outboard`, the same root's outboard, which the encode reads
+    /// page by page as it needs each node. An outboard page of the wrong
+    /// length is [`CacheError::VerifyFailed`], like a failed bao
+    /// verification. Either evicts the pages of `outboard` from the cache, so
+    /// the next draw reads them from the origin again instead of reusing a
+    /// copy that may be the bad half.
     pub(crate) fn spawn(
         cursor: OriginRangeCursor,
+        outboard: OriginOutboard,
         aligned: &AlignedRange,
         permit: OwnedSemaphorePermit,
-        outboards: OutboardCache,
-    ) -> CacheResult<Self> {
+    ) -> Self {
         let hash = cursor.hash;
         let kind = cursor.origin_kind();
-        let tree = BaoTree::new(aligned.blob_size(), IROH_BLOCK_SIZE);
-        let outboard = cursor.outboard();
-        if u64::try_from(outboard.len()).ok() != Some(tree.outboard_size()) {
-            tracing::warn!(
-                %hash,
-                ?kind,
-                expected = tree.outboard_size(),
-                got = outboard.len(),
-                "outboard length does not match the blob size; hard local-origin fault \
-                 (no degrade — committed to serving under H)",
-            );
-            outboards.evict_if_same(hash, &outboard);
-            return Err(CacheError::VerifyFailed { expected: hash });
-        }
         // `open_range_cursor` never hands out a cursor whose first window has
         // the wrong length: it advances the origin chain instead.
         debug_assert!(!cursor.first_is_wrong_length());
-        // A verify fault does not say whether the outboard or the data was bad,
-        // so the encode task evicts the outboard copy it used.
-        let used_outboard = outboard.clone();
-        let ob = PreOrderMemOutboard {
-            root: bao_tree::blake3::Hash::from(*hash.as_bytes()),
-            tree,
+        let ob = PreOrderOutboard {
+            root: outboard.root_hash(),
+            tree: outboard.tree(),
             data: outboard,
         };
         let ranges: ChunkRanges = aligned.chunk_ranges().clone();
@@ -713,6 +685,20 @@ impl OriginRangeWire {
                     Ok(())
                 }
             };
+            // An outboard page read that failed parks its typed cause, as the
+            // data reader does for a window.
+            if let Some(fault) = ob.data.take_fault() {
+                tracing::warn!(
+                    %hash,
+                    ?kind,
+                    error = %fault,
+                    "own origin outboard read failed mid-stream",
+                );
+                if matches!(fault, OutboardFault::WrongLength { .. }) {
+                    ob.data.evict();
+                }
+                park_fault(&guard.slot, fault.into_cache_error(hash));
+            }
             match result {
                 Ok(()) => {}
                 Err(EncodeError::ParentHashMismatch(_) | EncodeError::LeafHashMismatch(_)) => {
@@ -722,7 +708,9 @@ impl OriginRangeWire {
                         "own origin served a range that failed bao verification against H; \
                          hard local-origin fault (no degrade — committed to serving under H)",
                     );
-                    outboards.evict_if_same(hash, &used_outboard);
+                    // A verify fault does not say whether the outboard or the
+                    // data was bad, so the pages this draw used go.
+                    ob.data.evict();
                     park_fault(&guard.slot, CacheError::VerifyFailed { expected: hash });
                 }
                 // A reader-side io error has already parked its typed cause, and
@@ -746,13 +734,13 @@ impl OriginRangeWire {
             guard.disarm();
             drop(writer);
         });
-        Ok(Self {
+        Self {
             rx,
             fault,
             ended: false,
             on_fault: None,
             _task: AbortOnDropHandle::new(task),
-        })
+        }
     }
 
     /// Run `hook` once with the terminal fault the encode stopped on, just
