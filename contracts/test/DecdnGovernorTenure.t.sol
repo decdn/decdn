@@ -119,23 +119,66 @@ contract DecdnGovernorTenureTest is OperatorRegistryFixture {
         _warpEpochs(3);
         uint256 t = block.timestamp - 1;
         assertGt(gov.getVotes(fresh, t), 0, "setup: the new runs have weight");
-        assertEq(gov.getVotes(op, t), gov.getVotes(fresh, t), "the earlier run counts");
+        assertEq(gov.getVotes(op, t), gov.getVotes(fresh, t), "the earlier run adds nothing");
+    }
+
+    /// @notice The ramp is as long as `ageRampMonths` at the snapshot.
+    function test_rampLengthFollowsAgeRampMonths() public {
+        address op = _onboard("op", 1000, DEPOSIT);
+        _warpEpochs(13);
+        uint256 elapsed = block.timestamp - uint256(registry.participatingSince(op)) * EPOCH;
+        uint208[4] memory months = [uint208(1), 3, 12, 24];
+        for (uint256 i = 0; i < months.length; ++i) {
+            gov.pushAgeRampMonthsForTest(months[i]);
+            uint256 horizon = uint256(months[i]) * 30 days;
+            uint256 counted = elapsed < horizon ? elapsed : horizon;
+            assertEq(gov.getVotes(op, block.timestamp), 1000 * BITS_PER_MBIT * counted / horizon);
+        }
+    }
+
+    /// @notice Capacity the operator changes after a snapshot leaves its
+    ///         weight at that snapshot unchanged.
+    function test_laterDeclarationsKeepThePastWeight() public {
+        address op = _onboard("op", 1000, DEPOSIT);
+        _warpEpochs(10);
+        uint256 snapshot = block.timestamp;
+        uint256 votes = gov.getVotes(op, snapshot);
+        assertGt(votes, 0, "setup: the operator has weight");
+
+        _declare(op, 100);
+        _warpEpochs(2);
+        assertEq(gov.getVotes(op, snapshot), votes, "a later cut");
+
+        _declare(op, 3000);
+        _warpEpochs(2);
+        assertEq(gov.getVotes(op, snapshot), votes, "a later raise");
+    }
+
+    /// @notice A cut that takes effect in the snapshot's own epoch ends the
+    ///         ramp of the dropped capacity at the start of that epoch.
+    function test_cutInTheSnapshotEpochStopsTheRamp() public {
+        address op = _onboard("op", 1000, DEPOSIT);
+        _warpEpochs(28);
+        _declare(op, 100);
+        vm.warp((uint256(_ep()) + 1) * EPOCH + 3 days);
+        uint256 expected = (1000 * BITS_PER_MBIT * 177 days + 100 * BITS_PER_MBIT * 3 days) / 180 days;
+        assertEq(gov.getVotes(op, block.timestamp), expected);
     }
 
     /// @notice The gas of one weight read at the launch ramp, with a
     ///         declaration in every epoch of the window.
     function test_gas_getVotes_6MonthRamp() public {
-        _gasGetVotes(28);
+        _gasGetVotes(28, "getVotes_6months");
     }
 
     /// @notice The gas of one weight read at the longest ramp, 24 months, with
     ///         a declaration in every epoch of the window.
     function test_gas_getVotes_24MonthRamp() public {
         gov.pushAgeRampMonthsForTest(24);
-        _gasGetVotes(105);
+        _gasGetVotes(105, "getVotes_24months");
     }
 
-    function _gasGetVotes(uint256 epochs) internal {
+    function _gasGetVotes(uint256 epochs, string memory label) internal {
         address op = _onboard("busy", 1000, 900_000e18);
         for (uint256 i = 0; i < epochs; ++i) {
             _warpEpochs(1);
@@ -143,7 +186,7 @@ contract DecdnGovernorTenureTest is OperatorRegistryFixture {
         }
         _warpEpochs(1);
         uint256 votes = gov.getVotes(op, block.timestamp - 1);
-        vm.snapshotGasLastCall("DecdnGovernor", string.concat("getVotes_", vm.toString(epochs), "epochs"));
+        vm.snapshotGasLastCall("DecdnGovernor", label);
         assertGe(votes, 1000 * BITS_PER_MBIT, "full ramp");
     }
 }

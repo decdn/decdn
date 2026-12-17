@@ -176,8 +176,8 @@ pub enum NodeCommand {
     ///
     /// `--key eth` moves the registration, node id, deposit and declared
     /// capacity to a new address in one `migrate` transaction. The new
-    /// keystore signs its acceptance. The node id stays; tenure, and with it
-    /// the governance age-ramp, restarts at the current epoch.
+    /// keystore signs its acceptance. The node id stays. Tenure restarts at
+    /// the current epoch, and governance weight builds up from the next one.
     ///
     /// Neither path restarts the daemon: the iroh key is not hot-reloadable,
     /// so drain (`decdn node drain`), stop, rotate, restart stays the

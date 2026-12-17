@@ -45,8 +45,8 @@ contract TestableDecdnGovernor is DecdnGovernor {
 /// @notice Exercises the ADR 036 `_getVotes` formula in isolation using a mock
 ///         `OperatorRegistry` so the vote-weight math is decoupled from real
 ///         registry state. Tests cover: declared-capacity weight in bit/s, the
-///         per-operator share cap, the tenure ramp from `participatingSince`,
-///         and quorum / threshold derivation from the network capacity sum.
+///         per-operator share cap, the ramp of each unit of capacity over the
+///         time the operator paid for it, and quorum / threshold derivation from the network capacity sum.
 contract DecdnGovernorTest is Test {
     MockOperatorRegistry internal registry;
     TimelockController internal timelock;
@@ -87,9 +87,10 @@ contract DecdnGovernorTest is Test {
     }
 
     // `HALF_RAMP_SINCE` starts a run exactly 90 days before `BASE`, which sits
-    // half way up the 180-day ramp. Capacity is read at the last fully-elapsed
-    // epoch (`tp / EPOCH - 1`): a change in the in-progress epoch (`tp / EPOCH`)
-    // is not counted.
+    // half way up the 180-day ramp. The counted capacity is read at
+    // the last fully-elapsed epoch (`tp / EPOCH - 1`). The ramp also reads the
+    // in-progress epoch (`tp / EPOCH`) up to `tp`, at most at the counted
+    // capacity.
     uint256 internal constant BASE = 720 days;
     uint256 internal immutable tp = BASE + 1;
 
@@ -370,11 +371,11 @@ contract DecdnGovernorTest is Test {
         assertEq(t.getVotes(operator, historicalTp), historicalWeight);
     }
 
-    /// @notice A capacity change landing in the in-progress epoch
-    ///         (`tp / EPOCH`) after a proposal snapshot does not change the
-    ///         weight or quorum read at that snapshot. The read ends at the
-    ///         last fully-elapsed epoch and the registry writes capacity from
-    ///         the next epoch on, so the snapshot read is immutable.
+    /// @notice Capacity above the counted capacity in the in-progress epoch
+    ///         (`tp / EPOCH`) changes neither the weight nor the quorum at
+    ///         `tp`. The counted capacity and the total come from the last
+    ///         fully-elapsed epoch, and the ramp counts at most the counted
+    ///         capacity in each epoch.
     function test_getVotes_immuneToCurrentEpochCapacity() public {
         vm.warp(BASE + 2);
         registry.setParticipatingSince(operator, FULL_RAMP_SINCE);

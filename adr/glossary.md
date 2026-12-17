@@ -53,7 +53,7 @@ Terms used across multiple ADRs. Each entry links to the section that defines it
 | **Origin** | A registered node that a vetted publisher seats, with no deposit ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins)). |
 | **BetaToken** | The closed beta's TOKEN, with restricted transfers ([ADR 042 § Beta TOKEN](042-participation-and-capacity-burn.md#beta-token)). |
 | **Fee recipient** | The address that `FeeRouter` pays every deposit to ([ADR 026 § Fee split](026-tokenomics.md#fee-split)). |
-| **Capacity voting weight** | Vote weight from the capacity an operator burns for, capped and ramped by tenure ([ADR 036 § Formula](036-capacity-voting-weight.md#formula)). |
+| **Capacity voting weight** | Vote weight from the capacity an operator burns for, capped by a share of the network, with each unit ramped over the time the operator paid for it ([ADR 036 § Formula](036-capacity-voting-weight.md#formula)). |
 | **`poke`** | The permissionless call that settles operators' charges through the current epoch ([ADR 042 § The capacity total](042-participation-and-capacity-burn.md#the-capacity-total)). |
 | **Epoch** | The 1-week unit of the capacity burn and the capacity history ([ADR 042 § Epochs](042-participation-and-capacity-burn.md#epochs)). |
 | **FeeRouter** | The governance-chain contract that pays each deposit to the fee recipient ([ADR 016 § Contract: FeeRouter](016-contract-interactions.md#contract-feerouter)). |

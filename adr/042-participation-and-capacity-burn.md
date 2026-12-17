@@ -89,7 +89,7 @@ The current epoch is always paid at the values it began with. Every change to th
 - `scaleK` appends the current epoch at the old `k` first, so the new `k` applies from the next epoch ([§ k](#k)).
 - `setMinDeclaredMbps` reaches only operators that join after it ([§ The floor](#the-floor)).
 
-`declaredMbpsAtEpoch(op, e)` reads a per-operator history of `d`, keyed by the epoch each value takes effect. It returns the value for `e`. It returns 0 before the operator's first run, and 0 for a migration target in the epoch of the move ([§ Migrate](#migrate)). It says nothing about participation. `DecdnGovernor` reads it as the operator's vote weight, and checks participation separately ([ADR 036 § Formula](036-capacity-voting-weight.md#formula)).
+`declaredMbpsAtEpoch(op, e)` reads a per-operator history of `d`, keyed by the epoch each value takes effect. It returns the value for `e`. It returns 0 before the operator's first run, and 0 for a migration target in the epoch of the move ([§ Migrate](#migrate)). It says nothing about participation. `DecdnGovernor` reads it for the capacity that counts and for each epoch of the ramp, and checks participation separately ([ADR 036 § Formula](036-capacity-voting-weight.md#formula)).
 
 ### The capacity total
 
@@ -237,4 +237,4 @@ Governance cannot move a contract bound.
 - **[ADR 019: Node Onboarding](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow):** An operator declares capacity, funds its deposit and registers. An origin registers with no deposit.
 - **[ADR 022: Content Discovery](022-content-discovery.md#adr-022--content-discovery-at-scale):** DHT admission follows participation per epoch.
 - **[ADR 026: Tokenomics](026-tokenomics.md#adr-026-tokenomics):** TOKEN's one protocol use is the burn.
-- **[ADR 036: Capacity Voting Weight](036-capacity-voting-weight.md#adr-036-capacity-voting-weight):** Weight only while participating, the weight from `declaredMbpsAtEpoch`, the total from `totalDeclaredMbpsAtEpoch`, and tenure from `participatingSince`.
+- **[ADR 036: Capacity Voting Weight](036-capacity-voting-weight.md#adr-036-capacity-voting-weight):** Weight only while participating, the weight from `declaredMbpsAtEpoch`, the total from `totalDeclaredMbpsAtEpoch`, and the start of the run from `participatingSince`. Each unit of capacity ramps over the time the operator paid for it.

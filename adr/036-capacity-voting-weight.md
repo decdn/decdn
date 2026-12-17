@@ -53,7 +53,7 @@ The formula has no byte counter and no `FeeRouter` input.
 
 `own` and `total` use the last fully elapsed epoch. The ramp reads the epochs up to and including the epoch of `t`. `OperatorRegistry` writes every capacity change for the next epoch, so the capacity of an epoch is final when the epoch begins. Two voters that cast at different times see the same weight, the same quorum and the same threshold. The participation check and the start of the run are the one exception: they read the live run, so the weight can only fall, and only when the operator's run of participation ends ([§ Behaviors that follow from the formula](#behaviors-that-follow-from-the-formula)). No action raises a counted weight after the snapshot.
 
-One effect follows, bounded by one epoch (1 week). A declaration, a join or a leave in the current epoch takes effect in the next epoch. It counts for `own` and for quorum when that next epoch has elapsed.
+One effect follows, bounded by two epochs (2 weeks). A declaration or a join in the current epoch takes effect in the next epoch. It counts for `own` and for quorum when that next epoch has elapsed. A leave sets the operator's weight to 0 at once. It lowers the quorum when the next epoch has elapsed.
 
 ### Behaviors that follow from the formula
 
@@ -66,9 +66,9 @@ One effect follows, bounded by one epoch (1 week). A declaration, a join or a le
   - *Start.* A run starts in the epoch after a join: `registerNode` with a deposit that covers one epoch, a `fund` that a registered operator with no run sends to its own deposit, or `rejoin()` ([ADR 042 § Participation](042-participation-and-capacity-burn.md#participation)). `participatingSince(op)` returns its first epoch. The ramp starts no earlier than the first second of that epoch, `participatingSince(op) × epochLength`.
   - *Top-up.* A `fund` during a run changes nothing about tenure.
   - *End.* A lapse or `deregisterNode` ends the run. `participatingSince` then returns 0, and the weight is 0. A lapse is sticky: the next run starts only after the operator's own `fund` or `rejoin()`, and its ramp starts again from zero ([ADR 042 § Lapse](042-participation-and-capacity-burn.md#lapse)).
-  - *Migration.* `migrate` carries the run to the new address, but tenure restarts in the current epoch. The new address holds no capacity in that epoch, so its ramp gains weight from the next one ([ADR 042 § Migrate](042-participation-and-capacity-burn.md#migrate)).
+  - *Migration.* `migrate` carries the run to the new address, but tenure restarts in the current epoch. The new address holds no capacity in that epoch, so its ramp counts from the next one ([ADR 042 § Migrate](042-participation-and-capacity-burn.md#migrate)).
   - *Effect on past snapshots.* The Governor reads the live `participatingSince` and `isParticipating`, not a checkpoint. When a run ends, the weight is 0 at every earlier snapshot. A new run gives weight 0 for every timepoint before its start. The weight can only fall after the snapshot, and only when the operator's run ends.
-  - *Why tenure needs continuous participation.* Each epoch of a run burns TOKEN. To age an address over the whole ramp, an operator pays the burn every epoch of the ramp for the full capacity it wants to count. An address aged at the floor has a full ramp for the floor only.
+  - *Why tenure needs continuous participation.* Each epoch of a run burns TOKEN. To age capacity over the whole ramp, an operator pays the burn for all of it in every epoch of the ramp. An address aged at the floor has a full ramp for the floor only.
 - **The share cap is computed against the capacity total at the same epoch.** The cap applies before `age_ramp`: it bounds the capacity that each epoch counts.
 - **`quorum(t)` and `proposalThreshold(t)` read `total`.** Quorum is 4% of `total` in votes for and abstain. A sensitive proposal needs votes for of 20% of `total`. The proposal threshold is 0.1% of `total`. The sum of all vote weights is at most `total`, so the quorum is never easier than a quorum against the true sum. The two are equal when no operator is above the cap and every operator paid for at least its present capacity through the last `age_ramp_months`.
 
@@ -88,10 +88,14 @@ A cut to `voteCapBps` is a sensitive proposal, because a lower cap lowers every 
 
 ### Buying weight
 
-Weight costs burned TOKEN. An attacker that wants weight `W` declares capacity `W`, keeps it for the whole ramp, and burns `d × k × supply` every epoch. Four limits bound how fast the attacker gains influence:
+Weight costs burned TOKEN. The cheapest declaration for weight `W` is capacity `W`, kept for the whole ramp, with a burn of `d × k × supply` every epoch.
+
+An attacker can also trade capacity for time. Capacity `C`, up to the share cap, that a new operator holds for a fraction `f` of the ramp has weight `C × f`. The attacker can therefore declare more than `W` and vote before the ramp ends. The total burn is about the same, and the attacker pays it in less time. New capacity alone still needs time, because its weight is at most `f × total`. It cannot reach the sensitive quorum of 20% of `total` before 20% of the ramp has elapsed. With the default of 6 months, that is 36 days. It cannot reach the ordinary quorum of 4% before 4% of the ramp has elapsed.
+
+Four limits bound how fast the attacker gains influence:
 
 1. **Share cap (`voteCapBps`).** No operator counts more than `voteCapBps` of (others + own). The cap is sized from the other operators' capacity, so an operator's own declaration never raises its own cap. The cap launches at 10% and is decrease-only within `[1%, 10%]`. Lowering it toward 1% is the first tightening lever.
-2. **`age_ramp`.** New capacity votes at a fraction of its size for the first `age_ramp_months` months, on a new identity and on an old one. With the default of 6 months, day-1 weight is about 0.5% of full weight and week-1 weight is about 3%.
+2. **`age_ramp`.** New capacity votes at a fraction of its size for the first `age_ramp_months` months, on a new identity and on an old one. With the default of 6 months, new capacity has no weight in its first epoch. It has about 4% of its full weight when that epoch has elapsed.
 3. **Continuous burn.** The ramp counts only capacity that the operator paid for during continuous participation. Aging addresses in advance costs the burn of the full capacity, for every address and every epoch.
 4. **Splitting costs the same burn.** Above the floor, an operator that splits into several identities burns the same total. The share cap applies to each identity, so splitting lets one party hold more than one cap. Each identity has its own `age_ramp` and pays its own floor.
 
@@ -108,7 +112,7 @@ A share cap that cuts a voter's weight below its capacity lowers both bounds. Ea
 
 ### Instant governance via join-then-declare
 
-Defended by `age_ramp`. A fresh operator whose run starts at `t=0` and that declares a large capacity votes at `(t / (age_ramp_months × seconds_per_month))` of full weight for the first `age_ramp_months` months. Capacity that an operator declares later takes effect from the next epoch and ramps from that epoch, so an old run gives it no head start.
+Defended by `age_ramp`. A fresh operator whose run starts at `t=0` and that declares a large capacity votes at `(t / (age_ramp_months × seconds_per_month))` of full weight for the first `age_ramp_months` months. The weight is 0 until the first epoch of the run has elapsed. Capacity that an operator declares later takes effect from the next epoch and ramps from that epoch, so an old run gives it no head start.
 
 ### Concentration
 
@@ -126,14 +130,14 @@ The share cap (`voteCapBps`, launch 10%) is the concentration defense. The cap l
 
 - **Weight comes from a fact the chain checks.** The registry records capacity and participation, so no off-chain claim enters a vote.
 - **The sweep path moves only USDC.** `FeeRouter` and `CctpSweepReceiver` move USDC to the fee recipient and carry no weight data.
-- **Weight is stable.** A raise changes weight gradually, from the epoch after the declaration. A traffic week changes nothing. Governance proposers can rely on a slow-moving voting set.
+- **Weight is stable.** A raise changes weight gradually. The first change comes when the epoch after the declaration has elapsed. A traffic week changes nothing. Governance proposers can rely on a slow-moving voting set.
 - **Small contract surface.** One aggregate, one `poke`, and one weight read.
 
 ### Negative
 
 - **Capacity is not delivery.** An operator that declares much and serves little holds weight, and that weight costs it the burn.
 - **A lapsed operator stays in `total` until poked.** The error only raises quorum. Anyone can fix it with `poke`.
-- **A vote costs more gas with a longer ramp.** The Governor reads the capacity of each epoch in the ramp window, at most 104 epochs at the 24-month bound. Only an operator's own declarations add to its capacity history, so no other party can raise the cost of its vote.
+- **A vote costs more gas with a longer ramp.** The Governor reads the capacity of each epoch in the ramp window, at most 104 epochs at the 24-month bound. Only the operator's own joins, declarations and migrations add to its capacity history, so no other party can raise the cost of its vote.
 - **No on-chain aggregate vote-weight getter.** `total` is the capacity sum. The sum of capped and ramped weights has no contract read. Indexers compute it from the registry.
 - **A registry replacement resets weight.** `epochLength` is constructor-immutable per [ADR 016 § No proxy deployment patterns](016-contract-interactions.md#no-proxy-deployment-patterns), so a replacement `OperatorRegistry` starts with empty capacity history. The Governor names its registry as an immutable.
 

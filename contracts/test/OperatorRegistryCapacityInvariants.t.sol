@@ -6,10 +6,10 @@ import { console2 } from "forge-std/console2.sol";
 import { TimelockController } from "@openzeppelin/contracts/governance/TimelockController.sol";
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 
-import { DecdnGovernor } from "../src/DecdnGovernor.sol";
-
 import { OperatorRegistry } from "../src/OperatorRegistry.sol";
 import { Token } from "../src/Token.sol";
+
+import { TestableDecdnGovernor } from "./DecdnGovernor.t.sol";
 
 /// @notice Drives one `OperatorRegistry` through random sequences of
 ///         self-funds, third-party funds, withdrawals, declarations, rejoins,
@@ -403,7 +403,7 @@ contract OperatorRegistryCapacityInvariantTest is Test {
     Token internal token;
     OperatorRegistry internal registry;
     RegistryCapacityHandler internal handler;
-    DecdnGovernor internal governor;
+    TestableDecdnGovernor internal governor;
     address internal admin = address(0xA11CE);
 
     function setUp() public {
@@ -411,7 +411,9 @@ contract OperatorRegistryCapacityInvariantTest is Test {
         token = new Token(admin);
         registry = new OperatorRegistry(token, admin, K, TERMS_HASH);
         address[] memory none = new address[](0);
-        governor = new DecdnGovernor(registry, new TimelockController(0, none, none, address(this)));
+        governor = new TestableDecdnGovernor(registry, new TimelockController(0, none, none, address(this)));
+        // The shortest ramp, so that a campaign runs past its window.
+        governor.pushAgeRampMonthsForTest(1);
 
         uint256[] memory pks = new uint256[](3);
         for (uint256 i = 0; i < pks.length; i++) {

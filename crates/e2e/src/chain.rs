@@ -788,8 +788,8 @@ impl ChainFixture {
             .context("read addressToNodeId")
     }
 
-    /// First epoch of `operator`'s current run, or 0 while none runs: the
-    /// Governor tenure-ramp anchor. An iroh-key rotation keeps it; an
+    /// First epoch of `operator`'s current run, or 0 while none runs. The
+    /// Governor's vote ramp starts no earlier. An iroh-key rotation keeps it; an
     /// Ethereum-key migration restarts it at the migration epoch.
     pub async fn participating_since(&self, operator: Address) -> anyhow::Result<u64> {
         OperatorRegistry::new(self.addrs.operator_registry, &self.admin)

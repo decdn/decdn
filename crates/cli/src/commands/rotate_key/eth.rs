@@ -17,7 +17,8 @@
 //! - The node id stays, so the node key on disk keeps serving under the same
 //!   wire identity. Only the daemon's Ethereum keystore changes.
 //! - A run in progress carries over, but tenure restarts at the current
-//!   epoch, so the governance age-ramp rebuilds from there.
+//!   epoch, and the new address's governance weight builds up from the next
+//!   one.
 //! - The old address is marked migrated and can never register again.
 //! - Each origin seat moves at a prune. After the migration the command reads
 //!   every `OriginAssignment` namespace that still seats the old address and
@@ -720,8 +721,8 @@ pub(crate) fn write_disclosure(
     }
     writeln!(
         w,
-        "Tenure restarts at the current epoch: the new address's governance age-ramp rebuilds \
-         from there. {:#x} can never register again.",
+        "Tenure restarts at the current epoch, and the new address's governance weight builds up \
+         from the next one. {:#x} can never register again.",
         p.old_operator,
     )?;
     match assignment {
