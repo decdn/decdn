@@ -1,10 +1,10 @@
 name: SDK contract
 
 # The TypeScript and Python SDK contract suites against real gateways, on pull
-# requests only. Each job runs its SDK's code (decdn/sdk-typescript at the
+# requests only. The job runs each SDK's code (decdn/sdk-typescript at the
 # commit `.github/sdk-typescript.sha` pins, decdn/sdk-python at the commit
 # `.github/sdk-python.sha` pins), so it never runs in the default branch's
-# context: a pull request's caches cannot reach the ones `main` restores. The
+# context: a pull request's caches cannot reach the ones `main` restores. A
 # pin moves only in a pull request, so a push or schedule run would test
 # nothing new. Its own workflow, not a `ci.yml` job, because `ci.yml` also
 # runs on push and dispatch; so it is not part of `CI success`, and it blocks
@@ -38,23 +38,33 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  # The TypeScript SDK's contract suite against a real `decdn gateway`, public
-  # and loopback (`crates/e2e/tests/gateway_sdk.rs`), so a drift between the
-  # SDK's fake gateway and the binary fails here. The SDK is
-  # decdn/sdk-typescript at the commit `.github/sdk-typescript.sha` pins: new
-  # SDK code runs here only once a decdn PR moves the pin, and an SDK commit
-  # never turns decdn's `main` red on its own. The Python SDK runs in its own
-  # job below, at its own pin. A gateway change the SDK can observe lands its
-  # sdk-typescript PR first, then moves the pin in the same decdn PR. The test
-  # fails, never skips, without `node`, the checkout or `node_modules`, on a
-  # skipped or todo test, and when the suite did not reach this gateway.
+  # Both SDKs' contract suites against a real `decdn gateway`, public and
+  # loopback (`crates/e2e/tests/gateway_sdk.rs` and `gateway_sdk_python.rs`), so
+  # a drift between an SDK's fake gateway and the binary fails here. Each SDK is
+  # at the commit its pin names (`.github/sdk-typescript.sha`,
+  # `.github/sdk-python.sha`): new SDK code runs here only once a decdn PR moves
+  # the pin, and an SDK commit never turns decdn's `main` red on its own. A
+  # gateway change an SDK can observe lands its SDK PR first, then moves that
+  # pin in the same decdn PR. A test fails, never skips, without its SDK's
+  # toolchain (`node` or `uv`), checkout or installed dependencies, on a skipped
+  # or todo test, and when the suite did not reach this gateway.
   #
-  # ~10m observed; 30m clears a cold build plus two runs at the 600s heavy
-  # tier, `--test-threads 2`.
+  # One job, because the two suites need the same contracts, binaries and cache.
+  # The contracts, the binaries and both test targets are built before either SDK
+  # is checked out. Each suite has its own step, so a failure names its SDK and
+  # does not hide the other's result. The suites are not isolated from each
+  # other: the TypeScript SDK's code runs first on the same machine, so the
+  # Python result trusts it. The job has a read-only token, uses no other secret
+  # and saves no cache.
+  #
+  # About 4m with a warm cache. 40m clears a build with no cache (some 12m) plus
+  # both suites at the 600s heavy tier, one after the other (`--test-threads 2`
+  # runs a suite's two modes side by side), so a hung test names its stage before
+  # the job is killed.
   anvil-e2e-sdk:
     name: anvil e2e (sdk contract)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C debuginfo=line-tables-only -C split-debuginfo=unpacked"
     steps:
@@ -73,13 +83,13 @@ jobs:
         with:
           make-default: false
       # foundry-toolchain directly, not ./.github/actions/foundry-setup: that
-      # action saves the shared solc cache, and the SDK's code runs here.
+      # action saves the shared solc cache, and the SDKs' code runs here.
       - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         with:
           version: v1.10.1
           cache: false
       # The journeys' cache (same RUSTFLAGS and targets), restored and never
-      # saved: the SDK's code runs in this job, so it writes no cache.
+      # saved: the SDKs' code runs in this job, so it writes no cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: anvil-e2e-journeys
@@ -88,14 +98,25 @@ jobs:
         with:
           fallback: none
           tool: cargo-nextest@0.9.152
+      - name: Build contracts once (hoisted from the fixtures)
+        working-directory: contracts
+        run: forge build
+      - name: Build daemon + CLI for the fixtures
+        run: cargo build -p decdn-node -p decdn-cli
+      - name: Build the contract runs
+        id: build
+        run: >
+          cargo nextest run -p decdn-e2e --features anvil-e2e,sdk-e2e
+          --test gateway_sdk --test gateway_sdk_python --no-run
+
       - name: Read the pinned TypeScript SDK commit
-        id: sdk
+        id: sdk-typescript
         run: echo "sha=$(tr -d '[:space:]' < .github/sdk-typescript.sha)" >> "$GITHUB_OUTPUT"
       - name: Check out the TypeScript SDK
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: decdn/sdk-typescript
-          ref: ${{ steps.sdk.outputs.sha }}
+          ref: ${{ steps.sdk-typescript.outputs.sha }}
           path: sdk-typescript
           persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -104,92 +125,48 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-      - name: Install the SDK's dependencies
+      - name: Install the TypeScript SDK's dependencies
         # No install scripts: the contract run needs none.
         run: pnpm -C sdk-typescript install --frozen-lockfile --ignore-scripts
-      - name: Build contracts once (hoisted from the fixtures)
-        working-directory: contracts
-        run: forge build
-      - name: Build daemon + CLI for the fixtures
-        run: cargo build -p decdn-node -p decdn-cli
-      - name: Run the SDK contract suite against real gateways
+      - name: Run the TypeScript SDK contract suite against real gateways
         env:
           DECDN_SDK_DIR: ${{ github.workspace }}/sdk-typescript
         run: >
           cargo nextest run -p decdn-e2e --features anvil-e2e,sdk-e2e
           --test gateway_sdk --test-threads 2 --no-tests=fail
 
-  # The Python SDK's contract suite against a real `decdn gateway`, public and
-  # loopback (`crates/e2e/tests/gateway_sdk_python.rs`). The SDK is
-  # decdn/sdk-python at the commit `.github/sdk-python.sha` pins, with the same
-  # pin rules as the TypeScript job. The test fails, never skips, without `uv`,
-  # the checkout or its `.venv`, on a skipped or todo test, and when the suite
-  # did not reach this gateway.
-  #
-  # Same budget as the TypeScript job (30m for a cold build), copied from it;
-  # replace with the observed time after the first run.
-  anvil-e2e-sdk-python:
-    name: anvil e2e (sdk contract, python)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C debuginfo=line-tables-only -C split-debuginfo=unpacked"
-    steps:
-      # submodules: recursive — the in-test `forge build` needs the forge-std +
-      # openzeppelin-contracts submodules under contracts/lib/.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: recursive
-          persist-credentials: false
-      - uses: ./.github/actions/free-disk-space
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: 1.100.1
-      - name: Install mold linker
-        uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
-        with:
-          make-default: false
-      # foundry-toolchain directly, not ./.github/actions/foundry-setup: that
-      # action saves the shared solc cache, and the SDK's code runs here.
-      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
-        with:
-          version: v1.10.1
-          cache: false
-      # The journeys' cache (same RUSTFLAGS and targets), restored and never
-      # saved: the SDK's code runs in this job, so it writes no cache.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: anvil-e2e-journeys
-          save-if: false
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
-        with:
-          fallback: none
-          tool: cargo-nextest@0.9.152
+      # The Python steps run even when a TypeScript step failed. A step's default
+      # condition is that every earlier step passed; each `if` here asks instead
+      # that the run is not cancelled and that the step it needs passed. A new
+      # Python step needs such an `if` too.
       - name: Read the pinned Python SDK commit
-        id: sdk
+        id: sdk-python
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: echo "sha=$(tr -d '[:space:]' < .github/sdk-python.sha)" >> "$GITHUB_OUTPUT"
       - name: Check out the Python SDK
+        id: checkout-python
+        if: ${{ !cancelled() && steps.sdk-python.outcome == 'success' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: decdn/sdk-python
-          ref: ${{ steps.sdk.outputs.sha }}
+          ref: ${{ steps.sdk-python.outputs.sha }}
           path: sdk-python
           persist-credentials: false
       # No setup-python step: `uv sync` installs the interpreter the SDK's
-      # `.python-version` names (3.11). No uv cache: the job runs third-party
-      # code, so it saves none.
+      # `.python-version` names. No uv cache: the SDKs' code runs in this job, so
+      # it writes no cache.
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        id: setup-uv
+        if: ${{ !cancelled() && steps.checkout-python.outcome == 'success' }}
         with:
           enable-cache: false
-      - name: Install the SDK's dependencies
+      - name: Install the Python SDK's dependencies
+        id: sync-python
+        if: ${{ !cancelled() && steps.setup-uv.outcome == 'success' }}
         working-directory: sdk-python
         run: uv sync --frozen
-      - name: Build contracts once (hoisted from the fixtures)
-        working-directory: contracts
-        run: forge build
-      - name: Build daemon + CLI for the fixtures
-        run: cargo build -p decdn-node -p decdn-cli
-      - name: Run the SDK contract suite against real gateways
+      - name: Run the Python SDK contract suite against real gateways
+        if: ${{ !cancelled() && steps.sync-python.outcome == 'success' }}
         env:
           DECDN_SDK_PYTHON_DIR: ${{ github.workspace }}/sdk-python
         run: >
