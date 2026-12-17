@@ -899,7 +899,11 @@ async fn empty_static_sources_are_a_clear_error() -> anyhow::Result<()> {
 
 /// A downloader built with no setting at all discovers its holders and
 /// fetches.
-#[tokio::test(start_paused = true)]
+///
+/// It runs on the real clock. Its file store answers on a runtime of its own,
+/// so a paused clock would jump past the lane watchdog's window whenever this
+/// runtime waits on a write, and trip a lane that is only waiting on the store.
+#[tokio::test]
 async fn a_downloader_with_no_holder_discovers_them() -> anyhow::Result<()> {
     let blob = payload(1_500_000);
     let ledger = Arc::new(PoolLedger::new(Cumulative::default()));

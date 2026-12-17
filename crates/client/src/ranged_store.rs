@@ -51,6 +51,7 @@ use iroh_blobs::api::Store;
 use iroh_blobs::api::blobs::{BlobStatus, ExportMode, ExportOptions};
 use iroh_blobs::store::fs::FsStore;
 use iroh_blobs::store::fs::options::Options;
+use tokio_util::task::TaskTracker;
 
 use crate::sink::{StashedFault, decode_failure};
 use crate::source::IngestEnd;
@@ -82,6 +83,17 @@ fn export_backend(e: impl std::error::Error + Send + Sync + 'static) -> RangedSt
 /// Verified items in flight between the decode loop and the store's import
 /// task.
 const IMPORT_CAP: usize = 32;
+
+/// The writes and reads of one blob that may wait in its store at once. The
+/// file store queues at most 32 commands per blob and answers the next one
+/// with a busy error, so this stays below 32 and leaves room for the
+/// one-off commands (status, observe, export).
+const STORE_SLOTS: u32 = 16;
+
+/// A blob's [`STORE_SLOTS`], all free.
+fn store_slots() -> Arc<tokio::sync::Semaphore> {
+    Arc::new(tokio::sync::Semaphore::new(STORE_SLOTS as usize))
+}
 
 /// The directory a download to `dest` keeps its store in: `<dest>.decdn`,
 /// beside `dest`.
@@ -120,6 +132,9 @@ pub(crate) struct StaleStoreEntry;
 pub(crate) struct BlobDir {
     fs: FsStore,
     path: PathBuf,
+    /// The store commands its blobs run in tasks of their own
+    /// ([`ClientRangedStore::in_slot`]), which [`Self::shutdown`] waits for.
+    tasks: TaskTracker,
     /// The options the store opened with: where it keeps each entry's data
     /// file, and which entries it keeps in its database instead.
     opts: Options,
@@ -143,6 +158,7 @@ impl BlobDir {
         Ok(Self {
             fs,
             path: path.to_path_buf(),
+            tasks: TaskTracker::new(),
             opts,
         })
     }
@@ -168,18 +184,24 @@ impl BlobDir {
             path: self.opts.path.data_path(&Hash::from_bytes(root)),
             inlined_up_to: self.opts.inline.max_data_inlined,
         });
+        store.tasks = self.tasks.clone();
         Ok(store)
     }
 
-    /// Commit everything the store holds and stop it. A store that is dropped
-    /// instead stops without waiting, and its last half second of writes may
-    /// not reach its database; the store rebuilds what it can of them from
-    /// its data files on the next open.
+    /// Wait for the store commands of its blobs, then commit everything the
+    /// store holds and stop it. A command a caller dropped still runs to the
+    /// store's answer ([`ClientRangedStore::in_slot`]), so none runs against
+    /// the store once it stops. A store that is dropped instead stops without
+    /// waiting, and its last half second of writes may not reach its
+    /// database; the store rebuilds what it can of them from its data files
+    /// on the next open.
     ///
     /// # Errors
     ///
     /// The store's actor is gone.
     pub(crate) async fn shutdown(&self) -> anyhow::Result<()> {
+        self.tasks.close();
+        self.tasks.wait().await;
         self.fs
             .shutdown()
             .await
@@ -289,6 +311,12 @@ pub struct ClientRangedStore {
     /// Woken each time an ingest batch makes more verified bytes present
     /// ([`Self::present_grew`]).
     present_grew: Arc<tokio::sync::Notify>,
+    /// The blob's [`STORE_SLOTS`]: each write and read holds one until the
+    /// store answers it ([`Self::in_slot`]).
+    slots: Arc<tokio::sync::Semaphore>,
+    /// The tasks its store commands run in: the [`BlobDir`]'s, shared by
+    /// every blob of the store, so its shutdown waits for them.
+    tasks: TaskTracker,
     /// Where `finalize` exports the complete blob, if anywhere.
     export_to: Option<PathBuf>,
     /// Set once `finalize` exported the blob: the store's entry then refers to
@@ -414,6 +442,8 @@ impl ClientRangedStore {
             root,
             state: Mutex::new(state),
             present_grew: Arc::default(),
+            slots: store_slots(),
+            tasks: TaskTracker::new(),
             export_to,
             exported: AtomicBool::new(false),
             own_data: None,
@@ -504,6 +534,8 @@ impl ClientRangedStore {
             root,
             state: Mutex::new(state),
             present_grew: Arc::default(),
+            slots: store_slots(),
+            tasks: TaskTracker::new(),
             export_to: None,
             exported: AtomicBool::new(false),
             own_data: None,
@@ -524,14 +556,15 @@ impl ClientRangedStore {
         BlobDir::open(dir).await?.blob(root, bound_hint, None).await
     }
 
-    /// Commit and stop the store this view uses, so its directory can open
-    /// again.
+    /// Wait for this blob's store commands, then commit and stop the store
+    /// this view uses, so its directory can open again.
     ///
     /// # Errors
     ///
     /// The store's actor is gone.
     #[cfg(any(test, feature = "test-util"))]
     pub async fn close(self) -> anyhow::Result<()> {
+        self.settle().await?;
         self.store.shutdown().await.context("shut down store")
     }
 
@@ -911,7 +944,7 @@ impl ClientRangedStore {
     }
 
     /// Await `next` while the batch in `writing`, if any, is written: the
-    /// write makes progress only while it is polled here or in
+    /// write starts, and joins `present`, only while it is polled here or in
     /// [`Self::land`]. A write that lands first joins `present`, and `next`
     /// goes on. A write that fails leaves `writing` empty, and the call still
     /// waits for `next`, so the caller can rank a fault that arrives with the
@@ -997,32 +1030,78 @@ impl ClientRangedStore {
     /// A store whose write fails stops reading the import and answers with
     /// its error. A send that finds the import closed therefore returns that
     /// answer, which carries the I/O cause, rather than the closed channel.
+    ///
+    /// The import holds one of the blob's store slots ([`Self::in_slot`]).
     async fn import(&self, size: NonZeroU64, items: Vec<BaoContentItem>) -> anyhow::Result<()> {
         #[cfg(test)]
-        if let Some(gate) = self.write_gate.get() {
-            gate.pass().await?;
-        }
-        let context = || format!("store import of {}", self.hash);
-        let handle = self
-            .store
-            .blobs()
-            .import_bao(self.hash, size, IMPORT_CAP)
-            .await
-            .with_context(context)?;
-        let mut closed = None;
-        for item in items {
-            if let Err(err) = handle.tx.send(item).await {
-                closed = Some(err);
-                break;
+        let gate = self.write_gate.get().cloned();
+        let (store, hash) = (self.store.clone(), self.hash);
+        let context = move || format!("store import of {hash}");
+        self.in_slot(async move {
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                gate.pass().await?;
             }
-        }
-        drop(handle.tx);
-        match (handle.rx.await, closed) {
-            (Ok(Ok(())), None) => Ok(()),
-            (Ok(Err(stored)), _) => Err(anyhow::Error::from(stored).context(context())),
-            (Ok(Ok(())) | Err(_), Some(sent)) => Err(anyhow::Error::from(sent).context(context())),
-            (Err(recv), None) => Err(anyhow::Error::from(recv).context(context())),
-        }
+            let handle = store
+                .blobs()
+                .import_bao(hash, size, IMPORT_CAP)
+                .await
+                .with_context(context)?;
+            let mut closed = None;
+            for item in items {
+                if let Err(err) = handle.tx.send(item).await {
+                    closed = Some(err);
+                    break;
+                }
+            }
+            drop(handle.tx);
+            match (handle.rx.await, closed) {
+                (Ok(Ok(())), None) => Ok(()),
+                (Ok(Err(stored)), _) => Err(anyhow::Error::from(stored).context(context())),
+                (Ok(Ok(())) | Err(_), Some(sent)) => {
+                    Err(anyhow::Error::from(sent).context(context()))
+                }
+                (Err(recv), None) => Err(anyhow::Error::from(recv).context(context())),
+            }
+        })
+        .await
+        .with_context(context)?
+    }
+
+    /// Run `command`, one store command for this blob, in a task of its own
+    /// that holds one of the blob's [`STORE_SLOTS`] until the command ends.
+    /// A call waits for a free slot, so no more commands of the blob wait in
+    /// the store than it queues. A caller that drops the call once the
+    /// command has started does not free its slot: the store queues an
+    /// import or a read once it is sent, and takes it later whether or not
+    /// anyone still waits for the answer, so its task runs on to the store's
+    /// answer and frees the slot then. [`Self::settle`] and
+    /// [`BlobDir::shutdown`] wait for such tasks.
+    ///
+    /// # Errors
+    ///
+    /// The task did not finish: it panicked, or its runtime shut down.
+    async fn in_slot<T: Send + 'static>(
+        &self,
+        command: impl Future<Output = T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let slot = Arc::clone(&self.slots).acquire_owned().await?;
+        let task = self.tasks.spawn(async move {
+            let answer = command.await;
+            drop(slot);
+            answer
+        });
+        Ok(task.await?)
+    }
+
+    /// Wait until no store command of this blob runs: every slot is free.
+    ///
+    /// # Errors
+    ///
+    /// The slots are closed, which nothing does.
+    async fn settle(&self) -> anyhow::Result<()> {
+        drop(self.slots.acquire_many(STORE_SLOTS).await?);
+        Ok(())
     }
 
     /// Mark `[start, end)`, written under a `size`-byte claim, present and
@@ -1051,9 +1130,10 @@ impl ClientRangedStore {
 /// One ingest batch the store is writing: its import, and the span
 /// `[start, end)` it marks present once the import lands.
 struct BatchWrite<'a> {
-    /// The batch's import. It makes progress only while
+    /// The batch's import. It starts only while
     /// [`ClientRangedStore::beside_write`] or [`ClientRangedStore::land`]
-    /// polls it.
+    /// polls it; once started, it runs to the store's answer in a task of
+    /// its own ([`ClientRangedStore::in_slot`]).
     import: std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>,
     /// The start of the span.
     start: u64,
@@ -1248,12 +1328,12 @@ impl RangedStore for ClientRangedStore {
             if len == 0 {
                 return Ok(Bytes::new());
             }
+            let (store, hash) = (self.store.clone(), self.hash);
+            let span = byte_offset..byte_offset.saturating_add(len);
             let data = self
-                .store
-                .blobs()
-                .export_ranges(self.hash, byte_offset..byte_offset.saturating_add(len))
-                .concatenate()
+                .in_slot(async move { store.blobs().export_ranges(hash, span).concatenate().await })
                 .await
+                .map_err(|err| RangedStoreError::Backend(err.into()))?
                 .map_err(backend)?;
             Ok(Bytes::from(data))
         })
@@ -1290,6 +1370,11 @@ impl RangedStore for ClientRangedStore {
             if !self.is_complete().await? {
                 return Err(RangedStoreError::Incomplete);
             }
+            // A write an ingest dropped may still run; the export moves the
+            // data file it writes to.
+            self.settle()
+                .await
+                .map_err(|err| RangedStoreError::Backend(err.into()))?;
             if proven == 0 {
                 if let Some(path) = &self.export_to {
                     tokio::fs::write(path, b"").await.map_err(export_backend)?;
