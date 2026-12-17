@@ -25,6 +25,7 @@ use bytes::Bytes;
 use iroh_blobs::Hash;
 
 use crate::engine::RootId;
+use crate::flights::Flights;
 
 /// The length of one outboard page, a whole number of 64-byte hash pairs. One
 /// page holds the nodes of about 16 MiB of blob.
@@ -63,6 +64,9 @@ struct Entry {
 #[derive(Debug, Clone)]
 pub(crate) struct OutboardCache {
     state: Arc<Mutex<State>>,
+    /// One async lock per page an origin read is fetching
+    /// ([`Self::flight`]).
+    flights: Arc<Flights<PageKey, tokio::sync::Mutex<()>>>,
 }
 
 /// The cache state behind the handle's mutex.
@@ -128,7 +132,16 @@ impl OutboardCache {
                 page_bytes,
                 tick: 0,
             })),
+            flights: Arc::new(Flights::default()),
         }
+    }
+
+    /// The async lock that serializes origin reads of the page `key`. A
+    /// reader that misses locks it, checks the cache again, and only then
+    /// reads from the origin, so concurrent draws of one cold page read it
+    /// once.
+    pub(crate) fn flight(&self, key: PageKey) -> Arc<tokio::sync::Mutex<()>> {
+        self.flights.get(key)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {

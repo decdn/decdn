@@ -80,7 +80,11 @@ impl Origin for VirtualOrigin {
                 }
             }
         };
-        Box::pin(async move { Ok(fetch) })
+        Box::pin(async move {
+            // Long enough that concurrent readers overlap the read.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            Ok(fetch)
+        })
     }
 }
 
@@ -194,6 +198,22 @@ async fn evict_drops_only_the_copies_the_reader_used() {
             .any(|p| !used.contains(p) && *p != 0 && after.contains(p)),
         "a page only the other reader used stays"
     );
+}
+
+/// Concurrent readers of one cold page read it from the origin once: the
+/// later ones wait on the page's flight and take the cached copy.
+#[tokio::test]
+async fn concurrent_readers_of_a_cold_page_read_it_once() {
+    let origin = VirtualOrigin::new(Answer::Serve);
+    let cache = default_cache();
+    let readers = (0..4).map(|_| {
+        let mut ob = outboard(&origin, 64 * 1024 * 1024, &cache);
+        tokio::spawn(async move { ob.load_nodes(&group_at(0)).await.map(|_| ()) })
+    });
+    for reader in readers.collect::<Vec<_>>() {
+        reader.await.unwrap().unwrap();
+    }
+    assert_eq!(origin.reads.load(Ordering::SeqCst), 1);
 }
 
 /// A page of the wrong length is a wrong-length fault and is not cached; a

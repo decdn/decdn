@@ -270,7 +270,9 @@ impl OriginOutboard {
     }
 
     /// The page `page`: the held one, a cached copy this root served, or a
-    /// read from the origin.
+    /// read from the origin under the page's flight lock
+    /// ([`OutboardCache::flight`]), so concurrent readers of one cold page
+    /// read it once.
     async fn page(&mut self, page: u64) -> Result<Bytes, OutboardFault> {
         if let Some((held, bytes)) = &self.held
             && *held == page
@@ -284,7 +286,14 @@ impl OriginOutboard {
         };
         let bytes = match self.cache.get(key, self.source.root) {
             Some(bytes) => bytes,
-            None => self.fetch(key).await?,
+            None => {
+                let flight = self.cache.flight(key);
+                let _reading = flight.lock().await;
+                match self.cache.get(key, self.source.root) {
+                    Some(bytes) => bytes,
+                    None => self.fetch(key).await?,
+                }
+            }
         };
         self.used.insert(page, bytes.as_ptr().addr());
         self.held = Some((page, bytes.clone()));
