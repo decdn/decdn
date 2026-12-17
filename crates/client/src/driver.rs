@@ -300,6 +300,9 @@ pub(crate) struct UnitProgress {
     /// When the unit verified its first byte: the start of its rate clock,
     /// so a leg's open and a cold first byte stay out of its rate.
     pub(crate) first_byte: std::sync::OnceLock<tokio::time::Instant>,
+    /// The spans in which the unit's ingest waits on its own store write and
+    /// reads nothing from its sender. The lane watchdog leaves them out.
+    pub(crate) store_waits: decdn_bao_range::StoreWaits,
 }
 
 /// Counters that persist ACROSS the request's gaps (the reseed budget is
@@ -1169,12 +1172,13 @@ where
                         // The store is keyed by offset: the leg verifies under
                         // the size its own sender signs, whatever the bound.
                         match store
-                            .ingest_stream(
+                            .ingest_stream_noting_waits(
                                 &aligned,
                                 reader,
                                 Some(&reporter),
                                 header.total_bytes,
                                 stop_at.map(|end| &**end),
+                                unit.map(|unit| &unit.store_waits),
                             )
                             .await
                         {

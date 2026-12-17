@@ -194,7 +194,7 @@ async fn ingest_stream_until_stops_at_a_lowered_end() -> anyhow::Result<()> {
         let store = fresh_store(root, total);
         let end = AtomicU64::new(stop * GROUP);
         let (rest, ended) = store
-            .ingest_stream_until(&range, body.clone(), None, total, Some(&end))
+            .ingest_stream_until(&range, body.clone(), None, total, Some(&end), None)
             .await?;
         let kept = decdn_bao_range::align_range(GROUP, (stop - 1) * GROUP, total)?;
         assert_eq!(ended, IngestEnd::Stopped, "stop at group {stop}");
@@ -209,7 +209,7 @@ async fn ingest_stream_until_stops_at_a_lowered_end() -> anyhow::Result<()> {
     let store = fresh_store(root, total);
     let end = AtomicU64::new(10 * GROUP);
     let (rest, ended) = store
-        .ingest_stream_until(&range, body.clone(), None, total, Some(&end))
+        .ingest_stream_until(&range, body.clone(), None, total, Some(&end), None)
         .await?;
     assert_eq!(ended, IngestEnd::Drained);
     assert!(rest.is_empty());
@@ -407,6 +407,37 @@ async fn the_decode_reads_on_while_a_batch_is_written() -> anyhow::Result<()> {
     gate.permits.add_permits(64);
     ingest.await?;
     assert_eq!(store.present_byte_ranges(), vec![(0, total)]);
+    Ok(())
+}
+
+/// An ingest that waits on its own held write notes the wait as open, and
+/// closes it once the write lands.
+#[tokio::test(start_paused = true)]
+async fn a_wait_on_a_held_write_is_noted() -> anyhow::Result<()> {
+    let total = 1024 * KIB;
+    let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
+    let store = fresh_store(root, total);
+    let gate = WriteGate::closed();
+    store.gate_writes(Arc::clone(&gate));
+    let range = decdn_bao_range::align_range(0, 0, total)?;
+    let body = bao_for(root, &plaintext, outboard, &range).slice(8..);
+    let waits = decdn_bao_range::StoreWaits::default();
+    let before = waits.mark();
+    let mut ingest =
+        std::pin::pin!(store.ingest_stream_until(&range, body, None, total, None, Some(&waits)));
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), &mut ingest)
+            .await
+            .is_err(),
+        "the ingest waits on the held write"
+    );
+    assert!(waits.mark().waiting(), "the wait is open");
+    gate.permits.add_permits(64);
+    ingest.await?;
+    let after = waits.mark();
+    assert!(!after.waiting(), "every wait closed");
+    assert_ne!(after, before, "the waits were noted");
     Ok(())
 }
 

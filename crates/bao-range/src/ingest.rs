@@ -9,7 +9,7 @@
 //! node's cache) implement them.
 
 use std::pin::Pin;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{AlignedRange, RangedStore};
 
@@ -76,6 +76,57 @@ pub enum IngestEnd {
     Stopped,
 }
 
+/// The spans in which an ingest waits on its own store write
+/// ([`IngestStore::ingest_stream_noting_waits`]). While it waits, it reads
+/// nothing from its stream, so its verified bytes stand still through no
+/// fault of the sender.
+///
+/// One count moves as each wait begins and again as it ends, so an odd count
+/// means a wait is open, and two equal [`StoreWaitMark`]s with no wait open
+/// mean no wait fell between them. One ingest runs at a time per
+/// `StoreWaits`, and its waits do not overlap.
+#[derive(Debug, Default)]
+pub struct StoreWaits {
+    /// The waits begun plus the waits ended.
+    edges: AtomicU64,
+}
+
+impl StoreWaits {
+    /// Open a wait, which ends when the returned guard drops: when the write
+    /// lands, or when the ingest is dropped while it waits.
+    #[must_use = "the wait ends when the guard drops"]
+    pub fn wait(&self) -> StoreWait<'_> {
+        self.edges.fetch_add(1, Ordering::SeqCst);
+        StoreWait(self)
+    }
+
+    /// Where the waits stand now.
+    pub fn mark(&self) -> StoreWaitMark {
+        StoreWaitMark(self.edges.load(Ordering::SeqCst))
+    }
+}
+
+/// An open wait on a store write ([`StoreWaits::wait`]); it ends on drop.
+#[derive(Debug)]
+pub struct StoreWait<'a>(&'a StoreWaits);
+
+impl Drop for StoreWait<'_> {
+    fn drop(&mut self) {
+        self.0.edges.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Where a [`StoreWaits`] stood at one moment ([`StoreWaits::mark`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreWaitMark(u64);
+
+impl StoreWaitMark {
+    /// Whether a wait was open at the mark.
+    pub const fn waiting(self) -> bool {
+        self.0 % 2 == 1
+    }
+}
+
 /// The store capability a gap-driven pull needs beyond [`RangedStore`]'s
 /// queries: ingest one gap's raw bao.
 ///
@@ -125,6 +176,26 @@ pub trait IngestStore: RangedStore {
     ) -> IngestFuture<'a, R>
     where
         R: BaoRangeReader + 'a;
+
+    /// [`Self::ingest_stream`], noting in `waits` each span in which the
+    /// ingest stops reading `reader` to wait for its own store write. A
+    /// pull's stall watchdog leaves those spans out, so a slow local write
+    /// does not read as a stalled sender. The default notes nothing.
+    fn ingest_stream_noting_waits<'a, R>(
+        &'a self,
+        range: &'a AlignedRange,
+        reader: R,
+        on_progress: Option<&'a (dyn Fn(u64) + Send + Sync)>,
+        claimed_total: u64,
+        stop_at: Option<&'a AtomicU64>,
+        waits: Option<&'a StoreWaits>,
+    ) -> IngestFuture<'a, R>
+    where
+        R: BaoRangeReader + 'a,
+    {
+        let _ = waits;
+        self.ingest_stream(range, reader, on_progress, claimed_total, stop_at)
+    }
 
     /// The size a verified final chunk proved, if any leg has proved one. A
     /// store keyed by a fixed size knows that size from the start, so the

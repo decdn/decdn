@@ -110,7 +110,8 @@
 //!   while an earlier range waits gives its range back ([`yield_to_front`]):
 //!   it re-queues the remainder and picks the earlier range.
 //! - **Stall / fault.** A lane with no verified progress for the lane watchdog
-//!   ([`LANE_WATCHDOG`]), or whose `fill_gap` returns an `Err`, re-queues the
+//!   ([`LANE_WATCHDOG`]), time it waits on its own store write left out, or
+//!   whose `fill_gap` returns an `Err`, re-queues the
 //!   UN-fetched remainder of its range to `pending` and ends. The loop
 //!   classifies the fault ([`crate::classify`]): a fatal one ends the acquire
 //!   with that typed error, anything else is the [`SourceSet`]'s to act on.
@@ -123,7 +124,7 @@ use std::time::Duration;
 
 use alloy::primitives::{Address, U256};
 use bao_tree::ChunkRanges;
-use decdn_bao_range::{AlignedRange, align_range};
+use decdn_bao_range::{AlignedRange, StoreWaits, align_range};
 use decdn_protocol::{Coverage, num_blocks};
 use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
@@ -718,6 +719,11 @@ where
 /// to `fill_gap`'s own completion, never tripped. A zero deadline disables the
 /// watchdog.
 ///
+/// A window in which the unit's ingest waited on its own store write
+/// (`waits`) does not trip either: the ingest reads nothing from the source
+/// while it waits, so a slow local write is not the source's stall. The next
+/// window starts once the window that saw the wait ends.
+///
 /// The first window of each gap is [`FIRST_BYTE_GRACE`] (or `deadline`, if
 /// longer), so a cold miss whose first byte waits on the node's own upstream
 /// is not a stall. After it, a gap between verified bytes shorter than the
@@ -732,6 +738,7 @@ async fn watchdog<St>(
     len: u64,
     deadline: Duration,
     verified: &AtomicU64,
+    waits: &StoreWaits,
 ) -> Option<anyhow::Error>
 where
     St: IngestStore,
@@ -739,13 +746,13 @@ where
     if deadline.is_zero() {
         return std::future::pending().await;
     }
-    let mut prev = verified.load(Ordering::Relaxed);
+    let mut prev = (verified.load(Ordering::Relaxed), waits.mark());
     let mut window = deadline.max(FIRST_BYTE_GRACE);
     loop {
         tokio::time::sleep(window).await;
         window = deadline;
-        let now = verified.load(Ordering::Relaxed);
-        if now != prev {
+        let now = (verified.load(Ordering::Relaxed), waits.mark());
+        if now != prev || now.1.waiting() {
             prev = now;
             continue;
         }
@@ -2314,7 +2321,14 @@ where
                     // A watchdog trip carries no error by construction: the
                     // source simply stopped making verified progress. A store
                     // error while it checks is ours (#2213).
-                    err = watchdog(store, g_start, g_len, engine.watchdog, verified) => {
+                    err = watchdog(
+                        store,
+                        g_start,
+                        g_len,
+                        engine.watchdog,
+                        verified,
+                        &unit.progress.store_waits,
+                    ) => {
                         UnitOutcome::Faulted(err)
                     }
                     // Never ends: on a swap it lowers the unit's end, and the

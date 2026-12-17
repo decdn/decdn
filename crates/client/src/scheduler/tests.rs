@@ -810,6 +810,56 @@ async fn a_lane_pausing_under_the_deadline_is_not_reassigned() -> anyhow::Result
     Ok(())
 }
 
+/// A lane that waits on its own store write reads nothing from its peer, so
+/// its verified bytes stand still. The watchdog leaves that wait out: a
+/// write held for several watchdog windows, while the peer has the rest of
+/// the blob ready, does not trip it, so no leg is fetched again.
+#[tokio::test(start_paused = true)]
+async fn a_lane_waiting_on_its_store_write_is_not_reassigned() -> anyhow::Result<()> {
+    let data = blob(16 * 1024 * 1024);
+    let ledger = Arc::new(PoolLedger::new(Cumulative::default()));
+    let src = ScriptedSource::new(data.clone())?.paying(Arc::clone(&ledger));
+    let root = src.root();
+    let total = src.total_bytes();
+    let (store, dir) = fresh_store(root, total);
+    // The gate holds the first write: the decode fills the batch behind it,
+    // then waits for it.
+    let gate = crate::ranged_store::WriteGate::closed();
+    store.gate_writes(Arc::clone(&gate));
+    let held = super::FIRST_BYTE_GRACE + 3 * LANE_WATCHDOG;
+    let release = tokio::spawn({
+        let gate = Arc::clone(&gate);
+        async move {
+            tokio::time::sleep(held).await;
+            gate.permits.add_permits(1 << 20);
+        }
+    });
+    let provider = StaticSources::new(vec![candidate(src.clone(), ledger, 0xA1, None)])?;
+    let started = tokio::time::Instant::now();
+    run_acquire_with(
+        &store,
+        &provider,
+        root,
+        &BudgetPacer::new(),
+        &no_funding(),
+        Knobs::lanes(1),
+    )
+    .await?;
+    release.await?;
+    assert!(
+        started.elapsed() >= held,
+        "the fetch waited on the held write"
+    );
+    store.finalize().await?;
+    assert_eq!(std::fs::read(dir.path().join("b"))?, data);
+    assert_eq!(
+        src.delivered_bytes(),
+        total,
+        "no watchdog trip fetched the leg again"
+    );
+    Ok(())
+}
+
 /// Stamps the moment it drops, so a test can see when a lane let go of it.
 struct DropStamp(Arc<Mutex<Option<std::time::Instant>>>);
 
@@ -2849,6 +2899,7 @@ async fn watchdog_trips(
 ) -> bool {
     let store = ScriptedMissing::new(64 * 1024 * 1024, missing);
     let counter = std::sync::atomic::AtomicU64::new(0);
+    let waits = no_waits();
     let feed = async {
         if deadline.is_zero() {
             return std::future::pending().await;
@@ -2861,7 +2912,7 @@ async fn watchdog_trips(
     };
     let raced = async {
         tokio::select! {
-            err = super::watchdog(&store, 0, 64 * 1024 * 1024, deadline, &counter) => {
+            err = super::watchdog(&store, 0, 64 * 1024 * 1024, deadline, &counter, &waits) => {
                 err.is_none()
             }
             () = feed => false,
@@ -2922,6 +2973,7 @@ async fn watchdog_window_resets_on_verified_bytes_below_a_checkpoint() {
 async fn watchdog_gives_the_first_byte_its_grace() {
     let store = ScriptedMissing::new(64 * 1024 * 1024, &[8192]);
     let counter = std::sync::atomic::AtomicU64::new(0);
+    let waits = no_waits();
     let start = tokio::time::Instant::now();
     let feed = async {
         tokio::time::sleep(Duration::from_secs(20)).await;
@@ -2932,7 +2984,14 @@ async fn watchdog_gives_the_first_byte_its_grace() {
     };
     let tripped = tokio::time::timeout(Duration::from_mins(2), async {
         tokio::select! {
-            err = super::watchdog(&store, 0, 64 * 1024 * 1024, LANE_WATCHDOG, &counter) => {
+            err = super::watchdog(
+                &store,
+                0,
+                64 * 1024 * 1024,
+                LANE_WATCHDOG,
+                &counter,
+                &waits,
+            ) => {
                 err.is_none()
             }
             () = feed => false,
@@ -2945,9 +3004,45 @@ async fn watchdog_gives_the_first_byte_its_grace() {
     // With no first byte at all, it trips once the grace ends.
     let silent = std::sync::atomic::AtomicU64::new(0);
     let start = tokio::time::Instant::now();
-    let err = super::watchdog(&store, 0, 64 * 1024 * 1024, LANE_WATCHDOG, &silent).await;
+    let err = super::watchdog(
+        &store,
+        0,
+        64 * 1024 * 1024,
+        LANE_WATCHDOG,
+        &silent,
+        &no_waits(),
+    )
+    .await;
     assert!(err.is_none(), "a trip, not a store error");
     assert_eq!(start.elapsed(), super::FIRST_BYTE_GRACE);
+}
+
+/// A unit's ingest with no wait on its store.
+fn no_waits() -> decdn_bao_range::StoreWaits {
+    decdn_bao_range::StoreWaits::default()
+}
+
+/// A wait on the unit's own store write holds the watchdog for as long as it
+/// lasts, however many windows that takes. Once the write lands, a source
+/// that sends nothing more trips it one window after the window that saw the
+/// wait end.
+#[tokio::test(start_paused = true)]
+async fn watchdog_leaves_out_a_wait_on_the_store() {
+    let store = ScriptedMissing::new(64 * 1024 * 1024, &[8192]);
+    let counter = std::sync::atomic::AtomicU64::new(1024);
+    let waits = no_waits();
+    // Between two samples, the 80 s and the 90 s one.
+    let held = super::FIRST_BYTE_GRACE + 5 * LANE_WATCHDOG + LANE_WATCHDOG / 2;
+    let start = tokio::time::Instant::now();
+    let wait = async {
+        let _wait = waits.wait();
+        tokio::time::sleep(held).await;
+    };
+    let watch = super::watchdog(&store, 0, 64 * 1024 * 1024, LANE_WATCHDOG, &counter, &waits);
+    let (err, ()) = tokio::join!(watch, wait);
+    assert!(err.is_none(), "a trip, not a store error");
+    // The 90 s sample sees the wait closed, and the 100 s one trips.
+    assert_eq!(start.elapsed(), super::FIRST_BYTE_GRACE + 7 * LANE_WATCHDOG);
 }
 
 /// End-to-end: a source whose first byte takes 20 s serves the whole

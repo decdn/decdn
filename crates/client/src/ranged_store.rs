@@ -45,7 +45,9 @@ use bao_tree::io::BaoContentItem;
 use bao_tree::io::fsm::{ResponseDecoder, ResponseDecoderNext};
 use bao_tree::{BaoTree, ChunkNum, ChunkRanges};
 use bytes::Bytes;
-use decdn_bao_range::{AlignedRange, IROH_BLOCK_SIZE, RangedFuture, RangedStore, RangedStoreError};
+use decdn_bao_range::{
+    AlignedRange, IROH_BLOCK_SIZE, RangedFuture, RangedStore, RangedStoreError, StoreWaits,
+};
 use iroh_blobs::Hash;
 use iroh_blobs::api::Store;
 use iroh_blobs::api::blobs::{BlobStatus, ExportMode, ExportOptions};
@@ -743,7 +745,7 @@ impl ClientRangedStore {
     where
         R: iroh_io::AsyncStreamReader + StashedFault + Send,
     {
-        self.ingest_stream_until(range, reader, on_progress, claimed_total, None)
+        self.ingest_stream_until(range, reader, on_progress, claimed_total, None, None)
             .await
             .map(|(reader, _)| reader)
     }
@@ -753,6 +755,10 @@ impl ClientRangedStore {
     /// that prefix and returns [`IngestEnd::Stopped`] without reading further;
     /// the bytes past it stay missing. A range the decoder reads to its end
     /// returns [`IngestEnd::Drained`].
+    ///
+    /// `waits` notes each span in which the call stops reading to wait for
+    /// a batch write: the earlier batch's write before a new one starts, and
+    /// the last writes as the call ends.
     ///
     /// # Errors
     ///
@@ -764,6 +770,7 @@ impl ClientRangedStore {
         on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
         claimed_total: u64,
         stop_at: Option<&AtomicU64>,
+        waits: Option<&StoreWaits>,
     ) -> anyhow::Result<(R, IngestEnd)>
     where
         R: iroh_io::AsyncStreamReader + StashedFault + Send,
@@ -827,7 +834,7 @@ impl ClientRangedStore {
                         // At most one batch is written at a time, so batches
                         // join `present` in stream order. This waits for the
                         // earlier write if it has not landed.
-                        self.land(size, writing.take()).await?;
+                        self.land(size, writing.take(), waits).await?;
                         writing = Some(BatchWrite {
                             import: Box::pin(self.import(size, std::mem::take(&mut batch))),
                             start: batch_start,
@@ -845,15 +852,9 @@ impl ClientRangedStore {
                         && stop_at.is_some_and(|end| received_end >= end.load(Ordering::SeqCst))
                     {
                         let r = rest.finish();
-                        self.land_then_commit(
-                            size,
-                            None,
-                            writing,
-                            batch,
-                            batch_start,
-                            received_end,
-                        )
-                        .await?;
+                        let span = batch_start..received_end;
+                        self.land_then_commit(size, None, writing, batch, span, waits)
+                            .await?;
                         return Ok((r, IngestEnd::Stopped));
                     }
                     decoder = rest;
@@ -865,8 +866,9 @@ impl ClientRangedStore {
                     // it, after the batch being written, so the prefix is not
                     // re-paid on resume. The fault is the error that matters
                     // here.
+                    let span = batch_start..received_end;
                     let committed = self
-                        .land_then_commit(size, failed, writing, batch, batch_start, received_end)
+                        .land_then_commit(size, failed, writing, batch, span, waits)
                         .await;
                     if let Err(failed) = committed {
                         warn_commit_failed_on_fault(&failed, range, received_end);
@@ -874,8 +876,9 @@ impl ClientRangedStore {
                     return Err(decode_failure(&mut r, decode_err));
                 }
                 ResponseDecoderNext::Done(mut r) => {
+                    let span = batch_start..received_end;
                     let committed = self
-                        .land_then_commit(size, failed, writing, batch, batch_start, received_end)
+                        .land_then_commit(size, failed, writing, batch, span, waits)
                         .await;
                     // A stashed fault outranks a local store failure: it says
                     // what the peer did, which decides retry and blame.
@@ -944,39 +947,42 @@ impl ClientRangedStore {
     }
 
     /// Land the batch `write` holds, if any ([`Self::land`]), then commit
-    /// `items`, the verified items of `[start, end)` behind it. After a failed
-    /// write, `failed` from [`Self::beside_write`] or a failed landing, it
-    /// writes nothing and returns that failure: the parents over `items` may
-    /// sit in the batch that failed.
+    /// `items`, the verified items of `span` behind it, as one wait in
+    /// `waits`. After a failed write, `failed` from [`Self::beside_write`] or
+    /// a failed landing, it writes nothing and returns that failure: the
+    /// parents over `items` may sit in the batch that failed.
     async fn land_then_commit(
         &self,
         size: NonZeroU64,
         failed: Option<WriteFailed>,
         write: Option<BatchWrite<'_>>,
         items: Vec<BaoContentItem>,
-        start: u64,
-        end: u64,
+        span: std::ops::Range<u64>,
+        waits: Option<&StoreWaits>,
     ) -> Result<(), WriteFailed> {
         if let Some(failed) = failed {
             return Err(failed);
         }
-        self.land(size, write).await?;
-        self.commit(size, items, start, end)
+        let _wait = waits.map(StoreWaits::wait);
+        self.land(size, write, None).await?;
+        self.commit(size, items, span.start, span.end)
             .await
             .map_err(|err| WriteFailed {
                 err,
-                unwritten_from: start,
+                unwritten_from: span.start,
             })
     }
 
     /// Wait for the batch `write` holds, if any, to land, then mark its span
-    /// present.
+    /// present. The wait is one wait in `waits`.
     async fn land(
         &self,
         size: NonZeroU64,
         write: Option<BatchWrite<'_>>,
+        waits: Option<&StoreWaits>,
     ) -> Result<(), WriteFailed> {
         if let Some(write) = write {
+            let _wait = waits.map(StoreWaits::wait);
             write.import.await.map_err(|err| WriteFailed {
                 err,
                 unwritten_from: write.start,
@@ -1341,7 +1347,29 @@ impl crate::source::IngestStore for ClientRangedStore {
     where
         R: crate::source::BaoRangeReader + 'a,
     {
-        Box::pin(self.ingest_stream_until(range, reader, on_progress, claimed_total, stop_at))
+        Box::pin(self.ingest_stream_until(range, reader, on_progress, claimed_total, stop_at, None))
+    }
+
+    fn ingest_stream_noting_waits<'a, R>(
+        &'a self,
+        range: &'a AlignedRange,
+        reader: R,
+        on_progress: Option<&'a (dyn Fn(u64) + Send + Sync)>,
+        claimed_total: u64,
+        stop_at: Option<&'a AtomicU64>,
+        waits: Option<&'a StoreWaits>,
+    ) -> crate::source::IngestFuture<'a, R>
+    where
+        R: crate::source::BaoRangeReader + 'a,
+    {
+        Box::pin(self.ingest_stream_until(
+            range,
+            reader,
+            on_progress,
+            claimed_total,
+            stop_at,
+            waits,
+        ))
     }
 
     fn proven(&self) -> Option<u64> {
