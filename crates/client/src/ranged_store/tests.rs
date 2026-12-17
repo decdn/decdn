@@ -1113,3 +1113,33 @@ async fn a_stopped_stores_status_error_is_an_error() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// Many ingests into one blob at once all land: the file store queues at most
+/// 32 commands per blob and refuses the next one as busy, so the store holds
+/// the rest back until earlier commands are answered.
+#[tokio::test]
+async fn many_ingests_into_one_blob_at_once_all_land() -> anyhow::Result<()> {
+    const LEGS: u64 = 128;
+    let total = LEGS * GROUP;
+    let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
+    let tmp = tempfile::tempdir()?;
+    let dest = tmp.path().join("out.bin");
+    let dir = BlobDir::open(&tmp.path().join("store")).await?;
+    let store = dir.blob(root, total, Some(dest.clone())).await?;
+    let legs = (0..LEGS)
+        .map(|i| {
+            let range = decdn_bao_range::align_range(i * GROUP, GROUP, total)?;
+            let body = bao_for(root, &plaintext, outboard.clone(), &range).slice(8..);
+            Ok((range, body))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let ingests = legs
+        .iter()
+        .map(|(range, body)| store.ingest_stream(range, body.clone(), None, total));
+    for landed in futures_util::future::join_all(ingests).await {
+        landed?;
+    }
+    store.finalize().await?;
+    assert_eq!(std::fs::read(&dest)?, plaintext);
+    dir.shutdown().await
+}
