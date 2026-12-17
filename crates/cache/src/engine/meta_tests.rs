@@ -524,6 +524,44 @@ async fn namespace_filters_roots() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A namespace no root routes answers `Absent` with no read and memoises
+/// nothing, so a flood of random namespaces never touches the presence memo
+/// or flushes its `Present` answers (#3209).
+#[tokio::test]
+async fn an_unrouted_namespace_is_not_memoised() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data = multi_group_blob(8);
+    let object = meta_object(&data, &["blob.bin"])?;
+    seed(dir.path(), &object, &object.bytes, &data, &["blob.bin"]);
+    let a = Counting::over(dir.path()).await?;
+    let ns7 = namespace(7);
+    let (engine, _tmp) = engine_over(vec![root(a.clone(), vec![ns7])]).await?;
+
+    anyhow::ensure!(
+        engine.origin_presence(object.hash, ns7).await == OriginPresence::Present(object.size)
+    );
+    for seed in 100..200 {
+        let unrouted = namespace(seed);
+        anyhow::ensure!(
+            engine.origin_presence(object.hash, unrouted).await == OriginPresence::Absent
+        );
+    }
+    anyhow::ensure!(
+        engine.probe_memo_lock().len() == 1,
+        "only the routed answer is memoised, got {}",
+        engine.probe_memo_lock().len()
+    );
+    let reads = a.reads();
+    anyhow::ensure!(
+        engine.origin_presence(object.hash, ns7).await == OriginPresence::Present(object.size)
+    );
+    anyhow::ensure!(
+        a.reads() == reads,
+        "the routed answer still comes from the memo"
+    );
+    Ok(())
+}
+
 /// A `.meta` whose source escapes the root is a fault, and nothing outside
 /// the root is opened.
 #[tokio::test]

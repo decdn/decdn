@@ -287,9 +287,11 @@ pub struct ResolvedCache {
     /// [`crate::config::DEFAULT_ORIGIN_PROBE_TIMEOUT_MS`]. Keeps a slow origin
     /// off the serve hot path.
     pub origin_probe_timeout_ms: u64,
-    /// Maximum distinct hashes in the live-origin probe memo (#1130 pt3).
-    /// Default [`crate::config::DEFAULT_ORIGIN_PROBE_MEMO_CAPACITY`]. Bounds
-    /// memo memory under a random-hash request flood.
+    /// Maximum distinct keys per answer class in the live-origin probe memo
+    /// (#1130 pt3): `Present` answers, and `Absent` and `Fault` answers, are
+    /// bounded apart. Default
+    /// [`crate::config::DEFAULT_ORIGIN_PROBE_MEMO_CAPACITY`]. Bounds memo
+    /// memory under a random-hash request flood.
     pub origin_probe_memo_capacity: u64,
     /// LRU eviction driver high-water percent of [`Self::cache_size_mb`]
     /// (#1173). Above this fraction the driver actively evicts. Validated to

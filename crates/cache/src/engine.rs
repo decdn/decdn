@@ -1588,6 +1588,11 @@ fn first_window_fault(
     }
 }
 
+/// Whether any of `roots` routes the namespace `ns`.
+fn routes_any(roots: &[Arc<LiveRoot>], ns: &NamespaceId) -> bool {
+    roots.iter().any(|live| live.root.routes(ns))
+}
+
 /// The origin fault for a range of `hash` no root could open, saying `why`.
 fn no_range(hash: Hash, why: &str) -> CacheError {
     CacheError::OriginError {
@@ -2786,6 +2791,12 @@ impl CacheEngine {
         if self.refuses(hash) {
             return OriginPresence::Absent;
         }
+        // No root routes `ns`: the answer costs no read, so it is not
+        // memoised either. A flood of unrouted namespaces never touches the
+        // memo.
+        if !routes_any(&self.inner.origins.load(), &ns) {
+            return OriginPresence::Absent;
+        }
         if let Some(presence) = self.memoised_presence(hash, ns, need_proof) {
             return presence;
         }
@@ -2836,9 +2847,10 @@ impl CacheEngine {
         // read under, so only an answer over the current roots is memoised.
         // The check runs under the memo lock, and `set_origins` publishes the
         // new roots before it clears the memo under the same lock, so a stale
-        // answer is either refused here or cleared there.
+        // answer is either refused here or cleared there. An answer no root
+        // routed is free to recompute and is not memoised.
         let mut memo = self.probe_memo_lock();
-        if Arc::ptr_eq(&roots, &*self.inner.origins.load()) {
+        if Arc::ptr_eq(&roots, &*self.inner.origins.load()) && routes_any(&roots, &ns) {
             memo.insert((hash, ns), memo_presence, now);
         }
         presence
