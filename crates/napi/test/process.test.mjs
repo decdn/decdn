@@ -96,11 +96,11 @@ const THREADS = `
         return false; // It ended.
       }
     }).length;
-  const gone = () => {
+  const ends = (left) => {
     // The kernel lists a thread for a moment after it ended.
     const until = Date.now() + 500;
-    while (threads() > 0 && Date.now() < until);
-    return threads() === 0;
+    while (threads() > left && Date.now() < until);
+    return threads();
   };
 `;
 const linux = { skip: process.platform !== "linux" };
@@ -116,14 +116,14 @@ for (const [how, end, status] of [
       `
         ${THREADS}
         if (threads() === 0) throw new Error("no thread of that name");
-        process.on("exit", () => console.log(gone() ? "gone" : "running"));
+        process.on("exit", () => console.log(ends(0)));
         get();
         client.stream(uri, pays).read(0, 1).catch(() => {});
         ${end}
       `,
       { status },
     );
-    assert.equal(ran.stdout, "gone\n");
+    assert.equal(ran.stdout, "0\n");
   });
 }
 
@@ -147,9 +147,8 @@ test("a worker thread stops its own clients as it ends", linux, (t) => {
       await once(worker, "message");
       const both = threads();
       await worker.terminate();
-      // The kernel lists a thread for a moment after it ended.
-      await new Promise((resolve) => setTimeout(resolve, 5));
-      console.log(both, threads());
+      // The main thread keeps its own.
+      console.log(both, ends(1));
     `,
   );
   assert.equal(ran.stdout, "2 1\n");

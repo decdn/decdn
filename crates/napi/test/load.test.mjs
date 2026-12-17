@@ -26,12 +26,15 @@ test("a platform without a build is named", () => {
   assert.match(error, /has no build for sunos-\w+, only for darwin-arm64, /);
 });
 
+/** The main package on its own, as --omit=optional leaves it. */
+function alone(t) {
+  const main = join(scratch(t), "node_modules/@decdn/client");
+  cpSync(join(PACKAGES, "client"), main, { recursive: true });
+  return pathToFileURL(join(main, "dist/index.js")).href;
+}
+
 test("the package it lacks is named", (t) => {
-  // The main package on its own, as --omit=optional leaves it.
-  const alone = join(scratch(t), "node_modules/@decdn/client");
-  cpSync(join(PACKAGES, "client"), alone, { recursive: true });
-  const entry = pathToFileURL(join(alone, "dist/index.js")).href;
-  const error = fails(`await import(${JSON.stringify(entry)})`);
+  const error = fails(`await import(${JSON.stringify(alone(t))})`);
   assert.match(error, /could not load @decdn\/client-[a-z0-9-]+\. /);
   assert.match(error, /Cannot find module/);
 });
@@ -39,10 +42,10 @@ test("the package it lacks is named", (t) => {
 test(
   "Linux without glibc takes the musl build",
   { skip: process.platform !== "linux" },
-  () => {
+  (t) => {
     const error = fails(`
       process.report.getReport = () => ({ header: {} });
-      await import(${JSON.stringify(ENTRY)});
+      await import(${JSON.stringify(alone(t))});
     `);
     assert.match(error, /could not load @decdn\/client-linux-\w+-musl\. /);
   },

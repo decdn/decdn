@@ -27,16 +27,20 @@ pub struct Halt {
 
 impl Halt {
     /// Drop what the clients are doing, as a kill of the process would, and
-    /// wait for their threads, which takes about a second at most. Each
-    /// download and reader ends as cancelled, and no client opens any more.
+    /// wait for their threads. Each download and reader ends as cancelled, and
+    /// no client opens any more.
+    ///
+    /// It waits about a second at most for a blocking call, which can still be
+    /// in the data directory after that.
     ///
     /// What reached the disk is kept, and a later download resumes from it. A
-    /// deposit that was sent is found again as the next client spends from its
-    /// key.
+    /// deposit that has not mined is not: it has no record, and the key's next
+    /// download deposits again. `shutdown` waits for it.
     pub fn now(&self) {
         self.halted.cancel();
-        let threads = std::mem::take(&mut *self.threads());
-        for thread in threads {
+        // Held to the end, so a second caller waits for the threads too.
+        let mut threads = self.threads();
+        for thread in threads.drain(..) {
             // One that panicked has ended too.
             let _ = thread.join();
         }

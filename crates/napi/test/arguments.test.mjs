@@ -47,10 +47,13 @@ test("a count is a whole number", async (t) => {
         invalid(new RegExp(`^${name}: .+ is not a whole number`)),
       );
     }
-    await assert.rejects(
-      Client.open({ ...settings, [name]: "1" }),
-      invalid(/./),
-    );
+    // `null` must not pass for a setting left out: no `maxRatePerMb` is no limit.
+    for (const value of ["1", null]) {
+      await assert.rejects(
+        Client.open({ ...settings, [name]: value }),
+        invalid(new RegExp(name)),
+      );
+    }
   }
 });
 

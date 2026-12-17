@@ -10,6 +10,8 @@
  * @module
  */
 
+import { inspect } from "node:util";
+
 import { load } from "./load.js";
 import type * as addon from "./native.js";
 
@@ -217,7 +219,7 @@ function listener(
     // Async, so it catches what `heard` throws as well as what it rejects with.
     const told = (async () => heard(event))();
     told.catch((error: unknown) => {
-      process.emitWarning(`onRunningLow failed: ${String(error)}`, {
+      process.emitWarning(`onRunningLow failed: ${inspect(error)}`, {
         type: "DecdnWarning",
       });
     });
@@ -319,6 +321,10 @@ export class Client {
   /**
    * Cancel every download and reader and stop, which can take up to a minute.
    * After it, another client can open the data directory.
+   *
+   * Await it before the process ends if a download pays with `"own"` funds. An
+   * exit in the middle of a deposit loses track of it: the USDC stays in the
+   * key's pool on the chain, and the next download deposits again.
    */
   async shutdown(): Promise<void> {
     await settle(() => this.#native.shutdown());

@@ -166,6 +166,11 @@ const PARTS = {
     const out = join(SCRATCH, "waiting.bin");
     for (const onRunningLow of [
       async () => Promise.reject(new Error("no backend")),
+      // It has no text of its own.
+      async () =>
+        Promise.reject(
+          Object.assign(Object.create(null), { why: "no backend" }),
+        ),
       () => {
         throw new Error("no backend");
       },
@@ -195,7 +200,11 @@ const PARTS = {
       if (name === "gasless") {
         const unpaid = client.get(SMALL.uri, out, { key, funds: "own" });
         await fails("OWN_FUNDS", unpaid.wait());
-        await rpc("anvil_setBalance", address, `0x${(10n ** 18n).toString(16)}`);
+        await rpc(
+          "anvil_setBalance",
+          address,
+          `0x${(10n ** 18n).toString(16)}`,
+        );
       }
       for (;;) {
         const download = client.get(SMALL.uri, out, { key, funds: "own" });

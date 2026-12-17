@@ -51,7 +51,7 @@ await client.shutdown();
 
 `download.progress()` says how far it is, and `download.cancel()` stops it. The same `get` resumes from what reached the disk. A URI can also name a bundle (`decdn:<hash>/`) or one file of it (`decdn:<hash>/path/to/file`). Those land in a directory.
 
-The process stays up until each download ends. An open client or reader does not keep it up, and a process that exits stops its clients at once. The next `get` resumes what that interrupted.
+The process stays up until each download ends. An open client or reader does not keep it up, and a process that exits stops its clients at once. The next `get` resumes what that interrupted. With `"own"` funds, await `client.shutdown()` before the process ends: an exit in the middle of a deposit loses track of it, and the next download deposits again.
 
 ## Say who pays
 
