@@ -74,6 +74,13 @@ pub const RANGE_PULL_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 /// serves its own origin.
 pub const MAX_CONCURRENT_RANGE_PULLS: usize = 4;
 
+/// Draw opens that read their first outboard nodes at once. An open reads
+/// `O(log n)` outboard pages before it takes a [`MAX_CONCURRENT_RANGE_PULLS`]
+/// permit, so a slow outboard holds no data permit; this bound caps how many
+/// such reads opens of different blobs run in parallel. An open past the
+/// bound waits.
+pub const MAX_CONCURRENT_OUTBOARD_OPENS: usize = 16;
+
 /// How long a draw waits on a full [`MAX_CONCURRENT_RANGE_PULLS`] pool before it
 /// logs a warning. It keeps waiting after the warning.
 pub(crate) const RANGE_PULL_PERMIT_WARN_AFTER: Duration = Duration::from_secs(10);

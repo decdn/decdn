@@ -3291,6 +3291,65 @@ async fn a_draw_reads_only_the_outboard_its_range_needs() -> anyhow::Result<()> 
     Ok(())
 }
 
+/// Opens of different blobs read their first outboard nodes at most
+/// [`crate::MAX_CONCURRENT_OUTBOARD_OPENS`] at a time: an open past the bound
+/// waits before it reads anything.
+#[tokio::test]
+async fn outboard_opens_beyond_the_bound_wait() -> anyhow::Result<()> {
+    use bao_tree::io::outboard::PreOrderMemOutboard;
+
+    let bound = crate::MAX_CONCURRENT_OUTBOARD_OPENS;
+    let mut origins = Vec::new();
+    let mut blobs = Vec::new();
+    for k in 0..=bound {
+        let mut data = local_outboard_pull_test_blob();
+        if let Some(first) = data.first_mut() {
+            *first = u8::try_from(k)?;
+        }
+        let ob = PreOrderMemOutboard::create(&data, crate::range_pull::IROH_BLOCK_SIZE);
+        let hash = Hash::from(*ob.root.as_bytes());
+        let total = u64::try_from(data.len())?;
+        let mut origin = RangeStubOrigin::serving(&data, Bytes::from(ob.data));
+        origin.gate_outboard = true;
+        origins.push(Arc::new(origin));
+        blobs.push((hash, total));
+    }
+    let roots = origins
+        .iter()
+        .map(|o| root(Arc::clone(o) as Arc<dyn Origin>))
+        .collect();
+    let tmp = tempfile::tempdir()?;
+    let engine = CacheEngine::open(tmp.path(), roots, 64).await?;
+    let draws: Vec<_> = blobs
+        .iter()
+        .map(|&(hash, total)| {
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                let aligned = crate::range_pull::align_range(0, 0, total).expect("aligns");
+                drop(
+                    engine
+                        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+                        .await,
+                );
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let reading: usize = origins
+        .iter()
+        .map(|o| o.outboard_fetches.load(Ordering::SeqCst))
+        .sum();
+    for draw in draws {
+        draw.abort();
+    }
+    anyhow::ensure!(
+        reading == bound,
+        "{} opens of different blobs, {reading} outboard reads at once, bound {bound}",
+        bound + 1
+    );
+    Ok(())
+}
+
 /// A draw takes its range-pull permit after its outboard read, so draws
 /// stuck on a slow outboard hold no permit and another blob's draw still
 /// runs (#3207).

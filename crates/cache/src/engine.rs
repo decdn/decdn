@@ -38,8 +38,8 @@ use crate::origin::{ANY_NAMESPACE, NamespaceId, OriginKind, OriginRoot};
 use crate::origin_outboard::{OriginOutboard, OutboardFault, OutboardSource, SparseOutboard};
 use crate::origin_probe::{MemoAnswer, OriginProbeMemo, OriginProbePolicy, Presence};
 use crate::origin_range::{
-    MAX_CONCURRENT_RANGE_PULLS, OriginRangeCursor, OriginRangeWire, OriginReadBudget,
-    RANGE_PULL_PERMIT_WARN_AFTER,
+    MAX_CONCURRENT_OUTBOARD_OPENS, MAX_CONCURRENT_RANGE_PULLS, OriginRangeCursor, OriginRangeWire,
+    OriginReadBudget, RANGE_PULL_PERMIT_WARN_AFTER,
 };
 use crate::outboard_cache::{
     OUTBOARD_CACHE_BYTES, OUTBOARD_CACHE_ENTRIES, OUTBOARD_PAGE_BYTES, OutboardCache,
@@ -593,6 +593,10 @@ struct Inner {
     /// end of its span, and about two windows of bytes, so the bound caps
     /// their sum.
     own_origin_range_pulls: Arc<tokio::sync::Semaphore>,
+    /// Bounds the draw opens that read their first outboard nodes at once
+    /// ([`MAX_CONCURRENT_OUTBOARD_OPENS`]). An open holds a permit only
+    /// across that read.
+    outboard_opens: tokio::sync::Semaphore,
     /// Origin outboard pages already read from behind a `.meta` header, keyed
     /// by hash and page, tagged with the serving root, and bounded by bytes.
     /// Every [`CacheEngine::origin_range_wire`] draw reads it and fills it.
@@ -1855,6 +1859,7 @@ impl CacheEngine {
                 // the lag to actually fire.
                 inserts_tx: broadcast::channel(1024).0,
                 gc_store_handle,
+                outboard_opens: tokio::sync::Semaphore::new(MAX_CONCURRENT_OUTBOARD_OPENS),
                 own_origin_range_pulls: Arc::new(tokio::sync::Semaphore::new(
                     MAX_CONCURRENT_RANGE_PULLS,
                 )),
@@ -4011,12 +4016,15 @@ impl CacheEngine {
     /// Read the outboard nodes on the path of the first chunk group of
     /// `aligned` from `outboard`, under `hash`'s flight lock
     /// ([`Inner::outboard_flights`]): concurrent cold opens wait for the first
-    /// read and take its cached pages. Reads `O(log n)` pages, whatever the
-    /// blob size. An empty range needs no node. Logs a fault at `warn`.
+    /// read and take its cached pages. The read holds a permit from
+    /// [`Inner::outboard_opens`], taken after the flight lock, so opens that
+    /// wait on one hash hold none. Reads `O(log n)` pages, whatever the blob
+    /// size. An empty range needs no node. Logs a fault at `warn`.
     ///
     /// # Errors
     ///
-    /// The [`OutboardFault`] of the first page read that failed.
+    /// The [`OutboardFault`] of the first page read that failed, or an
+    /// internal fault for a closed bound.
     async fn first_group_nodes(
         &self,
         outboard: &mut OriginOutboard,
@@ -4031,6 +4039,11 @@ impl CacheEngine {
         .unwrap_or_default();
         let flight = self.inner.outboard_flights.get(hash);
         let _reading = flight.lock().await;
+        let _open = self.inner.outboard_opens.acquire().await.map_err(|e| {
+            OutboardFault::Failed(CacheError::Internal(
+                anyhow::Error::new(e).context("outboard open bound closed"),
+            ))
+        })?;
         outboard.load_nodes(&ranges).await.inspect_err(|fault| {
             tracing::warn!(
                 %hash,

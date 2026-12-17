@@ -98,7 +98,10 @@ pub use origin::{
 };
 #[cfg(feature = "s3")]
 pub use origin::{S3Credentials, S3Origin, S3OriginConfig};
-pub use origin_range::{MAX_CONCURRENT_RANGE_PULLS, OriginRangeWire, RANGE_PULL_WINDOW_BYTES};
+pub use origin_range::{
+    MAX_CONCURRENT_OUTBOARD_OPENS, MAX_CONCURRENT_RANGE_PULLS, OriginRangeWire,
+    RANGE_PULL_WINDOW_BYTES,
+};
 pub use policy::{
     AdmissionContext, AdmissionPolicy, AlwaysAdmit, EvictionContext, EvictionPlan, EvictionPolicy,
     FrequencyEstimator, LruEviction, Segment,
