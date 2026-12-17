@@ -22,6 +22,10 @@
 //! delegate's own `buyer-pools.redb` records that lane at or above what the
 //! node redeemed, so a later fetch resumes it.
 //!
+//! The issuer journey has the owner name an ISSUER (`decdn pool set-issuer`), and
+//! the issuer sign the capability in the owner's place: the node takes it on its
+//! own `getIssuers` read, and its redemption registers the delegate.
+//!
 //! CLI-driven rather than a programmatic `ClientFixture` journey because the
 //! fixture's client is hardwired to `signer == owner` (it self-issues the
 //! `U256::MAX` capability), so it cannot express a distinct delegate; and because
@@ -81,8 +85,8 @@ const DELEGATE_CAP_MICRO_USDC: u64 = 5_000_000;
 /// Capability lifetime handed to `pool assign` (`--expiry-secs`). The exact
 /// absolute expiry is read back off the decoded token, not recomputed here.
 const EXPIRY_SECS: u64 = 3_600;
-/// Shared keystore password for both throwaway keystores (owner + delegate). The
-/// password is per-invocation env, so one constant serves both roles.
+/// Shared password for every throwaway keystore (owner, issuer, delegate). The
+/// password is per-invocation env, so one constant serves every role.
 const KEYSTORE_PASSWORD: &str = "delegated-e2e-password";
 /// Standard journey tier (see [`decdn_e2e::timeout`] for the tier rule).
 const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::STANDARD;
@@ -224,8 +228,9 @@ async fn run() -> anyhow::Result<()> {
         "token cap {} does not match the assigned finite cap {DELEGATE_CAP_MICRO_USDC}",
         grant.spending_cap
     );
-    // The owner recovered from the token's signature must be the pool owner — the
-    // node enforces exactly this against the pool's on-chain owner at redemption.
+    // This token is owner-signed, so its signature must recover to the pool owner.
+    // The node checks the recovered key against the pool's on-chain owner and
+    // issuers when the capability is presented.
     let voucher_dom = voucher_domain(chain.chain_id(), payment_pool);
     anyhow::ensure!(
         grant.owner(&voucher_dom).context("recover token owner")? == owner_addr,
@@ -526,8 +531,40 @@ fn pool_open_argv(
     ]
 }
 
+/// `decdn pool set-issuer …` argv: name `issuer` as a key that may sign
+/// capabilities on the pool, sent by the owner keystore.
+fn pool_set_issuer_argv(
+    chain: &ChainFixture,
+    pool_id: B256,
+    issuer: Address,
+    keystore: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> Vec<String> {
+    vec![
+        "pool".into(),
+        "set-issuer".into(),
+        "--pool-id".into(),
+        format!("{pool_id:#x}"),
+        "--issuer".into(),
+        format!("{issuer}"),
+        "--pool".into(),
+        format!(
+            "eip155:{}:{:#x}",
+            chain.chain_id(),
+            chain.addrs().payment_pool
+        ),
+        "--pool-rpc-url".into(),
+        chain.rpc_url(),
+        "--keystore".into(),
+        keystore.display().to_string(),
+        "--data-dir".into(),
+        data_dir.display().to_string(),
+    ]
+}
+
 /// `decdn pool assign …` argv: delegate a FINITE `--cap-micro-usdc` spend to
-/// `signer`, expiring `--expiry-secs` from now, signed with the owner keystore.
+/// `signer`, expiring `--expiry-secs` from now, signed with `keystore` (the
+/// owner's or an issuer's).
 fn pool_assign_argv(
     chain: &ChainFixture,
     pool_id: B256,
@@ -939,6 +976,204 @@ async fn run_raise(narrow: NarrowCapability) -> anyhow::Result<()> {
         after.cap,
         after.expiry
     );
+
+    drop(node);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issuer_signed_capability_registers_the_delegate_and_redeems() -> anyhow::Result<()> {
+    tokio::time::timeout(OVERALL_TIMEOUT, Box::pin(run_issuer()))
+        .await
+        .context("issuer-signed capability e2e exceeded the overall timeout")??;
+    Ok(())
+}
+
+/// A capability signed by an issuer the owner named pays a node (ADR 003
+/// §Capability delegation). The owner runs `pool set-issuer`, the issuer signs
+/// with `pool assign`, and the delegate fetches with the token. The node serves
+/// it only if its `getIssuers` read of the live contract decodes the issuer as
+/// active, and its redemption registers the delegate only if the contract
+/// accepts the issuer's signature.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one sequential end-to-end journey; each step depends on the previous step's \
+              pool / issuer / redemption state"
+)]
+async fn run_issuer() -> anyhow::Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .try_init();
+
+    ensure_decdn_cli_built()?;
+    let chain = ChainFixture::launch().await?;
+
+    // 2 MiB at 10 µUSDC/MiB accrues ~20 µUSDC, past the redeem threshold, so one
+    // fetch triggers the redemption that registers the delegate.
+    let blob = vec![0xE5u8; 2 * MIB];
+    let blob_hash = Hash::new(&blob);
+    let (node, hash) = NodeFixture::launch(&chain, "US", &blob).await?;
+    anyhow::ensure!(hash == blob_hash, "seeded blob hash mismatch");
+    let payment_pool = chain.addrs().payment_pool;
+
+    // Only the owner holds funds. The issuer has no gas, so it can only sign
+    // off-chain; neither can the delegate send a transaction.
+    let (owner_dir, owner_keystore, owner_addr) = new_keystore("owner")?;
+    chain.fund_eth(owner_addr, 100).await?;
+    chain
+        .mint_usdc(
+            owner_addr,
+            U256::from(DEPOSIT_MICRO_USDC) * U256::from(4u64),
+        )
+        .await
+        .context("mint owner USDC")?;
+    let (issuer_dir, issuer_keystore, issuer_addr) = new_keystore("issuer")?;
+    let (delegate_dir, delegate_keystore, delegate_addr) = new_keystore("delegate")?;
+
+    // ---- OWNER opens the pool and names the issuer ----
+    let open_out = run_cli_capture(
+        owner_dir.path(),
+        &pool_open_argv(
+            &chain,
+            DEPOSIT_MICRO_USDC,
+            &owner_keystore,
+            owner_dir.path(),
+        ),
+        "decdn pool open",
+    )
+    .await?;
+    let pool_id = parse_pool_id(&open_out).context("parse poolId from `pool open` output")?;
+    run_cli_capture(
+        owner_dir.path(),
+        &pool_set_issuer_argv(
+            &chain,
+            pool_id,
+            issuer_addr,
+            &owner_keystore,
+            owner_dir.path(),
+        ),
+        "decdn pool set-issuer",
+    )
+    .await?;
+    let valid_until = PaymentPool::new(payment_pool, chain.admin())
+        .issuerValidUntil(pool_id, issuer_addr)
+        .call()
+        .await
+        .context("issuerValidUntil")?;
+    anyhow::ensure!(
+        valid_until == u64::MAX,
+        "an active issuer must read as u64::MAX on-chain, got {valid_until}"
+    );
+
+    // ---- ISSUER signs the capability ----
+    let assign_out = run_cli_capture(
+        issuer_dir.path(),
+        &pool_assign_argv(
+            &chain,
+            pool_id,
+            delegate_addr,
+            DELEGATE_CAP_MICRO_USDC,
+            EXPIRY_SECS,
+            &issuer_keystore,
+            issuer_dir.path(),
+        ),
+        "decdn pool assign (issuer)",
+    )
+    .await?;
+    let signed_by = assign_out
+        .lines()
+        .find(|line| line.starts_with("signed by:"))
+        .with_context(|| format!("no `signed by:` line in `pool assign` output: {assign_out:?}"))?;
+    anyhow::ensure!(
+        signed_by.contains(&issuer_addr.to_string()),
+        "`pool assign` must name the issuer {issuer_addr} as the signer: {signed_by:?}"
+    );
+
+    let token = extract_dcap1_token(&assign_out)
+        .context("extract the dcap1: token from `pool assign` output")?;
+    let grant = CapabilityGrant::from_token(&token).context("decode captured dcap1 token")?;
+    let recovered = grant
+        .owner(&voucher_domain(chain.chain_id(), payment_pool))
+        .context("recover the token's signing key")?;
+    anyhow::ensure!(
+        recovered == issuer_addr && recovered != owner_addr,
+        "the token recovers to {recovered}, expected the issuer {issuer_addr} and not the owner \
+         {owner_addr}"
+    );
+    anyhow::ensure!(
+        grant.pool_id == pool_id
+            && grant.signer == delegate_addr
+            && grant.spending_cap == DELEGATE_CAP_MICRO_USDC,
+        "the token must carry the assigned terms, got pool {} signer {} cap {}",
+        grant.pool_id,
+        grant.signer,
+        grant.spending_cap
+    );
+
+    // ---- DELEGATE fetches with the issuer's capability ----
+    let out = delegate_dir.path().join("blob.bin");
+    let fetch_args = delegate_fetch_argv(
+        &chain,
+        &node,
+        &blob_hash,
+        &token,
+        delegate_dir.path(),
+        &delegate_keystore,
+        &out,
+    );
+    run_fetch_until_ready(delegate_dir.path(), &fetch_args).await?;
+    let got = std::fs::read(&out).context("read the fetch output")?;
+    anyhow::ensure!(
+        got == blob,
+        "the fetch produced {} bytes, expected {}",
+        got.len(),
+        blob.len()
+    );
+
+    // ---- The node's redemption lands the issuer's capability ----
+    let auth = poll(Duration::from_secs(90), || async {
+        let auth =
+            e2e_assert::read_authorization(chain.admin(), payment_pool, pool_id, delegate_addr)
+                .await?;
+        Ok((auth.cap > 0).then_some(auth))
+    })
+    .await?
+    .context("the delegate was never registered on-chain (getAuthorization.cap stayed zero)")?;
+    anyhow::ensure!(
+        auth.cap == grant.spending_cap && auth.expiry == grant.expiry,
+        "the registration must hold the issuer-signed terms, but holds cap {} expiry {}",
+        auth.cap,
+        auth.expiry
+    );
+    anyhow::ensure!(
+        auth.spent > 0,
+        "the redemption that registers the delegate must also pay the node"
+    );
+
+    // One read is enough: the contract raises `totalRedeemed` in the transaction
+    // that raises `spent`.
+    let pool = e2e_assert::read_pool(chain.admin(), payment_pool, pool_id).await?;
+    anyhow::ensure!(
+        pool.totalRedeemed > 0,
+        "the pool must have paid the node, but totalRedeemed is zero"
+    );
+    anyhow::ensure!(
+        pool.owner == owner_addr,
+        "on-chain pool owner {} must be the owner keystore {owner_addr}",
+        pool.owner
+    );
+
+    // Signing a capability registers the delegate alone, never the key that
+    // signed it or the key that funds the pool.
+    for (role, addr) in [("issuer", issuer_addr), ("owner", owner_addr)] {
+        let auth =
+            e2e_assert::read_authorization(chain.admin(), payment_pool, pool_id, addr).await?;
+        anyhow::ensure!(
+            auth.cap == 0,
+            "the {role} must not be registered as a signer, but holds cap {}",
+            auth.cap
+        );
+    }
 
     drop(node);
     Ok(())
