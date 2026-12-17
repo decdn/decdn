@@ -191,6 +191,37 @@ fn public_with(pointers_dir: &Path) -> Public {
         lookups: std::sync::Mutex::new(Budgets::default()),
         pointer_writes: Mutex::new(()),
         challenge: None,
+        custom_hosts: custom_host::CustomHosts::new(Names::of(&[])),
+    }
+}
+
+/// [`custom_host::Lookup`] over fixed records: `ns=<id>` at `_decdn.<host>`
+/// for each `(host, id)`, counting its lookups. A name it does not hold
+/// fails, as a lookup of a name with no record does.
+#[derive(Debug)]
+struct Names {
+    records: HashMap<String, u64>,
+    lookups: std::sync::atomic::AtomicUsize,
+}
+
+impl Names {
+    fn of(entries: &[(&str, u64)]) -> Arc<Self> {
+        Arc::new(Self {
+            records: entries
+                .iter()
+                .map(|&(host, ns)| (format!("_decdn.{host}"), ns))
+                .collect(),
+            lookups: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+}
+
+impl custom_host::Lookup for Names {
+    fn txt(&self, name: String) -> custom_host::TxtFuture {
+        self.lookups
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let found = self.records.get(&name).map(|ns| vec![format!("ns={ns}")]);
+        Box::pin(async move { found.ok_or_else(|| anyhow::anyhow!("no record at {name}")) })
     }
 }
 
@@ -1834,27 +1865,46 @@ async fn public_gateway_serving(
     common: cli::ClientFetchArgs,
     namespace: Option<u64>,
 ) -> (Arc<Gateway>, Logs, String) {
-    public_gateway_gated(found, proves, common, namespace, None).await
+    public_gateway_tuned(found, proves, common, |public| Public {
+        namespace,
+        ..public
+    })
+    .await
 }
 
 /// [`public_gateway`] whose cache misses need the proof of work of an easy
 /// `challenge` gate.
 async fn public_gateway_challenging() -> (Arc<Gateway>, Logs, String) {
-    let gate = challenge::Gate::new(1, 1, true);
     let (gateway, logs, host) =
-        public_gateway_gated(HashMap::new(), HashMap::new(), flags(&[]), None, Some(gate)).await;
+        public_gateway_tuned(HashMap::new(), HashMap::new(), flags(&[]), |public| {
+            Public {
+                challenge: Some(challenge::Gate::new(1, 1, true)),
+                ..public
+            }
+        })
+        .await;
     hold_capability(&gateway, 0);
     (gateway, logs, host)
 }
 
-/// [`public_gateway_serving`] whose cache misses need `challenge`, when
-/// set.
-async fn public_gateway_gated(
+/// [`public_gateway_unpaid`] whose DNS names a namespace for each
+/// `(host, namespace)` of `names` ([`Names`]).
+async fn public_gateway_naming(names: Arc<Names>) -> (Arc<Gateway>, Logs, String) {
+    public_gateway_tuned(HashMap::new(), HashMap::new(), flags(&[]), |public| {
+        Public {
+            custom_hosts: custom_host::CustomHosts::new(names),
+            ..public
+        }
+    })
+    .await
+}
+
+/// [`public_gateway_unpaid`] with its [`Public`] changed by `tune`.
+async fn public_gateway_tuned(
     found: HashMap<[u8; 32], u64>,
     proves: HashMap<[u8; 32], u64>,
     common: cli::ClientFetchArgs,
-    namespace: Option<u64>,
-    challenge: Option<challenge::Gate>,
+    tune: impl FnOnce(Public) -> Public,
 ) -> (Arc<Gateway>, Logs, String) {
     let replies = HashMap::from([
         (BLOB, Reply::Bytes(public_manifest())),
@@ -1887,11 +1937,7 @@ async fn public_gateway_gated(
     let sites = SiteDomain::Public {
         origin: "https://decdn.test".parse().unwrap(),
     };
-    let public = Public {
-        namespace,
-        challenge,
-        ..public_with(logs.pointers_dir.path())
-    };
+    let public = tune(public_with(logs.pointers_dir.path()));
     let gateway = test_gateway_in(backend, common, sites, Some(public), 1).await;
     let host = gateway.sites.site_host(&Site {
         hash: BLOB,
@@ -4485,6 +4531,104 @@ async fn a_scoped_capability_pays_only_on_its_namespace_host() {
             refused.body
         );
     }
+}
+
+/// A custom host whose DNS record names namespace 7 serves 7's bundle as
+/// `7.<host>` does, as a site, and a capability scoped to 7 pays for it.
+/// The API stays on the bare host: on a custom host its paths are paths in
+/// the bundle.
+#[tokio::test]
+async fn a_custom_host_serves_the_namespace_its_dns_names() {
+    let names = Names::of(&[("www.example.com", 7)]);
+    let (gateway, _logs, _) = public_gateway_naming(Arc::clone(&names)).await;
+    hold(
+        &gateway,
+        unsigned_pointer(7, BLOB, 1),
+        Address::repeat_byte(7),
+    );
+    {
+        let mut delegates = gateway.delegates();
+        let signer = delegates.pending();
+        delegates
+            .register(grant(signer, 1, u64::MAX), TEST_POOL, Some(vec![7]))
+            .unwrap();
+    }
+    for host in ["www.example.com", "WWW.example.com:443"] {
+        let entry = request(&gateway, host, "/a.txt", &[]).await;
+        assert_eq!(entry.status, StatusCode::OK, "{host}: {}", entry.body);
+        assert_eq!(entry.body, "abc");
+        assert_eq!(entry.header(header::CONTENT_SECURITY_POLICY), None);
+    }
+    let index = request(&gateway, "www.example.com", "/", &[]).await;
+    assert_eq!(index.body, "<p>hi</p>");
+    let status = request(&gateway, "www.example.com", "/_status", &[]).await;
+    assert_eq!(status.status, StatusCode::NOT_FOUND, "{}", status.body);
+    assert_eq!(
+        names.lookups.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the answer is cached"
+    );
+}
+
+/// A host outside the gateway's domain whose DNS names no namespace is
+/// refused as an unknown host, and a namespace with no pointer answers 404
+/// there as on `<ns>.<host>`.
+#[tokio::test]
+async fn a_custom_host_without_a_namespace_or_pointer_serves_nothing() {
+    let (gateway, _logs, _) = public_gateway_naming(Names::of(&[("bare.example.com", 9)])).await;
+    for host in ["other.example.com", "10.0.0.1", "localhost"] {
+        let refused = request(&gateway, host, "/a.txt", &[]).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{host}");
+        assert_eq!(refused.body, "unknown Host\n");
+    }
+    let unpointed = request(&gateway, "bare.example.com", "/a.txt", &[]).await;
+    assert_eq!(unpointed.status, StatusCode::NOT_FOUND);
+    assert!(unpointed.body.contains("namespace 9"), "{}", unpointed.body);
+}
+
+/// `GET /_host?domain=` tells a TLS proxy which hosts to request a
+/// certificate for: a custom host that names a namespace, on the bare host
+/// only.
+#[tokio::test]
+async fn the_host_check_answers_for_custom_hosts_only() {
+    let (gateway, _logs, site_host) =
+        public_gateway_naming(Names::of(&[("www.example.com", 7)])).await;
+    let named = request(&gateway, "decdn.test", "/_host?domain=WWW.example.com", &[]).await;
+    assert_eq!(named.status, StatusCode::OK, "{}", named.body);
+    let body: serde_json::Value = serde_json::from_str(&named.body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"host": "www.example.com", "namespace": 7})
+    );
+    for domain in [
+        "other.example.com",
+        "decdn.test",
+        "7.decdn.test",
+        &site_host,
+    ] {
+        let answer = request(
+            &gateway,
+            "decdn.test",
+            &format!("/_host?domain={domain}"),
+            &[],
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{domain}");
+    }
+    let unnamed = request(&gateway, "decdn.test", "/_host", &[]).await;
+    assert_eq!(unnamed.status, StatusCode::BAD_REQUEST);
+    let elsewhere = request(
+        &gateway,
+        "7.decdn.test",
+        "/_host?domain=www.example.com",
+        &[],
+    )
+    .await;
+    assert_ne!(
+        elsewhere.status,
+        StatusCode::OK,
+        "the check is the bare host's"
+    );
 }
 
 /// With `--namespace 7`, the bare host serves namespace 7's bundle as

@@ -170,7 +170,7 @@ fn decode_label(label: &str) -> Option<[u8; 32]> {
 }
 
 /// A canonical decimal namespace id: no leading zero, never `0`.
-fn parse_namespace(s: &str) -> Option<u64> {
+pub(super) fn parse_namespace(s: &str) -> Option<u64> {
     if s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
