@@ -655,8 +655,9 @@ pre-release goes under the `next` dist-tag, which
 version below the highest one it has, so publish releases in order.
 
 **Re-running is safe for the same tag.** The upload skips each package npm
-already has at that version, without comparing the contents. *Re-run failed jobs*
-works for seven days, while the packages are kept. To start again from scratch:
+already has at that version, without comparing the contents. Wait five minutes
+first: npm's answers can be that old, and an upload of a package it has fails.
+*Re-run failed jobs* works for seven days, while the packages are kept. To start again from scratch:
 
 ```bash
 gh workflow run publish-npm.yml --ref main -f tag=v0.4.0
@@ -742,15 +743,17 @@ package version by digest and treats tags as metadata on it, so deleting the
 wrong version removes the image behind every tag pointing at it, `latest`
 included. Match the digest against that image's digest file before deleting anything.
 
-**Anything is already on crates.io or PyPI.** Then the version is spent, even if
-only one of them has it, or only one file of it. No amount of deleting tags or
-releases frees it. `cargo publish` refuses to replace a crate. The PyPI upload
-skips a file name that is there, so a version cut again would end green with the
-old wheels still served. Do not delete the tag. Yank the affected crates
-(`cargo yank`, or each crate's page on crates.io) and the PyPI release so nothing
-new resolves to them, then cut the *next* patch version with the fix. This is why
-the two uploads are the last irreversible steps, after every other artifact is
-verified and published — everything before them is reversible.
+**Anything is already on crates.io, PyPI or npm.** Then the version is spent,
+even if only one of them has it, or only one file or package of it. No amount of
+deleting tags or releases frees it. `cargo publish` refuses to replace a crate.
+The PyPI upload skips a file name that is there, and the npm upload a package
+that is there, so a version cut again would end green with the old builds still
+served. Do not delete the tag. Yank the affected crates (`cargo yank`, or each
+crate's page on crates.io) and the PyPI release, and
+[deprecate the npm packages](#publishing-to-npm), then cut the *next* patch
+version with the fix. This is why the three uploads are the last irreversible
+steps, after every other artifact is verified and published — everything before
+them is reversible.
 
 ## Before open-sourcing
 

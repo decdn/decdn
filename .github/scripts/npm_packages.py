@@ -10,7 +10,8 @@ loads. So `check` wants exactly these nine, whole and at one version. With
 version is checked.
 
 `upload` checks them, and then uploads each one npm does not have: the main
-package last, so nobody installs it before its platforms are there.
+package last, so nobody installs it before its platforms are there. It warns of
+one that npm has from another build.
 
 Run: python3 .github/scripts/npm_packages.py check [<dir>] [--version 0.4.0]
      python3 .github/scripts/npm_packages.py upload <dir> --version 0.4.0
@@ -19,6 +20,8 @@ Run: python3 .github/scripts/npm_packages.py check [<dir>] [--version 0.4.0]
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import re
 import subprocess
@@ -104,27 +107,36 @@ def check(directory: Path, version: str | None) -> list[str]:
     return errors
 
 
-def has(spec: str) -> bool:
-    """Whether npm has the version `spec` of a package."""
-    asked = subprocess.run(
-        ["npm", "view", spec, "version", "--json"], capture_output=True, text=True
-    )
+def ask(spec: str, field: str) -> object:
+    """What npm has as `field` of the version `spec` of a package, or None."""
+    asked = subprocess.run(["npm", "view", spec, field, "--json"], capture_output=True, text=True)
     if asked.returncode == 0:
-        # An npm before 11 answers a version it lacks with nothing.
-        return bool(asked.stdout.strip())
+        return json.loads(asked.stdout) if asked.stdout.strip() else None
     if "E404" in asked.stderr + asked.stdout:
-        return False
+        return None
     sys.exit(f"{asked.stdout}{asked.stderr}\nerror: cannot ask npm whether it has {spec}")
 
 
 def upload(directory: Path, version: str) -> None:
+    main = f"{MAIN}@{version}"
+    # decdn/sdk-typescript can publish under this name too.
+    if ask(main, "dist.integrity") is not None and ask(
+        main, "optionalDependencies"
+    ) != dict.fromkeys(BUILDS, version):
+        sys.exit(f"error: npm has another package as {main}; nothing was uploaded")
     found, _ = find(directory)
     for name in [*BUILDS, MAIN]:
         spec = f"{name}@{version}"
-        if has(spec):
-            print(f"npm has {spec} already", flush=True)
+        path = found[name][0].resolve()
+        there = ask(spec, "dist.integrity")
+        if there is not None:
+            digest = hashlib.sha512(path.read_bytes()).digest()
+            if there == f"sha512-{base64.b64encode(digest).decode()}":
+                print(f"npm has {spec} already", flush=True)
+            else:
+                print(f"::warning::npm has {spec} from another build, and keeps it", flush=True)
             continue
-        command = ["npm", "publish", str(found[name][0].resolve())]
+        command = ["npm", "publish", str(path)]
         # No script of a package runs.
         command += ["--access", "public", "--ignore-scripts"]
         # A release gets no tag here: npm makes it `latest`, unless it has a

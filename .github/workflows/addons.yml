@@ -235,7 +235,7 @@ jobs:
           package-manager-cache: false
       # npm gets the main package and this platform's. It asks the registry for
       # the other platforms', as for any user, and goes on without those it
-      # lacks.
+      # lacks. A build of this platform it took from there would be nested.
       - name: Install and load
         shell: bash
         working-directory: app
@@ -245,7 +245,7 @@ jobs:
         run: |
           cp ../src/crates/napi/scripts/smoke.mjs .
           echo '{"private": true}' > package.json
-          load='npm install --no-audit --no-fund ./decdn-client-[0-9]*.tgz ./decdn-client-'"$PLATFORM"'-*.tgz && node smoke.mjs'
+          load='npm install --no-audit --no-fund ./decdn-client-[0-9]*.tgz ./decdn-client-'"$PLATFORM"'-*.tgz && test ! -e node_modules/@decdn/client/node_modules && node smoke.mjs'
           if [ -n "$IMAGE" ]; then
             docker run --rm --volume "$PWD:/app" --workdir /app "$IMAGE" sh -euc "$load"
           else

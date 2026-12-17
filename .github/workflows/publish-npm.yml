@@ -176,5 +176,6 @@ jobs:
         run: |
           echo "::error::the npm upload of $TAG did not finish. Packages it uploaded stay" \
                "up. @decdn/client itself goes last, so nobody installs this version until" \
-               "it is whole. Re-run the failed job, or run:" \
+               "it is whole. Wait five minutes, since npm's answers can be that old, then" \
+               "re-run the failed job, or run:" \
                "gh workflow run publish-npm.yml --ref main -f tag=$TAG"

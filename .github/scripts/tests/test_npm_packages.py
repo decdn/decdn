@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import io
 import json
 import os
@@ -13,6 +15,7 @@ import tarfile
 from pathlib import Path
 
 import pytest
+import yaml
 
 SCRIPT = Path(__file__).resolve().parents[1] / "npm_packages.py"
 sys.path.insert(0, str(SCRIPT.parent))
@@ -73,6 +76,22 @@ def test_without_a_version_any_one_version_passes(packages) -> None:
     assert npm_packages.check(directory, None) == [f"{BUILDS[0]}: expected one package, found 2"]
 
 
+def test_packages_of_two_versions_fail(packages) -> None:
+    directory = packages("0.3.1")
+    tarball(directory, BUILDS[0], "0.3.1").unlink()
+    tarball(directory, BUILDS[0], "0.3.2")
+    # npm would take the build of 0.3.1 from the registry.
+    [error] = npm_packages.check(directory, None)
+    assert "differ in version" in error
+
+
+@pytest.mark.parametrize("job", ["build", "load"])
+def test_the_workflow_builds_and_loads_each_platform(job) -> None:
+    workflow = yaml.safe_load((SCRIPT.parents[1] / "workflows/addons.yml").read_text())
+    rows = workflow["jobs"][job]["strategy"]["matrix"]["include"]
+    assert sorted(row["platform"] for row in rows) == PLATFORMS
+
+
 def test_the_platforms_are_those_the_package_loads() -> None:
     source = (SCRIPT.parents[2] / "crates/napi/js/load.ts").read_text()
     listed = re.search(r"PLATFORMS = \[(.*?)\]", source, re.S)
@@ -123,7 +142,13 @@ def test_the_main_package_names_each_build_at_its_version(packages, depends) -> 
 
 
 @pytest.mark.parametrize(
-    "name, without", [(BUILDS[0], "decdn.node"), (BUILDS[0], "LICENSE-MIT"), (MAIN, "dist/index.js")]
+    "name, without",
+    [
+        (BUILDS[0], "decdn.node"),
+        (BUILDS[0], "LICENSE-MIT"),
+        (MAIN, "LICENSE-APACHE"),
+        (MAIN, "dist/index.js"),
+    ],
 )
 def test_a_package_without_its_files_fails(packages, name, without) -> None:
     directory = packages()
@@ -169,7 +194,9 @@ if args[0] == "view":
     if os.environ.get("NPM_VIEW") == "down":
         sys.exit("npm error code ECONNREFUSED")
     if spec in has:
-        print(json.dumps(spec.rpartition("@")[2]))
+        # As npm does, nothing for a field the package has not.
+        if args[2] in has[spec]:
+            print(json.dumps(has[spec][args[2]]))
     elif os.environ.get("NPM_VIEW") != "quiet":
         sys.exit("npm error code E404")
 elif os.environ.get("NPM_FAIL", "no package") in args[1]:
@@ -179,10 +206,29 @@ elif os.environ.get("NPM_FAIL", "no package") in args[1]:
 
 @pytest.fixture
 def upload(packages, tmp_path):
-    """Uploads the packages of a version to an npm that has the specs `has`."""
+    """Uploads the packages of `packed` as `version` to an npm that has the packages
+    `has`: the ones it is given, unless they are in `other`."""
 
-    def run(version: str = "0.4.0", has: tuple[str, ...] = (), **env: str):
-        directory = packages(version)
+    def run(
+        version: str = "0.4.0",
+        has: list[str] = [],
+        other: list[str] = [],
+        packed: str | None = None,
+        without: str | None = None,
+        **env: str,
+    ):
+        directory = packages(packed or version)
+        if without is not None:
+            tarball(directory, without, version).unlink()
+        builds = {"optionalDependencies": dict.fromkeys(BUILDS, version)}
+        there = {
+            name: {
+                "dist.integrity": integrity(directory, name, version),
+                **(builds if name == MAIN else {}),
+            }
+            for name in has
+        }
+        there |= {name: {"dist.integrity": "sha512-other"} for name in other}
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
         npm = bin_dir / "npm"
@@ -191,14 +237,15 @@ def upload(packages, tmp_path):
         log = tmp_path / "npm.log"
         log.touch()
         result = subprocess.run(
-            [sys.executable, SCRIPT, "upload", directory, "--version", version],
+            [sys.executable, SCRIPT, "upload", directory.name, "--version", version],
+            cwd=directory.parent,
             capture_output=True,
             text=True,
             env={
                 **os.environ,
                 "PATH": f"{bin_dir}:{os.environ['PATH']}",
                 "NPM_LOG": str(log),
-                "NPM_HAS": json.dumps(has),
+                "NPM_HAS": json.dumps({f"{k}@{version}": v for k, v in there.items()}),
                 **env,
             },
         )
@@ -206,6 +253,12 @@ def upload(packages, tmp_path):
         return result, [call for call in calls if call[0] == "publish"]
 
     return run
+
+
+def integrity(directory: Path, name: str, version: str) -> str:
+    """The hash npm gives of the tarball of a package."""
+    path = directory / f"{name.replace('@', '').replace('/', '-')}-{version}.tgz"
+    return "sha512-" + base64.b64encode(hashlib.sha512(path.read_bytes()).digest()).decode()
 
 
 def names(published: list[list[str]], version: str = "0.4.0") -> list[str]:
@@ -224,11 +277,13 @@ def test_the_main_package_goes_up_last(upload, view) -> None:
     for call in published:
         # No tag: npm then refuses to move `latest` back to an older version.
         assert call[2:] == ["--access", "public", "--ignore-scripts"]
+        # npm can take a relative path for a repository on GitHub.
         assert Path(call[1]).is_absolute()
 
 
-def test_a_prerelease_does_not_become_latest(upload) -> None:
-    result, published = upload("0.5.0-rc.1")
+@pytest.mark.parametrize("version", ["0.5.0-rc.1", "0.5.0-beta.1", "0.5.0-1"])
+def test_a_prerelease_does_not_become_latest(upload, version) -> None:
+    result, published = upload(version)
     assert result.returncode == 0, result.stderr
     assert len(published) == 9
     for call in published:
@@ -236,13 +291,31 @@ def test_a_prerelease_does_not_become_latest(upload) -> None:
 
 
 def test_a_rerun_uploads_only_what_npm_lacks(upload) -> None:
-    result, published = upload(has=tuple(f"{name}@0.4.0" for name in BUILDS[:3]))
+    result, published = upload(has=BUILDS[:3])
     assert result.returncode == 0, result.stderr
     assert names(published) == [*BUILDS[3:], MAIN]
+    assert "::warning::" not in result.stdout
+
+
+def test_a_rerun_tells_of_a_build_npm_has_from_another_run(upload) -> None:
+    # A build is not the same bytes twice, so this must not stop the rest.
+    result, published = upload(other=[BUILDS[0]])
+    assert result.returncode == 0, result.stderr
+    assert names(published) == [*BUILDS[1:], MAIN]
+    [warning] = [line for line in result.stdout.splitlines() if line.startswith("::warning::")]
+    assert f"{BUILDS[0]}@0.4.0" in warning
+
+
+def test_another_package_under_the_main_name_stops_the_upload(upload) -> None:
+    # decdn/sdk-typescript can publish @decdn/client too.
+    result, published = upload(other=[MAIN])
+    assert result.returncode != 0
+    assert published == []
+    assert f"{MAIN}@0.4.0" in result.stderr
 
 
 def test_a_rerun_of_a_whole_upload_does_nothing(upload) -> None:
-    result, published = upload(has=tuple(f"{name}@0.4.0" for name in [*BUILDS, MAIN]))
+    result, published = upload(has=[*BUILDS, MAIN])
     assert result.returncode == 0, result.stderr
     assert published == []
 
@@ -262,11 +335,35 @@ def test_an_npm_that_does_not_answer_uploads_nothing(upload) -> None:
     assert "ECONNREFUSED" in result.stderr
 
 
-def test_a_set_that_does_not_pass_the_check_uploads_nothing(upload) -> None:
+def test_a_version_of_the_http_client_is_not_uploaded(upload) -> None:
     result, published = upload("0.3.1")
     assert result.returncode != 0
     assert published == []
     assert "HTTP client" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "packed, without, why",
+    [("0.4.1", None, "is at 0.4.1, not 0.4.0"), ("0.4.0", BUILDS[0], "found 0")],
+)
+def test_a_set_that_does_not_pass_the_check_uploads_nothing(upload, packed, without, why) -> None:
+    result, published = upload(packed=packed, without=without)
+    assert result.returncode == 1
+    assert published == []
+    assert why in result.stderr
+
+
+def test_the_check_reports_by_its_exit_code(packages) -> None:
+    directory = packages()
+
+    def run(*args: str) -> int:
+        command = [sys.executable, SCRIPT, "check", directory, *args]
+        return subprocess.run(command, capture_output=True).returncode
+
+    assert run() == 0
+    assert run("--version", "0.4.1") == 1
+    tarball(directory, MAIN, "0.4.0").unlink()
+    assert run() == 1
 
 
 def test_a_lost_artifact_says_how_to_build_anew(tmp_path) -> None:
@@ -284,3 +381,9 @@ def test_a_version_alone_can_be_checked() -> None:
     assert run("--version", "0.4.0") == 0
     assert run("--version", "0.3.1") == 1
     assert run() == 2
+
+
+@pytest.mark.parametrize("args", [["packages"], ["--version", "0.4.0"]])
+def test_an_upload_needs_the_packages_and_the_version(args) -> None:
+    command = [sys.executable, SCRIPT, "upload", *args]
+    assert subprocess.run(command, capture_output=True).returncode == 2

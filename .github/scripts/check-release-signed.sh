@@ -91,7 +91,7 @@ verify_signed() {
      grep -qE '^\[GNUPG:\] (BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG|KEYREVOKED|KEYEXPIRED) ' <<<"$status"
   then
     die "$file.asc on release $TAG is not a good signature by a live key in KEYS.
-Nothing goes to crates.io or PyPI that no maintainer signature vouches for.
+Nothing goes to crates.io, PyPI or npm that no maintainer signature vouches for.
 $(cat "$WORK/gpg.err")"
   fi
 }
