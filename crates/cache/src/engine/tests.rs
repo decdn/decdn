@@ -2194,9 +2194,12 @@ struct RangeStubOrigin {
     /// The encoded `.meta` header of the genuine blob.
     header: Bytes,
     data: Bytes,
-    /// The outboard a read behind the header serves, whatever span it asks
-    /// for; `None` models a `.meta` cut short of its outboard.
+    /// The outboard behind the header. A read serves the part of its span
+    /// the outboard holds, so a short outboard serves short pages; `None`
+    /// models a `.meta` cut short of its outboard.
     outboard: Option<Bytes>,
+    /// Outboard bytes the origin served so far.
+    outboard_bytes: AtomicU64,
     support_range: bool,
     max_req: AtomicU64,
     /// Windows starting at or past this offset come back one byte short.
@@ -2241,6 +2244,7 @@ impl RangeStubOrigin {
             header: object.cut(object.header_len),
             data: Bytes::from(genuine.to_vec()),
             outboard: Some(outboard),
+            outboard_bytes: AtomicU64::new(0),
             support_range: true,
             max_req: AtomicU64::new(0),
             short_from: u64::MAX,
@@ -2269,9 +2273,11 @@ impl RangeStubOrigin {
         origin
     }
 
-    /// The outboard read behind the header.
+    /// The outboard read of `req`, a span of the `.meta` object behind the
+    /// header.
     fn outboard_read(
         &self,
+        req: crate::OriginRangeRequest,
     ) -> Pin<
         Box<
             dyn Future<Output = Result<crate::OriginRangeFetch, crate::OriginPullError>>
@@ -2287,8 +2293,19 @@ impl RangeStubOrigin {
                 )))
             });
         }
+        let header_len = u64::try_from(self.header.len()).unwrap_or(u64::MAX);
         let result = match &self.outboard {
-            Some(ob) => Ok(crate::OriginRangeFetch::Ranged { data: ob.clone() }),
+            Some(ob) => {
+                let held = |at: u64| {
+                    usize::try_from(at.saturating_sub(header_len))
+                        .unwrap_or(usize::MAX)
+                        .min(ob.len())
+                };
+                let data = ob.slice(held(req.fetch_start)..held(req.fetch_end));
+                self.outboard_bytes
+                    .fetch_add(u64::try_from(data.len()).unwrap_or(0), Ordering::SeqCst);
+                Ok(crate::OriginRangeFetch::Ranged { data })
+            }
             None => Err(crate::OriginPullError::Permanent(anyhow::anyhow!(
                 "stub `.meta` is shorter than the range"
             ))),
@@ -2330,7 +2347,7 @@ impl Origin for RangeStubOrigin {
         >,
     > {
         if key == self.meta_key {
-            return self.outboard_read();
+            return self.outboard_read(req);
         }
         if key != STUB_SOURCE {
             return Box::pin(async { Ok(crate::OriginRangeFetch::NotFound) });
@@ -2978,7 +2995,7 @@ async fn origin_range_wire_hard_faults_on_wrong_length_outboard() -> anyhow::Res
         "a wrong-length outboard must be a hard VerifyFailed, got {err:?}"
     );
     anyhow::ensure!(
-        engine.cached_outboard(hash, total).is_none(),
+        engine.cached_outboard_head(hash, total).is_none(),
         "a wrong-length outboard must not be cached"
     );
     Ok(())
@@ -3202,7 +3219,12 @@ async fn an_origin_without_data_does_not_lend_its_outboard() -> anyhow::Result<(
     orphan.support_range = false;
     let (engine, _tmp) = stub_engine(vec![orphan, serving]).await?;
     // The orphan's copy is cached, so the first draw tries the orphan first.
-    anyhow::ensure!(engine.inner.outboards.insert(hash, corrupt, RootId(0)));
+    let head = crate::outboard_cache::PageKey {
+        hash,
+        outboard_len: expected_outboard_len(total),
+        page: 0,
+    };
+    anyhow::ensure!(engine.inner.outboards.insert(head, corrupt, RootId(0)));
     for _ in 0..2 {
         let wire = engine
             .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
@@ -3214,9 +3236,165 @@ async fn an_origin_without_data_does_not_lend_its_outboard() -> anyhow::Result<(
         );
     }
     anyhow::ensure!(
-        engine.cached_outboard(hash, total) == Some(genuine),
+        engine.cached_outboard_head(hash, total) == Some(genuine),
         "the serving origin's outboard replaces the orphan's in the cache"
     );
+    Ok(())
+}
+
+/// A draw reads only the outboard pages that hold its range's nodes and
+/// their paths to the root, not the whole outboard (#3207). Draws of the
+/// first and the last chunk group read a small part of it; a draw of the
+/// whole blob then reads the rest, and no page twice.
+#[tokio::test]
+async fn a_draw_reads_only_the_outboard_its_range_needs() -> anyhow::Result<()> {
+    let (_, hash, origin, whole) = multi_window_stub();
+    let total = whole.blob_size();
+    let outboard_len = expected_outboard_len(total);
+    let origin = Arc::new(origin);
+    let tmp = tempfile::tempdir()?;
+    let engine = CacheEngine::open(
+        tmp.path(),
+        vec![root(Arc::clone(&origin) as Arc<dyn Origin>)],
+        64,
+    )
+    .await?;
+    // Eight nodes a page, so the outboard spans many pages.
+    engine.inner.outboards.set_page_bytes(512);
+    let groups = [
+        crate::range_pull::align_range(0, 1, total),
+        crate::range_pull::align_range(total - 1, 1, total),
+    ];
+    for aligned in groups {
+        let aligned = aligned.map_err(|e| anyhow::anyhow!("align: {e}"))?;
+        let wire = engine
+            .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+            .await?;
+        let (_, fault) = drain_wire(wire).await;
+        anyhow::ensure!(fault.is_none(), "a genuine origin ends cleanly: {fault:?}");
+    }
+    let read = origin.outboard_bytes.load(Ordering::SeqCst);
+    anyhow::ensure!(
+        read < outboard_len / 4,
+        "two one-group draws read {read} of {outboard_len} outboard bytes"
+    );
+    let wire = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &whole)
+        .await?;
+    let (_, fault) = drain_wire(wire).await;
+    anyhow::ensure!(fault.is_none(), "a genuine origin ends cleanly: {fault:?}");
+    let read = origin.outboard_bytes.load(Ordering::SeqCst);
+    anyhow::ensure!(
+        read == outboard_len,
+        "every page is read once: {read} of {outboard_len} bytes"
+    );
+    Ok(())
+}
+
+/// Opens of different blobs read their first outboard nodes at most
+/// [`crate::MAX_CONCURRENT_OUTBOARD_OPENS`] at a time: an open past the bound
+/// waits before it reads anything.
+#[tokio::test]
+async fn outboard_opens_beyond_the_bound_wait() -> anyhow::Result<()> {
+    use bao_tree::io::outboard::PreOrderMemOutboard;
+
+    let bound = crate::MAX_CONCURRENT_OUTBOARD_OPENS;
+    let mut origins = Vec::new();
+    let mut blobs = Vec::new();
+    for k in 0..=bound {
+        let mut data = local_outboard_pull_test_blob();
+        if let Some(first) = data.first_mut() {
+            *first = u8::try_from(k)?;
+        }
+        let ob = PreOrderMemOutboard::create(&data, crate::range_pull::IROH_BLOCK_SIZE);
+        let hash = Hash::from(*ob.root.as_bytes());
+        let total = u64::try_from(data.len())?;
+        let mut origin = RangeStubOrigin::serving(&data, Bytes::from(ob.data));
+        origin.gate_outboard = true;
+        origins.push(Arc::new(origin));
+        blobs.push((hash, total));
+    }
+    let roots = origins
+        .iter()
+        .map(|o| root(Arc::clone(o) as Arc<dyn Origin>))
+        .collect();
+    let tmp = tempfile::tempdir()?;
+    let engine = CacheEngine::open(tmp.path(), roots, 64).await?;
+    let draws: Vec<_> = blobs
+        .iter()
+        .map(|&(hash, total)| {
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                let aligned = crate::range_pull::align_range(0, 0, total).expect("aligns");
+                drop(
+                    engine
+                        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+                        .await,
+                );
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let reading: usize = origins
+        .iter()
+        .map(|o| o.outboard_fetches.load(Ordering::SeqCst))
+        .sum();
+    for draw in draws {
+        draw.abort();
+    }
+    anyhow::ensure!(
+        reading == bound,
+        "{} opens of different blobs, {reading} outboard reads at once, bound {bound}",
+        bound + 1
+    );
+    Ok(())
+}
+
+/// A draw takes its range-pull permit after its outboard read, so draws
+/// stuck on a slow outboard hold no permit and another blob's draw still
+/// runs (#3207).
+#[tokio::test]
+async fn draws_stuck_on_the_outboard_hold_no_range_permit() -> anyhow::Result<()> {
+    use bao_tree::io::outboard::PreOrderMemOutboard;
+
+    let (stuck_data, stuck_hash, serving, stuck_aligned) = multi_window_stub();
+    let mut stuck = RangeStubOrigin::serving(&stuck_data, serving.outboard.unwrap_or_default());
+    stuck.gate_outboard = true;
+    let data = local_outboard_pull_test_blob();
+    let ob = PreOrderMemOutboard::create(&data, crate::range_pull::IROH_BLOCK_SIZE);
+    let hash = Hash::from(*ob.root.as_bytes());
+    let total = u64::try_from(data.len())?;
+    let other = RangeStubOrigin::serving(&data, Bytes::from(ob.data));
+    let (engine, _tmp) = stub_engine(vec![stuck, other]).await?;
+
+    let draws: Vec<_> = (0..crate::MAX_CONCURRENT_RANGE_PULLS)
+        .map(|_| {
+            let engine = engine.clone();
+            let aligned = stuck_aligned.clone();
+            tokio::spawn(async move {
+                drop(
+                    engine
+                        .origin_range_wire(stuck_hash, ANY_NAMESPACE, &aligned)
+                        .await,
+                );
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let aligned =
+        crate::range_pull::align_range(0, 0, total).map_err(|e| anyhow::anyhow!("align: {e}"))?;
+    let wire = tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.origin_range_wire(hash, ANY_NAMESPACE, &aligned),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("the draw waited on a permit a stuck outboard read holds"))??;
+    let (_, fault) = drain_wire(wire).await;
+    anyhow::ensure!(fault.is_none(), "the other blob serves cleanly: {fault:?}");
+    for draw in draws {
+        draw.abort();
+    }
     Ok(())
 }
 

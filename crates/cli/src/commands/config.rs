@@ -1083,7 +1083,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # origin_probe_negative_ttl_sec = 2        # TTL for a memoised negative (absent) live-origin probe answer; short on purpose so a stale absent cannot hide newly-available own content for long (#1130 pt3)
 # origin_probe_fault_ttl_sec = 5           # TTL for a memoised fault (backend outage) live-origin probe answer; the memo is per hash, so this collapses one hash's repeats rather than a namespace's load. Must satisfy origin_probe_negative_ttl_sec <= this <= origin_probe_ttl_sec: patient enough to beat the negative TTL on a retried hash, eager enough that a recovered origin stops refusing clients soon (#1130 pt3, #1789 item 6)
 # origin_probe_timeout_ms = 2000           # ceiling on one live .meta walk of the origin roots; on timeout the node does not advertise the blob and memoises the fault for one fault TTL (#1130 pt3)
-# origin_probe_memo_capacity = 4096        # max distinct hashes held in the live-origin probe memo; bounds memo memory under a random-hash request flood (#1130 pt3)
+# origin_probe_memo_capacity = 4096        # max distinct hashes per answer class in the live-origin probe memo (present, and absent or fault, apart); bounds memo memory under a random-hash request flood (#1130 pt3)
 # eviction_high_water_pct = 90             # LRU driver evicts above this % of cache_size_mb (#1173); bounds [60,95]
 # eviction_target_pct = 80                 # LRU driver evicts down to this % (#1173); bounds [40,90], must be <= high_water-5
 # eviction_per_sweep_budget = 16           # max LRU victims per tick before yielding (#1173); bounds [1,256]

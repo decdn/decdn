@@ -1,69 +1,88 @@
-//! A byte-bounded, least-recently-used memory cache of origin outboards, each
-//! read from behind a blob's `.meta` header (ADR 037 § Origin-tier
+//! A byte-bounded, least-recently-used memory cache of origin outboard pages,
+//! each read from behind a blob's `.meta` header (ADR 037 § Origin-tier
 //! pull-through: ranged fetch + external outboard).
 //!
-//! An outboard is content-derived and `blob / 256` bytes. Every draw of a fill
-//! reads it from this cache, so the origin serves it once per hash while the
-//! entry stays cached.
+//! An outboard is content-derived and `blob / 256` bytes. A draw reads only
+//! the pages that hold the nodes its range needs
+//! ([`crate::origin_outboard::OriginOutboard`]): about `span / 256` bytes plus
+//! the pages of the range's ancestors. The pages near the tree's root serve
+//! every draw of a blob, so they stay hot across draws, and the origin serves
+//! each page once per hash while it stays cached.
 //!
-//! The cache holds only outboards that passed the engine's exact-length gate
-//! on the outboard read, each tagged with the origin that served it. A verify
-//! fault evicts the copy the failed draw used
-//! ([`OutboardCache::evict_if_same`]), so a bad copy is read again, not reused.
+//! The cache holds only pages of the exact length, each tagged with the
+//! origin root that served it. A verify fault evicts the copies of the pages
+//! the failed draw used ([`OutboardCache::evict_if_same`]), so a bad copy is
+//! read again, not reused.
 //!
 //! [`OutboardCache`] is a cheap, cloneable handle. Every method takes the lock
 //! for one synchronous map operation and returns, so no caller can hold it
 //! across an await.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
 use iroh_blobs::Hash;
 
 use crate::engine::RootId;
+use crate::flights::Flights;
 
-/// Total outboard bytes the cache holds. An outboard is about 0.4% of its blob,
-/// so this holds the outboards of about five 13 GB blobs at once. An outboard
-/// larger than this (a blob over 64 GiB) is never cached, and each draw of that
-/// blob reads it from the origin.
+/// The length of one outboard page, a whole number of 64-byte hash pairs. One
+/// page holds the nodes of about 16 MiB of blob.
+pub(crate) const OUTBOARD_PAGE_BYTES: u64 = 64 * 1024;
+
+/// Total outboard bytes the cache holds: 4096 full pages, the nodes of about
+/// 64 GiB of blob.
 pub(crate) const OUTBOARD_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Entries the cache holds, whatever their bytes. Small blobs have tiny
-/// outboards, so the byte budget alone would let the entry count, and the
-/// `O(n)` eviction scan, grow very large.
-pub(crate) const OUTBOARD_CACHE_ENTRIES: usize = 4096;
+/// Pages the cache holds, whatever their bytes. A small blob's outboard is one
+/// short page, so the byte budget alone would let the page count grow very
+/// large.
+pub(crate) const OUTBOARD_CACHE_ENTRIES: usize = 8192;
 
-/// A cached outboard and the id of the origin root that served it.
-#[derive(Debug, Clone)]
-pub(crate) struct CachedOutboard {
-    /// The outboard bytes, of the exact length for the blob size they were
-    /// gated against.
-    pub(crate) bytes: Bytes,
-    /// The serving root.
-    pub(crate) root: RootId,
+/// One page of one blob's outboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PageKey {
+    /// The blob.
+    pub(crate) hash: Hash,
+    /// The whole outboard's length, from the blob size the reader was gated
+    /// against.
+    pub(crate) outboard_len: u64,
+    /// The page index: the page starts at `page * page_bytes`.
+    pub(crate) page: u64,
+}
+
+/// A cached page, the root that served it, and the tick of its last use.
+#[derive(Debug)]
+struct Entry {
+    bytes: Bytes,
+    root: RootId,
+    used: u64,
 }
 
 /// Cloneable handle to the shared cache state.
 #[derive(Debug, Clone)]
 pub(crate) struct OutboardCache {
     state: Arc<Mutex<State>>,
+    /// One async lock per page an origin read is fetching
+    /// ([`Self::flight`]).
+    flights: Arc<Flights<PageKey, tokio::sync::Mutex<()>>>,
 }
 
 /// The cache state behind the handle's mutex.
-///
-/// Eviction scans every entry for the least recent one. That is `O(n)` under
-/// the lock, and `n` is at most `max_entries`.
 #[derive(Debug)]
 struct State {
-    /// Each entry is the outboard and the tick of its last use.
-    entries: HashMap<Hash, (CachedOutboard, u64)>,
+    entries: HashMap<PageKey, Entry>,
+    /// Every entry by the tick of its last use; the first is the least recent.
+    by_use: BTreeMap<u64, PageKey>,
     /// Sum of the entries' lengths.
     bytes: u64,
     /// Largest `bytes` the cache holds.
     budget: u64,
     /// Largest entry count the cache holds.
     max_entries: usize,
+    /// The page length readers split outboards into.
+    page_bytes: u64,
     /// Use counter. A larger tick is a more recent use.
     tick: u64,
 }
@@ -74,71 +93,136 @@ fn len64(bytes: &Bytes) -> u64 {
 }
 
 impl State {
-    fn remove(&mut self, hash: Hash) {
-        if let Some((entry, _)) = self.entries.remove(&hash) {
+    fn remove(&mut self, key: &PageKey) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.by_use.remove(&entry.used);
             self.bytes = self.bytes.saturating_sub(len64(&entry.bytes));
+        }
+    }
+
+    const fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.saturating_add(1);
+        self.tick
+    }
+
+    fn remove_where(&mut self, gone: impl Fn(&PageKey, &Entry) -> bool) {
+        let keys: Vec<PageKey> = self
+            .entries
+            .iter()
+            .filter(|(key, entry)| gone(key, entry))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in &keys {
+            self.remove(key);
         }
     }
 }
 
 impl OutboardCache {
-    /// An empty cache that holds at most `budget` outboard bytes in at most
-    /// `max_entries` entries.
-    pub(crate) fn new(budget: u64, max_entries: usize) -> Self {
+    /// An empty cache that holds at most `budget` bytes in at most
+    /// `max_entries` pages of `page_bytes` each.
+    pub(crate) fn new(budget: u64, max_entries: usize, page_bytes: u64) -> Self {
         Self {
             state: Arc::new(Mutex::new(State {
                 entries: HashMap::new(),
+                by_use: BTreeMap::new(),
                 bytes: 0,
                 budget,
                 max_entries,
+                page_bytes,
                 tick: 0,
             })),
+            flights: Arc::new(Flights::default()),
         }
+    }
+
+    /// The async lock that serializes origin reads of the page `key`. A
+    /// reader that misses locks it, checks the cache again, and only then
+    /// reads from the origin, so concurrent draws of one cold page read it
+    /// once.
+    pub(crate) fn flight(&self, key: PageKey) -> Arc<tokio::sync::Mutex<()>> {
+        self.flights.get(key)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The cached outboard for `hash` if its length is `expected_len`, marked
-    /// as the most recent use. An entry of another length was gated against a
-    /// different probed blob size; it is dropped and reads as a miss.
-    pub(crate) fn get(&self, hash: Hash, expected_len: u64) -> Option<CachedOutboard> {
+    /// The page length readers split outboards into.
+    pub(crate) fn page_bytes(&self) -> u64 {
+        self.lock().page_bytes
+    }
+
+    /// Set the page length and drop every page, for tests that need an
+    /// outboard of many pages from a small blob.
+    #[cfg(test)]
+    pub(crate) fn set_page_bytes(&self, page_bytes: u64) {
         let mut state = self.lock();
-        let len = len64(&state.entries.get(&hash)?.0.bytes);
-        if len != expected_len {
-            state.remove(hash);
-            return None;
-        }
-        state.tick = state.tick.saturating_add(1);
-        let tick = state.tick;
-        state.entries.get_mut(&hash).map(|(entry, used)| {
-            *used = tick;
-            entry.clone()
+        state.entries.clear();
+        state.by_use.clear();
+        state.bytes = 0;
+        state.page_bytes = page_bytes;
+    }
+
+    /// The page `key` if the root `root` served it, marked as the most recent
+    /// use. A page another root served reads as a miss and stays cached.
+    pub(crate) fn get(&self, key: PageKey, root: RootId) -> Option<Bytes> {
+        let mut state = self.lock();
+        let used = state
+            .entries
+            .get(&key)
+            .filter(|entry| entry.root == root)?
+            .used;
+        let tick = state.next_tick();
+        state.by_use.remove(&used);
+        state.by_use.insert(tick, key);
+        state.entries.get_mut(&key).map(|entry| {
+            entry.used = tick;
+            entry.bytes.clone()
         })
+    }
+
+    /// The root that served the first page of `hash`'s `outboard_len`-byte
+    /// outboard, if that page is cached. A peek: it does not mark a use.
+    pub(crate) fn cached_root(&self, hash: Hash, outboard_len: u64) -> Option<RootId> {
+        let key = PageKey {
+            hash,
+            outboard_len,
+            page: 0,
+        };
+        self.lock().entries.get(&key).map(|entry| entry.root)
+    }
+
+    /// The cached page `key` and the root that served it, without marking a
+    /// use.
+    #[cfg(test)]
+    pub(crate) fn peek(&self, key: PageKey) -> Option<(Bytes, RootId)> {
+        self.lock()
+            .entries
+            .get(&key)
+            .map(|entry| (entry.bytes.clone(), entry.root))
     }
 
     /// [`Self::insert_if_live`] for a root that always serves.
     #[cfg(test)]
-    pub(crate) fn insert(&self, hash: Hash, bytes: Bytes, root: RootId) -> bool {
-        self.insert_if_live(hash, bytes, root, || true)
+    pub(crate) fn insert(&self, key: PageKey, bytes: Bytes, root: RootId) -> bool {
+        self.insert_if_live(key, bytes, root, || true)
     }
 
-    /// Cache `bytes` for `hash` as served by the root `root`, evicting the
-    /// least recently used entries until it fits in both the byte budget and
-    /// the entry count. Returns `false`, caching nothing, for an outboard
-    /// larger than the whole budget. An empty outboard (a blob of one chunk
-    /// group has no interior nodes) costs no origin read to repeat, so it is
-    /// not cached and returns `true`.
+    /// Cache `bytes` as the page `key` served by the root `root`, evicting
+    /// the least recently used pages until it fits in both the byte budget
+    /// and the page count. Replaces any copy of the page another root served.
+    /// Returns `false`, caching nothing, for a page larger than the whole
+    /// budget. An empty page caches nothing and returns `true`.
     ///
     /// `live` says whether `root` still serves, checked under the cache's
     /// lock. A root a swap removed caches nothing, and this returns `true`.
     /// The swap purges under the same lock after it publishes the new roots,
-    /// so a fetch that finishes around the swap leaves no entry for a removed
+    /// so a read that finishes around the swap leaves no page for a removed
     /// root.
     pub(crate) fn insert_if_live(
         &self,
-        hash: Hash,
+        key: PageKey,
         bytes: Bytes,
         root: RootId,
         live: impl FnOnce() -> bool,
@@ -154,60 +238,55 @@ impl OutboardCache {
         if len > state.budget || state.max_entries == 0 {
             return false;
         }
-        state.remove(hash);
+        state.remove(&key);
         while state.bytes.saturating_add(len) > state.budget
             || state.entries.len() >= state.max_entries
         {
-            let Some(oldest) = state
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, used))| *used)
-                .map(|(h, _)| *h)
-            else {
+            let Some((_, oldest)) = state.by_use.pop_first() else {
                 break;
             };
-            state.remove(oldest);
+            if let Some(entry) = state.entries.remove(&oldest) {
+                state.bytes = state.bytes.saturating_sub(len64(&entry.bytes));
+            }
         }
-        state.tick = state.tick.saturating_add(1);
-        let tick = state.tick;
+        let tick = state.next_tick();
         state.bytes = state.bytes.saturating_add(len);
-        state
-            .entries
-            .insert(hash, (CachedOutboard { bytes, root }, tick));
+        state.by_use.insert(tick, key);
+        state.entries.insert(
+            key,
+            Entry {
+                bytes,
+                root,
+                used: tick,
+            },
+        );
         true
     }
 
-    /// Drop every outboard that one of `roots` served.
+    /// Drop every page that one of `roots` served.
     pub(crate) fn purge_roots(&self, roots: &[RootId]) {
         if roots.is_empty() {
             return;
         }
+        self.lock()
+            .remove_where(|_, entry| roots.contains(&entry.root));
+    }
+
+    /// Drop the page `key` only if the cached copy is the one at `addr`
+    /// (`Bytes::as_ptr`), the copy a failed draw used. A newer copy another
+    /// draw read since stays cached.
+    pub(crate) fn evict_if_same(&self, key: PageKey, addr: usize) {
         let mut state = self.lock();
-        let gone: Vec<Hash> = state
+        if state
             .entries
-            .iter()
-            .filter(|(_, (entry, _))| roots.contains(&entry.root))
-            .map(|(hash, _)| *hash)
-            .collect();
-        for hash in gone {
-            state.remove(hash);
+            .get(&key)
+            .is_some_and(|entry| entry.bytes.as_ptr().addr() == addr)
+        {
+            state.remove(&key);
         }
     }
 
-    /// Drop the cached outboard for `hash` only if it is `used`, the copy a
-    /// failed draw verified against. A newer copy that another draw read after
-    /// the failure stays cached.
-    pub(crate) fn evict_if_same(&self, hash: Hash, used: &Bytes) {
-        let mut state = self.lock();
-        let same = state.entries.get(&hash).is_some_and(|(entry, _)| {
-            entry.bytes.as_ptr() == used.as_ptr() && entry.bytes.len() == used.len()
-        });
-        if same {
-            state.remove(hash);
-        }
-    }
-
-    /// Sum of the cached outboards' lengths.
+    /// Sum of the cached pages' lengths.
     #[cfg(test)]
     pub(crate) fn bytes(&self) -> u64 {
         self.lock().bytes

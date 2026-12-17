@@ -74,11 +74,12 @@ impl OriginRoot {
 /// Result of an [`Origin::read_range`] call ([ADR 037 §Origin-tier
 /// pull-through](https://github.com/decdn/decdn/blob/main/adr/037-regional-proxy-warming.md), #823).
 ///
-/// A range-scoped origin pull reads the outboard behind a blob's `.meta`
-/// header once, then reads the requested byte span of a source path in
-/// windows of at most [`crate::RANGE_PULL_WINDOW_BYTES`], verifying them
-/// against the root `H` before any byte is imported or served, with memory
-/// bounded by the window rather than the span (#2065). The verifier is the
+/// A range-scoped origin pull reads the requested byte span of a source path
+/// in windows of at most [`crate::RANGE_PULL_WINDOW_BYTES`], and the outboard
+/// behind the blob's `.meta` header page by page, as the encode needs its
+/// nodes. It verifies both against the root `H` before any byte is imported
+/// or served, so its memory and origin egress follow the span rather than
+/// the blob (#2065, #3207). The verifier is the
 /// engine: one [`bao_tree::io::fsm::encode_ranges_validated`] pass on the
 /// [`crate::CacheEngine::origin_range_wire`] path.
 pub enum OriginRangeFetch {

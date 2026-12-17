@@ -78,7 +78,6 @@ async fn window_reader_reads_across_windows_and_fetches_each_once() {
         hash,
         "blob".to_owned(),
         &aligned,
-        Bytes::new(),
         None,
         ReadGuard::none(),
         None,

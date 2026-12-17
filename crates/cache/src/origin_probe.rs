@@ -58,6 +58,10 @@ pub const DEFAULT_ORIGIN_PROBE_TIMEOUT: Duration =
 pub const DEFAULT_ORIGIN_PROBE_MEMO_CAPACITY: usize =
     decdn_config_types::DEFAULT_ORIGIN_PROBE_MEMO_CAPACITY as usize;
 
+/// The shortest time between two sweeps of one full memo map. Between
+/// sweeps, a full map evicts one arbitrary entry per insert.
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+
 /// A memoised existence answer for a hash against the configured origins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Presence {
@@ -101,9 +105,23 @@ impl MemoAnswer for Presence {
 }
 
 /// Bounded, lazily-expiring memo of origin-probe answers, keyed by `K`.
+///
+/// `Present` answers live in their own map, and `Absent` and `Fault` answers
+/// in another, each bounded by the capacity. So a flood of negative or fault
+/// answers, which costs a requester nothing to cause, never evicts a positive
+/// one. A key sits in one map at a time.
+///
+/// A full map sweeps its expired entries at most once per
+/// [`SWEEP_INTERVAL`], so an insert under a flood costs `O(1)` amortized
+/// instead of a scan of the whole map each time.
 #[derive(Debug)]
 pub struct OriginProbeMemo<K = Hash, V = Presence> {
-    entries: HashMap<K, Entry<V>>,
+    positive: HashMap<K, Entry<V>>,
+    negative: HashMap<K, Entry<V>>,
+    /// When the positive map last swept its expired entries.
+    positive_swept: Option<Instant>,
+    /// When the negative map last swept its expired entries.
+    negative_swept: Option<Instant>,
     positive_ttl: Duration,
     negative_ttl: Duration,
     fault_ttl: Duration,
@@ -139,7 +157,8 @@ pub struct OriginProbePolicy {
     /// Per-probe ceiling on the live origin walk
     /// (`cache.origin_probe_timeout_ms`).
     pub timeout: Duration,
-    /// Max distinct hashes held in the memo
+    /// Max distinct keys held per answer class: up to this many `Present`
+    /// answers, and as many `Absent` and `Fault` answers besides
     /// (`cache.origin_probe_memo_capacity`).
     pub capacity: usize,
 }
@@ -166,7 +185,10 @@ where
     #[must_use]
     pub fn new(policy: OriginProbePolicy) -> Self {
         Self {
-            entries: HashMap::new(),
+            positive: HashMap::new(),
+            negative: HashMap::new(),
+            positive_swept: None,
+            negative_swept: None,
             positive_ttl: policy.positive_ttl,
             negative_ttl: policy.negative_ttl,
             fault_ttl: policy.fault_ttl,
@@ -191,72 +213,96 @@ where
     /// Expired entries are swept in passing so a stale answer is never returned
     /// and the map does not accrete dead entries on the read path.
     pub fn get(&mut self, key: K, now: Instant) -> Option<V> {
-        match self.entries.get(&key) {
-            Some(entry) if entry.expires_at > now => Some(entry.answer.clone()),
-            Some(_) => {
-                self.entries.remove(&key);
-                None
+        for map in [&mut self.positive, &mut self.negative] {
+            match map.get(&key) {
+                Some(entry) if entry.expires_at > now => return Some(entry.answer.clone()),
+                Some(_) => {
+                    map.remove(&key);
+                    return None;
+                }
+                None => {}
             }
-            None => None,
         }
+        None
     }
 
-    /// Record `answer` for `key`, valid for one TTL from `now`. Enforces the
-    /// capacity bound: expired entries are swept first, and if the map is still
-    /// at capacity one arbitrary live entry is dropped to make room, so the memo
-    /// can never exceed `capacity` distinct keys regardless of probe volume.
+    /// Record `answer` for `key`, valid for one TTL from `now`, in the map
+    /// of its class, and drop any answer for `key` from the other map.
+    /// Enforces the capacity bound per map: a full map sweeps its expired
+    /// entries first, at most once per [`SWEEP_INTERVAL`], and if it is still
+    /// at capacity one arbitrary entry of the same map is dropped to make
+    /// room. So neither map ever exceeds `capacity` distinct keys, and a
+    /// negative or fault answer never evicts a positive one.
     pub fn insert(&mut self, key: K, answer: V, now: Instant) {
-        let ttl = match answer.class() {
-            Presence::Present(_) => self.positive_ttl,
-            Presence::Absent => self.negative_ttl,
-            Presence::Fault => self.fault_ttl,
+        let (ttl, positive) = match answer.class() {
+            Presence::Present(_) => (self.positive_ttl, true),
+            Presence::Absent => (self.negative_ttl, false),
+            Presence::Fault => (self.fault_ttl, false),
         };
         let expires_at = now + ttl;
+        let capacity = self.capacity;
+        let (map, swept, other) = if positive {
+            (
+                &mut self.positive,
+                &mut self.positive_swept,
+                &mut self.negative,
+            )
+        } else {
+            (
+                &mut self.negative,
+                &mut self.negative_swept,
+                &mut self.positive,
+            )
+        };
+        other.remove(&key);
         // Refreshing an existing key never grows the map.
-        if let std::collections::hash_map::Entry::Occupied(mut occupied) = self.entries.entry(key) {
+        if let std::collections::hash_map::Entry::Occupied(mut occupied) = map.entry(key) {
             occupied.insert(Entry { answer, expires_at });
             return;
         }
-        if self.entries.len() >= self.capacity {
-            self.sweep_expired(now);
+        if map.len() >= capacity
+            && swept.is_none_or(|at| now.saturating_duration_since(at) >= SWEEP_INTERVAL)
+        {
+            map.retain(|_, e| e.expires_at > now);
+            *swept = Some(now);
         }
-        if self.entries.len() >= self.capacity {
+        if map.len() >= capacity {
             // Still full of live entries: evict one arbitrary key. HashMap
             // iteration order is unspecified, which is an acceptable eviction
             // policy for a best-effort existence cache (no LRU dependency).
-            if let Some(&victim) = self.entries.keys().next() {
-                self.entries.remove(&victim);
+            if let Some(&victim) = map.keys().next() {
+                map.remove(&victim);
             }
         }
-        self.entries.insert(key, Entry { answer, expires_at });
+        map.insert(key, Entry { answer, expires_at });
     }
 
     /// Drop every entry whose key matches `pred`.
     pub fn forget(&mut self, pred: impl Fn(&K) -> bool) {
-        self.entries.retain(|k, _| !pred(k));
+        self.positive.retain(|k, _| !pred(k));
+        self.negative.retain(|k, _| !pred(k));
     }
 
     /// Number of entries, live or expired, whose key matches `pred`.
     #[cfg(test)]
     pub(crate) fn count_where(&self, pred: impl Fn(&K) -> bool) -> usize {
-        self.entries.keys().filter(|k| pred(k)).count()
-    }
-
-    /// Drop every entry whose TTL has passed.
-    fn sweep_expired(&mut self, now: Instant) {
-        self.entries.retain(|_, e| e.expires_at > now);
+        self.positive
+            .keys()
+            .chain(self.negative.keys())
+            .filter(|k| pred(k))
+            .count()
     }
 
     /// Number of memoised entries (test/introspection aid).
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.positive.len() + self.negative.len()
     }
 
     /// Whether the memo holds no entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.positive.is_empty() && self.negative.is_empty()
     }
 }
 

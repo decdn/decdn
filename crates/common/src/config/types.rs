@@ -523,11 +523,14 @@ pub struct CacheConfig {
     /// fault TTL, and the first origin's overrun counts against its circuit
     /// breaker.
     pub origin_probe_timeout_ms: Option<u64>,
-    /// Maximum distinct hashes held in the live-origin probe memo (#1130 pt3).
-    /// Absent => [`crate::config::DEFAULT_ORIGIN_PROBE_MEMO_CAPACITY`] (4096).
-    /// Bounds memo memory under a random-hash request flood; the cache is
-    /// best-effort, so at capacity one arbitrary entry is dropped to admit a new
-    /// answer (expired entries reclaimed first).
+    /// Maximum distinct keys held per answer class in the live-origin probe
+    /// memo (#1130 pt3): this many `Present` answers, and as many `Absent`
+    /// and `Fault` answers besides, so a negative answer never evicts a
+    /// positive one. Absent =>
+    /// [`crate::config::DEFAULT_ORIGIN_PROBE_MEMO_CAPACITY`] (4096). Bounds
+    /// memo memory under a random-hash request flood; the cache is
+    /// best-effort, so a full class drops one arbitrary entry of its own to
+    /// admit a new answer (expired entries reclaimed first).
     pub origin_probe_memo_capacity: Option<u64>,
     /// Cache eviction driver: percent of [`Self::cache_size_mb`] above which
     /// the driver actively evicts (#1173, ADR 040). Absent =>

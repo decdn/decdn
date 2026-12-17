@@ -1,4 +1,4 @@
-use super::{OriginProbeMemo, OriginProbePolicy, Presence};
+use super::{OriginProbeMemo, OriginProbePolicy, Presence, SWEEP_INTERVAL};
 use crate::Hash;
 use std::time::{Duration, Instant};
 
@@ -105,13 +105,102 @@ fn expired_entries_are_reclaimed_before_evicting_live_ones() {
     // A later insert past the first two's TTL should reclaim expired space
     // rather than the map growing.
     let t1 = t0 + Duration::from_secs(11);
-    memo.insert(hash(12), Presence::Present(9), t1);
-    assert!(memo.len() <= cap);
+    memo.insert(hash(12), Presence::Absent, t1);
+    assert_eq!(memo.len(), 1, "both expired entries are reclaimed");
     assert_eq!(
         memo.get(hash(12), t1),
-        Some(Presence::Present(9)),
+        Some(Presence::Absent),
         "the fresh entry is retained",
     );
+}
+
+/// A full map sweeps its expired entries at most once per
+/// [`SWEEP_INTERVAL`]: between sweeps it evicts one arbitrary entry per
+/// insert instead of scanning the map.
+#[test]
+fn a_full_map_sweeps_at_most_once_per_interval() {
+    let mut memo = OriginProbeMemo::new(OriginProbePolicy {
+        positive_ttl: Duration::from_secs(100),
+        negative_ttl: Duration::from_millis(100),
+        fault_ttl: Duration::from_millis(100),
+        timeout: Duration::from_secs(2),
+        capacity: 2,
+    });
+    let t0 = Instant::now();
+    memo.insert(hash(1), Presence::Absent, t0);
+    memo.insert(hash(2), Presence::Absent, t0);
+    let t1 = t0 + Duration::from_secs(2);
+    memo.insert(hash(3), Presence::Absent, t1);
+    assert_eq!(memo.len(), 1, "the first full insert sweeps both expired");
+    memo.insert(hash(4), Presence::Absent, t1);
+    // Both live entries expire at t1 + 100 ms, but the last sweep was at t1.
+    memo.insert(hash(5), Presence::Absent, t1 + Duration::from_millis(500));
+    assert_eq!(
+        memo.len(),
+        2,
+        "no sweep inside the interval: one is evicted"
+    );
+    memo.insert(hash(6), Presence::Absent, t1 + SWEEP_INTERVAL);
+    assert_eq!(
+        memo.len(),
+        1,
+        "the next interval sweeps every expired entry"
+    );
+}
+
+/// A flood of negative and fault answers never evicts a positive one: each
+/// class has its own bound (#3209).
+#[test]
+fn negative_answers_never_evict_positive_ones() {
+    let cap = 4;
+    let mut memo = OriginProbeMemo::new(OriginProbePolicy {
+        positive_ttl: Duration::from_secs(100),
+        negative_ttl: Duration::from_secs(100),
+        fault_ttl: Duration::from_secs(100),
+        timeout: Duration::from_secs(2),
+        capacity: cap,
+    });
+    let t0 = Instant::now();
+    for seed in 0..4 {
+        memo.insert(hash(seed), Presence::Present(u64::from(seed)), t0);
+    }
+    for seed in 100..200 {
+        let answer = if seed % 2 == 0 {
+            Presence::Absent
+        } else {
+            Presence::Fault
+        };
+        memo.insert(hash(seed), answer, t0);
+    }
+    for seed in 0..4 {
+        assert_eq!(
+            memo.get(hash(seed), t0),
+            Some(Presence::Present(u64::from(seed))),
+            "positive {seed} survives the flood"
+        );
+    }
+    assert_eq!(memo.len(), 2 * cap, "each class stays within its bound");
+}
+
+/// A key moves between the maps as its answer changes class, and sits in one
+/// map at a time.
+#[test]
+fn a_key_moves_to_the_map_of_its_new_class() {
+    let mut memo = OriginProbeMemo::new(OriginProbePolicy {
+        positive_ttl: Duration::from_secs(10),
+        negative_ttl: Duration::from_secs(10),
+        fault_ttl: Duration::from_secs(5),
+        timeout: Duration::from_secs(2),
+        capacity: 2,
+    });
+    let t0 = Instant::now();
+    memo.insert(hash(30), Presence::Present(5), t0);
+    memo.insert(hash(30), Presence::Fault, t0);
+    assert_eq!(memo.len(), 1);
+    assert_eq!(memo.get(hash(30), t0), Some(Presence::Fault));
+    memo.insert(hash(30), Presence::Present(6), t0);
+    assert_eq!(memo.len(), 1);
+    assert_eq!(memo.get(hash(30), t0), Some(Presence::Present(6)));
 }
 
 #[test]
