@@ -8,9 +8,8 @@ import { test } from "node:test";
 import { ENTRY, KEY, nowhere, scratch } from "./package.mjs";
 
 /** Runs `code` in a process of its own, which must end without help. `client`
- * is an open client in it, and `get()` starts a download that fails. `before`
- * runs before the client opens. */
-function runs(t, code, { status = 0, before = "" } = {}) {
+ * is an open client in it, and `get()` starts a download that fails. */
+function runs(t, code, { status = 0 } = {}) {
   const dir = scratch(t);
   const settings = JSON.stringify(nowhere(join(dir, "client")));
   const ran = spawnSync(
@@ -25,7 +24,6 @@ function runs(t, code, { status = 0, before = "" } = {}) {
         const pays = { key, funds: "own" };
         const get = () =>
           client.get(uri, ${JSON.stringify(join(dir, "out.bin"))}, pays);
-        ${before}
         const client = await Client.open(${settings});
         ${code}
       `,
@@ -100,26 +98,23 @@ test("a process can exit with a download and a read under way", (t) => {
 // The exit handlers of the C library take down what the threads of a client
 // use, so one that still runs then can abort the process. That is rare: these
 // look for the threads. A client has one of its own, and those of its runtime.
-// The addon has a runtime too, with threads of the same name.
 const THREADS = `
   const { readdirSync, readFileSync } = await import("node:fs");
-  const named = (wanted) =>
+  const threads = () =>
     readdirSync("/proc/self/task").filter((id) => {
       try {
         const name = readFileSync("/proc/self/task/" + id + "/comm", "utf8");
-        return name === wanted + "\\n";
+        return name === "decdn-client\\n";
       } catch {
         return false; // It ended.
       }
     }).length;
-  const addons = named("tokio-rt-worker");
-  const threads = () =>
-    named("decdn-client") + named("tokio-rt-worker") - addons;
-  const ends = (left) => {
-    // The kernel lists a thread for a moment after it ended.
-    const until = Date.now() + 500;
-    while (threads() > left && Date.now() < until);
-    return threads();
+  // A thread has no name until it first runs, and the kernel lists one for a
+  // moment after it ended.
+  const until = (holds) => {
+    const late = Date.now() + 5000;
+    while (!holds() && Date.now() < late);
+    return holds();
   };
 `;
 const linux = { skip: process.platform !== "linux" };
@@ -133,15 +128,16 @@ for (const [how, work, end, status] of [
     const ran = runs(
       t,
       `
+        ${THREADS}
         ${work(t)}
-        if (named("decdn-client") !== 2) throw new Error("not a thread each");
-        if (threads() === 2) throw new Error("no thread of a runtime");
-        process.on("exit", () => console.log(ends(0)));
+        // More than one each: their runtimes have threads too.
+        if (!until(() => threads() > 2)) throw new Error("no such threads");
+        process.on("exit", () => console.log(until(() => threads() === 0)));
         ${end}
       `,
-      { status, before: THREADS },
+      { status },
     );
-    assert.equal(ran.stdout, "0\n");
+    assert.equal(ran.stdout, "true\n");
   });
 }
 
@@ -149,35 +145,48 @@ test("a worker thread stops its own clients as it ends", linux, (t) => {
   const ran = runs(
     t,
     `
-      const alone = threads();
-      const { once } = await import("node:events");
+      ${THREADS}
+      ${waiting(t)}
       const { Worker } = await import("node:worker_threads");
+      // It is terminated with a download under way.
       const worker = new Worker(
         \`
-          const { parentPort, workerData } = process.getBuiltinModule("node:worker_threads");
-          import(workerData.entry)
-            .then(({ Client }) => Client.open(workerData.settings))
-            .then(() => parentPort.postMessage("open"));
-          setInterval(() => {}, 1000);
+          const { workerData } = process.getBuiltinModule("node:worker_threads");
+          const { entry, settings, uri, out, pays } = workerData;
+          import(entry)
+            .then(({ Client }) => Client.open(settings))
+            .then((client) => client.get(uri, out, pays).wait());
         \`,
-        { eval: true, workerData: { entry: ${JSON.stringify(ENTRY)}, settings: ${settings(t)} } },
+        {
+          eval: true,
+          workerData: {
+            entry: ${JSON.stringify(ENTRY)},
+            settings: { ...${settings(t)}, governanceRpcUrl: url, paymentRpcUrl: url },
+            uri,
+            out: ${JSON.stringify(join(scratch(t), "out.bin"))},
+            pays,
+          },
+        },
       );
-      await once(worker, "message");
-      const both = threads();
+      await asked();
       await worker.terminate();
-      // The main thread keeps its own.
-      console.log(both > alone, ends(alone) === alone);
+      // The client of the main thread goes on: its download is not cancelled.
+      await get().wait().catch((error) => console.log(error.code));
+      await Promise.all([client.shutdown(), waiting.shutdown()]);
+      console.log(until(() => threads() === 0));
     `,
-    { before: THREADS },
   );
-  assert.equal(ran.stdout, "true true\n");
+  assert.equal(ran.stdout, "OTHER\ntrue\n");
 });
 
 test("a download that fails with nobody waiting is a warning", (t) => {
   // As if `get` gave a promise.
   const ran = runs(t, "await get(); console.log('goes on');");
   assert.equal(ran.stdout, "goes on\n");
-  assert.match(ran.stderr, /\[OTHER\] DecdnWarning: a download failed: ./);
+  assert.match(
+    ran.stderr,
+    /\[OTHER\] DecdnWarning: the download of decdn:0+ failed: ./,
+  );
 });
 
 test("a download that fails before its wait() can still be waited for", (t) => {
@@ -201,8 +210,8 @@ test("a wait() that nobody awaits fails as any promise does", (t) => {
 test("a download whose end is known or wanted gives no warning", (t) => {
   for (const code of [
     "await get().wait().catch(() => {});",
-    "const download = get(); download.cancel();",
-    "get(); await client.shutdown();",
+    `${waiting(t)} waiting.get(uri, "out.bin", pays).cancel(); rpc.unref();`,
+    `${waiting(t)} waiting.get(uri, "out.bin", pays); await waiting.shutdown(); rpc.unref();`,
     `${busy(t)} process.exit();`,
   ]) {
     assert.equal(runs(t, code).stderr, "", code);

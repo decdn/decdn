@@ -58,6 +58,10 @@ const STREAMS_DIR: &str = "streams";
 /// Where a client keeps the manifests its readers found their files in.
 const BUNDLES_DIR: &str = "bundles";
 
+/// The name of every thread of a client, those of its runtime included: an
+/// application sees them beside its own.
+const THREAD_NAME: &str = "decdn-client";
+
 /// The stack of the worker thread: what a pull has on a main thread.
 const STACK_BYTES: usize = 8 << 20;
 
@@ -118,7 +122,7 @@ pub(crate) async fn start(
     let (ready, opened) = oneshot::channel();
     let halted = halt.halted().clone();
     let worker = std::thread::Builder::new()
-        .name("decdn-client".to_owned())
+        .name(THREAD_NAME.to_owned())
         .stack_size(STACK_BYTES);
     halt.spawn(|| {
         worker.spawn(move || {
@@ -144,6 +148,7 @@ fn run(
     ready: oneshot::Sender<Result<(), GetError>>,
 ) {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .thread_name(THREAD_NAME)
         .enable_all()
         .build()
     {

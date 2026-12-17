@@ -181,7 +181,14 @@ function translate(error: unknown): unknown {
   if (!(error instanceof Error) || error instanceof DecdnError) return error;
   const [, code, message] = CODED.exec(error.message) ?? [];
   if (code !== undefined) {
-    return new DecdnError(code as ErrorCode, message ?? "");
+    // The client names a setting as it spells it, such as `relay_urls`.
+    const named = (message ?? "").replace(/^[a-z_]+(?=: )/, (name) =>
+      name.replace(/_[a-z]/g, (part) => part.slice(1).toUpperCase()),
+    );
+    return new DecdnError(
+      code as ErrorCode,
+      code === "INVALID_ARGUMENT" ? named : (message ?? ""),
+    );
   }
   const status = "code" in error ? String(error.code) : "";
   return new DecdnError(
@@ -258,8 +265,16 @@ function payer(funds: Funds): addon.Funds {
 }
 
 /** Warns the process of what went wrong with nobody to tell. */
-function warn(what: string, code?: ErrorCode): void {
-  process.emitWarning(what, { type: "DecdnWarning", ...(code && { code }) });
+function warn(what: string, error?: DecdnError): void {
+  process.emitWarning(what, {
+    type: "DecdnWarning",
+    ...(error && {
+      code: error.code,
+      detail: error.files
+        .map(({ path, reason }) => `${path}: ${reason}`)
+        .join("\n"),
+    }),
+  });
 }
 
 /** `heard` for the addon, which has nowhere to send an error. */
@@ -348,6 +363,7 @@ export class Client {
   get(uri: string, out: string, options: PayOptions): Download {
     const { key, funds, onRunningLow } = known("options", options, PAY_OPTIONS);
     return new Download(
+      uri,
       call(() =>
         this.#native.get(
           typed("uri", uri, "string"),
@@ -411,7 +427,7 @@ class Download {
   #awaited = false;
 
   /** @internal */
-  constructor(download: addon.Download) {
+  constructor(uri: string, download: addon.Download) {
     this.#native = download;
     // A download with nothing that waits for it is cancelled as it is
     // garbage-collected.
@@ -428,9 +444,9 @@ class Download {
     // A failure with nobody waiting is no reason to end the process, as an
     // unhandled rejection would, but is not to go unseen either.
     this.#ended.catch((error: unknown) => {
-      if (this.#awaited) return;
-      const { code, message } = error as DecdnError;
-      if (code !== "CANCELLED") warn(`a download failed: ${message}`, code);
+      if (this.#awaited || !(error instanceof DecdnError)) return;
+      if (error.code === "CANCELLED") return;
+      warn(`the download of ${uri} failed: ${error.message}`, error);
     });
   }
 

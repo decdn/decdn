@@ -127,6 +127,13 @@ const PARTS = {
       ["a/small.bin"],
     );
     assert(error.files[0].reason, "no reason");
+    // Nobody waits for this one.
+    const warned = new Promise((resolve) => process.once("warning", resolve));
+    client.get(BUNDLE.uri, out, PAID);
+    const warning = await warned;
+    assert.equal(warning.code, "FILES");
+    assert(warning.message.includes(BUNDLE.uri), warning.message);
+    assert.match(warning.detail, /^a\/small\.bin: ./);
     checkFile(join(out, "large.bin"), LARGE);
   },
 
