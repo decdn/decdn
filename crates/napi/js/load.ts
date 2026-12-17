@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 export type Native = typeof import("./native.js");
 
 /** Each platform with an addon, as its npm package ends. */
-const PLATFORMS = [
+export const PLATFORMS = [
   "darwin-arm64",
   "darwin-x64",
   "linux-arm64-gnu",

@@ -65,7 +65,7 @@ export function pack(out, addons) {
         description: `The ${platform} build of ${source.name}.`,
         ...shared,
         main: "decdn.node",
-        files: ["decdn.node"],
+        files: ["decdn.node", ...LICENSES],
         os: [os],
         cpu: [cpu],
         ...(os === "linux" && { libc: [abi === "gnu" ? "glibc" : "musl"] }),
@@ -82,7 +82,7 @@ export function pack(out, addons) {
       ...shared,
       type: source.type,
       exports: source.exports,
-      files: source.files,
+      files: [...source.files, ...LICENSES],
       optionalDependencies,
     },
     [

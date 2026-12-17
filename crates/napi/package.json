@@ -41,7 +41,7 @@
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write .",
     "test": "node --test 'test/*.test.mjs'",
-    "check-readme": "node scripts/check-readme.mjs"
+    "check-types": "node scripts/check-types.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

@@ -230,7 +230,7 @@ fake gateway mirrors this gateway's HTTP contract
 `SDK contract` workflow (`.github/workflows/sdk-contract.yml`, pull requests
 only), each at the commit its own pin names:
 
-- The TypeScript SDK, `@decdn/client`, is
+- The TypeScript SDK, `@decdn/client` before 0.4 on npm, is
   [decdn/sdk-typescript](https://github.com/decdn/sdk-typescript). The pin is
   `.github/sdk-typescript.sha`.
 - The Python SDK, `decdn` 0.1 on PyPI, is

@@ -6,7 +6,7 @@ export declare class BlobReader {
   /** The blob's size, in bytes. */
   size(): Promise<number>
   /** Up to `max_bytes` verified bytes from `offset`. */
-  read(offset: number, maxBytes: number): Promise<Buffer>
+  read(offset: number, maxBytes: number): Promise<Uint8Array>
   /** Pay with `capability` for `key` from now on. */
   swap(key: Uint8Array, capability: string): void
   /** End the reader, and the reads that wait on it. */

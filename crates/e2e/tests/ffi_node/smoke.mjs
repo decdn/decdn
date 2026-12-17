@@ -17,6 +17,8 @@ const SCRATCH = SETTINGS.scratch;
 const { small: SMALL, large: LARGE } = SETTINGS.blobs;
 const BUNDLE = SETTINGS.bundle;
 const MIB = 1 << 20;
+/** What the node charges for a MiB, in micro-USDC. */
+const RATE = 10;
 
 /** A key that pays. Its `short` capability runs out a few MiB into the large
  * blob, and its `ample` one does not. */
@@ -33,7 +35,7 @@ function payer(name) {
 const MAIN = payer("main");
 const PAID = { key: MAIN.key, funds: MAIN.ample };
 
-function open(dir = "client") {
+function open(dir = "client", settings = {}) {
   const { network } = SETTINGS;
   return Client.open({
     dataDir: join(SCRATCH, dir),
@@ -44,6 +46,7 @@ function open(dir = "client") {
     paymentChainId: network.payment_chain_id,
     paymentPool: network.payment_pool,
     deposit: network.deposit,
+    ...settings,
   });
 }
 
@@ -243,7 +246,9 @@ const PARTS = {
       assert(part.equals(blob.subarray(offset, end)), `${offset} to ${end}`);
     }
     assert.equal((await reader.read(size, 10)).length, 0);
-    assert((await reader.read(0, 10)) instanceof Uint8Array);
+    const part = await reader.read(0, 10);
+    // `slice` of a `Buffer` is no copy.
+    assert.equal(Object.getPrototypeOf(part), Uint8Array.prototype);
     await reader.finish();
     await fails("CANCELLED", reader.size());
   },
@@ -303,6 +308,23 @@ const PARTS = {
     const status = await new Promise((resolve) => child.on("exit", resolve));
     assert.equal(status, 0);
     checkFile(out, LARGE);
+  },
+
+  async "a client pays no more than its limit"() {
+    const { key, ample } = payer("waiting");
+    const pays = { key, funds: ample };
+    const dear = await open("limit", { maxRatePerMb: RATE - 1 });
+    const unpaid = dear.get(SMALL.uri, join(SCRATCH, "dear.bin"), pays);
+    await sleep(3000);
+    assert.equal(unpaid.progress().received, 0);
+    unpaid.cancel();
+    await fails("CANCELLED", unpaid.wait());
+    await dear.shutdown();
+    const client = await open("limit", { maxRatePerMb: RATE });
+    const out = join(SCRATCH, "cheap.bin");
+    await client.get(SMALL.uri, out, pays).wait();
+    checkFile(out, SMALL);
+    await client.shutdown();
   },
 
   // Last: the publisher pays for nothing after it.

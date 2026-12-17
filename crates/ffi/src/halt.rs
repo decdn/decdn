@@ -27,15 +27,16 @@ pub struct Halt {
 
 impl Halt {
     /// Drop what the clients are doing, as a kill of the process would, and
-    /// wait for their threads. Each download and reader ends as cancelled, and
-    /// no client opens any more.
+    /// wait for their threads. Each download and reader ends as cancelled, or
+    /// with a deposit in doubt, and no client opens any more.
     ///
     /// It waits about a second at most for a blocking call, which can still be
     /// in the data directory after that.
     ///
     /// What reached the disk is kept, and a later download resumes from it. A
-    /// deposit that has not mined is not: it has no record, and the key's next
-    /// download deposits again. `shutdown` waits for it.
+    /// deposit that has not mined has no record: a later download finds it on
+    /// the chain, but one that starts before it mines deposits again.
+    /// `shutdown` waits for it, up to a minute.
     pub fn now(&self) {
         self.halted.cancel();
         // Held to the end, so a second caller waits for the threads too.

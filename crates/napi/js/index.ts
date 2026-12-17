@@ -10,7 +10,7 @@
  * @module
  */
 
-import { inspect } from "node:util";
+import { inspect, types } from "node:util";
 
 import { load } from "./load.js";
 import type * as addon from "./native.js";
@@ -24,7 +24,7 @@ export interface ClientConfig {
    * and keep nothing else there. Keep it for as long as a key pays: it records
    * what each key has spent. Never use a copy of it: the nodes refuse payments
    * that go back on recorded ones. It also needs room for what each open
-   * {@link BlobReader} has read.
+   * {@link BlobReader} has read and its read-ahead.
    */
   dataDir: string;
   /** The JSON-RPC endpoint of the chain the nodes are registered on. */
@@ -41,7 +41,10 @@ export interface ClientConfig {
   paymentPool: string;
   /** The iroh relays to dial nodes through. Empty uses iroh's own. */
   relayUrls?: string[];
-  /** The most to pay a node for a MiB, in micro-USDC. `0`, the default, sets no limit. */
+  /**
+   * The most to pay a node for a MiB, in micro-USDC. Leave it out for no limit:
+   * `0` is an error, so that a price that rounds down to it does not lift one.
+   */
   maxRatePerMb?: number;
   /**
    * What a download that pays with `"own"` funds deposits into its key's pool,
@@ -70,7 +73,8 @@ export interface RunningLow {
   /**
    * What the rest of the download costs, at the highest price of a node, in
    * micro-USDC. A capability's cap counts what the key has spent already, so
-   * raise the old cap by more than this.
+   * raise the old cap by more than this. For a reader it is the cost up to the
+   * end of the file, also when the application reads less.
    */
   projectedNeed: number;
   /** When it expires, in Unix seconds. */
@@ -126,9 +130,13 @@ export interface FileFailure {
  * - `PUBLISHER_POOL`: the publisher's pool cannot pay. The publisher tops it up.
  * - `OWN_FUNDS`: the key lacks USDC or ETH, or the nodes refuse its pool.
  * - `NO_PROGRESS`: no byte arrived for 10 minutes, as when no node has the content.
- * - `DEPOSIT_UNCONFIRMED`: a deposit was sent and is not known to have arrived.
+ * - `DEPOSIT_UNCONFIRMED`: a deposit of the key's own USDC was sent and is not
+ *   known to have arrived. The content can be in place. Start the download again
+ *   **with the same client**: it waits for the deposit, up to a minute, before
+ *   it deposits again. A client opened anew does not know of it.
  * - `FILES`: some files of a bundle failed: {@link DecdnError.files} names them.
- * - `OTHER`: anything else.
+ * - `OTHER`: anything else. A later version can give some of it a code of its
+ *   own.
  */
 export type ErrorCode =
   | "CANCELLED"
@@ -198,16 +206,60 @@ async function settle<T>(body: () => Promise<T>): Promise<T> {
   }
 }
 
+function invalid(name: string, why: string): DecdnError {
+  return new DecdnError("INVALID_ARGUMENT", `${name}: ${why}`);
+}
+
+/** `value`, which must be a `type`: the addon's own error does not name it. */
+function typed<T>(
+  name: string,
+  value: T,
+  type: "string" | "number" | "function",
+): T {
+  if (typeof value !== type) throw invalid(name, `not a ${type}`);
+  return value;
+}
+
+/** `key`, which must be bytes. The error leaves the value out: it is a secret. */
+function bytes(key: Uint8Array): Uint8Array {
+  if (!types.isUint8Array(key)) throw invalid("key", "not a Uint8Array");
+  return key;
+}
+
+/** `given`, which must have no name that is not in `names`. Ignored, one that is
+ * misspelt or in the wrong place would be a price limit that does not hold. */
+function known<T extends object>(
+  what: "config" | "options",
+  given: T,
+  names: Record<keyof T, true>,
+): T {
+  if (typeof given !== "object" || given === null) {
+    throw invalid(what, "not an object");
+  }
+  // Also what it inherits, which is read as well.
+  for (const name in given) {
+    if (!Object.hasOwn(names, name)) {
+      throw invalid(
+        name,
+        `no such ${what === "config" ? "setting" : "option"}`,
+      );
+    }
+  }
+  return given;
+}
+
 /** `funds` for the addon. No other value may pass for `"own"`, which spends. */
 function payer(funds: Funds): addon.Funds {
   if (funds === "own") return { type: "Own" };
   if (typeof funds?.capability === "string") {
     return { type: "Capability", token: funds.capability };
   }
-  throw new DecdnError(
-    "INVALID_ARGUMENT",
-    'funds: neither { capability: "dcap1:…" } nor "own"',
-  );
+  throw invalid("funds", 'neither { capability: "dcap1:…" } nor "own"');
+}
+
+/** Warns the process of what went wrong with nobody to tell. */
+function warn(what: string, code?: ErrorCode): void {
+  process.emitWarning(what, { type: "DecdnWarning", ...(code && { code }) });
 }
 
 /** `heard` for the addon, which has nowhere to send an error. */
@@ -215,13 +267,12 @@ function listener(
   heard: PayOptions["onRunningLow"],
 ): ((event: RunningLow) => void) | undefined {
   if (heard === undefined) return undefined;
+  typed("onRunningLow", heard, "function");
   return (event) => {
     // Async, so it catches what `heard` throws as well as what it rejects with.
     const told = (async () => heard(event))();
     told.catch((error: unknown) => {
-      process.emitWarning(`onRunningLow failed: ${inspect(error)}`, {
-        type: "DecdnWarning",
-      });
+      warn(`onRunningLow failed: ${inspect(error)}`);
     });
   };
 }
@@ -239,13 +290,24 @@ const SETTINGS: Record<keyof ClientConfig, true> = {
   deposit: true,
 };
 
+const PAY_OPTIONS: Record<keyof PayOptions, true> = {
+  key: true,
+  funds: true,
+  onRunningLow: true,
+};
+
+const STREAM_OPTIONS: Record<keyof StreamOptions, true> = {
+  ...PAY_OPTIONS,
+  readAhead: true,
+};
+
 /**
  * The Ethereum address of `key`, a secp256k1 private key of 32 bytes. A
  * publisher's backend issues a capability to this address, and `"own"` funds
  * are the USDC it holds.
  */
 export function addressOf(key: Uint8Array): string {
-  return call(() => native.addressOf(key));
+  return call(() => native.addressOf(bytes(key)));
 }
 
 // A thread of a client that outlives the end of the process can crash it.
@@ -266,31 +328,34 @@ export class Client {
 
   /** Open a client. Nothing is downloaded or paid until the first `get` or `stream`. */
   static async open(config: ClientConfig): Promise<Client> {
-    // A misspelt `maxRatePerMb` would be no limit.
-    const unknown = Object.keys(config).find(
-      (name) => !Object.hasOwn(SETTINGS, name),
-    );
-    if (unknown !== undefined) {
-      throw new DecdnError("INVALID_ARGUMENT", `${unknown}: no such setting`);
-    }
+    known("config", config, SETTINGS);
     return new Client(await settle(() => clients.open(config)));
   }
 
   /**
-   * Start a download of the `decdn:` URI `uri`. It waits for every download and
-   * reader started before it with the same key.
+   * Start a download of the `decdn:` URI `uri`, and return at once:
+   * {@link Download.wait} resolves as it ends, and is what rejects if it fails.
+   * The download waits for every download and reader started before it with the
+   * same key.
    *
    * A blob lands at the file `out`, and replaces one that is there. A bundle,
    * or one file of a bundle, lands in the directory `out` at its path in the
-   * bundle. It fails before it replaces a file that did not come from a bundle.
+   * bundle. It fails before it replaces a file that did not come from a bundle,
+   * or that changed since.
    *
    * The process stays up until the download ends.
    */
   get(uri: string, out: string, options: PayOptions): Download {
-    const { key, funds, onRunningLow } = options;
+    const { key, funds, onRunningLow } = known("options", options, PAY_OPTIONS);
     return new Download(
       call(() =>
-        this.#native.get(uri, out, key, payer(funds), listener(onRunningLow)),
+        this.#native.get(
+          typed("uri", uri, "string"),
+          typed("out", out, "string"),
+          bytes(key),
+          payer(funds),
+          listener(onRunningLow),
+        ),
       ),
     );
   }
@@ -301,18 +366,25 @@ export class Client {
    *
    * The reader pays for what is read and for up to `readAhead` bytes past it,
    * and stops there until the next read. Each read elsewhere starts another
-   * read-ahead.
+   * read-ahead. One in the middle of a fetch also loses what is paid for and not
+   * stored yet: up to `readAhead` bytes, paid for again if read later.
    */
   stream(uri: string, options: StreamOptions): BlobReader {
-    const { key, funds, onRunningLow, readAhead } = options;
+    const { key, funds, onRunningLow, readAhead } = known(
+      "options",
+      options,
+      STREAM_OPTIONS,
+    );
     return new BlobReader(
       call(() =>
         this.#native.stream(
-          uri,
-          key,
+          typed("uri", uri, "string"),
+          bytes(key),
           payer(funds),
           listener(onRunningLow),
-          readAhead,
+          readAhead === undefined
+            ? undefined
+            : typed("readAhead", readAhead, "number"),
         ),
       ),
     );
@@ -323,8 +395,9 @@ export class Client {
    * After it, another client can open the data directory.
    *
    * Await it before the process ends if a download pays with `"own"` funds. An
-   * exit in the middle of a deposit loses track of it: the USDC stays in the
-   * key's pool on the chain, and the next download deposits again.
+   * exit in the middle of a deposit loses track of it. The USDC still reaches a
+   * pool of the key's, and a later download uses it, but one that starts before
+   * it arrives deposits again.
    */
   async shutdown(): Promise<void> {
     await settle(() => this.#native.shutdown());
@@ -332,9 +405,10 @@ export class Client {
 }
 
 /** One download of a {@link Client}. */
-export class Download {
+class Download {
   readonly #native: addon.Download;
   readonly #ended: Promise<void>;
+  #awaited = false;
 
   /** @internal */
   constructor(download: addon.Download) {
@@ -351,8 +425,13 @@ export class Download {
         );
       }
     });
-    // An application that does not wait for it has no use for its error.
-    this.#ended.catch(() => undefined);
+    // A failure with nobody waiting is no reason to end the process, as an
+    // unhandled rejection would, but is not to go unseen either.
+    this.#ended.catch((error: unknown) => {
+      if (this.#awaited) return;
+      const { code, message } = error as DecdnError;
+      if (code !== "CANCELLED") warn(`a download failed: ${message}`, code);
+    });
   }
 
   /** How far the download is. */
@@ -369,22 +448,32 @@ export class Download {
     call(() => this.#native.cancel());
   }
 
-  /** Resolves once the download is whole, and rejects with a {@link DecdnError}. */
+  /**
+   * Resolves once the download is whole, and rejects with a {@link DecdnError}.
+   * If a download fails before this is called, the process also emits a warning.
+   */
   wait(): Promise<void> {
-    return this.#ended;
+    this.#awaited = true;
+    // A promise of its own: `#ended` has a handler, so dropping that one would
+    // hide the error.
+    return this.#ended.then();
   }
 
   /**
    * Pay with `capability` for `key` from now on. A capability for the same key
    * must raise the cap or the expiry of the one before it, and lower neither.
+   * Throws with `INVALID_ARGUMENT` if `"own"` funds pay, and with `OTHER` once
+   * the download has ended.
    */
   swap(key: Uint8Array, capability: string): void {
-    call(() => this.#native.swap(key, capability));
+    call(() =>
+      this.#native.swap(bytes(key), typed("capability", capability, "string")),
+    );
   }
 }
 
 /** Reads one blob of a {@link Client} at any offset. End with {@link finish}. */
-export class BlobReader {
+class BlobReader {
   readonly #native: addon.BlobReader;
 
   /** @internal */
@@ -405,13 +494,21 @@ export class BlobReader {
    * A read that fails does not end the reader, and the next one tries again:
    * after `NEW_CAPABILITY`, {@link swap} first.
    */
-  read(offset: number, maxBytes: number): Promise<Uint8Array> {
-    return settle(() => this.#native.read(offset, maxBytes));
+  read(offset: number, maxBytes: number): Promise<Uint8Array<ArrayBuffer>> {
+    return settle(
+      async () =>
+        (await this.#native.read(
+          typed("offset", offset, "number"),
+          typed("maxBytes", maxBytes, "number"),
+        )) as Uint8Array<ArrayBuffer>,
+    );
   }
 
   /** Pay with `capability` for `key` from now on, as {@link Download.swap} does. */
   swap(key: Uint8Array, capability: string): void {
-    call(() => this.#native.swap(key, capability));
+    call(() =>
+      this.#native.swap(bytes(key), typed("capability", capability, "string")),
+    );
   }
 
   /** End the reader, and the reads that wait on it. {@link finish} waits for that. */
@@ -427,3 +524,6 @@ export class BlobReader {
     return settle(() => this.#native.finish());
   }
 }
+
+// As types only: a `new` one would have nothing behind it.
+export type { BlobReader, Download };

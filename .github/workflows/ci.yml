@@ -738,7 +738,7 @@ jobs:
         run: |
           pnpm lint
           pnpm test
-          pnpm check-readme
+          pnpm check-types
       # Cross-layer journeys (G-NODE-04 blacklist compliance #1031, the
       # CLI journeys and the rest of `crates/e2e/tests`).
       # --test-threads 2: each journey runs its own anvil + forge deploy +
@@ -1270,7 +1270,7 @@ jobs:
       # the internal path deps are not on crates.io yet. decdn-napi is left out:
       # it depends on decdn-ffi, which is not published and so has no version
       # requirement for a packaged manifest to name. Neither crate is uploaded.
-      - name: Every crate still packages
+      - name: Every crate but decdn-napi still packages
         run: cargo package --workspace --exclude decdn-napi --no-verify --locked --allow-dirty
 
   # Nothing validated the Dockerfile until a release tag was cut, which is how

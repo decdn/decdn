@@ -51,6 +51,21 @@ test(
   },
 );
 
+test("each system takes its own build", (t) => {
+  for (const [platform, arch, name] of [
+    ["win32", "arm64", "win32-arm64-msvc"],
+    ["win32", "x64", "win32-x64-msvc"],
+    ["darwin", "arm64", "darwin-arm64"],
+  ]) {
+    const error = fails(`
+      Object.defineProperty(process, "platform", { value: "${platform}" });
+      Object.defineProperty(process, "arch", { value: "${arch}" });
+      await import(${JSON.stringify(alone(t))});
+    `);
+    assert(error.includes(`could not load @decdn/client-${name}. `), error);
+  }
+});
+
 test(
   "loading looks up no host name",
   { skip: process.platform !== "linux" },

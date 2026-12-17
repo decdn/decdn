@@ -12,7 +12,7 @@ npm install @decdn/client
 
 It runs on Node.js 22.12 or later, on Linux (glibc 2.28 or later, or musl, such as Alpine), macOS and Windows, on x64 and arm64. npm installs the build for your platform as an optional dependency, so do not install with `--omit=optional`. A `node_modules` directory works only on the platform it was installed on.
 
-**In a browser, or looking for 0.3 or earlier?** `@decdn/client` up to 0.3 is another package under this name: an HTTP client for a `decdn gateway`, local or public ([decdn/sdk-typescript](https://github.com/decdn/sdk-typescript)). Its API is different, and it runs in browsers, which this one does not. To stay on it, pin `@decdn/client@0.3`. A page can also read from a public gateway with `fetch` alone.
+**In a browser, or looking for a version before 0.4?** `@decdn/client` before 0.4 is another package under this name: an HTTP client for a `decdn gateway`, local or public ([decdn/sdk-typescript](https://github.com/decdn/sdk-typescript)). Its API is different, and it runs in browsers, which this one does not. To stay on it, install `"@decdn/client@<0.4"`. A page can also read from a public gateway with `fetch` alone.
 
 ## Download a file
 
@@ -49,16 +49,16 @@ await client.shutdown();
 
 `<hash>` is the file's BLAKE3 hash, 64 hex characters, and comes from its publisher.
 
-`download.progress()` says how far it is, and `download.cancel()` stops it. The same `get` resumes from what reached the disk. A URI can also name a bundle (`decdn:<hash>/`) or one file of it (`decdn:<hash>/path/to/file`). Those land in a directory.
+`get` returns at once, so await `download.wait()`: it rejects if the download fails. A download that fails before anything waits for it is a warning of the process. `download.progress()` says how far it is, and `download.cancel()` stops it. The same `get` resumes from what reached the disk. A URI can also name a bundle (`decdn:<hash>/`) or one file of it (`decdn:<hash>/path/to/file`). Those land in a directory.
 
-The process stays up until each download ends. An open client or reader does not keep it up, and a process that exits stops its clients at once. The next `get` resumes what that interrupted. With `"own"` funds, await `client.shutdown()` before the process ends: an exit in the middle of a deposit loses track of it, and the next download deposits again.
+The process stays up until each download ends. An open client or reader does not keep it up, and a process that exits stops its clients at once. The next `get` resumes what that interrupted. With `"own"` funds, await `client.shutdown()` before the process ends: an exit in the middle of a deposit loses track of it. The USDC still reaches a pool of the key's, and a later download uses it, but one that starts before it arrives deposits again.
 
 ## Say who pays
 
 Each download names its funds. There is no default, so a missing token is an error and never a payment.
 
 - `{ capability: token }`: a publisher pays. Its backend signs a token for your key's address, with a spending cap and an expiry ([how to sign one](https://github.com/decdn/decdn/blob/main/docs/sponsor.md)).
-- `"own"`: your key pays with its own USDC, and with ETH for gas. The download deposits `deposit` micro-USDC, 10 USDC by default, and tops that up as it spends. What it does not spend stays in the key's pool for later downloads. The deposit is no limit on the cost: `maxRatePerMb` caps what a node may charge for a MiB. Both are settings of `Client.open`.
+- `"own"`: your key pays with its own USDC, and with ETH for gas. The download deposits `deposit` micro-USDC, 10 USDC by default, and tops that up as it spends. What it does not spend stays in the key's pool for later downloads. The deposit is no limit on the cost: `maxRatePerMb` caps what a node may charge for a MiB, and without it any price is paid. Both are settings of `Client.open`.
 
 Keep a key for as long as its capability or pool is in use, and keep `dataDir` with it: it records what each key has spent.
 
@@ -130,7 +130,7 @@ try {
 | `PUBLISHER_POOL` | The publisher's pool cannot pay. The publisher tops it up. |
 | `OWN_FUNDS` | The key lacks USDC or ETH, or the nodes refuse its pool. |
 | `NO_PROGRESS` | No byte arrived for 10 minutes, as when no node has the content. |
-| `DEPOSIT_UNCONFIRMED` | A deposit was sent and is not known to have arrived. |
+| `DEPOSIT_UNCONFIRMED` | A deposit of the key's own USDC was sent and is not known to have arrived. The content can be in place. Start the download again with the same client: it waits for the deposit, up to a minute, before it deposits again. A client opened anew does not know of it. |
 | `KEY_IN_USE` | Another download or reader pays with the key of a swap. |
 | `BUSY` | Another client uses the data directory. |
 | `FILES` | Some files of a bundle failed: `error.files` names them. |

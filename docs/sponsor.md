@@ -95,8 +95,9 @@ The app pays with its download key and the token:
   Kotlin and Swift, built as its crate docs show):
   `Client.get(uri, out, key, funds, listener)`, where
   `funds` is `Funds.CAPABILITY(token)`. (Names here are the Python ones.
-  Kotlin has `Funds.Capability(token)`, Swift `.capability(token: token)`, and
-  Node.js `{ capability: token }`.)
+  Kotlin has `Funds.Capability(token)`, and Swift `.capability(token: token)`.
+  Node.js takes the last three as one object:
+  `client.get(uri, out, { key, funds: { capability: token }, onRunningLow })`.)
   The app asks your backend for the token with the key's address,
   `address_of(key)`.
   `funds` has no default: an app that got no token cannot spend the key's own

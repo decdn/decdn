@@ -18,7 +18,7 @@ use std::fmt::Display;
 use std::sync::Arc;
 
 use decdn_ffi::{FundingListener, GetError, Halt, ListenerError};
-use napi::bindgen_prelude::{Buffer, Error, Result};
+use napi::bindgen_prelude::{Error, Result, Uint8Array};
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi::{Env, Status};
 use napi_derive::napi;
@@ -50,8 +50,7 @@ fn failed(err: &GetError) -> Error {
 /// The largest integer below which a JavaScript number skips none.
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
-/// `value` as the count `name` is. Node-API's own integers make 0 of `NaN`,
-/// and a `maxRatePerMb` of 0 is no limit.
+/// `value` as the count `name` is. Node-API's own integers make 0 of `NaN`.
 fn whole(name: &str, value: f64) -> Result<u64> {
     if !(0.0..=MAX_SAFE_INTEGER).contains(&value) || value.fract() != 0.0 {
         return Err(error(
@@ -65,6 +64,19 @@ fn whole(name: &str, value: f64) -> Result<u64> {
         reason = "a whole number in the range of a u64, as checked above"
     )]
     Ok(value as u64)
+}
+
+/// `value` as the most to pay for a MiB, which is 0 for no limit. A price that
+/// an application works out and that rounds down to 0 must not lift the limit,
+/// so leaving it out is the only way to ask for none.
+fn max_rate(value: Option<f64>) -> Result<u64> {
+    match value.map(|rate| whole("maxRatePerMb", rate)).transpose()? {
+        Some(0) => Err(error(
+            "INVALID_ARGUMENT",
+            "maxRatePerMb: 0 is no limit to set: leave it out to pay any price",
+        )),
+        rate => Ok(rate.unwrap_or(0)),
+    }
 }
 
 /// `count` as a JavaScript number.
@@ -115,7 +127,7 @@ impl TryFrom<ClientConfig> for decdn_ffi::ClientConfig {
             payment_chain_id: whole("paymentChainId", config.payment_chain_id)?,
             payment_pool: config.payment_pool,
             relay_urls: config.relay_urls.unwrap_or_default(),
-            max_rate_per_mb: whole("maxRatePerMb", config.max_rate_per_mb.unwrap_or(0.0))?,
+            max_rate_per_mb: max_rate(config.max_rate_per_mb)?,
             deposit: config
                 .deposit
                 .map(|deposit| whole("deposit", deposit))
@@ -359,7 +371,7 @@ impl BlobReader {
 
     /// Up to `max_bytes` verified bytes from `offset`.
     #[napi]
-    pub async fn read(&self, offset: f64, max_bytes: f64) -> Result<Buffer> {
+    pub async fn read(&self, offset: f64, max_bytes: f64) -> Result<Uint8Array> {
         let offset = whole("offset", offset)?;
         // A read gives 1 MiB at most.
         let max_bytes = u32::try_from(whole("maxBytes", max_bytes)?).unwrap_or(u32::MAX);
