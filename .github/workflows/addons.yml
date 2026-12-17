@@ -186,7 +186,7 @@ jobs:
           # Long enough to re-run publish-npm.yml's upload alone.
           retention-days: 7
 
-  # After the upload, so nothing runs between the build and the artifact. A
+  # The packages are an artifact by now, so loading them cannot change them. A
   # failure still fails the run, and publish-npm.yml uploads nothing. The Node.js
   # is the oldest the package supports.
   load:

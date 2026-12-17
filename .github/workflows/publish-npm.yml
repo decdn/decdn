@@ -16,7 +16,7 @@ run-name: Publish to npm (${{ inputs.tag }})
 #
 # Three jobs, because `id-token: write` lets every step in its job ask for a
 # token. `prepare` checks the release, `packages` runs the build, and `publish`
-# holds `id-token: write`, installs nothing and only uploads.
+# holds `id-token: write`, installs no package and only uploads.
 #
 # Re-running for the same tag is safe: the upload skips each package npm already
 # has at that version. It only warns of one from another build, so a tag that was
@@ -50,7 +50,7 @@ jobs:
       version: ${{ steps.tag.outputs.version }}
       sha: ${{ steps.signature.outputs.sha }}
     steps:
-      # `publish` would refuse the environment anyway. Failing here says why
+      # The environment would refuse `publish` anyway. Failing here says why
       # before any work is done.
       - name: Require a run from main
         run: |
@@ -133,8 +133,9 @@ jobs:
     name: Upload to npm
     needs: [prepare, packages]
     runs-on: ubuntu-latest
-    # npm_packages.py waits up to 45 minutes for npm to scan the packages.
-    timeout-minutes: 60
+    # npm_packages.py waits up to 45 minutes for npm to scan the platform
+    # packages, and as long again for the main one.
+    timeout-minutes: 120
     # npm trusts this environment name, and the environment allows deployments
     # from `main` only.
     environment:
@@ -169,6 +170,6 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           echo "::error::the npm upload of $TAG did not finish. Packages it uploaded stay" \
-               "up. @decdn/client itself goes last, so nobody installs this version until" \
-               "it is whole. Re-run the failed job, or run:" \
-               "gh workflow run publish-npm.yml --ref main -f tag=$TAG"
+               "up. See to the cause first: the Upload step names it. Then re-run the" \
+               "failed job, which works for 7 days. To build again, as you must after" \
+               "that, run: gh workflow run publish-npm.yml --ref main -f tag=$TAG"

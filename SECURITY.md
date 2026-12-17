@@ -210,8 +210,10 @@ it comes from [decdn/sdk-python](https://github.com/decdn/sdk-python).
 GitHub Release is signed. npm serves each with a provenance attestation, which
 `npm audit signatures` checks, and which names the workflow `publish-npm.yml` in
 `decdn/decdn`. The commit in the attestation is the `main` commit that workflow
-ran from, not the tag's. Versions before 0.4 are another package: they come from
-[decdn/sdk-typescript](https://github.com/decdn/sdk-typescript).
+ran from, not the tag's. Two kinds of version have no such attestation.
+`@decdn/client` before 0.4 is another package: it comes from
+[decdn/sdk-typescript](https://github.com/decdn/sdk-typescript). Version
+`0.0.0-stage` of a platform package is an empty placeholder, published by hand.
 
 ### `cargo binstall`
 

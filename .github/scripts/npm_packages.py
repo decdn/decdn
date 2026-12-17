@@ -11,7 +11,8 @@ version is checked.
 
 `upload` checks them, and then uploads each one npm does not have: the main
 package last, once npm hands out every platform, so nobody installs it without
-its build. It warns of one that npm has from another build.
+its build. It ends once npm hands out the main package too. It warns of one that
+npm has from another build.
 
 Run: python3 .github/scripts/npm_packages.py check [<dir>] [--version 0.4.0]
      python3 .github/scripts/npm_packages.py upload <dir> --version 0.4.0
@@ -29,6 +30,7 @@ import sys
 import tarfile
 import time
 from pathlib import Path
+from typing import NoReturn
 
 if sys.version_info < (3, 11):  # the floor every guard under .github/scripts sets
     sys.exit(f"error: python 3.11+ required, found {sys.version.split()[0]}")
@@ -49,11 +51,19 @@ BUILDS = [
     )
 ]
 LICENSES = ["LICENSE-APACHE", "LICENSE-MIT"]
+# npm refuses a provenance attestation made in another repository.
+REPOSITORY = "git+https://github.com/decdn/decdn.git"
 NUMBER = r"(0|[1-9]\d*)"
 # npm scans a new version before it hands it out: "typically around five minutes",
 # and "up to 15 minutes or more".
 SCAN_SECONDS = 45 * 60
 ASK_AGAIN_SECONDS = 15
+# npm gives one of these for a version it does not hand out, and for one it lacks.
+NOT_YET = {"E404", "ETARGET"}
+# How often in a row npm can fail in another way before the upload gives up.
+FAULTS = 8
+# What npm answers a job it does not trust, with no word of the reason.
+NOT_TRUSTED = {"E401", "E404", "ENEEDAUTH"}
 SEMVER = re.compile(rf"{NUMBER}\.{NUMBER}\.{NUMBER}(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?")
 
 
@@ -113,6 +123,12 @@ def check(directory: Path, version: str | None) -> list[str]:
         for file in ["dist/index.js" if name == MAIN else "decdn.node", *LICENSES]:
             if file not in files:
                 errors.append(f"{name}: it has no {file}")
+        if manifest.get("private"):
+            errors.append(f"{name}: it is private, so npm refuses it")
+        if (manifest.get("repository") or {}).get("url") != REPOSITORY:
+            errors.append(f"{name}: its repository is not {REPOSITORY}")
+        if manifest.get("publishConfig", {"access": "public"}) != {"access": "public"}:
+            errors.append(f"{name}: its publishConfig sets more than public access")
         if name == MAIN and manifest.get("optionalDependencies") != dict.fromkeys(BUILDS, at):
             errors.append(f"{name}: optionalDependencies are not its builds, each at {at}")
     if version is None and len(versions) > 1:
@@ -120,78 +136,141 @@ def check(directory: Path, version: str | None) -> list[str]:
     return errors
 
 
+def integrity(path: Path) -> str:
+    """What npm has as `dist.integrity` of the package in the tarball `path`."""
+    return f"sha512-{base64.b64encode(hashlib.sha512(path.read_bytes()).digest()).decode()}"
+
+
+def stop(why: str, output: str = "") -> NoReturn:
+    """Ends the upload. GitHub shows `why` on the run, and `output` in its log."""
+    sys.exit(f"{output}\n::error::{why}")
+
+
+def code(output: str) -> str:
+    """The code of the error npm printed."""
+    found = re.search(r"^npm error code (\S+)", output, re.MULTILINE)
+    return found[1] if found else "an unknown error"
+
+
 def ask(spec: str, field: str) -> object:
-    """What npm has as `field` of the version `spec` of a package, or None."""
+    """What npm has as `field` of the package or version `spec`, or None."""
     asked = subprocess.run(["npm", "view", spec, field, "--json"], capture_output=True, text=True)
     if asked.returncode == 0:
         return json.loads(asked.stdout) if asked.stdout.strip() else None
-    if "E404" in asked.stderr + asked.stdout:
+    if code(asked.stderr) == "E404":
         return None
-    sys.exit(f"{asked.stdout}{asked.stderr}\nerror: cannot ask npm whether it has {spec}")
+    stop(f"cannot ask npm about {spec}. Run this again", asked.stdout + asked.stderr)
+
+
+def guard(name: str, version: str) -> None:
+    """Stops if the dist-tag `version` goes under names a higher version."""
+    # npm guards `latest` too, but not from a deprecated version, nor when it
+    # cannot read the versions. It does not guard `next`.
+    tag = "next" if "-" in version else "latest"
+    current = ask(name, f"dist-tags.{tag}")
+    if current is not None and precedence(str(current)) > precedence(version):
+        stop(f"`{tag}` of {name} is {current}, so {version} cannot go up any more")
 
 
 def publish(path: Path, name: str, version: str) -> None:
+    guard(name, version)
     command = ["npm", "publish", str(path)]
     # No script of a package runs.
     command += ["--access", "public", "--ignore-scripts"]
-    # A release gets no tag here: npm makes it `latest`, unless it has a higher
-    # one, and then refuses. It does not guard another tag.
+    # npm attests by itself too, but goes on without when it fails to.
+    command += ["--provenance"]
+    # It says only here why it does not trust this job.
+    command += ["--loglevel", "verbose"]
+    # A release gets no tag here: npm makes it `latest`.
     if "-" in version:
         command += ["--tag", "next"]
-        current = ask(name, "dist-tags.next")
-        if current is not None and precedence(str(current)) > precedence(version):
-            sys.exit(f"error: `next` of {name} is {current}, which is above {version}")
     print(f"uploading {name}@{version}", flush=True)
     done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    print(done.stdout, flush=True)
+    for line in done.stdout.splitlines():
+        if not re.match(r"npm (verbose(?! oidc)|info|http)\b", line):
+            print(line, flush=True)
     if done.returncode == 0:
         return
-    # npm does not show a version it still scans, nor take it again. `@decdn/client`
-    # could be the other package of that name.
-    if name != MAIN and "publish over" in done.stdout:
+    # npm does not show a version it still scans, nor take it again.
+    if "publish over" in done.stdout:
         print(f"npm has {name}@{version}, and does not show it yet", flush=True)
         return
-    sys.exit(f"error: {name}@{version} did not go up, nor did what follows it")
+    why = f"{name}@{version} did not go up, nor did what follows it"
+    if code(done.stdout) in NOT_TRUSTED:
+        why += (
+            f". npm does not take this workflow for a trusted publisher of {name}:"
+            " RELEASING.md § The npm packages says how to set it"
+        )
+    stop(why)
 
 
-def wait_for(specs: list[str]) -> None:
-    """Returns once npm hands out every package of `specs`."""
+def wait_for(names: list[str], version: str) -> None:
+    """Returns once npm hands out every package of `names`."""
     end = time.monotonic() + SCAN_SECONDS
-    for spec in specs:
+    for name in names:
+        spec = f"{name}@{version}"
         # It downloads the package, as an install does, and keeps nothing.
         command = ["npm", "pack", spec, "--dry-run", "--prefer-online", "--ignore-scripts"]
-        while (asked := subprocess.run(command, capture_output=True, text=True)).returncode != 0:
-            if time.monotonic() >= end:
-                sys.exit(
-                    f"{asked.stderr}\nerror: npm does not hand out {spec}. It may hold it for"
-                    f" review. {MAIN} did not go up: run this again once npm has {spec}"
+        faults = 0
+        while True:
+            asked = subprocess.run(command, capture_output=True, text=True)
+            # What an install reads can be there before what `npm view` reads.
+            if asked.returncode == 0 and ask(spec, "dist.integrity") is not None:
+                break
+            error = "E404" if asked.returncode == 0 else code(asked.stderr)
+            faults = 0 if error in NOT_YET else faults + 1
+            if faults == FAULTS:
+                stop(f"npm cannot hand out {spec}: {error}. Run this again", asked.stderr)
+            left = end - time.monotonic()
+            if left <= 0:
+                stop(
+                    f"npm took {spec} and does not hand it out."
+                    " RELEASING.md § When npm holds a package says what to do",
+                    asked.stderr,
                 )
-            print(f"waiting for npm to hand out {spec}", flush=True)
+            print(
+                f"waiting for npm to hand out {spec} ({error}), {left / 60:.0f} minutes left",
+                flush=True,
+            )
             time.sleep(ASK_AGAIN_SECONDS)
 
 
-def upload(directory: Path, version: str) -> None:
-    main = f"{MAIN}@{version}"
+def check_main(version: str) -> None:
+    """Stops if what npm has as the main package is not the one of a release."""
     # decdn/sdk-typescript can publish under this name too.
-    if ask(main, "dist.integrity") is not None and ask(
-        main, "optionalDependencies"
-    ) != dict.fromkeys(BUILDS, version):
-        sys.exit(f"error: npm has another package as {main}; nothing was uploaded")
-    found, _ = find(directory)
-    for name in [*BUILDS, MAIN]:
-        spec = f"{name}@{version}"
-        path = found[name][0].resolve()
-        there = ask(spec, "dist.integrity")
-        if there is None:
-            if name == MAIN:
-                wait_for([f"{build}@{version}" for build in BUILDS])
-            publish(path, name, version)
-            continue
-        digest = hashlib.sha512(path.read_bytes()).digest()
-        if there == f"sha512-{base64.b64encode(digest).decode()}":
-            print(f"npm has {spec} already", flush=True)
-        else:
-            print(f"::warning::npm has {spec} from another build, and keeps it", flush=True)
+    main = f"{MAIN}@{version}"
+    if ask(main, "optionalDependencies") != dict.fromkeys(BUILDS, version):
+        stop(f"npm has another package as {main}")
+
+
+def compare(path: Path, spec: str) -> None:
+    """Warns if what npm has as `spec` is not the package in the tarball `path`."""
+    if ask(spec, "dist.integrity") == integrity(path):
+        print(f"npm has {spec}", flush=True)
+    else:
+        print(f"::warning::npm has {spec} from another build, and keeps it", flush=True)
+
+
+def upload(directory: Path, version: str) -> None:
+    paths = {name: found[0].resolve() for name, found in find(directory)[0].items()}
+    missing = [name for name in paths if ask(f"{name}@{version}", "dist.integrity") is None]
+    if MAIN in missing:
+        # Without it the builds are of no use, so this comes before them.
+        guard(MAIN, version)
+    else:
+        check_main(version)
+    for name in BUILDS:
+        if name in missing:
+            publish(paths[name], name, version)
+    if missing:
+        wait_for(BUILDS, version)
+    for name in BUILDS:
+        compare(paths[name], f"{name}@{version}")
+    if MAIN in missing:
+        publish(paths[MAIN], MAIN, version)
+        wait_for([MAIN], version)
+        check_main(version)
+    compare(paths[MAIN], f"{MAIN}@{version}")
 
 
 def main() -> int:
@@ -211,11 +290,7 @@ def main() -> int:
     if args.directory is None:
         return 0
     if not args.directory.is_dir():
-        print(
-            f"error: no packages in {args.directory}: GitHub keeps a run's packages for 7 days."
-            " Dispatch publish-npm.yml again to build them anew",
-            file=sys.stderr,
-        )
+        print(f"error: no packages in {args.directory}", file=sys.stderr)
         return 1
     errors = check(args.directory, args.version)
     for error in errors:

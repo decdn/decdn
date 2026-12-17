@@ -118,8 +118,9 @@ the wrong moment to make an irreversible upload. The uploads are the separate,
 later `publish-crates.yml`, `publish-pypi.yml` and `publish-npm.yml` runs below.
 
 Cut from `main`, with a clean tree and CI green on the commit you are tagging.
-CI does not build the Python and Node.js packages for macOS, Windows or ARM64, so
-build them on that commit too, and wait for both to pass:
+CI does not build the Python and Node.js packages for macOS, Windows or ARM64,
+nor the Node.js one for musl, so build them on that commit too, and wait for both
+to pass:
 
 ```bash
 gh workflow run wheels.yml --ref main
@@ -578,8 +579,8 @@ attached to the GitHub release; PyPI serves each with an attestation that names
 `publish-pypi.yml`.
 
 `wheels.yml` also runs weekly, and on a PR that touches the package,
-`Cargo.toml` or `Cargo.lock`. No other job builds `decdn-ffi` for macOS, Windows
-or ARM64.
+`Cargo.toml` or `Cargo.lock`. No other job builds the Python package for macOS,
+Windows or ARM64.
 
 Pre-releases are uploaded too, spelled as Python does: `v1.2.0-rc.1` becomes
 `1.2.0rc1`, which pip installs only when asked to.
@@ -652,21 +653,26 @@ The platform packages go up first. npm
 [scans a new version](https://github.blog/changelog/2026-07-28-npm-publish-time-malware-scanning-and-dual-use-metadata/)
 before anybody can install it, which takes about five minutes and can take 15 or
 more. `@decdn/client` goes up once npm hands out all eight, so an upload that
-stops halfway leaves nothing anybody installs. The upload gives up after 45
-minutes. npm may then hold a package for review: re-run the upload once
-`npm view` shows it.
+stops halfway leaves nothing anybody installs. The upload ends once npm hands out
+`@decdn/client` too. It waits up to 45 minutes for the platform packages, and as
+long again for `@decdn/client`.
 
 A release becomes `latest`. A pre-release goes under the `next` dist-tag, which
 `npm install @decdn/client@next` installs. Neither tag moves back: the upload
-stops when it names a higher version, so publish releases in order.
+stops when it names a higher version, even a deprecated one, so publish releases
+in order.
 
 **Re-running is safe for the same tag.** The upload skips each package npm
 already has at that version. It only warns of one that is from another build.
-*Re-run failed jobs* works for seven days, while the packages are kept. To start again from scratch:
+*Re-run failed jobs* works for seven days, while the packages are kept. To build
+again from scratch:
 
 ```bash
 gh workflow run publish-npm.yml --ref main -f tag=v0.4.0
 ```
+
+That makes other bytes, so expect the warning for each package that is already
+up. It is harmless as long as the tag has not moved.
 
 A failure here does not invalidate the release. Leave it and the tag alone.
 The workflow and `npm_packages.py` come from `main`, so fix a fault in those
@@ -681,6 +687,25 @@ one, deprecate it and cut the next patch version:
 npm deprecate @decdn/client@0.4.0 "broken on musl, use 0.4.1"
 ```
 
+npm refuses to deprecate a version until it has scanned it.
+
+#### When npm holds a package
+
+The upload fails with "npm took … and does not hand it out" when a scan takes
+longer than it waits. npm may then hold the package for review, or have blocked
+it. Re-running alone changes neither.
+
+1. Look at the package's *Versions* tab on npmjs.com. A version npm still scans
+   is *Validating*. Look for mail from npm too: it can tell the publisher of a
+   blocked package, with a way to appeal.
+2. If the version is not there an hour after the upload, ask
+   [npm Support](https://www.npmjs.com/support).
+3. Once `npm view @decdn/client-<platform>@<version>` shows it, re-run the upload.
+   If that took more than two days, first check the publisher of each package
+   that has yet to go up, as [below](#the-npm-packages).
+4. If npm does not release it, that version never reaches npm. Cut the next patch
+   version, and deprecate the packages of this one that are up.
+
 ### The npm packages
 
 An owner of the `decdn` organisation on npm does this once, before the first
@@ -688,7 +713,7 @@ upload.
 
 **Create the eight platform packages.** npm takes a trusted publisher only for a
 package that exists, so publish an empty `0.0.0-stage` of each by hand, after
-`npm login`:
+`npm login`. npm asks for your second factor:
 
 ```bash
 for platform in darwin-arm64 darwin-x64 linux-arm64-gnu linux-arm64-musl \
@@ -700,16 +725,25 @@ for platform in darwin-arm64 darwin-x64 linux-arm64-gnu linux-arm64-musl \
 done
 ```
 
+npm scans these too. Go on once `npm view` shows each.
+
 **Add the trusted publisher** to all nine packages: under the package's
 *Settings*, *Trusted publishing*, add GitHub Actions with organisation `decdn`,
 repository `decdn`, workflow `publish-npm.yml` and environment `release`, and
 allow `npm publish`. The environment is the one
-[crates.io uses](#trusted-publishing). Do this **at most two days before you sign
-the release**: npm drops a publisher that has not published by then. It does not
-check the fields when you save them.
+[crates.io uses](#trusted-publishing). Do this **on the day you sign the
+release**. A new publisher expires unless a publish with it succeeds within two
+days, and `@decdn/client` goes up last.
+
+npm does not check the fields when you save them. The upload then fails with "npm
+does not take this workflow for a trusted publisher", and names the package. Its
+log has npm's reason, on the line that starts with `npm verbose oidc`. Compare the
+fields with the ones above. An expired publisher cannot be edited: delete it and
+add it again. Then re-run the upload.
 
 `@decdn/client` already has a publisher, for
-[decdn/sdk-typescript](https://github.com/decdn/sdk-typescript). Leave it: that
+[decdn/sdk-typescript](https://github.com/decdn/sdk-typescript). Leave it, and add
+this one beside it on the website: a package can have up to ten. That
 repository publishes the HTTP client, versions below 0.4, under the `http`
 dist-tag. `npm_packages.py` refuses a version below 0.4 for the same reason.
 

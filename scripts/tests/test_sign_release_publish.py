@@ -389,6 +389,12 @@ def test_publishing_dispatches_every_upload_on_main(release, tag):
     assert log.index(calls[0]) > edit
 
 
+@pytest.mark.parametrize("workflow", [workflow for workflow, _ in UPLOADS])
+def test_each_upload_is_a_workflow_that_takes_a_tag(workflow):
+    text = (Path(__file__).resolve().parents[2] / ".github/workflows" / workflow).read_text()
+    assert "  workflow_dispatch:\n    inputs:\n      tag:\n" in text
+
+
 def test_a_failed_dispatch_only_warns_and_says_how_to_retry(release):
     fpr = release.gen_key("Maintainer <me@decdn.org>", publish=True)
     release.tag("v0.0.0", fpr)
