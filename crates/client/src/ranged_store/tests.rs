@@ -1114,6 +1114,51 @@ async fn a_stopped_stores_status_error_is_an_error() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A write whose ingest was dropped still runs against the store, so removing
+/// the store waits for it: no write of the blob runs once the directory goes.
+#[tokio::test]
+async fn removing_a_store_waits_for_a_write_its_ingest_dropped() -> anyhow::Result<()> {
+    let total = 4 * GROUP;
+    let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
+    let tmp = tempfile::tempdir()?;
+    let store_dir = tmp.path().join("store");
+    let dir = BlobDir::open(&store_dir).await?;
+    let store = dir.blob(root, total, None).await?;
+    let gate = WriteGate::closed();
+    store.gate_writes(Arc::clone(&gate));
+    let range = decdn_bao_range::align_range(0, total, total)?;
+    let body = bao_for(root, &plaintext, outboard, &range).slice(8..);
+
+    // Drop the ingest once its write runs, held at the gate.
+    let started = async {
+        while dir.tasks.is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        ingested = store.ingest_stream(&range, body, None, total) => {
+            anyhow::bail!("the held write cannot land: {ingested:?}");
+        }
+        () = started => {}
+    }
+    assert_eq!(dir.tasks.len(), 1, "the dropped ingest's write still runs");
+
+    let removing = dir.clone().remove();
+    tokio::pin!(removing);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), removing.as_mut())
+            .await
+            .is_err(),
+        "the store is removed while a write of it runs"
+    );
+    assert!(store_dir.exists());
+    gate.permits.add_permits(1);
+    removing.await?;
+    assert!(dir.tasks.is_empty());
+    assert!(!store_dir.exists());
+    Ok(())
+}
+
 /// Many ingests into one blob at once all land: the file store queues at most
 /// 32 commands per blob and refuses the next one as busy, so the store holds
 /// the rest back until earlier commands are answered.
