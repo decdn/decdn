@@ -652,7 +652,9 @@ gating DHT `Store` admission on stale membership.
 **What it means:** the node reads the participating set as one
 `getRegisteredNodes` snapshot every 5 minutes and within seconds after each
 7-day epoch boundary (chain time). A failed
-read keeps the projection the node already has and bumps the counter. A stale
+read keeps the projection the node already has. A failed 5-minute read also
+bumps the counter; a failed boundary read logs at `DEBUG` and tries again after
+10 seconds. A stale
 gauge with a flat counter means the refresh loop itself stopped.
 
 **Remediate:** check the RPC provider's `eth_call` path. The refresh runs on

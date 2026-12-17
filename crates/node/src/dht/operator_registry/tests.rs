@@ -330,6 +330,40 @@ async fn a_failed_refresh_keeps_the_previous_projections() {
     );
 }
 
+/// The refresh task re-reads the registry once per
+/// [`REGISTRY_REFRESH_INTERVAL`], so a node registered after the boot snapshot
+/// becomes active on that read and a lookup miss does not bring it forward.
+/// The stub has no head, so the epoch watch makes no snapshot read here.
+#[tokio::test(start_paused = true)]
+async fn the_refresh_task_re_reads_every_interval() {
+    let (handles, sync) = assemble_stub(
+        StubReads::new(Ok(snapshot_of(&[1, 9]))),
+        Arc::new(Metrics::new()),
+        snapshot_of(&[1]),
+    );
+    let sync = Arc::new(sync);
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(refresh_task(Arc::clone(&sync), 7, shutdown.clone()));
+
+    assert!(!handles.participating_set.is_active(&nid(9)));
+    tokio::time::sleep(Duration::from_secs(299)).await;
+    assert!(!handles.participating_set.is_active(&nid(9)));
+    assert!(
+        sync.reads.pinned().is_empty(),
+        "no read before the interval"
+    );
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(sync.reads.pinned(), vec![7]);
+    assert!(handles.participating_set.is_active(&nid(9)));
+
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(sync.reads.pinned(), vec![7, 7]);
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
 const W: u64 = EPOCH_LENGTH_SECS;
 
 /// One registry row: `operator` claims `node`, with an optional region hint

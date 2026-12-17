@@ -740,7 +740,18 @@ where
         "OperatorRegistrybootstrap complete"
     );
     let (handles, sync) = assemble(reads, own, metrics, snapshot_block, snapshot);
-    let sync = Arc::new(sync);
+    let refresh = refresh_task(Arc::new(sync), snapshot_block, shutdown);
+    Ok(RegistryHandles { refresh, ..handles })
+}
+
+/// The task that keeps the projections current until `shutdown` is cancelled:
+/// it checks the own operator's deposit at `boot_block`, then runs the periodic
+/// re-read and the epoch watch side by side.
+fn refresh_task<R: RegistryChainReads + 'static>(
+    sync: Arc<RegistrySync<R>>,
+    boot_block: u64,
+    shutdown: CancellationToken,
+) -> RefreshTask {
     let refresh_sync = Arc::clone(&sync);
     let refresh_loop = run_refresh_loop(
         REGISTRY_REFRESH_INTERVAL,
@@ -752,15 +763,14 @@ where
             async move { sync.refresh().await }
         },
     );
-    let refresh: RefreshTask = Box::pin(async move {
+    Box::pin(async move {
         tokio::select! {
             biased;
             () = shutdown.cancelled() => return,
-            () = sync.check_own_operator(snapshot_block) => {}
+            () = sync.check_own_operator(boot_block) => {}
         }
         tokio::join!(refresh_loop, run_epoch_watch(sync, shutdown));
-    });
-    Ok(RegistryHandles { refresh, ..handles })
+    })
 }
 
 /// Build the projections from a boot snapshot read at `boot_block`. Returns
