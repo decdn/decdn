@@ -149,21 +149,19 @@ fn a_reinsert_replaces_without_double_counting() {
 }
 
 #[test]
-fn evict_root_drops_only_that_roots_pages_of_the_hash() {
+fn evict_if_same_drops_only_the_copy_that_failed() {
     let cache = cache(1_000, 16);
-    cache.insert(page(b"a", 0), ob(10), R0);
-    cache.insert(page(b"a", 1), ob(10), R0);
-    cache.insert(page(b"a", 2), ob(10), R1);
-    cache.insert(page(b"b", 0), ob(10), R0);
-    cache.evict_root(Hash::new(b"a"), 1000, R0);
-    assert!(cache.peek(page(b"a", 0)).is_none());
-    assert!(cache.peek(page(b"a", 1)).is_none());
-    assert!(
-        cache.peek(page(b"a", 2)).is_some(),
-        "another root's page stays"
-    );
-    assert!(cache.peek(page(b"b", 0)).is_some(), "another hash stays");
-    assert_eq!(cache.bytes(), 20);
+    let k = key(b"a");
+    let first = ob(10);
+    cache.insert(k, first.clone(), R0);
+    // Another draw read a fresh copy after the first one failed.
+    let fresh = ob(10);
+    cache.insert(k, fresh.clone(), R0);
+    cache.evict_if_same(k, first.as_ptr().addr());
+    assert!(cache.peek(k).is_some(), "the fresh copy stays");
+    cache.evict_if_same(k, fresh.as_ptr().addr());
+    assert!(cache.peek(k).is_none());
+    assert_eq!(cache.bytes(), 0);
 }
 
 #[test]

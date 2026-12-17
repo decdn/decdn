@@ -10,9 +10,9 @@
 //! each page once per hash while it stays cached.
 //!
 //! The cache holds only pages of the exact length, each tagged with the
-//! origin root that served it. A verify fault evicts every page of the hash
-//! that root served ([`OutboardCache::evict_root`]), so a bad copy is read
-//! again, not reused.
+//! origin root that served it. A verify fault evicts the copies of the pages
+//! the failed draw used ([`OutboardCache::evict_if_same`]), so a bad copy is
+//! read again, not reused.
 //!
 //! [`OutboardCache`] is a cheap, cloneable handle. Every method takes the lock
 //! for one synchronous map operation and returns, so no caller can hold it
@@ -259,13 +259,18 @@ impl OutboardCache {
             .remove_where(|_, entry| roots.contains(&entry.root));
     }
 
-    /// Drop every page of `hash`'s `outboard_len`-byte outboard that the
-    /// root `root` served: a draw that read them failed verification, and a
-    /// verify fault does not say which page was bad.
-    pub(crate) fn evict_root(&self, hash: Hash, outboard_len: u64, root: RootId) {
-        self.lock().remove_where(|key, entry| {
-            key.hash == hash && key.outboard_len == outboard_len && entry.root == root
-        });
+    /// Drop the page `key` only if the cached copy is the one at `addr`
+    /// (`Bytes::as_ptr`), the copy a failed draw used. A newer copy another
+    /// draw read since stays cached.
+    pub(crate) fn evict_if_same(&self, key: PageKey, addr: usize) {
+        let mut state = self.lock();
+        if state
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.bytes.as_ptr().addr() == addr)
+        {
+            state.remove(&key);
+        }
     }
 
     /// Sum of the cached pages' lengths.

@@ -124,6 +124,9 @@ pub(crate) struct OriginOutboard {
     metrics: Option<Arc<CacheMetrics>>,
     cache: OutboardCache,
     held: Option<(u64, Bytes)>,
+    /// Each page this reader used, by index, with the address of the copy it
+    /// used, so [`Self::evict`] drops only those copies.
+    used: HashMap<u64, usize>,
     /// The fault a failed [`AsyncSliceReader::read_at`] stopped on.
     fault: Option<OutboardFault>,
 }
@@ -135,24 +138,6 @@ impl fmt::Debug for OriginOutboard {
             .field("root", &self.source.root)
             .field("blob_size", &self.blob_size)
             .finish_non_exhaustive()
-    }
-}
-
-impl Clone for OriginOutboard {
-    /// A reader of the same outboard with no held page and no fault.
-    fn clone(&self) -> Self {
-        Self {
-            source: Arc::clone(&self.source),
-            hash: self.hash,
-            blob_size: self.blob_size,
-            len: self.len,
-            page_bytes: self.page_bytes,
-            budget: self.budget,
-            metrics: self.metrics.clone(),
-            cache: self.cache.clone(),
-            held: None,
-            fault: None,
-        }
     }
 }
 
@@ -177,6 +162,7 @@ impl OriginOutboard {
             metrics,
             cache,
             held: None,
+            used: HashMap::new(),
             fault: None,
         }
     }
@@ -191,10 +177,18 @@ impl OriginOutboard {
         blake3::Hash::from(*self.hash.as_bytes())
     }
 
-    /// Drop every page of this outboard that its root served from the cache:
-    /// a draw that used them failed verification.
+    /// Drop from the cache the copies of the pages this reader used: a draw
+    /// that used them failed verification. A page another draw read again
+    /// since stays cached.
     pub(crate) fn evict(&self) {
-        self.cache.evict_root(self.hash, self.len, self.source.root);
+        for (&page, &addr) in &self.used {
+            let key = PageKey {
+                hash: self.hash,
+                outboard_len: self.len,
+                page,
+            };
+            self.cache.evict_if_same(key, addr);
+        }
     }
 
     /// The fault the last failed [`AsyncSliceReader::read_at`] stopped on.
@@ -292,6 +286,7 @@ impl OriginOutboard {
             Some(bytes) => bytes,
             None => self.fetch(key).await?,
         };
+        self.used.insert(page, bytes.as_ptr().addr());
         self.held = Some((page, bytes.clone()));
         Ok(bytes)
     }

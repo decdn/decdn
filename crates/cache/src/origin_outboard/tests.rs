@@ -143,6 +143,59 @@ async fn one_group_of_a_huge_blob_reads_a_few_pages() {
     assert_eq!(origin.reads.load(Ordering::SeqCst), before);
 }
 
+/// `evict` drops only the copies of the pages the reader used: a page
+/// another draw read again since stays, and so does a page it never used.
+#[tokio::test]
+async fn evict_drops_only_the_copies_the_reader_used() {
+    const TIB: u64 = 1 << 40;
+    let origin = VirtualOrigin::new(Answer::Serve);
+    let cache = default_cache();
+    let mut other = outboard(&origin, TIB, &cache);
+    other
+        .load_nodes(&group_at(TIB - CHUNK_GROUP_BYTES))
+        .await
+        .unwrap();
+    let mut ob = outboard(&origin, TIB, &cache);
+    ob.load_nodes(&group_at(TIB / 2)).await.unwrap();
+    let pages = |cache: &OutboardCache| {
+        (0..ob.len / OUTBOARD_PAGE_BYTES + 1)
+            .filter(|&page| {
+                cache
+                    .peek(PageKey {
+                        hash: Hash::new(b"blob"),
+                        outboard_len: ob.len,
+                        page,
+                    })
+                    .is_some()
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = pages(&cache);
+    // Page 0 holds the root, so both readers used it. Another draw re-reads
+    // it after the fault.
+    let head = PageKey {
+        hash: Hash::new(b"blob"),
+        outboard_len: ob.len,
+        page: 0,
+    };
+    cache.insert(head, Bytes::from(vec![0u8; 65_536]), RootId(0));
+    ob.evict();
+    let after = pages(&cache);
+    assert!(after.contains(&0), "the fresh copy of page 0 stays");
+    let used: Vec<u64> = ob.used.keys().copied().filter(|&p| p != 0).collect();
+    assert!(!used.is_empty());
+    assert!(
+        used.iter().all(|p| !after.contains(p)),
+        "the pages it used go"
+    );
+    assert!(
+        before
+            .iter()
+            .any(|p| !used.contains(p) && *p != 0 && after.contains(p)),
+        "a page only the other reader used stays"
+    );
+}
+
 /// A page of the wrong length is a wrong-length fault and is not cached; a
 /// missing `.meta` is a decline.
 #[tokio::test]
