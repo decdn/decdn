@@ -160,6 +160,60 @@ contract DecdnGovernorTest is Test {
         assertEq(gov.getVotes(operator, tp), 5 * BITS_PER_MBIT);
     }
 
+    /// @dev `operator` pays for `mbps` in each epoch of `[first, last]`.
+    function _setMbps(uint64 first, uint64 last, uint256 mbps) internal {
+        for (uint64 e = first; e <= last; ++e) {
+            registry.setDeclaredMbpsAtEpoch(operator, e, mbps);
+        }
+    }
+
+    /// @notice Capacity added half a ramp ago counts half; the capacity that
+    ///         filled the whole window counts in full.
+    function test_getVotes_raiseRampsFromItsOwnEpoch() public {
+        vm.warp(BASE + 2);
+        registry.setParticipatingSince(operator, FULL_RAMP_SINCE);
+        _seed(operator, 10, 1000);
+        _setMbps(FULL_RAMP_SINCE, HALF_RAMP_SINCE - 1, 4);
+        // 4 + 6 * 0.5 = 7 Mbps.
+        assertEq(gov.getVotes(operator, tp), 7 * BITS_PER_MBIT);
+    }
+
+    /// @notice A cut leaves the remaining capacity its tenure, and the dropped
+    ///         capacity adds nothing.
+    function test_getVotes_cutKeepsTenure() public {
+        vm.warp(BASE + 2);
+        registry.setParticipatingSince(operator, FULL_RAMP_SINCE);
+        _seed(operator, 4, 1000);
+        _setMbps(FULL_RAMP_SINCE, HALF_RAMP_SINCE - 1, 10);
+        assertEq(gov.getVotes(operator, tp), 4 * BITS_PER_MBIT);
+    }
+
+    /// @notice Capacity that is cut and restored loses only the epochs of the
+    ///         cut.
+    function test_getVotes_restoredCapacityLosesOnlyTheCutEpochs() public {
+        vm.warp(BASE + 2);
+        registry.setParticipatingSince(operator, FULL_RAMP_SINCE);
+        _seed(operator, 10, 1000);
+        _setMbps(HALF_RAMP_SINCE, HALF_RAMP_SINCE + 5, 4);
+        // Six epochs are 42 of the 180 days: 10 - 6 * 42 / 180 = 8.6 Mbps.
+        assertEq(gov.getVotes(operator, tp), 8_600_000);
+    }
+
+    /// @notice One epoch far above the counted capacity does not shorten the
+    ///         ramp, whether the declaration or the share cap sets the count.
+    function test_getVotes_spikeDoesNotShortenTheRamp() public {
+        vm.warp(BASE + 2);
+        registry.setParticipatingSince(operator, HALF_RAMP_SINCE);
+        _seed(operator, 10, 1000);
+        _setMbps(HALF_RAMP_SINCE, HALF_RAMP_SINCE, 1_000_000);
+        assertEq(gov.getVotes(operator, tp), 5 * BITS_PER_MBIT, "spike above the declaration");
+
+        // others = 500 Mbps; the cap is 55_555_555 bit/s.
+        _seed(operator, 500, 1000);
+        uint256 half = uint256(55_555_555) * (90 days + 1) / 180 days;
+        assertEq(gov.getVotes(operator, tp), half, "capacity above the share cap");
+    }
+
     /// @notice A run that starts after the snapshot holds no weight at it.
     function test_getVotes_runStartingAfterSnapshotIsZero() public {
         vm.warp(BASE + 2);
@@ -324,11 +378,7 @@ contract DecdnGovernorTest is Test {
     function test_getVotes_immuneToCurrentEpochCapacity() public {
         vm.warp(BASE + 2);
         registry.setParticipatingSince(operator, FULL_RAMP_SINCE);
-        uint64 e = _endEpoch();
-        registry.setParticipatingAt(operator, e, true);
-        registry.setRegistered(operator, true);
-        registry.setDeclaredMbpsAtEpoch(operator, e, 100);
-        registry.setTotalMbpsAt(e, 1000);
+        _seed(operator, 100, 1000);
 
         uint256 w0 = gov.getVotes(operator, tp);
         assertEq(w0, 100 * BITS_PER_MBIT); // others 900 → cap exactly 100 Mbps.

@@ -158,7 +158,7 @@ Every economic parameter is governable through the Timelock within bounds that t
 
 - **[ADR 003: Payment Model](003-payments.md#adr-003-payment-model):** `PaymentPool` pays `operatorBps` in the redemption transaction and sweeps the service fee to the governance-chain `FeeRouter` (see [§ FeeRouter Integration](003-payments.md#feerouter-integration)).
 - **[ADR 009: Governance Model](009-governance.md#adr-009-governance-model):** The voting-weight source is the declared capacity in `OperatorRegistry`, per [ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight). Non-operator holders carry zero weight. A change of fee recipient is a sensitive proposal.
-- **[ADR 036: Capacity Voting Weight](036-capacity-voting-weight.md#adr-036-capacity-voting-weight):** Defines the voting-weight formula. Weight is `OperatorRegistry.declaredMbpsAtEpoch` for the last elapsed epoch, capped by a share of `totalDeclaredMbpsAtEpoch`, and tenure ramps from `participatingSince`.
+- **[ADR 036: Capacity Voting Weight](036-capacity-voting-weight.md#adr-036-capacity-voting-weight):** Defines the voting-weight formula. Weight is `OperatorRegistry.declaredMbpsAtEpoch` for the last elapsed epoch, capped by a share of `totalDeclaredMbpsAtEpoch`. Each unit of it ramps over the time the operator paid for it in the run that `participatingSince` starts.
 - **[ADR 016: Smart Contract Interaction Model](016-contract-interactions.md#adr-016-smart-contract-interaction-model):** `OperatorRegistry` is the node registry and holds the deposits. `FeeRouter` pays the fee recipient.
 - **[ADR 042: Participation and the Capacity Burn](042-participation-and-capacity-burn.md#adr-042-participation-and-the-capacity-burn):** Defines the deposit, the burn, participation and `k`.
 

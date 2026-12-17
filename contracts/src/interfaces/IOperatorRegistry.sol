@@ -33,8 +33,8 @@ interface IOperatorRegistry {
     ///         or 0 while it has none. A lapse ends the run. A `rejoin`, or
     ///         a `fund` from the operator's own address, that covers one
     ///         epoch starts a new one, and so does a `migrate`. A `fund` from
-    ///         another caller starts no run. `DecdnGovernor` ramps tenure from
-    ///         the start of this epoch.
+    ///         another caller starts no run. `DecdnGovernor` ramps vote weight
+    ///         from no earlier than the start of this epoch.
     function participatingSince(address operator) external view returns (uint64);
 
     /// @notice The capacity the operator pays for in `epoch`, in Mbps:

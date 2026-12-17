@@ -155,7 +155,7 @@ An origin registers and claims its NodeId with `registerNode`, like any operator
 Participation gates two things:
 
 - **DHT admission.** Only participating operators enter the routing table, take K-closest placement, answer `FIND_NODE` and hold STORE records. The node's registry projection reads participation at each epoch boundary and follows `NodeIdBound`. The set holds each NodeId that at least one participating operator claims ([ADR 022](022-content-discovery.md#adr-022--content-discovery-at-scale)). A NodeId therefore enters the DHT for the burn of one participating claimant ([ADR 016 § NodeId claims](016-contract-interactions.md#nodeid-claims)).
-- **Vote weight.** `DecdnGovernor` counts `declaredMbpsAtEpoch(operator, e)` only while `isParticipating(operator, e)` is true for the last elapsed epoch `e`. It ramps tenure from `participatingSince` ([ADR 036 § Behaviors that follow from the formula](036-capacity-voting-weight.md#behaviors-that-follow-from-the-formula)).
+- **Vote weight.** `DecdnGovernor` counts `declaredMbpsAtEpoch(operator, e)` only while `isParticipating(operator, e)` is true for the last elapsed epoch `e`. It ramps each unit of capacity over the time the operator paid for it, from no earlier than `participatingSince` ([ADR 036 § Behaviors that follow from the formula](036-capacity-voting-weight.md#behaviors-that-follow-from-the-formula)).
 
 Participation does not gate these:
 
