@@ -397,3 +397,89 @@ def test_member_without_a_manifest_is_an_error(tmp_path):
     errors = cwm.check(repo)
     assert len(errors) == 1, errors
     assert "crates/ghost" in errors[0] and "no Cargo.toml" in errors[0]
+
+
+WORKSPACE_LINTS = """
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+"""
+
+# What a crate in DENIES_UNSAFE carries in place of `[lints] workspace = true`.
+OWN_LINTS = """\
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+"""
+
+
+@pytest.fixture
+def addon_repo(tmp_path, monkeypatch):
+    """The sink as `crates/napi`: private, with a lint table of its own."""
+    monkeypatch.setattr(cwm, "DENIES_UNSAFE", frozenset({"demo-cli"}))
+    repo = build_repo(tmp_path)
+    root = repo / "Cargo.toml"
+    root.write_text(root.read_text() + WORKSPACE_LINTS)
+    set_lints(private_cli(repo), OWN_LINTS)
+    source = repo / "crates/cli/src/inner/lib.rs"
+    source.parent.mkdir(parents=True)
+    source.write_text("//! An addon.\n")
+    return repo
+
+
+def set_lints(manifest: Path, lints: str) -> None:
+    text = manifest.read_text()
+    manifest.write_text(text[: text.index("[lints")] + lints)
+
+
+def test_an_excepted_crate_carries_the_workspace_lints_with_unsafe_denied(addon_repo):
+    assert cwm.check(addon_repo) == []
+
+
+@pytest.mark.parametrize(
+    "lints",
+    [
+        "[lints]\nworkspace = true\n",
+        "",
+        OWN_LINTS.replace('unsafe_code = "deny"', 'unsafe_code = "warn"'),
+        OWN_LINTS.replace('unsafe_code = "deny"\n', ""),
+        OWN_LINTS.replace('unwrap_used = "deny"', 'unwrap_used = "warn"'),
+        OWN_LINTS.replace('missing_docs = "warn"\n', ""),
+        OWN_LINTS + 'panic = "allow"\n',
+    ],
+    ids=["inherits", "none", "unsafe-warn", "no-unsafe", "weaker", "missing", "extra"],
+)
+def test_an_excepted_crates_lints_may_differ_in_nothing_else(addon_repo, lints):
+    manifest = addon_repo / "crates/cli/Cargo.toml"
+    text = manifest.read_text()
+    manifest.write_text(text[: text.index("[lints")] + lints)
+    errors = cwm.check(addon_repo)
+    assert len(errors) == 1, errors
+    assert "crates/cli/Cargo.toml" in errors[0] and 'unsafe_code = "deny"' in errors[0]
+
+
+def test_an_excepted_crates_source_may_not_allow_unsafe(addon_repo):
+    source = addon_repo / "crates/cli/src/inner/lib.rs"
+    source.write_text("#[allow(unsafe_code)]\nmod raw {}\n")
+    errors = cwm.check(addon_repo)
+    assert len(errors) == 1, errors
+    assert "crates/cli/src/inner/lib.rs" in errors[0]
+
+
+def test_no_other_crate_may_carry_lints_of_its_own(addon_repo, monkeypatch):
+    monkeypatch.setattr(cwm, "DENIES_UNSAFE", frozenset())
+    errors = cwm.check(addon_repo)
+    assert len(errors) == 1, errors
+    assert "missing `[lints] workspace = true`" in errors[0]
+
+
+def test_only_the_node_addon_is_excepted():
+    assert cwm.DENIES_UNSAFE == {"decdn-napi"}

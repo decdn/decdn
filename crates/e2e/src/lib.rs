@@ -17,6 +17,8 @@
 //!   capability registered to its pending key.
 //! - [`sdk_contract`] — run an SDK's contract suite (a [`sdk_contract::Suite`])
 //!   against a real `decdn gateway`, public or loopback.
+//! - [`app_journey`] — run an application that downloads through a language's
+//!   package of the app bindings.
 //! - [`time`] — advance anvil time across dispute / compliance / timelock windows.
 //! - [`mod@assert`] — on-chain + admin-RPC + delivered-bytes assertion helpers.
 //!
@@ -32,6 +34,7 @@
 // the former for the same reason.
 #![allow(clippy::doc_markdown, clippy::duration_suboptimal_units)]
 
+pub mod app_journey;
 pub mod assert;
 pub mod bindings;
 pub mod chain;

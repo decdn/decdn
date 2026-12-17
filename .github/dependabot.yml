@@ -50,6 +50,22 @@ updates:
       prefix: chore
       include: scope
 
+  # What builds and checks the Node.js bindings. The package itself has no
+  # dependencies.
+  - package-ecosystem: npm
+    directory: /crates/napi
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    # Same rationale as the cargo ecosystem above.
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      node-bindings:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
   # `/` covers .github/workflows only; the composite actions are separate
   # directories. Where a ref is a commit SHA with a `# vX.Y.Z` comment,
   # Dependabot moves both together.

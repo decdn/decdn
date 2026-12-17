@@ -319,6 +319,9 @@ jobs:
               - 'crates/ffi/python/**'
               - 'crates/ffi/LICENSE-*'
               - '.github/scripts/check-python-types.sh'
+              # The npm package of the Node.js bindings, and its journey.
+              - 'crates/napi/**'
+              - 'crates/e2e/tests/ffi_node/**'
               - '.github/workflows/ci.yml'
             adr:
               - 'adr/**/*.md'
@@ -714,6 +717,28 @@ jobs:
         run: uvx maturin@1.16.0 build --manifest-path crates/ffi/Cargo.toml --profile dev --locked
       - name: Check the types of the Python package
         run: .github/scripts/check-python-types.sh
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: crates/napi/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: crates/napi/pnpm-lock.yaml
+      # The Node.js journey copies the packages out of target/npm.
+      - name: Build the Node.js package for its journey
+        working-directory: crates/napi
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          # The build writes the types of the addon, which are tracked.
+          git diff --exit-code js/native.d.ts
+      - name: Lint and test the Node.js package
+        working-directory: crates/napi
+        run: |
+          pnpm lint
+          pnpm test
+          pnpm check-types
       # Cross-layer journeys (G-NODE-04 blacklist compliance #1031, the
       # CLI journeys and the rest of `crates/e2e/tests`).
       # --test-threads 2: each journey runs its own anvil + forge deploy +
@@ -1215,7 +1240,7 @@ jobs:
           toolchain: 1.100.1
 
       # Cargo enforces acyclicity and nothing more. The dependency flow in
-      # CLAUDE.md § Crate Structure — five leaves, cli/ffi/e2e as sinks,
+      # CLAUDE.md § Crate Structure — five leaves, cli/napi/e2e as sinks,
       # an AWS-free CLI and client SDK — is held by the table in
       # check_crate_edges.py.
       # Needs `cargo metadata`, hence after the toolchain step.
@@ -1242,9 +1267,11 @@ jobs:
       # already tagged and a crates.io failure has no clean recovery.
       #
       # Must be --workspace: `cargo package -p decdn-cli` alone fails, because
-      # the internal path deps are not on crates.io yet.
-      - name: Every crate still packages
-        run: cargo package --workspace --no-verify --locked --allow-dirty
+      # the internal path deps are not on crates.io yet. decdn-napi is left out:
+      # it depends on decdn-ffi, which is not published and so has no version
+      # requirement for a packaged manifest to name. Neither crate is uploaded.
+      - name: Every crate but decdn-napi still packages
+        run: cargo package --workspace --exclude decdn-napi --no-verify --locked --allow-dirty
 
   # Nothing validated the Dockerfile until a release tag was cut, which is how
   # `EXPOSE 4433 9090  # comment` — a hard parse error, since Dockerfile `#`

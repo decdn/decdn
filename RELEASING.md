@@ -185,7 +185,7 @@ write with `.github/scripts/check-workflow-hardening.sh`. The workflow:
 2. imports `KEYS` **from `origin/main`** and refuses the tag if it is not signed
    by a key published there, or if it no longer points at the commit that
    triggered the run;
-3. checks all thirteen crate versions match the tag;
+3. checks all fourteen crate versions match the tag;
 4. re-runs `cargo fmt`, `clippy` and the test suite; then
    `cargo publish --workspace --dry-run`, which packages and verify-builds
    every crate. That runs here, before the draft exists, because a packaging
@@ -430,9 +430,9 @@ since the workflow is what holds the crates.io token:
 `main` itself is guarded by the `Protect Main` ruleset, which org admins
 bypass.
 
-`decdn-e2e` (test fixtures) and `decdn-ffi` (app bindings) are
-`publish = false` and cargo skips them. The workspace has thirteen members, and
-the CI version check covers all thirteen — only the upload is eleven.
+`decdn-e2e` (test fixtures), `decdn-ffi` and `decdn-napi` (app bindings) are
+`publish = false` and cargo skips them. The workspace has fourteen members, and
+the CI version check covers all fourteen — only the upload is eleven.
 
 The `prepare` job uploads nothing. It:
 

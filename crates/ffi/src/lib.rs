@@ -26,7 +26,7 @@ use std::fmt::Display;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use alloy::primitives::{Address, U256};
+use alloy::primitives::{Address, B256, U256};
 use alloy::signers::local::PrivateKeySigner;
 use decdn_client::bundle::{BlobPart, BlobRead};
 use decdn_client::session::{ChainConfig, GovernanceChain, PaymentPoolChain};
@@ -37,10 +37,13 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 mod deposits;
+mod halt;
 mod locks;
 mod payment;
 mod state;
 mod worker;
+
+pub use halt::Halt;
 
 use locks::Locks;
 use payment::Payment;
@@ -144,10 +147,13 @@ fn invalid(setting: &str, why: impl Display) -> GetError {
 
 /// `key` as the key that pays.
 fn parse_key(key: &[u8]) -> Result<Arc<PrivateKeySigner>, GetError> {
-    PrivateKeySigner::from_slice(key)
+    // `from_slice` would pad one that is a few bytes short into another key.
+    B256::try_from(key)
+        .ok()
+        .and_then(|key| PrivateKeySigner::from_bytes(&key).ok())
         .map(Arc::new)
         // The cause is left out: it is about a secret.
-        .map_err(|_| invalid("key", "not a 32-byte secp256k1 private key"))
+        .ok_or_else(|| invalid("key", "not a 32-byte secp256k1 private key"))
 }
 
 /// The Ethereum address of `key`, a secp256k1 private key of 32 bytes. A
@@ -346,17 +352,7 @@ impl Client {
     /// Open a client. Nothing is downloaded or paid until the first `get` or `stream`.
     #[uniffi::constructor]
     pub async fn open(config: ClientConfig) -> Result<Arc<Self>, GetError> {
-        let (jobs, queue) = mpsc::unbounded_channel();
-        let (closed, done) = (CancellationToken::new(), CancellationToken::new());
-        let on_drop = closed.clone().drop_guard();
-        worker::start(config.try_into()?, queue, closed.clone(), done.clone()).await?;
-        Ok(Arc::new(Self {
-            jobs,
-            closed,
-            done,
-            keys: Arc::default(),
-            _on_drop: on_drop,
-        }))
+        Self::open_under(config, &Halt::default()).await
     }
 
     /// Start a download of the `decdn:` URI `uri`. It waits for every download
@@ -450,6 +446,28 @@ impl Client {
 }
 
 impl Client {
+    /// [`Self::open`] a client that `halt` stops.
+    pub async fn open_under(config: ClientConfig, halt: &Halt) -> Result<Arc<Self>, GetError> {
+        let (jobs, queue) = mpsc::unbounded_channel();
+        let (closed, done) = (halt.halted().child_token(), CancellationToken::new());
+        let on_drop = closed.clone().drop_guard();
+        worker::start(
+            config.try_into()?,
+            queue,
+            closed.clone(),
+            done.clone(),
+            halt,
+        )
+        .await?;
+        Ok(Arc::new(Self {
+            jobs,
+            closed,
+            done,
+            keys: Arc::default(),
+            _on_drop: on_drop,
+        }))
+    }
+
     /// A job of this client that `key` pays for.
     fn handle(self: Arc<Self>, key: &[u8], funds: Funds) -> Result<Handle, GetError> {
         let payment = Payment::new(key, funds, &self.keys)?;

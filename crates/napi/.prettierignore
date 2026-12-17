@@ -1,0 +1,6 @@
+dist/
+node_modules/
+pnpm-lock.yaml
+# The addon build writes it.
+js/native.d.ts
+README.md

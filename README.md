@@ -437,6 +437,7 @@ crates/
   cache/        — cache engine wrapping iroh-blobs + origin pull-through
   client/       — `cdn/client/v1` paid-pull requester and buyer-side pool open, shared by node, cli and ffi
   ffi/          — app bindings over client for Kotlin, Swift and Python (UniFFI)
+  napi/         — the same bindings for Node.js, over ffi: the `@decdn/client` npm package
   incentive/    — payment pools, operator deposits, vouchers (alloy for Ethereum)
   reputation/   — local per-peer reputation scoring (ADR 008)
   e2e/          — test-only Rust↔contract fixtures (anvil + the production deploy script)

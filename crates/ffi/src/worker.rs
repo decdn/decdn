@@ -36,6 +36,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::deposits::{Counts, Deposits};
+use crate::halt::{GRACE, Halt};
 use crate::locks::{Guard, Locks};
 use crate::payment::Payer;
 use crate::state::{Observer, State};
@@ -56,6 +57,10 @@ const STREAMS_DIR: &str = "streams";
 
 /// Where a client keeps the manifests its readers found their files in.
 const BUNDLES_DIR: &str = "bundles";
+
+/// The name of every thread of a client, those of its runtime included: an
+/// application sees them beside its own.
+const THREAD_NAME: &str = "decdn-client";
 
 /// The stack of the worker thread: what a pull has on a main thread.
 const STACK_BYTES: usize = 8 << 20;
@@ -106,22 +111,26 @@ impl Drop for Job {
 
 /// Start a client's worker thread, and wait until it is ready. It runs the
 /// jobs of `jobs` until `closed` fires, and fires `done` once it has let go of
-/// the data directory.
+/// the data directory. `halt` ends it at once.
 pub(crate) async fn start(
     settings: Settings,
     jobs: mpsc::UnboundedReceiver<Job>,
     closed: CancellationToken,
     done: CancellationToken,
+    halt: &Halt,
 ) -> Result<(), GetError> {
     let (ready, opened) = oneshot::channel();
-    std::thread::Builder::new()
-        .name("decdn-client".to_owned())
-        .stack_size(STACK_BYTES)
-        .spawn(move || {
+    let halted = halt.halted().clone();
+    let worker = std::thread::Builder::new()
+        .name(THREAD_NAME.to_owned())
+        .stack_size(STACK_BYTES);
+    halt.spawn(|| {
+        worker.spawn(move || {
             let _done = done.drop_guard();
-            run(settings, jobs, &closed, ready);
+            run(settings, jobs, &closed, &halted, ready);
         })
-        .map_err(|e| GetError::other(&anyhow::Error::new(e).context("start the client thread")))?;
+    })
+    .map_err(|e| GetError::other(&anyhow::Error::new(e).context("start the client thread")))?;
     match opened.await {
         Ok(opened) => opened,
         Err(_) => Err(GetError::Other {
@@ -135,9 +144,11 @@ fn run(
     settings: Settings,
     jobs: mpsc::UnboundedReceiver<Job>,
     closed: &CancellationToken,
+    halted: &CancellationToken,
     ready: oneshot::Sender<Result<(), GetError>>,
 ) {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .thread_name(THREAD_NAME)
         .enable_all()
         .build()
     {
@@ -148,7 +159,7 @@ fn run(
             return;
         }
     };
-    runtime.block_on(async {
+    let work = async {
         match Worker::open(settings).await {
             Err(err) => {
                 let _ = ready.send(Err(err));
@@ -162,9 +173,15 @@ fn run(
                 worker.endpoint.close().await;
             }
         }
-    });
-    // A listener can still be in the application's code.
-    runtime.shutdown_background();
+    };
+    let finished = runtime.block_on(halted.run_until_cancelled(work));
+    if finished.is_some() {
+        // A listener can still be in the application's code.
+        runtime.shutdown_background();
+    } else {
+        // This waits for the threads of the runtime too.
+        runtime.shutdown_timeout(GRACE);
+    }
 }
 
 /// What a client's downloads share.
