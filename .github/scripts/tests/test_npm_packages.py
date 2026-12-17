@@ -187,9 +187,19 @@ NPM = """#!/usr/bin/env python3
 import json, os, sys
 log, has = os.environ["NPM_LOG"], json.loads(os.environ["NPM_HAS"])
 args = sys.argv[1:]
+with open(log) as file:
+    before = [json.loads(line) for line in file]
 with open(log, "a") as file:
     file.write(json.dumps(args) + "\\n")
-if args[0] == "view":
+if args[0] == "view" and args[2] == "dist-tags.next":
+    if "NPM_NEXT" in os.environ:
+        print(json.dumps(os.environ["NPM_NEXT"]))
+elif args[0] == "pack":
+    # How often npm is asked for NPM_SCANS before it has it.
+    asked = sum(call[:2] == args[:2] for call in before)
+    if os.environ.get("NPM_SCANS", "none") in args[1] and asked < int(os.environ["NPM_ASKS"]):
+        sys.exit("npm error code ETARGET")
+elif args[0] == "view":
     spec = args[1]
     if os.environ.get("NPM_VIEW") == "down":
         sys.exit("npm error code ECONNREFUSED")
@@ -201,13 +211,21 @@ if args[0] == "view":
         sys.exit("npm error code E404")
 elif os.environ.get("NPM_FAIL", "no package") in args[1]:
     sys.exit("npm error code E403")
+elif os.environ.get("NPM_HOLDS", "no package") in args[1]:
+    sys.exit("npm error 403 You cannot publish over the previously published versions: 0.4.0.")
 """
 
 
 @pytest.fixture
-def upload(packages, tmp_path):
+def upload(packages, tmp_path, monkeypatch, capfd):
     """Uploads the packages of `packed` as `version` to an npm that has the packages
-    `has`: the ones it is given, unless they are in `other`."""
+    `has`: the ones it is given, unless they are in `other`. The clock moves only as
+    the upload sleeps."""
+    clock = [0.0]
+    monkeypatch.setattr(npm_packages.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        npm_packages.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+    )
 
     def run(
         version: str = "0.4.0",
@@ -236,20 +254,25 @@ def upload(packages, tmp_path):
         npm.chmod(0o755)
         log = tmp_path / "npm.log"
         log.touch()
-        result = subprocess.run(
-            [sys.executable, SCRIPT, "upload", directory.name, "--version", version],
-            cwd=directory.parent,
-            capture_output=True,
-            text=True,
-            env={
-                **os.environ,
-                "PATH": f"{bin_dir}:{os.environ['PATH']}",
-                "NPM_LOG": str(log),
-                "NPM_HAS": json.dumps({f"{k}@{version}": v for k, v in there.items()}),
-                **env,
-            },
-        )
+        env |= {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "NPM_LOG": str(log),
+            "NPM_HAS": json.dumps({f"{k}@{version}": v for k, v in there.items()}),
+        }
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.chdir(directory.parent)
+        monkeypatch.setattr(sys, "argv", ["npm", "upload", directory.name, "--version", version])
+        code, error = 0, ""
+        try:
+            code = npm_packages.main()
+        except SystemExit as stop:
+            # Python prints such an exit code, and exits with 1.
+            code, error = 1, str(stop.code)
+        stdout, stderr = capfd.readouterr()
+        result = subprocess.CompletedProcess([], code, stdout, stderr + error)
         calls = [json.loads(line) for line in log.read_text().splitlines()]
+        run.calls, run.waited = calls, clock[0]
         return result, [call for call in calls if call[0] == "publish"]
 
     return run
@@ -279,6 +302,72 @@ def test_the_main_package_goes_up_last(upload, view) -> None:
         assert call[2:] == ["--access", "public", "--ignore-scripts"]
         # npm can take a relative path for a repository on GitHub.
         assert Path(call[1]).is_absolute()
+
+
+def test_the_main_package_waits_until_npm_hands_out_each_build(upload) -> None:
+    # npm scans a new version before anybody can install it.
+    result, published = upload(NPM_SCANS="linux-x64-musl", NPM_ASKS="20")
+    assert result.returncode == 0, result.stderr
+    assert names(published) == [*BUILDS, MAIN]
+    last = [call[1] for call in upload.calls if call[0] == "pack"]
+    assert set(last) == {f"{name}@0.4.0" for name in BUILDS}
+    assert last.count(f"{MAIN}-linux-x64-musl@0.4.0") == 21
+    assert upload.calls[-1][0] == "publish"
+    assert upload.waited > 60
+
+
+def test_a_build_npm_holds_keeps_the_main_package_back(upload) -> None:
+    result, published = upload(NPM_SCANS="linux-x64-musl", NPM_ASKS="100000")
+    assert result.returncode != 0
+    assert names(published) == BUILDS
+    assert f"{MAIN}-linux-x64-musl@0.4.0" in result.stderr
+    assert "ETARGET" in result.stderr
+    assert 30 * 60 <= upload.waited <= 60 * 60
+
+
+def test_a_rerun_goes_on_past_a_build_npm_still_scans(upload) -> None:
+    # npm does not show it yet, and does not take it again.
+    result, published = upload(NPM_HOLDS="linux-x64-gnu")
+    assert result.returncode == 0, result.stderr
+    assert names(published) == [*BUILDS, MAIN]
+
+
+def test_the_main_package_going_up_twice_is_an_error(upload) -> None:
+    # What npm has could be the other client.
+    result, _ = upload(NPM_HOLDS="decdn-client-0.4.0")
+    assert result.returncode != 0
+    assert "cannot publish over" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "older, newer",
+    [
+        ("0.5.0-rc.1", "0.5.0-rc.2"),
+        ("0.5.0-rc.2", "0.5.0-rc.10"),
+        ("0.5.0-beta.3", "0.5.0-rc.1"),
+        ("0.5.0-rc", "0.5.0-rc.1"),
+        ("0.5.0-9", "0.5.0-rc"),
+        ("0.5.0-rc.1", "0.5.0"),
+        ("0.5.0-rc.1", "0.10.0-rc.1"),
+    ],
+)
+def test_next_does_not_move_back(upload, older, newer) -> None:
+    result, published = upload(older, NPM_NEXT=newer)
+    assert result.returncode != 0
+    assert published == []
+    assert newer in result.stderr
+
+
+@pytest.mark.parametrize("current", ["0.5.0-rc.1", "0.5.0-rc.2", "0.4.0"])
+def test_next_moves_on(upload, current) -> None:
+    result, published = upload("0.5.0-rc.2", NPM_NEXT=current)
+    assert result.returncode == 0, result.stderr
+    assert len(published) == 9
+
+
+def test_a_release_leaves_next_alone(upload) -> None:
+    result, _ = upload("0.5.0", NPM_NEXT="0.6.0-rc.1")
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("version", ["0.5.0-rc.1", "0.5.0-beta.1", "0.5.0-1"])

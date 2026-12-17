@@ -648,15 +648,20 @@ serves each with an attestation that names `publish-npm.yml`.
 `addons.yml` also runs weekly, and on a PR that touches the package, `decdn-ffi`,
 `Cargo.toml` or `Cargo.lock`.
 
-The platform packages go up first and `@decdn/client` last, so an upload that
-stops halfway leaves nothing anybody installs. A release becomes `latest`. A
-pre-release goes under the `next` dist-tag, which
-`npm install @decdn/client@next` installs. npm refuses to move `latest` to a
-version below the highest one it has, so publish releases in order.
+The platform packages go up first. npm
+[scans a new version](https://github.blog/changelog/2026-07-28-npm-publish-time-malware-scanning-and-dual-use-metadata/)
+before anybody can install it, which takes about five minutes and can take 15 or
+more. `@decdn/client` goes up once npm hands out all eight, so an upload that
+stops halfway leaves nothing anybody installs. The upload gives up after 45
+minutes. npm may then hold a package for review: re-run the upload once
+`npm view` shows it.
+
+A release becomes `latest`. A pre-release goes under the `next` dist-tag, which
+`npm install @decdn/client@next` installs. Neither tag moves back: the upload
+stops when it names a higher version, so publish releases in order.
 
 **Re-running is safe for the same tag.** The upload skips each package npm
-already has at that version, without comparing the contents. Wait five minutes
-first: npm's answers can be that old, and an upload of a package it has fails.
+already has at that version. It only warns of one that is from another build.
 *Re-run failed jobs* works for seven days, while the packages are kept. To start again from scratch:
 
 ```bash

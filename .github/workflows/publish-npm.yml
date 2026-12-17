@@ -19,8 +19,8 @@ run-name: Publish to npm (${{ inputs.tag }})
 # holds `id-token: write`, installs nothing and only uploads.
 #
 # Re-running for the same tag is safe: the upload skips each package npm already
-# has at that version. It does not compare the bytes, so a tag that was cut again
-# under the same version would leave the old packages up (RELEASING.md
+# has at that version. It only warns of one from another build, so a tag that was
+# cut again under the same version would leave the old packages up (RELEASING.md
 # § Recovery).
 on:
   workflow_dispatch:
@@ -133,7 +133,8 @@ jobs:
     name: Upload to npm
     needs: [prepare, packages]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # npm_packages.py waits up to 45 minutes for npm to scan the packages.
+    timeout-minutes: 60
     # npm trusts this environment name, and the environment allows deployments
     # from `main` only.
     environment:
@@ -148,18 +149,11 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          # npm can ask for this job's token, so its version is pinned: this
+          # Node.js comes with npm 11.21.3. Trusted publishing needs 11.5.1.
+          node-version: '24.24.0'
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
-      # An older npm asks for a token instead, and its error names neither the
-      # version nor trusted publishing.
-      - name: Check that npm can publish without a token
-        run: |
-          v=$(npm --version)
-          if [ "$(printf '%s\n' 11.5.1 "$v" | sort -V | head -n 1)" != 11.5.1 ]; then
-            echo "::error::npm $v has no trusted publishing, which needs 11.5.1 or later"
-            exit 1
-          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: npm-packages
@@ -176,6 +170,5 @@ jobs:
         run: |
           echo "::error::the npm upload of $TAG did not finish. Packages it uploaded stay" \
                "up. @decdn/client itself goes last, so nobody installs this version until" \
-               "it is whole. Wait five minutes, since npm's answers can be that old, then" \
-               "re-run the failed job, or run:" \
+               "it is whole. Re-run the failed job, or run:" \
                "gh workflow run publish-npm.yml --ref main -f tag=$TAG"

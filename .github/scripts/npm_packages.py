@@ -10,8 +10,8 @@ loads. So `check` wants exactly these nine, whole and at one version. With
 version is checked.
 
 `upload` checks them, and then uploads each one npm does not have: the main
-package last, so nobody installs it before its platforms are there. It warns of
-one that npm has from another build.
+package last, once npm hands out every platform, so nobody installs it without
+its build. It warns of one that npm has from another build.
 
 Run: python3 .github/scripts/npm_packages.py check [<dir>] [--version 0.4.0]
      python3 .github/scripts/npm_packages.py upload <dir> --version 0.4.0
@@ -27,6 +27,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import time
 from pathlib import Path
 
 if sys.version_info < (3, 11):  # the floor every guard under .github/scripts sets
@@ -49,6 +50,10 @@ BUILDS = [
 ]
 LICENSES = ["LICENSE-APACHE", "LICENSE-MIT"]
 NUMBER = r"(0|[1-9]\d*)"
+# npm scans a new version before it hands it out: "typically around five minutes",
+# and "up to 15 minutes or more".
+SCAN_SECONDS = 45 * 60
+ASK_AGAIN_SECONDS = 15
 SEMVER = re.compile(rf"{NUMBER}\.{NUMBER}\.{NUMBER}(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?")
 
 
@@ -60,6 +65,14 @@ def refusal(version: str) -> str | None:
     if (int(m[1]), int(m[2])) < (0, 4):
         return f"{version}: {MAIN} before 0.4 is the HTTP client of decdn/sdk-typescript"
     return None
+
+
+def precedence(version: str) -> tuple:
+    """What orders versions as semver does."""
+    core, _, pre = version.partition("-")
+    # A number is below a word, and a pre-release below its release.
+    words = [(0, int(w), "") if w.isdigit() else (1, 0, w) for w in pre.split(".") if w]
+    return [int(n) for n in core.split(".")], not pre, words
 
 
 def read(path: Path) -> tuple[dict, set[str]]:
@@ -117,6 +130,46 @@ def ask(spec: str, field: str) -> object:
     sys.exit(f"{asked.stdout}{asked.stderr}\nerror: cannot ask npm whether it has {spec}")
 
 
+def publish(path: Path, name: str, version: str) -> None:
+    command = ["npm", "publish", str(path)]
+    # No script of a package runs.
+    command += ["--access", "public", "--ignore-scripts"]
+    # A release gets no tag here: npm makes it `latest`, unless it has a higher
+    # one, and then refuses. It does not guard another tag.
+    if "-" in version:
+        command += ["--tag", "next"]
+        current = ask(name, "dist-tags.next")
+        if current is not None and precedence(str(current)) > precedence(version):
+            sys.exit(f"error: `next` of {name} is {current}, which is above {version}")
+    print(f"uploading {name}@{version}", flush=True)
+    done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    print(done.stdout, flush=True)
+    if done.returncode == 0:
+        return
+    # npm does not show a version it still scans, nor take it again. `@decdn/client`
+    # could be the other package of that name.
+    if name != MAIN and "publish over" in done.stdout:
+        print(f"npm has {name}@{version}, and does not show it yet", flush=True)
+        return
+    sys.exit(f"error: {name}@{version} did not go up, nor did what follows it")
+
+
+def wait_for(specs: list[str]) -> None:
+    """Returns once npm hands out every package of `specs`."""
+    end = time.monotonic() + SCAN_SECONDS
+    for spec in specs:
+        # It downloads the package, as an install does, and keeps nothing.
+        command = ["npm", "pack", spec, "--dry-run", "--prefer-online", "--ignore-scripts"]
+        while (asked := subprocess.run(command, capture_output=True, text=True)).returncode != 0:
+            if time.monotonic() >= end:
+                sys.exit(
+                    f"{asked.stderr}\nerror: npm does not hand out {spec}. It may hold it for"
+                    f" review. {MAIN} did not go up: run this again once npm has {spec}"
+                )
+            print(f"waiting for npm to hand out {spec}", flush=True)
+            time.sleep(ASK_AGAIN_SECONDS)
+
+
 def upload(directory: Path, version: str) -> None:
     main = f"{MAIN}@{version}"
     # decdn/sdk-typescript can publish under this name too.
@@ -129,23 +182,16 @@ def upload(directory: Path, version: str) -> None:
         spec = f"{name}@{version}"
         path = found[name][0].resolve()
         there = ask(spec, "dist.integrity")
-        if there is not None:
-            digest = hashlib.sha512(path.read_bytes()).digest()
-            if there == f"sha512-{base64.b64encode(digest).decode()}":
-                print(f"npm has {spec} already", flush=True)
-            else:
-                print(f"::warning::npm has {spec} from another build, and keeps it", flush=True)
+        if there is None:
+            if name == MAIN:
+                wait_for([f"{build}@{version}" for build in BUILDS])
+            publish(path, name, version)
             continue
-        command = ["npm", "publish", str(path)]
-        # No script of a package runs.
-        command += ["--access", "public", "--ignore-scripts"]
-        # A release gets no tag here: npm makes it `latest`, unless it has a
-        # higher one, and then refuses.
-        if "-" in version:
-            command += ["--tag", "next"]
-        print(f"uploading {spec}", flush=True)
-        if subprocess.run(command).returncode != 0:
-            sys.exit(f"error: {spec} did not go up, nor did what follows it")
+        digest = hashlib.sha512(path.read_bytes()).digest()
+        if there == f"sha512-{base64.b64encode(digest).decode()}":
+            print(f"npm has {spec} already", flush=True)
+        else:
+            print(f"::warning::npm has {spec} from another build, and keeps it", flush=True)
 
 
 def main() -> int:
