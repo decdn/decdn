@@ -85,8 +85,8 @@ const DELEGATE_CAP_MICRO_USDC: u64 = 5_000_000;
 /// Capability lifetime handed to `pool assign` (`--expiry-secs`). The exact
 /// absolute expiry is read back off the decoded token, not recomputed here.
 const EXPIRY_SECS: u64 = 3_600;
-/// Shared keystore password for both throwaway keystores (owner + delegate). The
-/// password is per-invocation env, so one constant serves both roles.
+/// Shared password for every throwaway keystore (owner, issuer, delegate). The
+/// password is per-invocation env, so one constant serves every role.
 const KEYSTORE_PASSWORD: &str = "delegated-e2e-password";
 /// Standard journey tier (see [`decdn_e2e::timeout`] for the tier rule).
 const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::STANDARD;
@@ -228,8 +228,9 @@ async fn run() -> anyhow::Result<()> {
         "token cap {} does not match the assigned finite cap {DELEGATE_CAP_MICRO_USDC}",
         grant.spending_cap
     );
-    // The owner recovered from the token's signature must be the pool owner — the
-    // node enforces exactly this against the pool's on-chain owner at redemption.
+    // This token is owner-signed, so its signature must recover to the pool owner.
+    // The node checks the recovered key against the pool's on-chain owner and
+    // issuers when the capability is presented.
     let voucher_dom = voucher_domain(chain.chain_id(), payment_pool);
     anyhow::ensure!(
         grant.owner(&voucher_dom).context("recover token owner")? == owner_addr,
@@ -1149,12 +1150,13 @@ async fn run_issuer() -> anyhow::Result<()> {
         "the redemption that registers the delegate must also pay the node"
     );
 
-    let pool = poll(Duration::from_secs(90), || async {
-        let pool = e2e_assert::read_pool(chain.admin(), payment_pool, pool_id).await?;
-        Ok((pool.totalRedeemed > 0).then_some(pool))
-    })
-    .await?
-    .context("the pool never paid the node (totalRedeemed stayed zero)")?;
+    // One read is enough: the contract raises `totalRedeemed` in the transaction
+    // that raises `spent`.
+    let pool = e2e_assert::read_pool(chain.admin(), payment_pool, pool_id).await?;
+    anyhow::ensure!(
+        pool.totalRedeemed > 0,
+        "the pool must have paid the node, but totalRedeemed is zero"
+    );
     anyhow::ensure!(
         pool.owner == owner_addr,
         "on-chain pool owner {} must be the owner keystore {owner_addr}",
