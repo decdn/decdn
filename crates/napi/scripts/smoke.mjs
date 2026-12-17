@@ -59,7 +59,12 @@ assert.equal(addressOf(key), "0x4a62316623ad457F02cDC5D997deD67a383EC569");
 await scratch(async (dir) => {
   const client = await open(dir, "http://127.0.0.1:9");
   const download = client.get(uri, join(dir, "out.bin"), { key, funds: "own" });
-  await assert.rejects(download.wait(), DecdnError);
+  await assert.rejects(download.wait(), (error) => {
+    assert(error instanceof DecdnError);
+    // Nothing listens there. A client that broke fails in another way.
+    assert.match(error.message, /eth_chainId/);
+    return true;
+  });
   await client.shutdown();
 });
 

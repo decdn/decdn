@@ -236,7 +236,8 @@ jobs:
           package-manager-cache: false
       # npm gets the main package and this platform's. It asks the registry for
       # the other platforms', as for any user, and goes on without those it
-      # lacks. A build of this platform it took from there would be nested.
+      # lacks. A build of this platform it took from there would be nested. The
+      # client needs the system's CA certificates, and the slim image has none.
       - name: Install and load
         shell: bash
         working-directory: app
@@ -248,7 +249,9 @@ jobs:
           echo '{"private": true}' > package.json
           load='npm install --no-audit --no-fund ./decdn-client-[0-9]*.tgz ./decdn-client-'"$PLATFORM"'-*.tgz && test ! -e node_modules/@decdn/client/node_modules && node smoke.mjs'
           if [ -n "$IMAGE" ]; then
-            docker run --rm --volume "$PWD:/app" --workdir /app "$IMAGE" sh -euc "$load"
+            certificates=/etc/ssl/certs/ca-certificates.crt
+            docker run --rm --volume "$PWD:/app" --volume "$certificates:$certificates:ro" \
+              --workdir /app "$IMAGE" sh -euc "$load"
           else
             bash -euc "$load"
           fi
