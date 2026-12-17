@@ -6,9 +6,8 @@
 //! addresses) all derive from one paginated `getRegisteredNodes` read at a
 //! pinned block, beside the per-operator participation history
 //! ([`Participation`]). The node re-reads that snapshot every
-//! `REGISTRY_REFRESH_INTERVAL`, and early when the participating set or the
-//! attestation check meets a node or operator it does not hold, at most once
-//! per `UNKNOWN_NODE_REFRESH_GAP`. It reads no event log.
+//! `REGISTRY_REFRESH_INTERVAL`, and early when the participating set meets a
+//! node it does not hold, at most once per `UNKNOWN_NODE_REFRESH_GAP`. It reads no event log.
 //!
 //! Participation changes only at an epoch boundary (`epoch =
 //! block.timestamp / EPOCH_LENGTH_SECS`, chain time). An epoch watch reads the
@@ -144,10 +143,6 @@ pub struct RegistryHandles {
     /// operator, always built. Node-side admission policy reads it; the
     /// protocol sets no wait.
     pub participation: Arc<RwLock<HashMap<Address, Participation>>>,
-    /// Asks the refresh loop for an early re-read, rate limited like a
-    /// participating-set miss. The attestation check pulls it when a seated signer has no
-    /// binding.
-    pub(crate) unknown_operator: RefreshTrigger,
     /// The refresh loop and the epoch watch. The runtime stops them after
     /// `router.shutdown`, because the participating set gates DHT admission during
     /// drain.
@@ -776,7 +771,7 @@ where
 
 /// Build the projections from a boot snapshot read at `boot_block`. Returns
 /// the handles (with an idle refresh task), the sync that refreshes them and
-/// the trigger the participating set and the attestation check pull on a miss.
+/// the trigger the participating set pulls on a miss.
 fn assemble<R: RegistryChainReads>(
     reads: R,
     own: Option<OwnOperator>,
@@ -809,7 +804,6 @@ fn assemble<R: RegistryChainReads>(
         operator_to_node: Arc::clone(&sync.operator_to_node),
         dial_addrs: sync.dial_addrs.clone(),
         participation: Arc::clone(&sync.participation),
-        unknown_operator: trigger.clone(),
         refresh: Box::pin(std::future::ready(())),
     };
     (handles, sync, trigger)

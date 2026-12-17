@@ -93,32 +93,59 @@ fn a_registered_origin_attests_without_participating() {
     assert!(v.may_attest_any(&ORIGIN.address()));
 }
 
-/// A seated signer with no binding asks the registry for an early re-read.
-#[tokio::test(start_paused = true)]
-async fn an_unbound_seated_signer_requests_a_registry_refresh() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+/// The seat set from `seats`, counting its seat lookups: a lookup that misses
+/// asks for an early seat re-read.
+#[derive(Debug)]
+struct CountingSeats {
+    seats: SeatedOriginSet,
+    lookups: std::sync::atomic::AtomicUsize,
+}
 
-    let trigger = RefreshTrigger::new();
-    let registered = RegisteredOperators::new(Arc::new(RwLock::new(HashMap::new())))
-        .with_refresh(trigger.clone());
-    let runs = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&runs);
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    tokio::spawn(crate::chain_events::refresh::run_refresh_loop(
-        Duration::from_secs(300),
-        Duration::from_secs(60),
-        Some(trigger),
-        shutdown.clone(),
-        move || {
-            counted.fetch_add(1, Ordering::SeqCst);
-            std::future::ready(())
-        },
-    ));
-    assert!(!registered.is_registered(&ORIGIN.address()));
-    tokio::time::sleep(Duration::from_secs(61)).await;
-    assert_eq!(runs.load(Ordering::SeqCst), 1, "a miss requests a re-read");
-    shutdown.cancel();
+impl SeatedOrigins for CountingSeats {
+    fn is_seated_in(&self, namespace: U256, operator: &Address) -> bool {
+        self.lookups
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.seats.is_seated_in(namespace, operator)
+    }
+
+    fn holds_seat(&self, operator: &Address) -> bool {
+        self.seats.holds_seat(operator)
+    }
+
+    fn origins_in(&self, namespace: U256) -> Vec<Address> {
+        self.seats.origins_in(namespace)
+    }
+
+    fn request_refresh(&self) {
+        self.seats.request_refresh();
+    }
+
+    fn len(&self) -> usize {
+        self.seats.len()
+    }
+}
+
+/// An unregistered signer is refused before the seat lookup, so it cannot
+/// pull a seat re-read forward; a registered one reaches the lookup.
+#[test]
+fn an_unregistered_signer_never_reaches_the_seat_lookup() {
+    use std::sync::atomic::Ordering;
+
+    let stranger = PrivateKeySigner::random();
+    let seats = Arc::new(CountingSeats {
+        seats: SeatedOriginSet::from_seats([(NAMESPACE, ORIGIN.address())]),
+        lookups: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let v = AttestationVerifier::new(
+        Arc::clone(&seats) as Arc<dyn SeatedOrigins>,
+        registered([ORIGIN.address()]),
+        domain(),
+    );
+    assert!(!v.admits(NAMESPACE, &stranger.address()));
+    assert_eq!(seats.lookups.load(Ordering::SeqCst), 0);
+
+    assert!(v.admits(NAMESPACE, &ORIGIN.address()));
+    assert_eq!(seats.lookups.load(Ordering::SeqCst), 1);
 }
 
 #[test]

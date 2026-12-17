@@ -1043,11 +1043,9 @@ async fn build_chain_and_handlers(
     let operator_to_node = Arc::clone(&registry.operator_to_node);
     // The registered set the origin directory and the attestation check share:
     // every registered operator, origins included (they register with no
-    // deposit and never participate). A seated operator with no binding pulls
-    // an early registry re-read.
+    // deposit and never participate).
     let registered_operators =
-        crate::dht::attestation::RegisteredOperators::new(Arc::clone(&operator_to_node))
-            .with_refresh(registry.unknown_operator.clone());
+        crate::dht::attestation::RegisteredOperators::new(Arc::clone(&operator_to_node));
     // Registry multiaddrs as an endpoint address lookup
     // (ADR 001 § Node Discovery (Registry)): every bare-`NodeId` dial resolves the node's registry
     // addresses alongside its pkarr record, so a peer stays directly dialable
