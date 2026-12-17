@@ -120,8 +120,11 @@ impl ClientHandler {
     /// client connection takes no work slot from a paying client (#2541), and
     /// takes a work slot back when its next stream arrives. With the idle pool
     /// full it keeps its work slot for the unpaid idle only, then closes with
-    /// `idle-full`; with the work pool full when a stream arrives, it closes
-    /// with `global-full`.
+    /// `idle-full`; with the work pool full when a stream arrives, it
+    /// preempts an unpaid connection's slot or closes with `global-full`.
+    /// A connection with no crediting proof and no free stream holds its work
+    /// slot open to preemption once it is
+    /// [`PREEMPT_GRACE`](crate::dispatch::PREEMPT_GRACE) old (#3206).
     #[allow(clippy::cognitive_complexity, clippy::too_many_lines)] // linear accept/select loop; splitting obscures it.
     pub(super) async fn serve(self: Arc<Self>, conn: Connection) -> anyhow::Result<()> {
         let mut permit = match self.limiter.acquire(&conn) {
@@ -152,8 +155,9 @@ impl ClientHandler {
         // sign for.
         let bound_addr: Arc<ArcSwapOption<Address>> = Arc::new(ArcSwapOption::empty());
         // Set once the node accepts a payment proof on any stream of the
-        // connection; it picks the idle close below.
-        let proof_accepted = ProofAccepted::default();
+        // connection; it picks the idle close below, and it shields the
+        // connection's work slot from preemption.
+        let proof_accepted = ProofAccepted::new(permit.shield());
         let peer = conn.remote_id();
 
         let paid_idle = self.idle_timeout.unwrap_or(APP_IDLE_TIMEOUT);
@@ -183,9 +187,10 @@ impl ClientHandler {
                 accepted = conn.accept_bi() => match accepted {
                     Ok((send, recv)) => {
                         // A parked connection takes a work slot back for this
-                        // stream. With the work pool full it closes with the
-                        // `global-full` signal a fresh dial would get; the
-                        // close ends the stream with it.
+                        // stream, preempting an unpaid one if it must. With no
+                        // slot to take it closes with the `global-full` signal
+                        // a fresh dial would get; the close ends the stream
+                        // with it.
                         if let Err(reason) = permit.wake(&self.limiter) {
                             tracing::debug!(
                                 %peer,

@@ -30,22 +30,114 @@
 //! costs only warmth: the handler closes the connection soon after its last
 //! answer and the requester redials.
 //!
+//! # Preemption
+//!
+//! A full work pool does not refuse a newcomer while an unshielded connection
+//! has held its work slot for [`PREEMPT_GRACE`]. The limiter gives the oldest
+//! such slot to the newcomer and closes its holder with `preempted` (#3206).
+//! A connection's [`Shield`] goes up once a payment proof credits it, or once
+//! the node serves it free (ADR 005 § Quote rules), and a shielded connection
+//! is never preempted. This is priority, not refusal: a flood of unpaid
+//! connections cannot lock honest clients out, because each unpaid slot is
+//! up for grabs after the grace, and an attacker keeps the pool only by
+//! dialing faster than the grace, at the cost of a QUIC handshake per slot
+//! per grace. A connection that holds no work slot (parked) is never
+//! preempted, and a parked connection that wakes into a full pool preempts
+//! like a newcomer.
+//!
 //! The limiter keeps no per-source state. A source-address key binds no
 //! attacker: a relay-routed connection carries no client address, so an
 //! attacker that dials through a relay skips it for free, while honest peers
 //! behind one NAT share its bucket (#2505).
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
+use decdn_protocol::APP_ERR_RATE_LIMITED;
 use iroh::TransportAddr;
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, VarInt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::time::Instant;
 
 use crate::geo_filter::GeoFilter;
 use crate::metrics::Metrics;
 use decdn_common::config::ResolvedSecurity;
+
+/// How long an unshielded connection keeps its work slot safe from
+/// preemption, from the moment it took the slot. It covers an honest
+/// requester's first answer and first proof (ADR 005 § Unpaid streams: the
+/// node waits 2 s for the first voucher), and it equals the unpaid idle close,
+/// so a connection that opens no stream closes before anyone can preempt it.
+pub const PREEMPT_GRACE: Duration = Duration::from_secs(3);
+
+/// A connection's exemption from preemption. A handler raises it once the
+/// connection has earned its work slot: a payment proof credited the lane, or
+/// the node serves the peer free. It never lowers. Clones share one flag.
+#[derive(Debug, Clone, Default)]
+pub struct Shield(Arc<AtomicBool>);
+
+impl Shield {
+    /// Exempt the connection from preemption for the rest of its life.
+    pub fn raise(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Whether the connection is exempt from preemption.
+    #[must_use]
+    pub fn is_raised(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Closes a connection the limiter preempted.
+type Closer = Arc<dyn Fn() + Send + Sync>;
+
+/// One connection's hold on a work slot. The permit and its pool's holder
+/// list share it, so a newcomer can take the slot over ([`Pools::preempt`]).
+struct WorkHold {
+    /// The key of the hold in [`Pools::holders`], increasing with `since`.
+    seq: u64,
+    /// When the connection took the slot.
+    since: Instant,
+    shield: Shield,
+    close: Closer,
+    /// The semaphore slot, or `None` once released or preempted. Whoever
+    /// takes it out owns the in-flight gauge decrement.
+    slot: Mutex<Option<OwnedSemaphorePermit>>,
+}
+
+impl WorkHold {
+    /// Take the semaphore slot out, or `None` when it is already gone.
+    fn take_slot(&self) -> Option<OwnedSemaphorePermit> {
+        self.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// Whether a newcomer took the slot over.
+    fn is_preempted(&self) -> bool {
+        self.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
+    }
+}
+
+/// The slot a capped [`Permit`] holds.
+enum Held {
+    /// A work slot of `pools`.
+    Work {
+        pools: Arc<Pools>,
+        hold: Arc<WorkHold>,
+    },
+    /// An idle slot, released when the variant drops.
+    Idle { _slot: OwnedSemaphorePermit },
+}
 
 /// Reason the limiter refused a slot.
 ///
@@ -61,6 +153,10 @@ pub enum RejectReason {
     GlobalFull,
     /// The idle pool is exhausted.
     IdleFull,
+    /// A newcomer took the connection's work slot over (#3206). The limiter
+    /// closes the connection with this reason; a park of its permit returns
+    /// it.
+    Preempted,
 }
 
 impl RejectReason {
@@ -72,6 +168,7 @@ impl RejectReason {
         match self {
             Self::GlobalFull => "global-full",
             Self::IdleFull => "idle-full",
+            Self::Preempted => "preempted",
         }
     }
 }
@@ -85,21 +182,25 @@ impl RejectReason {
 /// struct. [`Self::park`] and [`Self::wake`] move the count between
 /// `decdn_dispatch_in_flight` and `decdn_dispatch_parked`, and `Drop` lowers
 /// the gauge of the slot it holds. So `decdn_dispatch_in_flight` counts working
-/// connections and `decdn_dispatch_parked` counts parked ones.
+/// connections and `decdn_dispatch_parked` counts parked ones. A preemption
+/// lowers `decdn_dispatch_in_flight` for the connection it closes, as the
+/// newcomer raises it, and the preempted permit's `Drop` lowers nothing.
 ///
-/// `sem` is `Option` so the `max_concurrent_handlers = 0` disabled-cap mode
+/// `held` is `Option` so the `max_concurrent_handlers = 0` disabled-cap mode
 /// can return a `Permit` without holding a semaphore slot — the gauges still
-/// track the handler, and `Drop` releases nothing (the
-/// `OwnedSemaphorePermit` is `None`).
+/// track the handler, and `Drop` releases nothing.
 ///
 /// `#[must_use]`: dropping the permit immediately (`let _ = limiter.acquire(&conn);`)
 /// would defeat the purpose of acquiring it — the slot is freed before the
 /// handler runs, so the cap fails to bound concurrency.
 #[must_use = "drop the Permit at end of handler scope; otherwise the work slot is released immediately"]
 pub struct Permit {
-    sem: Option<OwnedSemaphorePermit>,
-    /// `true` while `sem` is an idle-pool slot.
+    held: Option<Held>,
+    /// `true` while `held` is an idle-pool slot (or, with the cap disabled,
+    /// while the connection counts as parked).
     parked: bool,
+    shield: Shield,
+    close: Closer,
     metrics: Arc<Metrics>,
 }
 
@@ -118,6 +219,18 @@ impl Permit {
         self.parked
     }
 
+    /// The connection's exemption from preemption. The handler raises it
+    /// once the connection earns its slot ([`Shield`]).
+    #[must_use]
+    pub fn shield(&self) -> Shield {
+        self.shield.clone()
+    }
+
+    /// Whether a newcomer took this working connection's slot over.
+    fn is_preempted(&self) -> bool {
+        !self.parked && matches!(&self.held, Some(Held::Work { hold, .. }) if hold.is_preempted())
+    }
+
     /// Move the connection from its work slot to an idle slot: the handler
     /// keeps it open between streams and it holds no work slot meanwhile.
     /// A no-op when already parked.
@@ -129,11 +242,17 @@ impl Permit {
     /// for the long idle: the DHT handler closes it once the peer acknowledges
     /// its answer, and the client handler closes it after the unpaid idle
     /// unless a stream arrives first.
+    ///
+    /// [`RejectReason::Preempted`] when a newcomer took the work slot over.
+    /// The limiter has closed the connection already.
     pub fn park(&mut self, limiter: &ConnectionLimiter) -> Result<(), RejectReason> {
         if self.parked {
             return Ok(());
         }
-        let idle = limiter.take(|pools| &pools.idle).map_err(|Exhausted| {
+        if self.is_preempted() {
+            return Err(RejectReason::Preempted);
+        }
+        let idle = limiter.take_idle().map_err(|Exhausted| {
             self.metrics.dispatch_park_refused();
             tracing::debug!(
                 reason = RejectReason::IdleFull.as_str(),
@@ -144,54 +263,85 @@ impl Permit {
         // New slot first, then release the old one: the connection always
         // holds at least one slot, which keeps the live-connection bound.
         self.metrics.dispatch_parked_inc();
-        let work = std::mem::replace(&mut self.sem, idle);
-        self.parked = true;
-        self.metrics.dispatch_permit_released();
-        drop(work);
+        self.replace(idle, true);
         Ok(())
     }
 
     /// Move a parked connection back to a work slot when its next stream
-    /// arrives. A no-op when already working.
+    /// arrives. A no-op when already working. With the work pool full, the
+    /// connection preempts like a newcomer ([`ConnectionLimiter::acquire`]).
     ///
     /// # Errors
     ///
-    /// [`RejectReason::GlobalFull`] when the work pool has no free slot. The
-    /// permit keeps its idle slot; the handler closes the connection with the
-    /// same `global-full` signal a fresh dial gets.
+    /// [`RejectReason::GlobalFull`] when the work pool has no free slot and
+    /// no slot to preempt. The permit keeps its idle slot; the handler closes
+    /// the connection with the same `global-full` signal a fresh dial gets.
     pub fn wake(&mut self, limiter: &ConnectionLimiter) -> Result<(), RejectReason> {
         if !self.parked {
             return Ok(());
         }
-        let work = limiter.take(|pools| &pools.work).map_err(|Exhausted| {
-            self.metrics.dispatch_wake_refused();
-            tracing::debug!(
-                reason = RejectReason::GlobalFull.as_str(),
-                "dispatch wake refused: work pool exhausted"
-            );
-            RejectReason::GlobalFull
-        })?;
+        let work = limiter
+            .take_work(&self.shield, &self.close)
+            .map_err(|Exhausted| {
+                self.metrics.dispatch_wake_refused();
+                tracing::debug!(
+                    reason = RejectReason::GlobalFull.as_str(),
+                    "dispatch wake refused: work pool exhausted"
+                );
+                RejectReason::GlobalFull
+            })?;
         self.metrics.dispatch_permit_acquired();
-        let idle = std::mem::replace(&mut self.sem, work);
-        self.parked = false;
-        self.metrics.dispatch_parked_dec();
-        drop(idle);
+        self.replace(work, false);
         Ok(())
+    }
+
+    /// Hold `next` from now on, in the pool `parked` names, and release the
+    /// old slot. The caller has already raised the gauge of `next`.
+    fn replace(&mut self, next: Option<Held>, parked: bool) {
+        let old = std::mem::replace(&mut self.held, next);
+        let was_parked = std::mem::replace(&mut self.parked, parked);
+        release(&self.metrics, old, was_parked);
+    }
+}
+
+/// Release `old`, a slot of the idle pool when `was_parked`, and lower its
+/// gauge. A work slot a newcomer took over is gone already: the preemption
+/// lowered its gauge.
+fn release(metrics: &Metrics, old: Option<Held>, was_parked: bool) {
+    if was_parked {
+        metrics.dispatch_parked_dec();
+        drop(old);
+        return;
+    }
+    match old {
+        Some(Held::Work { pools, hold }) => {
+            if let Some(slot) = hold.take_slot() {
+                pools.forget(hold.seq);
+                metrics.dispatch_permit_released();
+                drop(slot);
+            }
+        }
+        // The cap was disabled when the connection took its work slot.
+        Some(Held::Idle { .. }) | None => metrics.dispatch_permit_released(),
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        if self.parked {
-            self.metrics.dispatch_parked_dec();
-        } else {
-            self.metrics.dispatch_permit_released();
-        }
+        release(&self.metrics, self.held.take(), self.parked);
     }
 }
 
-/// The pool [`ConnectionLimiter::take`] asked has no free slot.
+/// The pool asked has no free slot.
 struct Exhausted;
+
+/// The work-slot holders of one pool generation, oldest first.
+#[derive(Default)]
+struct Holders {
+    /// The key the next hold gets.
+    next_seq: u64,
+    map: BTreeMap<u64, Arc<WorkHold>>,
+}
 
 /// The two slot pools of one `max_concurrent_handlers` value. Reload swaps
 /// the pair wholesale.
@@ -200,6 +350,64 @@ struct Pools {
     cap: u32,
     work: Arc<Semaphore>,
     idle: Arc<Semaphore>,
+    /// Who holds a slot of `work`. Only a hold in this list can be preempted,
+    /// so a connection from an older pool generation never is.
+    holders: Mutex<Holders>,
+}
+
+impl Pools {
+    /// Record `slot` as a new work hold, taken now.
+    fn register(&self, shield: Shield, close: Closer, slot: OwnedSemaphorePermit) -> Arc<WorkHold> {
+        let mut holders = self.holders.lock().unwrap_or_else(PoisonError::into_inner);
+        let seq = holders.next_seq;
+        holders.next_seq = seq.wrapping_add(1);
+        // `since` is read under the lock, so it never decreases with `seq`.
+        let hold = Arc::new(WorkHold {
+            seq,
+            since: Instant::now(),
+            shield,
+            close,
+            slot: Mutex::new(Some(slot)),
+        });
+        holders.map.insert(seq, Arc::clone(&hold));
+        hold
+    }
+
+    /// Drop the hold `seq` from the list once its owner released the slot.
+    fn forget(&self, seq: u64) {
+        self.holders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map
+            .remove(&seq);
+    }
+
+    /// Take the slot of the oldest unshielded hold past [`PREEMPT_GRACE`]
+    /// out of its owner's hands, or `None` when no hold qualifies. Returns the
+    /// slot and the closer of the connection that lost it.
+    fn preempt(&self) -> Option<(OwnedSemaphorePermit, Closer)> {
+        let mut holders = self.holders.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        let mut taken = None;
+        for (&seq, hold) in &holders.map {
+            // `since` grows with `seq`: once one hold is in its grace, every
+            // later one is too.
+            if now.saturating_duration_since(hold.since) < PREEMPT_GRACE {
+                break;
+            }
+            if hold.shield.is_raised() {
+                continue;
+            }
+            // `None`: its owner released the slot and forgets it next.
+            if let Some(slot) = hold.take_slot() {
+                taken = Some((seq, slot, Arc::clone(&hold.close)));
+                break;
+            }
+        }
+        let (seq, slot, close) = taken?;
+        holders.map.remove(&seq);
+        Some((slot, close))
+    }
 }
 
 /// Build both pools of `cap` slots, or `None` when the cap is disabled
@@ -215,7 +423,21 @@ fn build_pools(cap: u32) -> Option<Arc<Pools>> {
         cap,
         work: Arc::new(Semaphore::new(size)),
         idle: Arc::new(Semaphore::new(size)),
+        holders: Mutex::new(Holders::default()),
     }))
+}
+
+/// Take one slot of `sem`.
+fn try_take(sem: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, Exhausted> {
+    Arc::clone(sem).try_acquire_owned().map_err(|e| match e {
+        TryAcquireError::NoPermits => Exhausted,
+        // No code path closes a pool. Refuse the slot, but say why: a
+        // full-pool refusal would blame capacity.
+        TryAcquireError::Closed => {
+            tracing::error!("dispatch pool semaphore is closed; refusing the slot");
+            Exhausted
+        }
+    })
 }
 
 /// Shared connection limiter used by all deCDN-authored `ProtocolHandler`
@@ -298,41 +520,63 @@ impl ConnectionLimiter {
         self.pools.store(build_pools(cap));
     }
 
-    /// Take one slot from the pool `pick` names: `Ok(None)` when the cap is
-    /// disabled (no semaphore to hold).
-    fn take(
-        &self,
-        pick: fn(&Pools) -> &Arc<Semaphore>,
-    ) -> Result<Option<OwnedSemaphorePermit>, Exhausted> {
+    /// Take one idle slot: `Ok(None)` when the cap is disabled (no semaphore
+    /// to hold).
+    fn take_idle(&self) -> Result<Option<Held>, Exhausted> {
         match self.pools.load_full() {
-            Some(pools) => Arc::clone(pick(&pools))
-                .try_acquire_owned()
-                .map(Some)
-                .map_err(|e| match e {
-                    TryAcquireError::NoPermits => Exhausted,
-                    // No code path closes a pool. Refuse the slot, but say
-                    // why: a full-pool refusal would blame capacity.
-                    TryAcquireError::Closed => {
-                        tracing::error!("dispatch pool semaphore is closed; refusing the slot");
-                        Exhausted
-                    }
-                }),
+            Some(pools) => try_take(&pools.idle).map(|slot| Some(Held::Idle { _slot: slot })),
             None => Ok(None),
         }
+    }
+
+    /// Take one work slot for a connection with `shield` and `close`: a free
+    /// slot, or else one preempted from an unshielded connection past
+    /// [`PREEMPT_GRACE`], which this closes. `Ok(None)` when the cap is
+    /// disabled.
+    fn take_work(&self, shield: &Shield, close: &Closer) -> Result<Option<Held>, Exhausted> {
+        let Some(pools) = self.pools.load_full() else {
+            return Ok(None);
+        };
+        let slot = try_take(&pools.work).or_else(|Exhausted| {
+            let (slot, close_preempted) = pools.preempt().ok_or(Exhausted)?;
+            // The preempted connection's gauge moves to the newcomer, which
+            // raises it again.
+            self.metrics.dispatch_permit_released();
+            self.metrics.dispatch_preempted();
+            tracing::debug!(
+                reason = RejectReason::Preempted.as_str(),
+                "dispatch work pool full: preempted the oldest unshielded connection"
+            );
+            close_preempted();
+            Ok(slot)
+        })?;
+        let hold = pools.register(shield.clone(), Arc::clone(close), slot);
+        Ok(Some(Held::Work { pools, hold }))
     }
 
     /// Try to acquire a work permit for `conn`.
     ///
     /// On success returns a [`Permit`] that holds a work slot and updates the
-    /// in-flight gauge. On failure returns the [`RejectReason`],
-    /// records the appropriate metric counter, and emits a `tracing::debug!`
-    /// breadcrumb with `reason`/`ip` so operators investigating a counter
-    /// spike have something to grep for.
+    /// in-flight gauge. With the work pool full, the slot is preempted from
+    /// the oldest unshielded connection past [`PREEMPT_GRACE`], which the
+    /// limiter closes with `RATE_LIMITED` and the reason `preempted`. On
+    /// failure returns the [`RejectReason`], records the appropriate metric
+    /// counter, and emits a `tracing::debug!` breadcrumb with `reason`/`ip`
+    /// so operators investigating a counter spike have something to grep for.
     ///
     /// This method is synchronous and completes in microseconds — it never
     /// awaits I/O.
     pub fn acquire(&self, conn: &Connection) -> Result<Permit, RejectReason> {
-        self.acquire_inner(peer_ip(conn))
+        let preempted = conn.clone();
+        self.admit(
+            peer_ip(conn),
+            Arc::new(move || {
+                preempted.close(
+                    VarInt::from_u32(APP_ERR_RATE_LIMITED),
+                    RejectReason::Preempted.as_str().as_bytes(),
+                );
+            }),
+        )
     }
 
     /// Cross-module test hook with the same behavior as `acquire`,
@@ -346,9 +590,15 @@ impl ConnectionLimiter {
         self.acquire_inner(peer_ip)
     }
 
-    /// Shared implementation behind [`Self::acquire`] and
-    /// [`Self::acquire_for_test`].
+    /// [`Self::acquire_for_test`]: a preemption of the permit closes nothing.
     fn acquire_inner(&self, peer_ip: Option<IpAddr>) -> Result<Permit, RejectReason> {
+        self.admit(peer_ip, Arc::new(|| {}))
+    }
+
+    /// Shared implementation behind [`Self::acquire`] and
+    /// [`Self::acquire_for_test`]. `close` closes the connection if a later
+    /// newcomer preempts it.
+    fn admit(&self, peer_ip: Option<IpAddr>, close: Closer) -> Result<Permit, RejectReason> {
         // Every inbound connection passes here once, admitted or not, so this
         // is where its arrival path is counted (ADR 001 § Node Discovery).
         if peer_ip.is_some() {
@@ -357,7 +607,8 @@ impl ConnectionLimiter {
             self.metrics.inbound_connection_relayed();
         }
 
-        let sem_permit = self.take(|pools| &pools.work).map_err(|Exhausted| {
+        let shield = Shield::default();
+        let held = self.take_work(&shield, &close).map_err(|Exhausted| {
             self.metrics.dispatch_rejected_global();
             tracing::debug!(
                 reason = RejectReason::GlobalFull.as_str(),
@@ -372,8 +623,10 @@ impl ConnectionLimiter {
         // and `Drop` then keep the count with the slot.
         self.metrics.dispatch_permit_acquired();
         Ok(Permit {
-            sem: sem_permit,
+            held,
             parked: false,
+            shield,
+            close,
             metrics: Arc::clone(&self.metrics),
         })
     }
