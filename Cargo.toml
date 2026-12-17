@@ -529,9 +529,9 @@ opt-level = 3
 # was the binding constraint — not the LTO mode. Measured on a 16-core clean
 # build of both binaries: cgu=1 alone costs +5s (356s → 361s) and takes ~16% off
 # both; fat LTO on top costs +118s total and takes `decdn-node` 47.4 → 35.6 MB
-# and `decdn` 32.3 → 21.1 MB. CI never builds `--release` (see
-# `.github/workflows/ci.yml`), so the extra time lands only on the release
-# workflow's 10-way parallel matrix and the Docker image build.
+# and `decdn` 32.3 → 21.1 MB. `ci.yml` never builds `--release`, so the extra
+# time lands on the release workflow's build matrix and on the package builds of
+# `wheels.yml` and `addons.yml`.
 lto = "fat"
 codegen-units = 1
 # NOT `panic = "abort"`: production code recovers from panics via unwinding —
@@ -544,7 +544,9 @@ codegen-units = 1
 # binary, so a `RUST_BACKTRACE` panic from an operator's node symbolizes to
 # function names (`decdn_node::handlers::client::…::record_lane`) instead of bare
 # addresses. Measured cost on `decdn-node`: 35.6 MB fully stripped → 41.3 MB with
-# symbols kept.
+# symbols kept. The Linux wheels need the table too: UniFFI reads its metadata
+# from it (`crates/ffi`). A change here starts no build of them on a PR:
+# `ci.yml` builds the wheel with the `dev` profile.
 #
 # `file:line` is deliberately NOT bought here — it needs `strip = "none"`, which
 # takes `decdn-node` to 91.8 MB, and it cannot be moved to a sidecar: under

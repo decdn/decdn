@@ -5,12 +5,11 @@ name: Wheels
 # a signed release and uploads the result.
 #
 # It also runs on a PR that touches the package and once a week, because no
-# other job builds the Python package for macOS, Windows or ARM64. A PR that
-# changes only the workspace's `Cargo.toml` or `Cargo.lock` does not start it:
-# six release builds are too much for every dependency bump. A dependency or a
-# release profile that breaks a platform (`strip = "symbols"` removes what UniFFI
-# reads) shows in the weekly run, or in the run that RELEASING.md asks for before
-# a tag.
+# other job builds the Python package for macOS, Windows or ARM64. A change
+# outside the package does not start it, be it to a crate the package links or to
+# the workspace's `Cargo.toml` or `Cargo.lock`: six release builds are too much
+# for every PR that moves a dependency. A change that breaks a platform shows in
+# the weekly run, or in the run that RELEASING.md asks for before a tag.
 on:
   workflow_call:
     inputs:
@@ -28,7 +27,8 @@ on:
       - '.github/scripts/pypa-image.sh'
       - '.github/scripts/check_wheels.py'
   schedule:
-    - cron: '17 4 * * 1'
+    # Thursdays: Dependabot opens its updates on Mondays, so most are merged.
+    - cron: '17 4 * * 4'
 
 permissions:
   contents: read
