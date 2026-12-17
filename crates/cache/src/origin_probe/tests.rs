@@ -1,4 +1,4 @@
-use super::{OriginProbeMemo, OriginProbePolicy, Presence};
+use super::{OriginProbeMemo, OriginProbePolicy, Presence, SWEEP_INTERVAL};
 use crate::Hash;
 use std::time::{Duration, Instant};
 
@@ -111,6 +111,40 @@ fn expired_entries_are_reclaimed_before_evicting_live_ones() {
         memo.get(hash(12), t1),
         Some(Presence::Absent),
         "the fresh entry is retained",
+    );
+}
+
+/// A full map sweeps its expired entries at most once per
+/// [`SWEEP_INTERVAL`]: between sweeps it evicts one arbitrary entry per
+/// insert instead of scanning the map.
+#[test]
+fn a_full_map_sweeps_at_most_once_per_interval() {
+    let mut memo = OriginProbeMemo::new(OriginProbePolicy {
+        positive_ttl: Duration::from_secs(100),
+        negative_ttl: Duration::from_millis(100),
+        fault_ttl: Duration::from_millis(100),
+        timeout: Duration::from_secs(2),
+        capacity: 2,
+    });
+    let t0 = Instant::now();
+    memo.insert(hash(1), Presence::Absent, t0);
+    memo.insert(hash(2), Presence::Absent, t0);
+    let t1 = t0 + Duration::from_secs(2);
+    memo.insert(hash(3), Presence::Absent, t1);
+    assert_eq!(memo.len(), 1, "the first full insert sweeps both expired");
+    memo.insert(hash(4), Presence::Absent, t1);
+    // Both live entries expire at t1 + 100 ms, but the last sweep was at t1.
+    memo.insert(hash(5), Presence::Absent, t1 + Duration::from_millis(500));
+    assert_eq!(
+        memo.len(),
+        2,
+        "no sweep inside the interval: one is evicted"
+    );
+    memo.insert(hash(6), Presence::Absent, t1 + SWEEP_INTERVAL);
+    assert_eq!(
+        memo.len(),
+        1,
+        "the next interval sweeps every expired entry"
     );
 }
 

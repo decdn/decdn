@@ -58,6 +58,10 @@ pub const DEFAULT_ORIGIN_PROBE_TIMEOUT: Duration =
 pub const DEFAULT_ORIGIN_PROBE_MEMO_CAPACITY: usize =
     decdn_config_types::DEFAULT_ORIGIN_PROBE_MEMO_CAPACITY as usize;
 
+/// The shortest time between two sweeps of one full memo map. Between
+/// sweeps, a full map evicts one arbitrary entry per insert.
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+
 /// A memoised existence answer for a hash against the configured origins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Presence {
@@ -106,10 +110,18 @@ impl MemoAnswer for Presence {
 /// in another, each bounded by the capacity. So a flood of negative or fault
 /// answers, which costs a requester nothing to cause, never evicts a positive
 /// one. A key sits in one map at a time.
+///
+/// A full map sweeps its expired entries at most once per
+/// [`SWEEP_INTERVAL`], so an insert under a flood costs `O(1)` amortized
+/// instead of a scan of the whole map each time.
 #[derive(Debug)]
 pub struct OriginProbeMemo<K = Hash, V = Presence> {
     positive: HashMap<K, Entry<V>>,
     negative: HashMap<K, Entry<V>>,
+    /// When the positive map last swept its expired entries.
+    positive_swept: Option<Instant>,
+    /// When the negative map last swept its expired entries.
+    negative_swept: Option<Instant>,
     positive_ttl: Duration,
     negative_ttl: Duration,
     fault_ttl: Duration,
@@ -175,6 +187,8 @@ where
         Self {
             positive: HashMap::new(),
             negative: HashMap::new(),
+            positive_swept: None,
+            negative_swept: None,
             positive_ttl: policy.positive_ttl,
             negative_ttl: policy.negative_ttl,
             fault_ttl: policy.fault_ttl,
@@ -214,11 +228,11 @@ where
 
     /// Record `answer` for `key`, valid for one TTL from `now`, in the map
     /// of its class, and drop any answer for `key` from the other map.
-    /// Enforces the capacity bound per map: expired entries are swept first,
-    /// and if the map is still at capacity one arbitrary live entry of the
-    /// same map is dropped to make room. So neither map ever exceeds
-    /// `capacity` distinct keys, and a negative or fault answer never evicts
-    /// a positive one.
+    /// Enforces the capacity bound per map: a full map sweeps its expired
+    /// entries first, at most once per [`SWEEP_INTERVAL`], and if it is still
+    /// at capacity one arbitrary entry of the same map is dropped to make
+    /// room. So neither map ever exceeds `capacity` distinct keys, and a
+    /// negative or fault answer never evicts a positive one.
     pub fn insert(&mut self, key: K, answer: V, now: Instant) {
         let (ttl, positive) = match answer.class() {
             Presence::Present(_) => (self.positive_ttl, true),
@@ -227,10 +241,18 @@ where
         };
         let expires_at = now + ttl;
         let capacity = self.capacity;
-        let (map, other) = if positive {
-            (&mut self.positive, &mut self.negative)
+        let (map, swept, other) = if positive {
+            (
+                &mut self.positive,
+                &mut self.positive_swept,
+                &mut self.negative,
+            )
         } else {
-            (&mut self.negative, &mut self.positive)
+            (
+                &mut self.negative,
+                &mut self.negative_swept,
+                &mut self.positive,
+            )
         };
         other.remove(&key);
         // Refreshing an existing key never grows the map.
@@ -238,8 +260,11 @@ where
             occupied.insert(Entry { answer, expires_at });
             return;
         }
-        if map.len() >= capacity {
+        if map.len() >= capacity
+            && swept.is_none_or(|at| now.saturating_duration_since(at) >= SWEEP_INTERVAL)
+        {
             map.retain(|_, e| e.expires_at > now);
+            *swept = Some(now);
         }
         if map.len() >= capacity {
             // Still full of live entries: evict one arbitrary key. HashMap
