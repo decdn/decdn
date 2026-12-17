@@ -47,3 +47,6 @@ __pycache__/
 # solidity-auditor skill: run reports, the findings ledger and its scratch bundles.
 /.solidity-auditor/
 /.audit-*/
+
+# x-ray skill: pre-audit report, a snapshot of one commit.
+/contracts/x-ray/
