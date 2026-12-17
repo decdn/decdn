@@ -578,9 +578,10 @@ every other platform, which needs a Rust and a C toolchain. The wheels are not
 attached to the GitHub release; PyPI serves each with an attestation that names
 `publish-pypi.yml`.
 
-`wheels.yml` also runs weekly, and on a PR that touches the package,
-`Cargo.toml` or `Cargo.lock`. No other job builds the Python package for macOS,
-Windows or ARM64.
+`wheels.yml` also runs weekly, and on a PR that touches the package. No other job
+builds the Python package for macOS, Windows or ARM64. A PR that changes only the
+workspace's `Cargo.toml` or `Cargo.lock` does not start it, so the weekly run and
+the one before a tag are what show a dependency that breaks a platform.
 
 Pre-releases are uploaded too, spelled as Python does: `v1.2.0-rc.1` becomes
 `1.2.0rc1`, which pip installs only when asked to.
@@ -646,8 +647,9 @@ eight platforms, on the oldest Node.js the package supports. `npm_packages.py`
 refuses the upload unless there are exactly the nine, at the tag's version. npm
 serves each with an attestation that names `publish-npm.yml`.
 
-`addons.yml` also runs weekly, and on a PR that touches the package, `decdn-ffi`,
-`Cargo.toml` or `Cargo.lock`.
+`addons.yml` also runs weekly, and on a PR that touches the package, `decdn-ffi` or
+`rust-toolchain.toml`. Like `wheels.yml`, it does not run for the workspace's
+`Cargo.toml` or `Cargo.lock` alone.
 
 The platform packages go up first. npm
 [scans a new version](https://github.blog/changelog/2026-07-28-npm-publish-time-malware-scanning-and-dual-use-metadata/)
