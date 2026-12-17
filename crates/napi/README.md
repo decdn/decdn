@@ -12,6 +12,12 @@ npm install @decdn/client
 
 It runs on Node.js 22.12 or later, on Linux (glibc 2.28 or later, or musl, such as Alpine), macOS and Windows, on x64 and arm64. npm installs the build for your platform as an optional dependency, so do not install with `--omit=optional`. A `node_modules` directory works only on the platform it was installed on.
 
+On Linux it needs the CA certificates of the system, which Debian's slim images, such as `node:24-slim`, do not have. Install them in the image:
+
+```dockerfile
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
+```
+
 **In a browser, or looking for a version before 0.4?** `@decdn/client` before 0.4 is another package under this name: an HTTP client for a `decdn gateway`, local or public ([decdn/sdk-typescript](https://github.com/decdn/sdk-typescript)). Its API is different, and it runs in browsers, which this one does not. To stay on it, install `"@decdn/client@<0.4"`. A page can also read from a public gateway with `fetch` alone.
 
 ## Download a file

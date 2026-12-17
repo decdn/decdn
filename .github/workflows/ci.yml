@@ -355,11 +355,15 @@ jobs:
               # overviews, whose format and links scripts/tests checks.
               # release.yml is read by check_binstall_metadata.py's line reader,
               # which a test cross-checks against a YAML parse of the real file.
+              # test_npm_packages.py reads the two npm workflows and load.ts.
               - '.github/scripts/**'
               - 'scripts/**'
               - 'docker/**'
               - '.github/workflows/ci.yml'
               - '.github/workflows/release.yml'
+              - '.github/workflows/addons.yml'
+              - '.github/workflows/publish-npm.yml'
+              - 'crates/napi/js/load.ts'
             dashboard:
               # Gates `dashboard`: the `decdn dashboard` Vite app and the action
               # that builds it.

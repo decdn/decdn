@@ -5,8 +5,8 @@ name: Wheels
 # a signed release and uploads the result.
 #
 # It also runs on a PR that touches the package and once a week, because no
-# other job builds `decdn-ffi` for macOS, Windows or ARM64. A dependency that
-# breaks one of them shows here before a release does.
+# other job builds the Python package for macOS, Windows or ARM64. A dependency
+# that breaks one of them shows here before a release does.
 on:
   workflow_call:
     inputs:
@@ -25,6 +25,7 @@ on:
       - 'Cargo.lock'
       - '.github/workflows/wheels.yml'
       - '.github/scripts/build-wheel-linux.sh'
+      - '.github/scripts/pypa-image.sh'
       - '.github/scripts/check_wheels.py'
   schedule:
     - cron: '17 4 * * 1'

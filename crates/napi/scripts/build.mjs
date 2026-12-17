@@ -2,18 +2,10 @@
 // out as npm installs them, in target/npm/node_modules. `js/native.d.ts` comes
 // out of the addon build, and is checked in.
 
-import { execFileSync } from "node:child_process";
 import { readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
-import { pack, ROOT } from "./pack.mjs";
-
-const run = (program, args) =>
-  execFileSync(join(ROOT, "node_modules/.bin", program), args, {
-    cwd: ROOT,
-    stdio: "inherit",
-    shell: process.platform === "win32",
-  });
+import { compile, pack, ROOT, run } from "./pack.mjs";
 
 const target = join(ROOT, "../../target");
 const built = join(target, "npm/addon");
@@ -33,8 +25,7 @@ run("napi", [
   "--",
   "--locked",
 ]);
-rmSync(join(ROOT, "dist"), { recursive: true, force: true });
-run("tsc", []);
+compile();
 
 // decdn.<platform>.node
 const [addon] = readdirSync(built).filter((name) => name.endsWith(".node"));

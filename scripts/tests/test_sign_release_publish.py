@@ -362,8 +362,16 @@ def test_a_stable_release_opens_the_devops_bump(release):
     assert bump_log.read_text().splitlines() == ["v0.0.0"]
 
 
+# In the order the script starts them.
+UPLOADS = [
+    ("publish-crates.yml", "crates.io"),
+    ("publish-pypi.yml", "PyPI"),
+    ("publish-npm.yml", "npm"),
+]
+
+
 @pytest.mark.parametrize("tag", ["v0.0.0", "v0.0.0-rc1"])
-def test_publishing_dispatches_both_uploads_on_main(release, tag):
+def test_publishing_dispatches_every_upload_on_main(release, tag):
     fpr = release.gen_key("Maintainer <me@decdn.org>", publish=True)
     release.tag(tag, fpr)
 
@@ -373,12 +381,18 @@ def test_publishing_dispatches_both_uploads_on_main(release, tag):
     calls = release.calls(release.gh_log, "workflow run")
     assert calls == [
         f"workflow run {workflow} --repo decdn/decdn --ref main -f tag={tag}"
-        for workflow in ("publish-crates.yml", "publish-pypi.yml")
+        for workflow, _ in UPLOADS
     ]
     # The release is out of draft before an upload starts.
     log = release.gh_log.read_text().splitlines()
     edit = next(i for i, line in enumerate(log) if line.startswith("release edit"))
     assert log.index(calls[0]) > edit
+
+
+@pytest.mark.parametrize("workflow", [workflow for workflow, _ in UPLOADS])
+def test_each_upload_is_a_workflow_that_takes_a_tag(workflow):
+    text = (Path(__file__).resolve().parents[2] / ".github/workflows" / workflow).read_text()
+    assert "  workflow_dispatch:\n    inputs:\n      tag:\n" in text
 
 
 def test_a_failed_dispatch_only_warns_and_says_how_to_retry(release):
@@ -388,9 +402,9 @@ def test_a_failed_dispatch_only_warns_and_says_how_to_retry(release):
     result = release.publish("v0.0.0", GH_DISPATCH="fail")
 
     assert result.returncode == 0, output(result)
-    # One failure does not stop the other.
-    assert len(release.calls(release.gh_log, "workflow run")) == 2
-    for workflow, registry in [("publish-crates.yml", "crates.io"), ("publish-pypi.yml", "PyPI")]:
+    # One failure does not stop the others.
+    assert len(release.calls(release.gh_log, "workflow run")) == len(UPLOADS)
+    for workflow, registry in UPLOADS:
         retry = f"gh workflow run {workflow} --repo decdn/decdn --ref main -f tag=v0.0.0"
         assert f"the {registry} upload did NOT start" in result.stderr, output(result)
         # Said at the failure, and again last.
@@ -407,7 +421,7 @@ def test_a_stop_before_the_uploads_says_how_to_start_them(release, env):
 
     assert result.returncode != 0, output(result)
     assert not release.calls(release.gh_log, "workflow run")
-    for workflow in ("publish-crates.yml", "publish-pypi.yml"):
+    for workflow, _ in UPLOADS:
         assert f"gh workflow run {workflow} --repo decdn/decdn --ref main -f tag=v0.0.0" in result.stderr
 
 
