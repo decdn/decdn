@@ -167,8 +167,7 @@ async fn a_page_length_mismatch_is_a_permanent_boot_fault() {
 
 /// Scripted [`RegistryChainReads`]: no provider, no chain.
 struct StubReads {
-    snapshot: std::sync::Mutex<std::result::Result<RegistrySnapshot, &'static str>>,
-    reads: std::sync::atomic::AtomicUsize,
+    snapshot: std::result::Result<RegistrySnapshot, &'static str>,
     /// The block each `full_snapshot` read pinned, in order.
     pinned: std::sync::Mutex<Vec<u64>>,
     /// What `snapshot_block` returns.
@@ -182,18 +181,13 @@ struct StubReads {
 impl StubReads {
     fn new(snapshot: std::result::Result<RegistrySnapshot, &'static str>) -> Self {
         Self {
-            snapshot: std::sync::Mutex::new(snapshot),
-            reads: std::sync::atomic::AtomicUsize::new(0),
+            snapshot,
             pinned: std::sync::Mutex::new(Vec::new()),
             lagged: std::sync::atomic::AtomicU64::new(7),
             head: std::sync::Mutex::new(Err("no head")),
             timestamps: std::sync::Mutex::new(HashMap::new()),
             deposit: std::sync::Mutex::new(Err("no deposit")),
         }
-    }
-
-    fn set(&self, snapshot: std::result::Result<RegistrySnapshot, &'static str>) {
-        *self.snapshot.lock().unwrap() = snapshot;
     }
 
     fn set_head(&self, number: u64, timestamp: u64) {
@@ -220,9 +214,8 @@ impl RegistryChainReads for StubReads {
     }
 
     async fn full_snapshot(&self, at: u64) -> Result<RegistrySnapshot> {
-        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.pinned.lock().unwrap().push(at);
-        match &*self.snapshot.lock().unwrap() {
+        match &self.snapshot {
             Ok(v) => Ok(v.clone()),
             Err(msg) => Err(anyhow::anyhow!(*msg)),
         }
@@ -252,7 +245,7 @@ fn assemble_stub(
     reads: StubReads,
     metrics: Arc<Metrics>,
     snapshot: RegistrySnapshot,
-) -> (RegistryHandles, RegistrySync<StubReads>, RefreshTrigger) {
+) -> (RegistryHandles, RegistrySync<StubReads>) {
     assemble(reads, None, metrics, 7, snapshot)
 }
 
@@ -277,7 +270,7 @@ fn snapshot_of(ids: &[u8]) -> RegistrySnapshot {
 #[tokio::test]
 async fn the_boot_snapshot_seeds_every_projection() {
     let metrics = Arc::new(Metrics::new());
-    let (handles, _sync, _trigger) = assemble_stub(
+    let (handles, _sync) = assemble_stub(
         StubReads::new(Err("unused")),
         Arc::clone(&metrics),
         snapshot_of(&[1, 2]),
@@ -303,7 +296,7 @@ async fn the_boot_snapshot_seeds_every_projection() {
 /// A re-read replaces every projection wholesale.
 #[tokio::test]
 async fn a_refresh_replaces_every_projection() {
-    let (handles, sync, _trigger) = assemble_stub(
+    let (handles, sync) = assemble_stub(
         StubReads::new(Ok(snapshot_of(&[3]))),
         Arc::new(Metrics::new()),
         snapshot_of(&[1, 2]),
@@ -322,7 +315,7 @@ async fn a_refresh_replaces_every_projection() {
 #[tokio::test]
 async fn a_failed_refresh_keeps_the_previous_projections() {
     let metrics = Arc::new(Metrics::new());
-    let (handles, sync, _trigger) = assemble_stub(
+    let (handles, sync) = assemble_stub(
         StubReads::new(Err("upstream down")),
         Arc::clone(&metrics),
         snapshot_of(&[1]),
@@ -335,67 +328,6 @@ async fn a_failed_refresh_keeps_the_previous_projections() {
             .any(|l| l == "decdn_operator_registry_resync_failures_total 1"),
         "{text}"
     );
-}
-
-/// A lookup for an unknown `NodeId` pulls the next re-read forward, rate
-/// limited to one per [`UNKNOWN_NODE_REFRESH_GAP`]; a node registered since the
-/// boot snapshot becomes active on that re-read.
-#[tokio::test(start_paused = true)]
-async fn an_unknown_node_pulls_a_rate_limited_refresh() {
-    let (handles, sync, trigger) = assemble_stub(
-        StubReads::new(Ok(snapshot_of(&[1]))),
-        Arc::new(Metrics::new()),
-        snapshot_of(&[1]),
-    );
-    let sync = Arc::new(sync);
-    let shutdown = CancellationToken::new();
-    let looped = Arc::clone(&sync);
-    tokio::spawn({
-        let shutdown = shutdown.clone();
-        async move {
-            run_refresh_loop(
-                REGISTRY_REFRESH_INTERVAL,
-                UNKNOWN_NODE_REFRESH_GAP,
-                Some(trigger),
-                shutdown,
-                move || {
-                    let looped = Arc::clone(&looped);
-                    async move { looped.refresh().await }
-                },
-            )
-            .await;
-        }
-    });
-    sync.reads.set(Ok(snapshot_of(&[1, 9])));
-
-    // Many lookups for the new node inside one gap cost one re-read.
-    for _ in 0..20 {
-        assert!(!handles.participating_set.is_active(&nid(9)));
-    }
-    tokio::time::sleep(UNKNOWN_NODE_REFRESH_GAP.saturating_sub(Duration::from_secs(1))).await;
-    assert_eq!(
-        sync.reads.reads.load(std::sync::atomic::Ordering::SeqCst),
-        0
-    );
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(
-        sync.reads.reads.load(std::sync::atomic::Ordering::SeqCst),
-        1
-    );
-    assert!(handles.participating_set.is_active(&nid(9)));
-
-    // Without a miss, the next read waits out the full interval.
-    tokio::time::sleep(REGISTRY_REFRESH_INTERVAL.saturating_sub(Duration::from_secs(5))).await;
-    assert_eq!(
-        sync.reads.reads.load(std::sync::atomic::Ordering::SeqCst),
-        1
-    );
-    tokio::time::sleep(Duration::from_secs(10)).await;
-    assert_eq!(
-        sync.reads.reads.load(std::sync::atomic::Ordering::SeqCst),
-        2
-    );
-    shutdown.cancel();
 }
 
 const W: u64 = EPOCH_LENGTH_SECS;
@@ -603,7 +535,7 @@ async fn a_shared_node_id_unions_dial_addrs_and_keeps_regions_per_operator() {
 /// The handles expose the participation map, and a re-read replaces it.
 #[tokio::test]
 async fn the_participation_map_follows_each_read() {
-    let (handles, sync, _trigger) = assemble_stub(
+    let (handles, sync) = assemble_stub(
         StubReads::new(Ok(snapshot_of(&[3]))),
         Arc::new(Metrics::new()),
         snapshot_of(&[1, 2]),
@@ -640,8 +572,7 @@ async fn an_epoch_boundary_re_reads_at_the_head() {
     let reads = StubReads::new(Ok(snapshot_of(&[2])));
     reads.timestamps.lock().unwrap().insert(7, 10 * W + 100);
     reads.set_head(500, 10 * W + 200);
-    let (handles, sync, _trigger) =
-        assemble_stub(reads, Arc::new(Metrics::new()), snapshot_of(&[1]));
+    let (handles, sync) = assemble_stub(reads, Arc::new(Metrics::new()), snapshot_of(&[1]));
 
     // Same epoch: no read.
     let wait = sync.epoch_step().await.unwrap();
@@ -672,8 +603,7 @@ async fn a_warped_chain_clock_switches_the_set() {
     let reads = StubReads::new(Ok(snapshot_of(&[2])));
     reads.timestamps.lock().unwrap().insert(7, 10 * W);
     reads.set_head(9, 13 * W + 5);
-    let (handles, sync, _trigger) =
-        assemble_stub(reads, Arc::new(Metrics::new()), snapshot_of(&[1]));
+    let (handles, sync) = assemble_stub(reads, Arc::new(Metrics::new()), snapshot_of(&[1]));
     sync.epoch_step().await.unwrap();
     assert_eq!(sync.reads.pinned(), vec![9]);
     assert!(handles.participating_set.is_active(&nid(2)));
@@ -682,7 +612,7 @@ async fn a_warped_chain_clock_switches_the_set() {
 /// A snapshot read at an earlier block than the installed one is dropped.
 #[tokio::test]
 async fn an_older_snapshot_never_replaces_a_newer_one() {
-    let (handles, sync, _trigger) = assemble_stub(
+    let (handles, sync) = assemble_stub(
         StubReads::new(Err("unused")),
         Arc::new(Metrics::new()),
         snapshot_of(&[1]),
@@ -699,8 +629,7 @@ async fn the_epoch_watch_loop_re_reads_after_the_boundary() {
     let reads = StubReads::new(Ok(snapshot_of(&[2])));
     reads.timestamps.lock().unwrap().insert(7, 10 * W);
     reads.set_head(8, 11 * W - 30);
-    let (handles, sync, _trigger) =
-        assemble_stub(reads, Arc::new(Metrics::new()), snapshot_of(&[1]));
+    let (handles, sync) = assemble_stub(reads, Arc::new(Metrics::new()), snapshot_of(&[1]));
     let sync = Arc::new(sync);
     let shutdown = CancellationToken::new();
     tokio::spawn(run_epoch_watch(Arc::clone(&sync), shutdown.clone()));
@@ -810,7 +739,7 @@ async fn the_own_operator_check_reads_its_own_run_on_a_shared_node_id() {
             bound_epoch: 1,
         },
     );
-    let (_handles, sync, _trigger) = assemble(
+    let (_handles, sync) = assemble(
         reads,
         Some(own(addr(1), Arc::new(crate::dht::SeatedOriginSet::new()))),
         Arc::clone(&metrics),
@@ -830,7 +759,7 @@ async fn the_own_operator_check_publishes_its_gauges() {
     let metrics = Arc::new(Metrics::new());
     let reads = StubReads::new(Err("unused"));
     reads.set_deposit(1_000, 10, 30);
-    let (_handles, sync, _trigger) = assemble(
+    let (_handles, sync) = assemble(
         reads,
         Some(own(addr(1), Arc::new(crate::dht::SeatedOriginSet::new()))),
         Arc::clone(&metrics),
@@ -883,7 +812,7 @@ async fn an_origin_with_no_run_reads_an_unbounded_deposit() {
     no_run
         .participation
         .insert(addr(1), Participation::default());
-    let (_handles, sync, _trigger) = assemble(
+    let (_handles, sync) = assemble(
         reads,
         Some(own(addr(1), seats)),
         Arc::clone(&metrics),
@@ -916,7 +845,7 @@ async fn an_unregistered_own_operator_reads_not_participating() {
     let metrics = Arc::new(Metrics::new());
     let reads = StubReads::new(Err("unused"));
     reads.set_deposit(1_000, 10, 30);
-    let (_handles, sync, _trigger) = assemble(
+    let (_handles, sync) = assemble(
         reads,
         Some(own(addr(9), Arc::new(crate::dht::SeatedOriginSet::new()))),
         Arc::clone(&metrics),

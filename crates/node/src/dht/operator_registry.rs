@@ -6,8 +6,7 @@
 //! addresses) all derive from one paginated `getRegisteredNodes` read at a
 //! pinned block, beside the per-operator participation history
 //! ([`Participation`]). The node re-reads that snapshot every
-//! `REGISTRY_REFRESH_INTERVAL`, and early when the participating set meets a
-//! node it does not hold, at most once per `UNKNOWN_NODE_REFRESH_GAP`. It reads no event log.
+//! `REGISTRY_REFRESH_INTERVAL` and at each epoch boundary. It reads no event log.
 //!
 //! Participation changes only at an epoch boundary (`epoch =
 //! block.timestamp / EPOCH_LENGTH_SECS`, chain time). An epoch watch reads the
@@ -78,7 +77,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::chain_events::boot_retry::{BootFault, BootRetry};
-use crate::chain_events::refresh::{RefreshTrigger, run_refresh_loop};
+use crate::chain_events::refresh::run_refresh_loop;
 use crate::chain_events::snapshot::snapshot_block;
 use crate::chain_events::timed;
 use crate::dht::chain_participating_set::ChainParticipatingSet;
@@ -99,11 +98,6 @@ const PAGE_SIZE: u64 = 100;
 /// lapse or region change visible within one DHT republish cycle, at one
 /// paginated read per interval.
 pub(crate) const REGISTRY_REFRESH_INTERVAL: Duration = Duration::from_mins(5);
-
-/// The least time between two registry reads that a lookup miss pulls forward.
-/// One minute lets a newly registered node in quickly while a flood of unknown
-/// `NodeId`s costs at most one snapshot a minute.
-pub(crate) const UNKNOWN_NODE_REFRESH_GAP: Duration = Duration::from_mins(1);
 
 /// Seconds in one `OperatorRegistry` epoch, the contract's `EPOCH_LENGTH`
 /// (7 days). The contract numbers epochs `block.timestamp / EPOCH_LENGTH_SECS`.
@@ -745,13 +739,13 @@ where
         %registry_addr,
         "OperatorRegistrybootstrap complete"
     );
-    let (handles, sync, trigger) = assemble(reads, own, metrics, snapshot_block, snapshot);
+    let (handles, sync) = assemble(reads, own, metrics, snapshot_block, snapshot);
     let sync = Arc::new(sync);
     let refresh_sync = Arc::clone(&sync);
     let refresh_loop = run_refresh_loop(
         REGISTRY_REFRESH_INTERVAL,
-        UNKNOWN_NODE_REFRESH_GAP,
-        Some(trigger),
+        REGISTRY_REFRESH_INTERVAL,
+        None,
         shutdown.clone(),
         move || {
             let sync = Arc::clone(&refresh_sync);
@@ -770,15 +764,14 @@ where
 }
 
 /// Build the projections from a boot snapshot read at `boot_block`. Returns
-/// the handles (with an idle refresh task), the sync that refreshes them and
-/// the trigger the participating set pulls on a miss.
+/// the handles (with an idle refresh task) and the sync that refreshes them.
 fn assemble<R: RegistryChainReads>(
     reads: R,
     own: Option<OwnOperator>,
     metrics: Arc<Metrics>,
     boot_block: u64,
     snapshot: RegistrySnapshot,
-) -> (RegistryHandles, RegistrySync<R>, RefreshTrigger) {
+) -> (RegistryHandles, RegistrySync<R>) {
     let sync = RegistrySync {
         reads,
         active: Arc::new(RwLock::new(HashSet::new())),
@@ -793,11 +786,8 @@ fn assemble<R: RegistryChainReads>(
     // The boot snapshot is a successful re-read: installing it stamps the
     // liveness gauge, which the staleness alert's `> 0` guard needs.
     sync.install(boot_block, None, snapshot);
-    let trigger = RefreshTrigger::new();
-    let participating_set: Arc<dyn ParticipatingSet> = Arc::new(ChainParticipatingSet::from_parts(
-        Arc::clone(&sync.active),
-        trigger.clone(),
-    ));
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ChainParticipatingSet::from_parts(Arc::clone(&sync.active)));
     let handles = RegistryHandles {
         participating_set,
         regions: Arc::clone(&sync.regions),
@@ -806,7 +796,7 @@ fn assemble<R: RegistryChainReads>(
         participation: Arc::clone(&sync.participation),
         refresh: Box::pin(std::future::ready(())),
     };
-    (handles, sync, trigger)
+    (handles, sync)
 }
 
 /// The canonical form of an on-chain `regionHint`, or `None` when it is empty

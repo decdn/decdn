@@ -650,9 +650,8 @@ gating DHT `Store` admission on stale membership.
 `operator registry re-read failed; keeping current projections` at `WARN`.
 
 **What it means:** the node reads the participating set as one
-`getRegisteredNodes` snapshot every 5 minutes, within seconds after each
-7-day epoch boundary (chain time), and again (at most once a minute) when a
-peer presents a `NodeId` the projection does not know. A failed
+`getRegisteredNodes` snapshot every 5 minutes and within seconds after each
+7-day epoch boundary (chain time). A failed
 read keeps the projection the node already has and bumps the counter. A stale
 gauge with a flat counter means the refresh loop itself stopped.
 

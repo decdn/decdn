@@ -347,12 +347,10 @@ async fn run_journey() -> anyhow::Result<()> {
     // bring-up. That projection is what feeds DHT admission, so a stale one is a
     // real defect — this is the cheapest end-to-end proof that it is live.
     //
-    // A registry snapshot pins its reads `SNAPSHOT_LAG_MARGIN_BLOCKS` below
-    // the head, so the chain mines past that margin first. A health read that
-    // misses the node pulls the next re-read forward, at most once per
-    // `UNKNOWN_NODE_REFRESH_GAP` (one minute) after the previous read, so the
-    // poll allows for one gap that started before the mining.
-    decdn_e2e::time::mine_past_snapshot_margin(chain.admin()).await?;
+    // The daemon's epoch watch reads the head block at least once a minute. It
+    // finds the epoch the warp above entered and re-reads the registry at that
+    // head, so the flip needs no mined snapshot margin. The poll allows for
+    // one full watch sleep and the read after it.
     poll(Duration::from_secs(150), || async {
         let h = admin.health().await.context("admin health after setup")?;
         Ok(h.registry_active.then_some(()))
