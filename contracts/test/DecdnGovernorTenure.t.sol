@@ -4,7 +4,7 @@ pragma solidity 0.8.28;
 import { IGovernor } from "@openzeppelin/contracts/governance/IGovernor.sol";
 import { TimelockController } from "@openzeppelin/contracts/governance/TimelockController.sol";
 
-import { DecdnGovernor } from "../src/DecdnGovernor.sol";
+import { DeclaredMbpsHistoryLib } from "../src/DeclaredMbpsHistoryLib.sol";
 
 import { TestableDecdnGovernor } from "./DecdnGovernor.t.sol";
 import { OperatorRegistryFixture } from "./OperatorRegistry.t.sol";
@@ -178,6 +178,8 @@ contract DecdnGovernorTenureTest is OperatorRegistryFixture {
         _gasGetVotes(105, "getVotes_24months");
     }
 
+    /// @dev Every account the read touches is cold, as in a vote's own
+    ///      transaction.
     function _gasGetVotes(uint256 epochs, string memory label) internal {
         address op = _onboard("busy", 1000, 900_000e18);
         for (uint256 i = 0; i < epochs; ++i) {
@@ -185,6 +187,10 @@ contract DecdnGovernorTenureTest is OperatorRegistryFixture {
             _declare(op, 1000 + i % 2);
         }
         _warpEpochs(1);
+        vm.cool(address(gov));
+        vm.cool(address(registry));
+        vm.cool(address(token));
+        vm.cool(address(DeclaredMbpsHistoryLib));
         uint256 votes = gov.getVotes(op, block.timestamp - 1);
         vm.snapshotGasLastCall("DecdnGovernor", label);
         assertGe(votes, 1000 * BITS_PER_MBIT, "full ramp");

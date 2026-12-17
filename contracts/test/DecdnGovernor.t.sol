@@ -375,8 +375,9 @@ contract DecdnGovernorTest is Test {
     ///         (`tp / EPOCH`) changes neither the weight nor the quorum at
     ///         `tp`. The counted capacity and the total come from the last
     ///         fully-elapsed epoch, and the ramp counts at most the counted
-    ///         capacity in each epoch.
-    function test_getVotes_immuneToCurrentEpochCapacity() public {
+    ///         capacity in each epoch. `DecdnGovernorTenureTest` covers less
+    ///         capacity in that epoch, and declarations after the snapshot.
+    function test_getVotes_raiseInTheSnapshotEpochDoesNotCount() public {
         vm.warp(BASE + 2);
         registry.setParticipatingSince(operator, FULL_RAMP_SINCE);
         _seed(operator, 100, 1000);
@@ -385,7 +386,7 @@ contract DecdnGovernorTest is Test {
         assertEq(w0, 100 * BITS_PER_MBIT); // others 900 → cap exactly 100 Mbps.
         assertEq(gov.quorum(tp), 40 * BITS_PER_MBIT);
 
-        // Capacity declared in the in-progress epoch lands in its bucket.
+        // A raise declared in the epoch before takes effect in this one.
         uint64 currentEpoch = uint64(tp / EPOCH);
         registry.setDeclaredMbpsAtEpoch(operator, currentEpoch, 100_000);
         registry.setTotalMbpsAt(currentEpoch, 1_000_000);
