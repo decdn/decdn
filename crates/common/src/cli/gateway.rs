@@ -83,7 +83,46 @@ pub struct PublicArgs {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub namespace: Option<u64>,
+
+    /// Start a pull for any client. Without it, a request the cache cannot
+    /// answer needs a clearance: a browser earns one by solving a proof of
+    /// work on an interstitial page, and any other client gets a 403 that
+    /// names the `decdn:` URI.
+    #[arg(long, requires = "public_url")]
+    pub no_challenge: bool,
+
+    /// PBKDF2/SHA-256 iterations of one attempt at the proof of work. The
+    /// expected attempts are 16 to the power of `--challenge-difficulty`.
+    #[arg(
+        long,
+        value_name = "ITERATIONS",
+        requires = "public_url",
+        conflicts_with = "no_challenge",
+        default_value_t = DEFAULT_CHALLENGE_COST,
+        value_parser = clap::value_parser!(u32).range(1..=1_000_000)
+    )]
+    pub challenge_cost: u32,
+
+    /// Leading hex zeros the proof of work needs: each one multiplies the
+    /// expected attempts by 16.
+    #[arg(
+        long,
+        value_name = "DIGITS",
+        requires = "public_url",
+        conflicts_with = "no_challenge",
+        default_value_t = DEFAULT_CHALLENGE_DIFFICULTY,
+        value_parser = clap::value_parser!(u8).range(1..=6)
+    )]
+    pub challenge_difficulty: u8,
 }
+
+/// The default `--challenge-cost`. With [`DEFAULT_CHALLENGE_DIFFICULTY`] a
+/// browser with eight workers on a recent laptop solves in about 0.35 s on
+/// average, and the gateway checks a solution in about 0.3 ms.
+pub const DEFAULT_CHALLENGE_COST: u32 = 1_000;
+
+/// The default `--challenge-difficulty`.
+pub const DEFAULT_CHALLENGE_DIFFICULTY: u8 = 3;
 
 /// Parse a socket address on a loopback interface: what `--metrics-listen`
 /// serves is the operator's, never the public's.

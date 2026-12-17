@@ -2,8 +2,11 @@ repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
     hooks:
+      # The vendored ALTCHA widget stays byte-identical to its npm release.
       - id: trailing-whitespace
+        exclude: '^crates/cli/src/commands/gateway/challenge/vendor/'
       - id: end-of-file-fixer
+        exclude: '^crates/cli/src/commands/gateway/challenge/vendor/'
       - id: check-yaml
       - id: check-merge-conflict
       - id: check-added-large-files

@@ -85,6 +85,13 @@ client. A bundle entry with a size in its manifest takes one `Range` (`curl -r`,
 download, a BEP 19 webseed `url-list`): the response is `206` over exactly that window,
 paid for by the chunk-group-aligned span around it.
 
+A request the cache cannot answer starts a pull only for a client with a clearance. A
+browser earns one by solving a short proof of work on an interstitial page, which sets a
+24-hour cookie for that site. Any other client gets `403` with the `decdn:` URI.
+`--challenge-cost` and `--challenge-difficulty` set the work, and `--no-challenge` turns
+it off. See
+[`adr/appendix-gateway.md`](https://github.com/decdn/decdn/blob/main/adr/appendix-gateway.md#challenge).
+
 Every answer is readable from any origin (`Access-Control-Allow-Origin: *`), so a web page
 or the [TypeScript SDK](https://github.com/decdn/sdk-typescript) in a browser fetches
 straight from the gateway. `OPTIONS` is a preflight that admits `Range` on content and a

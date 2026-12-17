@@ -209,6 +209,7 @@ use super::local_http::{Body, allowed_hosts, full, host_header, json, private_di
 use crate::known_chains;
 
 mod blacklist;
+mod challenge;
 mod consent;
 mod delegates;
 mod metrics;
@@ -622,6 +623,13 @@ fn mode(
         chain_id,
     )?;
     let pointers = Pointers::load(&root.join("pointers"), chain_id, registry)?;
+    let challenge = (!args.public.no_challenge).then(|| {
+        challenge::Gate::new(
+            args.public.challenge_cost,
+            args.public.challenge_difficulty,
+            origin.scheme() == "https",
+        )
+    });
     Ok((
         SiteDomain::Public { origin },
         Some(Public {
@@ -630,6 +638,7 @@ fn mode(
             namespace: args.public.namespace,
             lookups: std::sync::Mutex::new(Budgets::default()),
             pointer_writes: Mutex::new(()),
+            challenge,
         }),
     ))
 }
@@ -1003,6 +1012,9 @@ struct Public {
     /// for one namespace resolve in the order their owners were read, and a
     /// read from before a transfer cannot overtake one from after it.
     pointer_writes: Mutex<()>,
+    /// The proof of work a request that would start a pull needs, unless
+    /// `--no-challenge` turned it off ([`challenge`]).
+    challenge: Option<challenge::Gate>,
 }
 
 /// The on-chain owner lookups `PUT /_pointer` made in one minute.
@@ -1370,6 +1382,19 @@ impl Gateway {
         if route.is_none() && !self.hosts.iter().any(|allowed| allowed == host) {
             return text(StatusCode::FORBIDDEN, "unknown Host\n");
         }
+        // The challenge answers on every host, so a site solves on its own
+        // origin, before a namespace's bundle takes the bare host's paths.
+        let gate = self.public.as_ref().and_then(|p| p.challenge.as_ref());
+        let path = req.uri().path();
+        if let Some(gate) = gate
+            && (path == challenge::PATH || path.starts_with(challenge::ASSETS))
+        {
+            let host = host.to_owned();
+            return challenge_route(gate, req, &host).await;
+        }
+        let visitor = gate.map_or(challenge::Visitor::Cleared, |gate| {
+            gate.visitor(host, req.headers(), now_secs())
+        });
         // A bare host with `--namespace` serves that namespace's bundle on
         // every path but the API's.
         let route = match (route, self.public.as_ref().and_then(|p| p.namespace)) {
@@ -1392,7 +1417,7 @@ impl Gateway {
             );
         }
         match route {
-            Some(Route::Site(site)) => return self.site(req, site, None).await,
+            Some(Route::Site(site)) => return self.site(req, site, None, visitor).await,
             Some(Route::Namespace(ns)) => {
                 let Some(root) = self.public.as_ref().and_then(|p| p.pointers.root(ns)) else {
                     return text(
@@ -1404,7 +1429,7 @@ impl Gateway {
                     hash: root,
                     namespace: Some(ns),
                 };
-                return self.site(req, site, Some(ns)).await;
+                return self.site(req, site, Some(ns), visitor).await;
             }
             Some(Route::Bare) | None => {}
         }
@@ -1415,7 +1440,7 @@ impl Gateway {
             .path_and_query()
             .map_or("/", |pq| pq.as_str())
             .to_owned();
-        let req = match self.public_bare(req, &path, &target).await {
+        let req = match self.public_bare(req, &path, &target, visitor).await {
             Ok(response) => return response,
             Err(req) => *req,
         };
@@ -1438,7 +1463,7 @@ impl Gateway {
             ),
             (Method::HEAD, _) => head_refused(),
             (Method::GET, _) => {
-                self.content(req.headers(), target.trim_start_matches('/'))
+                self.content(req.headers(), target.trim_start_matches('/'), visitor)
                     .await
             }
             _ => text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n"),
@@ -1448,12 +1473,13 @@ impl Gateway {
     /// What a public gateway answers on its bare host before the routes it
     /// shares with a loopback one: `PUT /_pointer`, and `HEAD` of content.
     /// `Err(req)` when the request is not one of those, and on a loopback
-    /// gateway.
+    /// gateway. `visitor` says whether a `HEAD` may start a pull.
     async fn public_bare<B>(
         self: &Arc<Self>,
         req: Request<B>,
         path: &str,
         target: &str,
+        visitor: challenge::Visitor,
     ) -> Result<Response<Body>, Box<Request<B>>>
     where
         B: HttpBody<Data = Bytes>,
@@ -1471,6 +1497,7 @@ impl Gateway {
                     Present::Bare,
                     None,
                     Named::AsIs,
+                    visitor,
                 )
                 .await
             }
@@ -1493,12 +1520,14 @@ impl Gateway {
     /// any `decdn:` content, the site's own bundle included. `pointer` is the
     /// namespace whose pointer
     /// named the site, when one did: a capability scoped to it pays for the
-    /// site's own bundle, and for no other content on its host.
+    /// site's own bundle, and for no other content on its host. `visitor`
+    /// says whether the request may start a pull.
     async fn site<B>(
         self: Arc<Self>,
         req: Request<B>,
         site: Site,
         pointer: Option<u64>,
+        visitor: challenge::Visitor,
     ) -> Response<Body> {
         let path = req.uri().path();
         if API_PATHS.contains(&path) {
@@ -1532,10 +1561,10 @@ impl Gateway {
         if head {
             return match decdn {
                 Some((rest, named)) => {
-                    self.head_blob(&rest, Present::Site, scoped_bundle, named)
+                    self.head_blob(&rest, Present::Site, scoped_bundle, named, visitor)
                         .await
                 }
-                None => self.head_site(&site, path, query, pointer).await,
+                None => self.head_site(&site, path, query, pointer, visitor).await,
             };
         }
         let range = range_header(headers);
@@ -1547,11 +1576,14 @@ impl Gateway {
             let pointer = pointer.filter(|_| uri.hash == site.hash);
             let get = Ask::Get { range, query };
             if !site::is_navigation(headers) {
-                return self.paid(pointer, &uri, Present::Site, get).await;
+                return self.paid(pointer, &uri, Present::Site, get, visitor).await;
             }
             // Another bundle's pages run on their own origin; a blob has none.
             return match uri.target {
-                UriTarget::Blob => self.paid(pointer, &uri, Present::Download, get).await,
+                UriTarget::Blob => {
+                    self.paid(pointer, &uri, Present::Download, get, visitor)
+                        .await
+                }
                 _ => self.to_site(&uri, named),
             };
         }
@@ -1568,8 +1600,14 @@ impl Gateway {
             Ok(uri) => DecdnUri::new(uri.hash, uri.target, site.namespace),
             Err(e) => return text(StatusCode::NOT_FOUND, &format!("{e}\n")),
         };
-        self.paid(pointer, &uri, Present::Site, Ask::Get { range, query })
-            .await
+        self.paid(
+            pointer,
+            &uri,
+            Present::Site,
+            Ask::Get { range, query },
+            visitor,
+        )
+        .await
     }
 
     /// `PUT /_pointer`: store a namespace pointer signed by the namespace's
@@ -2002,7 +2040,12 @@ impl Gateway {
     /// a browser's navigation, and on a public gateway for every request; a
     /// loopback gateway serves anything else (a client outside a browser) at
     /// the bare host. A blob streams from the bare host as bytes.
-    async fn content(self: &Arc<Self>, headers: &HeaderMap, rest: &str) -> Response<Body> {
+    async fn content(
+        self: &Arc<Self>,
+        headers: &HeaderMap,
+        rest: &str,
+        visitor: challenge::Visitor,
+    ) -> Response<Body> {
         let uri: DecdnUri = match format!("decdn:{rest}").parse() {
             Ok(uri) => uri,
             Err(e) => return text(StatusCode::BAD_REQUEST, &format!("{e}\n")),
@@ -2019,7 +2062,7 @@ impl Gateway {
             range: range_header(headers),
             query: None,
         };
-        self.paid(None, &uri, Present::Bare, get).await
+        self.paid(None, &uri, Present::Bare, get, visitor).await
     }
 
     /// Serve `uri` as `present` says, paid by [`Self::paying`]. On a public
@@ -2027,13 +2070,15 @@ impl Gateway {
     /// the pointer of namespace `pointer` serves (`None` for any other
     /// request). A loopback gateway answers only the user's own clients, so
     /// there the namespace `uri` names (`?ns=`, or a site's label) selects
-    /// it.
+    /// it. A `visitor` with no clearance gets what the cache holds, and
+    /// otherwise the [challenge](challenge::challenged), never a pull.
     async fn paid(
         self: &Arc<Self>,
         pointer: Option<u64>,
         uri: &DecdnUri,
         present: Present,
         ask: Ask<'_>,
+        visitor: challenge::Visitor,
     ) -> Response<Body> {
         let namespace = if self.public() {
             pointer
@@ -2058,6 +2103,12 @@ impl Gateway {
         };
         if self.listed.names(&uri.hash) {
             return asked(listed(uri.hash), None);
+        }
+        if visitor != challenge::Visitor::Cleared {
+            if let Some(response) = self.cached_only(uri, present, ask).await {
+                return asked(response, None);
+            }
+            return asked(challenge::challenged(visitor, uri), None);
         }
         loop {
             let Some(paying) = self.paying(namespace, &tried) else {
@@ -2731,6 +2782,7 @@ impl Gateway {
         present: Present,
         scoped_bundle: Option<(u64, [u8; 32])>,
         named: Named,
+        visitor: challenge::Visitor,
     ) -> Response<Body> {
         let uri: DecdnUri = match format!("decdn:{rest}").parse() {
             Ok(uri) => uri,
@@ -2745,7 +2797,10 @@ impl Gateway {
                     let name = alloy::hex::encode(uri.hash);
                     head_response(&blob_type(present, &name), Some(size), uri.hash, present)
                 }
-                None => self.paid(namespace, &uri, present, Ask::Head).await,
+                None => {
+                    self.paid(namespace, &uri, present, Ask::Head, visitor)
+                        .await
+                }
             },
             UriTarget::Bundle | UriTarget::BundleEntry(_) => self.to_site(&uri, named),
             _ => text(StatusCode::BAD_REQUEST, "unsupported URI target\n"),
@@ -2758,13 +2813,15 @@ impl Gateway {
     /// for the bundle's; a response the gateway would rewrite has no length.
     /// A path that names a directory redirects to it with `query` kept, as
     /// `GET` does. `pointer` is the namespace whose pointer named the site,
-    /// if any.
+    /// if any. A `visitor` with no clearance gets only a manifest the
+    /// gateway holds.
     async fn head_site(
         self: &Arc<Self>,
         site: &Site,
         path: &str,
         query: Option<&str>,
         pointer: Option<u64>,
+        visitor: challenge::Visitor,
     ) -> Response<Body> {
         // The same resolution as `GET`: a directory is its `index.html`, and
         // the path decodes as a `decdn:` URI's does.
@@ -2782,10 +2839,19 @@ impl Gateway {
         // `paid`: a capability that cannot pay hands the pull to the next.
         let cap_mb = manifest_cap_mb(self.common.max_blob_mb());
         let mut tried = Vec::new();
+        let cleared = visitor == challenge::Visitor::Cleared;
         let manifest = loop {
-            let Some(paying) = self.paying(pointer, &tried) else {
+            let paying = if cleared {
+                self.paying(pointer, &tried)
+            } else {
+                None
+            };
+            let Some(paying) = paying else {
                 if let Some(Ok(manifest)) = self.known_manifest(site.hash, cap_mb).await {
                     break manifest;
+                }
+                if !cleared {
+                    return challenge::challenged(visitor, &uri);
                 }
                 return self.nothing_pays(&uri);
             };
@@ -3812,6 +3878,50 @@ fn listed(hash: [u8; 32]) -> Response<Body> {
         StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
         "a regional notice list names this blob\n",
     )
+}
+
+/// The challenge routes on `host` ([`challenge`]): `GET /_challenge` issues
+/// a challenge, `POST /_challenge` takes a solution and sets the clearance,
+/// and `GET /_challenge/altcha.js` is the widget.
+async fn challenge_route<B>(gate: &challenge::Gate, req: Request<B>, host: &str) -> Response<Body>
+where
+    B: HttpBody<Data = Bytes>,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    match (req.method(), req.uri().path()) {
+        (&Method::GET, challenge::PATH) => match gate.issue(now_secs()) {
+            Ok(issued) => {
+                let mut response = json(StatusCode::OK, &issued);
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("no-store"),
+                );
+                response
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not make a challenge");
+                text(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not make a challenge\n",
+                )
+            }
+        },
+        (&Method::POST, challenge::PATH) => {
+            let body = match Limited::new(req.into_body(), MAX_BODY_BYTES)
+                .collect()
+                .await
+            {
+                Ok(body) => body.to_bytes(),
+                Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "body too large\n"),
+            };
+            match gate.redeem(host, &body, now_secs()) {
+                Ok(cookie) => challenge::cleared(&cookie),
+                Err(refusal) => challenge::refusal(refusal),
+            }
+        }
+        (&Method::GET, challenge::WIDGET_PATH) => challenge::widget(),
+        _ => text(StatusCode::NOT_FOUND, "not a challenge route\n"),
+    }
 }
 
 /// The 404 for `uri`, whose pull found no node to hold it (`e`).
