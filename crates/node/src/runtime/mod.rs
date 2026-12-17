@@ -342,6 +342,9 @@ fn transport_config(
         .max_idle_timeout(Some(idle_timeout))
         .keep_alive_interval(QUIC_KEEP_ALIVE_INTERVAL)
         .max_concurrent_bidi_streams(VarInt::from_u32(QUIC_MAX_CONCURRENT_BIDI_STREAMS))
+        // No ALPN reads a unidirectional stream, so a peer may open none and
+        // parks no unread data on one.
+        .max_concurrent_uni_streams(VarInt::from_u32(0))
         .stream_receive_window(VarInt::from_u32(stream_receive_window))
         .receive_window(VarInt::from_u32(receive_window))
         .send_window(QUIC_SEND_WINDOW)
