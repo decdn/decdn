@@ -27,6 +27,7 @@ use super::{
     Hash, LaneDeliveryState, LaneId, Mutex, PublicKey, RecvStream, SendStream, ServeRejectReason,
     StreamRequest, StreamRequestExt,
 };
+use crate::dispatch::Shield;
 use crate::load_shed::{RequestClass, ShedSlot};
 use crate::pool_view::{Lifecycle, PoolStatus};
 
@@ -147,18 +148,39 @@ pub(super) struct Admitted {
 /// it to decide whether the connection may wait in the dispatch idle pool
 /// with the paid idle close (ADR 005 § Unpaid streams, § Connection lifetime).
 /// Every stream on the connection shares one mark.
+///
+/// It also carries the connection's dispatch [`Shield`]: a crediting proof,
+/// or a free stream, exempts the connection from work-slot preemption.
 #[derive(Debug, Clone, Default)]
-pub(super) struct ProofAccepted(Arc<AtomicBool>);
+pub(super) struct ProofAccepted {
+    paid: Arc<AtomicBool>,
+    shield: Shield,
+}
 
 impl ProofAccepted {
-    /// Mark the connection as one that has paid.
+    /// The mark of a connection whose dispatch permit holds `shield`.
+    pub(super) fn new(shield: Shield) -> Self {
+        Self {
+            paid: Arc::default(),
+            shield,
+        }
+    }
+
+    /// Mark the connection as one that has paid, and shield it.
     pub(super) fn mark(&self) {
-        self.0.store(true, Ordering::Release);
+        self.paid.store(true, Ordering::Release);
+        self.shield.raise();
+    }
+
+    /// Shield a connection the node serves free (ADR 005 § Quote rules). It
+    /// does not count as paid: it keeps the unpaid idle close.
+    pub(super) fn mark_free(&self) {
+        self.shield.raise();
     }
 
     /// Whether a proof has credited the lane on the connection.
     pub(super) fn get(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.paid.load(Ordering::Acquire)
     }
 }
 
@@ -329,6 +351,7 @@ impl ClientHandler {
         adm: DeferredAdmission,
     ) -> Result<Admitted, ServeRejectReason> {
         if adm.is_free() {
+            adm.proof_accepted.mark_free();
             let pin = self.cache.hold_in_use(Hash::from_bytes(adm.req.hash));
             let shed = self.admit_shed(&adm)?;
             return Ok(Admitted {

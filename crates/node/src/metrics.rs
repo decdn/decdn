@@ -561,6 +561,14 @@ pub struct DecdnMetrics {
     /// `decdn_dispatch_rejected_global_total` instead.
     /// Operator-visible name: `decdn_dispatch_wake_refused_total`.
     pub dispatch_wake_refused: Counter,
+    /// Work slots a new or waking connection took over from the oldest
+    /// connection that held one past the 3 s grace with no crediting proof
+    /// and no free quote; the node closes that connection with `preempted`
+    /// (ADR 005 § Connection Management). A sustained rate means unpaid
+    /// connections fill the work pool: a flood, or more honest load than
+    /// `security.max_concurrent_handlers` holds.
+    /// Operator-visible name: `decdn_dispatch_preempted_total`.
+    pub dispatch_preempted: Counter,
     /// Inbound connections (all ALPNs) that arrived with a direct IP path.
     /// Operator-visible name: `decdn_inbound_connections_direct_total`.
     pub inbound_connections_direct: Counter,
@@ -3399,6 +3407,9 @@ recorders! {
 
     /// Record a wake refused by a full work pool.
     dispatch_wake_refused => dispatch_wake_refused.inc();
+
+    /// Record a work slot preempted from an unshielded connection.
+    dispatch_preempted => dispatch_preempted.inc();
 
     /// Record an inbound connection that arrived with a direct IP path.
     inbound_connection_direct => inbound_connections_direct.inc();

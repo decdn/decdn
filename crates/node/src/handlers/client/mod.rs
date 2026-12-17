@@ -99,7 +99,10 @@ pub(crate) use proof_wait::PROOF_WAIT_CEILING;
 pub const MAX_CLIENT_STREAMS: usize = 100;
 
 // Per-stage timeouts so a stalled peer cannot pin a stream task indefinitely.
-const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a stream may take to deliver its request frame (at most
+/// `MAX_CLIENT_CONTROL_FRAME`, 4 KiB, one round trip for an honest peer). A
+/// peer that drips it keeps its connection's work slot no longer than this.
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the serve loop waits for a proof while the connection sends no new
 /// STREAM frame. The proofs of one owed chunk never wait past
 /// [`proof_wait::PROOF_WAIT_CEILING`] in total, from the chunk's first proof
