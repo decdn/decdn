@@ -1,0 +1,180 @@
+name: Publish to npm
+run-name: Publish to npm (${{ inputs.tag }})
+
+# Publishes the nine npm packages of `@decdn/client` once a maintainer has signed
+# the release. scripts/sign-release.sh dispatches this workflow on `main` with
+# the tag as its input, right after publish-pypi.yml.
+#
+# No npm token is stored anywhere. npm trusted publishing trusts this file, by
+# name, in decdn/decdn, run in the `release` environment, for each of the nine.
+# That environment allows deployments from `main` only, so a run from a tag or
+# another branch, which runs that ref's copy of this file, never gets a token.
+#
+# A version on npm can never be replaced, so nothing is uploaded until the tag
+# and the release carry a maintainer's signature by a key in KEYS on `main`: the
+# checks publish-crates.yml makes.
+#
+# Three jobs, because `id-token: write` lets every step in its job ask for a
+# token. `prepare` checks the release, `packages` runs the build, and `publish`
+# holds `id-token: write`, installs nothing and only uploads.
+#
+# Re-running for the same tag is safe: the upload skips each package npm already
+# has at that version. It does not compare the bytes, so a tag that was cut again
+# under the same version would leave the old packages up (RELEASING.md
+# § Recovery).
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish, e.g. v0.4.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# One group per tag. GitHub keeps one pending run per group, so a group shared
+# by every tag could drop a different release's run.
+concurrency:
+  group: publish-npm-${{ inputs.tag }}
+  # Never cancel a run in progress: a cancelled upload leaves some platforms
+  # on npm and others not.
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Check the signed release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      sha: ${{ steps.signature.outputs.sha }}
+    steps:
+      # `publish` would refuse the environment anyway. Failing here says why
+      # before any work is done.
+      - name: Require a run from main
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::dispatch this workflow on main (got $GITHUB_REF):" \
+                 "gh workflow run publish-npm.yml --ref main -f tag=<tag>"
+            exit 1
+          fi
+
+      # The tag reaches the shell through `env`, never inlined into the script,
+      # and must be strict semver before anything uses it.
+      - name: Resolve the tag
+        id: tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          VERSION="${TAG#v}"
+          if ! [[ "$TAG" == v* && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$TAG' is not a semver release tag (expected vMAJOR.MINOR.PATCH)"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      # The trusted tree: this workflow's own commit on main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that the version is one of this package
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: python3 .github/scripts/npm_packages.py check --version "$VERSION"
+
+      # Full fetch: `git verify-tag` needs the annotated tag object.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          path: src
+          fetch-depth: 0
+          persist-credentials: false
+
+      # KEYS comes from main, NOT from the tagged tree: a tag that carried its
+      # own KEYS would vouch for itself.
+      - name: Verify the tag signature
+        id: signature
+        working-directory: src
+        env:
+          GNUPGHOME: ${{ runner.temp }}/keys-gnupg
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          mkdir -p "$GNUPGHOME" && chmod 700 "$GNUPGHOME"
+          gpg --import "$GITHUB_WORKSPACE/KEYS" || {
+            echo "::error::KEYS on main is not a valid OpenPGP keyring"; exit 1; }
+          if ! git verify-tag "$TAG"; then
+            echo "::error::$TAG is not signed by a key in KEYS on main."
+            exit 1
+          fi
+          SHA=$(git rev-parse "refs/tags/$TAG^{commit}")
+          if [ "$SHA" != "$(git rev-parse HEAD)" ]; then
+            echo "::error::the checkout is not at $TAG ($SHA)"; exit 1
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Check the release is signed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          SHA: ${{ steps.signature.outputs.sha }}
+        run: .github/scripts/check-release-signed.sh "$TAG" KEYS "$SHA"
+
+  packages:
+    name: Build
+    needs: prepare
+    uses: ./.github/workflows/addons.yml
+    with:
+      ref: ${{ needs.prepare.outputs.sha }}
+
+  publish:
+    name: Upload to npm
+    needs: [prepare, packages]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # npm trusts this environment name, and the environment allows deployments
+    # from `main` only.
+    environment:
+      name: release
+      url: https://www.npmjs.com/package/@decdn/client
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      # An older npm asks for a token instead, and its error names neither the
+      # version nor trusted publishing.
+      - name: Check that npm can publish without a token
+        run: |
+          v=$(npm --version)
+          if [ "$(printf '%s\n' 11.5.1 "$v" | sort -V | head -n 1)" != 11.5.1 ]; then
+            echo "::error::npm $v has no trusted publishing, which needs 11.5.1 or later"
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-packages
+          path: packages
+      # npm adds a provenance attestation made from this job's identity.
+      - name: Upload
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: python3 .github/scripts/npm_packages.py upload packages --version "$VERSION"
+      - name: Say how to finish a failed upload
+        if: failure()
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          echo "::error::the npm upload of $TAG did not finish. Packages it uploaded stay" \
+               "up. @decdn/client itself goes last, so nobody installs this version until" \
+               "it is whole. Re-run the failed job, or run:" \
+               "gh workflow run publish-npm.yml --ref main -f tag=$TAG"

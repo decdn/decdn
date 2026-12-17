@@ -107,8 +107,8 @@ Public testnet on Arbitrum Sepolia; production targets Arbitrum One. The contrac
 full production shape, with governance-tunable economics from day one
 ([ADR 016](adr/016-contract-interactions.md)). The implementation is Rust. Signed release
 archives and container images ship with each
-[release](https://github.com/decdn/decdn/releases/latest). Crates publish to crates.io, and the
-Python package to PyPI.
+[release](https://github.com/decdn/decdn/releases/latest). Crates publish to crates.io, the
+Python package to PyPI and the Node.js package to npm.
 
 Wire, ABI, config, and storage formats change without compatibility shims until the
 mainnet deployment. Many ADRs are still marked Draft, so the specification can change too.
@@ -154,8 +154,8 @@ Both images run as uid 1000. If your user has another uid, add
 that holds the keystore password and point `DECDN_KEYSTORE_PASSWORD_FILE` at it.
 
 A maintainer signs the `SHA256SUMS` manifest that covers the release archives, and each
-container image's digest file and SBOM. Artifacts on crates.io and PyPI carry no
-maintainer signature.
+container image's digest file and SBOM. Artifacts on crates.io, PyPI and npm carry
+no maintainer signature.
 
 </details>
 

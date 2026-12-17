@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Check the nine npm packages a release of `@decdn/client` is, and upload them.
+
+The main package holds the JavaScript. It depends on one package for each
+platform, which holds the addon, as an optional dependency at its own version,
+and npm installs the one that fits. A version on npm can never be replaced, and
+a platform whose package is missing installs without an error and fails as it
+loads. So `check` wants exactly these nine, whole and at one version. With
+--version that version must be the release's. Without a directory, only the
+version is checked.
+
+`upload` checks them, and then uploads each one npm does not have: the main
+package last, so nobody installs it before its platforms are there.
+
+Run: python3 .github/scripts/npm_packages.py check [<dir>] [--version 0.4.0]
+     python3 .github/scripts/npm_packages.py upload <dir> --version 0.4.0
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+if sys.version_info < (3, 11):  # the floor every guard under .github/scripts sets
+    sys.exit(f"error: python 3.11+ required, found {sys.version.split()[0]}")
+
+MAIN = "@decdn/client"
+# PLATFORMS of crates/napi/js/load.ts.
+BUILDS = [
+    f"{MAIN}-{platform}"
+    for platform in (
+        "darwin-arm64",
+        "darwin-x64",
+        "linux-arm64-gnu",
+        "linux-arm64-musl",
+        "linux-x64-gnu",
+        "linux-x64-musl",
+        "win32-arm64-msvc",
+        "win32-x64-msvc",
+    )
+]
+LICENSES = ["LICENSE-APACHE", "LICENSE-MIT"]
+NUMBER = r"(0|[1-9]\d*)"
+SEMVER = re.compile(rf"{NUMBER}\.{NUMBER}\.{NUMBER}(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?")
+
+
+def refusal(version: str) -> str | None:
+    """Why `version` is not one to upload, if it is not."""
+    m = SEMVER.fullmatch(version)
+    if m is None:
+        return f"{version} is not a version npm keeps as it is"
+    if (int(m[1]), int(m[2])) < (0, 4):
+        return f"{version}: {MAIN} before 0.4 is the HTTP client of decdn/sdk-typescript"
+    return None
+
+
+def read(path: Path) -> tuple[dict, set[str]]:
+    """The manifest of the package in the tarball `path`, and its files."""
+    with tarfile.open(path, "r:gz") as tar:
+        files = {name.removeprefix("package/") for name in tar.getnames()}
+        manifest = tar.extractfile("package/package.json")
+        assert manifest is not None
+        return json.load(manifest), files
+
+
+def find(directory: Path) -> tuple[dict[str, list[Path]], list[str]]:
+    """The tarballs in `directory` of each package, and what else is there."""
+    found: dict[str, list[Path]] = {name: [] for name in [*BUILDS, MAIN]}
+    errors = []
+    for path in sorted(directory.iterdir()):
+        name = read(path)[0].get("name") if path.suffix == ".tgz" else None
+        if name in found:
+            found[name].append(path)
+        else:
+            errors.append(f"{path.name} is not a package a release uploads")
+    return found, errors
+
+
+def check(directory: Path, version: str | None) -> list[str]:
+    """What is wrong with the packages in `directory`."""
+    found, errors = find(directory)
+    versions = set()
+    for name, paths in found.items():
+        if len(paths) != 1:
+            errors.append(f"{name}: expected one package, found {len(paths)}")
+            continue
+        manifest, files = read(paths[0])
+        at = manifest.get("version")
+        versions.add(at)
+        if version is not None and at != version:
+            errors.append(f"{name} is at {at}, not {version}")
+        for file in ["dist/index.js" if name == MAIN else "decdn.node", *LICENSES]:
+            if file not in files:
+                errors.append(f"{name}: it has no {file}")
+        if name == MAIN and manifest.get("optionalDependencies") != dict.fromkeys(BUILDS, at):
+            errors.append(f"{name}: optionalDependencies are not its builds, each at {at}")
+    if version is None and len(versions) > 1:
+        errors.append(f"the packages differ in version: {', '.join(sorted(map(str, versions)))}")
+    return errors
+
+
+def has(spec: str) -> bool:
+    """Whether npm has the version `spec` of a package."""
+    asked = subprocess.run(
+        ["npm", "view", spec, "version", "--json"], capture_output=True, text=True
+    )
+    if asked.returncode == 0:
+        # An npm before 11 answers a version it lacks with nothing.
+        return bool(asked.stdout.strip())
+    if "E404" in asked.stderr + asked.stdout:
+        return False
+    sys.exit(f"{asked.stdout}{asked.stderr}\nerror: cannot ask npm whether it has {spec}")
+
+
+def upload(directory: Path, version: str) -> None:
+    found, _ = find(directory)
+    for name in [*BUILDS, MAIN]:
+        spec = f"{name}@{version}"
+        if has(spec):
+            print(f"npm has {spec} already", flush=True)
+            continue
+        command = ["npm", "publish", str(found[name][0].resolve())]
+        # No script of a package runs.
+        command += ["--access", "public", "--ignore-scripts"]
+        # A release gets no tag here: npm makes it `latest`, unless it has a
+        # higher one, and then refuses.
+        if "-" in version:
+            command += ["--tag", "next"]
+        print(f"uploading {spec}", flush=True)
+        if subprocess.run(command).returncode != 0:
+            sys.exit(f"error: {spec} did not go up, nor did what follows it")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("command", choices=["check", "upload"])
+    parser.add_argument("directory", type=Path, nargs="?")
+    parser.add_argument("--version", help="the release's version, as its tag spells it")
+    args = parser.parse_args()
+    if args.version is None and (args.directory is None or args.command == "upload"):
+        parser.error("give the release's --version")
+    if args.directory is None and args.command == "upload":
+        parser.error("give the directory of the packages")
+    refused = None if args.version is None else refusal(args.version)
+    if refused is not None:
+        print(f"error: {refused}", file=sys.stderr)
+        return 1
+    if args.directory is None:
+        return 0
+    if not args.directory.is_dir():
+        print(
+            f"error: no packages in {args.directory}: GitHub keeps a run's packages for 7 days."
+            " Dispatch publish-npm.yml again to build them anew",
+            file=sys.stderr,
+        )
+        return 1
+    errors = check(args.directory, args.version)
+    for error in errors:
+        print(f"error: {error}", file=sys.stderr)
+    if errors:
+        return 1
+    if args.command == "upload":
+        upload(args.directory, args.version)
+    else:
+        print("npm packages OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

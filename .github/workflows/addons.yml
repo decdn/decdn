@@ -1,0 +1,253 @@
+name: Addons
+
+# Builds the nine npm packages of `@decdn/client` from crates/napi: the addon of
+# each of eight platforms, and the package that depends on them. Then installs
+# and loads them on each platform. It publishes nothing: publish-npm.yml calls it
+# with the commit of a signed release and uploads the result.
+#
+# It also runs on a PR that touches the package and once a week, because no
+# other job builds `decdn-napi` for macOS, Windows, ARM64 or musl. A dependency
+# that breaks one of them shows here before a release does.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to build
+        required: true
+        type: string
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/napi/**'
+      - 'crates/ffi/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/addons.yml'
+      - '.github/scripts/build-addon-linux.sh'
+      - '.github/scripts/pypa-image.sh'
+      - '.github/scripts/npm_packages.py'
+  schedule:
+    - cron: '47 4 * * 1'
+
+permissions:
+  contents: read
+
+# A re-pushed PR supersedes its own builds. Any other run has a group to itself:
+# a release's build runs on main's ref, as the weekly one does, and must not be
+# cancelled by it or by another release's.
+concurrency:
+  group: addons-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Addon (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64-gnu
+            runner: ubuntu-latest
+            libc: gnu
+          - platform: linux-arm64-gnu
+            runner: ubuntu-24.04-arm
+            libc: gnu
+          - platform: linux-x64-musl
+            runner: ubuntu-latest
+            libc: musl
+          - platform: linux-arm64-musl
+            runner: ubuntu-24.04-arm
+            libc: musl
+          - platform: darwin-x64
+            runner: macos-latest
+            target: x86_64-apple-darwin
+            library: libdecdn_napi.dylib
+          - platform: darwin-arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            library: libdecdn_napi.dylib
+          - platform: win32-x64-msvc
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            library: decdn_napi.dll
+          # Cross-compiled, as the release's CLI for this target is.
+          - platform: win32-arm64-msvc
+            runner: windows-latest
+            target: aarch64-pc-windows-msvc
+            library: decdn_napi.dll
+    # No compiler cache: a release build restores nothing another run could
+    # have written.
+    steps:
+      # The scripts are this workflow's own, and the source is `ref`. For a
+      # release that is main and the tag's commit. Otherwise both are the commit
+      # the run is for.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          path: src
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        env:
+          LIBC: ${{ matrix.libc }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          .github/scripts/build-addon-linux.sh "$LIBC" src
+          mkdir addon
+          cp src/target/release/libdecdn_napi.so "addon/$PLATFORM.node"
+
+      # The source's own rust-toolchain.toml picks the compiler here, so that
+      # toolchain needs the target. `shell: bash`: the Windows runners default
+      # to pwsh.
+      - name: Build
+        if: runner.os != 'Linux'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          LIBRARY: ${{ matrix.library }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          # Node.js for Windows comes without the Visual C++ runtime, and a
+          # machine need not have it. These runners do, so loading the addon
+          # here would not show that it is missing.
+          if [ "$RUNNER_OS" = Windows ]; then
+            export RUSTFLAGS='-C target-feature=+crt-static'
+          fi
+          cd src
+          rustup target add "$TARGET"
+          cargo build --release --locked --package decdn-napi --target "$TARGET"
+          cd ..
+          mkdir addon
+          cp "src/target/$TARGET/release/$LIBRARY" "addon/$PLATFORM.node"
+          if grep -qi 'vcruntime140' "addon/$PLATFORM.node"; then
+            echo "::error::the addon needs the Visual C++ runtime"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: addon-${{ matrix.platform }}
+          path: addon/*.node
+          if-no-files-found: error
+          retention-days: 7
+
+  pack:
+    name: Pack the npm packages
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          path: src
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: src/crates/napi/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          # No dependency cache, for the reason there is no compiler cache.
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: addon-*
+          merge-multiple: true
+          path: addons
+      - name: Pack
+        run: |
+          pnpm -C src/crates/napi install --frozen-lockfile
+          node src/crates/napi/scripts/release.mjs addons packages
+      - run: python3 .github/scripts/npm_packages.py check packages
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-packages
+          path: packages/*.tgz
+          if-no-files-found: error
+          # Long enough to re-run publish-npm.yml's upload alone.
+          retention-days: 7
+
+  # After the upload, so nothing runs between the build and the artifact. A
+  # failure still fails the run, and publish-npm.yml uploads nothing. The Node.js
+  # is the oldest the package supports.
+  load:
+    name: Install and load (${{ matrix.platform }})
+    needs: pack
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # glibc 2.31, the oldest ADR 000 supports.
+          - platform: linux-x64-gnu
+            runner: ubuntu-latest
+            image: node:22.12.0-bullseye-slim@sha256:52e4282a01d63eb4cfce7a395364d366cee488c278079110d3aa49dd21b2bf18
+          - platform: linux-arm64-gnu
+            runner: ubuntu-24.04-arm
+            image: node:22.12.0-bullseye-slim@sha256:52e4282a01d63eb4cfce7a395364d366cee488c278079110d3aa49dd21b2bf18
+          - platform: linux-x64-musl
+            runner: ubuntu-latest
+            image: node:22.12.0-alpine@sha256:51eff88af6dff26f59316b6e356188ffa2c422bd3c3b76f2556a2e7e89d080bd
+          - platform: linux-arm64-musl
+            runner: ubuntu-24.04-arm
+            image: node:22.12.0-alpine@sha256:51eff88af6dff26f59316b6e356188ffa2c422bd3c3b76f2556a2e7e89d080bd
+          - platform: darwin-x64
+            runner: macos-26-intel
+          - platform: darwin-arm64
+            runner: macos-latest
+          - platform: win32-x64-msvc
+            runner: windows-latest
+          - platform: win32-arm64-msvc
+            runner: windows-11-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          path: src
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-packages
+          path: app
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: '!matrix.image'
+        with:
+          node-version: '22.12.0'
+          package-manager-cache: false
+      # npm gets the main package and this platform's. It asks the registry for
+      # the other platforms', as for any user, and goes on without those it
+      # lacks.
+      - name: Install and load
+        shell: bash
+        working-directory: app
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          cp ../src/crates/napi/scripts/smoke.mjs .
+          echo '{"private": true}' > package.json
+          load='npm install --no-audit --no-fund ./decdn-client-[0-9]*.tgz ./decdn-client-'"$PLATFORM"'-*.tgz && node smoke.mjs'
+          if [ -n "$IMAGE" ]; then
+            docker run --rm --volume "$PWD:/app" --workdir /app "$IMAGE" sh -euc "$load"
+          else
+            bash -euc "$load"
+          fi

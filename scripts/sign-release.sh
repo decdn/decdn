@@ -40,9 +40,10 @@
 #                         after the release is published
 #
 # Once the release is published, the script dispatches
-# .github/workflows/publish-crates.yml and publish-pypi.yml on main, which
-# upload the crates to crates.io and the Python package to PyPI through trusted
-# publishing, and prints the commands that find the runs.
+# .github/workflows/publish-crates.yml, publish-pypi.yml and publish-npm.yml on
+# main, which upload the crates to crates.io, the Python package to PyPI and the
+# Node.js package to npm through trusted publishing, and prints the commands that
+# find the runs.
 #
 # Re-running is safe at any point before the release is published: signatures
 # are re-uploaded with --clobber and the tag promotion is idempotent. Once the
@@ -405,9 +406,10 @@ Note the fetch above used the git remote \`origin\`, while this compares against
 the GitHub API for $REPO; if DECDN_REPO points somewhere your origin does not,
 reconcile those first."
 
-# What starts the two uploads by hand, for a release that went out without them.
+# What starts the uploads by hand, for a release that went out without them.
 START_UPLOADS="  gh workflow run publish-crates.yml --repo $REPO --ref main -f tag=$TAG
-  gh workflow run publish-pypi.yml --repo $REPO --ref main -f tag=$TAG"
+  gh workflow run publish-pypi.yml --repo $REPO --ref main -f tag=$TAG
+  gh workflow run publish-npm.yml --repo $REPO --ref main -f tag=$TAG"
 
 IS_DRAFT=$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft) || die \
   "could not read release $TAG from $REPO.
@@ -416,7 +418,7 @@ Check: gh release view $TAG --repo $REPO"
 case "$IS_DRAFT" in
   true) ;;
   false) die "release $TAG is already published, so there is nothing to sign.
-If its crates.io or PyPI upload did not start, start it (repeating one is safe):
+If its crates.io, PyPI or npm upload did not start, start it (repeating one is safe):
 $START_UPLOADS" ;;
   *) die "unexpected isDraft value from gh: '$IS_DRAFT' (expected true or false)" ;;
 esac
@@ -809,14 +811,14 @@ Re-run this script, or publish manually:
 and then start the uploads, which this script did not reach:
 $START_UPLOADS"
 
-# ---- crates.io and PyPI ----------------------------------------------------
+# ---- crates.io, PyPI and npm -----------------------------------------------
 
-# publish-crates.yml and publish-pypi.yml check this release's signatures again.
-# They upload the crates and the Python package through trusted publishing, with
-# no registry token here. They run on `main`, never on the tag: the `release`
-# environment hands out a token only to a run from `main`. Their errors show in
-# the runs, not in this terminal. A failed dispatch only warns: the release is
-# already out.
+# publish-crates.yml, publish-pypi.yml and publish-npm.yml check this release's
+# signatures again. They upload the crates, the Python package and the Node.js
+# package through trusted publishing, with no registry token here. They run on
+# `main`, never on the tag: the `release` environment hands out a token only to a
+# run from `main`. Their errors show in the runs, not in this terminal. A failed
+# dispatch only warns: the release is already out.
 
 # start_upload <workflow> <registry> <what>: dispatch <workflow>, which uploads
 # <what> to <registry>, or add it to UPLOADS_FAILED.
@@ -837,6 +839,7 @@ start_upload() {
 }
 start_upload publish-crates.yml crates.io "the crates are"
 start_upload publish-pypi.yml PyPI "the Python package is"
+start_upload publish-npm.yml npm "the Node.js package is"
 
 # ---- downstream ------------------------------------------------------------
 

@@ -81,6 +81,7 @@ if sys.version_info < (3, 11):  # the floor every guard under .github/scripts se
 # Every workflow, mapped to the jobs allowed a write grant and the scopes each
 # may write. `{}` is a workflow in which no job writes.
 WRITE_JOBS: dict[str, dict[str, set[str]]] = {
+    ".github/workflows/addons.yml": {},
     ".github/workflows/ci.yml": {
         "test": {"code-quality"},
         "solidity-build-test": {"pull-requests"},
@@ -88,6 +89,7 @@ WRITE_JOBS: dict[str, dict[str, set[str]]] = {
     },
     ".github/workflows/codeql.yml": {"analyze": {"security-events"}},
     ".github/workflows/publish-crates.yml": {"publish": {"id-token"}},
+    ".github/workflows/publish-npm.yml": {"publish": {"id-token"}},
     ".github/workflows/publish-pypi.yml": {"publish": {"id-token"}},
     ".github/workflows/release.yml": {
         "draft": {"contents"},

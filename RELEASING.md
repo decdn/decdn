@@ -3,8 +3,8 @@
 Releases are cut locally and signed with a maintainer's own GPG key. CI builds
 the artifacts but signs nothing — there is no signing key in Actions secrets.
 Once a maintainer has signed and published the release, CI uploads the crates
-to crates.io and the Python package to PyPI through trusted publishing, which
-needs no stored credential either.
+to crates.io, the Python package to PyPI and the Node.js package to npm through
+trusted publishing, which needs no stored credential either.
 
 A release is therefore two commands with a CI build between them, and a CI
 publish after:
@@ -14,8 +14,8 @@ cargo release patch --execute              # cut, sign and push the tag
                                            # (the FIRST release is `minor`: 0.0.0 -> 0.1.0)
 # ...wait for the tag-push run to finish...
 scripts/sign-release.sh v0.1.2             # verify, sign, publish, tag images, open the devops bump
-# ...publish-crates.yml then uploads the crates to crates.io, and
-# publish-pypi.yml the Python package to PyPI
+# ...publish-crates.yml then uploads the crates to crates.io, publish-pypi.yml
+# the Python package to PyPI, and publish-npm.yml the Node.js package to npm
 ```
 
 ## One-time setup
@@ -95,9 +95,10 @@ scripts/sign-release.sh v0.1.2             # verify, sign, publish, tag images, 
    [The devops bump](#the-devops-bump)). Over https it needs a git credential
    helper, such as `gh auth setup-git`.
 
-No step needs a crates.io or PyPI token. The repository-level setup for the
-uploads is in [Trusted publishing](#trusted-publishing) for crates.io and in
-[The PyPI project](#the-pypi-project) for PyPI.
+No step needs a crates.io, PyPI or npm token. The repository-level setup for the
+uploads is in [Trusted publishing](#trusted-publishing) for crates.io, in
+[The PyPI project](#the-pypi-project) for PyPI and in
+[The npm packages](#the-npm-packages) for npm.
 
 ## Cutting a version
 
@@ -114,20 +115,22 @@ by [`release.toml`](release.toml):
 `release.toml` sets `publish = false`, so this step uploads nothing: it runs
 before CI has built anything and before a human has verified anything, which is
 the wrong moment to make an irreversible upload. The uploads are the separate,
-later `publish-crates.yml` and `publish-pypi.yml` runs below.
+later `publish-crates.yml`, `publish-pypi.yml` and `publish-npm.yml` runs below.
 
 Cut from `main`, with a clean tree and CI green on the commit you are tagging.
-CI does not build the Python package for macOS, Windows or ARM64, so build it on
-that commit too, and wait for it to pass:
+CI does not build the Python and Node.js packages for macOS, Windows or ARM64, so
+build them on that commit too, and wait for both to pass:
 
 ```bash
 gh workflow run wheels.yml --ref main
+gh workflow run addons.yml --ref main
 gh run list --workflow wheels.yml --branch main --limit 1
+gh run list --workflow addons.yml --branch main --limit 1
 ```
 
-A platform that does not build at the tag keeps the whole version off PyPI. Name
-a pre-release `-alpha.N`, `-beta.N` or `-rc.N`, with the dot: any other, such as
-`-rc1`, goes to crates.io but not to PyPI.
+A platform that does not build at the tag keeps the whole version off PyPI or
+npm. Name a pre-release `-alpha.N`, `-beta.N` or `-rc.N`, with the dot: any
+other, such as `-rc1`, goes to crates.io and npm but not to PyPI.
 
 The workspace reads `0.0.0` until the first release is cut. That is a
 statement, not a placeholder: `0.0.0` is never tagged, and the first cut is
@@ -246,9 +249,10 @@ names that archive; uploads the ten `.asc` files,
 signed digest on GHCR; mirrors those same digests to Docker Hub; for a stable
 release, pushes each Docker Hub overview; checks that every promoted repository
 is pullable without credentials; and flips the release out of draft. It then
-dispatches the crates.io and PyPI uploads on `main`
+dispatches the crates.io, PyPI and npm uploads on `main`
 ([Publishing to crates.io](#publishing-to-cratesio),
-[Publishing to PyPI](#publishing-to-pypi)), prints the commands that find the
+[Publishing to PyPI](#publishing-to-pypi),
+[Publishing to npm](#publishing-to-npm)), prints the commands that find the
 runs, and opens the devops bump PR
 ([The devops bump](#the-devops-bump)).
 
@@ -311,7 +315,7 @@ any release flagged pre-release, skips it.
 Re-running is safe at any point before the release is published — signatures
 are re-uploaded with `--clobber` and the tag promotion is idempotent. Once the
 release is out of draft the script refuses to run again. By then it has started
-the crates.io and PyPI uploads, so a release that must change needs the next
+the crates.io, PyPI and npm uploads, so a release that must change needs the next
 version ([Recovery](#recovery)).
 
 On failure the script keeps its download directory and prints the path, so you
@@ -618,6 +622,90 @@ it and installs another API without an error.
   and `decdn==0.1.0` still installs.
 - Remove the trusted publisher for `decdn/sdk-python`. While it is there, a
   release of that repository can take the name over from this package.
+
+## Publishing to npm
+
+[`.github/workflows/publish-npm.yml`](.github/workflows/publish-npm.yml) uploads
+the Node.js package `@decdn/client`, which is built from `crates/napi`.
+`sign-release.sh` dispatches it on `main` beside the other two, and it trusts a
+release by the same rules: the tag is signed by a key in `KEYS` from `main`, and
+`check-release-signed.sh` passes.
+
+A version is nine npm packages. `@decdn/client` holds the JavaScript, and each of
+eight platform packages, such as `@decdn/client-linux-x64-gnu`, holds the addon
+for one platform. The main package names the eight as optional dependencies at
+its own version, and npm installs the one that fits.
+
+The workflow builds them from the tag's commit, through
+[`addons.yml`](.github/workflows/addons.yml): Linux with glibc, Linux with musl,
+macOS and Windows, each on x86-64 and ARM64. The Linux ones build in PyPA's
+`manylinux_2_28` and `musllinux_1_2` images, so they run on glibc 2.28 and later
+and on musl 1.2 and later. The packages are then installed and loaded on all
+eight platforms, on the oldest Node.js the package supports. `npm_packages.py`
+refuses the upload unless there are exactly the nine, at the tag's version. npm
+serves each with an attestation that names `publish-npm.yml`.
+
+`addons.yml` also runs weekly, and on a PR that touches the package, `decdn-ffi`,
+`Cargo.toml` or `Cargo.lock`.
+
+The platform packages go up first and `@decdn/client` last, so an upload that
+stops halfway leaves nothing anybody installs. A release becomes `latest`. A
+pre-release goes under the `next` dist-tag, which
+`npm install @decdn/client@next` installs. npm refuses to move `latest` to a
+version below the highest one it has, so publish releases in order.
+
+**Re-running is safe for the same tag.** The upload skips each package npm
+already has at that version, without comparing the contents. *Re-run failed jobs*
+works for seven days, while the packages are kept. To start again from scratch:
+
+```bash
+gh workflow run publish-npm.yml --ref main -f tag=v0.4.0
+```
+
+A failure here does not invalidate the release. Leave it and the tag alone.
+The workflow and `npm_packages.py` come from `main`, so fix a fault in those
+there and dispatch again. The source comes from the tag, and so does the script
+that packs it, so a fault there means this version never reaches npm: cut the
+next patch version with the fix.
+
+A version on npm can never be replaced, even once unpublished. To withdraw a bad
+one, deprecate it and cut the next patch version:
+
+```bash
+npm deprecate @decdn/client@0.4.0 "broken on musl, use 0.4.1"
+```
+
+### The npm packages
+
+An owner of the `decdn` organisation on npm does this once, before the first
+upload.
+
+**Create the eight platform packages.** npm takes a trusted publisher only for a
+package that exists, so publish an empty `0.0.0-stage` of each by hand, after
+`npm login`:
+
+```bash
+for platform in darwin-arm64 darwin-x64 linux-arm64-gnu linux-arm64-musl \
+  linux-x64-gnu linux-x64-musl win32-arm64-msvc win32-x64-msvc; do
+  dir=$(mktemp -d)
+  echo '{"name": "@decdn/client-'"$platform"'", "version": "0.0.0-stage"}' \
+    > "$dir/package.json"
+  npm publish "$dir" --access public --tag stage
+done
+```
+
+**Add the trusted publisher** to all nine packages: under the package's
+*Settings*, *Trusted publishing*, add GitHub Actions with organisation `decdn`,
+repository `decdn`, workflow `publish-npm.yml` and environment `release`, and
+allow `npm publish`. The environment is the one
+[crates.io uses](#trusted-publishing). Do this **at most two days before you sign
+the release**: npm drops a publisher that has not published by then. It does not
+check the fields when you save them.
+
+`@decdn/client` already has a publisher, for
+[decdn/sdk-typescript](https://github.com/decdn/sdk-typescript). Leave it: that
+repository publishes the HTTP client, versions below 0.4, under the `http`
+dist-tag. `npm_packages.py` refuses a version below 0.4 for the same reason.
 
 ## Recovery
 

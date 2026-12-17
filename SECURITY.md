@@ -203,6 +203,16 @@ signed. PyPI serves each with an attestation that names the workflow
 commit that workflow ran from, not the tag's. Version 0.1.0 is another package:
 it comes from [decdn/sdk-python](https://github.com/decdn/sdk-python).
 
+### The Node.js package on npm
+
+`@decdn/client` and its platform packages **carry no maintainer signature**, and
+`SHA256SUMS` does not cover them. CI builds them from the signed tag after the
+GitHub Release is signed. npm serves each with a provenance attestation, which
+`npm audit signatures` checks, and which names the workflow `publish-npm.yml` in
+`decdn/decdn`. The commit in the attestation is the `main` commit that workflow
+ran from, not the tag's. Versions before 0.4 are another package: they come from
+[decdn/sdk-typescript](https://github.com/decdn/sdk-typescript).
+
 ### `cargo binstall`
 
 `cargo binstall decdn-cli` (also `decdn-node`)

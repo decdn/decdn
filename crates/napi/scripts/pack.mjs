@@ -1,6 +1,7 @@
 // Lays out the npm packages of @decdn/client from a build of its TypeScript and
 // the addon of each platform.
 
+import { execFileSync } from "node:child_process";
 import {
   cpSync,
   mkdirSync,
@@ -13,6 +14,21 @@ import { fileURLToPath } from "node:url";
 
 export const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const LICENSES = ["LICENSE-APACHE", "LICENSE-MIT"];
+
+/** Run `program` of the development dependencies. */
+export function run(program, args) {
+  execFileSync(join(ROOT, "node_modules/.bin", program), args, {
+    cwd: ROOT,
+    stdio: "inherit",
+    shell: process.platform === "win32",
+  });
+}
+
+/** Build the TypeScript into `dist`, which `pack` reads. */
+export function compile() {
+  rmSync(join(ROOT, "dist"), { recursive: true, force: true });
+  run("tsc", []);
+}
 
 /** The version of the cargo workspace, which is that of every package. */
 export function version() {

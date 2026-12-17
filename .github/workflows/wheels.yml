@@ -25,6 +25,7 @@ on:
       - 'Cargo.lock'
       - '.github/workflows/wheels.yml'
       - '.github/scripts/build-wheel-linux.sh'
+      - '.github/scripts/pypa-image.sh'
       - '.github/scripts/check_wheels.py'
   schedule:
     - cron: '17 4 * * 1'
