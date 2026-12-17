@@ -323,6 +323,65 @@ contract DecdnGovernorDelegationTest is Test {
         assertFalse(gov.hasVoted(proposalId, opA), "partial batch leaked a vote");
     }
 
+    /// @notice One operator's direct vote does not revert the batch: the batch
+    ///         skips that operator, whose own vote stands, and counts the rest.
+    function test_batchCastByDelegate_skipsOperatorThatVotedDirectly() public {
+        (uint256 proposalId, uint256 snapshot) = _activeProposal();
+        vm.prank(opA);
+        gov.delegate(hot);
+        vm.prank(opB);
+        gov.delegate(hot);
+
+        vm.prank(opA);
+        gov.castVote(proposalId, AGAINST);
+
+        address[] memory delegators = new address[](2);
+        delegators[0] = opA;
+        delegators[1] = opB;
+
+        vm.prank(hot);
+        uint256 total = gov.castVotesByDelegate(proposalId, delegators, FOR);
+
+        assertEq(total, gov.getVotes(opB, snapshot), "total counts the skipped operator");
+        (uint256 againstVotes, uint256 forVotes,) = gov.proposalVotes(proposalId);
+        assertEq(forVotes, gov.getVotes(opB, snapshot), "for tally mismatch");
+        assertEq(againstVotes, gov.getVotes(opA, snapshot), "direct vote changed");
+        assertTrue(gov.hasVoted(proposalId, opA));
+        assertTrue(gov.hasVoted(proposalId, opB));
+    }
+
+    function test_batchCastByDelegate_countsARepeatedDelegatorOnce() public {
+        (uint256 proposalId, uint256 snapshot) = _activeProposal();
+        vm.prank(opA);
+        gov.delegate(hot);
+
+        address[] memory delegators = new address[](2);
+        delegators[0] = opA;
+        delegators[1] = opA;
+
+        vm.prank(hot);
+        uint256 total = gov.castVotesByDelegate(proposalId, delegators, FOR);
+
+        assertEq(total, gov.getVotes(opA, snapshot), "repeated delegator counted twice");
+        (, uint256 forVotes,) = gov.proposalVotes(proposalId);
+        assertEq(forVotes, total, "for tally mismatch");
+    }
+
+    /// @notice The delegatee check runs before the skip, so an operator that
+    ///         already voted but never delegated to the caller reverts the batch.
+    function test_batchCastByDelegate_skipStillChecksDelegatee() public {
+        (uint256 proposalId,) = _activeProposal();
+        vm.prank(opB);
+        gov.castVote(proposalId, FOR);
+
+        address[] memory delegators = new address[](1);
+        delegators[0] = opB;
+
+        vm.prank(hot);
+        vm.expectRevert(abi.encodeWithSelector(DecdnGovernor.NotDelegatee.selector, opB, hot));
+        gov.castVotesByDelegate(proposalId, delegators, FOR);
+    }
+
     // -----------------------------------------------------------------
     // EIP-712 signed delegation
     // -----------------------------------------------------------------

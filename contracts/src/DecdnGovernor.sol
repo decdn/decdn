@@ -437,7 +437,10 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
     }
 
     /// @notice Cast the votes of several operators that have all delegated to
-    ///         the caller, in one transaction.
+    ///         the caller, in one transaction. A delegator that already voted
+    ///         is skipped and adds nothing to `totalWeight`, so one direct vote
+    ///         cannot revert the batch. A delegator that has not delegated to
+    ///         the caller reverts the whole batch.
     function castVotesByDelegate(uint256 proposalId, address[] calldata delegators, uint8 support)
         external
         returns (uint256 totalWeight)
@@ -445,6 +448,7 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
         address caller = _msgSender();
         for (uint256 i = 0; i < delegators.length; ++i) {
             _requireDelegatee(delegators[i], caller);
+            if (hasVoted(proposalId, delegators[i])) continue;
             totalWeight += _castVote(proposalId, delegators[i], support, "");
         }
     }
