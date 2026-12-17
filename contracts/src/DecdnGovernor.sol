@@ -16,8 +16,9 @@ import { IOperatorRegistry } from "./interfaces/IOperatorRegistry.sol";
 /// @notice Capacity-weighted on-chain governor (ADR 036). An operator's vote
 ///         weight is the capacity it pays for in the last fully elapsed epoch
 ///         (`OperatorRegistry.declaredMbpsAtEpoch`), bounded by the
-///         `voteCapBps` share cap and scaled by a tenure ramp from
-///         `OperatorRegistry.participatingSince`. Quorum and the proposal
+///         `voteCapBps` share cap. Each unit of it ramps over the time the
+///         operator paid for it in its current run
+///         (`OperatorRegistry.participatingSince`). Quorum and the proposal
 ///         threshold read the network sum of that capacity. Proposals execute
 ///         through a `TimelockController`.
 /// @dev    `VotingEscrow` and `IVotes`/IERC-5805 are intentionally NOT used:
@@ -96,7 +97,6 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
     uint256 internal constant BPS_DENOMINATOR = 10_000;
     /// @dev `TimelockController.PROPOSER_ROLE`.
     bytes32 internal constant PROPOSER_ROLE = keccak256("PROPOSER_ROLE");
-    uint256 internal constant RAMP_SCALE = 1e18;
 
     /// @dev Selector that makes a proposal sensitive on any target.
     bytes4 internal constant SET_FEE_RECIPIENT = bytes4(keccak256("setFeeRecipient(address)"));
@@ -247,11 +247,12 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
         return forVotes != 0 && forVotes * 3 >= (forVotes + againstVotes + abstainVotes) * 2;
     }
 
-    /// @dev ADR 036 § Formula. Returns `min(declaredMbpsAtEpoch(e), voteCapBps
-    ///      × others / (10_000 − voteCapBps)) × age_ramp / 1e18` in bit/s, for
-    ///      `e` the last fully-elapsed epoch and `others` the network capacity
-    ///      sum minus the operator's own. The weight is 0 unless the operator
-    ///      participates in `e`.
+    /// @dev ADR 036 § Formula. `capped` is `min(declaredMbpsAtEpoch(e),
+    ///      voteCapBps × others / (10_000 − voteCapBps))` in bit/s, for `e` the
+    ///      last fully-elapsed epoch and `others` the network capacity sum
+    ///      minus the operator's own. The weight is `capped`, ramped by
+    ///      `_rampedCapacity`. It is 0 unless the operator participates in `e`
+    ///      and still holds that run.
     function _getVotes(
         address account,
         uint256 timepoint,
@@ -264,9 +265,9 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
     {
         uint256 capped = _cappedCapacity(account, timepoint);
         if (capped == 0) return 0;
-        uint256 start = uint256(operatorRegistry.participatingSince(account)) * operatorRegistry.epochLength();
-        uint256 ramp = _ageRampScaled(start, timepoint, ageRampMonthsAt(timepoint.toUint48()));
-        return (capped * ramp) / RAMP_SCALE;
+        uint256 since = operatorRegistry.participatingSince(account);
+        if (since == 0) return 0;
+        return _rampedCapacity(account, capped, since, timepoint);
     }
 
     function _cappedCapacity(address account, uint256 timepoint) internal view returns (uint256) {
@@ -298,16 +299,47 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
         return (cur - 1, true);
     }
 
-    /// @dev Linear ramp from 0 → 1e18 over `rampMonths × SECONDS_PER_MONTH`
-    ///      since `start`, the first second of the operator's current run.
-    ///      Full weight once tenure passes the horizon; 0 without a run.
-    function _ageRampScaled(uint256 start, uint256 timepoint, uint256 rampMonths) internal pure returns (uint256) {
-        if (start == 0) return 0;
-        if (timepoint <= start) return 0;
-        uint256 elapsed = timepoint - start;
-        uint256 horizon = rampMonths * SECONDS_PER_MONTH;
-        if (elapsed >= horizon) return RAMP_SCALE;
-        return (elapsed * RAMP_SCALE) / horizon;
+    /// @dev The time average of `min(declaredMbpsAtEpoch, capped)`, in bit/s,
+    ///      over the ramp window: the `ageRampMonths × SECONDS_PER_MONTH`
+    ///      before `timepoint`. Time before `since`, the first epoch of the
+    ///      operator's run, counts as 0. Constant capacity thus ramps linearly
+    ///      from the start of the run, and added capacity ramps from the epoch
+    ///      the operator first pays for it. Counting at most `capped` in each
+    ///      epoch means one epoch of larger capacity cannot shorten the ramp.
+    ///
+    ///      Reads the registry once per epoch of the window, at most 104 times
+    ///      at `AGE_RAMP_MONTHS_CEILING`. Every epoch read has begun by
+    ///      `timepoint`, so its capacity is final.
+    function _rampedCapacity(address account, uint256 capped, uint256 since, uint256 timepoint)
+        private
+        view
+        returns (uint256)
+    {
+        uint256 epochLength = operatorRegistry.epochLength();
+        uint256 horizon = ageRampMonthsAt(timepoint.toUint48()) * SECONDS_PER_MONTH;
+        uint256 from = since * epochLength;
+        if (timepoint > from + horizon) from = timepoint - horizon;
+        return _paidCapacitySeconds(account, capped, from, timepoint, epochLength) / horizon;
+    }
+
+    /// @dev `min(declaredMbpsAtEpoch, capped)` in bit/s, summed over the
+    ///      seconds in `[from, to)`; 0 when that range is empty. Walks back
+    ///      from `to`, one epoch, or the part of it in the range, per step.
+    function _paidCapacitySeconds(address account, uint256 capped, uint256 from, uint256 to, uint256 epochLength)
+        private
+        view
+        returns (uint256 sum)
+    {
+        while (to > from) {
+            uint256 epoch = (to - 1) / epochLength;
+            // The division rounds down to the epoch, so this is its first second.
+            // slither-disable-next-line divide-before-multiply
+            uint256 begin = epoch * epochLength; // forge-lint: disable-line(divide-before-multiply)
+            if (begin < from) begin = from;
+            uint256 paid = operatorRegistry.declaredMbpsAtEpoch(account, uint64(epoch)) * BITS_PER_MBIT;
+            sum += (paid < capped ? paid : capped) * (to - begin);
+            to = begin;
+        }
     }
 
     // -----------------------------------------------------------------

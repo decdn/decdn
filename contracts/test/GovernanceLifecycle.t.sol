@@ -328,7 +328,8 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
 
     /// @notice `migrate` restarts tenure at the current epoch. The old address
     ///         loses its vote weight, and the new one builds weight from the
-    ///         capacity it declares, ramped from the migration epoch.
+    ///         capacity it carries, ramped from the epoch after the migration, the
+    ///         first one it holds capacity in.
     function test_votes_migrateRestartsTenure() public {
         uint256 newPk = 0xBEEF;
         address moved = vm.addr(newPk);

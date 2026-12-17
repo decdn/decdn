@@ -69,7 +69,7 @@ mod sol_types {
             function isParticipating(address operator, uint64 epoch) external view returns (bool);
 
             /// First epoch of the operator's current run, or `0` while none
-            /// runs. Tenure for the vote ramp starts here.
+            /// runs. The vote ramp starts no earlier than this epoch.
             function participatingSince(address operator) external view returns (uint64);
 
             /// The operator's deposit after the charges due through the

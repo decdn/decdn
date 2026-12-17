@@ -8,7 +8,7 @@ import { SafeCast } from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 /// @notice Holds each operator's paid capacity `d = max(declaredMbps, floor)`
 ///         for `OperatorRegistry`, keyed by the epoch it takes effect, so the
 ///         capacity of any epoch can be read back (`atEpoch`) for the ADR 036
-///         vote-credit clamp.
+///         vote weight.
 /// @dev    `record` and `atEpoch` are `public`, so they compile into this
 ///         library's own bytecode and run in `OperatorRegistry`'s storage
 ///         through a linked DELEGATECALL.

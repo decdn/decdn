@@ -4,11 +4,12 @@ pragma solidity 0.8.28;
 import { Test } from "forge-std/Test.sol";
 import { console2 } from "forge-std/console2.sol";
 import { TimelockController } from "@openzeppelin/contracts/governance/TimelockController.sol";
-
-import { DecdnGovernor } from "../src/DecdnGovernor.sol";
+import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 
 import { OperatorRegistry } from "../src/OperatorRegistry.sol";
 import { Token } from "../src/Token.sol";
+
+import { TestableDecdnGovernor } from "./DecdnGovernor.t.sol";
 
 /// @notice Drives one `OperatorRegistry` through random sequences of
 ///         self-funds, third-party funds, withdrawals, declarations, rejoins,
@@ -392,18 +393,17 @@ contract RegistryCapacityHandler is Test {
 contract OperatorRegistryCapacityInvariantTest is Test {
     uint64 internal constant EPOCH = 7 days;
     uint256 internal constant K = 1e9;
-    /// @dev Mirror `DecdnGovernor`'s internal `BITS_PER_MBIT`,
-    ///      `SECONDS_PER_MONTH` and `RAMP_SCALE`.
+    /// @dev Mirror `DecdnGovernor`'s internal `BITS_PER_MBIT` and
+    ///      `SECONDS_PER_MONTH`.
     uint256 internal constant BITS_PER_MBIT = 1_000_000;
     uint256 internal constant SECONDS_PER_MONTH = 30 days;
-    uint256 internal constant RAMP_SCALE = 1e18;
     uint256 internal constant BPS = 10_000;
     bytes32 internal constant TERMS_HASH = keccak256("decdn operator terms v1");
 
     Token internal token;
     OperatorRegistry internal registry;
     RegistryCapacityHandler internal handler;
-    DecdnGovernor internal governor;
+    TestableDecdnGovernor internal governor;
     address internal admin = address(0xA11CE);
 
     function setUp() public {
@@ -411,7 +411,9 @@ contract OperatorRegistryCapacityInvariantTest is Test {
         token = new Token(admin);
         registry = new OperatorRegistry(token, admin, K, TERMS_HASH);
         address[] memory none = new address[](0);
-        governor = new DecdnGovernor(registry, new TimelockController(0, none, none, address(this)));
+        governor = new TestableDecdnGovernor(registry, new TimelockController(0, none, none, address(this)));
+        // The shortest ramp, so that a campaign runs past its window.
+        governor.pushAgeRampMonthsForTest(1);
 
         uint256[] memory pks = new uint256[](3);
         for (uint256 i = 0; i < pks.length; i++) {
@@ -599,8 +601,9 @@ contract OperatorRegistryCapacityInvariantTest is Test {
 
     /// @notice The governor's weight is exactly the capacity the operator
     ///         paid for in the last elapsed epoch, capped at its share of the
-    ///         others' capacity and scaled by its tenure ramp, and 0 when it
-    ///         did not participate there.
+    ///         others' capacity, with each unit ramped over the time the
+    ///         operator paid for it in its run, and 0 when it did not
+    ///         participate there.
     function invariant_governorWeightExact() public view {
         _assertGhosts();
         uint256 n = handler.lineageCount();
@@ -617,9 +620,10 @@ contract OperatorRegistryCapacityInvariantTest is Test {
     }
 
     /// @dev ADR 036 § Formula, rebuilt from registry reads: for `e` the last
-    ///      elapsed epoch, `min(own, others × capBps / (10_000 − capBps))`
-    ///      in bit/s, times the tenure ramp from the run's first second over
-    ///      `ageRampMonths`; 0 unless `op` participates in `e`.
+    ///      elapsed epoch, `capped = min(own, others × capBps / (10_000 −
+    ///      capBps))` in bit/s, and the weight is `min(capacity, capped)`
+    ///      summed over the seconds of the run in the last `ageRampMonths`,
+    ///      divided by the ramp length; 0 unless `op` participates in `e`.
     function _expectedVotes(address op) internal view returns (uint256) {
         uint64 last = _epoch() - 1;
         if (!registry.isParticipating(op, last)) return 0;
@@ -629,13 +633,23 @@ contract OperatorRegistryCapacityInvariantTest is Test {
         uint256 capBps = governor.voteCapBps();
         uint256 cap = others * capBps / (BPS - capBps);
         uint256 capped = own < cap ? own : cap;
-        uint256 start = uint256(registry.participatingSince(op)) * EPOCH;
-        // forge-lint: disable-next-line(block-timestamp)
-        if (start == 0 || block.timestamp <= start) return 0;
-        uint256 elapsed = block.timestamp - start;
+        return _expectedRamped(op, capped);
+    }
+
+    /// @dev `capped` ramped over the run of `op`, one epoch at a time from its
+    ///      first.
+    function _expectedRamped(address op, uint256 capped) internal view returns (uint256) {
+        uint64 since = registry.participatingSince(op);
+        if (since == 0) return 0;
         uint256 horizon = governor.ageRampMonths() * SECONDS_PER_MONTH;
-        uint256 ramp = elapsed >= horizon ? RAMP_SCALE : elapsed * RAMP_SCALE / horizon;
-        return capped * ramp / RAMP_SCALE;
+        uint256 opens = block.timestamp - horizon;
+        uint256 sum;
+        for (uint64 e = since; e <= _epoch(); e++) {
+            uint256 lo = Math.max(uint256(e) * EPOCH, opens);
+            uint256 hi = Math.min((uint256(e) + 1) * EPOCH, block.timestamp);
+            if (hi > lo) sum += (hi - lo) * Math.min(capped, registry.declaredMbpsAtEpoch(op, e) * BITS_PER_MBIT);
+        }
+        return sum / horizon;
     }
 
     /// @notice Log how far the campaign reached, for `-vv` runs. A short

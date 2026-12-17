@@ -45,8 +45,8 @@ contract TestableDecdnGovernor is DecdnGovernor {
 /// @notice Exercises the ADR 036 `_getVotes` formula in isolation using a mock
 ///         `OperatorRegistry` so the vote-weight math is decoupled from real
 ///         registry state. Tests cover: declared-capacity weight in bit/s, the
-///         per-operator share cap, the tenure ramp from `participatingSince`,
-///         and quorum / threshold derivation from the network capacity sum.
+///         per-operator share cap, the ramp of each unit of capacity over the
+///         time the operator paid for it, and quorum / threshold derivation from the network capacity sum.
 contract DecdnGovernorTest is Test {
     MockOperatorRegistry internal registry;
     TimelockController internal timelock;
@@ -87,9 +87,10 @@ contract DecdnGovernorTest is Test {
     }
 
     // `HALF_RAMP_SINCE` starts a run exactly 90 days before `BASE`, which sits
-    // half way up the 180-day ramp. Capacity is read at the last fully-elapsed
-    // epoch (`tp / EPOCH - 1`): a change in the in-progress epoch (`tp / EPOCH`)
-    // is not counted.
+    // half way up the 180-day ramp. The counted capacity is read at
+    // the last fully-elapsed epoch (`tp / EPOCH - 1`). The ramp also reads the
+    // in-progress epoch (`tp / EPOCH`) up to `tp`, at most at the counted
+    // capacity.
     uint256 internal constant BASE = 720 days;
     uint256 internal immutable tp = BASE + 1;
 
@@ -158,6 +159,60 @@ contract DecdnGovernorTest is Test {
         _seed(operator, 10, 1000);
         // 10 Mbps raw (below cap) * 0.5 = 5 Mbps.
         assertEq(gov.getVotes(operator, tp), 5 * BITS_PER_MBIT);
+    }
+
+    /// @dev `operator` pays for `mbps` in each epoch of `[first, last]`.
+    function _setMbps(uint64 first, uint64 last, uint256 mbps) internal {
+        for (uint64 e = first; e <= last; ++e) {
+            registry.setDeclaredMbpsAtEpoch(operator, e, mbps);
+        }
+    }
+
+    /// @notice Capacity added half a ramp ago counts half; the capacity that
+    ///         filled the whole window counts in full.
+    function test_getVotes_raiseRampsFromItsOwnEpoch() public {
+        vm.warp(BASE + 2);
+        registry.setParticipatingSince(operator, FULL_RAMP_SINCE);
+        _seed(operator, 10, 1000);
+        _setMbps(FULL_RAMP_SINCE, HALF_RAMP_SINCE - 1, 4);
+        // 4 + 6 * 0.5 = 7 Mbps.
+        assertEq(gov.getVotes(operator, tp), 7 * BITS_PER_MBIT);
+    }
+
+    /// @notice A cut leaves the remaining capacity its tenure, and the dropped
+    ///         capacity adds nothing.
+    function test_getVotes_cutKeepsTenure() public {
+        vm.warp(BASE + 2);
+        registry.setParticipatingSince(operator, FULL_RAMP_SINCE);
+        _seed(operator, 4, 1000);
+        _setMbps(FULL_RAMP_SINCE, HALF_RAMP_SINCE - 1, 10);
+        assertEq(gov.getVotes(operator, tp), 4 * BITS_PER_MBIT);
+    }
+
+    /// @notice Capacity that is cut and restored loses only the epochs of the
+    ///         cut.
+    function test_getVotes_restoredCapacityLosesOnlyTheCutEpochs() public {
+        vm.warp(BASE + 2);
+        registry.setParticipatingSince(operator, FULL_RAMP_SINCE);
+        _seed(operator, 10, 1000);
+        _setMbps(HALF_RAMP_SINCE, HALF_RAMP_SINCE + 5, 4);
+        // Six epochs are 42 of the 180 days: 10 - 6 * 42 / 180 = 8.6 Mbps.
+        assertEq(gov.getVotes(operator, tp), 8_600_000);
+    }
+
+    /// @notice One epoch far above the counted capacity does not shorten the
+    ///         ramp, whether the declaration or the share cap sets the count.
+    function test_getVotes_spikeDoesNotShortenTheRamp() public {
+        vm.warp(BASE + 2);
+        registry.setParticipatingSince(operator, HALF_RAMP_SINCE);
+        _seed(operator, 10, 1000);
+        _setMbps(HALF_RAMP_SINCE, HALF_RAMP_SINCE, 1_000_000);
+        assertEq(gov.getVotes(operator, tp), 5 * BITS_PER_MBIT, "spike above the declaration");
+
+        // others = 500 Mbps; the cap is 55_555_555 bit/s.
+        _seed(operator, 500, 1000);
+        uint256 half = uint256(55_555_555) * (90 days + 1) / 180 days;
+        assertEq(gov.getVotes(operator, tp), half, "capacity above the share cap");
     }
 
     /// @notice A run that starts after the snapshot holds no weight at it.
@@ -316,25 +371,22 @@ contract DecdnGovernorTest is Test {
         assertEq(t.getVotes(operator, historicalTp), historicalWeight);
     }
 
-    /// @notice A capacity change landing in the in-progress epoch
-    ///         (`tp / EPOCH`) after a proposal snapshot does not change the
-    ///         weight or quorum read at that snapshot. The read ends at the
-    ///         last fully-elapsed epoch and the registry writes capacity from
-    ///         the next epoch on, so the snapshot read is immutable.
-    function test_getVotes_immuneToCurrentEpochCapacity() public {
+    /// @notice Capacity above the counted capacity in the in-progress epoch
+    ///         (`tp / EPOCH`) changes neither the weight nor the quorum at
+    ///         `tp`. The counted capacity and the total come from the last
+    ///         fully-elapsed epoch, and the ramp counts at most the counted
+    ///         capacity in each epoch. `DecdnGovernorTenureTest` covers less
+    ///         capacity in that epoch, and declarations after the snapshot.
+    function test_getVotes_raiseInTheSnapshotEpochDoesNotCount() public {
         vm.warp(BASE + 2);
         registry.setParticipatingSince(operator, FULL_RAMP_SINCE);
-        uint64 e = _endEpoch();
-        registry.setParticipatingAt(operator, e, true);
-        registry.setRegistered(operator, true);
-        registry.setDeclaredMbpsAtEpoch(operator, e, 100);
-        registry.setTotalMbpsAt(e, 1000);
+        _seed(operator, 100, 1000);
 
         uint256 w0 = gov.getVotes(operator, tp);
         assertEq(w0, 100 * BITS_PER_MBIT); // others 900 → cap exactly 100 Mbps.
         assertEq(gov.quorum(tp), 40 * BITS_PER_MBIT);
 
-        // Capacity declared in the in-progress epoch lands in its bucket.
+        // A raise declared in the epoch before takes effect in this one.
         uint64 currentEpoch = uint64(tp / EPOCH);
         registry.setDeclaredMbpsAtEpoch(operator, currentEpoch, 100_000);
         registry.setTotalMbpsAt(currentEpoch, 1_000_000);

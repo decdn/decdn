@@ -1,5 +1,5 @@
-//! G-BURN-03: an operator's vote weight is the capacity it pays for, scaled
-//! by its tenure, and zero for an account that does not participate
+//! G-BURN-03: an operator's vote weight is the capacity it pays for, ramped
+//! over the time it paid for it, and zero for an account that does not participate
 //! (ADR 042 § What participation gates; ADR 036 § Formula; #3061).
 //!
 //! The deployed `DecdnGovernor` reads the deployed `OperatorRegistry`. Four
@@ -10,8 +10,9 @@
 //!   weight is zero.
 //! - Once an epoch has elapsed, the weight is
 //!   `min(capacity, voteCapBps × others / (10_000 − voteCapBps)) × ramp`,
-//!   with the capacity in bit/s (`declaredMbpsAtEpoch × 1_000_000`) and
-//!   `ramp` the linear tenure ramp since `participatingSince`.
+//!   with the capacity in bit/s (`declaredMbpsAtEpoch × 1_000_000`). The
+//!   capacity is constant here, so `ramp` is linear in the time since
+//!   `participatingSince`.
 //! - Past the tenure ramp the weight equals the share cap.
 //! - An account that never registered has no weight.
 //!
@@ -54,9 +55,6 @@ const VOTE_CAP_BPS: u64 = 1_000;
 
 /// The Governor's tenure ramp unit: 30 days.
 const SECONDS_PER_MONTH: u64 = 30 * 24 * 60 * 60;
-
-/// `1.0` in the Governor's ramp fixed point.
-const RAMP_SCALE: u64 = 1_000_000_000_000_000_000;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn vote_weight_is_capacity_times_tenure_ramp() -> anyhow::Result<()> {
@@ -156,9 +154,10 @@ fn share_cap(capacity: U256) -> U256 {
     others * U256::from(VOTE_CAP_BPS) / U256::from(10_000 - VOTE_CAP_BPS)
 }
 
-/// The weight the Governor's formula gives `account` at `timepoint`:
-/// `min(own, cap) × ramp / 1e18`, with the ramp linear in the time since
-/// the operator's `participatingSince` epoch.
+/// The weight the Governor's formula gives `account` at `timepoint`, for a
+/// capacity that is constant over the run: `min(own, cap) × elapsed /
+/// horizon`, with `elapsed` the time since the operator's
+/// `participatingSince` epoch, at most the horizon.
 async fn expected_weight(
     chain: &ChainFixture,
     governor: &DecdnGovernor::DecdnGovernorInstance<&alloy::providers::DynProvider>,
@@ -170,12 +169,6 @@ async fn expected_weight(
     let capped = own.min(share_cap(capacity));
     let start = U256::from(chain.participating_since(account).await? * EPOCH_LENGTH_SECS);
     let horizon = governor.ageRampMonths().call().await? * U256::from(SECONDS_PER_MONTH);
-    let ramp = if timepoint <= start {
-        U256::ZERO
-    } else if timepoint - start >= horizon {
-        U256::from(RAMP_SCALE)
-    } else {
-        (timepoint - start) * U256::from(RAMP_SCALE) / horizon
-    };
-    Ok(capped * ramp / U256::from(RAMP_SCALE))
+    let elapsed = timepoint.saturating_sub(start).min(horizon);
+    Ok(capped * elapsed / horizon)
 }
