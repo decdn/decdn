@@ -139,7 +139,9 @@ impl AttestationVerifier {
 
     /// Ask the seat set for an early re-read, rate-limited by the seat
     /// snapshot. A node whose own backend holds a hash it cannot attest calls
-    /// this, so a newly seated origin attests its content within a minute.
+    /// this, so a newly seated origin attests its content within a minute once
+    /// the registry snapshot holds its registration. The registry's periodic
+    /// re-read brings in a new registration.
     pub fn request_seat_refresh(&self) {
         self.seated.request_refresh();
     }

@@ -153,7 +153,7 @@ The node reads all chain state by `eth_call`. It reads no event log. After boot,
 | `ContentBlacklist` tag set | `content_blacklist_poll_interval_sec`, at most 5 minutes | `mutationCount`, own `regionHint`, then `getMutations` for new records | `safe` |
 | Payment pools with a live lane | 30 seconds | `getPool` and `getAuthorizations` | Head |
 
-- A peer `NodeId` that the registry view does not hold triggers a registry read before the interval ends. A seat lookup that misses triggers a seat read in the same way. Each trigger runs at most once a minute.
+- A seat lookup that misses triggers a seat read before the interval ends. The trigger runs at most once a minute.
 - A failed refresh keeps the state that the node already holds. The next interval tries again.
 - A payment pool that the node sees for the first time at admission costs one `getPool` read. A read stays valid for 30 seconds. A pool with no live lane is not read again until a request names it.
 - The node learns its own redemptions from the receipts of its own `redeemMany` transactions. It reads `getWatermarks` before each redemption. It reads `getPool` before each redemption to learn whether the pool is closing. It records each sent transaction hash and reads the receipt again after a restart ([ADR 003 § Off-chain voucher state persistence](003-payments.md#off-chain-voucher-state-persistence)).

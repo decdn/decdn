@@ -9,8 +9,8 @@
 //! The cached set is the parallel `active[]` that
 //! `OperatorRegistry.getRegisteredNodes()` computes per entry — the full `isActive`
 //! predicate: registered, with a deposit that covers this epoch's burn. The
-//! registry re-reads it every five minutes, and early when a lookup here misses
-//! (a node that registered since the last read), at most once per minute.
+//! registry re-reads it every five minutes and at each epoch boundary. A lookup
+//! is a plain set read: a `NodeId` is a free key, so a miss costs no chain read.
 //!
 //! # Spec mapping
 //!
@@ -30,7 +30,6 @@
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
-use crate::chain_events::refresh::RefreshTrigger;
 use crate::dht::chain_projection::ChainProjection;
 use crate::dht::participating_set::ParticipatingSet;
 use crate::dht::routing::NodeId;
@@ -43,33 +42,20 @@ const LABEL: &str = "ChainParticipatingSet active set";
 #[derive(Debug)]
 pub struct ChainParticipatingSet {
     proj: ChainProjection<HashSet<NodeId>>,
-    /// Asks the registry for an early re-read when a lookup misses.
-    on_miss: RefreshTrigger,
 }
 
 impl ChainParticipatingSet {
     /// Assemble from the active-set state owned by `operator_registry`.
-    pub(super) const fn from_parts(
-        active: Arc<RwLock<HashSet<NodeId>>>,
-        on_miss: RefreshTrigger,
-    ) -> Self {
+    pub(super) const fn from_parts(active: Arc<RwLock<HashSet<NodeId>>>) -> Self {
         Self {
             proj: ChainProjection::from_parts(active, LABEL),
-            on_miss,
         }
     }
 }
 
 impl ParticipatingSet for ChainParticipatingSet {
     fn is_active(&self, node_id: &NodeId) -> bool {
-        let active = self.proj.read(|s| s.contains(node_id));
-        if !active {
-            // A node registered since the last snapshot reads inactive until
-            // the next one; the request pulls that read forward. An inactive
-            // node asks too, and the registry's rate limit bounds the cost.
-            self.on_miss.request();
-        }
-        active
+        self.proj.read(|s| s.contains(node_id))
     }
 
     fn active_nodes(&self) -> Vec<NodeId> {
