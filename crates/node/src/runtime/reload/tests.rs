@@ -1253,15 +1253,10 @@ async fn load_shed_section_swaps_policy_on_reload() {
     };
     let controller = crate::load_shed::LoadShedController::from_config(&start);
     // Occupy the single slot so ResourcePressure would shed a new miss.
-    let _held = controller
-        .try_admit(
-            crate::load_shed::RequestClass::CacheHit,
-            alloy::primitives::B256::ZERO,
-        )
-        .unwrap();
+    let _held = controller.acquire(alloy::primitives::B256::ZERO);
     assert!(
         controller
-            .try_admit(
+            .check(
                 crate::load_shed::RequestClass::CacheMiss,
                 alloy::primitives::B256::from([1u8; 32])
             )
@@ -1293,7 +1288,7 @@ async fn load_shed_section_swaps_policy_on_reload() {
     // Now always-admit: the previously-shed miss admits.
     assert!(
         controller
-            .try_admit(
+            .check(
                 crate::load_shed::RequestClass::CacheMiss,
                 alloy::primitives::B256::from([2u8; 32])
             )

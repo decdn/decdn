@@ -10,19 +10,20 @@
 
 use std::time::{Duration, Instant};
 
-use super::admission::{Payer, ProofAccepted};
+use super::admission::{Payer, ProofAccepted, ServeHold};
 use super::outcome::ServeStop;
 use super::proof_wait::ChunkProofs;
 use super::serve_waits::{ServeWaits, Wait};
 use super::voucher::StreamAnchor;
 use super::{
-    Arc, BufferedProofReader, ClientHandler, Connection, Hash, LaneDeliveryState, LaneId,
+    Arc, B256, BufferedProofReader, ClientHandler, Connection, Hash, LaneDeliveryState, LaneId,
     MAX_PROOFS_PER_CHUNK, Mutex, RecvStream, SendStream, U256, VoucherRejectReason, VoucherStop,
 };
 
 /// What a stream holds for the checks that run before each send: the request's
 /// namespace for the attestation check, the signer's held cap for the signer
-/// re-check, and the clock of the wall-clock re-checks.
+/// re-check, the clock of the wall-clock re-checks, and the stream's
+/// [`ServeHold`].
 #[derive(Debug)]
 pub(super) struct SendGuards {
     /// The namespace the stream's request names, which the attestation check
@@ -36,19 +37,31 @@ pub(super) struct SendGuards {
     interval: Duration,
     /// The connection's paid mark, set when a proof on this stream commits.
     proof_accepted: ProofAccepted,
+    /// The requesting peer's node id, the load-shed slot's per-client key.
+    client_node_id: B256,
+    /// The stream's load-shed slot and blob pin, or `None` until a proof
+    /// credits the stream.
+    hold: Option<ServeHold>,
 }
 
 impl SendGuards {
     /// The checks state for a free stream: the takedown and attestation
     /// checks alone run before each send, since the stream reads no pool and
-    /// holds no cap.
-    pub(super) fn free(namespace: [u8; 32], proof_accepted: ProofAccepted) -> Self {
+    /// holds no cap. It has its `hold` from admission, because no proof comes.
+    pub(super) fn free(
+        namespace: [u8; 32],
+        proof_accepted: ProofAccepted,
+        client_node_id: B256,
+        hold: ServeHold,
+    ) -> Self {
         Self {
             namespace,
             held_signer_cap: None,
             last_pool_check: Instant::now(),
             interval: Duration::MAX,
             proof_accepted,
+            client_node_id,
+            hold: Some(hold),
         }
     }
 }
@@ -72,6 +85,7 @@ impl ClientHandler {
         lane: &Arc<Mutex<LaneDeliveryState>>,
         namespace: [u8; 32],
         proof_accepted: ProofAccepted,
+        client_node_id: B256,
     ) -> SendGuards {
         SendGuards {
             namespace,
@@ -79,6 +93,8 @@ impl ClientHandler {
             last_pool_check: Instant::now(),
             interval: self.pool_recheck_interval(),
             proof_accepted,
+            client_node_id,
+            hold: None,
         }
     }
 
@@ -174,6 +190,10 @@ impl ClientHandler {
     /// per-frame proof-wait ceiling and the no-progress timeout of
     /// [`super::proof_wait`] end a payer that sends nothing.
     ///
+    /// The first proof that credits the stream takes the stream's
+    /// [`ServeHold`]. Load pressure does not refuse it: the node has taken the
+    /// payer's proof, and admission already ran the load-shed gate.
+    ///
     /// A free stream (`payer` `None`) owes nothing, so it waits for no credit:
     /// it runs the checks before each send and is ready.
     ///
@@ -262,6 +282,9 @@ impl ClientHandler {
                     // to claim buys no idle slot.
                     if credited_bytes > 0 {
                         guards.proof_accepted.mark();
+                        if guards.hold.is_none() {
+                            guards.hold = Some(self.serve_hold(hash, guards.client_node_id));
+                        }
                     }
                     *paid = paid.saturating_add(credited_bytes);
                 }

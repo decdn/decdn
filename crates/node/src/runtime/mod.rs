@@ -1671,7 +1671,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     // Periodic load-shed egress-EWMA sample: folds the last interval's served
     // bytes into the controller's smoothed rate and republishes it as the
     // gauges the `ResourcePressure` policy's egress-budget check reads live
-    // from `try_admit`, and that operators watch via metrics.
+    // from `LoadShedController::check`, and that operators watch via metrics.
     let egress_ewma_stop_tx = {
         let shed = Arc::clone(&ch.shed_controller);
         let warming = Arc::clone(&ch.warming);

@@ -595,8 +595,8 @@ where
             })
             .await
         };
-        // A stream no lane adopted is a loser: the node holds it, and pins its
-        // blob, until it is reset.
+        // A stream no lane adopted is a loser: it holds a stream slot on
+        // the node until it is reset.
         cancel_all(self.opened.take());
         claim
     }

@@ -5,7 +5,9 @@ use bao_tree::ChunkRanges;
 
 use super::admission::{Admitted, DeferredAdmission};
 use super::dispatch::range_out_of_bounds;
+use super::outcome::{ServeEnd, ServeStop};
 use super::serve_encoder::{encoded_ranges, serve_end};
+use super::serve_leg::MissStream;
 
 use crate::metrics::FirstByteClock;
 use crate::node_origin::{PrimeLeg, PullLegTarget};
@@ -36,32 +38,110 @@ fn held_seed_ranges(present: &ChunkRanges, offset: u64, len: u64, total_bytes: u
     }
 }
 
-/// End an owning serve-miss for a hash the engine refuses once its held-range
-/// seeding is done.
-///
-/// `seed_held_outboard` validates the held ranges inside the request. When they
-/// fail, the engine quarantines the hash. A takedown can also land between
-/// dispatch and this point. Either way the serve leg can never deliver the hash
-/// (`covers_locally` refuses it). Spawning the pull would pay upstream or origin
-/// egress for bytes that never go on the wire, so the owner skips it. It fails
-/// the session so attached observers stop and releases every lease, because no
-/// byte was delivered. The response is already sent, so the serve fails
-/// mid-stream.
-fn abort_withdrawn_fill(
-    hash: Hash,
-    serve_session: &decdn_cache::FillSession,
-    leases: Vec<decdn_cache::ObserverLease>,
-) -> anyhow::Error {
-    serve_session.mark_ended(Err(decdn_cache::FillError::new(
-        "the hash is refused: withdrawn or denied during the serve-miss",
-    )));
+/// Release every lease of a serve-miss. A last-out release cancels the pull, if
+/// one still runs, and hands back the session's parked pull-thread handle for
+/// this caller to join: never under the map lock, never by cancelling the token
+/// directly. A release that is not the last returns at once and leaves the pull
+/// filling for the remaining observers. At most one handle comes back per lease:
+/// this stream's own pull, and an attached sibling's pull when this stream is
+/// its last observer. Each thread is joined off the async worker, once its
+/// settlement has persisted the buyer watermark (#852).
+async fn release_leases(leases: Vec<decdn_cache::ObserverLease>) {
+    let mut to_join = Vec::new();
     for lease in leases {
-        let _ = lease.release();
+        if let Some(handle) = lease.release() {
+            to_join.push(handle);
+        }
     }
-    anyhow::anyhow!("serve-miss for {hash}: the hash is refused after seeding; skipped the pull")
+    for handle in to_join {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = handle.join();
+        })
+        .await;
+    }
 }
 
 impl ClientHandler {
+    /// End an owning serve-miss for a hash the engine refuses once its held-range
+    /// seeding is done, as any other in-flight takedown ends
+    /// ([`Self::terminate_for_takedown`]).
+    ///
+    /// `seed_held_outboard` validates the held ranges inside the request. When they
+    /// fail, the engine quarantines the hash. A takedown can also land between
+    /// dispatch and this point. Either way the serve leg can never deliver the hash
+    /// (`covers_locally` refuses it). Spawning the pull would pay upstream or origin
+    /// egress for bytes that never go on the wire, so the owner skips it.
+    async fn end_withdrawn_fill(
+        send: &mut SendStream,
+        recv: &mut RecvStream,
+        hash: Hash,
+        session: &decdn_cache::FillSession,
+        leases: Vec<decdn_cache::ObserverLease>,
+    ) -> ServeEnd {
+        session.mark_ended(Err(decdn_cache::FillError::new(
+            "the hash is refused: withdrawn or denied during the serve-miss",
+        )));
+        Self::terminate_for_takedown(send, recv, hash);
+        release_leases(leases).await;
+        ServeEnd::Stopped {
+            stop: ServeStop::Takedown,
+            bytes: 0,
+        }
+    }
+
+    /// Refuse an owning serve-miss whose pull this node could not start, for the
+    /// local fault `reason`: the stream's credit returns to its lane, and the
+    /// requester reads a `StreamError` before any `ChunkData` and asks another
+    /// node.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::refuse_admission`].
+    async fn refuse_unspawned_fill(
+        &self,
+        send: &mut SendStream,
+        stream: &mut MissStream,
+        hash: Hash,
+        session: &decdn_cache::FillSession,
+        leases: Vec<decdn_cache::ObserverLease>,
+        reason: String,
+    ) -> anyhow::Result<ServeEnd> {
+        tracing::error!(%hash, reason, "serve-miss: cannot start the pull; refusing the stream");
+        session.mark_ended(Err(decdn_cache::FillError::new(reason)));
+        stream.return_credit().await;
+        let end = self
+            .refuse_admission(send, ServeRejectReason::InternalError)
+            .await;
+        release_leases(leases).await;
+        end
+    }
+
+    /// Refuse an owning serve-miss that found no upstream to fill from, after it
+    /// claimed the fill. A stream that attached to the claim in the meantime
+    /// waits for a pull that never starts, so the session ends here and refuses
+    /// it too. No upstream was paid, so the stream's credit returns to its lane.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::refuse_after_answer`].
+    async fn refuse_claimed_fill(
+        &self,
+        send: &mut SendStream,
+        req: &StreamRequest,
+        stream: &mut MissStream,
+        session: &decdn_cache::FillSession,
+        leases: Vec<decdn_cache::ObserverLease>,
+        refusal: MissRefusal,
+    ) -> anyhow::Result<ServeEnd> {
+        session.mark_ended(Err(decdn_cache::FillError::new(
+            "no upstream can fill the claimed range",
+        )));
+        stream.return_credit().await;
+        let end = self.refuse_after_answer(send, req, refusal).await;
+        release_leases(leases).await;
+        end
+    }
+
     /// Serve a cache miss by running the two decoupled serve-miss legs (#856, ADR
     /// 037): the pull leg fills the cache from upstream for only the missing ranges
     /// while the serve leg streams the filling cache to the paying client, pacing the
@@ -73,12 +153,15 @@ impl ClientHandler {
     ///
     /// Before the payer's first proof the node only looks upstream: discovery
     /// and unpaid opens, for the size proof the answer carries. The first proof
-    /// starts admission (`adm`, [`Self::admit_on_first_proof`]), the pin and the
-    /// fill, so an open the payer does not take fills nothing. This path claims
-    /// the fill itself (`CacheEngine::claim_fill`) after admission, so two
-    /// concurrent same-hash misses share ONE upstream pull (the owner drives it;
-    /// the second attaches as an observer). A refusal after the answer rides in a
-    /// `StreamError` before any `ChunkData`. Terminal: consumes `send`/`recv`.
+    /// starts admission (`adm`, [`Self::admit_on_first_proof`]), and the first
+    /// proof that credits the stream takes the pin and the load-shed slot and
+    /// starts the fill ([`Self::acquire_first_credit`]), so an open the payer
+    /// does not pay fills nothing. This path claims the fill itself
+    /// (`CacheEngine::claim_fill`) after that credit, so two concurrent
+    /// same-hash misses share ONE upstream pull (the owner drives it; the second
+    /// attaches as an observer). A refusal after the answer rides in a
+    /// `StreamError` before any `ChunkData`. One that comes before the pull starts
+    /// returns the stream's credit to its lane. Terminal: consumes `send`/`recv`.
     ///
     /// `fault_seen` carries whether the own-origin probe hit a backend fault
     /// for this request (#1129). This path
@@ -126,7 +209,7 @@ impl ClientHandler {
         fault_seen: bool,
         rate_per_mb: u64,
         mut first_byte: FirstByteClock,
-    ) -> anyhow::Result<super::outcome::ServeEnd> {
+    ) -> anyhow::Result<ServeEnd> {
         // The ADR 011 OPEN-TIME deny gates are discharged on the only path
         // that reaches here: `serve_stream` refuses a denylisted hash before the
         // availability check, and admission refuses a blacklisted funder (the
@@ -313,8 +396,7 @@ impl ClientHandler {
 
         // (5a) Admission at the payer's first proof (`super::admission`): the
         // load-shed gate, the funding gates and the deposit gate, priced on the
-        // proven total. An open the payer does not take claims no fill and pulls
-        // nothing; the upstream open the handshake kept ends unpaid with it.
+        // proven total.
         adm.set_total_bytes(total_bytes);
         let mut reader = BufferedProofReader::default();
         if !adm.is_free() {
@@ -323,15 +405,57 @@ impl ClientHandler {
             }
             first_byte.mark_first_proof();
         }
-        let Admitted {
-            payer,
-            guards,
-            shed: _shed,
-            pin: _pin,
-        } = match self.admit_on_first_proof(adm).await {
+        let Admitted { payer, mut guards } = match self.admit_on_first_proof(adm).await {
             Ok(admitted) => admitted,
             Err(reason) => return self.refuse_admission(&mut send, reason).await,
         };
+
+        // (5b) Coverage gate, before the payer's proof is taken: refuse when the
+        // candidates this miss already opened cannot cover the part of the request
+        // this node does not hold. The lane does not move, so the payer's proof is
+        // as good on its next stream as it was on this one. A live fill can cover
+        // what the candidates lack, so with one the gate at (6c) judges what the
+        // claim leaves to pull.
+        let request = self
+            .cache
+            .in_flight_total(hash)
+            .is_none()
+            .then_some((req.byte_offset, req.byte_len));
+        let max_blob_size_bytes = origin.max_blob_size_bytes();
+        if let Some(shortfall) = self
+            .pull_range_uncovered(
+                hash,
+                total_bytes,
+                request,
+                target.as_ref(),
+                max_blob_size_bytes,
+            )
+            .await
+        {
+            let refusal = MissRefusal::new(fault_seen, MissPath::CoverageGate(shortfall));
+            return self.refuse_after_answer(&mut send, req, refusal).await;
+        }
+
+        // (5c) Wait for the first credit, which takes the stream's hold and lets
+        // the fill start ([`Self::acquire_first_credit`]). So an open the payer
+        // does not pay claims no fill and pulls nothing, and the upstream open the
+        // handshake kept ends unpaid with it. `guards` keeps the hold until this
+        // function returns.
+        let mut stream = MissStream::new(conn, reader, payer);
+        if let Some(end) = self
+            .acquire_first_credit(
+                conn,
+                &mut send,
+                &mut recv,
+                &mut stream,
+                &mut guards,
+                hash,
+                rate_per_mb,
+            )
+            .await?
+        {
+            return Ok(end);
+        }
 
         // (6) The two decoupled legs (ADR 037). The SERVE
         // leg runs HERE on the accept task — it MUST be `Send` (the iroh
@@ -402,25 +526,40 @@ impl ClientHandler {
                 .await
             {
                 Ok(opened) => target = Some(opened),
-                Err(refusal) => return self.refuse_after_answer(&mut send, req, refusal).await,
+                Err(refusal) => {
+                    return self
+                        .refuse_claimed_fill(
+                            &mut send,
+                            req,
+                            &mut stream,
+                            &serve_session,
+                            leases,
+                            refusal,
+                        )
+                        .await;
+                }
             }
         }
 
-        // (6c) Coverage gate (#2195): refuse in a `StreamError` the client can fail
-        // over on, instead of a truncated stream, when the ranked candidates cannot
-        // cover the part of the pull range this node does not hold.
+        // (6c) Coverage gate (#2195) over the range this claim pulls: refuse in a
+        // `StreamError` the client can fail over on, instead of a truncated stream,
+        // when the ranked candidates cannot cover the part of it this node does not
+        // hold. It judges the candidates (6b) opened, and a held range that
+        // capacity eviction took while the stream was unpaid.
         if let Some(shortfall) = self
             .pull_range_uncovered(
                 hash,
                 total_bytes,
                 pull_range,
                 target.as_ref(),
-                origin.max_blob_size_bytes(),
+                max_blob_size_bytes,
             )
             .await
         {
             let refusal = MissRefusal::new(fault_seen, MissPath::CoverageGate(shortfall));
-            return self.refuse_after_answer(&mut send, req, refusal).await;
+            return self
+                .refuse_claimed_fill(&mut send, req, &mut stream, &serve_session, leases, refusal)
+                .await;
         }
 
         // Seed the shared per-hash outboard with proof for the held ranges inside
@@ -431,7 +570,14 @@ impl ClientHandler {
         self.seed_held_outboard(hash, &serve_session, req, total_bytes)
             .await;
         if pull_range.is_some() && self.cache.refuses(hash) {
-            return Err(abort_withdrawn_fill(hash, &serve_session, leases));
+            return Ok(Self::end_withdrawn_fill(
+                &mut send,
+                &mut recv,
+                hash,
+                &serve_session,
+                leases,
+            )
+            .await);
         }
         // The serve leg reads the cache the pull leg fills — same engine, same hash.
         let serve_store = decdn_cache::NodeRangedStore::new(self.cache.clone(), hash, total_bytes);
@@ -445,18 +591,21 @@ impl ClientHandler {
         if let Some((pull_offset, pull_len)) = pull_range {
             let Some(target) = target else {
                 // Unreachable: step 6b secures a `target` for every owning claim (Owner
-                // or Mixed remainder). Fail the serve rather than panic (anti-panic
-                // policy) — the response is already sent, so a mid-stream error is the
-                // honest outcome; carry the hash + namespace for production debugging.
-                serve_session.mark_ended(Err(decdn_cache::FillError::new(
-                    "serve-miss owning claim without a pull target",
-                )));
-                for lease in leases {
-                    let _ = lease.release();
-                }
-                return Err(anyhow::anyhow!(
-                    "serve-miss owning claim without a pull target (hash {hash}, namespace {namespace_id})"
-                ));
+                // or Mixed remainder). Refuse the serve rather than panic
+                // (anti-panic policy).
+                let reason = format!(
+                    "serve-miss owning claim without a pull target (namespace {namespace_id})"
+                );
+                return self
+                    .refuse_unspawned_fill(
+                        &mut send,
+                        &mut stream,
+                        hash,
+                        &serve_session,
+                        leases,
+                        reason,
+                    )
+                    .await;
             };
             let deps_lock = origin.deps_arc();
             let engine = self.cache.clone();
@@ -496,18 +645,17 @@ impl ClientHandler {
             match spawned {
                 Ok(handle) => serve_session.set_pull_handle(handle),
                 Err(e) => {
-                    // The OS refused the thread: fail any attached observer fast
-                    // (`mark_ended`), release every lease (no handle parked, so nothing
-                    // to join), and fail the serve.
-                    serve_session.mark_ended(Err(decdn_cache::FillError::new(format!(
-                        "could not spawn serve-miss pull thread: {e}"
-                    ))));
-                    for lease in leases {
-                        let _ = lease.release();
-                    }
-                    return Err(anyhow::anyhow!(
-                        "could not spawn serve-miss pull thread: {e}"
-                    ));
+                    let reason = format!("could not spawn serve-miss pull thread: {e}");
+                    return self
+                        .refuse_unspawned_fill(
+                            &mut send,
+                            &mut stream,
+                            hash,
+                            &serve_session,
+                            leases,
+                            reason,
+                        )
+                        .await;
                 }
             }
         }
@@ -524,38 +672,19 @@ impl ClientHandler {
                 serve_store,
                 Arc::clone(&serve_session),
                 &also_pace,
-                payer.as_ref(),
                 hash,
                 rate_per_mb,
                 req.byte_offset,
                 req.byte_len,
                 total_bytes,
-                reader,
-                guards,
+                stream,
+                &mut guards,
                 first_byte,
             )
             .await;
 
-        // Teardown (LEASE-driven, #1610): release every lease. A last-out release
-        // cancels the pull (if still running) and hands back the session's parked
-        // pull-thread handle for THIS caller to join off-task — never under the map
-        // lock, never by cancelling the token directly. A non-last-out release returns
-        // at once, leaving the pull filling for the remaining observers. At most one
-        // handle comes back per lease (our own pull, plus a coalesced sibling's pull if
-        // we are its last observer); each `SettleOnDrop` persists the buyer watermark
-        // (#852). Join each off the async worker via `spawn_blocking`.
-        let mut to_join = Vec::new();
-        for lease in leases {
-            if let Some(handle) = lease.release() {
-                to_join.push(handle);
-            }
-        }
-        for handle in to_join {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = handle.join();
-            })
-            .await;
-        }
+        // Teardown (LEASE-driven, #1610).
+        release_leases(leases).await;
         serve_result
     }
 
@@ -577,8 +706,9 @@ impl ClientHandler {
     /// chunk groups, so a bounded request pulls exactly its aligned span from
     /// origin. The open answers before admission: once the response is out,
     /// this waits for the payer's first proof and runs `adm`
-    /// ([`Self::admit_on_first_proof`]) before it claims the fill, so an open
-    /// the payer does not take starts no origin pull. Terminal: consumes
+    /// ([`Self::admit_on_first_proof`]), then waits for the stream's first
+    /// credit ([`Self::acquire_first_credit`]) before it claims the fill, so an
+    /// open the payer does not pay starts no origin pull. Terminal: consumes
     /// `send`/`recv`.
     ///
     /// Like the peer twin, this claims the fill itself (`CacheEngine::claim_fill`)
@@ -610,7 +740,7 @@ impl ClientHandler {
         total_bytes: u64,
         rate_per_mb: u64,
         mut first_byte: FirstByteClock,
-    ) -> anyhow::Result<super::outcome::ServeEnd> {
+    ) -> anyhow::Result<ServeEnd> {
         // Mark that the own-origin serve-miss tier fired for this request, before
         // any admission guard below — the tier-selection signal (#1130), not a
         // success signal; an early reject still counts as
@@ -658,8 +788,7 @@ impl ClientHandler {
             .await?;
         first_byte.mark_responded();
 
-        // (4a) Admission at the payer's first proof (`super::admission`), before
-        // the claim, so an open the payer does not take spawns no pull leg. The
+        // (4a) Admission at the payer's first proof (`super::admission`). The
         // admission's deposit gate prices the request's aligned span against
         // the PROBED total, capped at one chunk: the own-origin leg fronts no
         // upstream USDC, but delivery is billed per chunk. A refusal rides in a
@@ -673,15 +802,30 @@ impl ClientHandler {
             // it out.
             first_byte.mark_first_proof();
         }
-        let Admitted {
-            payer,
-            guards,
-            shed: _shed,
-            pin: _pin,
-        } = match self.admit_on_first_proof(adm).await {
+        let Admitted { payer, mut guards } = match self.admit_on_first_proof(adm).await {
             Ok(admitted) => admitted,
             Err(reason) => return self.refuse_admission(&mut send, reason).await,
         };
+
+        // (4b) Wait for the first credit, which takes the stream's hold and lets
+        // the fill start ([`Self::acquire_first_credit`]). So an open the payer
+        // does not pay spawns no pull leg. `guards` keeps the hold until this
+        // function returns.
+        let mut stream = MissStream::new(conn, reader, payer);
+        if let Some(end) = self
+            .acquire_first_credit(
+                conn,
+                &mut send,
+                &mut recv,
+                &mut stream,
+                &mut guards,
+                hash,
+                rate_per_mb,
+            )
+            .await?
+        {
+            return Ok(end);
+        }
 
         // (5) The two decoupled legs (ADR 037). Identical coordination
         // shape to the peer twin: the SERVE leg runs HERE on the accept task (it must
@@ -729,6 +873,9 @@ impl ClientHandler {
         // saving, since the origin is fetched once and the observer streams the cache
         // the owner fills.
         let (serve_session, pull_range, also_pace, leases) = plan_serve(claim, req);
+        if pull_range.is_some() && also_pace.is_empty() {
+            stream.fills_from_own_origin();
+        }
 
         // Seed the shared per-hash outboard with proof for the held ranges inside
         // this serve's range, which no pull admits. OUTSIDE the claim lock;
@@ -736,7 +883,14 @@ impl ClientHandler {
         self.seed_held_outboard(hash, &serve_session, req, total_bytes)
             .await;
         if pull_range.is_some() && self.cache.refuses(hash) {
-            return Err(abort_withdrawn_fill(hash, &serve_session, leases));
+            return Ok(Self::end_withdrawn_fill(
+                &mut send,
+                &mut recv,
+                hash,
+                &serve_session,
+                leases,
+            )
+            .await);
         }
         // The serve leg reads the cache the pull leg fills — same engine, same hash.
         let serve_store = decdn_cache::NodeRangedStore::new(self.cache.clone(), hash, total_bytes);
@@ -803,18 +957,17 @@ impl ClientHandler {
                 // Park the handle so whichever observer leaves LAST joins it (#1664).
                 Ok(handle) => serve_session.set_pull_handle(handle),
                 Err(e) => {
-                    // The OS refused the thread: fail any attached observer fast
-                    // (`mark_ended`), release every lease (nothing parked to join), and
-                    // fail the serve.
-                    serve_session.mark_ended(Err(decdn_cache::FillError::new(format!(
-                        "could not spawn serve-miss local pull thread: {e}"
-                    ))));
-                    for lease in leases {
-                        let _ = lease.release();
-                    }
-                    return Err(anyhow::anyhow!(
-                        "could not spawn serve-miss local pull thread: {e}"
-                    ));
+                    let reason = format!("could not spawn serve-miss local pull thread: {e}");
+                    return self
+                        .refuse_unspawned_fill(
+                            &mut send,
+                            &mut stream,
+                            hash,
+                            &serve_session,
+                            leases,
+                            reason,
+                        )
+                        .await;
                 }
             }
         }
@@ -830,37 +983,21 @@ impl ClientHandler {
                 serve_store,
                 Arc::clone(&serve_session),
                 &also_pace,
-                payer.as_ref(),
                 hash,
                 rate_per_mb,
                 req.byte_offset,
                 req.byte_len,
                 total_bytes,
-                reader,
-                guards,
+                stream,
+                &mut guards,
                 first_byte,
             )
             .await;
 
         self.report_passthrough(hash, total_bytes, &serve_session);
 
-        // Teardown (LEASE-driven, #1610): release every lease. A last-out release
-        // cancels the pull (if still running) and hands back the session's parked
-        // pull-thread handle for THIS caller to join off-task — a non-last-out release
-        // returns at once, leaving the pull filling for the remaining observers. Join
-        // each returned handle off the async worker; never cancel a token directly.
-        let mut to_join = Vec::new();
-        for lease in leases {
-            if let Some(handle) = lease.release() {
-                to_join.push(handle);
-            }
-        }
-        for handle in to_join {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = handle.join();
-            })
-            .await;
-        }
+        // Teardown (LEASE-driven, #1610).
+        release_leases(leases).await;
         serve_result
     }
 

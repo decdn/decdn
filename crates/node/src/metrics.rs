@@ -1584,9 +1584,9 @@ pub struct DecdnMetrics {
     /// the availability gate classed as a miss — the same window as
     /// `serve_first_byte_hit_seconds`, which here also covers the upstream or
     /// origin fill that produces the first frame. A pull-through miss runs
-    /// funding admission, discovery and the upstream handshake before it
-    /// answers. An own-origin miss admits at the payer's first proof, as a hit
-    /// does, and the clock leaves its wait for that proof out. The availability
+    /// discovery and the upstream handshake before it answers. Every miss
+    /// admits at the payer's first proof, as a hit does, and the clock leaves
+    /// its wait for that proof out. The availability
     /// gate sets the class, not the serve loop: a buffered fill serves through
     /// the cache-hit delivery loop and still records here. The window-paced
     /// fill streams its first frame early. A buffered fill completes the whole
@@ -1598,9 +1598,8 @@ pub struct DecdnMetrics {
     /// to first byte, from the decoded request to the tier pick that classes the
     /// serve a hit or a miss. It covers the timestamp and binding checks, the
     /// chain-staleness and deny gates, and the availability audit. It holds no
-    /// funding admission and no chain read: a pull-through miss admits in the
-    /// response phase, and every other serve admits at the payer's first proof,
-    /// in the first-frame phase. The class is unknown until the tier pick, so
+    /// funding admission and no chain read: every serve admits at the payer's
+    /// first proof, in the first-frame phase. The class is unknown until the tier pick, so
     /// this phase has no hit/miss siblings. Records only for a stream that
     /// writes its first frame, so the three phase histograms and the total
     /// share one population.
@@ -3791,8 +3790,7 @@ impl Drop for ConnectionGuard<'_> {
 /// The clock also splits the total into three phases: admission (decoded to
 /// the tier pick that sets the class), response (tier pick to the signed
 /// `StreamResponse` written) and first frame (response written to the first
-/// frame written). Funding admission falls in the response phase on a
-/// pull-through miss and in the first-frame phase on every other serve, at the
+/// frame written). Funding admission falls in the first-frame phase, at the
 /// payer's first proof. Each phase records into its own histogram, and a
 /// `debug` event carries all three.
 ///

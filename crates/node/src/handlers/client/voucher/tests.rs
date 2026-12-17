@@ -238,11 +238,15 @@ fn divergent_voucher_at_equal_amount_is_rejected() {
     )
     .expect_err("a divergent equal-amount voucher must be rejected");
     match err {
-        super::VerifyStop::Reject(reason, _) => assert_eq!(
-            reason,
-            decdn_protocol::client::VoucherRejectReason::BytesRegression,
-            "divergent equal-amount voucher rejects as BytesRegression"
-        ),
+        super::VerifyStop::Reject(reason, bundle) => {
+            assert_eq!(
+                reason,
+                decdn_protocol::client::VoucherRejectReason::BytesRegression,
+                "divergent equal-amount voucher rejects as BytesRegression"
+            );
+            let bundle = bundle.expect("a payer whose ledger trails reseeds from the watermark");
+            assert_eq!(bundle.bytes_delivered, one_mb);
+        }
         super::VerifyStop::Bail(e) => panic!("expected a Reject, got Bail({e})"),
     }
 }

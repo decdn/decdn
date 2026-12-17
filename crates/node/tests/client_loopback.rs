@@ -1191,7 +1191,7 @@ async fn pay_cumulative(
     .map_err(|e| anyhow::anyhow!("sign voucher: {e}"))?;
     write_client_msg(
         send,
-        &ClientMessage::Voucher(claim_all(signed_to_wire_voucher(&voucher)?)),
+        &ClientMessage::Voucher(support::wire_voucher_with_share(&voucher)?),
     )
     .await
 }
@@ -1229,18 +1229,9 @@ async fn open_chain(
     .map_err(|e| anyhow::anyhow!("sign voucher: {e}"))?;
     write_client_msg(
         send,
-        &ClientMessage::Voucher(claim_all(signed_to_wire_voucher(&voucher)?)),
+        &ClientMessage::Voucher(signed_to_wire_voucher(&voucher)?),
     )
     .await
-}
-
-/// `wire` with its stream share set to all the lane has paid and no stream has
-/// claimed (ADR 003 § Credit Window). A raw client that drives one stream at a
-/// time hands that stream every new byte its voucher pays; the node caps the
-/// share at the lane's unclaimed payment.
-const fn claim_all(mut wire: decdn_protocol::client::Voucher) -> decdn_protocol::client::Voucher {
-    wire.stream_bytes = u64::MAX;
-    wire
 }
 
 /// Release the preimage at `index` on [`CHAIN_SEED`]'s chain — the one-message,
@@ -1860,17 +1851,13 @@ async fn a_sibling_that_has_not_paid_draws_none_of_the_lane_payment() -> anyhow:
     Ok(())
 }
 
-/// Proofs delivered on a funded stream are committed near arrival, so they do
-/// not sit buffered until a shortfall reads them against the per-chunk proof
-/// budget (#2877). The payer funds ten intervals, then — while the stream is
-/// funded and frames are still flowing — re-sends sixteen reveals the frontier
-/// already folded. Each folds nothing, so before the fix they buffered unread
-/// and the shortfall after the funded span read eight zero-credit proofs and
-/// ended the stream `ProofBudgetExhausted`. With the pre-frame drain the stale
-/// reveals are consumed as delivery runs, the park after the funded span is
-/// clean, and one more reveal resumes delivery with the budget untouched.
+/// Sibling streams share one chain, so a deeper reveal can reach the node before
+/// the reveals below it. Each overtaken reveal folds nothing and still claims its
+/// own chunk, so ten reveals in the wrong order pay for ten chunks. None of them
+/// is rejected, and none spends the per-chunk proof budget of a later frame
+/// (#2877).
 #[tokio::test(flavor = "multi_thread")]
-async fn buffered_stale_reveals_do_not_spend_a_later_frames_proof_budget() -> anyhow::Result<()> {
+async fn overtaken_reveals_each_pay_their_chunk() -> anyhow::Result<()> {
     const FUNDED_INTERVALS: u8 = 10;
     let payload = vec![0x5Au8; 16 * 1024 * 1024];
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
@@ -1888,43 +1875,31 @@ async fn buffered_stale_reveals_do_not_spend_a_later_frames_proof_budget() -> an
     let ext = binding_ext(&signer, client_node_id)?;
     let (mut send, mut recv) = open_paid_stream(&conn, *hash.as_bytes(), Some(&ext)).await?;
 
-    // Anchor the chain and fund ten intervals with one deep reveal.
+    // The deepest reveal overtakes the nine below it: the lane is paid for ten
+    // chunks at once, and each reveal still claims one for this stream.
     open_chain(&mut send, &signer, chain_root(), RATE_PER_MB, U256::ZERO, 0).await?;
     release(&mut send, FUNDED_INTERVALS).await?;
-
-    // While the stream is funded and the node still owes frames, re-send
-    // reveals the frontier already folded — the shape of a sibling's late
-    // reveal, sixteen times over. Interleave the batches with reads, so the
-    // flow-control window keeps the node mid-delivery (draining before each
-    // frame) rather than parked with the whole backlog unread.
-    for _batch in 0..4u8 {
-        read_exact_chunks(&mut recv, HARNESS_INTERVAL_BYTES).await?;
-        for index in 1..=4u8 {
-            release(&mut send, index).await?;
-        }
+    for index in 1..FUNDED_INTERVALS {
+        release(&mut send, index).await?;
     }
-
-    // The rest of the funded span still arrives, and the node then parks for
-    // the next proof instead of ending the stream on the stale backlog.
     read_exact_chunks(
         &mut recv,
-        u64::from(FUNDED_INTERVALS - 4) * HARNESS_INTERVAL_BYTES,
+        u64::from(FUNDED_INTERVALS) * HARNESS_INTERVAL_BYTES,
     )
     .await?;
     assert_parked_awaiting_voucher(&mut recv).await?;
 
-    // One fresh reveal resumes delivery: the stale reveals were committed near
-    // arrival, not read here against this frame's proof budget.
+    // One fresh reveal resumes delivery.
     release(&mut send, FUNDED_INTERVALS + 1).await?;
     read_exact_chunks(&mut recv, HARNESS_INTERVAL_BYTES).await?;
 
     anyhow::ensure!(
         counter(&metrics, "decdn_serve_stream_proof_budget_exhausted_total")? == 0,
-        "stale reveals on a funded stream must not spend a later frame's proof budget"
+        "an overtaken reveal pays its chunk, so it spends no later frame's budget"
     );
     anyhow::ensure!(
         counter(&metrics, "decdn_serve_stream_voucher_rejected_total")? == 0,
-        "a stale reveal on a funded stream is benign, never a rejection"
+        "an overtaken reveal is an honest race, never a rejection"
     );
 
     conn.close(0u32.into(), b"done");
@@ -2386,15 +2361,17 @@ impl StalledDelivery {
     /// `(bytes_delivered, amount)`, then read and return the node's next message.
     /// Unlike [`Self::pay_and_finish`] this hands the caller an arbitrary
     /// watermark, so a test can inject a malformed or out-of-order voucher and
-    /// assert how the node rejects it. The voucher claims for this stream all
-    /// the lane has paid and no stream has claimed ([`claim_all`]).
+    /// assert how the node rejects it. The voucher's share is this stream's whole
+    /// delivery.
     async fn send_cumulative_voucher(
         &mut self,
         signer: &PrivateKeySigner,
         bytes_delivered: u64,
         amount: U256,
     ) -> anyhow::Result<ClientMessage> {
-        self.send_cumulative_voucher_sharing(signer, bytes_delivered, amount, u64::MAX)
+        // One closing voucher pays this whole stream.
+        let share = self.wire_bytes;
+        self.send_cumulative_voucher_sharing(signer, bytes_delivered, amount, share)
             .await
     }
 
@@ -10935,12 +10912,7 @@ async fn cache_miss_refused_under_concurrency_pressure() -> anyhow::Result<()> {
             per_client_serve_cap: 0,
         },
     );
-    let held = shed
-        .try_admit(
-            decdn_node::load_shed::RequestClass::CacheHit,
-            B256::repeat_byte(0xAA),
-        )
-        .map_err(|reason| anyhow::anyhow!("pre-occupy the sole concurrency slot: {reason:?}"))?;
+    let held = shed.acquire(B256::repeat_byte(0xAA));
 
     let server_sk = fresh_key();
     let server_id = server_sk.public();
@@ -11135,7 +11107,7 @@ async fn send_signed_voucher(
     .map_err(|e| anyhow::anyhow!("sign voucher: {e}"))?;
     write_client_msg(
         send,
-        &ClientMessage::Voucher(claim_all(signed_to_wire_voucher(&voucher)?)),
+        &ClientMessage::Voucher(support::wire_voucher_with_share(&voucher)?),
     )
     .await
 }
@@ -11602,10 +11574,10 @@ async fn an_unreadable_request_is_reset_and_counted() -> anyhow::Result<()> {
 
 /// A watermark-regressing proof after an accepted voucher — same signed amount as
 /// the accepted watermark but MORE bytes claimed, the single-signer divergence of
-/// #1699 rule 4 — is rejected `BytesRegression`. It carries no wallet-less-resume
-/// bundle: a divergent voucher from the pinned signer is that signer
-/// misbehaving, not a stale local watermark a resync could repair, so the node
-/// hands back nothing to re-sign from. The accepted watermark is unmoved.
+/// #1699 rule 4 — is rejected `BytesRegression` with the accepted watermark. A
+/// payer whose ledger trails the node's signs such a voucher for its next blob at
+/// the same price, and it can only reseed from the bundle. The accepted
+/// watermark is unmoved.
 #[tokio::test(flavor = "multi_thread")]
 async fn regressing_voucher_after_an_accepted_voucher_is_rejected() -> anyhow::Result<()> {
     let mut fx = drive_to_second_interval_awaiting_voucher().await?;
@@ -11620,14 +11592,25 @@ async fn regressing_voucher_after_an_accepted_voucher_is_rejected() -> anyhow::R
         accepted_amount,
     )
     .await?;
-    let (reason, has_bundle) = read_voucher_reject(&mut fx.recv).await?;
+    let bundle = loop {
+        let msg = tokio::time::timeout(Duration::from_secs(10), read_client_msg(&mut fx.recv))
+            .await
+            .map_err(|_| anyhow::anyhow!("node never answered with a rejection"))??;
+        match msg {
+            ClientMessage::ChunkData(_) => {}
+            ClientMessage::StreamError(StreamError::VoucherRejected {
+                reason: VoucherRejectReason::BytesRegression,
+                bundle: Some(bundle),
+            }) => break bundle,
+            other => anyhow::bail!("expected BytesRegression with the watermark, got {other:?}"),
+        }
+    };
     anyhow::ensure!(
-        reason == VoucherRejectReason::BytesRegression,
-        "expected BytesRegression, got {reason:?}"
-    );
-    anyhow::ensure!(
-        !has_bundle,
-        "a divergent equal-amount voucher is a single-signer fault, not a resyncable watermark: no bundle"
+        U256::from(bundle.amount) == accepted_amount
+            && bundle.bytes_delivered == HARNESS_INTERVAL_BYTES,
+        "the bundle must report the accepted watermark, got ({}, {})",
+        bundle.amount,
+        bundle.bytes_delivered
     );
 
     let persisted = fx.store.load_all()?;
@@ -13390,6 +13373,8 @@ enum StopThenSignal {
     /// rejection the node answers a spent pool with, whose reset otherwise masks
     /// the reason as an opaque write failure.
     Reject(VoucherRejectReason),
+    /// A `StreamError::Declined`: the node gives the stream up after it sent bytes.
+    Decline,
 }
 
 /// A raw `cdn/client/v1` upstream that signs a valid `StreamResponse`, STOPS the
@@ -13470,6 +13455,13 @@ async fn serve_stop_send_then_signal(
                     reason,
                     bundle: None,
                 }),
+            )
+            .await?;
+        }
+        StopThenSignal::Decline => {
+            write_client_msg(
+                &mut send,
+                &ClientMessage::StreamError(StreamError::Declined),
             )
             .await?;
         }
@@ -13640,6 +13632,22 @@ async fn client_reads_past_in_flight_frames_to_a_typed_rejection() -> anyhow::Re
     anyhow::ensure!(
         err.downcast_ref::<UpstreamVoucherRejected>().is_some(),
         "the fetch must surface the typed UpstreamVoucherRejected, got: {err:#}"
+    );
+    Ok(())
+}
+
+/// A refusal behind frames the buyer passed over is not a refusal before
+/// delivery: the node took the stream's proof and sent bytes for it, so the
+/// proof must stay committed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_behind_skipped_frames_is_not_before_delivery() -> anyhow::Result<()> {
+    let err = fetch_with_frames_in_flight(StopThenSignal::Decline).await?;
+    let refused = err
+        .downcast_ref::<decdn_client::UpstreamRefused>()
+        .ok_or_else(|| anyhow::anyhow!("the refusal must surface typed, got: {err:#}"))?;
+    anyhow::ensure!(
+        !refused.before_delivery(),
+        "bytes arrived ahead of the refusal"
     );
     Ok(())
 }
@@ -14500,7 +14508,7 @@ async fn an_unbound_open_answers_and_its_admission_refuses_it() -> anyhow::Resul
 }
 
 /// An open that waits for its first proof holds no pin: capacity eviction can
-/// take its blob. The first voucher admits the stream and pins the blob for
+/// take its blob. The first voucher that credits the stream pins the blob for
 /// the rest of the stream. A takedown still evicts the pinned blob.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_first_voucher_pins_the_blob() -> anyhow::Result<()> {
@@ -14526,9 +14534,9 @@ async fn the_first_voucher_pins_the_blob() -> anyhow::Result<()> {
         "an open waiting for its first proof holds no pin"
     );
 
-    // The first voucher admits the stream and pins its blob.
+    // This voucher credits the stream, which pins its blob.
     admit_with_first_frames(&mut open.send, &mut open.recv, &signer).await?;
-    anyhow::ensure!(cache.is_in_use(hash), "admission pins the blob");
+    anyhow::ensure!(cache.is_in_use(hash), "the first credit pins the blob");
     anyhow::ensure!(
         cache.release_for_eviction(hash).await? == 0 && cache.has(hash).await?,
         "capacity eviction refuses a pinned blob"
@@ -15247,4 +15255,699 @@ async fn unpaid_opens_take_no_shed_slot() -> anyhow::Result<()> {
     conn.close(0u32.into(), b"done");
     shutdown([server_task], [&client_ep, &server_ep]).await?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// What a stream holds before a proof credits it (#3208)
+// ---------------------------------------------------------------------------
+
+/// A [`ReadCountingPoolView`] whose status read of any pool but [`pool_id`]
+/// never returns: the admit read of an unseen pool, parked in the chain-read
+/// queue.
+#[derive(Debug)]
+struct ParksUnseenPoolsView {
+    known: ReadCountingPoolView,
+    parked: std::sync::atomic::AtomicUsize,
+}
+
+/// One status read parked on an unseen pool, until it is dropped.
+struct ParkedRead<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> ParkedRead<'a> {
+    fn new(parked: &'a std::sync::atomic::AtomicUsize) -> Self {
+        parked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(parked)
+    }
+}
+
+impl Drop for ParkedRead<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl ParksUnseenPoolsView {
+    /// The status reads parked on an unseen pool now.
+    fn parked(&self) -> usize {
+        self.parked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl decdn_node::pool_view::PoolView for ParksUnseenPoolsView {
+    async fn status(&self, pool: B256) -> Option<decdn_node::pool_view::PoolStatus> {
+        if pool != pool_id() {
+            let _parked = ParkedRead::new(&self.parked);
+            std::future::pending::<()>().await;
+        }
+        self.known.status(pool).await
+    }
+
+    async fn signer_authorization(
+        &self,
+        pool: B256,
+        signer: Address,
+    ) -> Option<decdn_incentive::payment_pool::SignerAuthorization> {
+        self.known.signer_authorization(pool, signer).await
+    }
+}
+
+/// A served node whose load-shed gate reads pressure from `high` streams in
+/// flight, and one warm client connection to it with a bound signer.
+struct HoldFixture {
+    cache: CacheEngine,
+    shed: Arc<decdn_node::load_shed::LoadShedController>,
+    metrics: Arc<Metrics>,
+    free_peers: decdn_node::handlers::client::FreePeers,
+    target: EndpointAddr,
+    warm: WarmConnection,
+    ext: StreamRequestExt,
+    signer: Arc<PrivateKeySigner>,
+    deposit: U256,
+    client_ep: Endpoint,
+    server_ep: Endpoint,
+    server_task: tokio::task::JoinHandle<()>,
+}
+
+impl HoldFixture {
+    async fn new(
+        cache: CacheEngine,
+        view: Option<Arc<dyn decdn_node::pool_view::PoolView>>,
+        high: u32,
+    ) -> anyhow::Result<Self> {
+        let (store, signer, deposit) = seeded_store()?;
+        let shed = decdn_node::load_shed::LoadShedController::from_config(
+            &decdn_common::config::ResolvedLoadShed {
+                policy: decdn_common::config::LoadShedPolicyKind::ResourcePressure,
+                egress_budget_mbps: 0,
+                max_concurrent_serves_high: high,
+                max_concurrent_serves_low: high.saturating_sub(1),
+                per_client_serve_cap: 0,
+            },
+        );
+        let server_sk = fresh_key();
+        let server_id = server_sk.public();
+        let server_eth = operator_signer();
+        let metrics = Arc::new(Metrics::new());
+        let shed_dep = Arc::clone(&shed);
+        let free_peers = decdn_node::handlers::client::FreePeers::default();
+        let handler = build_handler_limited_configured(
+            server_id,
+            &server_eth,
+            &metrics,
+            permissive_limiter(&metrics),
+            cache.clone(),
+            store,
+            RATE_PER_MB,
+            16,
+            |deps| {
+                deps.shed = shed_dep;
+                deps.free_peers = Arc::clone(&free_peers);
+                if let Some(view) = view {
+                    support::set_pool_view(deps, view);
+                }
+            },
+        )?;
+        let (server_ep, server_addr) =
+            local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
+        let server_task = spawn_server(server_ep.clone(), handler);
+        let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
+        let client_sk = fresh_key();
+        let client_node_id = B256::from(*client_sk.public().as_bytes());
+        let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
+        let warm =
+            WarmConnection::connect(&client_ep, target.clone(), Duration::from_secs(20), None)
+                .await?;
+        let ext = binding_ext(&signer, client_node_id)?;
+        Ok(Self {
+            cache,
+            shed,
+            metrics,
+            free_peers,
+            target,
+            warm,
+            ext,
+            signer,
+            deposit,
+            client_ep,
+            server_ep,
+            server_task,
+        })
+    }
+
+    /// Open `hash` and send its epoch's root voucher, which passes admission
+    /// and credits nothing, then wait until the node has taken it.
+    async fn open_uncredited(
+        &self,
+        hash: decdn_cache::Hash,
+    ) -> anyhow::Result<(SendStream, RecvStream)> {
+        let vouchers = counter(&self.metrics, "decdn_vouchers_received_total")?;
+        let (mut send, recv, resp, _) = open_and_read_answer(
+            self.warm.connection(),
+            &whole_blob_request(*hash.as_bytes()),
+            Some(&self.ext),
+        )
+        .await?;
+        anyhow::ensure!(resp.body.ok, "the open answers before admission");
+        open_chain(
+            &mut send,
+            &self.signer,
+            chain_root(),
+            RATE_PER_MB,
+            U256::ZERO,
+            0,
+        )
+        .await?;
+        anyhow::ensure!(
+            eventually(Duration::from_secs(5), || {
+                counter(&self.metrics, "decdn_vouchers_received_total")
+                    .is_ok_and(|n| n == vouchers + 1)
+            })
+            .await,
+            "the node takes the root voucher"
+        );
+        Ok((send, recv))
+    }
+
+    /// Fetch `hash` with the client, paying out of `ledger`, inside 8 s. That
+    /// sits below the node's 10 s proof wait, so a pull that only an expired
+    /// proof wait would free fails here.
+    async fn fetch(
+        &self,
+        ledger: &Arc<PoolLedger>,
+        hash: decdn_cache::Hash,
+    ) -> anyhow::Result<bytes::Bytes> {
+        stream_fetch_shared(
+            &self.client_ep,
+            self.target.clone(),
+            &pool_context(&self.client_ep, Arc::clone(&self.signer), self.deposit),
+            ledger,
+            &stream_domain(),
+            *hash.as_bytes(),
+            0,
+            now_us(),
+            PullDeadlines::whole_transfer(Duration::from_secs(8)),
+            0,
+            0,
+        )
+        .await
+    }
+
+    /// Assert that no stream holds a slot, `hash` is not pinned, and no fill of
+    /// it runs.
+    fn ensure_nothing_held(&self, hash: decdn_cache::Hash, when: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.shed.node_in_flight() == 0,
+            "{when}: {} load-shed slots held",
+            self.shed.node_in_flight()
+        );
+        anyhow::ensure!(!self.cache.is_in_use(hash), "{when}: the blob is pinned");
+        anyhow::ensure!(
+            self.cache.in_flight_total(hash).is_none(),
+            "{when}: a fill runs"
+        );
+        Ok(())
+    }
+
+    /// Wait until [`Self::ensure_nothing_held`] passes: a stream's hold ends
+    /// just after the last message the client reads.
+    async fn await_nothing_held(&self, hash: decdn_cache::Hash, when: &str) -> anyhow::Result<()> {
+        eventually(Duration::from_secs(5), || {
+            self.ensure_nothing_held(hash, when).is_ok()
+        })
+        .await;
+        self.ensure_nothing_held(hash, when)
+    }
+
+    async fn shutdown(self) -> anyhow::Result<()> {
+        self.warm.connection().close(0u32.into(), b"done");
+        shutdown([self.server_task], [&self.client_ep, &self.server_ep]).await?;
+        Ok(())
+    }
+}
+
+/// Read a delivery out to its `StreamEnd` and return its wire bytes.
+async fn read_to_stream_end(recv: &mut RecvStream) -> anyhow::Result<u64> {
+    let mut got: u64 = 0;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), read_client_msg(recv)).await?? {
+            ClientMessage::ChunkData(chunk) => {
+                got = got.saturating_add(chunk.bytes().len() as u64);
+            }
+            ClientMessage::StreamEnd => return Ok(got),
+            other => anyhow::bail!("expected the delivery, got {other:?}"),
+        }
+    }
+}
+
+/// Junk proofs that name unseen pools park their streams in the admit read.
+/// Those streams hold no slot, no pin and no fill, so an honest own-origin
+/// serve is not shed while they wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn junk_proofs_parked_on_unseen_pools_shed_no_honest_miss() -> anyhow::Result<()> {
+    const JUNK: usize = 4;
+    let payload = vec![0x31u8; 64 * 1024];
+    let (cache, hash, cache_metrics, _origin_tmp, _cache_tmp) =
+        empty_cache_with_fs_origin(&payload).await?;
+    let view = Arc::new(ParksUnseenPoolsView {
+        known: ReadCountingPoolView::new(operator_addr()),
+        parked: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let fx = HoldFixture::new(cache, Some(Arc::clone(&view) as _), 1).await?;
+
+    let mut junk = Vec::new();
+    for i in 0..JUNK {
+        let mut req = whole_blob_request(*hash.as_bytes());
+        req.pool_id = [0xE0 + u8::try_from(i)?; 32];
+        anyhow::ensure!(
+            req.pool_id != pool_id().0,
+            "a junk proof names an unseen pool"
+        );
+        let (mut send, recv, resp, _) =
+            open_and_read_answer(fx.warm.connection(), &req, Some(&fx.ext)).await?;
+        anyhow::ensure!(resp.body.ok, "the open answers before admission");
+        pay_cumulative(&mut send, &fx.signer, ADMIT_PAY_BYTES).await?;
+        junk.push((send, recv));
+    }
+    anyhow::ensure!(
+        eventually(Duration::from_secs(5), || view.parked() == JUNK).await,
+        "every junk stream parks in its admit read, got {}",
+        view.parked()
+    );
+    fx.ensure_nothing_held(hash, "streams parked in the admit read")?;
+    anyhow::ensure!(
+        cache_metrics.pull_through_bytes.get() == 0,
+        "a junk proof costs no origin egress"
+    );
+
+    let ctx = pool_context(&fx.client_ep, Arc::clone(&fx.signer), fx.deposit);
+    let got = stream_fetch_on(
+        &fx.warm,
+        &ctx,
+        &stream_domain(),
+        *hash.as_bytes(),
+        0,
+        now_us(),
+        Duration::from_secs(10),
+    )
+    .await?;
+    anyhow::ensure!(got.as_ref() == payload.as_slice(), "the honest miss serves");
+    anyhow::ensure!(
+        counter(
+            &fx.metrics,
+            "decdn_serve_stream_rejected_load_shed_miss_total"
+        )? == 0,
+        "no stream is shed"
+    );
+    anyhow::ensure!(view.parked() == JUNK, "the junk streams are still parked");
+    drop(junk);
+    fx.shutdown().await
+}
+
+/// A proof that credits nothing (an epoch's root voucher) passes admission on a
+/// miss and takes no slot, no pin and no fill. The reveal that credits the
+/// stream takes them, and they end with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uncredited_miss_holds_nothing_until_its_reveal() -> anyhow::Result<()> {
+    let payload = vec![0x32u8; 3 * 1024 * 1024];
+    let (cache, hash, cache_metrics, _origin_tmp, _cache_tmp) =
+        empty_cache_with_fs_origin(&payload).await?;
+    let fx = HoldFixture::new(cache, None, 100).await?;
+
+    let (mut send, mut recv) = fx.open_uncredited(hash).await?;
+    fx.ensure_nothing_held(hash, "after a proof that credits nothing")?;
+    anyhow::ensure!(
+        cache_metrics.pull_through_bytes.get() == 0,
+        "an uncredited stream costs no origin egress"
+    );
+
+    release(&mut send, 1).await?;
+    read_exact_chunks(&mut recv, HARNESS_INTERVAL_BYTES).await?;
+    anyhow::ensure!(
+        fx.shed.node_in_flight() == 1 && fx.cache.is_in_use(hash),
+        "the credited stream holds its slot and its pin"
+    );
+    // Four wire chunks cover the three content chunks and their proof nodes.
+    for index in 2..=4 {
+        release(&mut send, index).await?;
+    }
+    let rest = read_to_stream_end(&mut recv).await?;
+    anyhow::ensure!(
+        HARNESS_INTERVAL_BYTES + rest == support::bao_wire_len_whole(payload.len() as u64),
+        "the whole blob is delivered"
+    );
+    let _ = send.finish();
+    anyhow::ensure!(
+        eventually(Duration::from_secs(5), || fx.shed.node_in_flight() == 0).await,
+        "the slot ends with the stream"
+    );
+    fx.shutdown().await
+}
+
+/// The hit twin of [`an_uncredited_miss_holds_nothing_until_its_reveal`].
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uncredited_hit_holds_nothing_until_its_reveal() -> anyhow::Result<()> {
+    let payload = vec![0x33u8; 2 * 1024 * 1024];
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    let fx = HoldFixture::new(cache, None, 100).await?;
+
+    let (mut send, mut recv) = fx.open_uncredited(hash).await?;
+    fx.ensure_nothing_held(hash, "after a proof that credits nothing")?;
+
+    release(&mut send, 1).await?;
+    read_exact_chunks(&mut recv, HARNESS_INTERVAL_BYTES).await?;
+    anyhow::ensure!(
+        fx.shed.node_in_flight() == 1 && fx.cache.is_in_use(hash),
+        "the credited stream holds its slot and its pin"
+    );
+    fx.shutdown().await
+}
+
+/// A reveal that finds no unclaimed chunk is rejected with the watermark on a
+/// stream that already has credit too: an honest payer's reveal always finds its
+/// own chunk, so this payer's ledger trails the node's and no further proof is
+/// coming.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spent_reveal_on_a_credited_stream_draws_the_watermark() -> anyhow::Result<()> {
+    let payload = vec![0x3Du8; 3 * 1024 * 1024];
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    let fx = HoldFixture::new(cache, None, 100).await?;
+
+    let (mut send, mut recv) = fx.open_uncredited(hash).await?;
+    release(&mut send, 1).await?;
+    read_exact_chunks(&mut recv, HARNESS_INTERVAL_BYTES).await?;
+    release(&mut send, 1).await?;
+    match tokio::time::timeout(Duration::from_secs(8), read_client_msg(&mut recv)).await?? {
+        ClientMessage::StreamError(StreamError::VoucherRejected {
+            reason: VoucherRejectReason::AmountRegression,
+            bundle: Some(_),
+        }) => {}
+        other => anyhow::bail!("expected the watermark, got {other:?}"),
+    }
+    fx.shutdown().await
+}
+
+/// A closing voucher can advance the lane and still not pay its whole stream:
+/// its payer rewound a voucher the node kept the credit of, so part of its bytes
+/// are already claimed. The node rejects it with the watermark rather than take
+/// it and wait for a proof the payer does not owe.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_advancing_voucher_that_cannot_pay_its_share_draws_the_watermark() -> anyhow::Result<()>
+{
+    let (small, large) = (60 * 1024u64, 150 * 1024u64);
+    let wire = support::bao_wire_len_whole(large);
+    let payload = vec![0x3Eu8; usize::try_from(large)?];
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    let fx = HoldFixture::new(cache, None, 100).await?;
+    let closing = |send: SendStream, bytes: u64| {
+        let signer = Arc::clone(&fx.signer);
+        async move {
+            let mut send = send;
+            let voucher = Voucher {
+                pool_id: pool_id(),
+                signer: signer.address(),
+                provider: operator_addr(),
+                amount: min_payment(bytes, RATE_PER_MB),
+                bytes_delivered: U256::from(bytes),
+                chain_root: B256::ZERO,
+                chunk_price: U256::ZERO,
+            }
+            .sign(signer.as_ref(), &payment_domain())?;
+            let mut wire_voucher = signed_to_wire_voucher(&voucher)?;
+            wire_voucher.stream_bytes = bytes;
+            write_client_msg(&mut send, &ClientMessage::Voucher(wire_voucher)).await?;
+            anyhow::Ok(send)
+        }
+    };
+
+    // The first stream keeps the credit it claims.
+    let (send, mut recv, _, _) = open_and_read_answer(
+        fx.warm.connection(),
+        &whole_blob_request(*hash.as_bytes()),
+        Some(&fx.ext),
+    )
+    .await?;
+    let _first = closing(send, small).await?;
+    read_client_msg(&mut recv).await?;
+
+    let (send, mut recv, _, _) = open_and_read_answer(
+        fx.warm.connection(),
+        &whole_blob_request(*hash.as_bytes()),
+        Some(&fx.ext),
+    )
+    .await?;
+    let _second = closing(send, wire).await?;
+    match tokio::time::timeout(Duration::from_secs(8), read_client_msg(&mut recv)).await?? {
+        ClientMessage::StreamError(StreamError::VoucherRejected {
+            reason: VoucherRejectReason::AmountRegression,
+            bundle: Some(bundle),
+        }) => anyhow::ensure!(
+            bundle.bytes_delivered == small,
+            "the bundle reports the lane before the rejected voucher, got {}",
+            bundle.bytes_delivered
+        ),
+        other => anyhow::bail!("expected the watermark, got {other:?}"),
+    }
+    fx.shutdown().await
+}
+
+/// A free stream pays nothing, so it takes its slot and its pin at admission
+/// and keeps them until it ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_free_stream_holds_its_slot_and_pin() -> anyhow::Result<()> {
+    // More than the client's stream receive window, so the delivery stays open
+    // until the client reads.
+    let payload = vec![0x3Bu8; 12 * 1024 * 1024];
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    let fx = HoldFixture::new(cache, None, 100).await?;
+    fx.free_peers
+        .store(Arc::new(std::collections::HashSet::from([fx
+            .client_ep
+            .id()])));
+
+    let (_send, mut recv, resp, _) = open_and_read_answer(
+        fx.warm.connection(),
+        &whole_blob_request(*hash.as_bytes()),
+        None,
+    )
+    .await?;
+    anyhow::ensure!(
+        resp.body.ok && resp.body.rate_per_mb == 0,
+        "a free peer gets a zero quote"
+    );
+    anyhow::ensure!(
+        eventually(Duration::from_secs(5), || {
+            fx.shed.node_in_flight() == 1 && fx.cache.is_in_use(hash)
+        })
+        .await,
+        "a free stream holds its slot and its pin while it runs"
+    );
+    let got = read_to_stream_end(&mut recv).await?;
+    anyhow::ensure!(
+        got == support::bao_wire_len_whole(payload.len() as u64),
+        "the whole blob is delivered"
+    );
+    fx.await_nothing_held(hash, "after the free stream").await?;
+    fx.shutdown().await
+}
+
+/// A proof that credits nothing refreshes no eviction recency. The proof that
+/// pays for a byte does.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_credited_stream_refreshes_recency() -> anyhow::Result<()> {
+    let payload = vec![0x3Cu8; 64 * 1024];
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    let fx = HoldFixture::new(cache, None, 100).await?;
+    let last_access = || {
+        fx.cache
+            .eviction_candidates()
+            .into_inner()
+            .get(&hash)
+            .copied()
+    };
+    let before = last_access().ok_or_else(|| anyhow::anyhow!("the blob is a candidate"))?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let (mut send, mut recv) = fx.open_uncredited(hash).await?;
+    anyhow::ensure!(
+        last_access() == Some(before),
+        "an uncredited stream must not refresh the blob's recency"
+    );
+    release(&mut send, 1).await?;
+    read_to_stream_end(&mut recv).await?;
+    // An in-use blob is no candidate, so wait for the stream's pin to end.
+    fx.await_nothing_held(hash, "after the delivery").await?;
+    let after = last_access().ok_or_else(|| anyhow::anyhow!("the blob is a candidate again"))?;
+    anyhow::ensure!(after > before, "a paid delivery refreshes the recency");
+    fx.shutdown().await
+}
+
+/// The first credit starts the fill, and the node checks the part of the blob it
+/// holds before it pulls the rest. A part that fails the check withdraws the
+/// blob, so the stream ends as a takedown: not a node fault, and no origin
+/// egress.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_corrupt_held_part_ends_the_credited_stream_as_a_takedown() -> anyhow::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let group = decdn_cache::CHUNK_GROUP_BYTES;
+    let total = 64 * group;
+    let held = 16 * group;
+    let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
+    let (cache, hash, cache_metrics, _origin_tmp, cache_tmp) =
+        empty_cache_with_fs_origin(&plaintext).await?;
+    let blob = (&root, plaintext.as_slice(), &outboard);
+    admit_span(&cache, blob, 0, held).await?;
+    admit_span(&cache, blob, total - group, group).await?;
+    let fx = HoldFixture::new(cache, None, 100).await?;
+
+    let (mut send, mut recv) = fx.open_uncredited(hash).await?;
+    let data = cache_tmp
+        .path()
+        .join("data")
+        .join(format!("{}.data", hash.to_hex()));
+    let mut file = std::fs::OpenOptions::new().write(true).open(&data)?;
+    file.seek(SeekFrom::Start(held / 2))?;
+    file.write_all(&[0u8; 4096])?;
+    file.sync_all()?;
+
+    release(&mut send, 1).await?;
+    let read = tokio::time::timeout(Duration::from_secs(8), read_client_msg(&mut recv)).await?;
+    anyhow::ensure!(read.is_err(), "a takedown resets the stream, got {read:?}");
+    anyhow::ensure!(fx.cache.refuses(hash), "the held part failed its check");
+    anyhow::ensure!(
+        eventually(Duration::from_secs(5), || {
+            counter(&fx.metrics, "decdn_serve_stream_terminated_takedown_total")
+                .is_ok_and(|n| n == 1)
+        })
+        .await,
+        "the stream counts as a takedown"
+    );
+    anyhow::ensure!(
+        counter(&fx.metrics, "decdn_serve_stream_node_fault_total")? == 0,
+        "a takedown is not a node fault"
+    );
+    anyhow::ensure!(
+        cache_metrics.pull_through_bytes.get() == 0,
+        "a withdrawn blob costs no origin egress"
+    );
+    fx.await_nothing_held(hash, "after the takedown").await?;
+    fx.shutdown().await
+}
+
+/// The load-shed decision is made once, at admission. Pressure that arrives
+/// between it and the first credit does not refuse a payer whose proof the node
+/// has taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn pressure_after_admission_does_not_refuse_a_paid_stream() -> anyhow::Result<()> {
+    let payload = vec![0x34u8; 64 * 1024];
+    let (cache, hash, _cache_metrics, _origin_tmp, _cache_tmp) =
+        empty_cache_with_fs_origin(&payload).await?;
+    let fx = HoldFixture::new(cache, None, 1).await?;
+
+    let (mut send, mut recv) = fx.open_uncredited(hash).await?;
+    let _other = fx.shed.acquire(B256::repeat_byte(0xAA));
+    release(&mut send, 1).await?;
+    let got = read_to_stream_end(&mut recv).await?;
+    anyhow::ensure!(
+        got == support::bao_wire_len_whole(payload.len() as u64),
+        "the paid stream is served, got {got} wire bytes"
+    );
+    fx.shutdown().await
+}
+
+/// A node that refuses a credited stream before any `ChunkData` returns the
+/// credit to the lane. The payer rewinds the proof it sent on such a stream, so
+/// its next stream releases the same index again, and that reveal pays for a
+/// chunk there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fault_before_the_first_chunk_gives_the_credit_back() -> anyhow::Result<()> {
+    let broken = vec![0x35u8; 64 * 1024];
+    let healthy = vec![0x36u8; 64 * 1024];
+    let (cache, broken_hash, _cache_metrics, origin_tmp, _cache_tmp) =
+        empty_cache_with_fs_origin(&broken).await?;
+    let healthy_hash = support::seed_origin_object(origin_tmp.path(), &healthy)?;
+    // The size proof stays, so the open answers; the data object is gone, so
+    // the fill faults.
+    std::fs::remove_file(
+        origin_tmp
+            .path()
+            .join(format!("blobs/{}", broken_hash.to_hex())),
+    )?;
+    let fx = HoldFixture::new(cache, None, 100).await?;
+
+    let (mut send, mut recv) = fx.open_uncredited(broken_hash).await?;
+    release(&mut send, 1).await?;
+    match tokio::time::timeout(Duration::from_secs(10), read_client_msg(&mut recv)).await?? {
+        ClientMessage::StreamError(StreamError::Declined) => {}
+        other => anyhow::bail!("expected the fill fault's refusal, got {other:?}"),
+    }
+    fx.await_nothing_held(broken_hash, "after the refusal")
+        .await?;
+
+    let (mut send, mut recv) = fx.open_uncredited(healthy_hash).await?;
+    release(&mut send, 1).await?;
+    let got = read_to_stream_end(&mut recv).await?;
+    anyhow::ensure!(
+        got == support::bao_wire_len_whole(healthy.len() as u64),
+        "the re-released reveal pays for the next stream, got {got} wire bytes"
+    );
+    fx.shutdown().await
+}
+
+/// A client that pays for `refused` in full with one closing voucher, whose
+/// fill faults after the node took that voucher, then fetches `next` out of the
+/// same ledger.
+async fn fetch_after_a_refused_closing_voucher(refused: &[u8], next: &[u8]) -> anyhow::Result<()> {
+    let (cache, refused_hash, _cache_metrics, origin_tmp, _cache_tmp) =
+        empty_cache_with_fs_origin(refused).await?;
+    let next_hash = support::seed_origin_object(origin_tmp.path(), next)?;
+    std::fs::remove_file(
+        origin_tmp
+            .path()
+            .join(format!("blobs/{}", refused_hash.to_hex())),
+    )?;
+    let fx = HoldFixture::new(cache, None, 100).await?;
+    let ledger = Arc::new(PoolLedger::new(Cumulative::default()));
+
+    let Err(err) = fx.fetch(&ledger, refused_hash).await else {
+        anyhow::bail!("the fill of a blob with no data object must fault");
+    };
+    anyhow::ensure!(
+        counter(&fx.metrics, "decdn_vouchers_received_total")? == 1,
+        "the node took the closing voucher before its fill faulted: {err:#}"
+    );
+    anyhow::ensure!(
+        ledger.committed() == Cumulative::default(),
+        "the client rewinds the voucher of a stream that got no byte"
+    );
+
+    let got = fx
+        .fetch(&ledger, next_hash)
+        .await
+        .map_err(|e| anyhow::anyhow!("the next fetch on the lane: {e:#}"))?;
+    anyhow::ensure!(got.as_ref() == next, "the next blob is delivered");
+    fx.shutdown().await
+}
+
+/// Two blobs of different sizes can cost the same amount. The client signs that
+/// amount for the second after the first was refused, with other bytes than the
+/// node holds for it, and the watermark bundle on the rejection resumes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_closing_voucher_does_not_wedge_a_same_price_blob() -> anyhow::Result<()> {
+    let refused = vec![0x37u8; 60 * 1024];
+    let next = vec![0x38u8; 30 * 1024];
+    let cost = |len: usize| min_payment(support::bao_wire_len_whole(len as u64), RATE_PER_MB);
+    anyhow::ensure!(cost(refused.len()) == cost(next.len()), "the same price");
+    fetch_after_a_refused_closing_voucher(&refused, &next).await
+}
+
+/// The credit a refused closing voucher left on the lane is less than the chunk
+/// the client's next reveal pays. The node rejects that reveal at once with the
+/// watermark bundle, rather than grant the remainder and wait for a proof the
+/// client does not owe.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_closing_voucher_does_not_stall_a_multi_chunk_blob() -> anyhow::Result<()> {
+    fetch_after_a_refused_closing_voucher(&vec![0x39u8; 60 * 1024], &vec![0x3Au8; 3 * 1024 * 1024])
+        .await
 }

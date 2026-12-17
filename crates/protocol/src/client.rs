@@ -154,8 +154,8 @@ pub enum ClientMessage {
     /// ([`StreamError::NotFound`], [`StreamError::Declined`],
     /// [`StreamError::Unfunded`]) when the node stops serving. A refusal class
     /// may arrive before the first [`Self::ChunkData`]: a node that answers
-    /// `ok: true` and then refuses admission at the first payment proof
-    /// writes it there. The payer treats it as the same refusal that a signed
+    /// `ok: true` and then refuses admission at the first payment proof, or
+    /// then cannot run the fill, writes it there. The payer treats it as the same refusal that a signed
     /// `ok: false` answer states, without the signature. A refusal at open
     /// rides in [`StreamResponseExt::error`] instead.
     StreamError(StreamError),
@@ -1135,7 +1135,7 @@ pub struct Voucher {
     pub chunk_price: u64,
     /// The bytes of the lane's payment the payer assigns to the stream that
     /// carries this voucher (ADR 003 § Credit Window). Unsigned: the node
-    /// credits the stream at most what the lane has paid and no stream has
+    /// rejects a share larger than what the lane has paid and no stream has
     /// claimed, so a false value only moves the payer's own payment between
     /// its streams. A closing voucher carries the residual it pays; a voucher
     /// that pays no new bytes for this stream carries `0`. A

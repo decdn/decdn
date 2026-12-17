@@ -21,20 +21,16 @@ fn resource_pressure_sheds_miss_when_node_full() {
     let c = LoadShedController::from_config(&cfg(LoadShedPolicyKind::ResourcePressure));
     assert_eq!(c.node_in_flight(), 0);
     // Hold two slots to reach the high-water mark of 2.
-    let _s1 = c
-        .try_admit(RequestClass::CacheHit, client(1))
-        .expect("first admit");
-    let _s2 = c
-        .try_admit(RequestClass::CacheHit, client(1))
-        .expect("second admit");
+    let _s1 = c.acquire(client(1));
+    let _s2 = c.acquire(client(1));
     // The gauge accessor reflects the two held slots.
     assert_eq!(c.node_in_flight(), 2);
     // A new miss is shed; a new hit is still admitted.
     assert_eq!(
-        c.try_admit(RequestClass::CacheMiss, client(2)).err(),
+        c.check(RequestClass::CacheMiss, client(2)).err(),
         Some(ShedReason::NodeAtCapacity)
     );
-    assert!(c.try_admit(RequestClass::CacheHit, client(2)).is_ok());
+    assert!(c.check(RequestClass::CacheHit, client(2)).is_ok());
     assert!(c.pressure_active());
 }
 
@@ -43,10 +39,9 @@ fn always_admit_never_sheds() {
     let c = LoadShedController::from_config(&cfg(LoadShedPolicyKind::AlwaysAdmit));
     let mut held = Vec::new();
     for _ in 0..50 {
-        held.push(
-            c.try_admit(RequestClass::CacheMiss, client(1))
-                .expect("always admit"),
-        );
+        c.check(RequestClass::CacheMiss, client(1))
+            .expect("always admit");
+        held.push(c.acquire(client(1)));
     }
     assert!(!c.pressure_active());
 }
@@ -55,15 +50,9 @@ fn always_admit_never_sheds() {
 fn reload_swaps_policy_live() {
     let c = LoadShedController::from_config(&cfg(LoadShedPolicyKind::ResourcePressure));
     c.reload(&cfg(LoadShedPolicyKind::AlwaysAdmit));
-    let _a = c
-        .try_admit(RequestClass::CacheMiss, client(1))
-        .expect("admit under swapped policy");
-    let _b = c
-        .try_admit(RequestClass::CacheMiss, client(1))
-        .expect("admit 2");
-    let _d = c
-        .try_admit(RequestClass::CacheMiss, client(1))
-        .expect("admit 3 — always-admit ignores caps");
+    let _held = [(); 3].map(|()| c.acquire(client(1)));
+    c.check(RequestClass::CacheMiss, client(1))
+        .expect("always-admit ignores the high-water mark");
 }
 
 #[test]
@@ -78,7 +67,28 @@ fn egress_meter_feeds_snapshot() {
     c.record_egress(200_000);
     c.sample_egress(1); // instant 200_000 B/s > 125_000 ceiling
     assert_eq!(
-        c.try_admit(RequestClass::CacheHit, client(1)).err(),
+        c.check(RequestClass::CacheHit, client(1)).err(),
         Some(ShedReason::EgressSaturated)
     );
+}
+
+#[test]
+fn a_check_takes_no_slot_and_an_acquire_ignores_pressure() {
+    let c = LoadShedController::from_config(&cfg(LoadShedPolicyKind::ResourcePressure));
+    for _ in 0..10 {
+        c.check(RequestClass::CacheMiss, client(1))
+            .expect("checks alone never pressure the node");
+    }
+    assert_eq!(c.node_in_flight(), 0);
+
+    let _s1 = c.acquire(client(1));
+    let _s2 = c.acquire(client(1));
+    assert_eq!(
+        c.check(RequestClass::CacheMiss, client(2)).err(),
+        Some(ShedReason::NodeAtCapacity)
+    );
+    let paid = c.acquire(client(2));
+    assert_eq!(c.node_in_flight(), 3);
+    drop(paid);
+    assert_eq!(c.node_in_flight(), 2);
 }

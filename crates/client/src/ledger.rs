@@ -1282,7 +1282,8 @@ impl PoolLedger {
     }
 
     /// Move the committed watermark to `cum` — the node's last-accepted
-    /// watermark from a [`WatermarkBundle`] on a `BytesRegression` — when
+    /// watermark from a [`WatermarkBundle`] on a `BytesRegression` or an
+    /// `AmountRegression` — when
     /// `cum` is at or behind the ledger on `amount` and ahead of it on
     /// `bytes`.
     ///
