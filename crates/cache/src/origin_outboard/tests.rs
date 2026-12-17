@@ -162,7 +162,7 @@ async fn evict_drops_only_the_copies_the_reader_used() {
     let mut ob = outboard(&origin, TIB, &cache);
     ob.load_nodes(&group_at(TIB / 2)).await.unwrap();
     let pages = |cache: &OutboardCache| {
-        (0..ob.len / OUTBOARD_PAGE_BYTES + 1)
+        (0..=ob.len / OUTBOARD_PAGE_BYTES)
             .filter(|&page| {
                 cache
                     .peek(PageKey {

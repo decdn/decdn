@@ -284,15 +284,14 @@ impl OriginOutboard {
             outboard_len: self.len,
             page,
         };
-        let bytes = match self.cache.get(key, self.source.root) {
-            Some(bytes) => bytes,
-            None => {
-                let flight = self.cache.flight(key);
-                let _reading = flight.lock().await;
-                match self.cache.get(key, self.source.root) {
-                    Some(bytes) => bytes,
-                    None => self.fetch(key).await?,
-                }
+        let bytes = if let Some(bytes) = self.cache.get(key, self.source.root) {
+            bytes
+        } else {
+            let flight = self.cache.flight(key);
+            let _reading = flight.lock().await;
+            match self.cache.get(key, self.source.root) {
+                Some(bytes) => bytes,
+                None => self.fetch(key).await?,
             }
         };
         self.used.insert(page, bytes.as_ptr().addr());
