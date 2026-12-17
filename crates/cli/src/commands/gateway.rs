@@ -211,6 +211,7 @@ use crate::known_chains;
 mod blacklist;
 mod challenge;
 mod consent;
+mod custom_host;
 mod delegates;
 mod metrics;
 pub(crate) mod pointer;
@@ -639,6 +640,9 @@ fn mode(
             lookups: std::sync::Mutex::new(Budgets::default()),
             pointer_writes: Mutex::new(()),
             challenge,
+            custom_hosts: custom_host::CustomHosts::new(Arc::new(custom_host::Dns(
+                iroh::dns::DnsResolver::new(),
+            ))),
         }),
     ))
 }
@@ -1015,6 +1019,9 @@ struct Public {
     /// The proof of work a request that would start a pull needs, unless
     /// `--no-challenge` turned it off ([`challenge`]).
     challenge: Option<challenge::Gate>,
+    /// The hostnames outside its own domain that name a namespace in DNS
+    /// ([`custom_host`]).
+    custom_hosts: custom_host::CustomHosts,
 }
 
 /// The on-chain owner lookups `PUT /_pointer` made in one minute.
@@ -1378,9 +1385,20 @@ impl Gateway {
         B::Error: std::error::Error + Send + Sync + 'static,
     {
         let host = host_header(req.headers());
-        let route = self.sites.route(host);
+        let mut route = self.sites.route(host);
         if route.is_none() && !self.hosts.iter().any(|allowed| allowed == host) {
-            return text(StatusCode::FORBIDDEN, "unknown Host\n");
+            // A public gateway serves a custom host as the namespace its DNS
+            // record names.
+            let Some(public) = self.public.as_ref() else {
+                return text(StatusCode::FORBIDDEN, "unknown Host\n");
+            };
+            match public.custom_hosts.resolve(host, now_secs()).await {
+                custom_host::Resolved::Named(ns) => route = Some(Route::Namespace(ns)),
+                custom_host::Resolved::Unnamed => {
+                    return text(StatusCode::FORBIDDEN, "unknown Host\n");
+                }
+                custom_host::Resolved::Busy(retry) => return host_lookups_spent(retry),
+            }
         }
         // The challenge answers on every host, so a site solves on its own
         // origin, before a namespace's bundle takes the bare host's paths.
@@ -1457,6 +1475,7 @@ impl Gateway {
             (Method::PUT, "/_capability") => self.register(req).await,
             (Method::GET, "/_capability") => self.list(),
             (Method::GET, "/_status") => json(StatusCode::OK, &self.status().await),
+            (Method::GET, "/_host") => self.host_check(req.uri().query()).await,
             (Method::PUT, "/_pointer") => text(
                 StatusCode::NOT_FOUND,
                 "a loopback gateway holds no namespace pointers\n",
@@ -1758,6 +1777,50 @@ impl Gateway {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         delegates.prune(now_secs(), EXPIRY_MARGIN_SECS);
         delegates
+    }
+
+    /// `GET /_host?domain=<name>`: whether the gateway serves `<name>` as a
+    /// custom host, for a TLS proxy that asks before it requests a
+    /// certificate. 200 with `{"host", "namespace"}` when the name's DNS
+    /// record names a namespace; 404 when it names none, for a name in the
+    /// gateway's own domain, and on a loopback gateway; 429 when the lookups
+    /// for this minute are spent.
+    async fn host_check(&self, query: Option<&str>) -> Response<Body> {
+        let Some(public) = self.public.as_ref() else {
+            return text(
+                StatusCode::NOT_FOUND,
+                "a loopback gateway serves no custom hosts\n",
+            );
+        };
+        let Some(domain) = query.and_then(|q| {
+            url::form_urlencoded::parse(q.as_bytes())
+                .find(|(key, _)| key == "domain")
+                .map(|(_, value)| value.into_owned())
+        }) else {
+            return text(
+                StatusCode::BAD_REQUEST,
+                "name the host: /_host?domain=<name>\n",
+            );
+        };
+        if self.sites.route(&domain).is_some() || self.hosts.contains(&domain) {
+            return text(
+                StatusCode::NOT_FOUND,
+                "the host is in the gateway's own domain\n",
+            );
+        }
+        match public.custom_hosts.resolve(&domain, now_secs()).await {
+            custom_host::Resolved::Named(namespace) => json(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "host": custom_host::dns_name(&domain),
+                    "namespace": namespace,
+                }),
+            ),
+            custom_host::Resolved::Unnamed => {
+                text(StatusCode::NOT_FOUND, "the host names no namespace\n")
+            }
+            custom_host::Resolved::Busy(retry) => host_lookups_spent(retry),
+        }
     }
 
     /// `GET /_delegate`: the pending key's address.
@@ -3524,7 +3587,13 @@ const PUBLIC_EXPOSED: header::HeaderValue = header::HeaderValue::from_static(
 
 /// The gateway API's paths. They answer on the bare host only, with or
 /// without `--namespace`.
-const API_PATHS: [&str; 4] = ["/_delegate", "/_capability", "/_pointer", "/_status"];
+const API_PATHS: [&str; 5] = [
+    "/_delegate",
+    "/_capability",
+    "/_pointer",
+    "/_status",
+    "/_host",
+];
 
 /// The origins that may read a public gateway's answers: all of them.
 const ANY_ORIGIN: header::HeaderValue = header::HeaderValue::from_static("*");
@@ -3968,6 +4037,19 @@ fn cannot_pay(uri: &DecdnUri) -> Response<Body> {
     }
     if let Ok(link) = header::HeaderValue::from_str(&format!("<{uri}>; rel=\"alternate\"")) {
         headers.insert(header::LINK, link);
+    }
+    response
+}
+
+/// The 429 for a custom host the cache does not answer once the minute's
+/// DNS lookups are spent, with `Retry-After: retry`.
+fn host_lookups_spent(retry: u64) -> Response<Body> {
+    let mut response = text(
+        StatusCode::TOO_MANY_REQUESTS,
+        "the gateway's custom host lookups for this minute are spent\n",
+    );
+    if let Ok(retry) = header::HeaderValue::from_str(&retry.to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, retry);
     }
     response
 }

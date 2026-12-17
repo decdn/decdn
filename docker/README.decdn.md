@@ -117,6 +117,20 @@ that was your old URL root, and every old link keeps working. The gateway API ke
 `PUT /_capability` work as before. A capability scoped to namespace 7 pays for these
 requests. The bare host answers no raw `/<hash>`; use `/_status` as the health check.
 
+A shared gateway also serves other domains, with no restart. The domain's owner points it
+at the gateway and names the namespace in DNS:
+
+```text
+www.example.com         CNAME  decdn.link
+_decdn.www.example.com  TXT    "ns=7"
+```
+
+`https://www.example.com/` then serves namespace 7 as `https://7.decdn.link/` does. The
+gateway caches each answer for up to 5 minutes. For the certificate, let the proxy ask
+`GET /_host?domain=<name>` on the bare host before it requests one on demand (Caddy's
+`on_demand_tls { ask … }`): it answers 200 only for a domain that names a namespace. See
+[`adr/appendix-gateway.md`](https://github.com/decdn/decdn/blob/main/adr/appendix-gateway.md#custom-hosts).
+
 ## Tags
 
 | Tag | Points at |

@@ -123,13 +123,14 @@ terminates TLS. A request names what it wants by its `Host`:
 | `<hash32>.<host>` | The bundle whose manifest hash is `<hash32>` (lowercase unpadded base32), as a website: `/` is its `index.html` or a listing, `/<path>` an entry. |
 | `<ns>-<hash32>.<host>` | The same site, with the namespace routing hint `<ns>`. The hint has at most 10 digits, so the label fits the 63-character DNS limit. |
 | `<ns>.<host>` | The bundle the namespace's [pointer](#namespace-pointer) names, as a website. Without a pointer the answer is 404. |
+| A [custom host](#custom-hosts) | The namespace that its DNS record names, as `<ns>.<host>` serves it. |
 
 Every other `Host` is refused. The gateway's own listen address reaches the
 bare host, for a health check. Each site host and each namespace host is one
 label under `<host>`. Thus one certificate for `<host>` and `*.<host>` covers
-every host that the gateway answers. A request that redirects to a site with
-a `?ns=` hint of more than 10 digits gets 400. A `Host` with such a hint is
-refused.
+every host in the gateway's own domain. A request that redirects to a site
+with a `?ns=` hint of more than 10 digits gets 400. A `Host` with such a hint
+is refused.
 
 A publisher can run a gateway on its own hostname and keep its paths.
 `--namespace <ns>` makes the bare host serve namespace `<ns>` as
@@ -140,17 +141,67 @@ host then answers no raw `/<hash>`. The other host forms do not change. A
 gateway serves one namespace on its bare host. The pointer `url` for `<ns>`
 names the bare origin.
 
-The gateway does not serve the hostnames of other publishers. A gateway
-operator decides that as a product.
-
 A site is a separate browser origin. It is a separate site, with its own
 cookies, only when `<host>` is a public suffix. The operator registers the
 host on the Public Suffix List.
 
-The API (`/_delegate`, `/_capability`, `/_pointer` and [`/_status`](#state))
-answers on the bare host only, also with `--namespace`. On every other host
-it answers 404. The [challenge](#challenge) routes answer on every host. The
-browser's `Sec-Fetch-*` headers decide nothing: the gateway pays. A `/_decdn/` request with no `Sec-Fetch-Mode` is a navigation.
+The API (`/_delegate`, `/_capability`, `/_pointer`, [`/_host`](#custom-hosts)
+and [`/_status`](#state)) answers on the bare host only, also with
+`--namespace`. On a namespace host or a custom host, an API path is a path
+inside the bundle. On every other host it answers 404. The
+[challenge](#challenge) routes answer on every host. The browser's
+`Sec-Fetch-*` headers decide nothing: the gateway pays. A `/_decdn/` request
+with no `Sec-Fetch-Mode` is a navigation.
+
+### Custom hosts
+
+A publisher serves its site on its own domain from a shared public gateway.
+The domain names its namespace in DNS:
+
+```text
+www.example.com         CNAME  gateway.example.net
+_decdn.www.example.com  TXT    "ns=54"
+```
+
+A domain apex cannot be a `CNAME`. It uses the provider's `ALIAS` record or
+an address record. The `TXT` record is the same.
+
+A `Host` that is not in the gateway's own domain is a custom host. The
+gateway reads the `TXT` records at `_decdn.<host>`. When they name one
+namespace, the gateway serves that namespace on the host as `<ns>.<host>`
+serves it: the bundle its pointer names, at the root. The [challenge](#challenge)
+and the clearance cookie apply per host, as on every host. Otherwise the
+request gets 403, as an unknown `Host`.
+
+Each party proves what it controls. The domain's owner states the namespace,
+in DNS. The namespace's owner states the bundle, with the pointer. A new
+domain or a new release needs no operator action and no restart. A pointer
+cannot name a hostname, because any namespace owner could then claim a
+hostname that resolves to the gateway.
+
+- **Record.** Each `ns=<id>` record names a canonical decimal id. Records
+  that name two different ids name none. The gateway ignores other records.
+- **Cache.** The gateway keeps an answer that names a namespace for 5
+  minutes. It keeps an answer that names none, or a failed lookup, for 1
+  minute. A changed or removed record takes effect within that time. The
+  cache holds at most 4096 hosts.
+- **Budget.** The gateway makes at most 120 lookups per minute for hosts that
+  its cache does not answer. A request past the budget gets 429 with
+  `Retry-After`. Thus a flood of made-up `Host` values gives the resolver a
+  bounded load.
+- **Payment.** A capability pays for a custom host as it pays on
+  `<ns>.<host>`. A capability scoped to the namespace pays, because the
+  namespace's pointer serves the request.
+- **Certificates.** The proxy terminates TLS for a custom host, with a
+  certificate that it requests on demand. Before it requests one, it asks the
+  gateway `GET /_host?domain=<name>` on the bare host. The answer is 200 with
+  `{"host", "namespace"}` when the name's record names a namespace, 404 when
+  it names none or the name is in the gateway's own domain, and 429 when the
+  lookups are spent. Thus the proxy requests certificates only for hostnames
+  whose owners named a namespace.
+
+`--namespace <ns>` keeps its meaning for the gateway's own bare host. A
+loopback gateway has no custom hosts.
 
 ## Payment
 
