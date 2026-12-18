@@ -29,7 +29,7 @@ contract MockERC1271Wallet is IERC1271 {
 }
 
 /// @title DecdnGovernor vote-delegation tests
-/// @notice Exercises the EIP-712 delegation registry (ADR 009 / ADR 026,
+/// @notice Exercises the EIP-712 delegation registry (ADR 009,
 ///         Governor Bravo pattern): a delegatee casts an operator's vote while
 ///         the capacity weight, deposit, and NodeId binding stay on the
 ///         operator. Covers direct + signed delegation, revocation, expiry,
@@ -325,7 +325,11 @@ contract DecdnGovernorDelegationTest is Test {
 
     /// @notice One operator's direct vote does not revert the batch: the batch
     ///         skips that operator, whose own vote stands, and counts the rest.
+    ///         The batch votes AGAINST and opB carries a different weight from
+    ///         opA, so the tallies show both the support the batch passed and
+    ///         whose weight it counted.
     function test_batchCastByDelegate_skipsOperatorThatVotedDirectly() public {
+        _seedOperator(opB, 50);
         (uint256 proposalId, uint256 snapshot) = _activeProposal();
         vm.prank(opA);
         gov.delegate(hot);
@@ -333,21 +337,48 @@ contract DecdnGovernorDelegationTest is Test {
         gov.delegate(hot);
 
         vm.prank(opA);
-        gov.castVote(proposalId, AGAINST);
+        gov.castVote(proposalId, FOR);
 
         address[] memory delegators = new address[](2);
         delegators[0] = opA;
         delegators[1] = opB;
 
         vm.prank(hot);
-        uint256 total = gov.castVotesByDelegate(proposalId, delegators, FOR);
+        uint256 total = gov.castVotesByDelegate(proposalId, delegators, AGAINST);
 
-        assertEq(total, gov.getVotes(opB, snapshot), "total counts the skipped operator");
+        uint256 weightA = gov.getVotes(opA, snapshot);
+        uint256 weightB = gov.getVotes(opB, snapshot);
+        assertGt(weightB, 0, "opB has no weight");
+        assertTrue(weightA != weightB, "weights must differ");
+        assertEq(total, weightB, "total counts the skipped operator");
         (uint256 againstVotes, uint256 forVotes,) = gov.proposalVotes(proposalId);
-        assertEq(forVotes, gov.getVotes(opB, snapshot), "for tally mismatch");
-        assertEq(againstVotes, gov.getVotes(opA, snapshot), "direct vote changed");
+        assertEq(againstVotes, weightB, "against tally mismatch");
+        assertEq(forVotes, weightA, "direct vote changed");
         assertTrue(gov.hasVoted(proposalId, opA));
         assertTrue(gov.hasVoted(proposalId, opB));
+    }
+
+    /// @notice A batch in which every delegator already voted succeeds,
+    ///         returns 0 and leaves every tally unchanged.
+    function test_batchCastByDelegate_returnsZeroWhenAllVoted() public {
+        (uint256 proposalId,) = _activeProposal();
+        vm.prank(opA);
+        gov.delegate(hot);
+        vm.prank(opA);
+        gov.castVote(proposalId, FOR);
+        (uint256 againstBefore, uint256 forBefore, uint256 abstainBefore) = gov.proposalVotes(proposalId);
+
+        address[] memory delegators = new address[](1);
+        delegators[0] = opA;
+
+        vm.prank(hot);
+        uint256 total = gov.castVotesByDelegate(proposalId, delegators, AGAINST);
+
+        assertEq(total, 0, "all-voted batch counted weight");
+        (uint256 againstVotes, uint256 forVotes, uint256 abstainVotes) = gov.proposalVotes(proposalId);
+        assertEq(againstVotes, againstBefore, "against tally changed");
+        assertEq(forVotes, forBefore, "for tally changed");
+        assertEq(abstainVotes, abstainBefore, "abstain tally changed");
     }
 
     function test_batchCastByDelegate_countsARepeatedDelegatorOnce() public {
