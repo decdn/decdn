@@ -17,9 +17,10 @@
 //! set, with a generous timeout. Failures are non-fatal — a node that
 //! can't reach any seed at boot still has a populated routing table
 //! from step 1; subsequent inbound traffic refreshes it via the
-//! handler's per-request `note_peer_seen` path, and the bucket-refresh
-//! task ([`super::bucket_refresh`]) eventually fills the K-closest
-//! buckets via `FindNode` probes of random per-bucket targets.
+//! handler's per-request `note_peer_seen` path, and, while this node
+//! participates, the bucket-refresh task ([`super::bucket_refresh`])
+//! eventually fills the K-closest buckets via `FindNode` probes of random
+//! per-bucket targets.
 //!
 //! Step 2 runs only while this node participates. Every receiver
 //! refuses a node outside the participating set, so its self-lookup
@@ -51,7 +52,8 @@ pub const BOOTSTRAP_FANOUT: usize = 8;
 
 /// How often [`run_join_lookup`] reads this node's own participation.
 /// The participating set is a local read, so the poll costs nothing on the
-/// network. A join waits at most this long for its self-lookup.
+/// network. Once the local participating set shows a join, the
+/// self-lookup waits at most this long.
 pub const JOIN_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Summary of a bootstrap run, returned for logs + tests.
@@ -159,10 +161,10 @@ pub async fn self_lookup(
     participating_set: &Arc<dyn ParticipatingSet>,
 ) -> SelfLookupOutcome {
     let mut outcome = SelfLookupOutcome::default();
-    // The `ParticipatingSet` trait contract (line 30 of participating_set.rs) says:
+    // The `ParticipatingSet::active_nodes` contract says:
     // "Order is unspecified; the caller MUST randomize before any
     // selection step that an attacker could influence (e.g. bootstrap
-    // target picking)." A future chain-backed `ParticipatingSet` may return
+    // target picking)." The chain-backed `ParticipatingSet` may return
     // entries in on-chain insertion order, which an attacker who
     // submits transactions can influence — so we shuffle here to keep
     // the picks unpredictable from outside the node.
@@ -242,22 +244,33 @@ pub async fn self_lookup(
 }
 
 /// Long-running task: every `interval` it reads this node's own
-/// participation, and runs [`self_lookup`] when it changes from no to yes.
-/// `participated` is the state at the start: the bootstrap outcome's
-/// `self_lookup_ran`, so a join during startup is not missed. Exits on
-/// `stop`.
+/// participation. While the node participates and no self-lookup has
+/// reached a peer, it runs [`self_lookup`]. Exits on `stop`.
 ///
-/// A node that leaves the set and joins again runs the self-lookup again.
+/// `self_lookup_ran` is the bootstrap outcome's: a node that ran the
+/// self-lookup at bootstrap does not run it again, and a node that joins
+/// after bootstrap read the set still runs it.
+///
+/// A self-lookup that reaches no peer runs again on the next tick. A node
+/// that leaves the set and joins again runs the self-lookup again. Each
+/// change of participation is logged, because it starts or stops the
+/// node's `Store` and bucket-refresh traffic.
+//
+// Flat per-tick state machine: leave, join, then lookup.
+#[allow(clippy::cognitive_complexity)]
 pub async fn run_join_lookup(
     conns: Connections,
     self_id: PublicKey,
     routing: Arc<Mutex<RoutingTable>>,
     participating_set: Arc<dyn ParticipatingSet>,
     interval: Duration,
-    mut participated: bool,
+    self_lookup_ran: bool,
     stop: CancellationToken,
 ) {
     let self_node_id = NodeId::from_bytes(*self_id.as_bytes());
+    // Bootstrap runs the self-lookup exactly when the node participates.
+    let mut was_active = self_lookup_ran;
+    let mut lookup_done = self_lookup_ran;
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await; // burn first tick — bootstrap read the state at t=0
@@ -271,17 +284,38 @@ pub async fn run_join_lookup(
             }
             _ = ticker.tick() => {
                 let active_now = participating_set.is_active(&self_node_id);
-                if active_now && !participated {
-                    let outcome =
-                        self_lookup(&conns, self_node_id, &routing, &participating_set).await;
+                if was_active && !active_now {
+                    tracing::warn!(
+                        "dht: this node left the participating set; it sends no Store, \
+                         self-lookup or bucket refresh until it participates again"
+                    );
+                    lookup_done = false;
+                } else if !was_active && active_now {
                     tracing::info!(
-                        find_node_ok = outcome.find_node_ok,
-                        find_node_err = outcome.find_node_err,
-                        closer_added = outcome.closer_peers_inserted,
-                        "dht: this node joined the participating set; self-lookup ran"
+                        "dht: this node joined the participating set; Store and bucket \
+                         refresh resume"
                     );
                 }
-                participated = active_now;
+                was_active = active_now;
+                if active_now && !lookup_done {
+                    let outcome =
+                        self_lookup(&conns, self_node_id, &routing, &participating_set).await;
+                    lookup_done = outcome.find_node_ok > 0;
+                    if lookup_done {
+                        tracing::info!(
+                            find_node_ok = outcome.find_node_ok,
+                            find_node_err = outcome.find_node_err,
+                            closer_added = outcome.closer_peers_inserted,
+                            "dht: self-lookup after the join ran"
+                        );
+                    } else if outcome.find_node_err > 0 {
+                        tracing::warn!(
+                            find_node_err = outcome.find_node_err,
+                            "dht: self-lookup after the join reached no peer; it runs again \
+                             on the next tick"
+                        );
+                    }
+                }
             }
         }
     }

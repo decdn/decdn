@@ -148,7 +148,7 @@ An origin registers and claims its NodeId with `registerNode`, like any operator
 - A vetted publisher seats the origin in `OriginAssignment` for its own namespaces. `addOrigin` and `pruneInactiveOrigin` check `isRegistered` ([ADR 011 § Contract: OriginAssignment](011-content-takedown.md#contract-originassignment)).
 - An origin signs origin attestations for the namespaces that seat it, appears in their origin directory and serves their content. Nodes pay it like any node ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)).
 - An origin holds no routing-table slot, is not a STORE holder and holds no vote weight.
-- An origin that does not participate sends no DHT upkeep traffic: no self-lookup, no `Store` and no bucket refresh. It still looks up content on a cache miss. It starts the upkeep traffic when it participates ([ADR 022 § Bootstrap](022-content-discovery.md#bootstrap)).
+- An origin that does not participate sends no DHT upkeep traffic: no self-lookup, no `Store` and no bucket refresh. It still looks up content on a cache miss. It starts the upkeep traffic when it participates, and stops it when it leaves the set ([ADR 022 § Bootstrap](022-content-discovery.md#bootstrap)).
 - One node can have both roles. An origin that funds its own deposit participates like any operator and keeps its seats. A `fund` from another caller never makes an origin participate.
 
 ### What participation gates

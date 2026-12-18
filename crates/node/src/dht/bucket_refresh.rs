@@ -24,7 +24,8 @@
 //! the next bucket. Failure has no operator-actionable signal.
 //!
 //! A node that does not participate sends no refresh: every peer refuses
-//! it. Its ticks still stamp the clock and the table size.
+//! it. Its ticks still stamp the refresh clock and publish
+//! `decdn_dht_routing_table_size`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -61,6 +62,8 @@ pub const BUCKET_REFRESH_TICK: Duration = Duration::from_hours(1);
 /// starts at 0 ("never refreshed") and is updated every tick regardless
 /// of whether any bucket was populated, so it tracks "the refresh task is
 /// alive and ran at T" rather than "a bucket received fresh entries".
+/// A node that does not participate stamps it too, though it sends no
+/// refresh.
 ///
 /// Each pass also counts its failed bucket refreshes into
 /// `decdn_dht_bucket_refresh_failures_total` and publishes the table's size
@@ -70,7 +73,7 @@ pub const BUCKET_REFRESH_TICK: Duration = Duration::from_hours(1);
 /// `participating_set` holds as participating enter the table.
 ///
 /// A pass sends nothing while this node does not participate, and counts
-/// no failure. The pass after a join refreshes every bucket.
+/// no failure. The first pass after a join refreshes every non-empty bucket.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_bucket_refresh(
     conns: Connections,

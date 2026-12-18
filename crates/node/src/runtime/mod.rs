@@ -1514,6 +1514,16 @@ async fn build_chain_and_handlers(
         closer_added = bootstrap_outcome.closer_peers_inserted,
         "dht bootstrap complete"
     );
+    if !bootstrap_outcome.self_lookup_ran {
+        // Expected for an origin with no deposit (ADR 042 § Origins); a
+        // surprise otherwise, for example when the registered NodeId is not
+        // this node's key.
+        tracing::warn!(
+            node_id = %infra.secret_key.public(),
+            "dht: this node's NodeId does not participate; it sends no Store, self-lookup or \
+             bucket refresh until it does"
+        );
+    }
     infra.node_metrics.dht_bootstrap_find_node_failures(
         u64::try_from(bootstrap_outcome.find_node_err).unwrap_or(u64::MAX),
     );

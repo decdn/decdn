@@ -8,6 +8,8 @@
 //! next republish. A hash that has announced waits for its cycle, which
 //! carries its widened coverage.
 //!
+//! It sends only while this node participates (see [`run_republish`]).
+//!
 //! On a periodic per-record jittered timer the scheduler:
 //!
 //!  1. Drains every record whose republish window has come due. On a
