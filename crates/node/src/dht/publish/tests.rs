@@ -1602,6 +1602,7 @@ impl ParticipatingSet for Joinable {
         *node_id != self.own || self.joined.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    // The drain path reads only `is_active`.
     fn active_nodes(&self) -> Vec<NodeId> {
         Vec::new()
     }

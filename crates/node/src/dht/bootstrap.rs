@@ -22,10 +22,12 @@
 //! eventually fills the K-closest buckets via `FindNode` probes of random
 //! per-bucket targets.
 //!
-//! Step 2 runs only while this node participates. Every receiver
-//! refuses a node outside the participating set, so its self-lookup
-//! would only cost the receivers work. [`run_join_lookup`] runs step 2
-//! when the node joins the set, with no restart.
+//! Step 2 runs only while this node participates. A receiver answers a
+//! `FindNode` from a node outside the participating set, but does not add
+//! that node to its routing table. Such a self-lookup cannot make other
+//! nodes learn this node, so it only costs the receivers work.
+//! [`run_join_lookup`] runs step 2 when the node joins the set, with no
+//! restart, and again while no self-lookup has reached a peer.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -129,8 +131,8 @@ pub async fn bootstrap(
         inserted
     });
 
-    // Step 2 only while this node participates: every receiver refuses
-    // a node outside the set.
+    // Step 2 only while this node participates: no receiver adds a node
+    // outside the set to its routing table.
     let self_lookup_ran = participating_set.is_active(&self_node_id);
     let lookup = if self_lookup_ran {
         self_lookup(conns, self_node_id, routing, participating_set).await
@@ -247,14 +249,17 @@ pub async fn self_lookup(
 /// participation. While the node participates and no self-lookup has
 /// reached a peer, it runs [`self_lookup`]. Exits on `stop`.
 ///
-/// `self_lookup_ran` is the bootstrap outcome's: a node that ran the
-/// self-lookup at bootstrap does not run it again, and a node that joins
-/// after bootstrap read the set still runs it.
+/// `bootstrap` is the startup outcome. A node whose bootstrap self-lookup
+/// reached a peer does not run it again. A node whose bootstrap self-lookup
+/// reached no peer, or that joins after bootstrap read the set, runs it on
+/// the next tick.
 ///
-/// A self-lookup that reaches no peer runs again on the next tick. A node
-/// that leaves the set and joins again runs the self-lookup again. Each
-/// change of participation is logged, because it starts or stops the
-/// node's `Store` and bucket-refresh traffic.
+/// A self-lookup that reaches no peer runs again on the next tick. The first
+/// such failure is a warning and later ones are debug lines, so an
+/// unreachable seed set does not flood the log. A node that leaves the set
+/// and joins again runs the self-lookup again. Each change of participation
+/// is logged, because it starts or stops the node's `Store` and
+/// bucket-refresh traffic.
 //
 // Flat per-tick state machine: leave, join, then lookup.
 #[allow(clippy::cognitive_complexity)]
@@ -264,13 +269,15 @@ pub async fn run_join_lookup(
     routing: Arc<Mutex<RoutingTable>>,
     participating_set: Arc<dyn ParticipatingSet>,
     interval: Duration,
-    self_lookup_ran: bool,
+    bootstrap: BootstrapOutcome,
     stop: CancellationToken,
 ) {
     let self_node_id = NodeId::from_bytes(*self_id.as_bytes());
     // Bootstrap runs the self-lookup exactly when the node participates.
-    let mut was_active = self_lookup_ran;
-    let mut lookup_done = self_lookup_ran;
+    let mut was_active = bootstrap.self_lookup_ran;
+    let mut lookup_done = bootstrap.self_lookup_ran && bootstrap.find_node_ok > 0;
+    // Whether a failed self-lookup has already logged its warning.
+    let mut warned = false;
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await; // burn first tick — bootstrap read the state at t=0
@@ -290,10 +297,11 @@ pub async fn run_join_lookup(
                          self-lookup or bucket refresh until it participates again"
                     );
                     lookup_done = false;
+                    warned = false;
                 } else if !was_active && active_now {
                     tracing::info!(
                         "dht: this node joined the participating set; Store and bucket \
-                         refresh resume"
+                         refresh start at their next scheduled run"
                     );
                 }
                 was_active = active_now;
@@ -302,17 +310,30 @@ pub async fn run_join_lookup(
                         self_lookup(&conns, self_node_id, &routing, &participating_set).await;
                     lookup_done = outcome.find_node_ok > 0;
                     if lookup_done {
+                        warned = false;
                         tracing::info!(
                             find_node_ok = outcome.find_node_ok,
                             find_node_err = outcome.find_node_err,
                             closer_added = outcome.closer_peers_inserted,
-                            "dht: self-lookup after the join ran"
+                            "dht: self-lookup ran"
                         );
-                    } else if outcome.find_node_err > 0 {
+                    } else if outcome.find_node_err == 0 {
+                        tracing::debug!(
+                            "dht: self-lookup found no other participant to ask; it runs \
+                             again on the next tick"
+                        );
+                    } else if warned {
+                        tracing::debug!(
+                            find_node_err = outcome.find_node_err,
+                            "dht: self-lookup reached no peer again; it runs again on the \
+                             next tick"
+                        );
+                    } else {
+                        warned = true;
                         tracing::warn!(
                             find_node_err = outcome.find_node_err,
-                            "dht: self-lookup after the join reached no peer; it runs again \
-                             on the next tick"
+                            "dht: self-lookup reached no peer; it runs again on each tick \
+                             until one answers"
                         );
                     }
                 }

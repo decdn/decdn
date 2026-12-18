@@ -99,8 +99,8 @@ async fn bucket_refresh_stamps_clock_after_first_pass() {
     join.await.expect("refresh task joins cleanly");
 }
 
-/// #3212: a node that does not participate sends no refresh, since every peer
-/// would refuse it. The pass still stamps the clock, so the task reads as
+/// #3212: a node that does not participate sends no refresh, since no peer
+/// adds it to its routing table. The pass still stamps the clock, so the task reads as
 /// alive.
 #[tokio::test]
 async fn bucket_refresh_of_a_non_participant_asks_no_peer() {

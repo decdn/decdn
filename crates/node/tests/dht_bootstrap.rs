@@ -124,12 +124,12 @@ impl TestServer {
 }
 
 /// A participating set whose answer for one id, the node under test, changes
-/// when the test calls [`JoinableSet::join`]. Every other id gets a fixed
-/// answer.
+/// when the test calls [`JoinableSet::join`] or [`JoinableSet::leave`]. The
+/// other participants change only through [`JoinableSet::set_others`].
 #[derive(Debug)]
 struct JoinableSet {
     own: NodeId,
-    others: HashSet<NodeId>,
+    others: Mutex<HashSet<NodeId>>,
     joined: AtomicBool,
 }
 
@@ -137,13 +137,21 @@ impl JoinableSet {
     fn new(own: iroh::PublicKey, others: impl IntoIterator<Item = NodeId>) -> Arc<Self> {
         Arc::new(Self {
             own: NodeId::from_bytes(*own.as_bytes()),
-            others: others.into_iter().collect(),
+            others: Mutex::new(others.into_iter().collect()),
             joined: AtomicBool::new(false),
         })
     }
 
     fn join(&self) {
         self.joined.store(true, Ordering::SeqCst);
+    }
+
+    fn leave(&self) {
+        self.joined.store(false, Ordering::SeqCst);
+    }
+
+    fn set_others(&self, others: impl IntoIterator<Item = NodeId>) {
+        *self.others.lock().unwrap() = others.into_iter().collect();
     }
 }
 
@@ -152,12 +160,12 @@ impl ParticipatingSet for JoinableSet {
         if *node_id == self.own {
             self.joined.load(Ordering::SeqCst)
         } else {
-            self.others.contains(node_id)
+            self.others.lock().unwrap().contains(node_id)
         }
     }
 
     fn active_nodes(&self) -> Vec<NodeId> {
-        let mut nodes: Vec<NodeId> = self.others.iter().copied().collect();
+        let mut nodes: Vec<NodeId> = self.others.lock().unwrap().iter().copied().collect();
         if self.joined.load(Ordering::SeqCst) {
             nodes.push(self.own);
         }
@@ -677,7 +685,7 @@ async fn run_republish_publishes_immediately_on_cache_insert() -> anyhow::Result
 }
 
 /// #3212: a node that does not participate fills its table from the chain and
-/// asks no seed for its neighbours: every receiver would refuse it.
+/// asks no seed for its neighbours: no receiver adds it to its routing table.
 #[tokio::test(flavor = "multi_thread")]
 async fn bootstrap_of_a_non_participant_asks_no_peer() -> anyhow::Result<()> {
     let client_sk = fresh_key();
@@ -757,7 +765,7 @@ async fn a_join_runs_the_self_lookup_once() -> anyhow::Result<()> {
         Arc::clone(&client_routing),
         Arc::clone(&participating_set),
         Duration::from_millis(20),
-        outcome.self_lookup_ran,
+        outcome,
         stop.clone(),
     ));
 
@@ -769,15 +777,10 @@ async fn a_join_runs_the_self_lookup_once() -> anyhow::Result<()> {
     );
 
     set.join();
-    let mut held = false;
-    for _ in 0..200 {
-        if server.holds(client_id) {
-            held = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(held, "the self-lookup after the join reaches the server");
+    assert!(
+        await_held(&server, client_id).await,
+        "the self-lookup after the join reaches the server"
+    );
 
     // A second lookup would put the client back in the server's table.
     server
@@ -789,6 +792,102 @@ async fn a_join_runs_the_self_lookup_once() -> anyhow::Result<()> {
     assert!(
         !server.holds(client_id),
         "the join runs the self-lookup once"
+    );
+
+    // Leaving and joining again runs the self-lookup again.
+    set.leave();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    set.join();
+    assert!(
+        await_held(&server, client_id).await,
+        "a rejoin runs the self-lookup again"
+    );
+
+    stop.cancel();
+    task.await?;
+    client_ep.close().await;
+    server.endpoint.close().await;
+    server.accept_task.abort();
+    Ok(())
+}
+
+/// Poll for up to 10 s until `server` holds `peer` in its routing table.
+async fn await_held(server: &TestServer, peer: iroh::PublicKey) -> bool {
+    for _ in 0..200 {
+        if server.holds(peer) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// #3212: a participating node whose bootstrap self-lookup reached no peer
+/// runs it again on a later tick, and stops once a peer answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_self_lookup_that_reaches_no_peer_runs_again() -> anyhow::Result<()> {
+    use decdn_node::dht::bootstrap::run_join_lookup;
+    use tokio_util::sync::CancellationToken;
+
+    let client_sk = fresh_key();
+    let client_id = client_sk.public();
+    let client_node = NodeId::from_bytes(*client_id.as_bytes());
+    let server_sk = fresh_key();
+    let server_node = NodeId::from_bytes(*server_sk.public().as_bytes());
+    // At boot the only other participant is unreachable.
+    let unreachable = NodeId::from_bytes(*fresh_key().public().as_bytes());
+    let set = JoinableSet::new(client_id, [unreachable]);
+    set.join();
+    let server =
+        spin_up_server_with(server_sk, Arc::clone(&set) as Arc<dyn ParticipatingSet>).await?;
+    let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
+    // Loopback tests disable discovery; one `FindNode` resolves the path. It
+    // also enters the client in the server's table, so take it out again.
+    let _ = client::find_node(
+        &dht_conns(&client_ep),
+        EndpointAddr::new(server.id).with_ip_addr(server.addr),
+        server_node,
+        client_node,
+    )
+    .await?;
+    server.routing.lock().unwrap().remove(&client_node);
+
+    let participating_set: Arc<dyn ParticipatingSet> = Arc::clone(&set) as _;
+    let client_routing = Arc::new(Mutex::new(RoutingTable::new(client_node)));
+    let outcome = bootstrap::bootstrap(
+        &dht_conns(&client_ep),
+        client_id,
+        &client_routing,
+        &participating_set,
+    )
+    .await;
+    assert!(outcome.self_lookup_ran);
+    assert_eq!(outcome.find_node_ok, 0, "the only seed is unreachable");
+
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(run_join_lookup(
+        dht_conns(&client_ep),
+        client_id,
+        Arc::clone(&client_routing),
+        Arc::clone(&participating_set),
+        Duration::from_millis(20),
+        outcome,
+        stop.clone(),
+    ));
+
+    // The server becomes the reachable participant; a later self-lookup
+    // reaches it.
+    set.set_others([server_node]);
+    assert!(
+        await_held(&server, client_id).await,
+        "a self-lookup that reached no peer runs again"
+    );
+    // Once a peer has answered, no further self-lookup runs.
+    server.routing.lock().unwrap().remove(&client_node);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !server.holds(client_id),
+        "a self-lookup that reached a peer is done"
     );
 
     stop.cancel();

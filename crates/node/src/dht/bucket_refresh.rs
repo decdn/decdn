@@ -23,8 +23,8 @@
 //! unreachable, timeout) is silently ignored — the next tick will try
 //! the next bucket. Failure has no operator-actionable signal.
 //!
-//! A node that does not participate sends no refresh: every peer refuses
-//! it. Its ticks still stamp the refresh clock and publish
+//! A node that does not participate sends no refresh: no peer adds it to
+//! its routing table, so a refresh only costs the peers work. Its ticks still stamp the refresh clock and publish
 //! `decdn_dht_routing_table_size`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
