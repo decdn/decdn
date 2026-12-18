@@ -131,7 +131,7 @@ The foundation installs one policy at genesis and swaps it at any time with `set
 | Function | Caller | Effect |
 |----------|--------|--------|
 | `setVettingPolicy(policy)` | `FOUNDATION_ROLE` | Installs a vetting policy. Rejects the zero address, so a policy is always present and `addOrigin` fails closed. |
-| `addOrigin(namespaceId, operator)` | Vetted namespace owner | Seats one origin at once. Checks only the operator it adds: registered, not already seated, within `MAX_ORIGINS_PER_NAMESPACE` (a constant of 10, which bounds the `getOrigins` copy a node reads). |
+| `addOrigin(namespaceId, operator)` | Vetted namespace owner | Seats one origin at once. Checks only the operator it adds: registered, not already seated, within `MAX_ORIGINS_PER_NAMESPACE` (a constant of 10, which bounds the `getOrigins` copy a node reads). Also removes each seated address whose `migratedTo` chain ends at the operator, before the cap check. Thus one operator never holds two seats, and a removal of the operator lasts. |
 | `removeOrigin(namespaceId, operator)` | Namespace owner, or `FOUNDATION_ROLE` | Unseats one origin. Reverts on a non-member. An empty set leaves the namespace unassigned. |
 | `pruneInactiveOrigin(namespaceId, operator)` | Anyone | Reverts while the operator is registered. Moves the seat to the registered end of the operator's `migratedTo` chain when that address is not seated, else removes the seat. |
 | `suspendNamespace(namespaceId, noticeDigest)` | `EMERGENCY_ROLE` | Suspends the namespace for one term, once per namespace ([§ Namespace suspension](#namespace-suspension)). |

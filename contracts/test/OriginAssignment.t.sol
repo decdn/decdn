@@ -519,6 +519,48 @@ contract OriginAssignmentTest is Test {
         assertEq(oa.getOrigins(NS).length, 10);
     }
 
+    /// Seating the end of a two-hop chain drops the seat of the address the
+    /// chain starts at, so one operator never holds two seats.
+    function test_addOrigin_dropsSeatOfTwoHopPredecessor() public {
+        _vet(publisher);
+        _seat(opA);
+        address opD = address(0xD);
+        address opE = address(0xE);
+        opReg.setRegistered(opA, false);
+        opReg.setMigratedTo(opA, opD);
+        opReg.setMigratedTo(opD, opE);
+        opReg.setRegistered(opE, true);
+
+        vm.expectEmit(true, true, true, true);
+        emit OriginAssignment.InactiveOriginPruned(NS, opA, publisher);
+        vm.expectEmit(true, true, true, true);
+        emit OriginAssignment.OriginAdded(NS, opE, publisher);
+        _seat(opE);
+
+        address[] memory seats = oa.getOrigins(NS);
+        assertEq(seats.length, 1);
+        assertEq(seats[0], opE);
+        assertEq(oa.assignedNamespaceCount(), 1);
+    }
+
+    /// The dropped predecessor frees its slot first, so a full set takes the
+    /// address it migrated to.
+    function test_addOrigin_atCapTakesSuccessorOfSeatedAddress() public {
+        _vet(publisher);
+        _seatFull();
+        address opD = address(0xD);
+        address first = address(0x1000);
+        opReg.setRegistered(first, false);
+        opReg.setMigratedTo(first, opD);
+        opReg.setRegistered(opD, true);
+
+        _seat(opD);
+
+        assertTrue(oa.isAuthorizedOrigin(NS, opD));
+        assertFalse(oa.isAuthorizedOrigin(NS, first));
+        assertEq(oa.getOrigins(NS).length, 10);
+    }
+
     // -----------------------------------------------------------------
     // Foundation setter
     // -----------------------------------------------------------------

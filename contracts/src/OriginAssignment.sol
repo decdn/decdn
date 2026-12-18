@@ -199,8 +199,17 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     // -----------------------------------------------------------------
 
     /// @notice A vetted publisher seats one more operator as an origin for its
-    ///         own namespace. Effective immediately.
-    /// @dev Validation covers ONLY `operator`. Operators already in the set are
+    ///         own namespace. Effective immediately. Seating an address also
+    ///         drops each seated address whose `migratedTo` chain ends at it
+    ///         (`InactiveOriginPruned`), so one operator never holds two seats
+    ///         in one namespace. A dropped seat frees its slot before the cap
+    ///         check.
+    /// @dev Only this function can put an address and the end of its chain in
+    ///      one set: a migration target is an unused, unregistered address, and
+    ///      only a registered address takes a seat, so a seated address never
+    ///      becomes a migration target. Without the drop, a prune of the old
+    ///      address would seat the chain end again after its removal.
+    ///      Validation covers ONLY `operator`. Operators already in the set are
     ///      never re-checked, so a transient failure on a live origin cannot
     ///      block seating a new one (issue #1107). External `ownerOf` /
     ///      `isRegistered` reads precede the set write; safe under `nonReentrant`
@@ -227,6 +236,7 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
         // already spent.
         EnumerableSet.AddressSet storage set = _origins[namespaceId];
         if (set.contains(operator)) revert DuplicateOperator(operator);
+        _dropPredecessors(namespaceId, set, operator);
         uint256 seated = set.length();
         if (seated >= MAX_ORIGINS_PER_NAMESPACE) revert TooManyOrigins(seated + 1, MAX_ORIGINS_PER_NAMESPACE);
         // Necessarily true: the `contains` guard above already rejected a repeat.
@@ -409,16 +419,41 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     ///      migrated address cannot migrate again or be a migration target,
     ///      so the chain ends.
     function _registeredSuccessor(address operator) internal view returns (address) {
-        address end = address(0);
+        address end = _chainEnd(operator);
+        if (end == address(0) || !operatorRegistry.isRegistered(end)) return address(0);
+        return end;
+    }
+
+    /// @dev The address at the end of `operator`'s `migratedTo` chain, or zero
+    ///      when `operator` never migrated. It does not check registration.
+    function _chainEnd(address operator) internal view returns (address end) {
+        // `addOrigin` calls this once per seat, and the set holds at most
+        // `MAX_ORIGINS_PER_NAMESPACE` seats.
+        // slither-disable-next-line calls-loop
         for (address next = operatorRegistry.migratedTo(operator); next != address(0);) {
             end = next;
             // Only the operator lengthens the chain, one `migrate` per hop,
-            // and the pruner pays one read per hop.
+            // and the caller pays one read per hop.
             // slither-disable-next-line calls-loop
             next = operatorRegistry.migratedTo(next);
         }
-        if (end == address(0) || !operatorRegistry.isRegistered(end)) return address(0);
-        return end;
+    }
+
+    /// @dev Remove each address seated in `namespaceId` whose `migratedTo`
+    ///      chain ends at `operator`, and emit `InactiveOriginPruned` for it.
+    ///      The set holds at most `MAX_ORIGINS_PER_NAMESPACE` addresses. The
+    ///      loop walks a memory copy, because a removal reorders the set.
+    function _dropPredecessors(uint256 namespaceId, EnumerableSet.AddressSet storage set, address operator) internal {
+        address[] memory seats = set.values();
+        for (uint256 i = 0; i < seats.length; ++i) {
+            address seat = seats[i];
+            // slither-disable-next-line calls-loop
+            if (_chainEnd(seat) != operator) continue;
+            // Necessarily true: `seat` comes from the set and appears once.
+            // slither-disable-next-line unused-return
+            set.remove(seat);
+            emit InactiveOriginPruned(namespaceId, seat, msg.sender);
+        }
     }
 
     /// @dev Withdraw `namespaceId` from the key set once its last authorized

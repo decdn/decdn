@@ -92,7 +92,9 @@ mod sol_types {
             /// there is no pending state and no governance step. Reverts if the
             /// caller does not own the namespace, is not vetted, or the operator
             /// is not registered (`isRegistered`), is already seated, or would
-            /// exceed the fixed `MAX_ORIGINS_PER_NAMESPACE` cap.
+            /// exceed the fixed `MAX_ORIGINS_PER_NAMESPACE` cap. Also removes
+            /// each seated address whose `migratedTo` chain ends at the
+            /// operator (`InactiveOriginPruned`), before the cap check.
             function addOrigin(uint256 namespaceId, address operator) external;
 
             /// Namespace owner (own namespace) or governance (any) unseats one
