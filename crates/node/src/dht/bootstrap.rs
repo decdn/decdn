@@ -20,13 +20,19 @@
 //! handler's per-request `note_peer_seen` path, and the bucket-refresh
 //! task ([`super::bucket_refresh`]) eventually fills the K-closest
 //! buckets via `FindNode` probes of random per-bucket targets.
+//!
+//! Step 2 runs only while this node participates. Every receiver
+//! refuses a node outside the participating set, so its self-lookup
+//! would only cost the receivers work. [`run_join_lookup`] runs step 2
+//! when the node joins the set, with no restart.
 
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use decdn_client::Connections;
 use iroh::{EndpointAddr, PublicKey};
 use rand::seq::SliceRandom;
+use tokio_util::sync::CancellationToken;
 
 use crate::dht::chain_projection::with_lock;
 use crate::dht::client;
@@ -43,6 +49,11 @@ use crate::dht::routing::{NodeId, RoutingTable};
 /// per hour).
 pub const BOOTSTRAP_FANOUT: usize = 8;
 
+/// How often [`run_join_lookup`] reads this node's own participation.
+/// The participating set is a local read, so the poll costs nothing on the
+/// network. A join waits at most this long for its self-lookup.
+pub const JOIN_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Summary of a bootstrap run, returned for logs + tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootstrapOutcome {
@@ -50,6 +61,9 @@ pub struct BootstrapOutcome {
     pub seeds_seen: usize,
     /// Number of seeds inserted into the routing table.
     pub seeds_inserted: usize,
+    /// Whether step 2, the self-lookup, ran. It runs only while this node
+    /// participates.
+    pub self_lookup_ran: bool,
     /// Number of seeds we successfully `FindNode`'d (any response).
     pub find_node_ok: usize,
     /// Number of seeds whose `FindNode` failed (timeout, transport, etc).
@@ -59,17 +73,28 @@ pub struct BootstrapOutcome {
     pub closer_peers_inserted: usize,
 }
 
-/// Seed the routing table and run the initial self-lookup. Returns a
-/// summary so the runtime can log a single high-signal startup line.
+/// Summary of one self-lookup (step 2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SelfLookupOutcome {
+    /// Number of seeds we successfully `FindNode`'d (any response).
+    pub find_node_ok: usize,
+    /// Number of seeds whose `FindNode` failed (timeout, transport, etc).
+    pub find_node_err: usize,
+    /// Number of additional peers learned from `closer_nodes` responses
+    /// and inserted into the routing table.
+    pub closer_peers_inserted: usize,
+}
+
+/// Seed the routing table and, while this node participates, run the
+/// initial self-lookup. Returns a summary so the runtime can log a single
+/// high-signal startup line.
 ///
 /// Bootstrap is *best-effort* — a node that fails every seed connection
 /// still has a populated routing table from the participating-set seed step.
 /// The runtime SHOULD NOT abort startup on bootstrap failure.
-//
-// Linear "seed → fanout → join" sequence; splitting would scatter the
-// step-1/step-2 ADR-022 mapping across helpers and lose the visible
-// ordering that the seed table is populated BEFORE we go to network.
-#[allow(clippy::cognitive_complexity)]
+///
+/// A node that does not participate seeds its table and sends nothing:
+/// [`run_join_lookup`] runs the self-lookup once it joins.
 pub async fn bootstrap(
     conns: &Connections,
     self_id: PublicKey,
@@ -78,13 +103,7 @@ pub async fn bootstrap(
 ) -> BootstrapOutcome {
     let self_node_id = NodeId::from_bytes(*self_id.as_bytes());
     let seeds = participating_set.active_nodes();
-    let mut outcome = BootstrapOutcome {
-        seeds_seen: seeds.len(),
-        seeds_inserted: 0,
-        find_node_ok: 0,
-        find_node_err: 0,
-        closer_peers_inserted: 0,
-    };
+    let seeds_seen = seeds.len();
 
     // Step 1: seed the routing table directly. This is the part that
     // works even when every seed is unreachable: the table now knows
@@ -93,7 +112,7 @@ pub async fn bootstrap(
     // during which content discovery is unavailable" — inbound DHT
     // traffic (probes, FindNode queries from other nodes) immediately
     // routes through this seed set.
-    outcome.seeds_inserted = with_lock(routing, "dht routing table", |table| {
+    let seeds_inserted = with_lock(routing, "dht routing table", |table| {
         let mut inserted = 0usize;
         for &peer in &seeds {
             if peer == self_node_id {
@@ -108,7 +127,38 @@ pub async fn bootstrap(
         inserted
     });
 
-    // Step 2: parallel self-lookup against a fan-out of the seed set.
+    // Step 2 only while this node participates: every receiver refuses
+    // a node outside the set.
+    let self_lookup_ran = participating_set.is_active(&self_node_id);
+    let lookup = if self_lookup_ran {
+        self_lookup(conns, self_node_id, routing, participating_set).await
+    } else {
+        SelfLookupOutcome::default()
+    };
+
+    BootstrapOutcome {
+        seeds_seen,
+        seeds_inserted,
+        self_lookup_ran,
+        find_node_ok: lookup.find_node_ok,
+        find_node_err: lookup.find_node_err,
+        closer_peers_inserted: lookup.closer_peers_inserted,
+    }
+}
+
+/// Step 2: a parallel `FindNode(self)` against a fan-out of the
+/// participating set. Inserts every participating peer the responders name.
+//
+// Linear "shuffle → fanout → join" sequence; splitting would scatter the
+// step-2 ADR-022 mapping across helpers.
+#[allow(clippy::cognitive_complexity)]
+pub async fn self_lookup(
+    conns: &Connections,
+    self_node_id: NodeId,
+    routing: &Arc<Mutex<RoutingTable>>,
+    participating_set: &Arc<dyn ParticipatingSet>,
+) -> SelfLookupOutcome {
+    let mut outcome = SelfLookupOutcome::default();
     // The `ParticipatingSet` trait contract (line 30 of participating_set.rs) says:
     // "Order is unspecified; the caller MUST randomize before any
     // selection step that an attacker could influence (e.g. bootstrap
@@ -116,8 +166,11 @@ pub async fn bootstrap(
     // entries in on-chain insertion order, which an attacker who
     // submits transactions can influence — so we shuffle here to keep
     // the picks unpredictable from outside the node.
-    let mut seeds_shuffled: Vec<NodeId> =
-        seeds.into_iter().filter(|n| *n != self_node_id).collect();
+    let mut seeds_shuffled: Vec<NodeId> = participating_set
+        .active_nodes()
+        .into_iter()
+        .filter(|n| *n != self_node_id)
+        .collect();
     seeds_shuffled.shuffle(&mut rand::rng());
     let fanout: Vec<NodeId> = seeds_shuffled.into_iter().take(BOOTSTRAP_FANOUT).collect();
     let mut handles = Vec::with_capacity(fanout.len());
@@ -186,4 +239,50 @@ pub async fn bootstrap(
     }
 
     outcome
+}
+
+/// Long-running task: every `interval` it reads this node's own
+/// participation, and runs [`self_lookup`] when it changes from no to yes.
+/// `participated` is the state at the start: the bootstrap outcome's
+/// `self_lookup_ran`, so a join during startup is not missed. Exits on
+/// `stop`.
+///
+/// A node that leaves the set and joins again runs the self-lookup again.
+pub async fn run_join_lookup(
+    conns: Connections,
+    self_id: PublicKey,
+    routing: Arc<Mutex<RoutingTable>>,
+    participating_set: Arc<dyn ParticipatingSet>,
+    interval: Duration,
+    mut participated: bool,
+    stop: CancellationToken,
+) {
+    let self_node_id = NodeId::from_bytes(*self_id.as_bytes());
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await; // burn first tick — bootstrap read the state at t=0
+
+    loop {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => {
+                tracing::debug!("dht join lookup: shutdown signal received");
+                return;
+            }
+            _ = ticker.tick() => {
+                let active_now = participating_set.is_active(&self_node_id);
+                if active_now && !participated {
+                    let outcome =
+                        self_lookup(&conns, self_node_id, &routing, &participating_set).await;
+                    tracing::info!(
+                        find_node_ok = outcome.find_node_ok,
+                        find_node_err = outcome.find_node_err,
+                        closer_added = outcome.closer_peers_inserted,
+                        "dht: this node joined the participating set; self-lookup ran"
+                    );
+                }
+                participated = active_now;
+            }
+        }
+    }
 }

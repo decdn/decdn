@@ -894,6 +894,12 @@ async fn run_sweep_worker(
 /// task had to forward would give no such guarantee.
 ///
 /// Returns on shutdown so the runtime's `JoinSet` can drain it.
+///
+/// It sends only while this node participates: every receiver refuses a
+/// `Store` from a node outside the participating set. A node that does not
+/// participate still schedules each inserted hash, and each tick still drops
+/// evicted hashes and reschedules held ones, so after a join each held hash
+/// publishes at its next due time.
 //
 // Linear "shutdown? new commit? tick?" select loop. Splitting would
 // scatter the three-way priority across helpers; the function body
@@ -954,8 +960,13 @@ pub async fn run_republish(
                         // cycle (ADR 022 §Content Records and TTL). A hash
                         // whose publish reached no peer stays unannounced, so
                         // its next event retries.
+                        //
+                        // A node that does not participate sends nothing: the
+                        // hash stays unannounced and scheduled.
                         scheduler.schedule_steady_if_absent(hash_bytes);
-                        if !scheduler.is_announced(&hash_bytes) {
+                        if !scheduler.is_announced(&hash_bytes)
+                            && participating_set.is_active(&self_node_id)
+                        {
                             let accepted = publish_hash(
                                 &conns,
                                 self_node_id,
@@ -1051,6 +1062,11 @@ pub async fn run_republish(
                     // publish run detached below.
                     for hash in &held {
                         scheduler.schedule_steady(*hash);
+                    }
+                    // A node that does not participate sends no batch; each
+                    // held hash waits for its next cycle.
+                    if !participating_set.is_active(&self_node_id) {
+                        continue;
                     }
                     // One BatchStore per receiver (ADR 022 §STORE Flow
                     // Batched STORE) rather than a per-hash fan-out — the

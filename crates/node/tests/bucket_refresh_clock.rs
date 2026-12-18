@@ -98,3 +98,60 @@ async fn bucket_refresh_stamps_clock_after_first_pass() {
     let _ = stop_tx.send(());
     join.await.expect("refresh task joins cleanly");
 }
+
+/// #3212: a node that does not participate sends no refresh, since every peer
+/// would refuse it. The pass still stamps the clock, so the task reads as
+/// alive.
+#[tokio::test]
+async fn bucket_refresh_of_a_non_participant_asks_no_peer() {
+    let secret_key = SecretKey::generate();
+    let public = secret_key.public();
+    let endpoint = local_endpoint(secret_key).await;
+
+    // An unreachable participating peer: a `FindNode` to it fails and counts.
+    let peer = NodeId::from_bytes(*SecretKey::generate().public().as_bytes());
+    let routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
+        *public.as_bytes(),
+    ))));
+    routing.lock().unwrap().insert(peer);
+    let clock = Arc::new(AtomicU64::new(0));
+    let metrics = Arc::new(decdn_node::metrics::Metrics::new());
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    let join = tokio::spawn(run_bucket_refresh(
+        decdn_client::Connections::with_options(endpoint, decdn_protocol::ALPN_DHT, None, None),
+        public,
+        Arc::clone(&routing),
+        // The peer participates; this node does not.
+        Arc::new(decdn_node::dht::ConfigParticipatingSet::new(
+            std::collections::HashSet::from([peer]),
+        )),
+        stop_rx,
+        Duration::from_millis(50),
+        Arc::clone(&clock),
+        Arc::clone(&metrics),
+    ));
+
+    let mut stamped = 0;
+    for _ in 0..100 {
+        stamped = clock.load(Ordering::Relaxed);
+        if stamped != 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(stamped != 0, "the pass stamps the clock");
+    let _ = stop_tx.send(());
+    join.await.expect("refresh task joins cleanly");
+
+    let text = metrics.encode().expect("metrics encode");
+    assert!(
+        text.lines()
+            .any(|l| l == "decdn_dht_bucket_refresh_failures_total 0"),
+        "no refresh was sent, so none failed:\n{text}"
+    );
+    assert!(
+        text.lines().any(|l| l == "decdn_dht_routing_table_size 1"),
+        "the pass still publishes the table size:\n{text}"
+    );
+}

@@ -22,6 +22,9 @@
 //! This is a "best-effort hygiene" task: a refresh that fails (peer
 //! unreachable, timeout) is silently ignored — the next tick will try
 //! the next bucket. Failure has no operator-actionable signal.
+//!
+//! A node that does not participate sends no refresh: every peer refuses
+//! it. Its ticks still stamp the clock and the table size.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -65,6 +68,9 @@ pub const BUCKET_REFRESH_TICK: Duration = Duration::from_hours(1);
 ///
 /// A response names whatever ids its sender likes, so only the ones
 /// `participating_set` holds as participating enter the table.
+///
+/// A pass sends nothing while this node does not participate, and counts
+/// no failure. The pass after a join refreshes every bucket.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_bucket_refresh(
     conns: Connections,
@@ -89,9 +95,12 @@ pub async fn run_bucket_refresh(
                 return;
             }
             _ = ticker.tick() => {
-                let failures =
+                let failures = if participating_set.is_active(&self_node_id) {
                     refresh_all_non_empty_buckets(&conns, self_node_id, &routing, &participating_set)
-                        .await;
+                        .await
+                } else {
+                    0
+                };
                 for _ in 0..failures {
                     metrics.dht_bucket_refresh_failure();
                 }

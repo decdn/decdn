@@ -875,6 +875,9 @@ struct ChainHandlers<P: Provider + Clone + 'static> {
     attestations: Arc<crate::attestations::Attestations>,
     dht_handler: Arc<DhtHandler>,
     dht_routing: Arc<std::sync::Mutex<crate::dht::RoutingTable>>,
+    /// Whether the DHT bootstrap ran its self-lookup: it runs only while this
+    /// node participates. The join-lookup task starts from it.
+    dht_self_lookup_ran: bool,
     /// The `OperatorRegistry`'s `operator address → regionHint` projection
     /// (ADR 001 § Node Region Metadata), threaded to the node-origin pull path for candidate regions.
     registry_regions: Arc<std::sync::RwLock<std::collections::HashMap<Address, String>>>,
@@ -1493,8 +1496,8 @@ async fn build_chain_and_handlers(
 
     // Bootstrap (ADR 022 §Bootstrap): seed the routing table from the
     // participating set + parallel `FindNode(self.node_id)` against a
-    // fan-out of seeds. Best-effort — failures here log but don't
-    // abort startup.
+    // fan-out of seeds, the latter only while this node participates.
+    // Best-effort — failures here log but don't abort startup.
     let bootstrap_outcome = crate::dht::bootstrap::bootstrap(
         &infra.dht_conns,
         infra.secret_key.public(),
@@ -1505,6 +1508,7 @@ async fn build_chain_and_handlers(
     tracing::info!(
         seeds = bootstrap_outcome.seeds_seen,
         inserted = bootstrap_outcome.seeds_inserted,
+        self_lookup = bootstrap_outcome.self_lookup_ran,
         find_node_ok = bootstrap_outcome.find_node_ok,
         find_node_err = bootstrap_outcome.find_node_err,
         closer_added = bootstrap_outcome.closer_peers_inserted,
@@ -1535,6 +1539,7 @@ async fn build_chain_and_handlers(
         attestations,
         dht_handler,
         dht_routing,
+        dht_self_lookup_ran: bootstrap_outcome.self_lookup_ran,
         registry_regions,
         client_handler,
         shed_controller,
@@ -1867,6 +1872,18 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         cfg.cache.relay_foreign_namespaces,
         Arc::clone(&infra.node_metrics),
         cache_inserts_rx,
+        republish_stop.clone(),
+    ));
+
+    // A node that does not participate skips the bootstrap self-lookup
+    // (ADR 022 §Bootstrap). This task runs it when the node joins.
+    tasks.spawn(crate::dht::bootstrap::run_join_lookup(
+        infra.dht_conns.clone(),
+        infra.secret_key.public(),
+        Arc::clone(&ch.dht_routing),
+        Arc::clone(&ch.participating_set),
+        crate::dht::bootstrap::JOIN_POLL_INTERVAL,
+        ch.dht_self_lookup_ran,
         republish_stop.clone(),
     ));
 

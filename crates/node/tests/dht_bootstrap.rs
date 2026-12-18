@@ -23,7 +23,9 @@
 
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use decdn_common::config::ResolvedSecurity;
 use decdn_node::dht::attestation::test_support;
@@ -103,21 +105,87 @@ struct TestServer {
     id: iroh::PublicKey,
     routing: Arc<Mutex<RoutingTable>>,
     records: Arc<Mutex<RecordStore>>,
+    /// Connections the server has accepted.
+    accepted: Arc<AtomicUsize>,
     accept_task: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl TestServer {
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+
+    fn holds(&self, peer: iroh::PublicKey) -> bool {
+        self.routing
+            .lock()
+            .unwrap()
+            .contains(&NodeId::from_bytes(*peer.as_bytes()))
+    }
+}
+
+/// A participating set whose answer for one id, the node under test, changes
+/// when the test calls [`JoinableSet::join`]. Every other id gets a fixed
+/// answer.
+#[derive(Debug)]
+struct JoinableSet {
+    own: NodeId,
+    others: HashSet<NodeId>,
+    joined: AtomicBool,
+}
+
+impl JoinableSet {
+    fn new(own: iroh::PublicKey, others: impl IntoIterator<Item = NodeId>) -> Arc<Self> {
+        Arc::new(Self {
+            own: NodeId::from_bytes(*own.as_bytes()),
+            others: others.into_iter().collect(),
+            joined: AtomicBool::new(false),
+        })
+    }
+
+    fn join(&self) {
+        self.joined.store(true, Ordering::SeqCst);
+    }
+}
+
+impl ParticipatingSet for JoinableSet {
+    fn is_active(&self, node_id: &NodeId) -> bool {
+        if *node_id == self.own {
+            self.joined.load(Ordering::SeqCst)
+        } else {
+            self.others.contains(node_id)
+        }
+    }
+
+    fn active_nodes(&self) -> Vec<NodeId> {
+        let mut nodes: Vec<NodeId> = self.others.iter().copied().collect();
+        if self.joined.load(Ordering::SeqCst) {
+            nodes.push(self.own);
+        }
+        nodes
+    }
 }
 
 /// Spin up a DHT server with the given participating set + an empty routing
 /// table. Returns a [`TestServer`] handle.
 async fn spin_up_server(participating: HashSet<[u8; 32]>) -> anyhow::Result<TestServer> {
-    let secret = fresh_key();
+    let participating: HashSet<NodeId> =
+        participating.into_iter().map(NodeId::from_bytes).collect();
+    spin_up_server_with(
+        fresh_key(),
+        Arc::new(ConfigParticipatingSet::new(participating)),
+    )
+    .await
+}
+
+/// Spin up a DHT server under `secret` that reads `participating_set`.
+async fn spin_up_server_with(
+    secret: SecretKey,
+    participating_set: Arc<dyn ParticipatingSet>,
+) -> anyhow::Result<TestServer> {
     let id = secret.public();
     let metrics = Arc::new(Metrics::new());
     let limiter = permissive_limiter(&metrics);
     let rate_limiter = permissive_dht_rate_limiter(&metrics);
-    let participating: HashSet<NodeId> =
-        participating.into_iter().map(NodeId::from_bytes).collect();
-    let participating_set: Arc<dyn ParticipatingSet> =
-        Arc::new(ConfigParticipatingSet::new(participating));
     let routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
         *id.as_bytes(),
     ))));
@@ -135,6 +203,8 @@ async fn spin_up_server(participating: HashSet<[u8; 32]>) -> anyhow::Result<Test
     ));
     let (endpoint, addr) = local_endpoint(secret, vec![ALPN_DHT.to_vec()]).await?;
     let endpoint_bg = endpoint.clone();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_bg = Arc::clone(&accepted);
     let accept_task = tokio::spawn(async move {
         // Accept loop — single connection per test is sufficient.
         while let Some(incoming) = endpoint_bg.accept().await {
@@ -144,6 +214,7 @@ async fn spin_up_server(participating: HashSet<[u8; 32]>) -> anyhow::Result<Test
             let Ok(conn) = connecting.await else {
                 continue;
             };
+            accepted_bg.fetch_add(1, Ordering::SeqCst);
             let h = Arc::clone(&handler);
             tokio::spawn(async move {
                 let _ = h.accept(conn).await;
@@ -157,6 +228,7 @@ async fn spin_up_server(participating: HashSet<[u8; 32]>) -> anyhow::Result<Test
         id,
         routing,
         records,
+        accepted,
         accept_task,
     })
 }
@@ -252,9 +324,10 @@ async fn bootstrap_seeds_routing_and_runs_self_lookup() -> anyhow::Result<()> {
     let server = spin_up_server(HashSet::from([*client_id.as_bytes()])).await?;
     let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
 
-    // Seed: only the server's NodeId.
+    // Seed: the server's NodeId. C itself participates, so it runs step 2.
     let mut participating = HashSet::new();
     participating.insert(NodeId::from_bytes(*server.id.as_bytes()));
+    participating.insert(NodeId::from_bytes(*client_id.as_bytes()));
     let participating_set: Arc<dyn ParticipatingSet> =
         Arc::new(ConfigParticipatingSet::new(participating));
     let client_routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
@@ -285,8 +358,9 @@ async fn bootstrap_seeds_routing_and_runs_self_lookup() -> anyhow::Result<()> {
         &participating_set,
     )
     .await;
-    assert_eq!(outcome.seeds_seen, 1);
+    assert_eq!(outcome.seeds_seen, 2, "S and C itself");
     assert_eq!(outcome.seeds_inserted, 1, "S goes into C's table");
+    assert!(outcome.self_lookup_ran, "a participating node runs step 2");
     assert!(outcome.find_node_ok >= 1, "at least one FindNode succeeded");
 
     // C's routing table now contains S.
@@ -321,6 +395,7 @@ async fn bootstrap_refuses_a_lapsed_id_a_responder_names() -> anyhow::Result<()>
     let participating_set: Arc<dyn ParticipatingSet> =
         Arc::new(ConfigParticipatingSet::new(HashSet::from([
             NodeId::from_bytes(*server.id.as_bytes()),
+            NodeId::from_bytes(*client_id.as_bytes()),
         ])));
     let client_routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
         *client_id.as_bytes(),
@@ -532,6 +607,7 @@ async fn run_republish_publishes_immediately_on_cache_insert() -> anyhow::Result
         Arc::clone(&routing),
         Arc::new(ConfigParticipatingSet::new(HashSet::from([
             NodeId::from_bytes(*server.id.as_bytes()),
+            NodeId::from_bytes(*publisher_id.as_bytes()),
         ]))),
         Arc::clone(&scheduler),
         cache,
@@ -594,6 +670,222 @@ async fn run_republish_publishes_immediately_on_cache_insert() -> anyhow::Result
         "a hash that covers no block must not be published"
     );
 
+    publisher_ep.close().await;
+    server.endpoint.close().await;
+    server.accept_task.abort();
+    Ok(())
+}
+
+/// #3212: a node that does not participate fills its table from the chain and
+/// asks no seed for its neighbours: every receiver would refuse it.
+#[tokio::test(flavor = "multi_thread")]
+async fn bootstrap_of_a_non_participant_asks_no_peer() -> anyhow::Result<()> {
+    let client_sk = fresh_key();
+    let client_id = client_sk.public();
+    let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
+    // The seed is unreachable, so a `FindNode` to it would count as an error.
+    let seed = NodeId::from_bytes(*fresh_key().public().as_bytes());
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ConfigParticipatingSet::new(HashSet::from([seed])));
+    let client_routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
+        *client_id.as_bytes(),
+    ))));
+
+    let outcome = bootstrap::bootstrap(
+        &dht_conns(&client_ep),
+        client_id,
+        &client_routing,
+        &participating_set,
+    )
+    .await;
+
+    assert_eq!(outcome.seeds_inserted, 1, "the seed enters the table");
+    assert!(!outcome.self_lookup_ran);
+    assert_eq!(outcome.find_node_ok, 0, "no seed was asked");
+    assert_eq!(outcome.find_node_err, 0, "no seed was asked");
+    assert!(client_routing.lock().unwrap().contains(&seed));
+
+    client_ep.close().await;
+    Ok(())
+}
+
+/// #3212: a node that joins the participating set while it runs does its
+/// self-lookup then, once, with no restart. Before the join it sends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_runs_the_self_lookup_once() -> anyhow::Result<()> {
+    use decdn_node::dht::bootstrap::run_join_lookup;
+    use tokio_util::sync::CancellationToken;
+
+    let client_sk = fresh_key();
+    let client_id = client_sk.public();
+    let server_sk = fresh_key();
+    let server_node = NodeId::from_bytes(*server_sk.public().as_bytes());
+    // Client and server read the same set: the server admits the client to
+    // its table only once the client participates.
+    let set = JoinableSet::new(client_id, [server_node]);
+    let server =
+        spin_up_server_with(server_sk, Arc::clone(&set) as Arc<dyn ParticipatingSet>).await?;
+    let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
+    // Loopback tests disable discovery; one `FindNode` resolves the path.
+    let _ = client::find_node(
+        &dht_conns(&client_ep),
+        EndpointAddr::new(server.id).with_ip_addr(server.addr),
+        server_node,
+        NodeId::from_bytes(*client_id.as_bytes()),
+    )
+    .await?;
+    assert_eq!(server.accepted(), 1);
+    assert!(!server.holds(client_id));
+
+    let participating_set: Arc<dyn ParticipatingSet> = Arc::clone(&set) as _;
+    let client_routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
+        *client_id.as_bytes(),
+    ))));
+    let outcome = bootstrap::bootstrap(
+        &dht_conns(&client_ep),
+        client_id,
+        &client_routing,
+        &participating_set,
+    )
+    .await;
+    assert!(!outcome.self_lookup_ran);
+
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(run_join_lookup(
+        dht_conns(&client_ep),
+        client_id,
+        Arc::clone(&client_routing),
+        Arc::clone(&participating_set),
+        Duration::from_millis(20),
+        outcome.self_lookup_ran,
+        stop.clone(),
+    ));
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        server.accepted(),
+        1,
+        "a non-participant opens no connection"
+    );
+
+    set.join();
+    let mut held = false;
+    for _ in 0..200 {
+        if server.holds(client_id) {
+            held = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(held, "the self-lookup after the join reaches the server");
+
+    // A second lookup would put the client back in the server's table.
+    server
+        .routing
+        .lock()
+        .unwrap()
+        .remove(&NodeId::from_bytes(*client_id.as_bytes()));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !server.holds(client_id),
+        "the join runs the self-lookup once"
+    );
+
+    stop.cancel();
+    task.await?;
+    client_ep.close().await;
+    server.endpoint.close().await;
+    server.accept_task.abort();
+    Ok(())
+}
+
+/// #3212: a node that does not participate keeps its held hashes scheduled
+/// and sends no `Store`. Once it joins, a cache insert publishes again.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_republish_of_a_non_participant_sends_no_store() -> anyhow::Result<()> {
+    use decdn_node::dht::{RepublishScheduler, publish::run_republish};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    let publisher_sk = fresh_key();
+    let publisher_id = publisher_sk.public();
+    let holder = NodeId::from_bytes(*publisher_id.as_bytes());
+    let server = spin_up_server(HashSet::from([*publisher_id.as_bytes()])).await?;
+    let server_node = NodeId::from_bytes(*server.id.as_bytes());
+    let (publisher_ep, _) = local_endpoint(publisher_sk, vec![]).await?;
+    let routing = Arc::new(Mutex::new(RoutingTable::new(holder)));
+    routing.lock().unwrap().insert(server_node);
+    // Loopback tests disable discovery; one `FindNode` resolves the path.
+    let _ = client::find_node(
+        &dht_conns(&publisher_ep),
+        EndpointAddr::new(server.id).with_ip_addr(server.addr),
+        server_node,
+        holder,
+    )
+    .await?;
+
+    let cache_dir = tempfile::tempdir()?;
+    let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
+    let total = 4 * decdn_bao_range::CHUNK_GROUP_BYTES;
+    let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?, 3);
+    let (hash, ranges, bao) = bao_for(root, &plaintext, outboard, 0, total, total);
+    cache.admit_bao(hash, ranges, bao).await?;
+    let attestations = test_support::self_signing();
+    assert!(attestations.keep(*hash.as_bytes(), test_support::attest(*hash.as_bytes())));
+    let set = JoinableSet::new(publisher_id, [server_node]);
+    let scheduler = Arc::new(RepublishScheduler::new());
+    let (inserts_tx, inserts_rx) = broadcast::channel::<iroh_blobs::Hash>(16);
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(run_republish(
+        dht_conns(&publisher_ep),
+        publisher_id,
+        Arc::clone(&routing),
+        Arc::clone(&set) as Arc<dyn ParticipatingSet>,
+        Arc::clone(&scheduler),
+        cache,
+        attestations,
+        true,
+        Arc::new(Metrics::new()),
+        inserts_rx,
+        stop.clone(),
+    ));
+
+    // The loop handles events in order and finishes each before the next, so
+    // once the second hash is scheduled the first event is done.
+    let marker = iroh_blobs::Hash::from_bytes([0xA6u8; 32]);
+    inserts_tx.send(hash).unwrap();
+    inserts_tx.send(marker).unwrap();
+    for _ in 0..200 {
+        if scheduler.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let content = ContentHash::from_bytes(*hash.as_bytes());
+    assert_eq!(scheduler.len(), 2, "both hashes stay scheduled");
+    assert!(!scheduler.is_announced(&content));
+    assert_eq!(server.records.lock().unwrap().len(), 0, "no Store landed");
+    assert_eq!(
+        server.accepted(),
+        1,
+        "a non-participant opens no connection"
+    );
+
+    set.join();
+    inserts_tx.send(hash).unwrap();
+    let mut announced = false;
+    for _ in 0..200 {
+        if scheduler.is_announced(&content) {
+            announced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(announced, "after the join a cache insert publishes");
+    assert_eq!(server.records.lock().unwrap().len(), 1);
+
+    stop.cancel();
+    let _ = task.await;
     publisher_ep.close().await;
     server.endpoint.close().await;
     server.accept_task.abort();
@@ -1041,6 +1333,7 @@ impl Publisher {
             routing,
             Arc::new(ConfigParticipatingSet::new(HashSet::from([
                 NodeId::from_bytes(*server.id.as_bytes()),
+                holder,
             ]))),
             Arc::clone(&scheduler),
             cache.clone(),
