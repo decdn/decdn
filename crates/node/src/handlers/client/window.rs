@@ -154,9 +154,9 @@ impl ClientHandler {
     /// Before the payer's first proof the node only looks upstream: discovery
     /// and unpaid opens, for the size proof the answer carries. The first proof
     /// starts admission (`adm`, [`Self::admit_on_first_proof`]), and the first
-    /// proof that credits the stream takes the pin and the load-shed slot and
-    /// starts the fill ([`Self::acquire_first_credit`]), so an open the payer
-    /// does not pay fills nothing. This path claims the fill itself
+    /// proof that credits the stream takes the pin and the node-wide load-shed
+    /// slot and starts the fill ([`Self::acquire_first_credit`]), so an open
+    /// the payer does not pay fills nothing. This path claims the fill itself
     /// (`CacheEngine::claim_fill`) after that credit, so two concurrent
     /// same-hash misses share ONE upstream pull (the owner drives it; the second
     /// attaches as an observer). A refusal after the answer rides in a

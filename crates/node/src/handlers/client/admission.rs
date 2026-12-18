@@ -13,14 +13,15 @@
 //! chain read and starts no fill, and a refusal rides in a `StreamError` frame
 //! before any `ChunkData`.
 //!
-//! Admission decides and holds nothing. Its load-shed gate reads the pressure
-//! and takes no slot, because the funding gates can wait on a chain read and
-//! the proof that started them can be junk. The stream takes its
-//! [`ServeHold`], the node-wide and per-client slots and the blob pin
-//! (`InUse`), when a proof first credits it
+//! Admission takes only the stream's place against its own client's cap.
+//! The funding gates can wait on a chain read, and the proof that started
+//! them can be junk, so the stream takes the rest of its [`ServeHold`], its
+//! node-wide slot and the blob pin (`InUse`), when a proof first credits it
 //! ([`ClientHandler::acquire_credit`]). So an unpaid stream can neither shed
-//! paid serves nor hold a blob against capacity eviction. No load-shed gate
-//! runs there: the node has taken the payer's proof, so it serves the stream.
+//! another client's serves nor hold a blob against capacity eviction, and a
+//! client cannot pass its own cap with streams it has not paid yet. No
+//! load-shed gate runs at the first credit: the node has taken the payer's
+//! proof, so it serves the stream.
 //!
 //! The empty blob sells no byte and skips admission. A free stream, one this
 //! node quoted zero, admits at once with its hold and no funding gate.
@@ -143,15 +144,18 @@ pub(super) struct Admitted {
     pub(super) guards: SendGuards,
 }
 
-/// What a stream holds from its first credit to its end. A free stream holds it
-/// from its admission.
+/// What a stream holds from its admission to its end. Until a proof credits a
+/// paid stream, the hold is its place against its client's cap alone. A free
+/// stream holds all of it from its admission.
 #[derive(Debug)]
 #[must_use = "dropping the hold releases the stream's slot and pin"]
 pub(super) struct ServeHold {
-    /// The stream's node-wide and per-client load-shed slot.
-    _shed: ShedSlot,
-    /// The pin that keeps capacity eviction away from the stream's blob.
-    _pin: decdn_cache::InUse,
+    /// The stream's load-shed slot: per-client from admission, node-wide too
+    /// from the first credit.
+    shed: ShedSlot,
+    /// The pin that keeps capacity eviction away from the stream's blob, from
+    /// the first credit.
+    pin: Option<decdn_cache::InUse>,
 }
 
 /// Whether the node has accepted a payment proof on a connection: set when a
@@ -346,8 +350,9 @@ impl ClientHandler {
     /// Admit an open that answered before admission, once its payer's first
     /// proof is on the stream: the load-shed gate, the funding gates, then the
     /// lane the stream pays on, then the deposit gate. Returns the admitted
-    /// lane and the stream's send checks, or the refusal. The stream holds
-    /// nothing yet: it takes its [`ServeHold`] at its first credit.
+    /// lane and the stream's send checks, or the refusal. The stream holds only
+    /// its place against its client's cap: it takes the rest of its
+    /// [`ServeHold`] at its first credit.
     ///
     /// A request that names a pool this node does not accept refuses
     /// `UnacceptedPool` first, with no chain read. The load-shed
@@ -366,25 +371,20 @@ impl ClientHandler {
     ) -> Result<Admitted, ServeRejectReason> {
         if adm.is_free() {
             adm.proof_accepted.mark_free();
-            self.check_shed(&adm)?;
-            let hold = self.serve_hold(Hash::from_bytes(adm.req.hash), adm.client_node_id);
+            let mut hold = self.reserve_hold(&adm)?;
+            self.take_hold(&mut hold, Hash::from_bytes(adm.req.hash));
             return Ok(Admitted {
                 payer: None,
-                guards: SendGuards::free(
-                    adm.req.namespace_id,
-                    adm.proof_accepted,
-                    adm.client_node_id,
-                    hold,
-                ),
+                guards: SendGuards::free(adm.req.namespace_id, adm.proof_accepted, hold),
             });
         }
         // The payer's first proof starts admission. It is unchecked here, so
-        // the stream takes its hold, and the connection counts as paid, only
-        // once a proof credits the stream (`acquire_credit`).
+        // the stream takes the rest of its hold, and the connection counts as
+        // paid, only once a proof credits the stream (`acquire_credit`).
         let Some(deployment) = adm.deployment else {
             return Err(ServeRejectReason::UnacceptedPool);
         };
-        self.check_shed(&adm)?;
+        let hold = self.reserve_hold(&adm)?;
         let funding = self
             .funding_gates(
                 &adm.req,
@@ -431,12 +431,7 @@ impl ClientHandler {
             return Err(ServeRejectReason::InsufficientDeposit);
         }
         let guards = self
-            .send_guards(
-                &lane,
-                adm.req.namespace_id,
-                adm.proof_accepted,
-                adm.client_node_id,
-            )
+            .send_guards(&lane, adm.req.namespace_id, adm.proof_accepted, hold)
             .await;
         Ok(Admitted {
             payer: Some(Payer { lane_key, lane }),
@@ -444,20 +439,25 @@ impl ClientHandler {
         })
     }
 
-    /// The hold of one stream of `hash` from `client`.
-    pub(super) fn serve_hold(&self, hash: Hash, client: B256) -> ServeHold {
-        ServeHold {
-            _shed: self.shed.acquire(client),
-            _pin: self.cache.hold_in_use(hash),
+    /// Take the rest of a stream's hold of `hash`: count its slot against the
+    /// node and pin the blob. A second call does nothing.
+    pub(super) fn take_hold(&self, hold: &mut ServeHold, hash: Hash) {
+        if hold.pin.is_none() {
+            hold.shed.promote();
+            hold.pin = Some(self.cache.hold_in_use(hash));
         }
     }
 
     /// The load-shed gate: whether the node takes one more stream of the open's
-    /// tier. It takes no slot. It refuses `LoadShedHit` or `LoadShedMiss` by
-    /// the tier.
-    fn check_shed(&self, adm: &DeferredAdmission) -> Result<(), ServeRejectReason> {
+    /// tier. It refuses `LoadShedHit` or `LoadShedMiss` by the tier. A stream it
+    /// admits takes its place against its client's cap, and nothing more.
+    fn reserve_hold(&self, adm: &DeferredAdmission) -> Result<ServeHold, ServeRejectReason> {
         self.shed
             .check(adm.class, adm.client_node_id)
+            .map(|()| ServeHold {
+                shed: self.shed.reserve(adm.client_node_id),
+                pin: None,
+            })
             .map_err(|reason| {
                 self.metrics.load_shed_refused(reason);
                 tracing::debug!(

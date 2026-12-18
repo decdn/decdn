@@ -15335,6 +15335,16 @@ impl HoldFixture {
         view: Option<Arc<dyn decdn_node::pool_view::PoolView>>,
         high: u32,
     ) -> anyhow::Result<Self> {
+        Self::with_client_cap(cache, view, high, 0).await
+    }
+
+    /// [`Self::new`], with `per_client_serve_cap` set to `per_client`.
+    async fn with_client_cap(
+        cache: CacheEngine,
+        view: Option<Arc<dyn decdn_node::pool_view::PoolView>>,
+        high: u32,
+        per_client: u32,
+    ) -> anyhow::Result<Self> {
         let (store, signer, deposit) = seeded_store()?;
         let shed = decdn_node::load_shed::LoadShedController::from_config(
             &decdn_common::config::ResolvedLoadShed {
@@ -15342,7 +15352,7 @@ impl HoldFixture {
                 egress_budget_mbps: 0,
                 max_concurrent_serves_high: high,
                 max_concurrent_serves_low: high.saturating_sub(1),
-                per_client_serve_cap: 0,
+                per_client_serve_cap: per_client,
             },
         );
         let server_sk = fresh_key();
@@ -15708,6 +15718,51 @@ async fn an_advancing_voucher_that_cannot_pay_its_share_draws_the_watermark() ->
         ),
         other => anyhow::bail!("expected the watermark, got {other:?}"),
     }
+    fx.shutdown().await
+}
+
+/// An admitted stream that no proof has credited holds no node-wide slot, but
+/// it counts against its client's own cap. A client cannot open many streams
+/// before any of them is paid, pay them all together and so pass its cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uncredited_stream_counts_against_its_clients_cap() -> anyhow::Result<()> {
+    let payload = vec![0x3Fu8; 3 * 1024 * 1024];
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    let fx = HoldFixture::with_client_cap(cache, None, 2, 1).await?;
+    // Other clients' serves fill the node, so the per-client cap applies.
+    let others = [0xA1u8, 0xA2].map(|b| fx.shed.acquire(B256::repeat_byte(b)));
+
+    let (mut first_send, mut first_recv) = fx.open_uncredited(hash).await?;
+    anyhow::ensure!(
+        fx.shed.node_in_flight() == 2 && !fx.cache.is_in_use(hash),
+        "an uncredited stream holds no node-wide slot and no pin"
+    );
+
+    let (mut send, mut recv, resp, _) = open_and_read_answer(
+        fx.warm.connection(),
+        &whole_blob_request(*hash.as_bytes()),
+        Some(&fx.ext),
+    )
+    .await?;
+    anyhow::ensure!(resp.body.ok, "the open answers before admission");
+    open_chain(
+        &mut send,
+        &fx.signer,
+        chain_root(),
+        RATE_PER_MB,
+        U256::ZERO,
+        0,
+    )
+    .await?;
+    match tokio::time::timeout(Duration::from_secs(8), read_client_msg(&mut recv)).await?? {
+        ClientMessage::StreamError(StreamError::NotFound) => {}
+        other => anyhow::bail!("the client's second stream must be shed, got {other:?}"),
+    }
+
+    // The first stream still pays and is served.
+    release(&mut first_send, 1).await?;
+    read_exact_chunks(&mut first_recv, HARNESS_INTERVAL_BYTES).await?;
+    drop(others);
     fx.shutdown().await
 }
 

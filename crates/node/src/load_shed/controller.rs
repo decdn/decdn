@@ -78,11 +78,19 @@ impl LoadShedController {
     }
 
     /// Take a slot for `client`, whatever the pressure. The caller passed
-    /// [`Self::check`] first: a paid stream takes its slot at its first credit, a
-    /// free stream at once.
+    /// [`Self::check`] first.
     #[must_use]
     pub fn acquire(&self, client: B256) -> ShedSlot {
         self.state.acquire(client)
+    }
+
+    /// Take a slot for `client` that counts against the client alone, whatever
+    /// the pressure. The caller passed [`Self::check`] first. A paid stream
+    /// reserves at admission and promotes the slot at its first credit
+    /// ([`ShedSlot::promote`]).
+    #[must_use]
+    pub fn reserve(&self, client: B256) -> ShedSlot {
+        self.state.reserve(client)
     }
 
     /// Feed delivered bytes into the egress meter (delivery hot path). `bytes`

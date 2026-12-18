@@ -16,7 +16,7 @@ use super::proof_wait::ChunkProofs;
 use super::serve_waits::{ServeWaits, Wait};
 use super::voucher::StreamAnchor;
 use super::{
-    Arc, B256, BufferedProofReader, ClientHandler, Connection, Hash, LaneDeliveryState, LaneId,
+    Arc, BufferedProofReader, ClientHandler, Connection, Hash, LaneDeliveryState, LaneId,
     MAX_PROOFS_PER_CHUNK, Mutex, RecvStream, SendStream, U256, VoucherRejectReason, VoucherStop,
 };
 
@@ -37,21 +37,19 @@ pub(super) struct SendGuards {
     interval: Duration,
     /// The connection's paid mark, set when a proof on this stream commits.
     proof_accepted: ProofAccepted,
-    /// The requesting peer's node id, the load-shed slot's per-client key.
-    client_node_id: B256,
-    /// The stream's load-shed slot and blob pin, or `None` until a proof
-    /// credits the stream.
-    hold: Option<ServeHold>,
+    /// The stream's load-shed slot and blob pin. Until a proof credits the
+    /// stream, its slot counts against its client alone and it pins nothing.
+    hold: ServeHold,
 }
 
 impl SendGuards {
     /// The checks state for a free stream: the takedown and attestation
     /// checks alone run before each send, since the stream reads no pool and
-    /// holds no cap. It has its `hold` from admission, because no proof comes.
+    /// holds no cap. It has its whole `hold` from admission, because no proof
+    /// comes.
     pub(super) fn free(
         namespace: [u8; 32],
         proof_accepted: ProofAccepted,
-        client_node_id: B256,
         hold: ServeHold,
     ) -> Self {
         Self {
@@ -60,8 +58,7 @@ impl SendGuards {
             last_pool_check: Instant::now(),
             interval: Duration::MAX,
             proof_accepted,
-            client_node_id,
-            hold: Some(hold),
+            hold,
         }
     }
 }
@@ -78,14 +75,14 @@ pub(super) enum Acquired {
 
 impl ClientHandler {
     /// The checks state for one stream. `namespace` is the request's
-    /// namespace. The clock starts now, because admission already verified
-    /// solvency once.
+    /// namespace, and `hold` the stream's place against its client's cap. The
+    /// clock starts now, because admission already verified solvency once.
     pub(super) async fn send_guards(
         &self,
         lane: &Arc<Mutex<LaneDeliveryState>>,
         namespace: [u8; 32],
         proof_accepted: ProofAccepted,
-        client_node_id: B256,
+        hold: ServeHold,
     ) -> SendGuards {
         SendGuards {
             namespace,
@@ -93,8 +90,7 @@ impl ClientHandler {
             last_pool_check: Instant::now(),
             interval: self.pool_recheck_interval(),
             proof_accepted,
-            client_node_id,
-            hold: None,
+            hold,
         }
     }
 
@@ -190,7 +186,7 @@ impl ClientHandler {
     /// per-frame proof-wait ceiling and the no-progress timeout of
     /// [`super::proof_wait`] end a payer that sends nothing.
     ///
-    /// The first proof that credits the stream takes the stream's
+    /// The first proof that credits the stream takes the rest of the stream's
     /// [`ServeHold`]. Load pressure does not refuse it: the node has taken the
     /// payer's proof, and admission already ran the load-shed gate.
     ///
@@ -282,9 +278,7 @@ impl ClientHandler {
                     // to claim buys no idle slot.
                     if credited_bytes > 0 {
                         guards.proof_accepted.mark();
-                        if guards.hold.is_none() {
-                            guards.hold = Some(self.serve_hold(hash, guards.client_node_id));
-                        }
+                        self.take_hold(&mut guards.hold, hash);
                     }
                     *paid = paid.saturating_add(credited_bytes);
                 }
