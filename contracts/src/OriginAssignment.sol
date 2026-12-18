@@ -43,7 +43,8 @@ import { IVettingPolicy } from "./interfaces/IVettingPolicy.sol";
 ///         no deposit, so seating checks registration only.
 ///         `pruneInactiveOrigin` keeps the set from accumulating operators
 ///         that have left the registry, and moves a migrated operator's seat
-///         to its registered successor.
+///         to its registered successor. `addOrigin` drops each seat whose
+///         `migratedTo` chain ends at the address it seats.
 contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     using EnumerableSet for EnumerableSet.AddressSet;
     using EnumerableSet for EnumerableSet.UintSet;
@@ -127,6 +128,10 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
 
     event OriginAdded(uint256 indexed namespaceId, address indexed operator, address indexed by);
     event OriginRemoved(uint256 indexed namespaceId, address indexed operator, address indexed by);
+    /// @notice `operator`, which has left the registry, left the set: through
+    ///         a `pruneInactiveOrigin`, or through an `addOrigin` that seated
+    ///         the end of `operator`'s `migratedTo` chain. `pruner` is the
+    ///         caller.
     event InactiveOriginPruned(uint256 indexed namespaceId, address indexed operator, address indexed pruner);
     /// @notice A prune moved `from`'s seat to `to`, the registered end of
     ///         `from`'s `migratedTo` chain.
@@ -202,18 +207,27 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     ///         own namespace. Effective immediately. Seating an address also
     ///         drops each seated address whose `migratedTo` chain ends at it
     ///         (`InactiveOriginPruned`), so one operator never holds two seats
-    ///         in one namespace. A dropped seat frees its slot before the cap
-    ///         check.
-    /// @dev Only this function can put an address and the end of its chain in
-    ///      one set: a migration target is an unused, unregistered address, and
-    ///      only a registered address takes a seat, so a seated address never
-    ///      becomes a migration target. Without the drop, a prune of the old
-    ///      address would seat the chain end again after its removal.
+    ///         in one namespace and a later removal of the address lasts. A
+    ///         dropped seat frees its slot before the cap check.
+    /// @dev This function is the only path that could seat an address beside
+    ///      the end of its own chain: a migration target is an address that
+    ///      never registered, and only a registered address takes a seat, so a
+    ///      seated address never becomes a migration target. Without the drop,
+    ///      a prune of the old address would seat the chain end again after
+    ///      its removal.
+    ///      The drop walks the whole `migratedTo` chain of every seat, so the
+    ///      gas of this call grows with the chain lengths, about one external
+    ///      read per hop. Only the seated operator lengthens its own chain, one
+    ///      `migrate` per hop. A chain long enough to push this call past the
+    ///      block gas limit blocks seating in the namespace until the
+    ///      publisher or the foundation calls `removeOrigin` on that seat,
+    ///      which reads no chain.
     ///      Validation covers ONLY `operator`. Operators already in the set are
     ///      never re-checked, so a transient failure on a live origin cannot
-    ///      block seating a new one (issue #1107). External `ownerOf` /
-    ///      `isRegistered` reads precede the set write; safe under `nonReentrant`
-    ///      (the reads are views).
+    ///      block seating a new one (issue #1107). The external reads
+    ///      (`isVetted`, `ownerOf`, `isRegistered`, `migratedTo`) mix with the
+    ///      set writes; this is safe under `nonReentrant`, because every
+    ///      external call is a view.
     // slither-disable-next-line reentrancy-no-eth
     function addOrigin(uint256 namespaceId, address operator) external nonReentrant {
         // Vetting first: it is the blocking prerequisite an unvetted caller must
@@ -230,10 +244,12 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
         // Duplicate BEFORE cap: re-adding an operator that is already seated is a
         // caller error whatever the set size, and reporting `TooManyOrigins` for
         // it would name a count the set never reaches.
-        // Both guards read before writing. Reacting to `add`'s return value
-        // instead would make a doomed at-cap call pay for two SSTOREs it then
-        // throws away, because a revert refunds only the gas left, not the gas
-        // already spent.
+        // Both guards read the set instead of reacting to `add`'s return
+        // value, which would make a doomed at-cap call pay for two SSTOREs it
+        // then throws away, because a revert refunds only the gas left, not
+        // the gas already spent. The cap guard follows the drop, so a call
+        // that frees a slot passes, and a call that drops nothing and meets
+        // the cap reverts before any write.
         EnumerableSet.AddressSet storage set = _origins[namespaceId];
         if (set.contains(operator)) revert DuplicateOperator(operator);
         _dropPredecessors(namespaceId, set, operator);
@@ -276,12 +292,15 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     ///         The seat of an operator that migrated follows it. The seat moves
     ///         to the end of the `migratedTo` chain when that address is
     ///         registered and not seated (`OriginMigrated`). Otherwise the call
-    ///         removes it (`InactiveOriginPruned`). Consumers route to the new
-    ///         address only after the move. Only a `migrate` that the operator
-    ///         sends and the new address signs sets the target, so a caller
-    ///         cannot choose it. The publisher can `removeOrigin` the new
-    ///         address. The move swaps one seat for another, so it succeeds
-    ///         when the set is at the cap and keeps the namespace assigned.
+    ///         removes it (`InactiveOriginPruned`). `addOrigin` keeps an
+    ///         address and its chain end out of one set, so the "seated" case
+    ///         is a defensive branch, and a removal of the chain end lasts.
+    ///         Consumers route to the new address only after the move. Only a
+    ///         `migrate` that the operator sends and the new address signs
+    ///         sets the target, so a caller cannot choose it. The publisher can
+    ///         `removeOrigin` the new address. The move swaps one seat for
+    ///         another, so it succeeds when the set is at the cap and keeps the
+    ///         namespace assigned.
     // slither-disable-next-line reentrancy-no-eth
     function pruneInactiveOrigin(uint256 namespaceId, address operator) external nonReentrant {
         // aderyn-ignore-next-line(reentrancy-state-change)
@@ -413,11 +432,7 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     // Internal
     // -----------------------------------------------------------------
 
-    /// @dev The registered address at the end of `operator`'s `migratedTo`
-    ///      chain, or zero when `operator` never migrated or the end has left
-    ///      the registry. Each hop is a `migrate` the operator sent, and a
-    ///      migrated address cannot migrate again or be a migration target,
-    ///      so the chain ends.
+    /// @dev `_chainEnd(operator)` when that address is registered, else zero.
     function _registeredSuccessor(address operator) internal view returns (address) {
         address end = _chainEnd(operator);
         if (end == address(0) || !operatorRegistry.isRegistered(end)) return address(0);
@@ -426,9 +441,13 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
 
     /// @dev The address at the end of `operator`'s `migratedTo` chain, or zero
     ///      when `operator` never migrated. It does not check registration.
+    ///      Each hop is a `migrate` the operator sent, and a migrated address
+    ///      cannot migrate again or be a migration target, so the chain ends.
+    ///      The walk has no hop bound: its gas grows with the chain length,
+    ///      which only the operator sets.
     function _chainEnd(address operator) internal view returns (address end) {
-        // `addOrigin` calls this once per seat, and the set holds at most
-        // `MAX_ORIGINS_PER_NAMESPACE` seats.
+        // `_dropPredecessors` calls this once per seat, at most
+        // `MAX_ORIGINS_PER_NAMESPACE` times.
         // slither-disable-next-line calls-loop
         for (address next = operatorRegistry.migratedTo(operator); next != address(0);) {
             end = next;
@@ -442,7 +461,10 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     /// @dev Remove each address seated in `namespaceId` whose `migratedTo`
     ///      chain ends at `operator`, and emit `InactiveOriginPruned` for it.
     ///      The set holds at most `MAX_ORIGINS_PER_NAMESPACE` addresses. The
-    ///      loop walks a memory copy, because a removal reorders the set.
+    ///      loop walks a memory copy, because a removal reorders the set. It
+    ///      does not call `_pruneEmptyNamespace`: the set can empty here, but
+    ///      `addOrigin` adds `operator` right after, so the namespace stays
+    ///      assigned.
     function _dropPredecessors(uint256 namespaceId, EnumerableSet.AddressSet storage set, address operator) internal {
         address[] memory seats = set.values();
         for (uint256 i = 0; i < seats.length; ++i) {

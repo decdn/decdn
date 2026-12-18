@@ -446,9 +446,14 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         oa.removeOrigin(1, to);
         vm.stopPrank();
 
+        // `addOrigin` dropped the old seat, so the prune has no seat to move.
         vm.prank(makeAddr("anyone"));
-        // The fix drops the old seat at `addOrigin`, so this prune reverts.
-        try oa.pruneInactiveOrigin(1, from) { } catch { }
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.NotAuthorizedOrigin.selector, uint256(1), from));
+        oa.pruneInactiveOrigin(1, from);
+
         assertFalse(oa.isAuthorizedOrigin(1, to), "removed origin is seated again");
+        assertFalse(oa.isAuthorizedOrigin(1, from));
+        assertEq(oa.getOrigins(1).length, 0);
+        assertEq(oa.assignedNamespaceCount(), 0);
     }
 }

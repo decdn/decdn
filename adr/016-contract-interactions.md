@@ -252,7 +252,7 @@ An operator holds two keys. Each rotates through one call.
 | Registration, deposit, declaration, floor | Kept | Moved to the new address |
 | Participation run | Kept, with tenure | Carried, but tenure restarts in the current epoch; the new address holds no capacity in that epoch |
 | NodeId and its bind epoch | New NodeId; bind epoch moves to the current epoch | Moved unchanged |
-| Origin seats | Kept | Move to the new address at the next `pruneInactiveOrigin` |
+| Origin seats | Kept | Move to the new address at the next `pruneInactiveOrigin`; an `addOrigin` of the new address removes the old seat |
 | Local reputation and credit-window history that peers keep for the operator (keyed by operator address, [ADR 008](008-reputation.md#local-scoring), [ADR 003 § Credit Window](003-payments.md#credit-window)) | Kept | Reset |
 | DHT routing-table position | Reset (new NodeId) | Kept |
 | Lanes paying the operator, pools the operator owns or signs for | Kept | Stay on the old address: the old key redeems, signs, closes and reclaims them |

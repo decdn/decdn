@@ -14,7 +14,9 @@
 //! its own namespaces instantly, one operator at a time. So every event here is
 //! a one-seat delta — `OriginAdded` seats one, `OriginRemoved` /
 //! `InactiveOriginPruned` remove one, and `OriginMigrated` moves one to the
-//! registered end of its operator's `migratedTo` chain. Namespace 0 has no publisher
+//! registered end of its operator's `migratedTo` chain. One `addOrigin` can emit
+//! an `InactiveOriginPruned` for each seat whose `migratedTo` chain ends at the
+//! operator, before its `OriginAdded`. Namespace 0 has no publisher
 //! and no authorized origins, so `getOrigins(0)` is always empty.
 //!
 //! A `VETTER_ROLE` holder on the installed policy (an operator, a sign-up
@@ -105,7 +107,8 @@ mod sol_types {
             /// from `namespaceId`'s set. When `operator` migrated and the end of
             /// its `migratedTo` chain is registered and not seated, the seat
             /// moves there (`OriginMigrated`). Otherwise the seat goes
-            /// (`InactiveOriginPruned`). Reverts `OperatorStillRegistered`
+            /// (`InactiveOriginPruned`). `addOrigin` keeps an address and its
+            /// chain end out of one set, so a removal of the chain end lasts. Reverts `OperatorStillRegistered`
             /// for a registered operator and `NotAuthorizedOrigin` for one not
             /// seated.
             function pruneInactiveOrigin(uint256 namespaceId, address operator) external;
@@ -131,8 +134,10 @@ mod sol_types {
                 address indexed by
             );
 
-            /// An `operator` that left the registry was permissionlessly
-            /// pruned from `namespaceId`'s authorized set. Same cache effect as a removal (remove one).
+            /// An `operator` that left the registry left `namespaceId`'s
+            /// authorized set: through a permissionless `pruneInactiveOrigin`,
+            /// or through an `addOrigin` that seated the end of its
+            /// `migratedTo` chain. `pruner` is the caller. Same cache effect as a removal (remove one).
             event InactiveOriginPruned(
                 uint256 indexed namespaceId,
                 address indexed operator,
