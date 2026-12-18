@@ -719,8 +719,9 @@ async fn bootstrap_of_a_non_participant_asks_no_peer() -> anyhow::Result<()> {
 
 /// #3212: a node that joins the participating set while it runs does its
 /// self-lookup then, once, with no restart. Before the join it sends nothing.
+/// A node that leaves the set and joins again runs the self-lookup again.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_join_runs_the_self_lookup_once() -> anyhow::Result<()> {
+async fn each_join_runs_the_self_lookup_once() -> anyhow::Result<()> {
     use decdn_node::dht::bootstrap::run_join_lookup;
     use tokio_util::sync::CancellationToken;
 

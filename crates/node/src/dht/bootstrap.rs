@@ -16,16 +16,18 @@
 //! Step 2 runs in parallel against up to a small fan-out of the seed
 //! set, with a generous timeout. Failures are non-fatal — a node that
 //! can't reach any seed at boot still has a populated routing table
-//! from step 1; subsequent inbound traffic refreshes it via the
-//! handler's per-request `note_peer_seen` path, and, while this node
-//! participates, the bucket-refresh task ([`super::bucket_refresh`])
-//! eventually fills the K-closest buckets via `FindNode` probes of random
-//! per-bucket targets.
+//! from step 1. While this node participates, inbound traffic refreshes
+//! the table via the handler's per-request `note_peer_seen` path, and the
+//! bucket-refresh task ([`super::bucket_refresh`]) eventually fills the
+//! K-closest buckets via `FindNode` probes of random per-bucket targets.
 //!
 //! Step 2 runs only while this node participates. A receiver answers a
 //! `FindNode` from a node outside the participating set, but does not add
 //! that node to its routing table. Such a self-lookup cannot make other
-//! nodes learn this node, so it only costs the receivers work.
+//! nodes learn this node, and it costs the receivers work. The node pays
+//! for its silence: no peer adds it, so no inbound traffic refreshes its
+//! table either. Its table keeps the participants step 1 seeded and learns
+//! none that join later, and its `FindValue` lookups start from that table.
 //! [`run_join_lookup`] runs step 2 when the node joins the set, with no
 //! restart, and again while no self-lookup has reached a peer.
 
@@ -75,6 +77,9 @@ pub struct BootstrapOutcome {
     /// Number of additional peers learned from `closer_nodes` responses
     /// and inserted into the routing table.
     pub closer_peers_inserted: usize,
+    /// Number of participating-set entries the self-lookup skipped because
+    /// they are not valid Ed25519 public keys.
+    pub invalid_entries: usize,
 }
 
 /// Summary of one self-lookup (step 2).
@@ -87,6 +92,10 @@ pub struct SelfLookupOutcome {
     /// Number of additional peers learned from `closer_nodes` responses
     /// and inserted into the routing table.
     pub closer_peers_inserted: usize,
+    /// Number of participating-set entries skipped because they are not
+    /// valid Ed25519 public keys. They are never asked, so they count in
+    /// neither `find_node_ok` nor `find_node_err`.
+    pub invalid_entries: usize,
 }
 
 /// Seed the routing table and, while this node participates, run the
@@ -147,11 +156,17 @@ pub async fn bootstrap(
         find_node_ok: lookup.find_node_ok,
         find_node_err: lookup.find_node_err,
         closer_peers_inserted: lookup.closer_peers_inserted,
+        invalid_entries: lookup.invalid_entries,
     }
 }
 
 /// Step 2: a parallel `FindNode(self)` against a fan-out of the
 /// participating set. Inserts every participating peer the responders name.
+///
+/// An entry that is not a valid Ed25519 public key is skipped before the
+/// fan-out is picked and counted in
+/// [`SelfLookupOutcome::invalid_entries`]. It logs no line of its own: the
+/// caller reports the count, so a retried self-lookup does not repeat it.
 //
 // Linear "shuffle → fanout → join" sequence; splitting would scatter the
 // step-2 ADR-022 mapping across helpers.
@@ -170,32 +185,31 @@ pub async fn self_lookup(
     // entries in on-chain insertion order, which an attacker who
     // submits transactions can influence — so we shuffle here to keep
     // the picks unpredictable from outside the node.
-    let mut seeds_shuffled: Vec<NodeId> = participating_set
-        .active_nodes()
-        .into_iter()
-        .filter(|n| *n != self_node_id)
-        .collect();
+    let mut seeds_shuffled: Vec<(NodeId, PublicKey)> = Vec::new();
+    for peer in participating_set.active_nodes() {
+        if peer == self_node_id {
+            continue;
+        }
+        match PublicKey::from_bytes(peer.as_bytes()) {
+            Ok(pk) => seeds_shuffled.push((peer, pk)),
+            Err(e) => {
+                // Config rot in the participating set: skip the entry.
+                outcome.invalid_entries += 1;
+                tracing::debug!(
+                    peer = %peer,
+                    error = %e,
+                    "dht bootstrap: participating_set entry is not a valid Ed25519 public key"
+                );
+            }
+        }
+    }
     seeds_shuffled.shuffle(&mut rand::rng());
-    let fanout: Vec<NodeId> = seeds_shuffled.into_iter().take(BOOTSTRAP_FANOUT).collect();
+    let fanout: Vec<(NodeId, PublicKey)> =
+        seeds_shuffled.into_iter().take(BOOTSTRAP_FANOUT).collect();
     let mut handles = Vec::with_capacity(fanout.len());
-    for peer in fanout {
+    for (target_id, target_pk) in fanout {
         let conns = conns.clone();
-        let target_id = peer;
         handles.push(tokio::spawn(async move {
-            let target_pk = match PublicKey::from_bytes(target_id.as_bytes()) {
-                Ok(k) => k,
-                Err(e) => {
-                    // A participating-set entry that doesn't decode as an
-                    // Ed25519 public key is operator config rot; log
-                    // and skip rather than aborting bootstrap.
-                    tracing::warn!(
-                        peer = %target_id,
-                        error = %e,
-                        "dht bootstrap: participating_set entry is not a valid Ed25519 public key"
-                    );
-                    return (target_id, Err(anyhow::anyhow!("invalid pubkey: {e}")));
-                }
-            };
             let addr = EndpointAddr::new(target_pk);
             let result = client::find_node(&conns, addr, self_node_id, self_node_id).await;
             (target_id, result)
@@ -317,7 +331,7 @@ pub async fn run_join_lookup(
                             closer_added = outcome.closer_peers_inserted,
                             "dht: self-lookup ran"
                         );
-                    } else if outcome.find_node_err == 0 {
+                    } else if outcome.find_node_err == 0 && outcome.invalid_entries == 0 {
                         tracing::debug!(
                             "dht: self-lookup found no other participant to ask; it runs \
                              again on the next tick"
@@ -325,6 +339,7 @@ pub async fn run_join_lookup(
                     } else if warned {
                         tracing::debug!(
                             find_node_err = outcome.find_node_err,
+                            invalid_entries = outcome.invalid_entries,
                             "dht: self-lookup reached no peer again; it runs again on the \
                              next tick"
                         );
@@ -332,6 +347,7 @@ pub async fn run_join_lookup(
                         warned = true;
                         tracing::warn!(
                             find_node_err = outcome.find_node_err,
+                            invalid_entries = outcome.invalid_entries,
                             "dht: self-lookup reached no peer; it runs again on each tick \
                              until one answers"
                         );

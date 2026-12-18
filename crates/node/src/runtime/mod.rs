@@ -1515,6 +1515,13 @@ async fn build_chain_and_handlers(
         closer_added = bootstrap_outcome.closer_peers_inserted,
         "dht bootstrap complete"
     );
+    if bootstrap_outcome.invalid_entries > 0 {
+        tracing::warn!(
+            invalid_entries = bootstrap_outcome.invalid_entries,
+            "dht bootstrap: participating set holds entries that are not valid Ed25519 \
+             public keys; the self-lookup skips them"
+        );
+    }
     if !bootstrap_outcome.self_lookup_ran {
         // Expected for an origin with no deposit (ADR 042 § Origins); a
         // surprise otherwise, for example when the registered NodeId is not
