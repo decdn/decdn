@@ -473,7 +473,7 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
     ///         is skipped and adds nothing to `totalWeight`, so one direct vote
     ///         cannot revert the batch. A batch in which every delegator
     ///         already voted succeeds, returns 0 and casts nothing.
-    ///         `totalWeight` does not say which delegators were cast, and a
+    ///         `totalWeight` does not say whose votes were cast, and a
     ///         delegator with no weight adds 0, so a caller reads the
     ///         `VoteCast` events to learn whose votes the batch cast. A
     ///         delegator that has not delegated to the caller reverts the whole
