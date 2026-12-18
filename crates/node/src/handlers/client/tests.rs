@@ -335,19 +335,17 @@ async fn miss_is_shed_when_node_at_capacity_but_hit_admitted() {
     };
     let shed = crate::load_shed::LoadShedController::from_config(&cfg);
     // Occupy the one slot.
-    let _held = shed
-        .try_admit(crate::load_shed::RequestClass::CacheHit, B256::ZERO)
-        .expect("first serve admits");
+    let _held = shed.acquire(B256::ZERO);
     // A new miss is shed; a new hit rides (egress under budget).
     assert!(
-        shed.try_admit(
+        shed.check(
             crate::load_shed::RequestClass::CacheMiss,
             B256::from([1u8; 32])
         )
         .is_err()
     );
     assert!(
-        shed.try_admit(
+        shed.check(
             crate::load_shed::RequestClass::CacheHit,
             B256::from([1u8; 32])
         )
@@ -2587,7 +2585,6 @@ async fn lane_activity_clock_ages_reports_stamped_and_omits_unstamped() {
             paid_bytes: U256::ZERO,
             claimed: U256::ZERO,
             last_voucher_at: AtomicU64::new(stamp),
-            last_credit_conn: None,
             registered_at: 0,
         }))
     };
@@ -2908,6 +2905,17 @@ fn a_claim_never_draws_past_the_lane_payment() {
     assert_eq!(lane.claim(MIB), MIB / 2, "only what is left unclaimed");
     assert_eq!(lane.claim(MIB), 0, "a replay claims nothing");
     assert_eq!(lane.claim(u64::MAX), 0, "nor does an overstated share");
+}
+
+/// The credit a refused stream returns is the lane's to grant again, once.
+#[test]
+fn an_unclaimed_credit_is_granted_once_more() {
+    let mut lane = paid_lane(2 * MIB);
+    assert_eq!(lane.claim(MIB), MIB, "the stream that keeps its credit");
+    assert_eq!(lane.claim(MIB), MIB, "the stream the node refuses");
+    lane.unclaim(MIB);
+    assert_eq!(lane.claim(u64::MAX), MIB, "only the returned credit");
+    assert_eq!(lane.claim(MIB), 0);
 }
 
 /// A proof that assigns nothing to its stream, such as an anchor voucher,

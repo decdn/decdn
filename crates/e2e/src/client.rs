@@ -489,8 +489,8 @@ impl ClientFixture {
     ///
     /// The open names a placeholder pool under this client's key: a node answers
     /// an open that does no fill work before it reads the pool, so the answer
-    /// needs no funded pool. The node holds the stream, and pins the blob, until
-    /// the caller cancels or drops it.
+    /// needs no funded pool. The node holds the stream, but no pin on the blob,
+    /// until the caller cancels or drops it or the first-voucher wait ends.
     pub async fn discovery_open(
         &self,
         chain: &ChainFixture,

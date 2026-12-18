@@ -390,7 +390,7 @@ impl ClientHandler {
     /// with its upstream's proven size. A miss runs the network miss path only
     /// for a requester that is not a participating operator; any other miss answers
     /// `NotFound` at once. The stream holds its blob against capacity eviction
-    /// (`InUse`) from admission to its end.
+    /// (`InUse`) from its first credit to its end ([`super::credit`]).
     #[allow(
         clippy::cognitive_complexity,
         clippy::too_many_lines,
@@ -834,12 +834,12 @@ impl ClientHandler {
             // header (ADR 005 § Pull-through). It states the size and proves
             // it, and the engine keeps the proof for the response. The outboard
             // behind the header and the range windows of a source are read only
-            // after admission, in `serve_via_backend_origin`. A missing or
+            // after the first credit, in `serve_via_backend_origin`. A missing or
             // broken object there is an origin fault: a `StreamError` before
             // any `ChunkData`.
             //
             // `serve_via_backend_origin` claims the fill itself
-            // (`CacheEngine::claim_fill`) after admission: the first same-hash miss
+            // (`CacheEngine::claim_fill`) after the first credit: the first same-hash miss
             // OWNS the local origin pull; a concurrent one ATTACHES as an observer
             // and streams the same filling cache to its own client (no double
             // origin egress).
@@ -945,7 +945,8 @@ impl ClientHandler {
             // Window-paced pull-through (#856, ADR 037). Before the first
             // voucher the node looks upstream only: a DHT lookup and unpaid
             // opens, for a verified size proof it answers with. The first
-            // voucher starts admission, the pin and the fill: the pull leg
+            // voucher starts admission, and the first credit takes the pin and
+            // starts the fill: the pull leg
             // fills the cache from upstream beside the serve leg that streams
             // it to the paying client, and draws only what the lane has paid
             // for, plus the small `PULL_AHEAD_BYTES` bound. Any request shape

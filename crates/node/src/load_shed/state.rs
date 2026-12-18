@@ -2,6 +2,11 @@
 //! generalizing the per-lane atomic-count admission technique to a node-wide
 //! resource gate. A [`ShedSlot`] holds one admitted stream's place and releases
 //! it on every exit — success, error, `?`, disconnect, panic — via `Drop`.
+//!
+//! A slot counts against its client from admission, and against the node only
+//! once [`ShedSlot::promote`] runs at the stream's first credit. So an unpaid
+//! stream sheds no other client, and a client cannot pass its own cap by
+//! opening streams before it pays for any of them.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -48,7 +53,15 @@ impl ShedState {
     /// Increment both counters and hand back the RAII slot.
     #[must_use]
     pub fn acquire(self: &Arc<Self>, client: B256) -> ShedSlot {
-        self.node_active.fetch_add(1, Ordering::Relaxed);
+        let mut slot = self.reserve(client);
+        slot.promote();
+        slot
+    }
+
+    /// Increment the per-client counter alone and hand back the RAII slot. The
+    /// slot counts against the node once [`ShedSlot::promote`] runs.
+    #[must_use]
+    pub fn reserve(self: &Arc<Self>, client: B256) -> ShedSlot {
         let counter = self
             .per_client
             .entry(client)
@@ -59,6 +72,7 @@ impl ShedState {
             state: Arc::clone(self),
             client,
             counter,
+            node_wide: false,
         }
     }
 }
@@ -71,15 +85,29 @@ pub struct ShedSlot {
     state: Arc<ShedState>,
     client: B256,
     counter: Arc<AtomicU32>,
+    /// Whether the slot counts against the node as well as its client.
+    node_wide: bool,
+}
+
+impl ShedSlot {
+    /// Count the slot against the node too. A second call does nothing.
+    pub fn promote(&mut self) {
+        if !self.node_wide {
+            self.node_wide = true;
+            self.state.node_active.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Drop for ShedSlot {
     fn drop(&mut self) {
-        self.state
-            .node_active
-            .update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                n.saturating_sub(1)
-            });
+        if self.node_wide {
+            self.state
+                .node_active
+                .update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    n.saturating_sub(1)
+                });
+        }
         self.counter
             .update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 n.saturating_sub(1)

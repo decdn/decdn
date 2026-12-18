@@ -18,7 +18,7 @@
 //! reading while the connection carries other traffic can hold its wait until
 //! the ceiling.
 //!
-//! The first proof of a stream that has not passed funding admission does not
+//! The first proof of a stream, which starts its funding admission, does not
 //! wait that way ([`await_first_proof`]). Its wait is a fixed
 //! [`FIRST_VOUCHER_TIMEOUT`] from the answer, and no transport progress extends
 //! it. Before that proof the node has sent the stream nothing but its answer,

@@ -13,7 +13,7 @@
 //! Two shapes of origin:
 //! 1. The origin publishes the blob at `{H}` and its `.decdn/{hh}/{H}.meta` →
 //!    the handler answers from the memoised header's size proof, then streams
-//!    after admission
+//!    after the first credit
 //!    (outboard GETs, `206` ranged data GETs per draw), serves the span, and a
 //!    partial request leaves the blob **partial** (never a whole-blob GET).
 //! 2. One of those objects is missing or broken, or the origin ignores `Range`

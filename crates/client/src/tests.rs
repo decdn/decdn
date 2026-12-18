@@ -795,6 +795,42 @@ async fn heal_leaves_a_bytes_only_under_fold_terminal() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Small vouchers in flight after the payer rewound one the node kept: each
+/// rounds its amount up, so the ledger's amount passes the node's anchor while
+/// its bytes still trail it, and the node rejects the first `AmountRegression`.
+/// The bundle is our own voucher, so the ledger rebases to it, as it does for a
+/// `BytesRegression`, and a sibling's rejection then retries.
+#[tokio::test]
+async fn heal_rebases_on_an_amount_regression_bundle_ahead_on_bytes() -> anyhow::Result<()> {
+    let (ctx, signer) = heal_test_ctx();
+    let ledger = PoolLedger::new(Cumulative {
+        bytes: U256::from(40_000u64),
+        amount: U256::from(4u64),
+    });
+    let rejected = || {
+        rejected_with_bundle(
+            VoucherRejectReason::AmountRegression,
+            &ctx,
+            &signer,
+            (3, 300_000),
+            Some(0),
+        )
+    };
+    let anchor = Cumulative {
+        bytes: U256::from(300_000u64),
+        amount: U256::from(3u64),
+    };
+    assert_eq!(
+        heal(&rejected()?, &ctx, &ledger).await,
+        Some(Healed::Rebased)
+    );
+    assert_eq!(ledger.committed(), anchor);
+    assert_eq!(ledger.generation(), 1);
+    assert_eq!(heal(&rejected()?, &ctx, &ledger).await, Some(Healed::Stale));
+    assert_eq!(ledger.committed(), anchor);
+    Ok(())
+}
+
 /// A lane seeded below the node's anchor prices its spans from another base,
 /// so its amount passes the anchor while its bytes still trail it, and the
 /// node rejects `BytesRegression`. The bundle is our own voucher, behind on
@@ -1613,10 +1649,9 @@ async fn a_refusal_frame_before_any_chunk_is_a_typed_refusal() -> anyhow::Result
     Ok(())
 }
 
-/// A refusal at admission rewinds the stream's own proof. The node refuses
-/// before it reads that proof, so leaving it committed would fold it into the
-/// next cumulative voucher on the lane, and the node could redeem bytes it
-/// never delivered. A refusal after delivered bytes is no verdict on the
+/// A refusal at admission rewinds the stream's own proof. The proof bought
+/// nothing, so leaving it committed would fold it into the next cumulative
+/// voucher on the lane, and the node could redeem bytes it never delivered. A refusal after delivered bytes is no verdict on the
 /// proof and rewinds nothing.
 #[tokio::test]
 async fn a_refusal_at_admission_rewinds_the_streams_proof() -> anyhow::Result<()> {

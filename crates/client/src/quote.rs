@@ -30,7 +30,7 @@ use crate::{Connections, PoolContext};
 
 /// How many of a bundle's distinct blobs a quote asks about: the largest ones
 /// by planned download. Each sampled blob costs every node one open, one
-/// signed answer and one size proof, and pins the blob on the node until the
+/// signed answer and one size proof, and holds a stream slot there until the
 /// quote cancels the stream. Rates are per node, so more blobs add that cost
 /// and no rate the sample does not already carry; four of the largest also
 /// carry most of the bytes the estimate prices.

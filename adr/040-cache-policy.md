@@ -265,7 +265,7 @@ verified copy. Operator evict is not the recovery path, because a durable
 takedown withholds legitimate content permanently.
 
 **The open-stream pin composes above policy.** A node pins the blob of each
-admitted `cdn/client/v1` stream from its first voucher to its end, per [ADR
+admitted `cdn/client/v1` stream from its first credit to its end, per [ADR
 005 § Unpaid streams](005-protocol.md#unpaid-streams). An in-use hash is
 exempt from cache-pressure eviction regardless of segment or frequency, even
 when it is deny-listed. Operator evict still removes it. An unpaid open

@@ -3,9 +3,15 @@
 //! When the node is saturated it refuses NEW serves — regardless of blob or
 //! price — so in-flight streams stay fast. A refusal reuses the delivery
 //! path's `NotFound`-shaped reject, so the client re-routes (ADR 037 / #1174)
-//! at only a latency cost; it carries no reputation penalty. The decision is a pluggable [`LoadShedPolicy`]; the node wiring
-//! layer selects the implementation from config, mirroring the ADR 040
-//! eviction/admission policy split.
+//! at only a latency cost; it carries no reputation penalty. A paid stream's
+//! slot counts against its client from the decision, and against the node only
+//! once the stream has paid. So streams of different clients that pass the
+//! decision together can overshoot the high-water mark, but no client passes
+//! its own cap.
+//!
+//! The decision is a pluggable [`LoadShedPolicy`]; the node wiring layer selects
+//! the implementation from config, mirroring the ADR 040 eviction/admission
+//! policy split.
 
 mod controller;
 mod egress;

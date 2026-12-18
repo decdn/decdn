@@ -334,18 +334,9 @@ impl ClientHandler {
             Ok(admitted) => admitted,
             Err(reason) => return self.refuse_admission(send, reason).await,
         };
-        // Refresh recency once the stream is admitted and before the first
-        // byte goes out, so a blob still carrying the open-time seed does not
-        // rank oldest for eviction while it streams. An open the payer never
-        // takes refreshes nothing, so unpaid opens cannot keep a blob resident.
-        // Recency only: the frequency sighting waits for `StreamEnd`.
-        self.cache.touch_recency(hash);
-        let Admitted {
-            payer,
-            mut guards,
-            shed: _shed,
-            pin: _pin,
-        } = admitted;
+        // `guards` holds the stream's load-shed slot and pin from its first
+        // credit to the end of this function.
+        let Admitted { payer, mut guards } = admitted;
 
         let chunk_bytes = CHUNK_BYTES;
         let mut first_byte = Some(first_byte);
@@ -391,7 +382,10 @@ impl ClientHandler {
             };
             let len = frame.total() as u64;
 
-            // The node sends the frame only once the stream's credit covers it.
+            // The node sends the frame only once the stream's credit covers it,
+            // and the first credit pins the blob. The cut above comes first, so
+            // a stream whose blob capacity eviction took while it was unpaid
+            // faults here with its proof not taken.
             match self
                 .acquire_credit(
                     conn,
@@ -417,6 +411,15 @@ impl ClientHandler {
                         bytes: delivered,
                     });
                 }
+            }
+
+            // Refresh recency before the first byte goes out, so the blob does
+            // not rank oldest for eviction once the stream's pin ends. The
+            // stream has paid by now: an unpaid one refreshes nothing, so it
+            // cannot keep a blob resident. Recency only: the frequency sighting
+            // waits for `StreamEnd`.
+            if delivered == 0 {
+                self.cache.touch_recency(hash);
             }
 
             waits

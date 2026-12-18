@@ -107,7 +107,128 @@ impl CreditFrontier {
     }
 }
 
+/// The state of one serve-miss stream from its admission to the end of its
+/// serve leg. What the stream holds (`SendGuards`) outlives it, so the
+/// orchestration keeps that apart.
+pub(super) struct MissStream {
+    /// The lane the stream pays on, or `None` for a free stream.
+    payer: Option<Payer>,
+    /// The stream's one proof reader, which may already hold the payer's first
+    /// proof.
+    reader: BufferedProofReader,
+    /// This stream's chain anchor: which epoch it has been told about, so a
+    /// bare reveal arriving on it can be placed (ADR 003 §Concurrent
+    /// Streams, Rule 1). Per stream and in memory only: a restart drops the
+    /// streams, and the lane's durable record keeps the strongest claim's
+    /// chain state.
+    anchor: StreamAnchor,
+    /// Records the stream's waits and the path's state when it drops, so at
+    /// every exit (#2348).
+    waits: ServeWaits,
+    /// Bytes the proofs on this stream claimed for it.
+    paid: u64,
+    /// Whether the fill this stream's credit paces draws only on this node's
+    /// own origin. Any other fill can have paid an upstream before it faults.
+    fills_from_own_origin: bool,
+}
+
+impl MissStream {
+    /// A stream on `conn` that just passed admission and pays on `payer`'s
+    /// lane.
+    pub(super) fn new(
+        conn: &Connection,
+        reader: BufferedProofReader,
+        payer: Option<Payer>,
+    ) -> Self {
+        Self {
+            payer,
+            reader,
+            anchor: StreamAnchor::default(),
+            waits: ServeWaits::start(conn),
+            paid: 0,
+            fills_from_own_origin: false,
+        }
+    }
+
+    /// State that the stream drives the only fill it paces, from this node's
+    /// own origin.
+    pub(super) const fn fills_from_own_origin(&mut self) {
+        self.fills_from_own_origin = true;
+    }
+
+    /// Return the stream's whole credit to its lane
+    /// ([`LaneDeliveryState::unclaim`](super::LaneDeliveryState)), for a stream
+    /// this node refuses before any `ChunkData` and before it paid an upstream
+    /// for the stream. Call it before the refusal goes out: the payer can send
+    /// its proof again as soon as it reads the refusal. A free stream has no
+    /// credit to return.
+    pub(super) async fn return_credit(&mut self) {
+        let credit = std::mem::take(&mut self.paid);
+        if let Some(payer) = &self.payer
+            && credit > 0
+        {
+            payer.lane.lock().await.unclaim(credit);
+        }
+    }
+
+    /// `e` with the tags the dispatch sink splits a peer that left by: what the
+    /// stream's proofs paid, and whether a frame followed the request.
+    fn tag(&self, e: anyhow::Error) -> anyhow::Error {
+        super::wire::tag_frame_seen(super::wire::tag_paid_progress(e, self.paid), &self.reader)
+    }
+}
+
 impl ClientHandler {
+    /// Wait until a proof first credits a paying stream, before the stream
+    /// claims a fill. A proof that passes admission and credits nothing, as an
+    /// epoch's root voucher does, starts no fill: an unpaid claim would hold
+    /// every later serve of the hash behind a pull nobody pays for. Returns the
+    /// stream's end when it stops first. A free stream waits for nothing.
+    ///
+    /// A payer that leaves here abandons no pull, so it counts on no
+    /// pull-through abandon.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::acquire_credit`], tagged as [`Self::serve_leg`] tags its own.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn acquire_first_credit(
+        &self,
+        conn: &Connection,
+        send: &mut SendStream,
+        recv: &mut RecvStream,
+        stream: &mut MissStream,
+        guards: &mut SendGuards,
+        hash: Hash,
+        rate_per_mb: u64,
+    ) -> anyhow::Result<Option<ServeEnd>> {
+        if stream.payer.is_none() {
+            return Ok(None);
+        }
+        match self
+            .acquire_credit(
+                conn,
+                send,
+                recv,
+                &mut stream.reader,
+                &mut stream.anchor,
+                &mut stream.waits,
+                guards,
+                hash,
+                stream.payer.as_ref(),
+                rate_per_mb,
+                1,
+                0,
+                &mut stream.paid,
+            )
+            .await
+        {
+            Ok(Acquired::Ready) => Ok(None),
+            Ok(Acquired::Stopped(stop)) => Ok(Some(ServeEnd::Stopped { stop, bytes: 0 })),
+            Err(e) => Err(stream.tag(e)),
+        }
+    }
+
     /// Deliver the requested range `R = [offset, offset + len)` to the paying
     /// client from the cache, awaiting a concurrent pull leg to fill any gaps —
     /// the downstream (seller) half of the decoupled serve-miss (ADR
@@ -143,9 +264,11 @@ impl ClientHandler {
     /// after a frame followed the request carries
     /// [`FrameSeen`](super::wire::FrameSeen).
     ///
-    /// `reader` is the stream's one proof reader, which may already hold the
-    /// payer's first proof, and `guards` the send checks the stream's
-    /// admission built.
+    /// `stream` is the stream's state since admission, its first credit
+    /// included ([`Self::acquire_first_credit`]). It ends with the leg, so its
+    /// waits and path record close there. `guards` holds the stream's load-shed
+    /// slot and pin, which the orchestration keeps until it has released its
+    /// fill leases.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn serve_leg(
         &self,
@@ -155,21 +278,15 @@ impl ClientHandler {
         store: NodeRangedStore,
         session: Arc<FillSession>,
         also_pace: &[Arc<FillSession>],
-        payer: Option<&Payer>,
         hash: Hash,
         rate_per_mb: u64,
         offset: u64,
         len: u64,
         total_bytes: u64,
-        mut reader: BufferedProofReader,
-        guards: SendGuards,
+        mut stream: MissStream,
+        guards: &mut SendGuards,
         first_byte: FirstByteClock,
     ) -> anyhow::Result<ServeEnd> {
-        // Bytes the proofs on this stream claimed for it. Owned here so every exit
-        // of the loop, `?` included, passes through the one `PaidProgress` tag:
-        // the dispatch sink splits a peer that left into unclaimed, declined or
-        // abandoned by it and by the reader's `FrameSeen` tag.
-        let mut paid: u64 = 0;
         // Refresh recency before the first byte goes out, so the blob does not
         // rank oldest for eviction while it streams. Recency only: the frequency
         // sighting waits for `StreamEnd`.
@@ -181,28 +298,20 @@ impl ClientHandler {
             store,
             session,
             also_pace,
-            payer,
             hash,
             rate_per_mb,
             offset,
             len,
             total_bytes,
-            &mut reader,
+            &mut stream,
             guards,
             first_byte,
-            &mut paid,
         )
         .await
-        .map_err(|e| super::wire::tag_frame_seen(super::wire::tag_paid_progress(e, paid), &reader))
+        // Every exit of the loop, `?` included, passes through the one tag.
+        .map_err(|e| stream.tag(e))
     }
 
-    /// Await `frame`, the encoder's next frame, unless the stream ends first.
-    ///
-    /// `client_left` is the send stream's `stopped()` future. Before the leg
-    /// finishes its stream, it resolves when the client stops the stream or the
-    /// connection closes for any reason, this node's own close included. A frame
-    /// that is ready wins. [`client_left_error`] attributes the end, and a client
-    /// that left meters a pull-through abandon.
     /// Resolve once a takedown lands on `hash` ([`Self::takedown_landed`]),
     /// polled every [`TAKEDOWN_POLL`]. The refusal sets have no change signal,
     /// and the check is a few in-memory probes, so a poll is the cheap way to
@@ -221,6 +330,13 @@ impl ClientHandler {
         }
     }
 
+    /// Await `frame`, the encoder's next frame, unless the stream ends first.
+    ///
+    /// `client_left` is the send stream's `stopped()` future. Before the leg
+    /// finishes its stream, it resolves when the client stops the stream or the
+    /// connection closes for any reason, this node's own close included. A frame
+    /// that is ready wins. [`client_left_error`] attributes the end, and a client
+    /// that left meters a pull-through abandon.
     async fn frame_unless_client_left<T>(
         &self,
         frame: impl Future<Output = anyhow::Result<T>>,
@@ -249,7 +365,8 @@ impl ClientHandler {
     /// cap ([`decdn_cache::FillError::held_bytes_cap`]), or one of bytes no fill
     /// landed ([`decdn_cache::is_unlanded`]) while the store already holds the
     /// cap's worth of the blob: a sibling fill that covered them ended at the
-    /// cap. Every other error passes through unchanged.
+    /// cap. The stream's credit stays with the node, which paid the upstream for
+    /// the bytes it landed. Every other error passes through unchanged.
     async fn stop_at_held_cap(
         &self,
         send: &mut SendStream,
@@ -292,16 +409,23 @@ impl ClientHandler {
     /// the leg sent any `ChunkData`. A fill fault there (a missing or broken
     /// origin object, an upstream that failed) is a refusal: the node writes
     /// a `StreamError` for [`ServeRejectReason::InternalError`] and the
-    /// requester asks another node (ADR 005 § Admission). A fault
-    /// the peer caused ([`super::wire::is_peer_attributable`]: a client that
-    /// left, a payment fault) or a fault after the first frame passes
-    /// through unchanged.
+    /// requester asks another node (ADR 005 § Admission). A fault the peer
+    /// caused ([`super::wire::is_peer_attributable`]: a client that left, a
+    /// payment fault) or a fault after the first frame passes through
+    /// unchanged.
+    ///
+    /// The stream's credit returns to its lane only when the fill drew on this
+    /// node's own origin ([`MissStream::return_credit`]). A fill from a peer can
+    /// have paid it already, and a peer that takes that payment and sends
+    /// nothing would otherwise drain this node through a payer that colludes
+    /// with it and pays with the same proof each time.
     async fn refuse_fill_fault(
         &self,
         send: &mut SendStream,
         e: anyhow::Error,
         hash: Hash,
         delivered: u64,
+        stream: &mut MissStream,
     ) -> anyhow::Result<ServeEnd> {
         if delivered > 0 || super::wire::is_peer_attributable(&e) {
             return Err(e);
@@ -311,6 +435,9 @@ impl ClientHandler {
             error = %format_args!("{e:#}"),
             "fill faulted before the first chunk; refusing the stream"
         );
+        if stream.fills_from_own_origin {
+            stream.return_credit().await;
+        }
         self.write_midstream_refusal(send, ServeRejectReason::InternalError)
             .await
             .map_err(|write| write.context(format!("{e:#}")))?;
@@ -330,32 +457,28 @@ impl ClientHandler {
         conn: &Connection,
         send: &mut SendStream,
         recv: &mut RecvStream,
-        reader: &mut BufferedProofReader,
-        anchor: &mut StreamAnchor,
-        waits: &mut ServeWaits,
+        stream: &mut MissStream,
         guards: &mut SendGuards,
         hash: Hash,
-        payer: Option<&Payer>,
         rate_per_mb: u64,
         len: u64,
         delivered: u64,
-        paid: &mut u64,
     ) -> anyhow::Result<Acquired> {
         match self
             .acquire_credit(
                 conn,
                 send,
                 recv,
-                reader,
-                anchor,
-                waits,
+                &mut stream.reader,
+                &mut stream.anchor,
+                &mut stream.waits,
                 guards,
                 hash,
-                payer,
+                stream.payer.as_ref(),
                 rate_per_mb,
                 len,
                 delivered,
-                paid,
+                &mut stream.paid,
             )
             .await
         {
@@ -375,8 +498,8 @@ impl ClientHandler {
         }
     }
 
-    /// The body of [`Self::serve_leg`]. `paid` counts the bytes the proofs on
-    /// this stream claimed for it; the caller reads it when the loop ends.
+    /// The body of [`Self::serve_leg`]. The caller reads `stream` for its
+    /// error tags when the loop ends.
     // One linear, ADR-ordered miss-leg serve loop; splitting it would scatter the
     // ordering invariants across helpers (same rationale as `deliver`).
     #[allow(
@@ -392,16 +515,14 @@ impl ClientHandler {
         store: NodeRangedStore,
         session: Arc<FillSession>,
         also_pace: &[Arc<FillSession>],
-        payer: Option<&Payer>,
         hash: Hash,
         rate_per_mb: u64,
         offset: u64,
         len: u64,
         total_bytes: u64,
-        reader: &mut BufferedProofReader,
-        mut guards: SendGuards,
+        stream: &mut MissStream,
+        guards: &mut SendGuards,
         first_byte: FirstByteClock,
-        paid: &mut u64,
     ) -> anyhow::Result<ServeEnd> {
         // An offset at or past the blob end has no bytes to deliver, and the
         // clamp below would fold it into the legitimate `end == offset` empty
@@ -431,18 +552,9 @@ impl ClientHandler {
 
         let chunk_bytes = CHUNK_BYTES;
 
-        // Records the loop's waits and the path's state at every exit
-        // (#2348), from the loop's first await on.
-        let mut waits = ServeWaits::start(conn);
         let mut first_byte = Some(first_byte);
         // Wire bytes this stream wrote. The stream's credit is `paid − delivered`.
         let mut delivered: u64 = 0;
-        // This stream's chain anchor — which epoch it has been told about, so a
-        // bare reveal arriving on it can be placed (ADR 003 §Concurrent
-        // Streams, Rule 1). Per stream and in memory only: a restart drops the
-        // streams, and the lane's durable record keeps the strongest claim's
-        // chain state.
-        let mut anchor = StreamAnchor::default();
 
         // The coherent whole-range bao encoder (ADR 038): ONE verified stream for
         // `R`, produced incrementally — leaf data awaited from the cache the pull
@@ -474,24 +586,20 @@ impl ClientHandler {
             // payer that never pays costs the node no upstream payment, because
             // this wait ends only when a proof on this stream claims a payment.
             // A free stream owes nothing: its credit is the wire left to send.
-            if payer.is_some()
-                && paid.saturating_sub(delivered) == 0
+            if stream.payer.is_some()
+                && stream.paid.saturating_sub(delivered) == 0
                 && delivered < wire_total
                 && let Acquired::Stopped(stop) = self
                     .acquire_credit_for_leg(
                         conn,
                         send,
                         recv,
-                        reader,
-                        &mut anchor,
-                        &mut waits,
-                        &mut guards,
+                        stream,
+                        guards,
                         hash,
-                        payer,
                         rate_per_mb,
                         1,
                         delivered,
-                        paid,
                     )
                     .await?
             {
@@ -500,8 +608,8 @@ impl ClientHandler {
                     bytes: delivered,
                 });
             }
-            let credit = if payer.is_some() {
-                paid.saturating_sub(delivered)
+            let credit = if stream.payer.is_some() {
+                stream.paid.saturating_sub(delivered)
             } else {
                 wire_total.saturating_sub(delivered)
             };
@@ -524,7 +632,7 @@ impl ClientHandler {
             // otherwise hold the stream open until the pull gives up.
             let next = tokio::select! {
                 biased;
-                next = waits.time(
+                next = stream.waits.time(
                     Wait::Store,
                     self.frame_unless_client_left(
                         producer.next_frame_chunks(target),
@@ -556,7 +664,9 @@ impl ClientHandler {
                         Err(e) => e,
                         stopped => return stopped,
                     };
-                    return self.refuse_fill_fault(send, e, hash, delivered).await;
+                    return self
+                        .refuse_fill_fault(send, e, hash, delivered, stream)
+                        .await;
                 }
             };
             let clen = frame.total() as u64;
@@ -569,16 +679,12 @@ impl ClientHandler {
                     conn,
                     send,
                     recv,
-                    reader,
-                    &mut anchor,
-                    &mut waits,
-                    &mut guards,
+                    stream,
+                    guards,
                     hash,
-                    payer,
                     rate_per_mb,
                     clen,
                     delivered,
-                    paid,
                 )
                 .await?
             {
@@ -597,7 +703,8 @@ impl ClientHandler {
             // a stream this node already closed carries no marker: the dispatch
             // sink meters it as a node fault instead. Either way, propagate so
             // the caller drops the pull leg.
-            if let Err(e) = waits
+            if let Err(e) = stream
+                .waits
                 .time(Wait::Send, self.write_chunk_bufs(send, bufs))
                 .await
             {
@@ -617,7 +724,8 @@ impl ClientHandler {
         // Fully delivered, and every byte was paid for before it was sent. Every
         // byte was bao-verified into the cache by the pull leg's admit before this
         // leg read it, so the served bytes are sound.
-        waits
+        stream
+            .waits
             .time(
                 Wait::Send,
                 self.write_message(send, &ClientMessage::StreamEnd),
@@ -640,7 +748,7 @@ impl ClientHandler {
         // speculatively warmed this blob (a no-op for an untagged / non-speculative
         // hash), on the same clean-completion edge as the ADR 040 hit sighting.
         // A free stream pays nothing, so it credits no margin.
-        if let Some(payer) = payer {
+        if let Some(payer) = &stream.payer {
             self.credit_warming_serve(payer.lane_key.deployment, hash, delivered);
         }
         Ok(ServeEnd::Completed { bytes: delivered })

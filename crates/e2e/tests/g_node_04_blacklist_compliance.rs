@@ -25,10 +25,12 @@
 //!   — but the wire code stays `Declined`, the blob stays evicted, and a
 //!   discovery open is still refused. Content un-eviction is not a watcher
 //!   action (eviction is durable and one-way, `evicted.log`).
-//! - **Open-stream interplay (`takedown_evicts_a_blob_pinned_by_an_open_stream`):**
-//!   a discovery open pins `H` for the life of its stream (the node answers
-//!   `ok`), then the body lists `tag(H)`; the watcher evicts it anyway. The pin
-//!   is LRU-exemption only — a takedown always wins (ADR 040 §Pinning).
+//! - **Open-stream interplay (`takedown_evicts_a_blob_with_an_open_stream`):**
+//!   the node answers a discovery open of `H` with `ok`, then the body lists
+//!   `tag(H)`; the watcher evicts `H` and refuses the next open. An unpaid open
+//!   pins nothing. That a takedown also overrides a paid stream's pin (ADR 040
+//!   §Pinning) is covered by `the_first_voucher_pins_the_blob` in
+//!   `crates/node/tests/client_loopback.rs`.
 //!
 //! **Coverage.** The journey exercises both node-side serving seams end-to-end
 //! against the daemon — delivery refusal (`Declined`, pinned to the notice
@@ -112,7 +114,7 @@ async fn removal_lifts_the_deny_but_eviction_is_sticky() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn takedown_evicts_a_blob_pinned_by_an_open_stream() -> anyhow::Result<()> {
+async fn takedown_evicts_a_blob_with_an_open_stream() -> anyhow::Result<()> {
     tokio::time::timeout(OVERALL_TIMEOUT, Box::pin(run_open_stream_interplay()))
         .await
         .context("open-stream interplay e2e exceeded the overall timeout")??;
@@ -384,11 +386,9 @@ async fn run_removal_reversal() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An open stream's pin does not shield a blob from a regional notice. A
-/// discovery open makes the node answer `ok` and pin H for the life of the
-/// stream; the body then lists tag(H) while the stream is still open, and the
-/// watcher evicts it anyway — the pin is LRU-exemption only, and a takedown
-/// always wins (ADR 040 §Pinning).
+/// An open that the node has answered does not shield a blob from a regional
+/// notice. The node answers a discovery open of H with `ok`; the body then
+/// lists tag(H), the watcher evicts H, and the node refuses the next open.
 async fn run_open_stream_interplay() -> anyhow::Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -401,18 +401,12 @@ async fn run_open_stream_interplay() -> anyhow::Result<()> {
     let admin = node.admin_client()?;
     let hash_key = to_b256(hash);
 
-    // The node holds H and answers it: this open signs `ok: true` and pins H
-    // (eviction-exempt from LRU) until the stream ends.
+    // The node holds H and answers it: this open signs `ok: true`.
     let client = ClientFixture::new(&chain).await?;
     let held = client.discovery_open(&chain, &node, hash).await?;
-    assert!(
-        held.served(),
-        "node must answer H (and so pin it for the open stream) before the takedown"
-    );
+    assert!(held.served(), "node must answer H before the takedown");
 
-    // List tag(H) while the stream is open. The watcher evicts within a couple
-    // of its 2s poll cycles, so the eviction is observed against a pin the
-    // takedown had to override.
+    // The watcher evicts within a couple of its 2s poll cycles.
     chain.add_tag(region_key("US"), hash_key).await?;
     let evicted = poll(Duration::from_secs(60), || async {
         Ok((!evict_was_present(&admin, hash).await?).then_some(()))
@@ -420,18 +414,16 @@ async fn run_open_stream_interplay() -> anyhow::Result<()> {
     .await?;
     assert!(
         evicted.is_some(),
-        "a regional notice must evict a blob an open stream pins (the pin does not \
-         shield it)"
+        "a regional notice must evict a blob the node has just answered"
     );
     held.cancel();
 
-    // The open seam agrees: a fresh open of the evicted blob is refused, so no
-    // new stream can pin it back into service.
+    // The open seam agrees: a fresh open of the evicted blob is refused.
     assert_open_refused(
         &chain,
         &node,
         hash,
-        "a taken-down blob an open stream pinned",
+        "a taken-down blob with an earlier open",
     )
     .await?;
     assert_refused_as_blacklisted(&chain, &node, hash).await?;

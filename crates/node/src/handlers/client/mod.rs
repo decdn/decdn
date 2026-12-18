@@ -14,8 +14,9 @@
 //! rejection is sent as a [`ClientMessage::StreamError`] and the stream is
 //! closed **cleanly** (no QUIC reset) so the client can read the reason. An
 //! open that does no fill work answers before funding admission, which runs at
-//! the payer's first proof; its refusal rides in a [`ClientMessage::StreamError`]
-//! before any `ChunkData` (see `admission`).
+//! the payer's first proof. A refusal there, or of a fill that then cannot run,
+//! rides in a [`ClientMessage::StreamError`] before any `ChunkData` (see
+//! `admission`).
 //!
 //! # Scope (#317 / #327)
 //!
@@ -109,8 +110,7 @@ const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// wait (see [`proof_wait`]). Traffic on sibling streams of the same
 /// connection counts as progress, so it can hold a wait up to that ceiling.
 const VOUCHER_READ_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a stream that answered before admission waits for the payer's
-/// first proof, from the answer (ADR 005 § Unpaid streams). No transport
+/// How long a stream with no proof waits for the payer's first one, from the answer (ADR 005 § Unpaid streams). No transport
 /// progress extends it. A payer that takes the answer pays about one round
 /// trip after it, so an unpaid stream ends within seconds.
 const FIRST_VOUCHER_TIMEOUT: Duration = Duration::from_secs(2);
@@ -273,11 +273,6 @@ struct LaneDeliveryState {
     /// it gates nothing, and the stamp lifecycle follows the lane row (a
     /// forgotten lane drops it automatically).
     last_voucher_at: AtomicU64,
-    /// The connection whose proof last credited a stream of the lane, by its
-    /// stable id. A payer's streams share its connection, so a stale proof on a
-    /// different connection is a payer that lost its watermark, as a restarted
-    /// one has.
-    last_credit_conn: Option<usize>,
     /// Unix seconds when this process registered the lane, or `0` for a lane
     /// it loaded from disk. In memory only.
     /// [`ClientHandler::forget_voucherless_lanes`] drops a lane with no voucher
@@ -297,7 +292,6 @@ impl LaneDeliveryState {
             paid_bytes,
             claimed: paid_bytes,
             last_voucher_at: AtomicU64::new(0),
-            last_credit_conn: None,
             registered_at,
         }
     }
@@ -307,14 +301,27 @@ impl LaneDeliveryState {
         u64::try_from(self.paid_bytes.saturating_sub(self.claimed)).unwrap_or(u64::MAX)
     }
 
+    /// Whether a proof that brings the lane's paid bytes to `paid_bytes` finds
+    /// its whole `share` of them unclaimed. A proof replayed on another stream,
+    /// or a share the payer overstates, finds less.
+    fn covers_share(&self, paid_bytes: U256, share: u64) -> bool {
+        paid_bytes.saturating_sub(self.claimed) >= U256::from(share)
+    }
+
     /// Claim up to `want` bytes of the lane's payment for one stream, and
-    /// return the bytes granted: never more than [`Self::unclaimed`]. A proof
-    /// replayed on another stream, or a share the payer overstates, can only
-    /// draw what the lane has paid and no stream has claimed.
+    /// return the bytes granted: never more than [`Self::unclaimed`].
     fn claim(&mut self, want: u64) -> u64 {
         let granted = want.min(self.unclaimed());
         self.claimed = self.claimed.saturating_add(U256::from(granted));
         granted
+    }
+
+    /// Return `bytes` that [`Self::claim`] granted to a stream the node refuses
+    /// before any `ChunkData`. The payer takes such a refusal as one of its
+    /// proof and rewinds it, so the proof it sends again on its next stream must
+    /// find these bytes unclaimed.
+    fn unclaim(&mut self, bytes: u64) {
+        self.claimed = self.claimed.saturating_sub(U256::from(bytes));
     }
 }
 
@@ -400,7 +407,6 @@ impl LaneActivityClock {
                     paid_bytes: U256::ZERO,
                     claimed: U256::ZERO,
                     last_voucher_at: AtomicU64::new(now),
-                    last_credit_conn: None,
                     registered_at: 0,
                 })),
             );
@@ -1106,7 +1112,7 @@ pub struct ClientHandler {
     /// Window-paced node→node pull-through provider (#856), set at construction
     /// via [`ClientHandlerDeps`]. When `Some`, a cache miss from a requester that
     /// is not a participating operator looks upstream before it answers, and after the
-    /// first voucher fuses a progressive upstream pull with downstream delivery,
+    /// stream's first credit fuses a progressive upstream pull with downstream delivery,
     /// forwarding each chunk to the paying client and teeing it into the cache,
     /// so per-request upstream spend is bounded to the credit the downstream
     /// stream holds. Admission proves lane authority before any upstream
@@ -2412,10 +2418,9 @@ async fn read_first_message(recv: &mut RecvStream) -> Result<FirstMessage, Strea
 /// it gives up.
 ///
 /// The budget counts every proof that leaves the chunk unsettled. That includes
-/// a proof that credits nothing and a proof that pays only part of the chunk.
-/// A proof pays part of a chunk when the lane's unclaimed payment it finds is
-/// short, or when its own share is smaller than the frame. The remainder stays
-/// owed, and the next proof answers it.
+/// a voucher that credits nothing and one whose share is smaller than the frame.
+/// The remainder stays owed, and the next proof answers it. A proof that does
+/// not find its whole share unclaimed is rejected, not counted.
 ///
 /// A whole chunk is paid by exactly one reveal, but the payer may legitimately
 /// send metering vouchers ahead of it — the epoch's root voucher when this
@@ -2425,9 +2430,7 @@ async fn read_first_message(recv: &mut RecvStream) -> Result<FirstMessage, Strea
 /// outstanding until its reveal lands (see `voucher_credit_delta`). Three
 /// messages is the real worst case for a well-behaved payer: two zero-credit
 /// vouchers (re-anchor, roll) and then the reveal. The rest of the budget of 8
-/// is slack for a duplicate or out-of-order reveal, which is ordinary once
-/// several streams share one lane and which credits nothing when the lane holds
-/// no unclaimed payment for it.
+/// is slack.
 ///
 /// The bound matters because without it a payer could hold a stream open
 /// indefinitely with a run of zero-credit vouchers, each one refreshing the

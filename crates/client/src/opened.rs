@@ -55,9 +55,10 @@ pub struct OperatorMismatch {
 
 /// One `cdn/client/v1` stream with its verified answer and no voucher sent.
 ///
-/// The node holds the stream open, and pins its blob, until the first voucher
-/// or until the stream ends. It does no fill work and reads no pool before that
-/// voucher, so a stream the caller drops costs the node nothing. Exactly one
+/// The node holds the stream open until its first-voucher deadline. It reads no
+/// pool before the first voucher, and takes no pin and starts no fill before a
+/// proof credits the stream, so a stream the caller drops costs the node
+/// nothing. Exactly one
 /// of three things ends it: [`Self::into_pull`] adopts it as a paid pull,
 /// [`Self::cancel`] resets it, or a drop finishes it. None of them closes a
 /// shared connection.
@@ -200,7 +201,7 @@ impl OpenedStream {
     }
 
     /// Reset the stream: `send.reset(0)` and `recv.stop(0)`. The node ends it
-    /// unclaimed and releases its pin. A one-shot connection closes with it;
+    /// unclaimed and frees its stream slot. A one-shot connection closes with it;
     /// a shared one stays open for its other streams.
     pub fn cancel(mut self) {
         if self.owner.owns() {
@@ -562,7 +563,7 @@ async fn open_on_warm(
 /// and asks for `span` (`(byte_offset, byte_len)`, a `byte_len` of `0` to the
 /// end). It is the same request a pull sends. A node that misses the blob runs
 /// its miss path before it answers only for a requester that is not a
-/// participating operator, and fills only after the first voucher.
+/// participating operator, and fills only once a proof credits the stream.
 ///
 /// The RTT is the estimate of the path the connection sends on as the answer
 /// arrives, direct or relayed: the answer counts at once. It is the

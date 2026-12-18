@@ -60,9 +60,10 @@ impl LoadShedController {
         })
     }
 
-    /// Decide and, on admit, take a slot. On shed returns the reason; the caller
-    /// maps it to the `NotFound`-shaped refusal.
-    pub fn try_admit(&self, class: RequestClass, client: B256) -> Result<ShedSlot, ShedReason> {
+    /// Decide whether the node takes one more stream of `class` from `client`
+    /// now. It takes no slot. On shed returns the reason; the caller maps it to
+    /// the `NotFound`-shaped refusal.
+    pub fn check(&self, class: RequestClass, client: B256) -> Result<(), ShedReason> {
         let (node, per) = self.state.counts(client);
         let snap = PressureSnapshot {
             streams_in_flight: node,
@@ -71,9 +72,25 @@ impl LoadShedController {
         };
         let policy = self.policy.load();
         match policy.decide(class, &snap) {
-            ShedDecision::Admit => Ok(self.state.acquire(client)),
+            ShedDecision::Admit => Ok(()),
             ShedDecision::Shed(reason) => Err(reason),
         }
+    }
+
+    /// Take a slot for `client`, whatever the pressure. The caller passed
+    /// [`Self::check`] first.
+    #[must_use]
+    pub fn acquire(&self, client: B256) -> ShedSlot {
+        self.state.acquire(client)
+    }
+
+    /// Take a slot for `client` that counts against the client alone, whatever
+    /// the pressure. The caller passed [`Self::check`] first. A paid stream
+    /// reserves at admission and promotes the slot at its first credit
+    /// ([`ShedSlot::promote`]).
+    #[must_use]
+    pub fn reserve(&self, client: B256) -> ShedSlot {
+        self.state.reserve(client)
     }
 
     /// Feed delivered bytes into the egress meter (delivery hot path). `bytes`
@@ -96,7 +113,7 @@ impl LoadShedController {
     }
 
     /// Node-wide serves in flight, for the `decdn_load_shed_streams_in_flight`
-    /// gauge. Reads the same live counter `try_admit` feeds into the pressure
+    /// gauge. Reads the same live counter [`Self::check`] feeds into the pressure
     /// snapshot, so the gauge tracks exactly what the policy decides against.
     #[must_use]
     pub fn node_in_flight(&self) -> u32 {
