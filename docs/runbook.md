@@ -745,7 +745,9 @@ operators in a batch. Any caller can run
 `decdn node poke --all` to scan every operator with a run. It sends
 `poke(address[])` for the lapsed operators that are not yet settled, up to 100
 per transaction, and nothing when there is none (`--dry-run` prints the plan). Until
-then the operator stays in the total, which only raises quorum.
+then the operator stays in the total, which raises the quorum and the vote cap
+of every other operator. To clear it from a vote, settle at least two epochs
+(2 weeks) before the snapshot of the proposal.
 
 **Remediate:**
 

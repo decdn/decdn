@@ -207,6 +207,7 @@ contract DecdnGovernorTest is Test {
         registry.setParticipatingSince(operator, HALF_RAMP_SINCE);
         _seed(operator, 10, 1000);
         _setMbps(HALF_RAMP_SINCE, HALF_RAMP_SINCE, 1_000_000);
+        registry.setTotalMbpsAt(HALF_RAMP_SINCE, 1_001_000);
         assertEq(gov.getVotes(operator, tp), 5 * BITS_PER_MBIT, "spike above the declaration");
 
         // others = 500 Mbps; the cap is 55_555_555 bit/s.

@@ -43,9 +43,8 @@ contract SensitiveTarget {
 ///         in the Timelock).
 /// @dev    Vote weight is injected through a mock `OperatorRegistry`. Every
 ///         voter has a run from epoch 1 (full ramp) and declares its Mbps in
-///         every epoch. The network total is set only at epoch 199, the last
-///         fully-elapsed epoch at every snapshot these tests take, and no voter
-///         exceeds `TOTAL_MBPS / 10`, so the share cap never binds and each
+///         every epoch. The network total is the same in every epoch, and no
+///         voter exceeds `TOTAL_MBPS / 10`, so the share cap never binds and each
 ///         voter's weight equals its declared capacity in bit/s.
 contract DecdnGovernorSensitiveTest is Test {
     MockOperatorRegistry internal registry;
@@ -57,11 +56,10 @@ contract DecdnGovernorSensitiveTest is Test {
     uint256 internal constant TIMELOCK_DELAY = 48 hours;
     uint256 internal constant BITS_PER_MBIT = 1_000_000;
 
-    /// @dev Proposals open inside epoch 200; capacity is read at epoch 199.
+    /// @dev Proposals open inside epoch 200.
     uint256 internal constant T = 200 * uint256(EPOCH) + 1;
-    uint64 internal constant SEEDED_EPOCH = 199;
 
-    /// @dev Network capacity at `SEEDED_EPOCH`, in Mbps.
+    /// @dev Network capacity in every epoch, in Mbps.
     uint256 internal constant TOTAL_MBPS = 10_000;
     /// @dev 4% of the network capacity, in bit/s.
     uint256 internal constant ORDINARY_QUORUM = 400_000_000;
@@ -98,7 +96,7 @@ contract DecdnGovernorSensitiveTest is Test {
 
         target = new SensitiveTarget(address(timelock));
 
-        registry.setTotalMbpsAt(SEEDED_EPOCH, TOTAL_MBPS);
+        registry.setTotalMbps(TOTAL_MBPS);
         vm.warp(T);
         proposer = _voter(THRESHOLD / BITS_PER_MBIT);
     }
@@ -384,6 +382,7 @@ contract DecdnGovernorSensitiveTest is Test {
         // Epoch 500: the network total at epoch 499 is 0, so the quorum and
         // the proposal threshold are 0.
         vm.warp(500 * uint256(EPOCH) + 1);
+        registry.setTotalMbpsAt(499, 0);
         Proposal memory empty = _proposeSensitive();
         assertEq(gov.quorum(gov.proposalSnapshot(empty.id)), 0);
         _close(empty);
