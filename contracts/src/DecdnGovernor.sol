@@ -37,7 +37,7 @@ import { IOperatorRegistry } from "./interfaces/IOperatorRegistry.sol";
 ///         7 days. `relay` reverts and the Governor has no timelock setter, so
 ///         no ordinary proposal reaches the Timelock through the Governor.
 ///
-///         Vote delegation (ADR 009 / ADR 026, Governor Bravo pattern) is a
+///         Vote delegation (ADR 009, Governor Bravo pattern) is a
 ///         lightweight registry layered on top: an operator names a `delegatee`
 ///         (via a direct `delegate` call or an EIP-712 signed `delegateBySig`),
 ///         and that delegatee may then cast the operator's vote through
@@ -60,7 +60,7 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
     TimelockController private immutable _timelock;
 
     // -----------------------------------------------------------------
-    // Fixed governance schedule (ADR 009 / ADR 026)
+    // Fixed governance schedule (ADR 009 / ADR 016 § Tunable Economics)
     // -----------------------------------------------------------------
 
     uint256 private constant VOTING_DELAY = 1 days;
@@ -378,7 +378,7 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
     }
 
     // -----------------------------------------------------------------
-    // Vote delegation (ADR 009 / ADR 026 — Governor Bravo pattern)
+    // Vote delegation (ADR 009 — Governor Bravo pattern)
     // -----------------------------------------------------------------
     //
     // An operator (the delegator) authorises a `delegatee` to cast the
@@ -471,8 +471,13 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
     /// @notice Cast the votes of several operators that have all delegated to
     ///         the caller, in one transaction. A delegator that already voted
     ///         is skipped and adds nothing to `totalWeight`, so one direct vote
-    ///         cannot revert the batch. A delegator that has not delegated to
-    ///         the caller reverts the whole batch.
+    ///         cannot revert the batch. A batch in which every delegator
+    ///         already voted succeeds, returns 0 and casts nothing.
+    ///         `totalWeight` does not say whose votes were cast, and a
+    ///         delegator with no weight adds 0, so a caller reads the
+    ///         `VoteCast` events to learn whose votes the batch cast. A
+    ///         delegator that has not delegated to the caller reverts the whole
+    ///         batch.
     function castVotesByDelegate(uint256 proposalId, address[] calldata delegators, uint8 support)
         external
         returns (uint256 totalWeight)
