@@ -1006,8 +1006,8 @@ async fn claim_vetting<P: alloy::providers::Provider>(
 
 /// The outcome of `publish revoke`'s single transaction — the four mutually
 /// exclusive states as one value, the `removeOrigin` parallel of
-/// [`NamespaceStatus`]. It has no decoded payload, so `Revoked` is a bare hash
-/// rather than a struct.
+/// [`NamespaceStatus`]. `Revoked` carries the address the receipt's
+/// `OriginRemoved` log names, as `Created` carries the namespace id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RevokeStatus {
     /// `--dry-run`: nothing was sent, and no keystore was loaded.
@@ -1019,11 +1019,12 @@ pub(crate) enum RevokeStatus {
     /// transport (timeout, reset, 5xx), or the node gave an answer
     /// [`decdn_incentive::tx::send_broadcast_unknown`] reads as uncertain.
     /// The transaction may have
-    /// unseated the operator, but no hash was captured, so the outcome is
-    /// unknown and re-running can double-submit (#1577).
+    /// unseated the named operator or a later address on its `migratedTo`
+    /// chain, but no hash was captured, so the outcome is unknown and
+    /// re-running can double-submit (#1577).
     MaybeBroadcast,
-    /// The transaction was broadcast but its receipt was unreadable, so the
-    /// operator may or may not still be seated. Keeps the hash — the only handle
+    /// The transaction was broadcast but its receipt was unreadable, so a seat
+    /// on the named operator's chain may or may not remain. Keeps the hash — the only handle
     /// on it.
     InFlight(B256),
     /// Mined, but the call reverted: it burned gas and unseated nothing. Keeps
@@ -1031,15 +1032,34 @@ pub(crate) enum RevokeStatus {
     Reverted(B256),
     /// `removeOrigin` confirmed. The address that held the seat is unseated:
     /// the named operator, or a later address on its `migratedTo` chain.
-    Revoked(B256),
+    /// `unseated` is that address. It is `None` only when the receipt carried
+    /// no decodable `OriginRemoved` log; the tx hash is then the handle on the
+    /// removal, so it is never dropped.
+    Revoked { tx: B256, unseated: Option<Address> },
 }
 
 impl RevokeStatus {
     /// The transaction hash, for any state that has one.
     const fn tx(self) -> Option<B256> {
         match self {
-            Self::InFlight(hash) | Self::Reverted(hash) | Self::Revoked(hash) => Some(hash),
+            Self::InFlight(hash) | Self::Reverted(hash) | Self::Revoked { tx: hash, .. } => {
+                Some(hash)
+            }
             Self::DryRun | Self::Failed | Self::MaybeBroadcast => None,
+        }
+    }
+
+    /// The address that lost the seat, known only when the removal confirmed
+    /// and its `OriginRemoved` log decoded. `Some` therefore implies
+    /// `status == "revoked"`.
+    const fn unseated(self) -> Option<Address> {
+        match self {
+            Self::Revoked { unseated, .. } => unseated,
+            Self::DryRun
+            | Self::Failed
+            | Self::MaybeBroadcast
+            | Self::InFlight(_)
+            | Self::Reverted(_) => None,
         }
     }
 
@@ -1049,7 +1069,7 @@ impl RevokeStatus {
     const fn submitted(self) -> Option<bool> {
         match self {
             Self::MaybeBroadcast => None,
-            Self::InFlight(_) | Self::Reverted(_) | Self::Revoked(_) => Some(true),
+            Self::InFlight(_) | Self::Reverted(_) | Self::Revoked { .. } => Some(true),
             Self::DryRun | Self::Failed => Some(false),
         }
     }
@@ -1062,7 +1082,7 @@ impl RevokeStatus {
             Self::MaybeBroadcast => "maybe_broadcast",
             Self::InFlight(_) => "unknown",
             Self::Reverted(_) => "reverted",
-            Self::Revoked(_) => "revoked",
+            Self::Revoked { .. } => "revoked",
         }
     }
 }
@@ -1074,12 +1094,10 @@ pub(crate) struct RevokeOutcome {
     pub(crate) operator: Option<Address>,
     pub(crate) origin_assignment: Address,
     pub(crate) namespace_id: u64,
-    /// The operator the caller named.
+    /// The operator the caller named. The address that lost the seat is in
+    /// [`RevokeStatus::Revoked`]. It differs from this one when the seat had
+    /// moved along this operator's `migratedTo` chain.
     pub(crate) named: Address,
-    /// The address that lost the seat, from the receipt's `OriginRemoved`
-    /// log. `None` until a confirmed receipt yields it. It differs from
-    /// `named` when the seat had moved along `named`'s `migratedTo` chain.
-    pub(crate) unseated: Option<Address>,
     pub(crate) status: RevokeStatus,
 }
 
@@ -1097,7 +1115,7 @@ pub(crate) fn write_revoke_outcome(
             "origin_assignment": format!("{:#x}", o.origin_assignment),
             "namespace_id": o.namespace_id,
             "named_operator": format!("{:#x}", o.named),
-            "unseated_operator": o.unseated.map(|a| format!("{a:#x}")),
+            "unseated_operator": o.status.unseated().map(|a| format!("{a:#x}")),
             "status": o.status.label(),
         });
         return writeln!(w, "{value}");
@@ -1108,8 +1126,18 @@ pub(crate) fn write_revoke_outcome(
     writeln!(w, "origin_assignment={:#x}", o.origin_assignment)?;
     writeln!(w, "namespace_id={}", o.namespace_id)?;
     writeln!(w, "named_operator={:#x}", o.named)?;
-    if let Some(unseated) = o.unseated {
-        writeln!(w, "unseated_operator={unseated:#x}")?;
+    match o.status {
+        RevokeStatus::Revoked {
+            unseated: Some(a), ..
+        } => writeln!(w, "unseated_operator={a:#x}")?,
+        // Confirmed, but the log did not decode: say so rather than let the
+        // reader take `named_operator` as the address that lost the seat.
+        RevokeStatus::Revoked { unseated: None, .. } => writeln!(w, "unseated_operator=unknown")?,
+        RevokeStatus::DryRun
+        | RevokeStatus::Failed
+        | RevokeStatus::MaybeBroadcast
+        | RevokeStatus::InFlight(_)
+        | RevokeStatus::Reverted(_) => {}
     }
     match tx {
         Some(h) => writeln!(w, "status={} tx={h:#x}", o.status.label()),
@@ -1129,7 +1157,6 @@ async fn revoke(args: &cli::RevokeArgs, global_config: Option<&Path>) -> anyhow:
     let dry_run = args.chain.common.dry_run;
     let mut operator = None;
     let mut status = RevokeStatus::DryRun;
-    let mut unseated = None;
 
     // Print before propagating, for the same reason `assign` does: a broadcast
     // whose receipt could not be read leaves the hash set, and a `--json`
@@ -1144,7 +1171,7 @@ async fn revoke(args: &cli::RevokeArgs, global_config: Option<&Path>) -> anyhow:
             contract.removeOrigin(U256::from(args.namespace), named),
             "removeOrigin",
             Some(
-                "the signer must own the namespace (or hold GOVERNANCE_ROLE), and the operator \
+                "the signer must own the namespace (or hold FOUNDATION_ROLE), and the operator \
                  or an address on its migratedTo chain must currently hold a seat in it",
             ),
             &mut send,
@@ -1152,11 +1179,12 @@ async fn revoke(args: &cli::RevokeArgs, global_config: Option<&Path>) -> anyhow:
         .await
         {
             Ok(receipt) => {
-                status = RevokeStatus::Revoked(receipt.transaction_hash);
-                match decode_unseated_operator(&receipt) {
-                    Ok(address) => unseated = Some(address),
-                    Err(err) => chain_err = Some(err),
-                }
+                let decoded = decode_unseated_operator(&receipt);
+                status = RevokeStatus::Revoked {
+                    tx: receipt.transaction_hash,
+                    unseated: decoded.as_ref().ok().copied(),
+                };
+                chain_err = decoded.err();
             }
             Err(err) => {
                 // `send` distinguishes a broadcast whose receipt was unreadable
@@ -1171,10 +1199,7 @@ async fn revoke(args: &cli::RevokeArgs, global_config: Option<&Path>) -> anyhow:
                         RevokeStatus::Failed
                     }
                 };
-                chain_err = Some(match revoke_failure_context(status) {
-                    Some(note) => err.context(note),
-                    None => err,
-                });
+                chain_err = Some(err);
             }
         }
     }
@@ -1184,7 +1209,6 @@ async fn revoke(args: &cli::RevokeArgs, global_config: Option<&Path>) -> anyhow:
         origin_assignment: oa_addr,
         namespace_id: args.namespace,
         named,
-        unseated,
         status,
     };
     let mut out = io::stdout().lock();
@@ -1192,11 +1216,21 @@ async fn revoke(args: &cli::RevokeArgs, global_config: Option<&Path>) -> anyhow:
         .and_then(|()| out.flush())
         .err();
     drop(out);
+    let context = revoke_failure_context(outcome.status);
     propagate(
-        chain_err,
+        chain_err.map(|err| match context {
+            Some(note) => err.context(note),
+            None => err,
+        }),
         write_err,
         "failed to write revoke output",
-        &single_tx_receipt(None, outcome.status.tx()),
+        &single_tx_receipt(
+            outcome
+                .status
+                .unseated()
+                .map(|a| format!("unseated_operator={a:#x}")),
+            outcome.status.tx(),
+        ),
     )
 }
 
@@ -1232,28 +1266,33 @@ fn decode_unseated_operator(
 /// error already says everything true. The parallel of
 /// [`namespace_failure_context`].
 ///
-/// Only the broadcast case needs it: a removal that landed makes the retry
-/// revert `NotAuthorizedOrigin`, which reads like a permissions problem rather
-/// than "this already worked". A rejected send unseated nothing and has no hash
-/// to cite, so `send_for_receipt`'s own error is already complete.
+/// A removal that landed changes what a retry does. The retry walks the named
+/// operator's `migratedTo` chain again. It reverts `NotAuthorizedOrigin`, which
+/// reads like a permissions problem rather than "this already worked", or it
+/// unseats a second, later address on the chain. A rejected send or a confirmed
+/// revert unseated nothing, so `send_for_receipt`'s own error is complete.
 const fn revoke_failure_context(status: RevokeStatus) -> Option<&'static str> {
     match status {
         RevokeStatus::InFlight(_) => Some(
-            "the transaction was broadcast — check the tx above before re-running, since a \
-             removal that landed makes the retry revert NotAuthorizedOrigin",
+            "the transaction was broadcast — check the tx above before re-running: if the \
+             removal landed, a retry reverts NotAuthorizedOrigin or unseats a later address on \
+             the operator's migratedTo chain",
         ),
         // A send whose broadcast is unknown may have unseated too, but has no
         // hash to cite.
         RevokeStatus::MaybeBroadcast => Some(
             "the send returned no tx hash, but the transaction may be in a mempool — check \
-             this signer's pending and mined transactions before re-running, since a removal that \
-             landed makes the retry revert NotAuthorizedOrigin",
+             this signer's pending and mined transactions before re-running: if the removal \
+             landed, a retry reverts NotAuthorizedOrigin or unseats a later address on the \
+             operator's migratedTo chain",
         ),
-        // A rejected send or a confirmed revert unseated nothing.
-        RevokeStatus::DryRun
-        | RevokeStatus::Failed
-        | RevokeStatus::Reverted(_)
-        | RevokeStatus::Revoked(_) => None,
+        // The removal landed, and only its log failed to decode.
+        RevokeStatus::Revoked { .. } => Some(
+            "removeOrigin confirmed and the seat is removed — recover the unseated address from \
+             the OriginRemoved log of the tx above rather than re-running, which reverts \
+             NotAuthorizedOrigin or unseats a later address on the operator's migratedTo chain",
+        ),
+        RevokeStatus::DryRun | RevokeStatus::Failed | RevokeStatus::Reverted(_) => None,
     }
 }
 

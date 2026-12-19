@@ -99,8 +99,11 @@ mod sol_types {
             /// operator (`InactiveOriginPruned`), before the cap check.
             function addOrigin(uint256 namespaceId, address operator) external;
 
-            /// Namespace owner (own namespace) or governance (any) unseats one
-            /// authorized origin. Instant; reverts if the operator is not seated.
+            /// Namespace owner (own namespace) or the `FOUNDATION_ROLE` holder
+            /// (any) unseats one authorized origin, at once: the operator, or
+            /// else the first address on its `migratedTo` chain that holds a
+            /// seat. Reverts `NotAuthorizedOrigin` when no address on the
+            /// chain holds a seat.
             function removeOrigin(uint256 namespaceId, address operator) external;
 
             /// Permissionless: remove `operator`, which has left the registry,
@@ -127,7 +130,10 @@ mod sol_types {
             );
 
             /// A single `operator` was unseated from `namespaceId`'s authorized
-            /// set (by the namespace owner or governance).
+            /// set by `by`, the namespace owner or the `FOUNDATION_ROLE` holder.
+            /// `operator` is the address that held the seat, which can be a
+            /// later address on the `migratedTo` chain of the address the
+            /// caller named.
             event OriginRemoved(
                 uint256 indexed namespaceId,
                 address indexed operator,

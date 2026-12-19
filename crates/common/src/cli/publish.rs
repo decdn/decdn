@@ -53,7 +53,9 @@ pub enum PublishCommand {
     /// Requires a signer the installed vetting policy has vetted (see `vet`);
     /// effective immediately.
     Assign(AssignArgs),
-    /// Unseat one authorized origin from a namespace (`removeOrigin`).
+    /// Unseat one origin from a namespace (`removeOrigin`): the named
+    /// operator, or the first later address on its `migratedTo` chain that
+    /// holds a seat.
     Revoke(RevokeArgs),
     /// Point a namespace's host on a public gateway, `<ns>.<host>`, at a
     /// bundle: sign a pointer with the namespace owner's keystore and `PUT`

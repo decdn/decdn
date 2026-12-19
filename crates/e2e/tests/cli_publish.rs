@@ -293,16 +293,24 @@ async fn seat_then_unseat<P: alloy::providers::Provider>(
     // request actually triggers, and this suite drives no such request. The
     // on-chain assertions above and below are the full verification here.
 
-    // `publish revoke` unseats it, just as immediately.
-    run_publish(
+    // `publish revoke` unseats it, just as immediately. The receipt reads the
+    // unseated address out of the deployed contract's `OriginRemoved` log, so
+    // this pins the CLI's event binding against the real event.
+    let revoke = run_publish(
         node,
         &[
             "revoke",
             &namespace_id.to_string(),
             &format!("{operator:#x}"),
+            "--json",
         ],
     )
     .await?;
+    let receipt = last_json_line(&revoke.stdout, "revoke")?;
+    let operator_hex = serde_json::json!(format!("{operator:#x}"));
+    assert_eq!(receipt["status"], serde_json::json!("revoked"), "{receipt}");
+    assert_eq!(receipt["named_operator"], operator_hex, "{receipt}");
+    assert_eq!(receipt["unseated_operator"], operator_hex, "{receipt}");
     assert!(
         assignment
             .getOrigins(U256::from(namespace_id))
@@ -372,6 +380,17 @@ async fn run_publish_expect_failure(node: &NodeFixture, args: &[&str]) -> anyhow
 /// Parse the `namespace_id` from a `decdn publish namespace create --json`
 /// receipt. The receipt is a single JSON object; take the last non-empty stdout
 /// line defensively (other `--json` CLI tests do the same).
+/// The last non-empty stdout line of a `--json` command, parsed.
+fn last_json_line(stdout: &[u8], command: &str) -> anyhow::Result<serde_json::Value> {
+    let text = String::from_utf8_lossy(stdout);
+    let line = text
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .with_context(|| format!("{command} produced no stdout"))?;
+    serde_json::from_str(line).with_context(|| format!("parse {command} JSON receipt"))
+}
+
 fn parse_namespace_id(stdout: &[u8]) -> anyhow::Result<u64> {
     let text = String::from_utf8_lossy(stdout);
     let line = text

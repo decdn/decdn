@@ -227,7 +227,8 @@ alloy::sol! {
         // A vetted namespace owner seats one origin. Instant: `getOrigins`
         // reflects it in the same transaction.
         function addOrigin(uint256 namespaceId, address operator) external;
-        // Publisher (own namespace) or governance unseats one origin operator.
+        // Publisher (own namespace) or the foundation unseats one origin: the
+        // operator, or the first seated address on its `migratedTo` chain.
         function removeOrigin(uint256 namespaceId, address operator) external;
         function getOrigins(uint256 namespaceId) external view returns (address[] memory);
         function isAuthorizedOrigin(uint256 namespaceId, address operator) external view returns (bool);

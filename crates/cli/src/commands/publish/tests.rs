@@ -664,10 +664,18 @@ fn revoke_failure_context_only_warns_once_something_was_broadcast() {
         revoke_failure_context(RevokeStatus::Reverted(B256::repeat_byte(0x55))).is_none(),
         "a confirmed revert unseated nothing"
     );
-    assert!(
-        revoke_failure_context(RevokeStatus::Revoked(B256::repeat_byte(0x55))).is_none(),
-        "a confirmed removal needs no extra warning"
-    );
+    // A confirmed removal whose log did not decode: the seat is gone, and
+    // the note says so before the operator reaches for a retry.
+    let revoked = revoke_failure_context(RevokeStatus::Revoked {
+        tx: B256::repeat_byte(0x55),
+        unseated: None,
+    })
+    .unwrap();
+    assert!(revoked.contains("seat is removed"), "{revoked}");
+    assert!(revoked.contains("rather than re-running"), "{revoked}");
+    // A retry can unseat a later address on the chain, not only revert.
+    assert!(in_flight.contains("unseats a later address"), "{in_flight}");
+    assert!(maybe.contains("unseats a later address"), "{maybe}");
     assert!(
         revoke_failure_context(RevokeStatus::DryRun).is_none(),
         "a dry run sent nothing"
@@ -710,8 +718,10 @@ fn revoke_output_names_the_unseated_operator() {
         origin_assignment: Address::repeat_byte(0x02),
         namespace_id: 7,
         named: Address::repeat_byte(0x11),
-        unseated: Some(Address::repeat_byte(0x22)),
-        status: RevokeStatus::Revoked(B256::repeat_byte(0x55)),
+        status: RevokeStatus::Revoked {
+            tx: B256::repeat_byte(0x55),
+            unseated: Some(Address::repeat_byte(0x22)),
+        },
     };
     let mut buf = Vec::new();
     write_revoke_outcome(&mut buf, &o, false).unwrap();
@@ -725,7 +735,6 @@ fn revoke_output_names_the_unseated_operator() {
 
     let dry = RevokeOutcome {
         operator: None,
-        unseated: None,
         status: RevokeStatus::DryRun,
         ..o
     };
@@ -733,6 +742,35 @@ fn revoke_output_names_the_unseated_operator() {
     write_revoke_outcome(&mut buf, &dry, false).unwrap();
     let s = String::from_utf8(buf).unwrap();
     assert!(s.contains("status=dry_run submitted=false"), "{s}");
+    assert!(!s.contains("unseated_operator"), "{s}");
+}
+
+/// A confirmed removal whose `OriginRemoved` log did not decode marks the
+/// unseated address unknown, so a reader does not take `named_operator` as
+/// the address that lost the seat.
+#[test]
+fn revoke_output_marks_an_undecoded_seat_unknown() {
+    let o = RevokeOutcome {
+        operator: Some(Address::repeat_byte(0xCD)),
+        origin_assignment: Address::repeat_byte(0x02),
+        namespace_id: 7,
+        named: Address::repeat_byte(0x11),
+        status: RevokeStatus::Revoked {
+            tx: B256::repeat_byte(0x55),
+            unseated: None,
+        },
+    };
+    let mut buf = Vec::new();
+    write_revoke_outcome(&mut buf, &o, false).unwrap();
+    let s = String::from_utf8(buf).unwrap();
+    assert!(s.contains("unseated_operator=unknown"), "{s}");
+    assert!(s.contains("status=revoked tx=0x5555"), "{s}");
+
+    let mut buf = Vec::new();
+    write_revoke_outcome(&mut buf, &o, true).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(v["status"], serde_json::json!("revoked"));
+    assert!(v["unseated_operator"].is_null(), "{v}");
 }
 
 // JSON writers are the machine-consumable contract — pin each one's shape so a
@@ -820,7 +858,6 @@ fn single_tx_commands_report_an_unreadable_broadcast_as_unknown() {
         origin_assignment: Address::repeat_byte(0x02),
         namespace_id: 7,
         named: Address::repeat_byte(0x11),
-        unseated: None,
         status: RevokeStatus::InFlight(B256::repeat_byte(0x55)),
     };
     let mut buf = Vec::new();
@@ -889,8 +926,15 @@ fn revoke_status_labels_and_hashes_match_their_states() {
     assert_eq!(RevokeStatus::InFlight(hash).label(), "unknown");
     assert_eq!(RevokeStatus::InFlight(hash).tx(), Some(hash));
 
-    assert_eq!(RevokeStatus::Revoked(hash).label(), "revoked");
-    assert_eq!(RevokeStatus::Revoked(hash).tx(), Some(hash));
+    let seat = Address::repeat_byte(0x22);
+    let revoked = RevokeStatus::Revoked {
+        tx: hash,
+        unseated: Some(seat),
+    };
+    assert_eq!(revoked.label(), "revoked");
+    assert_eq!(revoked.tx(), Some(hash));
+    assert_eq!(revoked.unseated(), Some(seat));
+    assert_eq!(RevokeStatus::InFlight(hash).unseated(), None);
 
     // A mined revert keeps its hash (#1550); a lost send response has none
     // and reports `submitted: null` rather than a definite `false` (#1577).
@@ -910,7 +954,6 @@ fn revoke_json_shape() {
         origin_assignment: Address::repeat_byte(0x02),
         namespace_id: 7,
         named: Address::repeat_byte(0x11),
-        unseated: None,
         status: RevokeStatus::DryRun,
     };
     let mut buf = Vec::new();
