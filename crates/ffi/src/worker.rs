@@ -40,7 +40,7 @@ use crate::halt::{GRACE, Halt};
 use crate::locks::{Guard, Locks};
 use crate::payment::Payer;
 use crate::state::{Observer, State};
-use crate::{FileFailure, FundingListener, GetError, RunningLow};
+use crate::{FileFailure, FundingListener, GetError, ListenerError, RunningLow};
 
 /// The bound on one read of the node registry. A download falls back to the
 /// nodes an earlier one found.
@@ -364,7 +364,10 @@ impl Worker {
         .relays(settings.relays.clone())
         .namespace(job.uri.namespace)
         .max_rate_per_mb(settings.max_rate_per_mb)
-        .observer(Arc::new(Observer(Arc::clone(&job.state))))
+        .observer(Arc::new(Observer {
+            state: Arc::clone(&job.state),
+            listener: job.listener.clone(),
+        }))
         .build()
         .await
     }
@@ -582,15 +585,10 @@ pub(crate) async fn tell_running_low(
                 && told != Some(current)
             {
                 told = Some(current);
-                let listener = Arc::clone(&listener);
-                let call = tokio::task::spawn_blocking(move || listener.running_low(event));
-                match call.await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
-                        tracing::warn!(error = %err, "the funding listener failed");
-                    }
-                    Err(err) => tracing::warn!(error = %err, "the funding listener panicked"),
-                }
+                call_listener(Arc::clone(&listener), move |listener| {
+                    listener.running_low(event)
+                })
+                .await;
                 // The signal may be of the capability this call replaced.
                 continue;
             }
@@ -598,6 +596,19 @@ pub(crate) async fn tell_running_low(
         if events.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
+    }
+}
+
+/// Run `call` with `listener` on a thread of its own, since the application's
+/// code can block, and log a call that fails or panics.
+pub(crate) async fn call_listener(
+    listener: Arc<dyn FundingListener>,
+    call: impl FnOnce(&dyn FundingListener) -> Result<(), ListenerError> + Send + 'static,
+) {
+    match tokio::task::spawn_blocking(move || call(listener.as_ref())).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::warn!(error = %err, "the funding listener failed"),
+        Err(err) => tracing::warn!(error = %err, "the funding listener panicked"),
     }
 }
 

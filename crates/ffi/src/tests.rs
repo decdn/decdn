@@ -5,13 +5,14 @@ use std::time::Duration;
 
 use alloy::primitives::{Address, TxHash};
 use decdn_client::FundingEvent;
-use decdn_client::bundle::{BundleEnd, BundleManifest, ManifestEntry};
+use decdn_client::bundle::{BundleEnd, BundleManifest, BundleObserver as _, ManifestEntry};
 use decdn_client::buyer_pool::{UnconfirmedEscrows, escrowed_but_untracked};
 use decdn_incentive::{Capability, operator_registry_domain};
 use futures_util::FutureExt as _;
 use tokio::sync::watch;
 
 use super::payment::{Payer, Payment};
+use super::state::Observer;
 use super::worker::{ended, refuse_foreign, tell_running_low};
 use super::*;
 
@@ -723,10 +724,37 @@ fn a_file_from_elsewhere_is_not_replaced() {
     refuse_foreign(&bundle_of(b"mine"), out).unwrap();
 }
 
-/// Counts its calls, and runs `on_call` in each.
+/// Counts its calls, notes what it heard, and runs `on_call` in each.
 struct Counter<F> {
     calls: AtomicU64,
+    heard: std::sync::Mutex<Vec<String>>,
     on_call: F,
+}
+
+impl<F> Counter<F> {
+    fn new(on_call: F) -> Self {
+        Self {
+            calls: AtomicU64::new(0),
+            heard: std::sync::Mutex::default(),
+            on_call,
+        }
+    }
+
+    fn hear(&self, what: String) {
+        self.heard.lock().unwrap().push(what);
+        self.calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// What it heard, once it has heard `calls` things.
+    async fn heard(&self, calls: u64) -> Vec<String> {
+        let wait = async {
+            while self.calls.load(Ordering::SeqCst) < calls {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(SOON, wait).await.unwrap();
+        self.heard.lock().unwrap().clone()
+    }
 }
 
 impl<F: Fn() -> Result<(), ListenerError> + Send + Sync> FundingListener for Counter<F> {
@@ -734,6 +762,97 @@ impl<F: Fn() -> Result<(), ListenerError> + Send + Sync> FundingListener for Cou
         self.calls.fetch_add(1, Ordering::SeqCst);
         (self.on_call)()
     }
+
+    fn pool_replaced(&self, event: PoolReplaced) -> Result<(), ListenerError> {
+        self.hear(format!("replaced {} by {}", event.closed, event.opened));
+        (self.on_call)()
+    }
+
+    fn warning(&self, message: String) -> Result<(), ListenerError> {
+        self.hear(format!("warning {message}"));
+        (self.on_call)()
+    }
+}
+
+/// The observer of a download that pays with its own key and tells `listener`.
+fn observer(listener: Option<Arc<dyn FundingListener>>) -> Observer {
+    Observer {
+        state: Arc::new(state_of_key()),
+        listener,
+    }
+}
+
+fn replaced_pool() -> decdn_client::PoolReplaced {
+    decdn_client::PoolReplaced {
+        closed: B256::repeat_byte(0xc1),
+        opened: B256::repeat_byte(0x0e),
+    }
+}
+
+/// The application hears of a replaced pool once, with both ids, and of a
+/// fault the download goes on after.
+#[tokio::test]
+async fn a_replaced_pool_and_a_fault_reach_the_listener() {
+    let listener = Arc::new(Counter::new(|| Ok(())));
+    let observer = observer(Some(listener.clone()));
+    observer.pool_replaced(&replaced_pool());
+    observer.warning("the manifest cache cannot be written");
+    let mut heard = listener.heard(2).await;
+    heard.sort();
+    let (closed, opened) = (
+        format!("0x{}", "c1".repeat(32)),
+        format!("0x{}", "0e".repeat(32)),
+    );
+    assert_eq!(
+        heard,
+        [
+            format!("replaced {closed} by {opened}"),
+            "warning the manifest cache cannot be written".to_owned(),
+        ]
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(listener.calls.load(Ordering::SeqCst), 2, "each once");
+}
+
+/// A listener that fails or panics holds nothing up: the observer returns at
+/// once, and the next call reaches it too.
+#[tokio::test]
+async fn a_listener_that_fails_or_panics_is_ignored() {
+    let failing = Arc::new(Counter::new(|| {
+        Err(ListenerError::Failed {
+            reason: "no backend".to_owned(),
+        })
+    }));
+    let observer_failing = observer(Some(failing.clone()));
+    observer_failing.pool_replaced(&replaced_pool());
+    observer_failing.warning("one");
+    assert_eq!(failing.heard(2).await.len(), 2);
+
+    let panicking = Arc::new(Counter::new(|| panic!("the application's bug")));
+    let observer_panicking = observer(Some(panicking.clone()));
+    observer_panicking.pool_replaced(&replaced_pool());
+    observer_panicking.warning("two");
+    assert_eq!(panicking.heard(2).await.len(), 2);
+}
+
+/// Without a listener the observer only logs.
+#[tokio::test]
+async fn an_observer_without_a_listener_only_logs() {
+    let observer = observer(None);
+    observer.pool_replaced(&replaced_pool());
+    observer.warning("three");
+    observer.run_started(Some(5));
+    assert_eq!(observer.state.progress().total, Some(5));
+}
+
+/// Outside a runtime the observer logs that it could not call the listener.
+#[test]
+fn an_observer_outside_a_runtime_does_not_panic() {
+    let listener = Arc::new(Counter::new(|| Ok(())));
+    let observer = observer(Some(listener.clone()));
+    observer.pool_replaced(&replaced_pool());
+    observer.warning("four");
+    assert_eq!(listener.calls.load(Ordering::SeqCst), 0);
 }
 
 fn low(headroom: u64) -> FundingEvent {
@@ -751,14 +870,11 @@ fn low(headroom: u64) -> FundingEvent {
 async fn a_capability_that_runs_low_is_reported_once() {
     let (events, signal) = watch::channel(None);
     let generation = Arc::new(AtomicU64::new(0));
-    let listener = Arc::new(Counter {
-        calls: AtomicU64::new(0),
-        on_call: || {
-            Err(ListenerError::Failed {
-                reason: "no backend".to_owned(),
-            })
-        },
-    });
+    let listener = Arc::new(Counter::new(|| {
+        Err(ListenerError::Failed {
+            reason: "no backend".to_owned(),
+        })
+    }));
     let told = {
         let generation = Arc::clone(&generation);
         tell_running_low(
@@ -802,17 +918,14 @@ async fn a_swap_inside_the_call_is_not_reported_as_low() {
     let generation = Arc::new(AtomicU64::new(0));
     let listener = {
         let (events, generation) = (Arc::clone(&events), Arc::clone(&generation));
-        Arc::new(Counter {
-            calls: AtomicU64::new(0),
-            on_call: move || {
-                if generation.load(Ordering::SeqCst) == 0 {
-                    // The download goes on under the old one during the call.
-                    events.send_replace(Some(low(4)));
-                    generation.store(1, Ordering::SeqCst);
-                }
-                Ok(())
-            },
-        })
+        Arc::new(Counter::new(move || {
+            if generation.load(Ordering::SeqCst) == 0 {
+                // The download goes on under the old one during the call.
+                events.send_replace(Some(low(4)));
+                generation.store(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }))
     };
     let told = tell_running_low(
         signal,
