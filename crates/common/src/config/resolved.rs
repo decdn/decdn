@@ -243,11 +243,11 @@ pub struct ResolvedCache {
     /// Origin pull-through retry policy (#285). Set once at startup;
     /// changes require a process restart.
     pub origin_retry: decdn_config_types::RetryPolicy,
-    /// Per-origin circuit-breaker policy (#963). Fronts each origin's
-    /// pull-through retry loop so a sustained outage fast-fails the
-    /// origin's misses (no retry/backoff incurred) and the cache sheds
-    /// load, then probes for recovery. Set once at startup; changes
-    /// require a process restart.
+    /// Circuit-breaker policy (#963) of each origin's two breakers. One
+    /// fronts the pull-through retry loop, so a sustained outage fast-fails
+    /// the origin's misses (no retry/backoff incurred) and the cache sheds
+    /// load, then probes for recovery. The other fronts its presence reads. Set
+    /// once at startup; changes require a process restart.
     pub circuit_breaker: decdn_config_types::CircuitBreakerPolicy,
     /// `User-Agent` header sent on every HTTP origin pull-through (#435).
     /// Defaults to [`decdn_config_types::DEFAULT_USER_AGENT`] (which embeds
@@ -275,7 +275,7 @@ pub struct ResolvedCache {
     pub origin_probe_ttl_sec: u64,
     /// Default [`crate::config::DEFAULT_ORIGIN_PROBE_NEGATIVE_TTL_SEC`]. The
     /// negative-answer TTL for the origin-probe memo — the bound on how long a
-    /// stale `Absent` can hide newly-available own content.
+    /// stale `Absent` read can hide newly-available own content.
     pub origin_probe_negative_ttl_sec: u64,
     /// Memo TTL in seconds for a `Fault` answer (#1130 pt3). Default
     /// [`crate::config::DEFAULT_ORIGIN_PROBE_FAULT_TTL_SEC`]. Bounds how long a

@@ -137,6 +137,21 @@ impl OriginRangeRequest {
     }
 }
 
+/// The most pages of a shard an [`Origin::list_meta_shard`] call reads. With
+/// 1000 keys a page and 256 shards it covers a root of about two million
+/// blobs, and it bounds what one listing costs and holds in memory.
+pub const MAX_META_SHARD_PAGES: u32 = 8;
+
+/// One listing of a `.decdn/{hh}/` shard: every hash whose `.meta` object the
+/// shard holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetaShard {
+    /// The listed hashes, in no particular order.
+    pub hashes: Vec<Hash>,
+    /// How many list requests the listing took, at least 1.
+    pub pages: u32,
+}
+
 /// An origin backend: a store of objects under `/`-separated keys relative
 /// to its root.
 ///
@@ -196,10 +211,10 @@ pub trait Origin: std::fmt::Debug + Send + Sync + 'static {
     ///
     /// The default returns an empty list. Only an *enumerable* backend
     /// overrides it: the local filesystem, whose `.decdn` directory listing
-    /// is the hash set. HTTP has no listing endpoint, and S3's
-    /// `ListObjectsV2` is deliberately not walked (egress + unbounded
-    /// bucket), so remote origins are advertised via the operator's
-    /// `pinned_hashes` instead of this method.
+    /// is the hash set. HTTP has no listing endpoint, and an S3 bucket is
+    /// deliberately not walked whole (its listing is unbounded), so remote
+    /// origins are advertised via the operator's `pinned_hashes` instead of
+    /// this method.
     ///
     /// Enumeration is *presence-only* (trust model): it reads file names,
     /// never contents. Callers verify served bytes against the content
@@ -211,6 +226,24 @@ pub trait Origin: std::fmt::Debug + Send + Sync + 'static {
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<Hash>, OriginPullError>> + Send + '_>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// List the `.meta` objects of one shard: the hashes whose first byte is
+    /// `shard`, under `.decdn/{shard:02x}/`.
+    ///
+    /// `Ok(None)` means the backend cannot answer: it has no listing (the
+    /// default, which HTTP keeps), or the shard is longer than
+    /// [`MAX_META_SHARD_PAGES`] pages. It never means an empty shard.
+    ///
+    /// The engine asks only when a flood of unseen hashes has spent the
+    /// root's presence-read budget, to tell the published hashes from the
+    /// rest. Only S3 overrides it: a filesystem read is free, so that root
+    /// has no budget to spend.
+    fn list_meta_shard(
+        &self,
+        _shard: u8,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<MetaShard>, OriginPullError>> + Send + '_>> {
+        Box::pin(async { Ok(None) })
     }
 
     /// Tag identifying the backend type. Surfaced through

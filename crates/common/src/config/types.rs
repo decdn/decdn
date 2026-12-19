@@ -406,7 +406,7 @@ pub struct CacheConfig {
     /// want two entries with the same target for connection-pool
     /// sharding. Hot-reloadable (`decdn node reload` or SIGHUP): the new
     /// list applies to misses that start after the reload, and an entry
-    /// equal to a running one keeps its backend and circuit breaker. A
+    /// equal to a running one keeps its backend and circuit breakers. A
     /// filesystem root whose path is a symlink re-pointed elsewhere is
     /// therefore read through its old target until the entry's path changes
     /// or the node restarts.
@@ -446,13 +446,14 @@ pub struct CacheConfig {
     /// partial sections (e.g. just `max_retries = 5`) get the rest of
     /// the fields filled from defaults.
     pub origin_retry: Option<decdn_config_types::RetryPolicy>,
-    /// Per-origin circuit-breaker policy (#963). Fronts each origin's
-    /// `pull_through` fetch and its `.meta` header, outboard and
-    /// range-window reads (not `enumerate`): after `failure_threshold`
-    /// consecutive origin-unavailable
+    /// Per-origin circuit-breaker policy (#963). Each origin has two breakers
+    /// under it: one fronts the `.meta` header, outboard and range-window
+    /// reads of a fill, the other the presence and rescan reads that answer
+    /// whether the origin holds a hash (neither fronts `enumerate` or a shard
+    /// listing). After `failure_threshold` consecutive origin-unavailable
     /// failures (transient errors that exhausted the retry budget — NOT
     /// 404s or other permanent per-object errors) the breaker trips OPEN
-    /// and fast-fails every read of that origin for `cooldown_ms`
+    /// and fast-fails its reads of that origin for `cooldown_ms`
     /// without incurring any retry/backoff, then admits
     /// `half_open_max_calls` trial pulls to probe recovery. Absent =>
     /// defaults from [`decdn_config_types::CircuitBreakerPolicy::default`]
@@ -502,9 +503,12 @@ pub struct CacheConfig {
     /// TTL, in seconds, for a memoised negative (absent) live-origin probe
     /// answer (#1130 pt3). Absent =>
     /// [`crate::config::DEFAULT_ORIGIN_PROBE_NEGATIVE_TTL_SEC`] (2). Caching the
-    /// negative answer is what blunts a random-hash request flood; keeping this
-    /// TTL short bounds how long a stale `Absent` can hide newly-available own
-    /// content from a request.
+    /// negative answer blunts repeated requests for one absent hash; the
+    /// presence-read budget bounds a flood of distinct ones. Keeping this TTL
+    /// short bounds how long a stale `Absent` read can hide newly-available own
+    /// content from a request. While a remote root's budget is spent, its
+    /// listing hides new content for one minute per 1000 blobs of the shard
+    /// instead (ADR 005 § Request rate limiting).
     pub origin_probe_negative_ttl_sec: Option<u64>,
     /// TTL, in seconds, for a memoised fault live-origin probe answer (#1130
     /// pt3). Absent => [`crate::config::DEFAULT_ORIGIN_PROBE_FAULT_TTL_SEC`]
@@ -520,8 +524,9 @@ pub struct CacheConfig {
     /// origin. Absent => [`crate::config::DEFAULT_ORIGIN_PROBE_TIMEOUT_MS`]
     /// (2000). A slow origin must never stall the serve hot path; on overrun
     /// the node does not advertise the blob and memoises the fault for one
-    /// fault TTL, and the first origin's overrun counts against its circuit
-    /// breaker.
+    /// fault TTL, and the first origin's overrun counts against its presence
+    /// circuit breaker. A walk that waited for a shard listing does neither:
+    /// its overrun is a refusal the client may retry.
     pub origin_probe_timeout_ms: Option<u64>,
     /// Maximum distinct keys held per answer class in the live-origin probe
     /// memo (#1130 pt3): this many `Present` answers, and as many `Absent`

@@ -72,6 +72,7 @@ default = ["s3"]
 # read them back, for tests in this crate and its dependents. Plus read-only
 # hooks the engine's dependents assert on (`kept_size_proof`, `segment_bytes`,
 # `has_frequency_estimator`, `origin_read_budget_parts`,
+# `spend_presence_budget`,
 # `FillSession::observer_count`).
 test-util = []
 # `S3Origin`. Off, the crate links no AWS SDK, for a binary that

@@ -672,24 +672,30 @@ impl ClientHandler {
         // node asks its OWN backend whether a root that serves the request's
         // namespace (any root, for the zero namespace) publishes a verifying
         // `.meta` for this content hash. The probe is memoized
-        // (short negative TTL), so a foreign-hash flood costs at most one
-        // backend round-trip per hash per negative-TTL window. Above the
+        // (short negative TTL), and a flood of distinct foreign hashes is held
+        // to each remote root's presence-read budget. Above the
         // cache-hit branch on purpose: a foreign blob already sitting in this
         // node's cache (e.g. seeded by an earlier relay) is still declined, so
         // the policy is categorical rather than "foreign misses only".
         //
-        // Three-way outcome (#1766): `Present` is own content and falls through
-        // to the normal serve path. `Absent` (a genuine 404, or no origin
-        // configured at all) is a real foreign-content answer, declined under
+        // Four outcomes (#1766): `Present` is own content and falls through
+        // to the normal serve path. `Absent` (a genuine 404, a hash the root's
+        // listing does not name, or no origin configured at all) is a real
+        // foreign-content answer, declined under
         // its own reason so the operator's metrics separate policy declines
         // from real cache misses. `Fault` (a transport error, a permanent
         // fault such as an HTTP 403, an open breaker, a timed-out walk or a
         // proof that does not verify) is NOT an absence, so it refuses for
         // `InternalError`, matching the store-fault handling on the `has()`
         // path below. Both sign `Declined`: this node will not serve the hash
-        // during this fetch.
+        // during this fetch. `OverBudget` is a shortage, not an answer, so it
+        // refuses for `LoadShedMiss`, which signs `NotFound`.
         if !self.relay_foreign_namespaces {
-            match self.cache.origin_presence(hash, req.namespace_id).await {
+            match self
+                .cache
+                .origin_presence_for_request(hash, req.namespace_id)
+                .await
+            {
                 decdn_cache::OriginPresence::Present(_) => {}
                 decdn_cache::OriginPresence::Absent => {
                     // The probe reads a withdrawn hash as absent. Keep the
@@ -702,6 +708,18 @@ impl ClientHandler {
                     };
                     return self
                         .respond_error(&mut send, &req, reason, rate_per_mb)
+                        .await;
+                }
+                // "Not now", as any other shed of miss work: the shortage passes
+                // in a moment, and the client may retry or ask another node.
+                decdn_cache::OriginPresence::OverBudget => {
+                    return self
+                        .respond_error(
+                            &mut send,
+                            &req,
+                            ServeRejectReason::LoadShedMiss,
+                            rate_per_mb,
+                        )
                         .await;
                 }
                 decdn_cache::OriginPresence::Fault => {
@@ -831,19 +849,24 @@ impl ClientHandler {
             //
             // Before the response is signed, the node reads one object per
             // hash and root, memoised for the probe TTL: the root's `.meta`
-            // header (ADR 005 § Pull-through). It states the size and proves
-            // it, and the engine keeps the proof for the response. The outboard
-            // behind the header and the range windows of a source are read only
-            // after the first credit, in `serve_via_backend_origin`. A missing or
-            // broken object there is an origin fault: a `StreamError` before
-            // any `ChunkData`.
+            // header (ADR 005 § Pull-through). Past a root's presence-read
+            // budget it may list one prefix of the root first. The header
+            // states the size and proves it, and the engine keeps the proof for the
+            // response. The outboard behind the header and the range windows of a
+            // source are read only after the first credit, in
+            // `serve_via_backend_origin`. A missing or broken object there is an origin
+            // fault: a `StreamError` before any `ChunkData`.
             //
             // `serve_via_backend_origin` claims the fill itself
             // (`CacheEngine::claim_fill`) after the first credit: the first same-hash miss
             // OWNS the local origin pull; a concurrent one ATTACHES as an observer
             // and streams the same filling cache to its own client (no double
             // origin egress).
-            match self.cache.origin_presence(hash, req.namespace_id).await {
+            match self
+                .cache
+                .origin_presence_for_request(hash, req.namespace_id)
+                .await
+            {
                 // The memo says present but the kept proof cannot be read
                 // back: an origin fault, latched like any other (#1129).
                 decdn_cache::OriginPresence::Present(total)
@@ -898,8 +921,11 @@ impl ClientHandler {
                     .await;
                 }
                 // No origin holds the blob, or no origin is configured at all:
-                // nothing is served from the origin.
-                decdn_cache::OriginPresence::Absent => {}
+                // nothing is served from the origin. Over budget, the backend
+                // may hold the blob but the node may not look now: another
+                // holder can still serve it, and with none the refusal is
+                // `NotFound`, "not now".
+                decdn_cache::OriginPresence::Absent | decdn_cache::OriginPresence::OverBudget => {}
                 // An origin fault latches `fault_seen` (#1129) so a later-tier
                 // miss reports InternalError not NotFound. The probe logs the
                 // cause when it memoises the fault.

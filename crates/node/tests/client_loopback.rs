@@ -9695,6 +9695,81 @@ async fn origin_only_node_fault_is_internal_error_not_signed_not_found() -> anyh
     Ok(())
 }
 
+/// A client's request for an unseen hash spends the presence-read budget of a
+/// remote origin root, on an origin-only node and on one that relays: with the
+/// budget spent, the root is refused with no read of the backend. The backend
+/// is unreachable, so an unbudgeted read would be a fault of its own and leave
+/// the refusal counter at zero.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_for_an_unseen_hash_spends_the_presence_budget() -> anyhow::Result<()> {
+    let hash = support::register_payload(b"presence budget probe");
+    for origin_only in [true, false] {
+        let cache_dir = tempfile::tempdir()?;
+        let unreachable = decdn_cache::parse_origin_url("http://127.0.0.1:1/")?;
+        let origin = Arc::new(decdn_cache::HttpOrigin::new(unreachable)?);
+        let cache_metrics = Arc::new(CacheMetrics::default());
+        let cache = CacheEngine::open_full(
+            cache_dir.path(),
+            vec![decdn_cache::test_util::root(origin)],
+            16,
+            PinnedHashes::empty(),
+            RetryPolicy::default(),
+            CircuitBreakerPolicy::default(),
+            Some(Arc::clone(&cache_metrics)),
+            Duration::ZERO,
+        )
+        .await?;
+        cache.spend_presence_budget(Duration::from_secs(3600));
+
+        let (store, signer, deposit) = seeded_store()?;
+        let (target, _server_eth_addr, server_ep, server_task, metrics) = if origin_only {
+            spawn_origin_only_server_with_metrics(cache, store).await?
+        } else {
+            spawn_pull_through_server(cache, store).await?
+        };
+        let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
+        let ctx = pool_context(&client_ep, signer, deposit);
+        let res = stream_fetch(
+            &client_ep,
+            target,
+            &ctx,
+            &stream_domain(),
+            *hash.as_bytes(),
+            0,
+            now_us(),
+            Duration::from_secs(20),
+        )
+        .await;
+        let refusal = res.err().map_or_else(String::new, |e| e.to_string());
+        anyhow::ensure!(
+            refusal.contains("NotFound"),
+            "the shortage passes, so the client must not read it as a lasting decline: {refusal}"
+        );
+        anyhow::ensure!(
+            metric_line_present(
+                &metrics.encode()?,
+                "decdn_serve_stream_rejected_internal_error_total 0"
+            ),
+            "a spent budget is not a node fault"
+        );
+        let shed = format!(
+            "decdn_serve_stream_rejected_load_shed_miss_total {}",
+            u8::from(origin_only)
+        );
+        anyhow::ensure!(
+            metric_line_present(&metrics.encode()?, &shed),
+            "only the origin-only gate refuses by itself; a relaying node goes on to its miss path"
+        );
+        anyhow::ensure!(
+            cache_metrics.origin_presence_budget_refusals.get() == 1,
+            "origin_only={origin_only}: {} refusals",
+            cache_metrics.origin_presence_budget_refusals.get()
+        );
+        shutdown([server_task], [&client_ep, &server_ep]).await?;
+    }
+    Ok(())
+}
+
 /// Build a cache whose local STORE holds a blob (a past import) that its
 /// filesystem origin does not hold. The origin directory exists and is empty,
 /// so `CacheEngine::origin_presence` reads the hash `Absent` while `cache.has`

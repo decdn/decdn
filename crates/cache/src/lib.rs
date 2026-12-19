@@ -13,6 +13,7 @@
 //! |---|---|
 //! | Open a store | [`CacheEngine::open`] and its variants |
 //! | Learn whether an origin root of a namespace holds a blob, and its proven size | [`CacheEngine::origin_presence`], [`CacheEngine::origin_namespaces_holding`], [`CacheEngine::size_proof`] |
+//! | Answer the same for an unpaid request, within the root's presence-read budget | [`CacheEngine::origin_presence_for_request`] |
 //! | Stream a verified sub-range from the origin, one window per draw | [`CacheEngine::origin_range_wire`] |
 //! | Export a stored range as the bao wire encoding | [`CacheEngine::export_bao_range_stream`] |
 //! | Admit a verified bao stream into the store | [`CacheEngine::admit_bao_stream`] |
@@ -54,6 +55,7 @@ pub mod origin_probe;
 pub mod origin_range;
 mod outboard_cache;
 pub mod policy;
+mod presence_budget;
 pub mod range_pull;
 pub mod ranged_store;
 pub mod retry;
@@ -93,8 +95,8 @@ pub use flights::Flights;
 pub use iroh_blobs::Hash;
 pub use metrics::CacheMetrics;
 pub use origin::{
-    ANY_NAMESPACE, FilesystemOrigin, HttpOrigin, NamespaceId, Origin, OriginRangeFetch,
-    OriginRangeRequest, OriginRoot,
+    ANY_NAMESPACE, FilesystemOrigin, HttpOrigin, MAX_META_SHARD_PAGES, MetaShard, NamespaceId,
+    Origin, OriginRangeFetch, OriginRangeRequest, OriginRoot,
 };
 #[cfg(feature = "s3")]
 pub use origin::{S3Credentials, S3Origin, S3OriginConfig};

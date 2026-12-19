@@ -219,7 +219,12 @@ async fn a_size_proof_outage_is_a_transient_fault() -> anyhow::Result<()> {
     let origin = ProofReads::new(ProofAnswer::Down);
     let (engine, _tmp) = engine_over(Arc::clone(&origin)).await?;
     let probe = engine
-        .probe_origin_chain(hash, ANY_NAMESPACE, Duration::from_secs(30), false)
+        .probe_origin_chain(
+            hash,
+            ANY_NAMESPACE,
+            Duration::from_secs(30),
+            WalkFor::Rescan,
+        )
         .await;
     anyhow::ensure!(probe.presence == OriginPresence::Fault, "{probe:?}");
     anyhow::ensure!(probe.transient, "an outage stays transient: {probe:?}");
@@ -255,14 +260,14 @@ async fn one_strike_engine(
     Ok((engine, tmp))
 }
 
-/// The state of the breaker of the origin at `ix`.
+/// The state of the presence breaker of the origin at `ix`.
 fn breaker_state(engine: &CacheEngine, ix: usize) -> Option<crate::circuit_breaker::BreakerState> {
     engine
         .inner
         .origins
         .load()
         .get(ix)
-        .map(|live| live.breaker.state())
+        .map(|live| live.presence_breaker.state())
 }
 
 /// A later origin that the walk cuts off at its ceiling had only the time an
@@ -283,7 +288,12 @@ async fn a_later_origin_cut_off_by_the_walk_ceiling_is_not_charged() -> anyhow::
     ])
     .await?;
     let probe = engine
-        .probe_origin_chain(hash, ANY_NAMESPACE, Duration::from_millis(100), false)
+        .probe_origin_chain(
+            hash,
+            ANY_NAMESPACE,
+            Duration::from_millis(100),
+            WalkFor::Rescan,
+        )
         .await;
     anyhow::ensure!(probe.presence == OriginPresence::Fault, "{probe:?}");
     anyhow::ensure!(probe.transient, "{probe:?}");
@@ -325,7 +335,7 @@ async fn a_size_proof_that_does_not_verify_is_a_permanent_fault() -> anyhow::Res
         let origin = ProofReads::new(ProofAnswer::Object(Bytes::from(object)));
         let (engine, _tmp) = engine_over(Arc::clone(&origin)).await?;
         let probe = engine
-            .probe_origin_chain(hash, ANY_NAMESPACE, Duration::from_secs(5), false)
+            .probe_origin_chain(hash, ANY_NAMESPACE, Duration::from_secs(5), WalkFor::Rescan)
             .await;
         anyhow::ensure!(probe.presence == OriginPresence::Fault, "{probe:?}");
         anyhow::ensure!(!probe.transient, "a broken object is no transient fault");

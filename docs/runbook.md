@@ -787,8 +787,9 @@ not advertised; one whose header does not parse or whose size proof does not
 verify is a permanent fault. Run `decdn origin index` on the origin root to
 write the index again. A throttle window or
 transport outage during that pass leaves candidates unresolved. Each read runs
-once under the origin's circuit breaker; the rescan does not retry it, and the
-next rescan reads it again.
+once under the origin's presence circuit breaker; the rescan does not retry it,
+and the next rescan reads it again. Failed reads for client requests count toward
+the same breaker, so they can make a rescan fault.
 
 A retry-eligible fault on a candidate an earlier pass indexed keeps that entry,
 on the bet that the origin comes back. The bet has a cost: while it holds, the
@@ -815,6 +816,50 @@ serialized, so a slow one delays the next rather than stacking with it. A
 sustained nonzero rate means the rescan cadence is racing a backend that cannot
 serve it; raise `cache.fs_rescan_interval_sec` or the origin's request budget
 rather than restarting.
+
+## Origin presence budget spent
+
+**Symptoms:** requests for content the node has not served lately are refused,
+or content published in the last few minutes reads as not held, while content in
+the cache still serves.
+
+**Detect:** `decdn_cache_origin_presence_listed_absent_total` or
+`decdn_cache_origin_presence_budget_refusals_total` rising.
+
+**What it means:** requests for unseen hashes arrive faster than one origin root's
+budget, 20 a second for S3 and 200 for HTTP, usually a flood of random hashes. Each would cost a
+billed read of a `.decdn/{hh}/{H}.meta` object, so the node stops reading and
+answers from a listing of the `.decdn/{hh}/` prefix instead
+([ADR 005 § Request rate limiting](../adr/005-protocol.md#request-rate-limiting)).
+
+- `listed_absent` is the protection at work. Published content still serves. A
+  blob published after the listing appears when the listing expires: one minute
+  for each 1000 blobs of its prefix. Until then an origin-only node answers
+  `Declined` for it.
+- `budget_refusals` means no listing could answer, so the node refuses hashes the
+  root may hold until the flood passes. Clients see `NotFound`, which they may
+  retry. On an origin-only node these refusals also count in
+  `decdn_serve_stream_rejected_load_shed_miss_total`.
+
+**Find why there is no listing:**
+
+- An HTTP origin has none.
+- `decdn_cache_origin_presence_listing_failures_total` rises: list requests fail.
+  A `listing failed` line at `WARN`, at most one a minute for each root, names the
+  cause. For a permission error, give the node's credentials permission to list
+  the bucket (`s3:ListBucket` on AWS). When the line has a `kept_age`, the last
+  listing still answers, so content newer than that age reads as not held. After
+  15 minutes the node refuses instead.
+- A `too long to list` line at `WARN`: the root has more than about two million
+  blobs.
+- Neither: the listings are slow. One that takes longer than
+  `cache.origin_probe_timeout_ms` (2000 by default) refuses the requests that
+  wait for it, then answers later ones. Raise that setting. At `DEBUG`, a `listed
+  an origin .meta shard` line gives the time each listing took.
+
+**Act:** pin the hashes that must serve through a flood (`cache.pinned_hashes`).
+The node reads pinned hashes whatever the budget. To shed the flood itself, lower
+the request limits under `[serve.rate_limit]`.
 
 ## Origin misses its own content
 
