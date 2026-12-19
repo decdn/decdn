@@ -825,7 +825,7 @@ struct OnboardPlan {
     declare: declare::Plan,
     /// The `fund` step. Its `amount` is the top-up toward `target` (0 when the
     /// deposit already covers it) and its `effective_mbps` is the capacity
-    /// after the declaration.
+    /// the declaration sets.
     fund: deposit::FundPlan,
     /// The deposit setup aims for: `epochs × effective_mbps × rate`.
     target: U256,
@@ -836,6 +836,9 @@ struct OnboardPlan {
 struct OnboardOutcome {
     declare: Option<B256>,
     fund: deposit::FundOutcome,
+    /// The fund step ran before the declaration, as it does during a live
+    /// run.
+    fund_first: bool,
 }
 
 impl OnboardOutcome {
@@ -892,6 +895,7 @@ async fn execute_onboard<P: Provider + Clone>(
     outcome: &mut OnboardOutcome,
 ) -> anyhow::Result<()> {
     let fund_first = !plan.declare.run_floor.is_zero();
+    outcome.fund_first = fund_first;
     if !fund_first {
         declare::execute(registry, &plan.declare, &mut outcome.declare).await?;
     }
@@ -920,8 +924,25 @@ fn write_onboard(
 }
 
 /// Guidance attached to a failed declare or fund step, naming the latest step
-/// that may have taken effect.
+/// that may have taken effect, in the order the steps ran.
 fn onboard_resume_hint(outcome: &OnboardOutcome) -> String {
+    if outcome.fund_first {
+        return match (outcome.declare, outcome.fund.fund) {
+            (Some(tx), _) => format!(
+                "declareMbps tx {tx:#x} may have taken effect: it was submitted after the \
+                 deposit top-up, and if the error below is a receipt-fetch timeout rather \
+                 than a revert its outcome is still unknown. Do NOT re-run until {tx:#x} has \
+                 settled. A re-run then skips what landed."
+            ),
+            (None, Some(tx)) => format!(
+                "{} The declaration was not sent: during a run the deposit is topped up \
+                 first. Once {tx:#x} has settled, a re-run tops up only what is missing and \
+                 then declares.",
+                deposit::fund_resume_hint(&outcome.fund)
+            ),
+            (None, None) => deposit::fund_resume_hint(&outcome.fund),
+        };
+    }
     match outcome.declare {
         Some(tx) if !outcome.fund.submitted() => format!(
             "declareMbps tx {tx:#x} may have taken effect: it was submitted, and if the error \

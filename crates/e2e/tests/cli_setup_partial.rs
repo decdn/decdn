@@ -3,8 +3,10 @@
 //!
 //! # Why this exists
 //!
-//! `setup` submits an irreversible sequence: `declareMbps`, then `approve` and
-//! `fund`, then `registerNode`. Under `--json` its aggregated
+//! `setup` submits an irreversible sequence: `declareMbps`, `approve` and
+//! `fund`, then `registerNode`. During a live run, as here, the deposit
+//! top-up lands before the declaration, because the registry accepts a raise
+//! only when the deposit covers one epoch of it. Under `--json` its aggregated
 //! summary is the *only* machine-readable carrier of those transaction hashes:
 //! the human-mode progress lines are suppressed. A mid-sequence failure that
 //! propagated straight out would leave an operator whose TOKEN had already
@@ -19,11 +21,12 @@
 //! # How the failure is induced
 //!
 //! Pausing `OperatorRegistry` is the one deterministic way to fail a *write*
-//! while every *read* still succeeds. `declareMbps()` is `whenNotPaused`; the
-//! balance, allowance and rate views the pre-flight uses are not. So the
-//! command clears its pre-flight gate, enters the live phase, and reverts
-//! inside it —
-//! which is exactly the window the reporting fix protects. Starving the operator
+//! while every *read* still succeeds. A `declareMbps()` raise is blocked by a
+//! pause; `fund` and the balance, allowance and rate views the pre-flight uses
+//! are not. So the command clears its pre-flight gate, enters the live phase,
+//! lands the top-up, and reverts at the declaration after it — a partial
+//! sequence with one write landed, which is exactly the window the reporting
+//! fix protects. Starving the operator
 //! of TOKEN would not do: that trips the pre-flight and the live phase is never
 //! entered.
 
@@ -151,16 +154,23 @@ async fn run() -> anyhow::Result<()> {
             "partial summary must keep the success shape, missing `{key}`: {summary}"
         );
     }
-    // Neither the declaration nor the deposit took effect, and the report says
-    // so rather than omitting the fields.
-    for (phase, tx) in [("declare", "declare_tx"), ("deposit", "fund_tx")] {
-        assert!(
-            summary[phase]
-                .get(tx)
-                .is_some_and(serde_json::Value::is_null),
-            "a run that reverted at `declareMbps` must report a null `{tx}`: {summary}"
-        );
-    }
+    // The top-up landed before the declaration reverted, and the report carries
+    // its hash: under `--json` it is the only machine-readable record that TOKEN
+    // moved. The declaration did not take effect, and the report says so rather
+    // than omitting the field.
+    assert!(
+        summary["deposit"]
+            .get("fund_tx")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|tx| tx.starts_with("0x")),
+        "the top-up landed before `declareMbps` reverted, so `fund_tx` must be set: {summary}"
+    );
+    assert!(
+        summary["declare"]
+            .get("declare_tx")
+            .is_some_and(serde_json::Value::is_null),
+        "a run that reverted at `declareMbps` must report a null `declare_tx`: {summary}"
+    );
 
     // The re-run guidance is the operator-facing half of the fix: it must never
     // tell them the chain is untouched, because a receipt-fetch timeout leaves a
@@ -169,17 +179,23 @@ async fn run() -> anyhow::Result<()> {
         !stderr.contains("on-chain state is unchanged"),
         "resume guidance must not assert the chain is untouched: {stderr}"
     );
+    // It names the fund that landed and says the declaration is still to come.
+    let fund_tx = summary["deposit"]["fund_tx"].as_str().unwrap_or_default();
+    assert!(
+        stderr.contains(fund_tx) && stderr.contains("The declaration was not sent"),
+        "resume guidance must name the landed fund and the missing declaration: {stderr}"
+    );
 
-    // On-chain truth: neither the declaration nor the deposit moved.
+    // On-chain truth: the deposit reached the target, the declaration did not
+    // move.
     assert_eq!(
         chain.declared_mbps(operator).await?,
         declared_before,
         "the paused declareMbps must not have applied"
     );
-    assert_eq!(
-        chain.projected_deposit(operator).await?,
-        deposit_before,
-        "a run that stopped at declareMbps must not have funded"
+    assert!(
+        chain.projected_deposit(operator).await? > deposit_before,
+        "the top-up lands before the declaration during a live run"
     );
 
     Ok(())
