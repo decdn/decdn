@@ -353,7 +353,7 @@ contract DecdnGovernorSensitiveTest is Test {
         _proposeRaw(proposer, "text#proposer=0xZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ");
     }
 
-    /// @dev `s` from byte `from` to byte `to`.
+    /// @dev Bytes `[from, to)` of `s`.
     function _slice(string memory s, uint256 from, uint256 to) internal pure returns (string memory) {
         bytes memory out = new bytes(to - from);
         for (uint256 i = from; i < to; ++i) {
@@ -402,6 +402,25 @@ contract DecdnGovernorSensitiveTest is Test {
         _proposeRaw(proposer, string.concat(desc, "\n"));
         vm.expectRevert(DecdnGovernor.ProposerSuffixMissing.selector);
         _proposeRaw(proposer, string.concat(desc, " "));
+    }
+
+    /// @dev The check and the Governor base both read the last 52 bytes, so
+    ///      only the last marker counts.
+    function test_propose_lastMarkerCounts() public {
+        string memory callerLast =
+            ProposalDescription.withProposer(ProposalDescription.withProposer("text", other), proposer);
+        uint256 id = _proposeRaw(proposer, callerLast);
+        assertEq(gov.proposalProposer(id), proposer);
+
+        string memory otherLast =
+            ProposalDescription.withProposer(ProposalDescription.withProposer("text", proposer), other);
+        vm.expectRevert(abi.encodeWithSelector(IGovernor.GovernorRestrictedProposer.selector, proposer));
+        _proposeRaw(proposer, otherLast);
+    }
+
+    function testFuzz_propose_acceptsAnyPrefix(bytes memory prefix) public {
+        uint256 id = _proposeRaw(proposer, ProposalDescription.withProposer(string(prefix), proposer));
+        assertEq(gov.proposalProposer(id), proposer);
     }
 
     function test_propose_revertsOnSuffixOfAnotherAddress() public {

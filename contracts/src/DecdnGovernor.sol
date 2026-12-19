@@ -529,8 +529,8 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
     ///         `GovernorRestrictedProposer` when that address is not the
     ///         caller. The proposal id hashes the description, so it binds
     ///         the proposer: another address cannot propose the same id
-    ///         first and then cancel it. That cancel would block the proposal
-    ///         for good, because a canceled id cannot be proposed again. The
+    ///         first and then cancel it. That cancel would block that id for
+    ///         good, because a canceled id cannot be proposed again. The
     ///         proposal is classified sensitive or ordinary here.
     function propose(
         address[] memory targets,
