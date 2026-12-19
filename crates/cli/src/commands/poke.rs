@@ -10,6 +10,7 @@
 use std::io;
 use std::path::Path;
 
+use alloy::eips::BlockId;
 use alloy::primitives::{Address, B256, U256};
 use alloy::providers::Provider;
 use anyhow::Context;
@@ -137,16 +138,22 @@ async fn run_state<P: Provider + Clone>(
     registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     op: Address,
     since: u64,
+    at: BlockId,
 ) -> anyhow::Result<RunState> {
     if since != 0 {
         return Ok(RunState::Participating);
     }
-    let floor = registry.floorMbps(op).call().await.with_context(|| {
-        format!(
-            "failed to read floorMbps({op:#x}) from {}",
-            registry.address()
-        )
-    })?;
+    let floor = registry
+        .floorMbps(op)
+        .block(at)
+        .call()
+        .await
+        .with_context(|| {
+            format!(
+                "failed to read floorMbps({op:#x}) from {}",
+                registry.address()
+            )
+        })?;
     Ok(RunState::classify(0, floor))
 }
 
@@ -167,7 +174,10 @@ pub(crate) async fn build_plan<P: Provider + Clone>(
                     registry.address()
                 )
             })?;
-        states.push((*op, run_state(registry, *op, since).await?));
+        states.push((
+            *op,
+            run_state(registry, *op, since, BlockId::latest()).await?,
+        ));
     }
     Ok(Plan {
         registry: *registry.address(),
@@ -178,15 +188,24 @@ pub(crate) async fn build_plan<P: Provider + Clone>(
 
 /// Read every operator with a run through `getParticipatingNodes` and keep the
 /// lapsed ones. A lapsed run stays in that list until a settlement ends it, so
-/// the list holds every run `poke` can settle.
+/// the list holds every run `poke` can settle. Every page reads at one block,
+/// since a settlement that removes a row reorders the list.
 pub(crate) async fn scan_plan<P: Provider + Clone>(
     registry: &OperatorRegistry::OperatorRegistryInstance<P>,
 ) -> anyhow::Result<Plan> {
+    let at = BlockId::number(
+        registry
+            .provider()
+            .get_block_number()
+            .await
+            .context("failed to read the block number for the scan")?,
+    );
     let mut lapsed = Vec::new();
     let mut scanned: u64 = 0;
     loop {
         let resp = registry
             .getParticipatingNodes(U256::from(scanned), U256::from(SCAN_PAGE))
+            .block(at)
             .call()
             .await
             .with_context(|| {
@@ -203,7 +222,7 @@ pub(crate) async fn scan_plan<P: Provider + Clone>(
         );
         let page_len = resp.page.len() as u64;
         for (info, &since) in resp.page.iter().zip(resp.since.iter()) {
-            let state = run_state(registry, info.ethAddress, since).await?;
+            let state = run_state(registry, info.ethAddress, since, at).await?;
             if state == RunState::Lapsed {
                 lapsed.push((info.ethAddress, state));
             }

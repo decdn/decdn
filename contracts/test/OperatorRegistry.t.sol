@@ -954,6 +954,32 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         assertTrue(registry.isActive(op));
     }
 
+    /// @notice The run pays the floor it joined at, so a later raise of the
+    ///         floor does not end it.
+    function test_withdraw_beforeFirstEpochUsesTheFloorOfTheRun() public {
+        address op = _onboard("op", 0, 1000e18);
+        vm.prank(admin);
+        registry.setMinDeclaredMbps(500);
+        vm.prank(op);
+        registry.withdraw(800e18, op); // 200 left covers 100 Mbps, not 500
+        assertEq(registry.participatingSince(op), e0 + 1);
+        assertEq(registry.getParticipatingNodeCount(), 1);
+    }
+
+    /// @notice Coverage is priced at the rate the first epoch will burn at,
+    ///         not at the current epoch's stored rate.
+    function test_withdraw_beforeFirstEpochUsesTheNextEpochsRate() public {
+        _warpEpochs(1);
+        address op = _onboard("op", 0, 1000e18);
+        uint64 e = _ep();
+        vm.prank(admin);
+        registry.scaleK(12_000, e);
+        vm.prank(op);
+        registry.withdraw(890e18, op); // 110 left, the next epoch costs 120
+        assertEq(registry.participatingSince(op), 0);
+        assertEq(registry.getParticipatingNodeCount(), 0);
+    }
+
     function test_withdraw_endedPendingRunRejoinsByFund() public {
         address op = _onboard("op", 0, 1000e18);
         vm.prank(op);
@@ -1112,8 +1138,8 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         assertEq(bound[1], e0 + 1);
     }
 
-    /// @notice Membership follows the run through every way to start and end
-    ///         one.
+    /// @notice Membership follows the run through a join, a settled lapse and
+    ///         a deregistration.
     function test_getParticipatingNodes_followsTheRun() public {
         address op = _newOp("op");
         _register(op);

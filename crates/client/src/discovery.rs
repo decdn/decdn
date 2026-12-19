@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::provider::is_permanent_contract_error;
 
-/// Page size for the paginated `getParticipatingNodes` read (ADR 019 § Step 3.3's
+/// Page size for the paginated `getParticipatingNodes` read (ADR 019 § Step 3.2's
 /// worked-example limit). At `PoC` scale (tens of nodes) one page suffices; the
 /// loop preserves the pattern for production scale.
 const PAGE_SIZE: u64 = 100;
@@ -579,8 +579,8 @@ pub const SELECT_K: usize = 5;
 ///
 /// The shuffle is the load-bearing step. The input order is never one the
 /// ranker chose. A live registry read arrives in the `OperatorRegistry`
-/// array order — push on `registerNode`, swap-and-pop on deregister — so an
-/// operator that registers or leaves decides who takes the slot it frees,
+/// array order — push when a run starts, swap-and-pop when it ends — so an
+/// operator that joins or leaves decides who takes the slot it frees,
 /// and every client reading the same block sees the same order. A
 /// peer-store fallback or the store's identity-fresh set arrives in
 /// whatever order the filesystem returns the `<operator>.json` entries in,

@@ -9,8 +9,10 @@
 //! a registration costs just gas and an unbounded list of them would let anyone
 //! slow every node's read. An origin registers with no deposit and has no run,
 //! so the snapshot also reads, by address, the registration of each seated
-//! origin ([`SeatedOriginSet`]) and of the node's own operator. The node re-reads that snapshot every
-//! `REGISTRY_REFRESH_INTERVAL` and at each epoch boundary. It reads no event log.
+//! origin ([`SeatedOriginSet`]) and of the node's own operator when the list
+//! does not hold them. The node re-reads that snapshot every
+//! `REGISTRY_REFRESH_INTERVAL` and at each epoch boundary. It reads no event
+//! log.
 //!
 //! Participation changes only at an epoch boundary (`epoch =
 //! block.timestamp / EPOCH_LENGTH_SECS`, chain time). An epoch watch reads the
@@ -42,10 +44,12 @@
 //!
 //! `active` takes the per-entry `active[i]` that `getParticipatingNodes` computes
 //! on-chain (`isActive(operator)`: registered AND a deposit that covers this
-//! epoch's burn). `regions`, the reverse map, the participation
-//! history and the dial-address directory are unfiltered: a lapsed operator
-//! or an origin does not participate but is still registered and payable,
-//! and participation is applied at read time via the shared `ParticipatingSet`.
+//! epoch's burn). `regions`, the reverse map, the participation history and
+//! the dial-address directory are not filtered by participation: they also hold
+//! an unsettled lapsed run, a run that starts next epoch, a registered seated
+//! origin and the node's own operator. A registered operator with no run and no
+//! seat is in none of them. Participation is applied at read time via the
+//! shared `ParticipatingSet`.
 //!
 //! # Shared claims
 //!
@@ -106,7 +110,8 @@ const PAGE_SIZE: u64 = 100;
 
 /// How often the registry snapshot is re-read. Five minutes keeps a deposit,
 /// lapse or region change visible within one DHT republish cycle, at one
-/// paginated read per interval.
+/// paginated read per interval plus two calls for each seated origin with no
+/// run.
 pub(crate) const REGISTRY_REFRESH_INTERVAL: Duration = Duration::from_mins(5);
 
 /// The least time between two registry reads when a newly seated origin, or a
@@ -363,7 +368,11 @@ impl<P: Provider + Clone> RegistryChainReads for ContractReads<P> {
     async fn full_snapshot(&self, at: u64) -> Result<RegistrySnapshot> {
         let mut by_address = self.seats.operators();
         by_address.extend(self.own);
-        bootstrap_registry(&self.registry, &by_address, BlockId::number(at)).await
+        let snap = bootstrap_registry(&self.registry, &by_address, BlockId::number(at)).await?;
+        // The seat loop runs beside this read. An origin seated since the read
+        // began is not in this snapshot, which may replace one that has it.
+        self.seats.request_if_seated_since(&by_address);
+        Ok(snap)
     }
 
     async fn head(&self) -> Result<ChainHead> {
@@ -769,7 +778,11 @@ where
         timed(None, "nodeIdBoundEpoch", bound_epoch.call()),
     )
     .with_context(|| format!("read the registration of {operator}"))?;
-    Ok(node.active.then_some((node, bound_epoch)))
+    if !node.active {
+        debug!(%operator, "operator has no registration; left out of the registry snapshot");
+        return Ok(None);
+    }
+    Ok(Some((node, bound_epoch)))
 }
 
 /// Read `OperatorRegistry` once at a pinned block and return the projections with

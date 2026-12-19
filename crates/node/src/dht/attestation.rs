@@ -159,9 +159,9 @@ impl AttestationVerifier {
 
     /// Whether `signer` may attest in `namespace` now: the namespace is not
     /// 0, `signer` holds a seat in it, and `signer` is in the registered set.
-    /// The seat is checked first: the registry snapshot holds an origin only
-    /// once the seat set does, so a newly seated origin is known by neither,
-    /// and its seat miss is what asks for the early seat re-read. Any key can
+    /// The seat is checked first: the registry snapshot reads an origin with no
+    /// run only once the seat set holds it, so a newly seated origin can be in
+    /// neither, and its seat miss asks for the early seat re-read. Any key can
     /// cause a miss; the seat snapshot runs at most one early re-read a minute.
     #[must_use]
     pub fn admits(&self, namespace: U256, signer: &Address) -> bool {

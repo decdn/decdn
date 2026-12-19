@@ -16,7 +16,7 @@
 //!
 //! - ADR 022 §STORE Flow: the receiver checks `holder` is in the cached
 //!   participating set populated from `OperatorRegistry.getParticipatingNodes()`.
-//! - ADR 019 § Step 3.3: the registry snapshot pattern.
+//! - ADR 019 § Step 3.2: the registry snapshot pattern.
 //!
 //! # Failure model
 //!

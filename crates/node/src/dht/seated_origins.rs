@@ -14,8 +14,8 @@
 //! for an early re-read, so a newly seated origin's records become valid, and
 //! its namespace routable, without waiting out the refresh interval. A re-read
 //! that finds a newly seated operator asks the registry snapshot for an early
-//! re-read in turn, because that snapshot reads an origin's `NodeId` only once
-//! the operator is seated here.
+//! re-read in turn, because that snapshot reads the `NodeId` of an origin with
+//! no run only once the operator is seated here.
 //!
 //! The set holds every seat in every namespace, so it also answers "which
 //! operators are origins for namespace `n`" ([`SeatedOrigins::origins_in`]):
@@ -115,6 +115,14 @@ impl SeatedOriginSet {
     #[must_use]
     pub fn new_origin_trigger(&self) -> RefreshTrigger {
         self.on_new_origin.clone()
+    }
+
+    /// Ask the registry snapshot for an early re-read when the set holds an
+    /// operator outside `read`, the operators a registry read covered.
+    pub(crate) fn request_if_seated_since(&self, read: &[Address]) {
+        if self.operators().iter().any(|op| !read.contains(op)) {
+            self.on_new_origin.request();
+        }
     }
 
     /// Every operator that holds at least one seat, in no particular order.

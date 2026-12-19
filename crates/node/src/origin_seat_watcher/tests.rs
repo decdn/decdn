@@ -149,6 +149,18 @@ async fn a_newly_seated_operator_pulls_the_registry_forward() {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(pulled.load(Ordering::SeqCst), expected);
     }
+
+    // A registry read that began before a seat arrived asks again; one that
+    // covered every seated operator does not.
+    seated.seat(U256::from(1), Address::repeat_byte(3));
+    for (read, expected) in [
+        (vec![Address::repeat_byte(3), Address::repeat_byte(4)], 1),
+        (vec![Address::repeat_byte(4)], 2),
+    ] {
+        seated.request_if_seated_since(&read);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(pulled.load(Ordering::SeqCst), expected);
+    }
     shutdown.cancel();
 }
 

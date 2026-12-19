@@ -305,16 +305,20 @@ fn short_deposit_note_only_for_a_live_run_left_short_of_one_epoch() {
     .unwrap();
     // One epoch burns 100; 50 is left.
     let burn = U256::from(100u64);
-    let note = short_deposit_note(&p, LiveRun::Started, burn).unwrap();
-    assert!(note.contains("lapses at the next epoch"), "{note}");
-    let note = short_deposit_note(&p, LiveRun::Pending, burn).unwrap();
-    assert!(note.contains("ends the run"), "{note}");
+    assert!(leaves_run_short(&p, 8, burn));
+    assert!(!leaves_run_short(&p, 0, burn), "no live run");
+    assert!(
+        !leaves_run_short(&p, 8, U256::from(50u64)),
+        "the rest covers the epoch exactly"
+    );
+
+    let note = short_deposit_note(&p, Some(true), burn);
+    assert!(note.contains("the run lapses at the next epoch"), "{note}");
+    let note = short_deposit_note(&p, Some(false), burn);
+    assert!(note.contains("the withdrawal ends the run"), "{note}");
     assert!(!note.contains("lapses"), "{note}");
-    assert!(short_deposit_note(&p, LiveRun::None, burn).is_none());
-    // A deposit that covers the epoch exactly keeps either run.
-    for run in [LiveRun::Started, LiveRun::Pending] {
-        assert!(short_deposit_note(&p, run, U256::from(50u64)).is_none());
-    }
+    let note = short_deposit_note(&p, None, burn);
+    assert!(note.contains("could not be read"), "{note}");
 }
 
 #[test]

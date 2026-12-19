@@ -62,6 +62,9 @@ contract RegistryCapacityHandler is Test {
     /// Set when a third-party fund started a run on an address that held
     /// none.
     bool public ghostThirdPartyStartedRun;
+    /// Set when a withdrawal ended a run that had not started and that the
+    /// rest of the deposit covers, or kept one that it does not cover.
+    bool public ghostEarlyEndWrong;
 
     /// The epoch of the handler's last `k` step call, and `k` at that
     /// epoch's first call. A reverted step leaves `k` unchanged, so this is
@@ -75,6 +78,7 @@ contract RegistryCapacityHandler is Test {
     uint256 public reregistrations;
     uint256 public sharedClaims;
     uint256 public kSteps;
+    uint256 public earlyEnds;
 
     modifier observed() {
         _;
@@ -174,8 +178,14 @@ contract RegistryCapacityHandler is Test {
         }
         amount = bound(amount, 1, dep);
         ghostOut[i] += amount;
+        bool pending = registry.participatingSince(op) > _epoch();
+        bool covered = dep - amount >= registry.effectiveMbps(op) * _nextRate();
         vm.prank(op);
         registry.withdraw(amount, address(this));
+        if (!pending) return;
+        bool kept = registry.participatingSince(op) != 0;
+        if (kept != covered) ghostEarlyEndWrong = true;
+        if (!kept) earlyEnds++;
     }
 
     function declare(uint256 seed, uint256 mbps) external observed {
@@ -338,7 +348,12 @@ contract RegistryCapacityHandler is Test {
     function _joinCost(address op) internal view returns (uint256) {
         uint256 mbps = registry.declaredMbps(op);
         uint256 floor = registry.minDeclaredMbps();
-        return (mbps > floor ? mbps : floor) * (registry.k() * token.totalSupply() / 1e18);
+        return (mbps > floor ? mbps : floor) * _nextRate();
+    }
+
+    /// @dev The burn per Mbps the next epoch is priced at.
+    function _nextRate() internal view returns (uint256) {
+        return registry.k() * token.totalSupply() / 1e18;
     }
 
     // -----------------------------------------------------------------
@@ -453,6 +468,7 @@ contract OperatorRegistryCapacityInvariantTest is Test {
     ///      fails it.
     function _assertGhosts() internal view {
         assertFalse(handler.ghostThirdPartyStartedRun(), "a third-party fund started a run");
+        assertFalse(handler.ghostEarlyEndWrong(), "a withdrawal ended or kept the wrong pending run");
     }
 
     /// @notice Every capacity-sum write lands at the next epoch, so the sum
@@ -686,5 +702,6 @@ contract OperatorRegistryCapacityInvariantTest is Test {
         console2.log("reregistrations", handler.reregistrations());
         console2.log("sharedClaims", handler.sharedClaims());
         console2.log("kSteps", handler.kSteps());
+        console2.log("earlyEnds", handler.earlyEnds());
     }
 }

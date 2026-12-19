@@ -125,8 +125,8 @@ impl SeatedOrigins for CountingSeats {
     }
 }
 
-/// The registry snapshot holds an origin only once the seat set does, so a
-/// newly seated origin is in neither. Its check must reach the seat lookup,
+/// The registry snapshot reads an origin with no run only once the seat set
+/// holds it, so a newly seated origin can be in neither. Its check must reach the seat lookup,
 /// whose miss asks for the early re-read that brings it in.
 #[test]
 fn a_signer_neither_seated_nor_registered_reaches_the_seat_lookup() {

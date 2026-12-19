@@ -12,6 +12,9 @@
 //!    address. A client then fetches the origin's blob through the cache. The
 //!    fetch budget is shorter than the registry's five-minute interval, so the
 //!    periodic re-read alone cannot pass it.
+//! 4. A second cache boots with the seat already in place and fetches the blob
+//!    at once: its boot registry snapshot reads the origin, so the seats load
+//!    first.
 //!
 //! Gated behind the `anvil-e2e` feature. Requires `anvil` + `forge` on `PATH`
 //! and the `decdn-node` binary built:
@@ -47,6 +50,10 @@ const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::HEAVY;
 /// a registry re-read, each held back at most a minute, and well inside the
 /// registry's five-minute interval.
 const FETCH_BUDGET: Duration = Duration::from_secs(200);
+
+/// How long the second cache gets. No seat is new to it, so nothing pulls its
+/// registry snapshot forward, and only the boot read can have the origin.
+const BOOTED_FETCH_BUDGET: Duration = Duration::from_secs(45);
 
 /// Gas-only registrations to send.
 const JUNK: usize = 8;
@@ -145,6 +152,17 @@ async fn run() -> anyhow::Result<()> {
         1,
         "an origin the snapshot reads by address stays out of the participating set"
     );
+
+    // ---- 4. A cache that boots after the seat knows the origin from boot.
+    let booted = NodeFixture::launch_pull_through_cache(&chain, "US", &[&origin]).await?;
+    chain
+        .fund_node_as_buyer(booted.operator_addr(), U256::from(CACHE_BUYER_USDC))
+        .await?;
+    let outcome = client
+        .fetch_with_deadline(&chain, &booted, hash, namespace, BOOTED_FETCH_BUDGET)
+        .await
+        .context("a cache that booted after the seat does not know the origin")?;
+    assert_eq!(outcome.bytes, payload);
     Ok(())
 }
 

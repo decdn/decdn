@@ -182,6 +182,8 @@ struct StubReads {
     /// Block number → timestamp for `block_timestamp`.
     timestamps: std::sync::Mutex<HashMap<u64, u64>>,
     deposit: std::sync::Mutex<std::result::Result<DepositReading, &'static str>>,
+    /// Held back by a test to park a `full_snapshot` read.
+    gate: tokio::sync::Semaphore,
 }
 
 impl StubReads {
@@ -193,6 +195,7 @@ impl StubReads {
             head: std::sync::Mutex::new(Err("no head")),
             timestamps: std::sync::Mutex::new(HashMap::new()),
             deposit: std::sync::Mutex::new(Err("no deposit")),
+            gate: tokio::sync::Semaphore::new(1),
         }
     }
 
@@ -221,6 +224,7 @@ impl RegistryChainReads for StubReads {
 
     async fn full_snapshot(&self, at: u64) -> Result<RegistrySnapshot> {
         self.pinned.lock().unwrap().push(at);
+        let _open = self.gate.acquire().await?;
         match &self.snapshot {
             Ok(v) => Ok(v.clone()),
             Err(msg) => Err(anyhow::anyhow!(*msg)),
@@ -519,6 +523,19 @@ async fn a_page_fills_the_participation_map() {
     assert_eq!(snap.operator_to_node.len(), 2);
 }
 
+/// Push the empty page that ends the list.
+fn push_empty_page(asserter: &Asserter) {
+    let empty: (
+        Vec<OperatorRegistry::NodeInfo>,
+        Vec<bool>,
+        Vec<u64>,
+        Vec<u64>,
+    ) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    asserter.push_success(&Bytes::from(
+        OperatorRegistry::getParticipatingNodesCall::abi_encode_returns_tuple(&empty),
+    ));
+}
+
 /// Push the answers to one by-address registration read.
 fn push_registration(asserter: &Asserter, node: &OperatorRegistry::NodeInfo, bound_epoch: u64) {
     asserter.push_success(&Bytes::from(
@@ -605,6 +622,55 @@ async fn a_seated_origin_that_left_the_registry_is_dropped() {
     assert!(!snap.regions.contains_key(&addr(9)));
 }
 
+/// The by-address reads pin the snapshot's block, like the pages: a row read
+/// at another block can contradict the list.
+#[tokio::test]
+async fn every_snapshot_read_pins_one_block() {
+    let asserter = Asserter::new();
+    push_empty_page(&asserter);
+    push_registration(&asserter, &row(9, 9, "", Bytes::new()), 4);
+    let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+    bootstrap_registry(
+        &OperatorRegistry::new(Address::repeat_byte(0x11), provider),
+        &[addr(9)],
+        BlockId::number(0x2a),
+    )
+    .await
+    .unwrap();
+    let calls: Vec<String> = asserter
+        .take_requests()
+        .iter()
+        .map(|r| format!("{r:?}"))
+        .collect();
+    assert_eq!(calls.len(), 3);
+    for call in calls {
+        assert!(call.contains("0x2a"), "{call}");
+    }
+}
+
+/// A by-address read that fails fails the snapshot, so the caller keeps the
+/// projections it has and retries. Skipping the row would drop a seated origin
+/// behind a read that counts as a success.
+#[tokio::test]
+async fn a_failed_by_address_read_fails_the_snapshot() {
+    let asserter = Asserter::new();
+    push_empty_page(&asserter);
+    asserter.push_failure_msg("upstream down");
+    asserter.push_failure_msg("upstream down");
+    let provider = ProviderBuilder::new().connect_mocked_client(asserter);
+    let err = bootstrap_registry(
+        &OperatorRegistry::new(Address::repeat_byte(0x11), provider),
+        &[addr(9)],
+        BlockId::latest(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains(&format!("read the registration of {}", addr(9))),
+        "{err:#}"
+    );
+}
+
 /// An origin that also has a run is in the pages, so it costs no second read,
 /// and its run stands.
 #[tokio::test]
@@ -620,27 +686,18 @@ async fn a_listed_origin_is_not_read_again() {
     );
 }
 
-/// The boot snapshot reads the seated origins and the node's own operator by
-/// address: an own operator with no run must stay known, or the check that
-/// warns about it sees an unregistered one.
+/// The boot snapshot reads the node's own operator by address: one with no run
+/// must stay known, or the check that warns about it sees an unregistered one.
 #[tokio::test]
 async fn the_boot_snapshot_reads_the_own_operator_with_no_run() {
     let asserter = Asserter::new();
     asserter.push_success(&U64::from(1_000));
     asserter.push_success(&Bytes::from_static(&[0x60]));
-    let empty: (
-        Vec<OperatorRegistry::NodeInfo>,
-        Vec<bool>,
-        Vec<u64>,
-        Vec<u64>,
-    ) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    asserter.push_success(&Bytes::from(
-        OperatorRegistry::getParticipatingNodesCall::abi_encode_returns_tuple(&empty),
-    ));
+    push_empty_page(&asserter);
     push_registration(&asserter, &row(2, 2, "", Bytes::new()), 6);
     let metrics = Arc::new(Metrics::new());
-    // The own operator is the seated origin too, and is read once.
-    let seats = Arc::new(SeatedOriginSet::from_seats([(U256::from(7), addr(2))]));
+    // It holds no seat, so only the own-operator read can bring it in.
+    let seats = Arc::new(SeatedOriginSet::new());
 
     let handles = bootstrap(
         ProviderBuilder::new().connect_mocked_client(asserter.clone()),
@@ -879,6 +936,31 @@ async fn an_older_snapshot_never_replaces_a_newer_one() {
     assert!(handles.participating_set.is_active(&nid(1)));
     assert!(sync.install(8, None, snapshot_of(&[2])));
     assert!(handles.participating_set.is_active(&nid(2)));
+}
+
+/// A re-read that a later snapshot overtakes installs nothing and says so,
+/// which is what makes the refresh loop ask again.
+#[tokio::test]
+async fn an_overtaken_refresh_reports_that_it_installed_nothing() {
+    let (handles, sync) = assemble_stub(
+        StubReads::new(Ok(snapshot_of(&[1]))),
+        Arc::new(Metrics::new()),
+        snapshot_of(&[1]),
+    );
+    let closed = sync.reads.gate.acquire().await.unwrap();
+    let overtake = async {
+        while sync.reads.pinned().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert!(sync.install(500, None, snapshot_of(&[2])));
+        drop(closed);
+    };
+    let (installed, ()) = tokio::join!(sync.refresh(), overtake);
+    assert!(!installed);
+    assert!(handles.participating_set.is_active(&nid(2)));
+
+    assert!(sync.refresh().await, "nothing overtakes this one");
+    assert_eq!(sync.reads.pinned(), vec![7, 500]);
 }
 
 /// The spawned watch re-reads within seconds of a chain-time boundary.

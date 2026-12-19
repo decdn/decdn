@@ -821,8 +821,8 @@ pub enum DepositCommand {
     /// to print the plan without submitting.
     Withdraw(DepositWithdrawArgs),
     /// Start a new run from the next epoch via `rejoin()`, for a registered
-    /// operator with no run (after a lapse, or after a top-up from another
-    /// wallet). The deposit must cover one epoch of burn at
+    /// operator with no run (after a lapse, after a withdrawal that ended a
+    /// run before it started, or after a top-up from another wallet). The deposit must cover one epoch of burn at
     /// the current rate; `decdn node deposit fund` tops it up first. Tenure
     /// restarts with the new run. Pass `--dry-run` to print the plan without
     /// submitting.
