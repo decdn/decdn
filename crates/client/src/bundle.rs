@@ -1040,9 +1040,9 @@ impl BundlePuller {
         self.ctx.replacements()
     }
 
-    /// The warning for a wallet seen to hold too little USDC to top a pool up
-    /// during this run, if one was: one line per distinct warning, kept across
-    /// pool replacements and retries.
+    /// Every warning for a wallet seen to hold too little USDC to top a pool
+    /// up during this run, one line each, or `None` if the run saw none. The
+    /// warnings are kept across pool replacements and retries.
     #[must_use]
     pub fn funding_shortfall(&self) -> Option<String> {
         let shortfalls = self.ctx.funding_shortfalls();
