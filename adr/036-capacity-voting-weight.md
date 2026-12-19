@@ -51,7 +51,7 @@ The formula has no byte counter and no `FeeRouter` input.
 - `totalDeclaredMbpsAtEpoch(e)` is the network sum of the capacity operators pay for in `e`.
 - The share cap uses the capacity of the other addresses. The capacity of an address never raises its own cap. At the cap, the capacity that counts is exactly `voteCapBps` of (others + cap).
 - `shareCap(i)` bounds what epoch `i` counts. Capacity on a second address lifts the cap of the first one only in the epochs that hold it. One epoch of it lifts the count of one epoch, whatever its size.
-- `capped` holds the cap of the last elapsed epoch. Capacity that has left the network does not keep a cap high.
+- `capped` holds the cap of the last elapsed epoch. Capacity that has left the network cannot lift any epoch above that cap.
 
 ### Snapshot immutability
 
@@ -74,12 +74,12 @@ One effect follows, bounded by two epochs (2 weeks). A declaration or a join in 
   - *Effect on past snapshots.* The Governor reads the live `participatingSince` and `isParticipating`, not a checkpoint. When a run ends, the weight is 0 at every earlier snapshot. A new run gives weight 0 for every timepoint before its start. The weight can only fall after the snapshot, and only when the operator's run ends.
   - *Why tenure needs continuous participation.* Each epoch of a run burns TOKEN. To age capacity over the whole ramp, an operator pays the burn for all of it in every epoch of the ramp. An address aged at the floor has a full ramp for the floor only.
 - **The share cap is computed against the capacity total at the same epoch.** The cap applies before `age_ramp`: it bounds the capacity that each epoch counts.
-- **An epoch with few other operators counts little.** An operator that is alone has a share cap of 0, so the epoch counts 0. An early operator therefore has no head start over operators that join later. When one operator is alone for the whole ramp and nine operators of its size join, all ten have equal weight. After fast growth, the sum of the weights is a small part of `total`, and a quorum is harder to reach until the new capacity ramps in.
+- **An epoch with little other capacity counts little.** An operator that is alone has a share cap of 0, so the epoch counts 0. An operator that was alone therefore has no head start over operators that join later. An operator that had little other capacity beside it has a small head start. When one operator is alone for the whole ramp and nine operators of its size join, all ten have equal weight. After fast growth, the sum of the weights is a small part of `total`, and a quorum is harder to reach until the new capacity ramps in.
 - **`quorum(t)` and `proposalThreshold(t)` read `total`.** Quorum is 4% of `total` in votes for and abstain. A sensitive proposal needs votes for of 20% of `total`. The proposal threshold is 0.1% of `total`. The sum of all vote weights is at most `total`, so the quorum is never easier than a quorum against the true sum. The two are equal when no operator is above the cap and every operator paid for at least its present capacity through the last `age_ramp_months`.
 
 ### The network capacity total
 
-`total` is the registry's network capacity aggregate, `totalDeclaredMbpsAtEpoch` ([ADR 042 § The capacity total](042-participation-and-capacity-burn.md#the-capacity-total)). A lapsed operator that nobody has poked stays in `total`. That error raises the quorum and the proposal threshold, and it never lowers them. It also raises the share cap of every other operator in each epoch that it lasts. Anyone removes it with `poke` for the gas, from the next epoch. The cap of the last elapsed epoch bounds the whole ramp. When that epoch no longer counts the lapsed capacity, the lift is gone from every epoch of the ramp.
+`total` is the registry's network capacity aggregate, `totalDeclaredMbpsAtEpoch` ([ADR 042 § The capacity total](042-participation-and-capacity-burn.md#the-capacity-total)). A lapsed operator that nobody has poked stays in `total`. That error raises the quorum and the proposal threshold, and it never lowers them. It also raises the share cap of every other operator in each epoch that it lasts. Anyone removes it with `poke` for the gas, from the next epoch. The cap of the last elapsed epoch bounds the whole ramp. When that epoch no longer counts the lapsed capacity, no epoch of the ramp counts more than the cap without it. An epoch that held the lapsed capacity keeps its own lifted cap, up to that bound. The lift therefore stays in the ramp when the other capacity grows after that epoch.
 
 `quorum(t)` and `proposalThreshold(t)` return 0 before the first epoch elapses. `DecdnGovernor` reads weight from `OperatorRegistry` only, through the views in [ADR 016 § Contract: OperatorRegistry](016-contract-interactions.md#contract-operatorregistry). It uses no `IVotes` source.
 
@@ -97,6 +97,8 @@ Weight costs burned TOKEN. The cheapest declaration for weight `W` is capacity `
 
 An attacker can also trade capacity for time. Capacity `C`, up to the share cap, that a new operator holds for a fraction `f` of the ramp has weight `C × f`. The attacker can therefore declare more than `W` and vote before the ramp ends. The total burn is about the same, and the attacker pays it in less time. New capacity alone still needs time, because its weight is at most `f × total`. It cannot reach the sensitive quorum of 20% of `total` before 20% of the ramp has elapsed. With the default of 6 months, that is 36 days. It cannot reach the ordinary quorum of 4% before 4% of the ramp has elapsed.
 
+Tenure protects the old operators less when the share cap bound them in earlier epochs. The chain cannot tell nine new operators from one attacker with nine addresses. Assume that every address holds 1,000 Mbps and that all old operators vote against. Nine new addresses pass a sensitive proposal alone against three old operators after about 9 epochs. Against ten old operators, whose cap does not bind, 22 new addresses need about 25 epochs. The bootstrap phase covers this time ([ADR 009 § Bootstrap-multisig phase](009-governance.md#bootstrap-multisig-phase)).
+
 Four limits bound how fast the attacker gains influence:
 
 1. **Share cap (`voteCapBps`).** No operator counts more than `voteCapBps` of (others + own). The cap is sized from the capacity of the other addresses, so the declaration of an address never raises its own cap. A second address can raise it ([§ Lifting the cap with a second address](#lifting-the-cap-with-a-second-address)). The cap launches at 10% and is decrease-only within `[1%, 10%]`. Lowering it toward 1% is the first tightening lever.
@@ -109,8 +111,8 @@ Four limits bound how fast the attacker gains influence:
 The chain cannot see that two addresses have one owner. An operator above its cap can put capacity on a second address, which raises `others` for the first one.
 
 - **The lift lasts only as long as the capacity.** Each epoch of the ramp uses its own share cap. Second-address capacity that counts in one epoch lifts one epoch of the ramp, about 4% of it at the default of 6 months. More capacity in that epoch adds nothing after the cap reaches the capacity of the operator.
-- **The lift costs more than a split.** To lift a cap by 1 Mbps in an epoch, the second address needs `(10_000 − voteCapBps) / voteCapBps` Mbps in that epoch: 9 Mbps at the 10% cap, and more at a lower cap. The same operator gets 1 Mbps of weight from 1 Mbps on another address.
-- **A lapse that nobody pokes extends the lift.** A second address can pay for one epoch and then lapse. Its capacity stays in `total`, and lifts the cap in each later epoch, until someone calls `poke` ([§ The network capacity total](#the-network-capacity-total)). The lift can then cost less than a split. A `poke` at least two epochs before a snapshot removes the lift from the votes of that snapshot.
+- **The lift costs more than a split.** To lift a cap by 1 Mbps in an epoch, the second address needs `(10_000 − voteCapBps) / voteCapBps` Mbps in that epoch: 9 Mbps at the 10% cap, and more at a lower cap. The same operator gets 1 Mbps of weight from 1 Mbps on another address, up to the cap of that address. The price of 9 Mbps is for capacity above that cap, which only lifts.
+- **A lapse that nobody pokes extends the lift.** A second address can pay for one epoch and then lapse. Its capacity stays in `total`, and lifts the cap, through the epoch of the `poke` ([§ The network capacity total](#the-network-capacity-total)). The first epoch in which a `poke` can find the lapse is the lapse epoch, so one paid epoch lifts at least two. After more than nine lifted epochs, the lift costs less than a split. When a `poke` comes at least two epochs before a snapshot, no epoch counts more than the cap without the lapsed capacity. The epochs that already held that capacity stay lifted up to that cap, so a prompt `poke` limits the lift best.
 
 ### Blocking votes with non-voting capacity
 
@@ -121,11 +123,20 @@ Let `W` be the vote weight that counts toward quorum: for and abstain on an ordi
 - An ordinary proposal fails when `B > 24 × W`. That is `W < 4% × (W + B)`.
 - A sensitive proposal fails when `B > 4 × W`. That is `W < 20% × (W + B)`.
 
-A share cap that cuts a voter's weight below its capacity lowers both bounds. Each unit of `B` costs the capacity burn every epoch, and each new identity must also pay its floor. A blocker therefore needs declared capacity of about 24 times the voters' weight for an ordinary vote, and about 4 times for a sensitive one. The blocker pays at least half that burn for as long as the block lasts. A deposit that pays exactly one epoch lapses at the next epoch. The capacity stays in `total` for that next epoch, because a settlement takes it out only from the epoch after ([ADR 042 § The capacity total](042-participation-and-capacity-burn.md#the-capacity-total)). A `fund` in the lapsed epoch starts a new run from the epoch after. So the blocker pays for every second epoch, and its capacity counts in every epoch.
+When no share cap binds on the voters in any epoch of the ramp, a blocker needs declared capacity of about 24 times the voters' weight for an ordinary vote, and about 4 times for a sensitive one.
+
+A share cap that binds lowers both bounds. `W` is then below the capacity `C` of the voters, and `T = C + B`:
+
+- An ordinary proposal fails when `B > 25 × W − C`.
+- A sensitive proposal fails when `B > 5 × W − C`.
+
+In a thin network the sensitive bound is small. Three operators with 1,000 Mbps each and a full ramp have `C = 3,000` and `W = 667`. Five new addresses at the 100 Mbps floor then block every sensitive proposal for about 4 epochs. `B` raises `total` in full when one epoch has elapsed, but it raises the caps of the voters only in the epochs that hold it. This is one reason for the bootstrap phase ([ADR 009 § Bootstrap-multisig phase](009-governance.md#bootstrap-multisig-phase)).
+
+Each unit of `B` costs the capacity burn every epoch, and each new identity must also pay its floor. The blocker pays at least half that burn for as long as the block lasts. A deposit that pays exactly one epoch lapses at the next epoch. The capacity stays in `total` for that next epoch, because a settlement takes it out only from the epoch after ([ADR 042 § The capacity total](042-participation-and-capacity-burn.md#the-capacity-total)). A `fund` in the lapsed epoch starts a new run from the epoch after. So the blocker pays for every second epoch, and its capacity counts in every epoch.
 
 ### Instant governance via join-then-declare
 
-Defended by `age_ramp`. A fresh operator whose run starts at `t=0` and that declares a large capacity votes at `(t / (age_ramp_months × seconds_per_month))` of full weight for the first `age_ramp_months` months. The weight is 0 until the first epoch of the run has elapsed. Capacity that an operator declares later takes effect from the next epoch and ramps from that epoch, so an old run gives it no head start.
+Defended by `age_ramp`. A fresh operator whose run starts at `t=0` and that declares a large capacity votes at no more than `(t / (age_ramp_months × seconds_per_month))` of full weight for the first `age_ramp_months` months. The weight is 0 until the first epoch of the run has elapsed. Capacity that an operator declares later takes effect from the next epoch and ramps from that epoch, so an old run gives it no head start.
 
 ### Concentration
 

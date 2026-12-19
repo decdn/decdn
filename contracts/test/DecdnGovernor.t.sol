@@ -216,6 +216,54 @@ contract DecdnGovernorTest is Test {
         assertEq(gov.getVotes(operator, tp), half, "capacity above the share cap");
     }
 
+    /// @notice An operator's own capacity in a past epoch does not raise its
+    ///         share cap of that epoch.
+    function test_getVotes_pastOwnCapacityDoesNotRaiseThatEpochsCap() public {
+        vm.warp(BASE + 2);
+        registry.setParticipatingSince(operator, FULL_RAMP_SINCE);
+        _seed(operator, 10, 1000);
+        // Before the half-way point: own 5,000 and others 45 Mbps, a 5 Mbps cap.
+        _setMbps(FULL_RAMP_SINCE, HALF_RAMP_SINCE - 1, 5000);
+        for (uint64 e = FULL_RAMP_SINCE; e < HALF_RAMP_SINCE; ++e) {
+            registry.setTotalMbpsAt(e, 5045);
+        }
+        uint256 expected = (5 * BITS_PER_MBIT * (90 days - 1) + 10 * BITS_PER_MBIT * (90 days + 1)) / uint256(180 days);
+        assertEq(gov.getVotes(operator, tp), expected);
+    }
+
+    /// @notice The share cap of the snapshot's own epoch bounds the part of
+    ///         the ramp that lies in it.
+    function test_getVotes_snapshotEpochHasItsOwnCap() public {
+        vm.warp(BASE + 2);
+        registry.setParticipatingSince(operator, FULL_RAMP_SINCE);
+        _seed(operator, 10, 1000);
+        // Others hold 45 Mbps in the snapshot's epoch: a 5 Mbps cap.
+        registry.setTotalMbpsAt(uint64(tp / EPOCH), 55);
+        uint256 inEpoch = tp % EPOCH;
+        assertGt(inEpoch, 0, "setup: the snapshot is inside an epoch");
+        uint256 expected = (10 * BITS_PER_MBIT * (180 days - inEpoch) + 5 * BITS_PER_MBIT * inEpoch) / uint256(180 days);
+        assertEq(gov.getVotes(operator, tp), expected);
+    }
+
+    /// @notice `voteCapBps` at the snapshot sets the share cap of every epoch
+    ///         of the ramp, the epochs before a cut included.
+    function test_getVotes_capCutAppliesToEveryEpochOfTheRamp() public {
+        TestableDecdnGovernor t = new TestableDecdnGovernor(IOperatorRegistry(address(registry)), timelock);
+        vm.warp(BASE + 2);
+        registry.setParticipatingSince(operator, FULL_RAMP_SINCE);
+        // Others hold 1,000 Mbps up to the half-way point and 10,000 after it.
+        _seed(operator, 500, 10_500);
+        for (uint64 e = FULL_RAMP_SINCE; e < HALF_RAMP_SINCE; ++e) {
+            registry.setTotalMbpsAt(e, 1500);
+        }
+        t.pushVoteCapBpsForTest(200);
+        // At 200 bps the caps are 1,000 / 49 and 10,000 / 49 Mbps.
+        uint256 recent = 90 days + 2;
+        uint256 expected =
+            (uint256(20_408_163) * (180 days - recent) + uint256(204_081_632) * recent) / uint256(180 days);
+        assertEq(t.getVotes(operator, BASE + 2), expected);
+    }
+
     /// @notice A run that starts after the snapshot holds no weight at it.
     function test_getVotes_runStartingAfterSnapshotIsZero() public {
         vm.warp(BASE + 2);

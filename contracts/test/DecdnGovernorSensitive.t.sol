@@ -43,9 +43,12 @@ contract SensitiveTarget {
 ///         in the Timelock).
 /// @dev    Vote weight is injected through a mock `OperatorRegistry`. Every
 ///         voter has a run from epoch 1 (full ramp) and declares its Mbps in
-///         every epoch. The network total is the same in every epoch, and no
-///         voter exceeds `TOTAL_MBPS / 10`, so the share cap never binds and each
-///         voter's weight equals its declared capacity in bit/s.
+///         every epoch. The network total is `TOTAL_MBPS` in every epoch but
+///         200, and no voter exceeds `TOTAL_MBPS / 10`, so the share cap never
+///         binds and each voter's weight equals its declared capacity in bit/s.
+///         Epoch 200 opens after the last fully-elapsed epoch at every
+///         snapshot here and holds twice the total, so a quorum read at the
+///         live clock instead of the snapshot fails these tests.
 contract DecdnGovernorSensitiveTest is Test {
     MockOperatorRegistry internal registry;
     TimelockController internal timelock;
@@ -59,7 +62,7 @@ contract DecdnGovernorSensitiveTest is Test {
     /// @dev Proposals open inside epoch 200.
     uint256 internal constant T = 200 * uint256(EPOCH) + 1;
 
-    /// @dev Network capacity in every epoch, in Mbps.
+    /// @dev Network capacity in every epoch but 200, in Mbps.
     uint256 internal constant TOTAL_MBPS = 10_000;
     /// @dev 4% of the network capacity, in bit/s.
     uint256 internal constant ORDINARY_QUORUM = 400_000_000;
@@ -97,6 +100,7 @@ contract DecdnGovernorSensitiveTest is Test {
         target = new SensitiveTarget(address(timelock));
 
         registry.setTotalMbps(TOTAL_MBPS);
+        registry.setTotalMbpsAt(200, 2 * TOTAL_MBPS);
         vm.warp(T);
         proposer = _voter(THRESHOLD / BITS_PER_MBIT);
     }

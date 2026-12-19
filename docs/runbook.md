@@ -746,8 +746,10 @@ operators in a batch. Any caller can run
 `poke(address[])` for the lapsed operators that are not yet settled, up to 100
 per transaction, and nothing when there is none (`--dry-run` prints the plan). Until
 then the operator stays in the total, which raises the quorum and the vote cap
-of every other operator. To clear it from a vote, settle at least two epochs
-(2 weeks) before the snapshot of the proposal.
+of every other operator. Settle lapsed operators promptly: an epoch that already
+counted one keeps its higher vote cap. To take a lapsed operator out of the
+quorum and out of the latest vote cap, settle at least two epochs (2 weeks)
+before the snapshot of the proposal.
 
 **Remediate:**
 

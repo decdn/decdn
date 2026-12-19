@@ -152,12 +152,12 @@ pub enum NodeCommand {
     /// Pass `--dry-run` to print the plan without submitting.
     Declare(DeclareArgs),
     /// Settle lapsed operators via `OperatorRegistry.poke` (ADR 042), so a
-    /// lapsed run leaves the network capacity sum that quorum reads. Checks
-    /// the named operators, or every operator with a run with `--all`, and
-    /// pokes those whose run has lapsed but is not yet settled, up to 100 per
-    /// transaction. Sends nothing when there is none. Anyone may poke; the
-    /// signer pays the gas. Pass `--dry-run` to print the plan without
-    /// submitting.
+    /// lapsed run leaves the network capacity sum that the quorum and the vote
+    /// caps read. Checks the named operators, or every operator with a run
+    /// with `--all`, and pokes those whose run has lapsed but is not yet
+    /// settled, up to 100 per transaction. Sends nothing when there is none.
+    /// Anyone may poke; the signer pays the gas. Pass `--dry-run` to print the
+    /// plan without submitting.
     Poke(PokeArgs),
     /// Leave the registry on-chain via `deregisterNode` (ADR 016 § Node
     /// registry), the reverse of `decdn node register`. The node stops

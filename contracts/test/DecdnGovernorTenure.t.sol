@@ -169,8 +169,9 @@ contract DecdnGovernorTenureTest is OperatorRegistryFixture {
         assertEq(gov.getVotes(op, block.timestamp), expected);
     }
 
-    /// @notice An address that never pays for the capacity it declares adds
-    ///         nothing to another address's share cap.
+    /// @notice An address cannot declare capacity its deposit does not cover,
+    ///         so it lifts another address's share cap by no more than the
+    ///         floor it pays for.
     function test_unpaidSecondAddressDoesNotLiftTheCap() public {
         address big = _onboard("big", 10_000, 1_000_000e18);
         _warpEpochs(28);
@@ -189,8 +190,9 @@ contract DecdnGovernorTenureTest is OperatorRegistryFixture {
     }
 
     /// @notice A second address that pays for one epoch lifts the share cap in
-    ///         the epochs that count its capacity, and in no other. Once its
-    ///         capacity is out of the total the lift is gone.
+    ///         the epochs that count its capacity, and in no other. With the
+    ///         other capacity constant, the lift is gone once the second
+    ///         address is out of the total.
     function test_paidSecondAddressLiftsTheCapOnlyInItsEpochs() public {
         address big = _onboard("big", 10_000, 1_000_000e18);
         _warpEpochs(28);
@@ -207,14 +209,15 @@ contract DecdnGovernorTenureTest is OperatorRegistryFixture {
             "the lift covers only the epochs that count the second address"
         );
 
-        // It paid for one epoch, so a poke takes it out of the next one.
+        // It lapsed in this epoch, so a poke takes it out of the total from
+        // the next one.
         registry.poke(second);
         _warpEpochs(2);
         assertEq(gov.getVotes(big, block.timestamp - 1), HONEST_CAP, "the lift ends with the capacity");
     }
 
-    /// @notice However large the second address is, one counted epoch lifts
-    ///         the weight by at most that epoch's share of the ramp.
+    /// @notice However large the second address is, the lift is at most the
+    ///         share of the ramp that its counted epochs cover.
     function test_largerSecondAddressLiftsNoFurther() public {
         address big = _onboard("big", 10_000, 1_000_000e18);
         _warpEpochs(28);
@@ -234,15 +237,44 @@ contract DecdnGovernorTenureTest is OperatorRegistryFixture {
         address big = _onboard("big", 10_000, 1_000_000e18);
         _warpEpochs(28);
         address second = _onboard("second", 100_000, 100_000e18);
+        uint256 joined = uint256(_ep()) + 1;
         _warpEpochs(2);
         assertFalse(registry.isActive(second), "setup: the second address lapsed");
-        uint256 twoEpochs = gov.getVotes(big, block.timestamp - 1);
         _warpEpochs(4);
-        assertGt(gov.getVotes(big, block.timestamp - 1), twoEpochs, "an unpoked lapse lifts further epochs");
+        uint256 t = block.timestamp - 1;
+        uint256 lifted = t - joined * EPOCH;
+        assertEq(
+            gov.getVotes(big, t),
+            (HONEST_CAP * (180 days - lifted) + 10_000 * BITS_PER_MBIT * lifted) / 180 days,
+            "an unpoked lapse lifts every epoch since the join"
+        );
 
         registry.poke(second);
         _warpEpochs(2);
         assertEq(gov.getVotes(big, block.timestamp - 1), HONEST_CAP, "a poke ends the lift");
+    }
+
+    /// @notice A poke does not take lapsed capacity out of the epochs that
+    ///         already counted it. When the other capacity grows later, those
+    ///         epochs count up to the new share cap, not their own.
+    function test_pokeLeavesTheLiftInPastEpochsWhenTheNetworkGrows() public {
+        address big = _onboard("big", 10_000, 1_000_000e18);
+        _warpEpochs(28);
+        address second = _onboard("second", 100_000, 100_000e18);
+        uint256 joined = uint256(_ep()) + 1;
+        _warpEpochs(2);
+        registry.poke(second);
+        // The others hold 100,000 Mbps from the next epoch, the first without
+        // the second address: the cap is above the capacity of `big`.
+        _onboard("growth", 90_000, 900_000e18);
+        _warpEpochs(2);
+        uint256 t = block.timestamp - 1;
+        uint256 full = t - joined * EPOCH;
+        assertEq(
+            gov.getVotes(big, t),
+            (HONEST_CAP * (180 days - full) + 10_000 * BITS_PER_MBIT * full) / 180 days,
+            "the epochs that held the second address stay lifted"
+        );
     }
 
     /// @notice Capacity that has left the network does not hold a share cap

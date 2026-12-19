@@ -702,7 +702,8 @@ contract OperatorRegistryCapacityInvariantTest is Test {
     ///      elapsed epoch, `capped = min(own, others × capBps / (10_000 −
     ///      capBps))` in bit/s, and the weight is the smaller of `capped` and
     ///      the same expression for each epoch, summed over the seconds of the
-    ///      run in the last `ageRampMonths`, divided by the ramp length; 0 unless `op` participates in `e`.
+    ///      run in the last `ageRampMonths`, divided by the ramp length; 0
+    ///      unless `op` participates in `e`.
     function _expectedVotes(address op) internal view returns (uint256) {
         uint64 last = _epoch() - 1;
         if (!registry.isParticipating(op, last)) return 0;

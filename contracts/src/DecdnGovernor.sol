@@ -306,10 +306,11 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
     ///      in bit/s, with the share cap of each epoch, over the ramp window:
     ///      the `ageRampMonths × SECONDS_PER_MONTH` before `timepoint`. Time
     ///      before `since`, the first epoch of the operator's run, counts as 0.
-    ///      While the share cap of every epoch is at least `capped`, constant capacity thus ramps linearly
-    ///      from the start of the run, and added capacity ramps from the epoch
-    ///      the operator first pays for it. Counting at most `capped` in each
-    ///      epoch means one epoch of larger capacity cannot shorten the ramp.
+    ///      While the share cap of every epoch is at least `capped`, constant
+    ///      capacity thus ramps linearly from the start of the run, and added
+    ///      capacity ramps from the epoch the operator first pays for it.
+    ///      Counting at most `capped` in each epoch means one epoch of larger
+    ///      capacity cannot shorten the ramp.
     ///      Applying each epoch's own share cap means capacity on another
     ///      address lifts the count only in the epochs that hold it.
     ///

@@ -11,7 +11,8 @@
 //! - Once an epoch has elapsed, the weight is
 //!   `min(capacity, voteCapBps × others / (10_000 − voteCapBps)) × ramp`,
 //!   with the capacity in bit/s (`declaredMbpsAtEpoch × 1_000_000`). The
-//!   capacity is constant here, so `ramp` is linear in the time since
+//!   operators join in one epoch and their capacity is constant, so the share
+//!   cap is constant and `ramp` is linear in the time since
 //!   `participatingSince`.
 //! - Past the tenure ramp the weight equals the share cap.
 //! - An account that never registered has no weight.
