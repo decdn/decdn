@@ -1029,7 +1029,8 @@ pub(crate) enum RevokeStatus {
     /// Mined, but the call reverted: it burned gas and unseated nothing. Keeps
     /// its hash — distinct from `Failed`, which never broadcast (#1550).
     Reverted(B256),
-    /// `removeOrigin` confirmed. The operator is unseated.
+    /// `removeOrigin` confirmed. The address that held the seat is unseated:
+    /// the named operator, or a later address on its `migratedTo` chain.
     Revoked(B256),
 }
 
@@ -1073,8 +1074,12 @@ pub(crate) struct RevokeOutcome {
     pub(crate) operator: Option<Address>,
     pub(crate) origin_assignment: Address,
     pub(crate) namespace_id: u64,
-    /// The operator being unseated.
-    pub(crate) revoked: Address,
+    /// The operator the caller named.
+    pub(crate) named: Address,
+    /// The address that lost the seat, from the receipt's `OriginRemoved`
+    /// log. `None` until a confirmed receipt yields it. It differs from
+    /// `named` when the seat had moved along `named`'s `migratedTo` chain.
+    pub(crate) unseated: Option<Address>,
     pub(crate) status: RevokeStatus,
 }
 
@@ -1091,7 +1096,8 @@ pub(crate) fn write_revoke_outcome(
             "operator": o.operator.map(|a| format!("{a:#x}")),
             "origin_assignment": format!("{:#x}", o.origin_assignment),
             "namespace_id": o.namespace_id,
-            "revoked_operator": format!("{:#x}", o.revoked),
+            "named_operator": format!("{:#x}", o.named),
+            "unseated_operator": o.unseated.map(|a| format!("{a:#x}")),
             "status": o.status.label(),
         });
         return writeln!(w, "{value}");
@@ -1101,7 +1107,10 @@ pub(crate) fn write_revoke_outcome(
     }
     writeln!(w, "origin_assignment={:#x}", o.origin_assignment)?;
     writeln!(w, "namespace_id={}", o.namespace_id)?;
-    writeln!(w, "revoked_operator={:#x}", o.revoked)?;
+    writeln!(w, "named_operator={:#x}", o.named)?;
+    if let Some(unseated) = o.unseated {
+        writeln!(w, "unseated_operator={unseated:#x}")?;
+    }
     match tx {
         Some(h) => writeln!(w, "status={} tx={h:#x}", o.status.label()),
         None => writeln!(
@@ -1115,11 +1124,12 @@ pub(crate) fn write_revoke_outcome(
 
 async fn revoke(args: &cli::RevokeArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
     let (resolved, oa_addr) = assignment_ctx(&args.chain, global_config)?;
-    let revoked = chain_ctx::parse_address(&args.operator, "operator")?;
+    let named = chain_ctx::parse_address(&args.operator, "operator")?;
 
     let dry_run = args.chain.common.dry_run;
     let mut operator = None;
     let mut status = RevokeStatus::DryRun;
+    let mut unseated = None;
 
     // Print before propagating, for the same reason `assign` does: a broadcast
     // whose receipt could not be read leaves the hash set, and a `--json`
@@ -1131,17 +1141,23 @@ async fn revoke(args: &cli::RevokeArgs, global_config: Option<&Path>) -> anyhow:
         let contract = OriginAssignment::new(oa_addr, &provider);
         let mut send = SendOutcome::NotSent;
         match decdn_incentive::tx::send_for_receipt(
-            contract.removeOrigin(U256::from(args.namespace), revoked),
+            contract.removeOrigin(U256::from(args.namespace), named),
             "removeOrigin",
             Some(
-                "the signer must own the namespace (or hold GOVERNANCE_ROLE) and the operator \
-                 must currently be seated as an authorized origin for it",
+                "the signer must own the namespace (or hold GOVERNANCE_ROLE), and the operator \
+                 or an address on its migratedTo chain must currently hold a seat in it",
             ),
             &mut send,
         )
         .await
         {
-            Ok(receipt) => status = RevokeStatus::Revoked(receipt.transaction_hash),
+            Ok(receipt) => {
+                status = RevokeStatus::Revoked(receipt.transaction_hash);
+                match decode_unseated_operator(&receipt) {
+                    Ok(address) => unseated = Some(address),
+                    Err(err) => chain_err = Some(err),
+                }
+            }
             Err(err) => {
                 // `send` distinguishes a broadcast whose receipt was unreadable
                 // (`InFlight`), a send whose broadcast is unknown and may have
@@ -1167,7 +1183,8 @@ async fn revoke(args: &cli::RevokeArgs, global_config: Option<&Path>) -> anyhow:
         operator,
         origin_assignment: oa_addr,
         namespace_id: args.namespace,
-        revoked,
+        named,
+        unseated,
         status,
     };
     let mut out = io::stdout().lock();
@@ -1181,6 +1198,34 @@ async fn revoke(args: &cli::RevokeArgs, global_config: Option<&Path>) -> anyhow:
         "failed to write revoke output",
         &single_tx_receipt(None, outcome.status.tx()),
     )
+}
+
+/// The address that lost the seat, from the `OriginAssignment::OriginRemoved`
+/// log of a confirmed `removeOrigin` receipt.
+///
+/// `removeOrigin` follows the named operator's `migratedTo` chain, so this
+/// address can differ from the one the caller named. Match on `topic0` first,
+/// then decode, for the reason [`decode_created_namespace`] gives.
+fn decode_unseated_operator(
+    receipt: &alloy::rpc::types::TransactionReceipt,
+) -> anyhow::Result<Address> {
+    let removed = receipt
+        .inner
+        .logs()
+        .iter()
+        .find(|log| log.topic0() == Some(&OriginAssignment::OriginRemoved::SIGNATURE_HASH))
+        .context(
+            "removeOrigin succeeded on-chain but its receipt carried no OriginRemoved log — \
+             either the RPC returned an incomplete receipt, or an ABI drift changed the event \
+             signature (the unseated address could not be recovered; check the tx on a block \
+             explorer)",
+        )?
+        .log_decode::<OriginAssignment::OriginRemoved>()
+        .context(
+            "removeOrigin emitted an OriginRemoved log that failed to decode (ABI mismatch \
+             between this CLI and the deployed OriginAssignment?)",
+        )?;
+    Ok(removed.inner.data.operator)
 }
 
 /// Extra guidance to attach to a `revoke` failure, or `None` when the underlying

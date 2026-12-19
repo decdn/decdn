@@ -124,7 +124,9 @@ pub struct RevokeArgs {
     #[arg(value_name = "NAMESPACE", value_parser = parse_namespace_id)]
     pub namespace: u64,
 
-    /// Operator Ethereum address to unseat. Must currently be authorized.
+    /// Operator Ethereum address to unseat. The operator, or an address on
+    /// its `migratedTo` chain, must currently hold a seat. The call unseats
+    /// the first such address and reports it as `unseated_operator`.
     #[arg(value_name = "OPERATOR")]
     pub operator: String,
 

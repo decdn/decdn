@@ -674,24 +674,58 @@ fn revoke_failure_context_only_warns_once_something_was_broadcast() {
     );
 }
 
+/// The address that lost the seat comes from the `OriginRemoved` log, not
+/// from the address the caller named.
+#[test]
+fn decode_unseated_operator_reads_the_seat_out_of_the_log() {
+    let receipt = receipt_with_logs(vec![log_with_topics(vec![
+        OriginAssignment::OriginRemoved::SIGNATURE_HASH,
+        B256::from(U256::from(7)),
+        Address::repeat_byte(0x22).into_word(),
+        Address::repeat_byte(0xCD).into_word(),
+    ])]);
+    assert_eq!(
+        decode_unseated_operator(&receipt).unwrap(),
+        Address::repeat_byte(0x22)
+    );
+}
+
+#[test]
+fn decode_unseated_operator_reports_a_missing_or_undecodable_log() {
+    let receipt = receipt_with_logs(vec![log_with_topics(vec![B256::repeat_byte(0xAB)])]);
+    let err = format!("{:#}", decode_unseated_operator(&receipt).unwrap_err());
+    assert!(err.contains("carried no OriginRemoved"), "{err}");
+
+    let receipt = receipt_with_logs(vec![log_with_topics(vec![
+        OriginAssignment::OriginRemoved::SIGNATURE_HASH,
+    ])]);
+    let err = format!("{:#}", decode_unseated_operator(&receipt).unwrap_err());
+    assert!(err.contains("failed to decode"), "{err}");
+}
+
 #[test]
 fn revoke_output_names_the_unseated_operator() {
     let o = RevokeOutcome {
         operator: Some(Address::repeat_byte(0xCD)),
         origin_assignment: Address::repeat_byte(0x02),
         namespace_id: 7,
-        revoked: Address::repeat_byte(0x11),
+        named: Address::repeat_byte(0x11),
+        unseated: Some(Address::repeat_byte(0x22)),
         status: RevokeStatus::Revoked(B256::repeat_byte(0x55)),
     };
     let mut buf = Vec::new();
     write_revoke_outcome(&mut buf, &o, false).unwrap();
     let s = String::from_utf8(buf).unwrap();
     assert!(s.contains("namespace_id=7"), "{s}");
-    assert!(s.contains("revoked_operator=0x1111"), "{s}");
+    assert!(s.contains("named_operator=0x1111"), "{s}");
+    // The seat had moved along the named operator's chain: the receipt names
+    // the address that lost it.
+    assert!(s.contains("unseated_operator=0x2222"), "{s}");
     assert!(s.contains("status=revoked tx=0x5555"), "{s}");
 
     let dry = RevokeOutcome {
         operator: None,
+        unseated: None,
         status: RevokeStatus::DryRun,
         ..o
     };
@@ -785,7 +819,8 @@ fn single_tx_commands_report_an_unreadable_broadcast_as_unknown() {
         operator: Some(Address::repeat_byte(0xCD)),
         origin_assignment: Address::repeat_byte(0x02),
         namespace_id: 7,
-        revoked: Address::repeat_byte(0x11),
+        named: Address::repeat_byte(0x11),
+        unseated: None,
         status: RevokeStatus::InFlight(B256::repeat_byte(0x55)),
     };
     let mut buf = Vec::new();
@@ -874,7 +909,8 @@ fn revoke_json_shape() {
         operator: None,
         origin_assignment: Address::repeat_byte(0x02),
         namespace_id: 7,
-        revoked: Address::repeat_byte(0x11),
+        named: Address::repeat_byte(0x11),
+        unseated: None,
         status: RevokeStatus::DryRun,
     };
     let mut buf = Vec::new();
@@ -884,9 +920,10 @@ fn revoke_json_shape() {
     assert_eq!(v["submitted"], serde_json::json!(false));
     assert!(v["tx"].is_null(), "{v}");
     assert_eq!(
-        v["revoked_operator"],
-        serde_json::json!(format!("{:#x}", revoke.revoked))
+        v["named_operator"],
+        serde_json::json!(format!("{:#x}", revoke.named))
     );
+    assert!(v["unseated_operator"].is_null(), "{v}");
 }
 
 #[test]
