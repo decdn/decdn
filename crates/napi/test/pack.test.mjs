@@ -84,6 +84,8 @@ test("npm uploads each file a package needs, and its licenses", (t) => {
     "dist/index.js",
     "dist/load.d.ts",
     "dist/load.js",
+    "dist/notices.d.ts",
+    "dist/notices.js",
     "package.json",
   ]);
   assert.deepEqual(uploaded(at("@decdn/client-linux-x64-gnu")[1]), [

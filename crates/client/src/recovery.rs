@@ -177,13 +177,27 @@ impl RecoveryGate {
     }
 
     /// Every pool replacement the gate's recovery steps made, in the order
-    /// they made them, across every pass and fetch on the gate. Each closed
+    /// they made them, across every pass and fetch on the gate, and each closed
+    /// tracked pool a lane build gave up as a fetch began. Each closed
     /// pool may still hold a balance to reclaim once its dispute window ends.
     /// The list outlives a fetch its caller dropped, so a command names each
     /// closed pool on every exit.
     #[must_use]
     pub fn replacements(&self) -> Vec<crate::PoolReplaced> {
         self.lock().made.clone()
+    }
+
+    /// Note `replaced`: a run's first lane build gave up the tracked pool
+    /// `replaced.closed`, which the chain shows `Closing` or `Closed` or holds
+    /// no record of, and pays from `replaced.opened`, which it adopted or
+    /// opened ([`crate::funding`]'s `still_open`). [`Self::replacements`]
+    /// lists it. Nothing runs again over it: no lane of the run paid from the
+    /// closed pool.
+    pub(crate) fn note_retired(&self, replaced: crate::PoolReplaced) {
+        let mut state = self.lock();
+        if !state.made.contains(&replaced) {
+            state.made.push(replaced);
+        }
     }
 
     /// Count `bytes` newly BLAKE3-verified content bytes toward the progress

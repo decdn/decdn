@@ -98,6 +98,25 @@ def download_and_renew(
 
 An exception in `running_low` is ignored, and the listener does not hear of that capability again. Once nothing is left to pay with, the download waits a minute for a swap and then fails with `GetError.NewCapability`. Start it again with a new token, and it resumes.
 
+## Hear of a replaced pool
+
+With `Funds.OWN()`, a download whose pool no longer takes deposits adopts another open pool of the key, or opens one, and pays out of that. This happens as the download starts, when the pool was closed elsewhere, or partway. The old pool may still hold USDC to reclaim once its dispute window ends. The same listener hears of each replaced pool with both pool ids as the download ends, also when it fails or is cancelled. It also hears of a fault that does not end the download by itself, such as a key too short of USDC to top its pool up. The download can still fail later; its result says so:
+
+```python
+class Notices(decdn.FundingListener):
+    def pool_replaced(self, event: decdn.PoolReplaced) -> None:
+        print(f"pool {event.closed} may hold USDC to reclaim; {event.opened} replaces it")
+
+    def warning(self, message: str) -> None:
+        print(f"the download met a fault: {message}")
+
+
+def download_own(client: decdn.Client, uri: str, out: str, key: bytes) -> decdn.Download:
+    return client.get(uri, out, key, decdn.Funds.OWN(), Notices())
+```
+
+Each method of `FundingListener` is optional: a subclass hears only what it defines. A method it leaves out raises `NotImplementedError`, which is ignored. Each call runs on a thread other than the download's, and an exception in it is ignored. Two calls can run at once, so a listener must be thread-safe. As a download ends, it waits up to 10 seconds for its listener to hear of each replaced pool and each fault told then. A process that exits before the download ends does not hear of them: call `client.shutdown()` first. Without a listener, the application does not learn of a replaced pool.
+
 ## Stream a file
 
 `Client.stream` reads at any offset, for a player or a file view. It pays for what you read and for a read-ahead, 16 MiB by default:
@@ -144,7 +163,7 @@ async def finish(download: decdn.Download) -> bool:
 | `PublisherPool` | The publisher's pool cannot pay. The publisher tops it up. |
 | `OwnFunds` | The key lacks USDC or ETH, or the nodes refuse its pool. |
 | `NoProgress` | No byte arrived for 10 minutes, as when no node has the content. |
-| `DepositUnconfirmed` | A deposit was sent and is not known to have arrived. |
+| `DepositUnconfirmed` | A deposit of the key's own USDC was sent and is not known to have arrived. The content can be in place. Start the download again with the same client: it waits up to a minute for that deposit. It deposits again only once that deposit has arrived or is lost, and otherwise fails the same way. A client opened anew does not know of the deposit. |
 | `KeyInUse` | Another download or reader pays with the key of a swap. |
 | `Busy` | Another client uses the data directory. |
 | `Files` | Some files of a bundle failed: `error.files` names them. |

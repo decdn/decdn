@@ -88,6 +88,20 @@ const renewed = client.get("decdn:<hash>", "video.mp4", {
 
 If it throws or rejects, the process emits a warning, and it does not hear of that capability again. Once nothing is left to pay with, the download waits a minute for a swap and then fails with `NEW_CAPABILITY`. Start it again with a new token, and it resumes.
 
+## Hear of a replaced pool
+
+With `"own"` funds, a download whose pool no longer takes deposits adopts another open pool of the key, or opens one, and pays out of that. This happens as the download starts, when the pool was closed elsewhere, or partway. The old pool may still hold USDC to reclaim once its dispute window ends. As the download or reader ends, also when it fails or is cancelled, the process emits a `DecdnWarning` with the code `POOL_REPLACED` for each replaced pool. Its message names both pools. A fault that does not end the download by itself, such as a key too short of USDC to top its pool up, is a `DecdnWarning` too, with no code. The download can still fail later, and its `wait()` says so. A process that exits before the download or reader ends does not hear of it: await `client.shutdown()` first.
+
+Node.js also prints each warning to stderr, unless it runs with `--no-warnings`. A process can listen for them:
+
+```ts
+process.on("warning", (warning) => {
+  if (warning.name === "DecdnWarning" && "code" in warning && warning.code === "POOL_REPLACED") {
+    console.warn(`reclaim later: ${warning.message}`);
+  }
+});
+```
+
 ## Stream a file
 
 `Client.stream` reads at any offset, for a player or a file view. It pays for what you read and for a read-ahead, 16 MiB by default:
@@ -136,7 +150,7 @@ try {
 | `PUBLISHER_POOL` | The publisher's pool cannot pay. The publisher tops it up. |
 | `OWN_FUNDS` | The key lacks USDC or ETH, or the nodes refuse its pool. |
 | `NO_PROGRESS` | No byte arrived for 10 minutes, as when no node has the content. |
-| `DEPOSIT_UNCONFIRMED` | A deposit of the key's own USDC was sent and is not known to have arrived. The content can be in place. Start the download again with the same client: it waits for the deposit, up to a minute, before it deposits again. A client opened anew does not know of it. |
+| `DEPOSIT_UNCONFIRMED` | A deposit of the key's own USDC was sent and is not known to have arrived. The content can be in place. Start the download again with the same client: it waits up to a minute for that deposit. It deposits again only once that deposit has arrived or is lost, and otherwise fails the same way. A client opened anew does not know of the deposit. |
 | `KEY_IN_USE` | Another download or reader pays with the key of a swap. |
 | `BUSY` | Another client uses the data directory. |
 | `FILES` | Some files of a bundle failed: `error.files` names them. |

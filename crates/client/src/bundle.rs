@@ -1030,7 +1030,9 @@ impl BundlePuller {
 
     /// Every pool replacement this puller's funding recovery steps made, in
     /// order: its manifest fetches' and its pulls' alike, and a step in a
-    /// pull its caller dropped or cancelled. Each closed pool may still hold
+    /// pull its caller dropped or cancelled. It also lists each tracked pool
+    /// that the chain showed closed as a fetch began, with the pool that a lane
+    /// adopted or opened in its place. Each closed pool may still hold
     /// a balance to reclaim once its dispute window ends. A replacement that
     /// ended a manifest fetch is in no [`BundleOutcome`].
     #[must_use]

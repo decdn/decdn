@@ -1656,6 +1656,7 @@ impl<P: Provider + Clone> PullCtx<P> {
             connections: &self.connections,
             writes: &self.writes,
             funding: &self.pass.funding,
+            recovery: &self.pass.recovery,
             evidence: self.evidence.as_deref(),
         })
     }

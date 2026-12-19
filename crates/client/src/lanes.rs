@@ -28,7 +28,7 @@ use crate::receipt::ReceiptEvidence;
 use crate::session::{ChainConfig, DepositPolicy, FetchMarks, PaymentPoolChain, PullSite};
 use crate::{
     Connections, CredentialSlot, Cumulative, LaneHandle, LaneLedgers, PeerSource, PoolContext,
-    PoolLedger, PullDeadlines, RateCeiling, VoucherProgress,
+    PoolLedger, PullDeadlines, RateCeiling, RecoveryGate, VoucherProgress,
 };
 
 /// Settles a drive that is dropped before it returns, as a Ctrl-C does.
@@ -199,6 +199,9 @@ pub struct LaneDeps<'a, P> {
     /// The run's funding facts, shared by every lane build and top-up of the
     /// run ([`RunFunding`]).
     pub funding: &'a RunFunding,
+    /// The fetch's recovery gate. A lane build that gives up a closed tracked
+    /// pool lists the replacement there, beside those its steps make.
+    pub recovery: &'a RecoveryGate,
     /// Where each built lane is reported for a time-to-first-byte log; `None`
     /// reports nothing.
     pub marks: Option<&'a dyn FetchMarks>,

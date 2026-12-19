@@ -238,6 +238,7 @@ async fn two_entries_on_one_provider_share_one_connection() -> anyhow::Result<()
     let connections = Connections::new(ep.clone());
     let writes = OrderedWrites::default();
     let funding = RunFunding::default();
+    let recovery = crate::RecoveryGate::new();
     let entry_deps = || -> anyhow::Result<LaneDeps<'_, _>> {
         Ok(LaneDeps {
             marks: None,
@@ -266,6 +267,7 @@ async fn two_entries_on_one_provider_share_one_connection() -> anyhow::Result<()
             connections: &connections,
             writes: &writes,
             funding: &funding,
+            recovery: &recovery,
         })
     };
     let provider = Address::repeat_byte(0xB0);
@@ -699,6 +701,7 @@ async fn a_build_queued_on_the_open_lock_ends_with_its_fetch() -> anyhow::Result
     let connections = Connections::new(ep.clone());
     let writes = OrderedWrites::default();
     let funding = RunFunding::default();
+    let recovery = crate::RecoveryGate::new();
     let deps = LaneDeps {
         marks: None,
         evidence: None,
@@ -726,6 +729,7 @@ async fn a_build_queued_on_the_open_lock_ends_with_its_fetch() -> anyhow::Result
         connections: &connections,
         writes: &writes,
         funding: &funding,
+        recovery: &recovery,
     };
     let payer = OwnedPayer::for_store(Arc::new(PrivateKeySigner::random()), store.as_ref())?;
     let voucher_dom = decdn_incentive::voucher_domain(1, Address::repeat_byte(0x33));

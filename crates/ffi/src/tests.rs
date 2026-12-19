@@ -5,14 +5,17 @@ use std::time::Duration;
 
 use alloy::primitives::{Address, TxHash};
 use decdn_client::FundingEvent;
-use decdn_client::bundle::{BundleEnd, BundleManifest, ManifestEntry};
+use decdn_client::bundle::{BundleEnd, BundleManifest, BundleObserver as _, ManifestEntry};
 use decdn_client::buyer_pool::{UnconfirmedEscrows, escrowed_but_untracked};
 use decdn_incentive::{Capability, operator_registry_domain};
 use futures_util::FutureExt as _;
 use tokio::sync::watch;
 
 use super::payment::{Payer, Payment};
-use super::worker::{ended, refuse_foreign, tell_running_low};
+use super::state::Observer;
+use super::worker::{
+    END_WAIT, Job, Work, end_warnings, ended, refuse_foreign, tell_end, tell_running_low,
+};
 use super::*;
 
 const URI: &str = "decdn:1111111111111111111111111111111111111111111111111111111111111111";
@@ -723,10 +726,37 @@ fn a_file_from_elsewhere_is_not_replaced() {
     refuse_foreign(&bundle_of(b"mine"), out).unwrap();
 }
 
-/// Counts its calls, and runs `on_call` in each.
+/// Counts its calls, notes what it heard, and runs `on_call` in each.
 struct Counter<F> {
     calls: AtomicU64,
+    heard: std::sync::Mutex<Vec<String>>,
     on_call: F,
+}
+
+impl<F> Counter<F> {
+    fn new(on_call: F) -> Self {
+        Self {
+            calls: AtomicU64::new(0),
+            heard: std::sync::Mutex::default(),
+            on_call,
+        }
+    }
+
+    fn hear(&self, what: String) {
+        self.heard.lock().unwrap().push(what);
+        self.calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// What it heard, once it has heard `calls` things.
+    async fn heard(&self, calls: u64) -> Vec<String> {
+        let wait = async {
+            while self.calls.load(Ordering::SeqCst) < calls {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(SOON, wait).await.unwrap();
+        self.heard.lock().unwrap().clone()
+    }
 }
 
 impl<F: Fn() -> Result<(), ListenerError> + Send + Sync> FundingListener for Counter<F> {
@@ -734,6 +764,229 @@ impl<F: Fn() -> Result<(), ListenerError> + Send + Sync> FundingListener for Cou
         self.calls.fetch_add(1, Ordering::SeqCst);
         (self.on_call)()
     }
+
+    fn pool_replaced(&self, event: PoolReplaced) -> Result<(), ListenerError> {
+        self.hear(format!("replaced {} by {}", event.closed, event.opened));
+        (self.on_call)()
+    }
+
+    fn warning(&self, message: String) -> Result<(), ListenerError> {
+        self.hear(format!("warning {message}"));
+        (self.on_call)()
+    }
+}
+
+/// A job that reads `URI`, paid with the key's own funds, and tells `listener`.
+fn job(listener: Option<Arc<dyn FundingListener>>) -> Job {
+    Job {
+        uri: URI.parse().unwrap(),
+        work: Work::Stream {
+            reads: None,
+            read_ahead: None,
+        },
+        listener,
+        state: Arc::new(state_of_key()),
+    }
+}
+
+/// The observer of [`job`].
+fn observer(listener: Option<Arc<dyn FundingListener>>) -> Observer {
+    Observer::of(&job(listener))
+}
+
+fn replacement(closed: u8, opened: u8) -> decdn_client::PoolReplaced {
+    decdn_client::PoolReplaced {
+        closed: B256::repeat_byte(closed),
+        opened: B256::repeat_byte(opened),
+    }
+}
+
+/// What [`Counter`] notes of `replacement(closed, opened)`.
+fn heard_replaced(closed: u8, opened: u8) -> String {
+    let id = |byte: u8| format!("0x{}", format!("{byte:02x}").repeat(32));
+    format!("replaced {} by {}", id(closed), id(opened))
+}
+
+/// The observer a download builds tells the download's own listener.
+#[test]
+fn a_job_observer_tells_the_jobs_listener() {
+    let listener: Arc<dyn FundingListener> = Arc::new(Counter::new(|| Ok(())));
+    let job = job(Some(Arc::clone(&listener)));
+    let observer = Observer::of(&job);
+    assert!(Arc::ptr_eq(&observer.state, &job.state));
+    assert!(Arc::ptr_eq(observer.listener.as_ref().unwrap(), &listener));
+}
+
+/// The application hears of each replaced pool as the download ends, in order
+/// and with both ids, then of each warning, before the download ends.
+#[tokio::test]
+async fn the_end_of_a_download_tells_each_replacement_then_each_warning() {
+    let listener = Arc::new(Counter::new(|| Ok(())));
+    tell_end(
+        Some(listener.clone()),
+        vec![replacement(0xc1, 0x0e), replacement(0x0e, 0x0f)],
+        vec!["the key holds too little USDC".to_owned()],
+        END_WAIT,
+    )
+    .await;
+    assert_eq!(
+        *listener.heard.lock().unwrap(),
+        [
+            heard_replaced(0xc1, 0x0e),
+            heard_replaced(0x0e, 0x0f),
+            "warning the key holds too little USDC".to_owned(),
+        ]
+    );
+    let unheard = vec!["unheard".to_owned()];
+    tell_end(None, vec![replacement(1, 2)], unheard, END_WAIT).await;
+}
+
+/// A listener that fails or panics hears of every replacement all the same.
+#[tokio::test]
+async fn a_listener_that_fails_or_panics_hears_every_replacement() {
+    for panics in [false, true] {
+        let listener = Arc::new(Counter::new(move || {
+            assert!(!panics, "the application's bug");
+            Err(ListenerError::Failed {
+                reason: "no backend".to_owned(),
+            })
+        }));
+        tell_end(
+            Some(listener.clone()),
+            vec![replacement(1, 2), replacement(2, 3)],
+            vec!["one".to_owned()],
+            END_WAIT,
+        )
+        .await;
+        assert_eq!(listener.calls.load(Ordering::SeqCst), 3);
+    }
+}
+
+/// A fault that does not end the download reaches the listener at once. A
+/// replacement waits for the download's end, which tells it from the puller's
+/// full list.
+#[tokio::test]
+async fn the_observer_tells_a_fault_and_leaves_a_replacement_to_the_end() {
+    let listener = Arc::new(Counter::new(|| Ok(())));
+    let observer = observer(Some(listener.clone()));
+    observer.pool_replaced(&replacement(0xc1, 0x0e));
+    observer.warning("the manifest cache cannot be written");
+    assert_eq!(
+        listener.heard(1).await,
+        ["warning the manifest cache cannot be written"]
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(listener.calls.load(Ordering::SeqCst), 1, "only the fault");
+}
+
+/// A listener that blocks holds the download up nowhere: the observer returns
+/// while the listener still waits.
+#[tokio::test]
+async fn a_listener_that_blocks_holds_nothing_up() {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    let listener = Arc::new(Counter::new(move || {
+        let _ = released.lock().unwrap().recv();
+        Ok(())
+    }));
+    let observer = observer(Some(listener.clone()));
+    observer.warning("one");
+    observer.warning("two");
+    // Both calls started, and neither returned.
+    assert_eq!(listener.heard(2).await.len(), 2);
+    observer.run_started(Some(5));
+    assert_eq!(observer.state.progress().total, Some(5));
+    drop(release);
+}
+
+/// A listener that fails or panics on a fault holds the download up nowhere,
+/// and hears the next.
+#[tokio::test]
+async fn a_listener_that_fails_or_panics_on_a_fault_hears_the_next() {
+    for panics in [false, true] {
+        let listener = Arc::new(Counter::new(move || {
+            assert!(!panics, "the application's bug");
+            Err(ListenerError::Failed {
+                reason: "no backend".to_owned(),
+            })
+        }));
+        let observer = observer(Some(listener.clone()));
+        observer.warning("one");
+        observer.warning("two");
+        assert_eq!(listener.heard(2).await.len(), 2);
+    }
+}
+
+/// A listener that blocks at the end of a download holds it up for `wait` at
+/// most. The calls go on after it, in order.
+#[tokio::test]
+async fn a_listener_that_blocks_at_the_end_holds_it_up_for_a_while() {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    let listener = Arc::new(Counter::new(move || {
+        let _ = released.lock().unwrap().recv();
+        Ok(())
+    }));
+    let wait = Duration::from_millis(200);
+    let told = tell_end(
+        Some(listener.clone()),
+        vec![replacement(1, 2), replacement(2, 3)],
+        vec!["one".to_owned()],
+        wait,
+    );
+    // Well short of `END_WAIT`, so a wait of that long fails here.
+    tokio::time::timeout(END_WAIT / 2, told).await.unwrap();
+    listener.heard(1).await;
+    assert_eq!(listener.calls.load(Ordering::SeqCst), 1, "the first blocks");
+    drop(release);
+    assert_eq!(
+        listener.heard(3).await,
+        [
+            heard_replaced(1, 2),
+            heard_replaced(2, 3),
+            "warning one".to_owned()
+        ]
+    );
+}
+
+/// The end of a download tells the warnings of its bundle's report, which
+/// hold the funding shortfall, or else the shortfall, once for each pool.
+#[test]
+fn the_end_of_a_download_tells_each_warning_once() {
+    let short = "pool A: the key holds too little USDC\npool B: so does this";
+    assert_eq!(
+        end_warnings(None, Some(short)),
+        [
+            "pool A: the key holds too little USDC",
+            "pool B: so does this"
+        ]
+    );
+    assert!(end_warnings(None, None).is_empty());
+    let report = vec!["a size differs".to_owned(), "pool A: short".to_owned()];
+    assert_eq!(
+        end_warnings(Some(report.clone()), Some("pool A: short")),
+        report
+    );
+    assert!(end_warnings(Some(Vec::new()), None).is_empty());
+}
+
+/// Without a listener the observer only logs.
+#[tokio::test]
+async fn an_observer_without_a_listener_only_logs() {
+    let observer = observer(None);
+    observer.pool_replaced(&replacement(1, 2));
+    observer.warning("three");
+    observer.run_started(Some(5));
+    assert_eq!(observer.state.progress().total, Some(5));
+}
+
+/// Outside a runtime the observer logs that it could not call the listener.
+#[test]
+fn an_observer_outside_a_runtime_does_not_panic() {
+    let listener = Arc::new(Counter::new(|| Ok(())));
+    let observer = observer(Some(listener.clone()));
+    observer.warning("four");
+    assert_eq!(listener.calls.load(Ordering::SeqCst), 0);
 }
 
 fn low(headroom: u64) -> FundingEvent {
@@ -751,14 +1004,11 @@ fn low(headroom: u64) -> FundingEvent {
 async fn a_capability_that_runs_low_is_reported_once() {
     let (events, signal) = watch::channel(None);
     let generation = Arc::new(AtomicU64::new(0));
-    let listener = Arc::new(Counter {
-        calls: AtomicU64::new(0),
-        on_call: || {
-            Err(ListenerError::Failed {
-                reason: "no backend".to_owned(),
-            })
-        },
-    });
+    let listener = Arc::new(Counter::new(|| {
+        Err(ListenerError::Failed {
+            reason: "no backend".to_owned(),
+        })
+    }));
     let told = {
         let generation = Arc::clone(&generation);
         tell_running_low(
@@ -802,17 +1052,14 @@ async fn a_swap_inside_the_call_is_not_reported_as_low() {
     let generation = Arc::new(AtomicU64::new(0));
     let listener = {
         let (events, generation) = (Arc::clone(&events), Arc::clone(&generation));
-        Arc::new(Counter {
-            calls: AtomicU64::new(0),
-            on_call: move || {
-                if generation.load(Ordering::SeqCst) == 0 {
-                    // The download goes on under the old one during the call.
-                    events.send_replace(Some(low(4)));
-                    generation.store(1, Ordering::SeqCst);
-                }
-                Ok(())
-            },
-        })
+        Arc::new(Counter::new(move || {
+            if generation.load(Ordering::SeqCst) == 0 {
+                // The download goes on under the old one during the call.
+                events.send_replace(Some(low(4)));
+                generation.store(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }))
     };
     let told = tell_running_low(
         signal,

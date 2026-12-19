@@ -595,6 +595,7 @@ async fn a_delegated_slot_counts_its_keys_earlier_spend_from_the_delegate_lanes(
     let connections = crate::Connections::new(ep.clone());
     let writes = crate::ordered_writes::OrderedWrites::default();
     let funding = crate::funding::RunFunding::default();
+    let recovery = Arc::new(crate::RecoveryGate::new());
     let deps = LaneDeps {
         marks: None,
         evidence: None,
@@ -622,10 +623,10 @@ async fn a_delegated_slot_counts_its_keys_earlier_spend_from_the_delegate_lanes(
         connections: &connections,
         writes: &writes,
         funding: &funding,
+        recovery: &recovery,
     };
     let discovery = DiscoveryOptions::default();
     let voucher_dom = deployment.voucher_domain();
-    let recovery = Arc::new(crate::RecoveryGate::new());
     let sources = super::LaneSources::new(
         &deps,
         &discovery,
@@ -936,6 +937,7 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
             connections: &connections,
             writes: &writes,
             funding: &funding,
+            recovery: &recovery,
         };
         let voucher_dom = pool.deployment.voucher_domain();
         let sources = super::LaneSources::new(
@@ -1118,6 +1120,7 @@ impl LaneFixture {
             connections: &self.connections,
             writes: &self.writes,
             funding: &self.funding,
+            recovery: &self.recovery,
         })
     }
 

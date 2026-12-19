@@ -4,6 +4,7 @@
 //! It owns the client's runtime, payment store and endpoint. A pull's future
 //! is not `Send`, so every one runs on this thread, under `block_on`.
 
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,7 +41,7 @@ use crate::halt::{GRACE, Halt};
 use crate::locks::{Guard, Locks};
 use crate::payment::Payer;
 use crate::state::{Observer, State};
-use crate::{FileFailure, FundingListener, GetError, RunningLow};
+use crate::{FileFailure, FundingListener, GetError, ListenerError, PoolReplaced, RunningLow};
 
 /// The bound on one read of the node registry. A download falls back to the
 /// nodes an earlier one found.
@@ -290,8 +291,9 @@ impl Worker {
         // A worker that dies still names them.
         let _ = job.state.deposits.set(escrows.clone());
         let (payment, listener) = (Arc::clone(&job.state.payment), job.listener.clone());
+        let mut report = None;
         let result = {
-            let fetch = self.fetch(&mut puller, job);
+            let fetch = self.fetch(&mut puller, job, &mut report);
             match (&payment.payer, listener) {
                 (Payer::Capability(slot), Some(listener)) => {
                     let told =
@@ -304,6 +306,9 @@ impl Worker {
                 _ => fetch.await,
             }
         };
+        let warnings = end_warnings(report, puller.funding_shortfall().as_deref());
+        let listener = job.listener.clone();
+        tell_end(listener, puller.replacements(), warnings, END_WAIT).await;
         puller.finish().await;
         if let Payer::Own(key) = &payment.payer {
             self.deposits.hold(key.address(), escrows.pending());
@@ -364,15 +369,22 @@ impl Worker {
         .relays(settings.relays.clone())
         .namespace(job.uri.namespace)
         .max_rate_per_mb(settings.max_rate_per_mb)
-        .observer(Arc::new(Observer(Arc::clone(&job.state))))
+        .observer(Arc::new(Observer::of(job)))
         .build()
         .await
     }
 
-    async fn fetch(&self, puller: &mut BundlePuller, job: &mut Job) -> Result<(), GetError> {
+    /// Fetch what `job` asks for. The warnings of a bundle's report go to
+    /// `report`.
+    async fn fetch(
+        &self,
+        puller: &mut BundlePuller,
+        job: &mut Job,
+        report: &mut Option<Vec<String>>,
+    ) -> Result<(), GetError> {
         let (uri, state) = (&job.uri, &job.state);
         match &mut job.work {
-            Work::Files { out } => Self::fetch_files(puller, uri, out, state).await,
+            Work::Files { out } => Self::fetch_files(puller, uri, out, state, report).await,
             Work::Stream { reads, read_ahead } => {
                 let reads = reads.take().ok_or(GetError::Cancelled)?;
                 self.stream(puller, uri, (reads, *read_ahead), &state.cancel)
@@ -381,12 +393,14 @@ impl Worker {
         }
     }
 
-    /// Write the content of `uri` to `out`.
+    /// Write the content of `uri` to `out`. A bundle's report puts its warnings
+    /// in `report`.
     async fn fetch_files(
         puller: &mut BundlePuller,
         uri: &DecdnUri,
         out: &Path,
         state: &Arc<State>,
+        report: &mut Option<Vec<String>>,
     ) -> Result<(), GetError> {
         let cancel = &state.cancel;
         let entry = match &uri.target {
@@ -420,6 +434,7 @@ impl Worker {
             Some(Err(err)) => return Err(GetError::other(&err.into())),
         }
         let outcome = puller.pull(&manifest, out, false, cancel).await;
+        *report = Some(outcome.report.warnings);
         let failures = outcome
             .report
             .failures
@@ -582,15 +597,10 @@ pub(crate) async fn tell_running_low(
                 && told != Some(current)
             {
                 told = Some(current);
-                let listener = Arc::clone(&listener);
-                let call = tokio::task::spawn_blocking(move || listener.running_low(event));
-                match call.await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
-                        tracing::warn!(error = %err, "the funding listener failed");
-                    }
-                    Err(err) => tracing::warn!(error = %err, "the funding listener panicked"),
-                }
+                call_listener(Arc::clone(&listener), move |listener| {
+                    listener.running_low(event)
+                })
+                .await;
                 // The signal may be of the capability this call replaced.
                 continue;
             }
@@ -598,6 +608,80 @@ pub(crate) async fn tell_running_low(
         if events.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
+    }
+}
+
+/// How long the end of a download waits for its listener ([`tell_end`]).
+pub(crate) const END_WAIT: Duration = Duration::from_secs(10);
+
+/// The warnings the end of a download tells: those of its bundle `report`,
+/// which hold the funding shortfall, or else the puller's `shortfall`, one
+/// line for each pool.
+pub(crate) fn end_warnings(report: Option<Vec<String>>, shortfall: Option<&str>) -> Vec<String> {
+    report.unwrap_or_else(|| {
+        let lines = shortfall.into_iter().flat_map(str::lines);
+        lines.map(str::to_owned).collect()
+    })
+}
+
+/// Tell `listener` what the end of a download leaves the application to act
+/// on: each pool that its funding recovery `replaced`, in order, then each of
+/// its `warnings`. The calls run one after another on a thread of their own.
+/// The download waits for them up to `wait`, so the application hears of them
+/// before its wait for the download returns. Past `wait`, the download ends
+/// and the calls go on: a listener that waits for its own download or client
+/// holds neither up for longer.
+pub(crate) async fn tell_end(
+    listener: Option<Arc<dyn FundingListener>>,
+    replaced: Vec<decdn_client::PoolReplaced>,
+    warnings: Vec<String>,
+    wait: Duration,
+) {
+    let Some(listener) = listener else {
+        return;
+    };
+    if replaced.is_empty() && warnings.is_empty() {
+        return;
+    }
+    let calls = tokio::task::spawn_blocking(move || {
+        for replaced in &replaced {
+            let event = PoolReplaced::from(replaced);
+            answered(std::panic::catch_unwind(AssertUnwindSafe(|| {
+                listener.pool_replaced(event)
+            })));
+        }
+        for message in warnings {
+            answered(std::panic::catch_unwind(AssertUnwindSafe(|| {
+                listener.warning(message)
+            })));
+        }
+    });
+    match tokio::time::timeout(wait, calls).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::warn!(error = %err, "the funding listener's thread failed"),
+        Err(_) => tracing::warn!("the funding listener holds up the end of a download"),
+    }
+}
+
+/// Log a listener call that failed or panicked.
+fn answered(answer: std::thread::Result<Result<(), ListenerError>>) {
+    match answer {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::warn!(error = %err, "the funding listener failed"),
+        Err(_) => tracing::warn!("the funding listener panicked"),
+    }
+}
+
+/// Run `call` with `listener` on a thread of its own, since the application's
+/// code can block, and log a call that fails or panics.
+pub(crate) async fn call_listener(
+    listener: Arc<dyn FundingListener>,
+    call: impl FnOnce(&dyn FundingListener) -> Result<(), ListenerError> + Send + 'static,
+) {
+    match tokio::task::spawn_blocking(move || call(listener.as_ref())).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::warn!(error = %err, "the funding listener failed"),
+        Err(err) => tracing::warn!(error = %err, "the funding listener panicked"),
     }
 }
 
