@@ -215,7 +215,7 @@ contract RegistryCapacityHandler is Test {
         }
         vm.prank(op);
         registry.declareMbps(mbps);
-        // Only a raise that lands needs cover: a run that charges left short
+        // Only a raise that lands needs cover: a run that earlier charges left short
         // lapses at the next settlement.
         if (raise) _checkCovered(op);
     }

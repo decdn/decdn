@@ -67,7 +67,7 @@ All transactions must be confirmed on-chain before proceeding to Phase 3.
 
 Steps 2.1 and 2.2 assume the operator already holds the TOKEN for its deposit. The operator buys that TOKEN on any exchange or DEX before it runs `decdn setup`. Every Phase 2 call is an ordinary self-custodial transaction that the operator signs.
 
-`decdn setup` runs the whole phase. It asks for the declared capacity (`--mbps`), then runs `declareMbps` when the declaration differs, approve and `fund`, and `registerNode`, in that order. A second run converges: it skips each step that is already done (the capacity is declared, the deposit already meets the target, the node is registered).
+`decdn setup` runs the whole phase. It asks for the declared capacity (`--mbps`), then runs `declareMbps` when the declaration differs, approve and `fund`, and `registerNode`, in that order. During a run, approve and `fund` come before `declareMbps`, because the registry accepts a raise only when the deposit covers one epoch of it. A paused registry rejects a raise whatever the deposit, so `setup` then declares first and fails before any TOKEN moves. A second run converges: it skips each step that is already done (the capacity is declared, the deposit already meets the target, the node is registered).
 
 An origin runs Step 2.3 only. Registration needs no deposit ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins)).
 
@@ -253,7 +253,7 @@ The protocol is content-agnostic: it has no on-chain content gate and no protoco
 
 ### Negative
 
-- Phase 2 requires up to four ordered on-chain transactions (`declareMbps`, `approve`, `fund`, `registerNode`), each confirmed before the node can start. Operator tooling must handle nonce management across them.
+- Phase 2 requires up to four dependent on-chain transactions (`declareMbps`, `approve`, `fund`, `registerNode`), each confirmed before the node can start. Operator tooling must handle nonce management across them.
 - Multiaddr registration before iroh starts requires either a static IP/port (suitable for most VPS deployments) or a two-step workflow (start node, observe addresses, then register or update).
 - Cold-start reputation (0.5, a 4× score penalty vs. a reputable node) means new nodes must price aggressively or build a track record before they compete for traffic. This is a known and accepted property of [ADR 008](008-reputation.md#adr-008-reputation-system).
 - The `TermsAccepted` record evidences assent, not compliance; substantive screening remains unverifiable on-chain and is enforced only by the operator's jurisdiction.

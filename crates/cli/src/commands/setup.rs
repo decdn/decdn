@@ -9,10 +9,12 @@
 //! `deposit::execute_fund`, `register::submit_registration`, and read-only
 //! registry views).
 //!
-//! Flow: pre-flight → confirm → declare → fund → register → readiness. The
+//! Flow: pre-flight → confirm → declare + fund → register → readiness. The
 //! deposit is sized for the declared capacity. With no live run the
 //! declaration lands first; during a live run the deposit lands first, because
 //! the registry accepts a raise only when the deposit covers one epoch of it.
+//! A paused registry rejects a raise whatever the deposit, so under a pause
+//! the declaration goes first and fails before any TOKEN moves.
 //! The deposit lands before the registration so `registerNode` joins the
 //! node from the next epoch. Each step skips what is already in place (the
 //! capacity declared, the deposit at its target, the node registered), so a
@@ -227,7 +229,7 @@ enum BuyerUsdcPlan {
 }
 
 /// Entry point for `decdn setup`.
-// `run` is a linear onboarding script (pre-flight → confirm → declare → fund →
+// `run` is a linear onboarding script (pre-flight → confirm → declare + fund →
 // register → readiness); the branch count reads as complex to clippy but the control flow
 // is top-to-bottom with no shared mutable state, so splitting it further would
 // scatter the sequence rather than clarify it.
@@ -490,7 +492,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
         );
     }
 
-    // ---- Live phases (declare → fund → register → read-back). ----
+    // ---- Live phases (declare + fund → register → read-back). ----
     //
     // Every outcome is owned HERE, outside the fallible section, so a sequence
     // that fails part-way is still reported (#1355). This matters most under
@@ -510,7 +512,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
     let mut onboard_done = false;
 
     let live: anyhow::Result<Readiness> = async {
-        // ---- Declare, then fund (each skipped when already in place). ----
+        // ---- Declare and fund, in the plan's order (each skipped when already in place). ----
         execute_onboard(&registry, &provider, &plan, &mut onboard_outcome).await?;
         onboard_done = true;
         if !json {
@@ -829,6 +831,11 @@ struct OnboardPlan {
     fund: deposit::FundPlan,
     /// The deposit setup aims for: `epochs × effective_mbps × rate`.
     target: U256,
+    /// Fund before declaring: the operator holds a live run, which accepts a
+    /// raise only when the deposit covers one epoch of it, and the registry
+    /// is not paused. Under a pause a raise reverts whatever the deposit, so
+    /// the declaration goes first and fails before any TOKEN moves.
+    fund_first: bool,
 }
 
 /// Transaction hashes from the declare and fund steps.
@@ -839,6 +846,9 @@ struct OnboardOutcome {
     /// The fund step ran before the declaration, as it does during a live
     /// run.
     fund_first: bool,
+    /// The declare step was reached: in fund-first order, only after the
+    /// top-up confirmed (or when there was none).
+    declare_attempted: bool,
 }
 
 impl OnboardOutcome {
@@ -866,6 +876,13 @@ async fn build_onboard_plan<P: Provider + Clone>(
     let epochs = cli::DEFAULT_DEPOSIT_EPOCHS;
     let target = deposit::epochs_burn(epochs, effective_mbps, state.rate)
         .with_context(|| format!("{epochs} epochs × {effective_mbps} Mbps × rate overflows"))?;
+    let fund_first = !declare.run_floor.is_zero()
+        && !registry.paused().call().await.with_context(|| {
+            format!(
+                "failed to read paused from the registry at {}",
+                registry.address()
+            )
+        })?;
     Ok(OnboardPlan {
         declare,
         fund: deposit::FundPlan {
@@ -880,13 +897,15 @@ async fn build_onboard_plan<P: Provider + Clone>(
             },
         },
         target,
+        fund_first,
     })
 }
 
 /// Declare (when the capacity differs) and fund the top-up (when there is
-/// one). With no live run the declaration lands first, so a `fund` that
-/// joins takes the new capacity. During a live run the top-up lands first:
-/// the registry accepts a raise only when the deposit covers one epoch of it.
+/// one), in the order [`OnboardPlan::fund_first`] gives. With no live run the
+/// declaration lands first, so a `fund` that joins takes the new capacity.
+/// During a live run the top-up lands first: the registry accepts a raise
+/// only when the deposit covers one epoch of it.
 /// `outcome` is caller-owned so a partial sequence survives the error.
 async fn execute_onboard<P: Provider + Clone>(
     registry: &OperatorRegistry::OperatorRegistryInstance<P>,
@@ -894,7 +913,7 @@ async fn execute_onboard<P: Provider + Clone>(
     plan: &OnboardPlan,
     outcome: &mut OnboardOutcome,
 ) -> anyhow::Result<()> {
-    let fund_first = !plan.declare.run_floor.is_zero();
+    let fund_first = plan.fund_first;
     outcome.fund_first = fund_first;
     if !fund_first {
         declare::execute(registry, &plan.declare, &mut outcome.declare).await?;
@@ -903,6 +922,7 @@ async fn execute_onboard<P: Provider + Clone>(
         deposit::execute_fund(registry, provider, &plan.fund, &mut outcome.fund).await?;
     }
     if fund_first {
+        outcome.declare_attempted = true;
         declare::execute(registry, &plan.declare, &mut outcome.declare).await?;
     }
     Ok(())
@@ -927,21 +947,7 @@ fn write_onboard(
 /// that may have taken effect, in the order the steps ran.
 fn onboard_resume_hint(outcome: &OnboardOutcome) -> String {
     if outcome.fund_first {
-        return match (outcome.declare, outcome.fund.fund) {
-            (Some(tx), _) => format!(
-                "declareMbps tx {tx:#x} may have taken effect: it was submitted after the \
-                 deposit top-up, and if the error below is a receipt-fetch timeout rather \
-                 than a revert its outcome is still unknown. Do NOT re-run until {tx:#x} has \
-                 settled. A re-run then skips what landed."
-            ),
-            (None, Some(tx)) => format!(
-                "{} The declaration was not sent: during a run the deposit is topped up \
-                 first. Once {tx:#x} has settled, a re-run tops up only what is missing and \
-                 then declares.",
-                deposit::fund_resume_hint(&outcome.fund)
-            ),
-            (None, None) => deposit::fund_resume_hint(&outcome.fund),
-        };
+        return fund_first_resume_hint(outcome);
     }
     match outcome.declare {
         Some(tx) if !outcome.fund.submitted() => format!(
@@ -953,6 +959,34 @@ fn onboard_resume_hint(outcome: &OnboardOutcome) -> String {
              {tx:#x} has settled. A re-run then skips the declaration and tops up the deposit."
         ),
         _ => deposit::fund_resume_hint(&outcome.fund),
+    }
+}
+
+/// [`onboard_resume_hint`] for the fund-first order of a live run. The declare
+/// step runs only once the top-up has confirmed, so a fund hash with an
+/// attempted declaration is a fund that landed. A declaration with no
+/// recorded hash may still have been broadcast: the send records none when
+/// its outcome is unknown.
+fn fund_first_resume_hint(outcome: &OnboardOutcome) -> String {
+    let landed_fund = |tx: B256| format!("fund tx {tx:#x} confirmed before the declaration. ");
+    match (outcome.declare, outcome.fund.fund) {
+        (Some(tx), fund) => format!(
+            "{}declareMbps tx {tx:#x} may have taken effect: it was submitted, and if the error \
+             below is a receipt-fetch timeout rather than a revert its outcome is still unknown. \
+             Do NOT re-run until {tx:#x} has settled. A re-run then skips what landed.",
+            fund.map_or_else(String::new, landed_fund)
+        ),
+        (None, fund) if outcome.declare_attempted => format!(
+            "{}No declareMbps is recorded as having taken effect, but if the cause below says a \
+             send's outcome is unknown, one may have been broadcast: check this signer's pending \
+             and mined transactions and `declaredMbps`. Once nothing is pending, a re-run tops \
+             up only what is missing and declares.",
+            fund.map_or_else(String::new, landed_fund)
+        ),
+        (None, _) => format!(
+            "{} The declaration was not sent: during a run the deposit is topped up first.",
+            deposit::fund_resume_hint(&outcome.fund)
+        ),
     }
 }
 

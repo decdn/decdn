@@ -532,6 +532,7 @@ fn sample_plan_with(deposit: u64, target: u64, old_mbps: u64) -> OnboardPlan {
             },
         },
         target: U256::from(target),
+        fund_first: false,
     }
 }
 
@@ -597,6 +598,7 @@ fn onboard_resume_hint_names_the_latest_step() {
         declare: Some(declare_tx),
         fund: deposit::FundOutcome::default(),
         fund_first: false,
+        declare_attempted: true,
     });
     assert!(
         only_declare.contains(&format!("{declare_tx:#x}")),
@@ -615,6 +617,7 @@ fn onboard_resume_hint_names_the_latest_step() {
             since_after: None,
         },
         fund_first: false,
+        declare_attempted: true,
     });
     assert!(funded.contains(&format!("{fund_tx:#x}")), "{funded}");
     assert!(!funded.contains(&format!("{declare_tx:#x}")), "{funded}");
@@ -626,8 +629,10 @@ fn onboard_resume_hint_names_the_latest_step() {
     );
 }
 
-/// During a live run the top-up runs first, so the hint names the declaration
-/// once it was sent, and otherwise says the declaration is still to come.
+/// During a live run the top-up runs first. The hint names the declaration
+/// once its hash is recorded. A declaration reached with no hash may still be
+/// pending, so the hint never says it was not sent; only a fund step that
+/// failed before the declaration says so.
 #[test]
 fn onboard_resume_hint_follows_the_fund_first_order() {
     let declare_tx = B256::repeat_byte(0xD1);
@@ -637,27 +642,58 @@ fn onboard_resume_hint_follows_the_fund_first_order() {
         fund: Some(fund_tx),
         since_after: None,
     };
-    let funded_only = onboard_resume_hint(&OnboardOutcome {
+
+    let declare_failed = onboard_resume_hint(&OnboardOutcome {
         declare: None,
         fund: landed,
         fund_first: true,
+        declare_attempted: true,
     });
     assert!(
-        funded_only.contains(&format!("{fund_tx:#x}")),
-        "{funded_only}"
+        declare_failed.contains(&format!("fund tx {fund_tx:#x} confirmed")),
+        "{declare_failed}"
     );
     assert!(
-        funded_only.contains("The declaration was not sent"),
-        "{funded_only}"
+        declare_failed.contains("one may have been broadcast"),
+        "{declare_failed}"
+    );
+    assert!(!declare_failed.contains("not sent"), "{declare_failed}");
+
+    let fund_failed = onboard_resume_hint(&OnboardOutcome {
+        declare: None,
+        fund: landed,
+        fund_first: true,
+        declare_attempted: false,
+    });
+    assert!(fund_failed.contains("Do NOT re-run until"), "{fund_failed}");
+    assert!(
+        fund_failed.contains("The declaration was not sent"),
+        "{fund_failed}"
     );
 
     let both = onboard_resume_hint(&OnboardOutcome {
         declare: Some(declare_tx),
         fund: landed,
         fund_first: true,
+        declare_attempted: true,
     });
     assert!(both.contains(&format!("{declare_tx:#x}")), "{both}");
+    assert!(
+        both.contains(&format!("fund tx {fund_tx:#x} confirmed")),
+        "{both}"
+    );
     assert!(both.contains("Do NOT re-run until"), "{both}");
+
+    let no_top_up = onboard_resume_hint(&OnboardOutcome {
+        fund_first: true,
+        declare_attempted: true,
+        ..OnboardOutcome::default()
+    });
+    assert!(
+        no_top_up.contains("No declareMbps is recorded"),
+        "{no_top_up}"
+    );
+    assert!(!no_top_up.contains("fund tx"), "{no_top_up}");
 
     let nothing = onboard_resume_hint(&OnboardOutcome {
         fund_first: true,
@@ -684,6 +720,7 @@ fn build_summary_partial_keeps_the_shape_and_the_landed_hashes() {
             since_after: None,
         },
         fund_first: false,
+        declare_attempted: true,
     };
     let v = build_summary(
         &pf_with(None, 0, 50_000, 100, 10),

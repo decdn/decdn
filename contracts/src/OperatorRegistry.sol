@@ -366,7 +366,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     ///         that has not started has paid nothing, so it ends with `Left`.
     ///         A started run emits `Lapsed(operator, epoch + 1)`, and its
     ///         weight ends at once, as after any lapse. Never paused, and
-    ///         never reverts for a short deposit.
+    ///         never reverts because the deposit left is short of an epoch.
     function withdraw(uint256 amount, address to) external nonReentrant burnsCharges {
         if (to == address(0)) revert ZeroAddress();
         Account memory a = _settle(msg.sender);
