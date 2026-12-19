@@ -65,7 +65,7 @@
 //! [`JoinHandle`]s, aborted on shutdown or drop.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -81,6 +81,7 @@ use decdn_incentive::payment_pool::{PaymentPool, to_pool_u64};
 use decdn_incentive::sig_canon::is_high_s;
 use decdn_incentive::{Deployment, LaneKey, LaneState, PoolId, PoolStateStore, SettlementLedger};
 use futures_util::StreamExt as _;
+use futures_util::future::join_all;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -93,7 +94,9 @@ use crate::chain_events::timed;
 use crate::handlers::client::{ClientHandler, LaneActivityClock};
 use crate::metrics::Metrics;
 use crate::onchain_tx::{TxOutcome, send_and_await_receipt};
-use crate::pool_view::{Lifecycle, POOL_REFRESH_INTERVAL, PoolProjection, PoolStatus};
+use crate::pool_view::{
+    Lifecycle, POOL_REFRESH_INTERVAL, PoolProjection, PoolStatus, ReadPriority,
+};
 use crate::settlement_ledger::SettlementRecorder;
 use decdn_incentive::payment_pool::SignerAuthorization;
 
@@ -119,8 +122,8 @@ const RESOLVE_VERDICT_TTL: Duration = Duration::from_mins(1);
 /// is admitted again a few seconds after the RPC recovers. It is not zero: in an
 /// outage a request inside the window refuses at once instead of waiting out a
 /// read of its own. The window starts when the read ends; while a read is in
-/// flight, other requests wait for the next batch ([`admit_read_worker`]), so
-/// an outage costs one batch read at a time.
+/// flight, other requests wait for the next round ([`admit_read_worker`]), so
+/// an outage costs one round of reads at a time.
 const RESOLVE_FAULT_TTL: Duration = Duration::from_secs(5);
 
 /// Why a pool sits in the admit-path negative cache. The reason picks the
@@ -156,16 +159,25 @@ const RESOLVE_NEGATIVE_CACHE_MAX: usize = 4096;
 /// an evicted signer pays one batched read on its next admit.
 const AUTH_CACHE_MAX: usize = 4096;
 
-/// How long an admit-path read waits for a batch to take it
+/// Calls of one kind (pools, signers or issuers) in one round of admit reads
+/// ([`admit_read_worker`]). The calls of a round run at once, so a round lasts
+/// about one call, and this bounds both what a flood of unseen keys costs the
+/// endpoint per round trip and how long a paying client's read waits.
+const ADMIT_ROUND_CALLS: usize = 4;
+
+/// Keys of one kind in one round of admit reads.
+const ADMIT_ROUND_KEYS: usize = ADMIT_ROUND_CALLS * WATERMARK_READ_BATCH_MAX;
+
+/// How long an admit-path read waits for a round to take it
 /// ([`admit_read_worker`]) before the node refuses the request. A wait that
 /// runs out says this node is busy, not that the pool or signer faulted, so it
 /// is not negative-cached: the next request reads again. Shorter than the 10 s
 /// read timeout, so a refused request waits less than one read could.
 const ADMIT_CHAIN_READ_SLOT_WAIT: Duration = Duration::from_secs(5);
 
-/// Minimum gap between `warn!` lines for a failed admit-path batch read. A
-/// remote peer drives a batch with each fresh pool id or signer, so a failing
-/// endpoint would otherwise log once per batch.
+/// Minimum gap between `warn!` lines for a failed admit-path read. A
+/// remote peer drives a read with each fresh pool id or signer, so a failing
+/// endpoint would otherwise log once per call.
 const ADMIT_READ_FAULT_WARN_INTERVAL: Duration = Duration::from_mins(1);
 
 /// One `(pool, address)` read held in an admit-path cache: a signer's
@@ -978,12 +990,14 @@ impl ClosedPools {
 /// The signer confirm reads a `(pool, signer)` once and keeps the answer for
 /// [`POOL_REFRESH_INTERVAL`] (see `AuthRead`).
 ///
-/// Every admit read, of either kind, goes to one `admit_read_worker`, which
-/// has one batch in flight at a time. The misses that arrive while a batch
-/// runs gather into the next one, so a flood of unseen pools or signers costs
-/// one call per `WATERMARK_READ_BATCH_MAX` keys, not one call per key. A
-/// request that no batch takes within `ADMIT_CHAIN_READ_SLOT_WAIT` is refused
-/// and nothing is cached.
+/// Every admit read, of any kind, goes to one `admit_read_worker`, which
+/// has one round of calls in flight at a time. The misses that arrive while a
+/// round runs gather into the next one, so a flood of unseen pools, signers or
+/// issuers costs one call per `WATERMARK_READ_BATCH_MAX` keys, not one call per
+/// key. A round holds a bounded number of keys and takes the reads of paying
+/// clients first ([`ReadPriority`]), so such a read waits for at most the round
+/// in flight, unless paying clients alone fill the next one. A request that no round takes within
+/// `ADMIT_CHAIN_READ_SLOT_WAIT` is refused and nothing is cached.
 pub struct ResolvingPoolView<P: Provider + Clone> {
     /// The wallet/RPC-backed `PaymentPool` binding for the live refresh.
     contract: PaymentPool::PaymentPoolInstance<P>,
@@ -1045,19 +1059,21 @@ impl<P: Provider + Clone + 'static> ResolvingPoolView<P> {
 }
 
 impl<P: Provider + Clone> ResolvingPoolView<P> {
-    /// Queue `key` for the next admit batch and wait for its answer. A request
-    /// that no batch takes within [`ADMIT_CHAIN_READ_SLOT_WAIT`] is
+    /// Queue `key` for an admit round and wait for its answer. A request
+    /// that no round takes within [`ADMIT_CHAIN_READ_SLOT_WAIT`] is
     /// [`AdmitAnswer::Busy`] and counts on `serve_admit_read_slot_timeouts`,
     /// so an operator can tell a busy node from pools that fail to resolve.
     async fn admit_read<K, V>(
         &self,
         key: K,
+        priority: ReadPriority,
         wrap: fn(AdmitRequest<K, V>) -> AdmitRead,
     ) -> AdmitAnswer<V> {
         let (started, taken) = oneshot::channel();
         let (answer, read) = oneshot::channel();
         let queued = self.admit_reads.send(wrap(AdmitRequest {
             key,
+            priority,
             started,
             answer,
         }));
@@ -1155,21 +1171,21 @@ impl<P: Provider + Clone + 'static> ResolvingPoolView<P> {
 }
 
 impl<P: Provider + Clone> ResolvingPoolView<P> {
-    /// Read `pool_id` on-chain in the next admit batch and record the result:
+    /// Read `pool_id` on-chain in an admit round and record the result:
     /// hold a servable pool's read in the projection
     /// ([`PoolProjection::record_read`]), or negative-cache an absent /
     /// `Closed` pool as a [`NegativeReason::Verdict`] and a failed read as a
-    /// [`NegativeReason::Fault`]. A request that no batch takes in time caches
+    /// [`NegativeReason::Fault`]. A request that no round takes in time caches
     /// nothing and answers `None`.
-    async fn resolve(&self, pool_id: B256) -> Option<PoolStatus> {
-        let pool = match self.admit_read(pool_id, AdmitRead::Pool).await {
+    async fn resolve(&self, pool_id: B256, priority: ReadPriority) -> Option<PoolStatus> {
+        let pool = match self.admit_read(pool_id, priority, AdmitRead::Pool).await {
             AdmitAnswer::Read(pool) => pool,
             AdmitAnswer::Fault => {
                 remember_negative(&mut self.negative_cache(), pool_id, NegativeReason::Fault);
                 return None;
             }
             AdmitAnswer::Busy => {
-                debug!(%pool_id, "admit pool read: no batch took it in time; refusing uncached");
+                debug!(%pool_id, "admit pool read: no round took it in time; refusing uncached");
                 return None;
             }
         };
@@ -1211,7 +1227,7 @@ impl<P: Provider + Clone> ResolvingPoolView<P> {
 
 #[async_trait::async_trait]
 impl<P: Provider + Clone + 'static> crate::pool_view::PoolView for ResolvingPoolView<P> {
-    async fn status(&self, pool_id: B256) -> Option<PoolStatus> {
+    async fn status(&self, pool_id: B256, priority: ReadPriority) -> Option<PoolStatus> {
         // Fast path: a read younger than the refresh interval — no chain call.
         if let Some(status) = self.projection.fresh(pool_id) {
             return Some(status);
@@ -1227,7 +1243,7 @@ impl<P: Provider + Clone + 'static> crate::pool_view::PoolView for ResolvingPool
             );
             return None;
         }
-        self.resolve(pool_id).await
+        self.resolve(pool_id, priority).await
     }
 
     async fn cached_status(&self, pool_id: B256) -> Option<PoolStatus> {
@@ -1250,6 +1266,7 @@ impl<P: Provider + Clone + 'static> crate::pool_view::PoolView for ResolvingPool
         &self,
         pool_id: B256,
         signer: Address,
+        priority: ReadPriority,
     ) -> Option<SignerAuthorization> {
         match self.lookup_auth(pool_id, signer) {
             CachedAuth::Fresh(auth) => {
@@ -1261,7 +1278,10 @@ impl<P: Provider + Clone + 'static> crate::pool_view::PoolView for ResolvingPool
         }
         // A fault or a busy refusal caches nothing and answers `None`, which
         // refuses the signer as unconfirmed.
-        match self.admit_read((pool_id, signer), AdmitRead::Signer).await {
+        match self
+            .admit_read((pool_id, signer), priority, AdmitRead::Signer)
+            .await
+        {
             AdmitAnswer::Read(auth) => {
                 self.hold_auth(pool_id, signer, auth);
                 Some(auth)
@@ -1270,7 +1290,12 @@ impl<P: Provider + Clone + 'static> crate::pool_view::PoolView for ResolvingPool
         }
     }
 
-    async fn issuer_valid_until(&self, pool_id: B256, issuer: Address) -> Option<u64> {
+    async fn issuer_valid_until(
+        &self,
+        pool_id: B256,
+        issuer: Address,
+        priority: ReadPriority,
+    ) -> Option<u64> {
         let key = (pool_id, issuer);
         let held = self
             .issuer_cache
@@ -1284,7 +1309,7 @@ impl<P: Provider + Clone + 'static> crate::pool_view::PoolView for ResolvingPool
         }
         // A fault or a busy refusal caches nothing and answers `None`, which
         // drops the capability.
-        match self.admit_read(key, AdmitRead::Issuer).await {
+        match self.admit_read(key, priority, AdmitRead::Issuer).await {
             AdmitAnswer::Read(valid_until) => {
                 remember_auth(
                     &mut self
@@ -1337,16 +1362,18 @@ fn remember_negative(
 
 /// One admission miss queued for the [`admit_read_worker`].
 struct AdmitRequest<K, V> {
-    /// The pool id or `(pool, signer)` to read.
+    /// The pool id, `(pool, signer)` or `(pool, issuer)` to read.
     key: K,
-    /// Fires when a batch takes the request. A request whose waiter has gone
-    /// is left out of the batch.
+    /// The requester's place in the queue.
+    priority: ReadPriority,
+    /// Fires when a round takes the request. A request whose waiter has gone
+    /// is dropped unread.
     started: oneshot::Sender<()>,
     /// Carries the read's answer. A fault drops it unanswered.
     answer: oneshot::Sender<V>,
 }
 
-/// An admit read of either kind.
+/// An admit read of any kind.
 enum AdmitRead {
     /// A pool, read with `getPoolsByIds`.
     Pool(AdmitRequest<B256, PaymentPool::Pool>),
@@ -1362,156 +1389,215 @@ enum AdmitAnswer<V> {
     Read(V),
     /// The read failed or timed out.
     Fault,
-    /// No batch took the request within [`ADMIT_CHAIN_READ_SLOT_WAIT`].
+    /// No round took the request within [`ADMIT_CHAIN_READ_SLOT_WAIT`].
     Busy,
 }
 
-/// The waiters of one batch, by key. Each key goes out once, however many
-/// requests wait on it.
-type Waiters<K, V> = HashMap<K, Vec<oneshot::Sender<V>>>;
+/// The keys of one call, each with the requests that wait on it.
+type AdmitChunk<K, V> = Vec<(K, Vec<oneshot::Sender<V>>)>;
 
-/// Move `request` into `waiters` and tell its waiter the batch took it. A
-/// request whose waiter has gone is dropped.
-fn take_request<K: Eq + Hash, V>(waiters: &mut Waiters<K, V>, request: AdmitRequest<K, V>) {
-    if request.started.send(()).is_ok() {
-        waiters.entry(request.key).or_default().push(request.answer);
+/// The queued admit reads of one kind, oldest first within each priority.
+///
+/// It has no cap of its own: a waiter gives up after
+/// [`ADMIT_CHAIN_READ_SLOT_WAIT`], and a round drops the requests of gone
+/// waiters on its way to a live one.
+struct AdmitQueue<K, V> {
+    /// [`ReadPriority::Paying`] requests.
+    paying: VecDeque<AdmitRequest<K, V>>,
+    /// [`ReadPriority::Other`] requests.
+    other: VecDeque<AdmitRequest<K, V>>,
+}
+
+impl<K: Copy + Eq + Hash, V> AdmitQueue<K, V> {
+    const fn new() -> Self {
+        Self {
+            paying: VecDeque::new(),
+            other: VecDeque::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.paying.is_empty() && self.other.is_empty()
+    }
+
+    fn push(&mut self, request: AdmitRequest<K, V>) {
+        match request.priority {
+            ReadPriority::Paying => self.paying.push_back(request),
+            ReadPriority::Other => self.other.push_back(request),
+        }
+    }
+
+    /// Take the next round: at most [`ADMIT_ROUND_KEYS`] keys, those of paying
+    /// clients first, split into one chunk per call. Each key goes out once,
+    /// however many requests wait on it. Tells each taken request that its
+    /// round started.
+    fn take_round(&mut self) -> Vec<AdmitChunk<K, V>> {
+        let mut keys: Vec<K> = Vec::new();
+        let mut waiters: HashMap<K, Vec<oneshot::Sender<V>>> = HashMap::new();
+        for queue in [&mut self.paying, &mut self.other] {
+            while let Some(request) = queue.pop_front() {
+                if request.started.is_closed() {
+                    continue;
+                }
+                let unread = !waiters.contains_key(&request.key);
+                if unread && keys.len() >= ADMIT_ROUND_KEYS {
+                    queue.push_front(request);
+                    break;
+                }
+                if request.started.send(()).is_err() {
+                    continue;
+                }
+                if unread {
+                    keys.push(request.key);
+                }
+                waiters.entry(request.key).or_default().push(request.answer);
+            }
+        }
+        keys.chunks(WATERMARK_READ_BATCH_MAX)
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .map(|key| (*key, waiters.remove(key).unwrap_or_default()))
+                    .collect()
+            })
+            .collect()
     }
 }
 
-/// Hand `answer` to every waiter of `key`.
-fn answer_waiters<K: Eq + Hash, V: Clone>(waiters: &mut Waiters<K, V>, key: &K, answer: &V) {
-    for waiter in waiters.remove(key).into_iter().flatten() {
-        let _gone = waiter.send(answer.clone());
+/// Hand each key's answer to its waiters. `answers` is in the order of `chunk`.
+fn answer_chunk<K, V: Clone>(chunk: AdmitChunk<K, V>, answers: impl IntoIterator<Item = V>) {
+    for ((_, waiters), answer) in chunk.into_iter().zip(answers) {
+        for waiter in waiters {
+            let _gone = waiter.send(answer.clone());
+        }
     }
 }
 
-/// Serve the admit reads of one `PaymentPool` deployment, one batch at a time.
-/// A batch takes every request queued so far; the requests that arrive while
-/// it runs wait for the next batch. Pools go out in `getPoolsByIds` calls,
-/// signers in `getAuthorizations` calls and issuers in `getIssuers` calls, at
-/// most [`WATERMARK_READ_BATCH_MAX`] keys per call. The first fault of a kind ends that kind's reads for the
-/// batch, so an RPC outage costs one timeout per batch. Its unanswered waiters
-/// take the fault path. Ends when the view drops its queue.
+/// Serve the admit reads of one `PaymentPool` deployment, one round at a time.
+/// A round takes up to [`ADMIT_ROUND_KEYS`] queued keys of each kind, those of
+/// paying clients first ([`AdmitQueue::take_round`]); the rest, and the requests
+/// that arrive while it runs, wait for the next round. Pools go out in
+/// `getPoolsByIds` calls, signers in `getAuthorizations` calls and issuers in
+/// `getIssuers` calls, at most [`WATERMARK_READ_BATCH_MAX`] keys per call, all
+/// at once. Each call answers its own waiters as it lands, and a fault sends
+/// only its own waiters down the fault path. An RPC outage costs one round of
+/// timeouts at a time. Ends when the view drops its queue.
 async fn admit_read_worker<P: Provider + Clone>(
     contract: PaymentPool::PaymentPoolInstance<P>,
     mut queue: mpsc::UnboundedReceiver<AdmitRead>,
 ) {
-    // One window for both kinds: they share one remedy, the chain endpoint.
+    // One window for every kind: they share one remedy, the chain endpoint.
     // Each fault also counts on `decdn_rpc_requests_total`.
     let fault_warn = WarnThrottle::new(ADMIT_READ_FAULT_WARN_INTERVAL);
-    while let Some(first) = queue.recv().await {
-        let mut pools: Waiters<B256, PaymentPool::Pool> = HashMap::new();
-        let mut signers: Waiters<(B256, Address), SignerAuthorization> = HashMap::new();
-        let mut issuers: Waiters<(B256, Address), u64> = HashMap::new();
-        let mut next = Some(first);
+    let mut pools: AdmitQueue<B256, PaymentPool::Pool> = AdmitQueue::new();
+    let mut signers: AdmitQueue<(B256, Address), SignerAuthorization> = AdmitQueue::new();
+    let mut issuers: AdmitQueue<(B256, Address), u64> = AdmitQueue::new();
+    loop {
+        let mut next = if pools.is_empty() && signers.is_empty() && issuers.is_empty() {
+            let Some(first) = queue.recv().await else {
+                return;
+            };
+            Some(first)
+        } else {
+            queue.try_recv().ok()
+        };
         while let Some(read) = next {
             match read {
-                AdmitRead::Pool(request) => take_request(&mut pools, request),
-                AdmitRead::Signer(request) => take_request(&mut signers, request),
-                AdmitRead::Issuer(request) => take_request(&mut issuers, request),
+                AdmitRead::Pool(request) => pools.push(request),
+                AdmitRead::Signer(request) => signers.push(request),
+                AdmitRead::Issuer(request) => issuers.push(request),
             }
             next = queue.try_recv().ok();
         }
-        read_admit_pools(&contract, pools, &fault_warn).await;
-        read_admit_signers(&contract, signers, &fault_warn).await;
-        read_admit_issuers(&contract, issuers, &fault_warn).await;
+        tokio::join!(
+            join_all(pools.take_round().into_iter().map(|chunk| read_admit_pools(
+                &contract,
+                chunk,
+                &fault_warn
+            ))),
+            join_all(
+                signers
+                    .take_round()
+                    .into_iter()
+                    .map(|chunk| read_admit_signers(&contract, chunk, &fault_warn))
+            ),
+            join_all(
+                issuers
+                    .take_round()
+                    .into_iter()
+                    .map(|chunk| read_admit_issuers(&contract, chunk, &fault_warn))
+            ),
+        );
     }
 }
 
-/// Read the issuers of one admit batch and answer their waiters.
+/// Read one chunk of issuers and answer its waiters.
 async fn read_admit_issuers<P: Provider + Clone>(
     contract: &PaymentPool::PaymentPoolInstance<P>,
-    mut issuers: Waiters<(B256, Address), u64>,
+    chunk: AdmitChunk<(B256, Address), u64>,
     fault_warn: &WarnThrottle,
 ) {
-    let pairs: Vec<(B256, Address)> = issuers.keys().copied().collect();
-    for chunk in pairs.chunks(WATERMARK_READ_BATCH_MAX) {
-        let pool_ids = chunk.iter().map(|(pool, _)| *pool).collect();
-        let addrs = chunk.iter().map(|(_, issuer)| *issuer).collect();
-        let call = contract.getIssuers(pool_ids, addrs);
-        match timed(None, "admit getIssuers", call.call()).await {
-            Ok(valid_until) => {
-                for (pair, until) in chunk.iter().zip(&valid_until) {
-                    answer_waiters(&mut issuers, pair, until);
-                }
-            }
-            Err(err) => {
-                if let Some(suppressed) = fault_warn.admit() {
-                    warn!(
-                        error = %sanitize_err_chain(&err),
-                        issuers = pairs.len(),
-                        suppressed,
-                        interval = ?fault_warn.interval(),
-                        "admit issuer read failed; dropping these capabilities"
-                    );
-                }
-                return;
+    let (pool_ids, addrs) = chunk.iter().map(|(pair, _)| *pair).unzip();
+    let call = contract.getIssuers(pool_ids, addrs);
+    match timed(None, "admit getIssuers", call.call()).await {
+        Ok(valid_until) => answer_chunk(chunk, valid_until),
+        Err(err) => {
+            if let Some(suppressed) = fault_warn.admit() {
+                warn!(
+                    error = %sanitize_err_chain(&err),
+                    issuers = chunk.len(),
+                    suppressed,
+                    interval = ?fault_warn.interval(),
+                    "admit issuer read failed; dropping these capabilities"
+                );
             }
         }
     }
 }
 
-/// Read the pools of one admit batch and answer their waiters.
+/// Read one chunk of pools and answer its waiters.
 async fn read_admit_pools<P: Provider + Clone>(
     contract: &PaymentPool::PaymentPoolInstance<P>,
-    mut pools: Waiters<B256, PaymentPool::Pool>,
+    chunk: AdmitChunk<B256, PaymentPool::Pool>,
     fault_warn: &WarnThrottle,
 ) {
-    let ids: Vec<B256> = pools.keys().copied().collect();
-    for chunk in ids.chunks(WATERMARK_READ_BATCH_MAX) {
-        let call = contract.getPoolsByIds(chunk.to_vec());
-        match timed(None, "admit getPoolsByIds", call.call()).await {
-            Ok(records) => {
-                for (pool_id, record) in chunk.iter().zip(&records) {
-                    answer_waiters(&mut pools, pool_id, record);
-                }
-            }
-            Err(err) => {
-                if let Some(suppressed) = fault_warn.admit() {
-                    warn!(
-                        error = %sanitize_err_chain(&err),
-                        pools = ids.len(),
-                        suppressed_for = ?RESOLVE_FAULT_TTL,
-                        suppressed,
-                        interval = ?fault_warn.interval(),
-                        "admit pool read failed; refusing these pools until the negative cache lapses"
-                    );
-                }
-                return;
+    let call = contract.getPoolsByIds(chunk.iter().map(|(pool_id, _)| *pool_id).collect());
+    match timed(None, "admit getPoolsByIds", call.call()).await {
+        Ok(records) => answer_chunk(chunk, records),
+        Err(err) => {
+            if let Some(suppressed) = fault_warn.admit() {
+                warn!(
+                    error = %sanitize_err_chain(&err),
+                    pools = chunk.len(),
+                    suppressed_for = ?RESOLVE_FAULT_TTL,
+                    suppressed,
+                    interval = ?fault_warn.interval(),
+                    "admit pool read failed; refusing these pools until the negative cache lapses"
+                );
             }
         }
     }
 }
 
-/// Read the signers of one admit batch and answer their waiters.
+/// Read one chunk of signers and answer its waiters.
 async fn read_admit_signers<P: Provider + Clone>(
     contract: &PaymentPool::PaymentPoolInstance<P>,
-    mut signers: Waiters<(B256, Address), SignerAuthorization>,
+    chunk: AdmitChunk<(B256, Address), SignerAuthorization>,
     fault_warn: &WarnThrottle,
 ) {
-    let pairs: Vec<(B256, Address)> = signers.keys().copied().collect();
-    for chunk in pairs.chunks(WATERMARK_READ_BATCH_MAX) {
-        let pool_ids = chunk.iter().map(|(pool, _)| *pool).collect();
-        let addrs = chunk.iter().map(|(_, signer)| *signer).collect();
-        let call = contract.getAuthorizations(pool_ids, addrs);
-        match timed(None, "admit getAuthorizations", call.call()).await {
-            Ok(auths) => {
-                for (pair, auth) in chunk.iter().zip(&auths) {
-                    let auth = SignerAuthorization::from_onchain(auth);
-                    answer_waiters(&mut signers, pair, &auth);
-                }
-            }
-            Err(err) => {
-                if let Some(suppressed) = fault_warn.admit() {
-                    warn!(
-                        error = %sanitize_err_chain(&err),
-                        signers = pairs.len(),
-                        suppressed,
-                        interval = ?fault_warn.interval(),
-                        "admit signer read failed; refusing these signers"
-                    );
-                }
-                return;
+    let (pool_ids, addrs) = chunk.iter().map(|(pair, _)| *pair).unzip();
+    let call = contract.getAuthorizations(pool_ids, addrs);
+    match timed(None, "admit getAuthorizations", call.call()).await {
+        Ok(auths) => answer_chunk(chunk, auths.iter().map(SignerAuthorization::from_onchain)),
+        Err(err) => {
+            if let Some(suppressed) = fault_warn.admit() {
+                warn!(
+                    error = %sanitize_err_chain(&err),
+                    signers = chunk.len(),
+                    suppressed,
+                    interval = ?fault_warn.interval(),
+                    "admit signer read failed; refusing these signers"
+                );
             }
         }
     }

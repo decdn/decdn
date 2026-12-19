@@ -298,7 +298,7 @@ async fn resolving_status_does_getpool_on_miss_and_admits_solvent_pool() -> Resu
     let pool_id = B256::repeat_byte(0x44);
 
     let status = view
-        .status(pool_id)
+        .status(pool_id, ReadPriority::Other)
         .await
         .ok_or_else(|| anyhow::anyhow!("a solvent unknown pool must admit via getPool"))?;
     assert_eq!(status.owner, owner);
@@ -318,7 +318,7 @@ async fn resolving_status_does_getpool_on_miss_and_admits_solvent_pool() -> Resu
     // The queue is empty, so any second eth_call would error and yield None;
     // a Some result therefore proves the projection served it.
     let again = view
-        .status(pool_id)
+        .status(pool_id, ReadPriority::Other)
         .await
         .ok_or_else(|| anyhow::anyhow!("a confirmed pool stays admitted from the projection"))?;
     assert_eq!(again.owner, owner);
@@ -340,7 +340,7 @@ async fn resolving_status_counts_onchain_redemptions() -> Result<()> {
     let pool_id = B256::repeat_byte(0x45);
 
     let status = view
-        .status(pool_id)
+        .status(pool_id, ReadPriority::Other)
         .await
         .ok_or_else(|| anyhow::anyhow!("a live pool resolves"))?;
     assert_eq!(status.remaining, U256::ZERO);
@@ -476,10 +476,10 @@ async fn admission_rereads_a_read_older_than_the_refresh_interval() -> Result<()
     let (view, _projection, asserter) =
         mocked_getpool_view(Some(pool(owner, PaymentPool::Status::Open, 0)));
     let pool_id = B256::repeat_byte(0x72);
-    view.status(pool_id)
+    view.status(pool_id, ReadPriority::Other)
         .await
         .ok_or_else(|| anyhow::anyhow!("first read admits"))?;
-    view.status(pool_id)
+    view.status(pool_id, ReadPriority::Other)
         .await
         .ok_or_else(|| anyhow::anyhow!("a fresh read answers"))?;
     tokio::time::advance(POOL_REFRESH_INTERVAL).await;
@@ -488,7 +488,7 @@ async fn admission_rereads_a_read_older_than_the_refresh_interval() -> Result<()
         ..pool(owner, PaymentPool::Status::Open, 0)
     }));
     let status = view
-        .status(pool_id)
+        .status(pool_id, ReadPriority::Other)
         .await
         .ok_or_else(|| anyhow::anyhow!("re-read admits"))?;
     assert_eq!(status.remaining, U256::ZERO, "the re-read sees the drain");
@@ -512,7 +512,10 @@ async fn resolving_status_refuses_absent_pool_and_caches_negative() -> Result<()
         let (view, projection, asserter) = mocked_getpool_view(Some(dead));
         let pool_id = B256::repeat_byte(0x55);
 
-        assert!(view.status(pool_id).await.is_none(), "{case}: refused");
+        assert!(
+            view.status(pool_id, ReadPriority::Other).await.is_none(),
+            "{case}: refused"
+        );
         assert!(
             projection.snapshot(pool_id).is_none(),
             "{case}: never folded into the projection"
@@ -533,7 +536,7 @@ async fn resolving_status_refuses_absent_pool_and_caches_negative() -> Result<()
             .insert(pool_id, (NegativeReason::Verdict, between_windows()));
         asserter.push_success(&pools_answer(pool(owner, PaymentPool::Status::Open, 0)));
         assert!(
-            view.status(pool_id).await.is_none(),
+            view.status(pool_id, ReadPriority::Other).await.is_none(),
             "{case}: still refused"
         );
         assert_eq!(asserter.read_q().len(), 1, "{case}: no second getPool");
@@ -553,7 +556,7 @@ async fn resolving_status_refuses_on_getpool_error_and_caches_negative() -> Resu
     let pool_id = B256::repeat_byte(0x66);
 
     assert!(
-        view.status(pool_id).await.is_none(),
+        view.status(pool_id, ReadPriority::Other).await.is_none(),
         "a getPool fault refuses the pool"
     );
     assert!(projection.snapshot(pool_id).is_none());
@@ -580,14 +583,20 @@ async fn resolving_status_admits_a_faulted_pool_after_the_rpc_recovers() -> Resu
     let (view, projection, asserter) = mocked_getpool_view(None);
     let pool_id = B256::repeat_byte(0x67);
     let owner = Address::from([9u8; 20]);
-    assert!(view.status(pool_id).await.is_none(), "the fault refuses");
+    assert!(
+        view.status(pool_id, ReadPriority::Other).await.is_none(),
+        "the fault refuses"
+    );
 
     view.negative
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(pool_id, (NegativeReason::Fault, between_windows()));
     asserter.push_success(&pools_answer(pool(owner, PaymentPool::Status::Open, 0)));
-    assert!(view.status(pool_id).await.is_some(), "the re-read admits");
+    assert!(
+        view.status(pool_id, ReadPriority::Other).await.is_some(),
+        "the re-read admits"
+    );
     assert_eq!(
         projection.snapshot(pool_id).map(|s| s.owner),
         Some(owner),
@@ -683,7 +692,11 @@ async fn registered_signer_reports_terms_and_spent() -> Result<()> {
 
     let (view, _asserter) = mocked_getauth_view(&[authz(1_000, 300)]);
     let auth = view
-        .signer_authorization(B256::repeat_byte(0x11), Address::from([2u8; 20]))
+        .signer_authorization(
+            B256::repeat_byte(0x11),
+            Address::from([2u8; 20]),
+            ReadPriority::Other,
+        )
         .await
         .ok_or_else(|| anyhow::anyhow!("a registered signer reports its authorization"))?;
     assert_eq!(auth, registered(1_000, 300));
@@ -703,7 +716,11 @@ async fn exhausted_signer_covers_no_floor() -> Result<()> {
 
     let (view, _asserter) = mocked_getauth_view(&[authz(1_000, 1_000)]);
     let auth = view
-        .signer_authorization(B256::repeat_byte(0x22), Address::from([3u8; 20]))
+        .signer_authorization(
+            B256::repeat_byte(0x22),
+            Address::from([3u8; 20]),
+            ReadPriority::Other,
+        )
         .await
         .ok_or_else(|| anyhow::anyhow!("an exhausted signer still reports a value"))?;
     assert_eq!(auth, registered(1_000, 1_000));
@@ -737,7 +754,7 @@ async fn unregistered_signer_is_unconstrained_and_cached() -> Result<()> {
     let signer = Address::from([4u8; 20]);
 
     let first = view
-        .signer_authorization(pool_id, signer)
+        .signer_authorization(pool_id, signer, ReadPriority::Other)
         .await
         .ok_or_else(|| anyhow::anyhow!("an unregistered signer is unconstrained"))?;
     assert_eq!(first, SignerAuthorization::Unregistered);
@@ -749,7 +766,7 @@ async fn unregistered_signer_is_unconstrained_and_cached() -> Result<()> {
     );
 
     let second = view
-        .signer_authorization(pool_id, signer)
+        .signer_authorization(pool_id, signer, ReadPriority::Other)
         .await
         .ok_or_else(|| anyhow::anyhow!("a fresh cache entry serves the second call"))?;
     assert_eq!(
@@ -780,7 +797,11 @@ async fn registered_zero_cap_signer_is_refused_not_unconstrained() -> Result<()>
     };
     let (view, _asserter) = mocked_getauth_view(&[auth]);
     let auth = view
-        .signer_authorization(B256::repeat_byte(0x44), Address::from([5u8; 20]))
+        .signer_authorization(
+            B256::repeat_byte(0x44),
+            Address::from([5u8; 20]),
+            ReadPriority::Other,
+        )
         .await
         .ok_or_else(|| anyhow::anyhow!("a registered zero-cap signer reports a value"))?;
     assert_eq!(
@@ -801,9 +822,13 @@ async fn getauthorization_fault_refuses_signer() -> Result<()> {
     // No response queued: the mocked eth_call errors.
     let (view, _asserter) = mocked_getauth_view(&[]);
     assert!(
-        view.signer_authorization(B256::repeat_byte(0x44), Address::from([5u8; 20]))
-            .await
-            .is_none(),
+        view.signer_authorization(
+            B256::repeat_byte(0x44),
+            Address::from([5u8; 20]),
+            ReadPriority::Other
+        )
+        .await
+        .is_none(),
         "a fault with no cached read refuses the signer"
     );
     Ok(())
@@ -820,17 +845,20 @@ async fn a_registered_read_ages_out_after_the_refresh_interval() -> Result<()> {
     let (view, _asserter) =
         mocked_getauth_view(&[authz(1_000_000, 200_000), authz(1_000_000, 900_000)]);
     assert_eq!(
-        view.signer_authorization(pool_id, signer).await,
+        view.signer_authorization(pool_id, signer, ReadPriority::Other)
+            .await,
         Some(registered(1_000_000, 200_000))
     );
     assert_eq!(
-        view.signer_authorization(pool_id, signer).await,
+        view.signer_authorization(pool_id, signer, ReadPriority::Other)
+            .await,
         Some(registered(1_000_000, 200_000)),
         "a fresh read answers with no chain read"
     );
     age_auth_read(&view, pool_id, signer)?;
     assert_eq!(
-        view.signer_authorization(pool_id, signer).await,
+        view.signer_authorization(pool_id, signer, ReadPriority::Other)
+            .await,
         Some(registered(1_000_000, 900_000)),
         "an old read is read again"
     );
@@ -963,7 +991,7 @@ async fn admit_getpool_hang_refuses_within_the_bound() -> Result<()> {
     let pool_id = B256::repeat_byte(0x51);
     let started = tokio::time::Instant::now();
     assert!(
-        bounded("admit getPool", view.status(pool_id))
+        bounded("admit getPool", view.status(pool_id, ReadPriority::Other))
             .await
             .is_none()
     );
@@ -984,7 +1012,7 @@ async fn admit_getpool_hang_refuses_within_the_bound() -> Result<()> {
         "the timed-out pool is negative-cached as a fault"
     );
     assert!(
-        bounded("admit getPool", view.status(pool_id))
+        bounded("admit getPool", view.status(pool_id, ReadPriority::Other))
             .await
             .is_none(),
         "the negative cache refuses the next request"
@@ -1022,7 +1050,7 @@ async fn admit_getpool_coalesces_concurrent_reads() {
     let started = tokio::time::Instant::now();
     let answers = bounded(
         "admit getPool",
-        futures_util::future::join_all((0..8).map(|_| view.status(pool_id))),
+        futures_util::future::join_all((0..8).map(|_| view.status(pool_id, ReadPriority::Other))),
     )
     .await;
     assert!(
@@ -1055,7 +1083,7 @@ async fn a_flood_of_unseen_pools_shares_one_batch() {
 
     let (view, calls) = counting_hanging_view();
     let flood = futures_util::future::join_all(
-        (0..WATERMARK_READ_BATCH_MAX).map(|i| view.status(nth_pool(i))),
+        (0..WATERMARK_READ_BATCH_MAX).map(|i| view.status(nth_pool(i), ReadPriority::Other)),
     );
     tokio::pin!(flood);
     tokio::select! {
@@ -1063,6 +1091,168 @@ async fn a_flood_of_unseen_pools_shares_one_batch() {
         () = tokio::time::sleep(Duration::from_secs(1)) => {}
     }
     assert_eq!(calls.load(Ordering::Relaxed), 1, "one batch call");
+}
+
+/// #3214: with several rounds of random pool ids queued ahead of them, a paying
+/// client's pool, signer and issuer reads all go out in the next round. That
+/// round sends at most `ADMIT_ROUND_CALLS` calls of a kind, all at once.
+#[tokio::test(start_paused = true)]
+async fn a_paying_client_reads_in_the_next_round_of_a_flood() -> Result<()> {
+    use crate::pool_view::PoolView;
+
+    const CALL: Duration = Duration::from_secs(1);
+    let (provider, log) = crate::chain_events::test_support::slow_failing_provider(CALL);
+    let view = ResolvingPoolView::new(
+        PaymentPool::new(Address::ZERO, provider),
+        PoolProjection::new(),
+        Arc::new(Metrics::new()),
+    );
+    let paying_pool = B256::repeat_byte(0xAB);
+    let signer = Address::repeat_byte(0xCD);
+    let issuer = Address::repeat_byte(0xEF);
+    let started = tokio::time::Instant::now();
+    let first = view.status(nth_pool(0), ReadPriority::Other);
+    let flood = async {
+        // The first read's round is in flight before the flood arrives.
+        tokio::time::sleep(CALL / 2).await;
+        futures_util::future::join_all(
+            (1..=3 * ADMIT_ROUND_KEYS).map(|i| view.status(nth_pool(i), ReadPriority::Other)),
+        )
+        .await
+    };
+    let paying = async {
+        // The paying client asks last, behind the whole flood.
+        tokio::time::sleep(CALL * 3 / 4).await;
+        tokio::join!(
+            view.status(paying_pool, ReadPriority::Paying),
+            view.signer_authorization(paying_pool, signer, ReadPriority::Paying),
+            view.issuer_valid_until(paying_pool, issuer, ReadPriority::Paying),
+        )
+    };
+    crate::chain_events::test_support::bounded("admit rounds", async {
+        tokio::join!(first, flood, paying)
+    })
+    .await;
+
+    let log = log
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let hex = |bytes: &[u8]| alloy::primitives::hex::encode(bytes);
+    let (pool_hex, signer_hex, issuer_hex) =
+        (hex(&paying_pool[..]), hex(&signer[..]), hex(&issuer[..]));
+    let round_at = |n: u32| -> Vec<&String> {
+        log.iter()
+            .filter(|(at, _)| at.duration_since(started) == CALL * n)
+            .map(|(_, text)| text)
+            .collect()
+    };
+    let second = round_at(1);
+    let with = |needle: &str| second.iter().filter(|t| t.contains(needle)).count();
+    assert_eq!(
+        with(&pool_hex),
+        3,
+        "the paying pool, signer and issuer reads are in the second round"
+    );
+    assert_eq!(with(&signer_hex), 1);
+    assert_eq!(with(&issuer_hex), 1);
+    assert_eq!(
+        second.len(),
+        ADMIT_ROUND_CALLS + 2,
+        "a full round of pool calls, one signer call and one issuer call, at once"
+    );
+    // The paying pool displaced one flood id, so the flood takes three more
+    // full rounds and one more key.
+    assert_eq!(
+        (round_at(2).len(), round_at(3).len(), round_at(4).len()),
+        (ADMIT_ROUND_CALLS, ADMIT_ROUND_CALLS, 1)
+    );
+    Ok(())
+}
+
+/// A queued admit read of `key`, and the receivers its waiter would hold.
+fn queued_read(
+    key: B256,
+    priority: ReadPriority,
+) -> (
+    AdmitRequest<B256, u64>,
+    oneshot::Receiver<()>,
+    oneshot::Receiver<u64>,
+) {
+    let (started, taken) = oneshot::channel();
+    let (answer, read) = oneshot::channel();
+    let request = AdmitRequest {
+        key,
+        priority,
+        started,
+        answer,
+    };
+    (request, taken, read)
+}
+
+/// A round skips the requests whose waiter has gone, so they use none of its
+/// keys, and reads one key once for waiters of both priorities.
+#[test]
+fn a_round_skips_gone_waiters_and_reads_each_key_once() {
+    let mut queue = AdmitQueue::new();
+    for i in 0..ADMIT_ROUND_KEYS {
+        // The waiter's receivers drop here.
+        queue.push(queued_read(nth_pool(i), ReadPriority::Other).0);
+    }
+    let shared = B256::repeat_byte(0xAA);
+    let (other, _other_taken, mut other_read) = queued_read(shared, ReadPriority::Other);
+    let (paying, _paying_taken, mut paying_read) = queued_read(shared, ReadPriority::Paying);
+    queue.push(other);
+    queue.push(paying);
+
+    let mut round = queue.take_round();
+    assert!(queue.is_empty());
+    assert_eq!(round.len(), 1, "one call");
+    let chunk = round.pop().unwrap_or_default();
+    assert_eq!(chunk.len(), 1, "one live key");
+    answer_chunk(chunk, [7]);
+    assert_eq!(other_read.try_recv(), Ok(7));
+    assert_eq!(paying_read.try_recv(), Ok(7));
+}
+
+/// A fault on one call of a round refuses only that call's pools: the other
+/// call's waiters take their answers.
+#[tokio::test]
+async fn a_fault_refuses_only_its_own_call() {
+    use crate::pool_view::PoolView;
+    use alloy::providers::mock::Asserter;
+    use alloy::sol_types::SolCall;
+
+    let asserter = Asserter::new();
+    asserter.push_failure(alloy_json_rpc::ErrorPayload::internal_error());
+    let owner = Address::repeat_byte(0x07);
+    asserter.push_success(&Bytes::from(
+        PaymentPool::getPoolsByIdsCall::abi_encode_returns(&vec![
+            pool(
+                owner,
+                PaymentPool::Status::Open,
+                0
+            );
+            WATERMARK_READ_BATCH_MAX
+        ]),
+    ));
+    let view = ResolvingPoolView::new(
+        PaymentPool::new(
+            Address::ZERO,
+            alloy::providers::ProviderBuilder::new().connect_mocked_client(asserter),
+        ),
+        PoolProjection::new(),
+        Arc::new(Metrics::new()),
+    );
+    // Every request is queued before the worker first runs, so both calls are
+    // in one round, in queue order.
+    let answers = futures_util::future::join_all(
+        (0..2 * WATERMARK_READ_BATCH_MAX).map(|i| view.status(nth_pool(i), ReadPriority::Other)),
+    )
+    .await;
+    let (faulted, read) = answers.split_at(WATERMARK_READ_BATCH_MAX);
+    assert!(faulted.iter().all(Option::is_none));
+    assert!(read.iter().all(Option::is_some));
 }
 
 /// The misses that arrive while a batch runs gather into the next batch,
@@ -1075,13 +1265,16 @@ async fn misses_that_arrive_during_a_batch_gather_into_the_next() {
     use std::sync::atomic::Ordering;
 
     let (view, calls) = counting_hanging_view();
-    let first = view.status(nth_pool(0));
+    let first = view.status(nth_pool(0), ReadPriority::Other);
     let later = async {
         // One second before the first batch's read times out: inside the slot
         // wait of its end.
         tokio::time::sleep(DEFAULT_RPC_CALL_TIMEOUT.saturating_sub(Duration::from_secs(1))).await;
         assert_eq!(calls.load(Ordering::Relaxed), 1, "the first batch runs");
-        futures_util::future::join_all((1..4).map(|i| view.status(nth_pool(i)))).await
+        futures_util::future::join_all(
+            (1..4).map(|i| view.status(nth_pool(i), ReadPriority::Other)),
+        )
+        .await
     };
     let (first, later) = bounded("admit batches", async { tokio::join!(first, later) }).await;
     assert!(first.is_none());
@@ -1103,7 +1296,7 @@ async fn a_read_that_finds_no_slot_is_refused_uncached() {
     use std::sync::atomic::Ordering;
 
     let (view, calls) = counting_hanging_view();
-    let holder = view.status(nth_pool(0));
+    let holder = view.status(nth_pool(0), ReadPriority::Other);
     tokio::pin!(holder);
     let late = B256::repeat_byte(0xEE);
     let started = tokio::time::Instant::now();
@@ -1113,7 +1306,7 @@ async fn a_read_that_finds_no_slot_is_refused_uncached() {
         _ = &mut holder => panic!("a hung read cannot answer before the slot wait ends"),
         answer = async {
             tokio::task::yield_now().await;
-            view.status(late).await
+            view.status(late, ReadPriority::Other).await
         } => answer,
     };
 
@@ -1144,7 +1337,7 @@ async fn a_signer_confirm_that_finds_no_slot_is_refused_uncached() {
     use std::sync::atomic::Ordering;
 
     let (view, calls) = counting_hanging_view();
-    let holder = view.status(nth_pool(0));
+    let holder = view.status(nth_pool(0), ReadPriority::Other);
     tokio::pin!(holder);
     let pool_id = B256::repeat_byte(0xEF);
     let signer = Address::from([0xEF; 20]);
@@ -1155,7 +1348,7 @@ async fn a_signer_confirm_that_finds_no_slot_is_refused_uncached() {
         _ = &mut holder => panic!("a hung read cannot answer before the slot wait ends"),
         answer = async {
             tokio::task::yield_now().await;
-            view.signer_authorization(pool_id, signer).await
+            view.signer_authorization(pool_id, signer, ReadPriority::Other).await
         } => answer,
     };
 
@@ -1208,7 +1401,7 @@ async fn admit_getpool_waiters_take_the_answer_when_the_cache_is_full() {
     let started = tokio::time::Instant::now();
     let answers = bounded(
         "admit getPool",
-        futures_util::future::join_all((0..8).map(|_| view.status(pool_id))),
+        futures_util::future::join_all((0..8).map(|_| view.status(pool_id, ReadPriority::Other))),
     )
     .await;
     assert!(
@@ -1249,8 +1442,8 @@ async fn a_cancelled_request_leaves_its_batch_running() {
     let started = tokio::time::Instant::now();
     let (reader, waiter) = bounded("admit getPool", async {
         tokio::join!(
-            tokio::time::timeout(cancel_after, view.status(pool_id)),
-            view.status(pool_id)
+            tokio::time::timeout(cancel_after, view.status(pool_id, ReadPriority::Other)),
+            view.status(pool_id, ReadPriority::Other)
         )
     })
     .await;
@@ -1286,7 +1479,7 @@ async fn admit_getpool_rereads_a_faulted_pool_after_the_fault_window() {
     backdate(NegativeReason::Fault);
     let started = tokio::time::Instant::now();
     assert!(
-        bounded("admit getPool", view.status(pool_id))
+        bounded("admit getPool", view.status(pool_id, ReadPriority::Other))
             .await
             .is_none()
     );
@@ -1299,7 +1492,7 @@ async fn admit_getpool_rereads_a_faulted_pool_after_the_fault_window() {
     backdate(NegativeReason::Verdict);
     let started = tokio::time::Instant::now();
     assert!(
-        bounded("admit getPool", view.status(pool_id))
+        bounded("admit getPool", view.status(pool_id, ReadPriority::Other))
             .await
             .is_none()
     );
@@ -1335,7 +1528,7 @@ async fn a_registered_read_answers_without_reaching_a_hung_rpc() -> Result<()> {
     assert_eq!(
         bounded(
             "admit getAuthorization",
-            view.signer_authorization(pool_id, signer)
+            view.signer_authorization(pool_id, signer, ReadPriority::Other)
         )
         .await,
         Some(registered(1_000_000, 200_000)),
@@ -1360,7 +1553,9 @@ async fn admit_getauthorization_coalesces_concurrent_reads() {
     let started = tokio::time::Instant::now();
     let answers = bounded(
         "admit getAuthorization",
-        futures_util::future::join_all((0..8).map(|_| view.signer_authorization(pool_id, signer))),
+        futures_util::future::join_all(
+            (0..8).map(|_| view.signer_authorization(pool_id, signer, ReadPriority::Other)),
+        ),
     )
     .await;
     assert!(
@@ -1395,7 +1590,7 @@ async fn admit_getauthorization_hang_with_no_cached_read_refuses() -> Result<()>
     assert_eq!(
         bounded(
             "admit getAuthorization",
-            view.signer_authorization(pool_id, signer)
+            view.signer_authorization(pool_id, signer, ReadPriority::Other)
         )
         .await,
         None
@@ -1431,7 +1626,8 @@ async fn the_midstream_read_answers_from_the_held_read() -> Result<()> {
     let (view, _asserter) = mocked_getauth_view(&[authz(1_000, 900)]);
     assert_eq!(view.signer_spent_cached(pool_id, signer).await, Some(0));
     assert_eq!(
-        view.signer_authorization(pool_id, signer).await,
+        view.signer_authorization(pool_id, signer, ReadPriority::Other)
+            .await,
         Some(registered(1_000, 900))
     );
     age_auth_read(&view, pool_id, signer)?;
@@ -1453,12 +1649,14 @@ async fn an_expired_unregistered_read_does_not_answer_a_fault() -> Result<()> {
     let signer = Address::from([7u8; 20]);
     let (view, _asserter) = mocked_getauth_view(&[authz(0, 0)]);
     assert_eq!(
-        view.signer_authorization(pool_id, signer).await,
+        view.signer_authorization(pool_id, signer, ReadPriority::Other)
+            .await,
         Some(SignerAuthorization::Unregistered)
     );
     age_auth_read(&view, pool_id, signer)?;
     assert_eq!(
-        view.signer_authorization(pool_id, signer).await,
+        view.signer_authorization(pool_id, signer, ReadPriority::Other)
+            .await,
         None,
         "an old Unregistered read is not trusted after a fault"
     );
@@ -1530,14 +1728,14 @@ async fn signer_authorization_second_call_hits_cache() -> Result<()> {
     let signer = Address::from([6u8; 20]);
 
     let first = view
-        .signer_authorization(pool_id, signer)
+        .signer_authorization(pool_id, signer, ReadPriority::Other)
         .await
         .ok_or_else(|| anyhow::anyhow!("the first call resolves on-chain"))?;
     assert_eq!(first, registered(1_000, 200));
     assert_eq!(asserter.read_q().len(), 0, "one getAuthorization consumed");
 
     let second = view
-        .signer_authorization(pool_id, signer)
+        .signer_authorization(pool_id, signer, ReadPriority::Other)
         .await
         .ok_or_else(|| anyhow::anyhow!("the second call is served from cache"))?;
     assert_eq!(

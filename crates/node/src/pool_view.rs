@@ -92,6 +92,19 @@ pub struct PoolStatus {
     pub lifecycle: Lifecycle,
 }
 
+/// Which admission chain reads the node sends first when more wait than one
+/// round of calls holds (ADR 003 § Pool solvency and the refundable floor `M`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadPriority {
+    /// The requester's own lane on this node has an accepted voucher. These
+    /// reads go out first: a `NodeId` is free, but a lane has a voucher only
+    /// once its signer has paid this node.
+    Paying,
+    /// Any other requester: a client new to this node, or one that names a
+    /// random pool. Nothing it can present tells the two apart before the read.
+    Other,
+}
+
 /// A per-request source of [`PoolStatus`]. Trait so the handler holds it behind an
 /// `Arc<dyn PoolView>` and tests pass a fake (or `None`) without a chain.
 #[async_trait::async_trait]
@@ -102,8 +115,9 @@ pub trait PoolView: Send + Sync + std::fmt::Debug {
     /// memory and returns `None` for a pool it does not hold; the production
     /// wrapper ([`crate::payment_settlement::ResolvingPoolView`]) confirms such a
     /// pool with one batched pool read before returning, so the admit gate refuses a
-    /// pool it still cannot confirm rather than failing open.
-    async fn status(&self, pool_id: B256) -> Option<PoolStatus>;
+    /// pool it still cannot confirm rather than failing open. `priority` orders
+    /// that read among the others that wait.
+    async fn status(&self, pool_id: B256, priority: ReadPriority) -> Option<PoolStatus>;
 
     /// A read that MUST NOT block: it returns `None` rather than doing any slow or
     /// remote work. The mid-stream serve re-check calls it at a voucher boundary,
@@ -112,7 +126,7 @@ pub trait PoolView: Send + Sync + std::fmt::Debug {
     /// doubles; [`PoolProjection`] serves both from the same in-memory map, so
     /// neither ever touches the network.
     async fn cached_status(&self, pool_id: B256) -> Option<PoolStatus> {
-        self.status(pool_id).await
+        self.status(pool_id, ReadPriority::Other).await
     }
 
     /// The admit-path signer confirm: the request's voucher `signer` on-chain
@@ -137,8 +151,9 @@ pub trait PoolView: Send + Sync + std::fmt::Debug {
         &self,
         pool_id: B256,
         signer: Address,
+        priority: ReadPriority,
     ) -> Option<SignerAuthorization> {
-        let _ = (pool_id, signer);
+        let _ = (pool_id, signer, priority);
         Some(SignerAuthorization::Unregistered)
     }
 
@@ -180,8 +195,13 @@ pub trait PoolView: Send + Sync + std::fmt::Debug {
     /// ([`crate::payment_settlement::ResolvingPoolView`]) reads a
     /// `(pool, issuer)` once in a batched admit read and keeps the answer for
     /// [`POOL_REFRESH_INTERVAL`].
-    async fn issuer_valid_until(&self, pool_id: B256, issuer: Address) -> Option<u64> {
-        let _ = (pool_id, issuer);
+    async fn issuer_valid_until(
+        &self,
+        pool_id: B256,
+        issuer: Address,
+        priority: ReadPriority,
+    ) -> Option<u64> {
+        let _ = (pool_id, issuer, priority);
         Some(0)
     }
 }
@@ -324,7 +344,7 @@ impl PoolProjection {
 
 #[async_trait::async_trait]
 impl PoolView for PoolProjection {
-    async fn status(&self, pool_id: B256) -> Option<PoolStatus> {
+    async fn status(&self, pool_id: B256, _priority: ReadPriority) -> Option<PoolStatus> {
         self.snapshot(pool_id)
     }
 }

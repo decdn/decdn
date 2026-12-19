@@ -873,7 +873,7 @@ pub struct DecdnMetrics {
     /// cycle. Operator-visible name:
     /// `decdn_redemption_skipped_pool_unresolved_total`.
     pub redemption_skipped_pool_unresolved: Counter,
-    /// Admission chain reads (pool or signer) that no batch took within the
+    /// Admission chain reads (pool, signer or issuer) that no round took within the
     /// slot wait and were refused without a read (#2706). The request answers
     /// `NotFound` and counts on
     /// `decdn_serve_stream_rejected_pool_unconfirmed_total` or the signer
@@ -1746,7 +1746,7 @@ pub struct DecdnMetrics {
     /// the pool on-chain — the pool has no on-chain record, is closed/reclaimed, or
     /// the admit-path pool read faulted — or could not confirm the voucher signer:
     /// the admit-path signer read faulted and the node holds no cached
-    /// registered read of the signer. Either read also refuses when no batch
+    /// registered read of the signer. Either read also refuses when no round
     /// takes it in time, which `serve_admit_read_slot_timeouts` counts
     /// apart. Wire class `NotFound`, like a cache miss,
     /// so this counter is the only place the reason lives;

@@ -1622,6 +1622,7 @@ impl ClientHandler {
         signer: Address,
         pool_owner: Address,
         capability: &decdn_protocol::client::WireCapability,
+        priority: crate::pool_view::ReadPriority,
     ) -> Option<LaneState> {
         use crate::metrics::CapabilityIntakeDropReason;
         let route = self.pool_route(deployment)?;
@@ -1672,7 +1673,9 @@ impl ClientHandler {
         match recovered {
             CapabilityVerifyOutcome::Owner(owner) if owner == pool_owner => {}
             CapabilityVerifyOutcome::Owner(recovered)
-                if self.is_issuer(deployment, pool_id, recovered).await => {}
+                if self
+                    .is_issuer(deployment, pool_id, recovered, priority)
+                    .await => {}
             CapabilityVerifyOutcome::Owner(recovered) => {
                 if let Some(suppressed) = self.wrong_owner_warn.admit() {
                     tracing::warn!(
@@ -1741,11 +1744,17 @@ impl ClientHandler {
     /// The deadline a revocation sets is for capabilities nodes took before
     /// it: a lane that already holds one still lands it with its next
     /// redemption.
-    async fn is_issuer(&self, deployment: Deployment, pool_id: B256, key: Address) -> bool {
+    async fn is_issuer(
+        &self,
+        deployment: Deployment,
+        pool_id: B256,
+        key: Address,
+        priority: crate::pool_view::ReadPriority,
+    ) -> bool {
         let Some(view) = self.pool_view(deployment) else {
             return false;
         };
-        view.issuer_valid_until(pool_id, key).await == Some(u64::MAX)
+        view.issuer_valid_until(pool_id, key, priority).await == Some(u64::MAX)
     }
 
     /// Register the lane of a grant [`Self::verify_capability`] accepted, so the

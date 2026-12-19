@@ -37,7 +37,7 @@ use super::{
 };
 use crate::dispatch::Shield;
 use crate::load_shed::{RequestClass, ShedSlot};
-use crate::pool_view::{Lifecycle, PoolStatus};
+use crate::pool_view::{Lifecycle, PoolStatus, ReadPriority};
 
 /// What the funding gates read and resolved for a request.
 pub(super) struct Funding {
@@ -202,6 +202,20 @@ impl ProofAccepted {
 }
 
 impl ClientHandler {
+    /// Where this request's chain reads go in the admission read queue:
+    /// [`ReadPriority::Paying`] when the requester's own lane has an accepted
+    /// voucher. A lane without one does not count: the owner of one pool can
+    /// register a lane for any number of signers.
+    async fn read_priority(&self, lane_key: Option<LaneId>) -> ReadPriority {
+        let lane = lane_key.and_then(|key| self.lanes.get(&key).map(|e| Arc::clone(e.value())));
+        match lane {
+            Some(lane) if lane.lock().await.state.last_signature().is_some() => {
+                ReadPriority::Paying
+            }
+            _ => ReadPriority::Other,
+        }
+    }
+
     /// The funding gates up to the deposit gate, for a request that names
     /// `lane_key` on the accepted pool `deployment` (ADR 003 § Pool solvency,
     /// § Capability delegation): the pool status, capability verification,
@@ -213,6 +227,7 @@ impl ClientHandler {
     ///
     /// With no pool view wired for `deployment` (dev/test) the pool gates pass
     /// and no lane registers from a capability.
+    #[allow(clippy::cognitive_complexity)] // linear sequence of gates, each one refusal.
     pub(super) async fn funding_gates(
         &self,
         req: &StreamRequest,
@@ -224,6 +239,7 @@ impl ClientHandler {
     ) -> Result<Funding, ServeRejectReason> {
         let pool_id = B256::from(req.pool_id);
         let pool_view = self.pool_view(deployment);
+        let priority = self.read_priority(lane_key).await;
         // The pool's `getPool` view (owner, remaining, lifecycle), read once and
         // reused by every gate below. The wired view answers from its projection
         // and confirms a pool it has not folded with one batched read. `None` with a
@@ -231,7 +247,7 @@ impl ClientHandler {
         // faulted, so the node refuses rather than serve a pool it cannot
         // confirm.
         let pool_status = match pool_view {
-            Some(view) => view.status(pool_id).await,
+            Some(view) => view.status(pool_id, priority).await,
             None => None,
         };
         if pool_view.is_some() && pool_status.is_none() {
@@ -245,8 +261,15 @@ impl ClientHandler {
         // a refused request leaves no lane behind.
         let mut grant = match (verified_client, ext.capability.as_ref(), pool_status) {
             (Some(signer), Some(capability), Some(status)) => {
-                self.verify_capability(deployment, pool_id, signer, status.owner, capability)
-                    .await
+                self.verify_capability(
+                    deployment,
+                    pool_id,
+                    signer,
+                    status.owner,
+                    capability,
+                    priority,
+                )
+                .await
             }
             _ => None,
         };
@@ -294,7 +317,7 @@ impl ClientHandler {
             && proven
         {
             let floor_micro = decdn_incentive::min_payment(CHUNK_BYTES, rate_per_mb);
-            let mut auth = view.signer_authorization(pool_id, signer).await;
+            let mut auth = view.signer_authorization(pool_id, signer, priority).await;
             if let Some(grant) = &grant {
                 auth = auth.map(|auth| auth.raised_by(grant.cap.saturating_to(), grant.expiry));
             }
