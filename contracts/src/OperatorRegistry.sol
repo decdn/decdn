@@ -359,11 +359,14 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     /// @notice Settle the caller's charges, then send `amount` of its deposit
     ///         to `to`. `type(uint256).max` withdraws all of it, and reverts
     ///         `ZeroAmount` when the settled deposit is 0. The current
-    ///         epoch is already paid, so a withdrawal never escapes a charge;
-    ///         a deposit left short of the next epoch lapses at that epoch. A
-    ///         run that has not started has paid nothing, so a withdrawal that
-    ///         leaves it short of its first epoch ends it at once (`Left`).
-    ///         Never paused.
+    ///         epoch is already paid, so a withdrawal never escapes a charge.
+    ///         A withdrawal that leaves a run's deposit short of one epoch at
+    ///         the current rate ends the run in the same call, and its
+    ///         capacity leaves the network total from the next epoch. A run
+    ///         that has not started has paid nothing, so it ends with `Left`.
+    ///         A started run emits `Lapsed(operator, epoch + 1)`, and its
+    ///         weight ends at once, as after any lapse. Never paused, and
+    ///         never reverts for a short deposit.
     function withdraw(uint256 amount, address to) external nonReentrant burnsCharges {
         if (to == address(0)) revert ZeroAddress();
         Account memory a = _settle(msg.sender);
@@ -374,9 +377,16 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         if (amount == 0) revert ZeroAmount();
         if (amount > a.deposit) revert InsufficientDeposit(amount, a.deposit);
         a.deposit -= uint128(amount);
-        // Epochs are week numbers, so seconds of timestamp drift cannot matter.
-        // forge-lint: disable-next-line(block-timestamp)
-        if (a.since > _epoch() && a.deposit < _effectiveMbps(a.mbps, a.floor) * _rate()) _endRun(msg.sender, a);
+        if (a.since != 0 && a.deposit < _effectiveMbps(a.mbps, a.floor) * _rate()) {
+            // Epochs are week numbers, so seconds of timestamp drift cannot matter.
+            // forge-lint: disable-next-line(block-timestamp)
+            if (a.since > _epoch()) {
+                _endRun(msg.sender, a);
+            } else {
+                _clearRun(msg.sender, a);
+                emit Lapsed(msg.sender, _epoch() + 1);
+            }
+        }
         _accounts[msg.sender] = a;
         token.safeTransfer(to, amount);
         emit Withdrawn(msg.sender, to, amount, a.deposit);
@@ -398,9 +408,12 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     /// @notice Declare serving capacity in Mbps. The operator pays for
     ///         `max(mbps, floor)` from the next epoch. During a run the
     ///         declaration also lowers the operator's floor to the live
-    ///         `minDeclaredMbps` when that is lower. An address that migrated
-    ///         away cannot declare. A pause blocks only a raise: the burn runs
-    ///         during a pause, so an operator can always cut what it pays.
+    ///         `minDeclaredMbps` when that is lower. During a run, a raise
+    ///         needs a deposit that covers one epoch of the new capacity at the
+    ///         current rate, else it reverts `InsufficientDeposit`. An address
+    ///         that migrated away cannot declare. A pause blocks only a raise:
+    ///         the burn runs during a pause, so an operator can always cut what
+    ///         it pays.
     function declareMbps(uint256 mbps) external nonReentrant burnsCharges {
         if (mbps > MAX_DECLARED_MBPS) revert DeclaredMbpsTooHigh(mbps, MAX_DECLARED_MBPS);
         if (migratedTo[msg.sender] != address(0)) revert AddressMigrated(msg.sender);
@@ -412,6 +425,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         if (a.since != 0) {
             if (minDeclaredMbps < a.floor) a.floor = uint32(minDeclaredMbps);
             uint256 newD = _effectiveMbps(a.mbps, a.floor);
+            if (newD > oldD && a.deposit < newD * _rate()) revert InsufficientDeposit(newD * _rate(), a.deposit);
             _recordEffective(msg.sender, _epoch() + 1, newD);
             _moveTotal(oldD, newD);
         }

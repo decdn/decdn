@@ -713,9 +713,9 @@ pub(crate) fn leaves_run_short(plan: &WithdrawPlan, since: u64, epoch_burn: U256
 }
 
 /// The note for a withdrawal that [`leaves_run_short`]. `started` is the
-/// operator's `isActive`, or `None` when it could not be read. A started run
-/// lapses at the next epoch; the withdrawal itself ends a run that has not
-/// started.
+/// operator's `isActive`, or `None` when it could not be read. The withdrawal
+/// ends the run in the same call either way: a started run lapses, and one
+/// that has not started never begins.
 pub(crate) fn short_deposit_note(
     plan: &WithdrawPlan,
     started: Option<bool>,
@@ -723,18 +723,17 @@ pub(crate) fn short_deposit_note(
 ) -> String {
     let outcome = match started {
         Some(true) => {
-            "so the run lapses at the next epoch. A `decdn node deposit fund` from this key that \
-             covers the epoch before then keeps the run."
+            "so the withdrawal ends the run now: it lapses, its weight ends at once, and its \
+             capacity leaves the network total from the next epoch."
         }
         Some(false) => "so the withdrawal ends the run that was due to start at the next epoch.",
         None => {
-            "so the withdrawal ends a run that has not started, and a started run lapses at the \
-             next epoch. Whether the run has started could not be read."
+            "so the withdrawal ends the run now. Whether the run has started could not be read."
         }
     };
     format!(
         "note: the deposit left ({} base units) is short of one epoch's burn ({epoch_burn} base \
-         units), {outcome} Once the run has ended and the deposit covers an epoch again, a \
+         units), {outcome} Once the deposit covers an epoch again, a \
          `decdn node deposit fund` from this key or `decdn node deposit rejoin` starts a new one.",
         plan.deposit_after()
     )

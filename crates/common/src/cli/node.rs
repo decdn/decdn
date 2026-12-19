@@ -815,10 +815,9 @@ pub enum DepositCommand {
     /// plan without submitting.
     Fund(DepositFundArgs),
     /// Withdraw TOKEN from the operator's own deposit via `withdraw(amount,
-    /// to)`. Withdraws everything by default. A deposit left short of the
-    /// next epoch's burn lapses at that epoch, and one left short before its
-    /// run starts ends the run at once. Pass `--dry-run`
-    /// to print the plan without submitting.
+    /// to)`. Withdraws everything by default. A withdrawal that leaves the
+    /// deposit short of the next epoch's burn ends the run in the same call.
+    /// Pass `--dry-run` to print the plan without submitting.
     Withdraw(DepositWithdrawArgs),
     /// Start a new run from the next epoch via `rejoin()`, for a registered
     /// operator with no run (after a lapse, after a withdrawal that ended a
