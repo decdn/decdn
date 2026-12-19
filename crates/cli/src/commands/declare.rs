@@ -22,6 +22,7 @@ use decdn_incentive::operator_registry::OperatorRegistry;
 
 use crate::commands::chain_ctx;
 use crate::commands::deposit::{self, tx_hex, write_tx_line};
+use crate::commands::seat::format_token;
 
 /// Entry point for `decdn node declare`.
 pub async fn run(args: &cli::DeclareArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
@@ -30,6 +31,20 @@ pub async fn run(args: &cli::DeclareArgs, global_config: Option<&Path>) -> anyho
     let registry = session.operator_registry();
 
     let plan = build_plan(&registry, operator, args.mbps).await?;
+    // A pause rejects any raise of the declared figure, run or not.
+    if plan.new_mbps > plan.old_mbps
+        && registry.paused().call().await.with_context(|| {
+            format!(
+                "failed to read paused from the registry at {}",
+                registry.address()
+            )
+        })?
+    {
+        anyhow::bail!(
+            "the registry is paused, and a pause rejects a raise of the declared capacity; \
+             a cut or the same figure still goes through"
+        );
+    }
     if plan.raises_run() {
         let state = deposit::read_state(&registry, operator).await?;
         if let Some(err) = uncovered_raise(&plan, state.deposit, state.rate) {
@@ -167,7 +182,8 @@ pub(crate) fn uncovered_raise(plan: &Plan, deposit: U256, rate: U256) -> Option<
         format!(
             "the deposit ({deposit} base units) does not cover one epoch at {mbps} Mbps \
              ({burn} base units), so the registry refuses this raise during a run. Top it up \
-             with `decdn node deposit fund` first, then declare again."
+             with `decdn node deposit fund --amount {}` first, then declare again.",
+            format_token(burn.saturating_sub(deposit))
         )
     })
 }

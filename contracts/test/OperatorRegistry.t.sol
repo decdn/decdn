@@ -1331,6 +1331,31 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         registry.declareMbps(1000);
     }
 
+    /// @notice Only a raise of the capacity paid for needs cover: a higher
+    ///         figure that stays under the floor, and a figure under the old
+    ///         floor that a floor cut leaves above the new one, both go
+    ///         through on a deposit short of the next epoch.
+    function test_declareMbps_raiseUnderTheOldEffectiveNeedsNoCover() public {
+        // Joins at the 100 floor; the charge for e0+1 leaves 50, short of e0+2.
+        address op = _onboard("op", 0, 150e18);
+        _warpEpochs(1);
+        _declare(op, 50);
+        assertEq(registry.declaredMbps(op), 50);
+        assertEq(registry.declaredMbpsAtEpoch(op, e0 + 2), 100);
+
+        // Joins at a 500 floor; the minimum then falls to 100. Declaring 300
+        // lowers the floor and cuts what the run pays from 500 to 300.
+        vm.prank(admin);
+        registry.setMinDeclaredMbps(500);
+        address cut = _onboard("cut", 0, 600e18);
+        vm.prank(admin);
+        registry.setMinDeclaredMbps(100);
+        _warpEpochs(1);
+        _declare(cut, 300);
+        assertEq(registry.floorMbps(cut), 100);
+        assertEq(registry.declaredMbpsAtEpoch(cut, _ep() + 1), 300);
+    }
+
     function test_declareMbps_coveredRaiseAndCutStillWork() public {
         address op = _onboard("op", 0, 1000e18);
         _declare(op, 1000);

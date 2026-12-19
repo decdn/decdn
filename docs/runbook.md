@@ -737,7 +737,8 @@ holds no vote weight. A lapse is sticky. The operator stays out until it acts,
 also when the rate later falls. Lapsed epochs are not charged, and the rest of
 the deposit stays withdrawable. Payment is not gated: clients that reach the
 node still pay it. A lapsed operator leaves the network capacity total only
-after someone settles it. Nodes have no incentive to settle a lapsed peer, and
+after someone settles it, unless a withdrawal ended the run: that call takes
+the capacity out of the total itself. Nodes have no incentive to settle a lapsed peer, and
 no node-side keeper does it. The foundation, or anyone, settles lapsed
 operators in a batch. Any caller can run
 `decdn node poke <operator> [<operator>...]` to do that, or

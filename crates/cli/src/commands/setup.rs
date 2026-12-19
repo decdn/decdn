@@ -846,8 +846,9 @@ struct OnboardOutcome {
     /// The fund step ran before the declaration, as it does during a live
     /// run.
     fund_first: bool,
-    /// The declare step was reached: in fund-first order, only after the
-    /// top-up confirmed (or when there was none).
+    /// In fund-first order, the declare step was reached: the top-up
+    /// confirmed, or there was none. The declare-first order leaves it
+    /// false, because there the declaration's own hash says what ran.
     declare_attempted: bool,
 }
 
@@ -876,13 +877,17 @@ async fn build_onboard_plan<P: Provider + Clone>(
     let epochs = cli::DEFAULT_DEPOSIT_EPOCHS;
     let target = deposit::epochs_burn(epochs, effective_mbps, state.rate)
         .with_context(|| format!("{epochs} epochs × {effective_mbps} Mbps × rate overflows"))?;
-    let fund_first = !declare.run_floor.is_zero()
-        && !registry.paused().call().await.with_context(|| {
+    let paused = if declare.run_floor.is_zero() {
+        false
+    } else {
+        registry.paused().call().await.with_context(|| {
             format!(
                 "failed to read paused from the registry at {}",
                 registry.address()
             )
-        })?;
+        })?
+    };
+    let fund_first = fund_first(&declare, paused);
     Ok(OnboardPlan {
         declare,
         fund: deposit::FundPlan {
@@ -899,6 +904,13 @@ async fn build_onboard_plan<P: Provider + Clone>(
         target,
         fund_first,
     })
+}
+
+/// Whether the top-up goes before the declaration: during a live run
+/// (`run_floor` is non-zero), unless the registry is `paused`. See
+/// [`OnboardPlan::fund_first`].
+fn fund_first(declare: &declare::Plan, paused: bool) -> bool {
+    !declare.run_floor.is_zero() && !paused
 }
 
 /// Declare (when the capacity differs) and fund the top-up (when there is

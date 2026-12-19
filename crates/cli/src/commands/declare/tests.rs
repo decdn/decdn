@@ -158,7 +158,10 @@ fn uncovered_raise_refuses_a_raise_the_deposit_does_not_cover() {
         err.contains("does not cover one epoch at 500 Mbps (5000 base units)"),
         "{err}"
     );
-    assert!(err.contains("decdn node deposit fund"), "{err}");
+    assert!(
+        err.contains("decdn node deposit fund --amount 0.000000000000000001"),
+        "{err}"
+    );
     assert!(uncovered_raise(&p, U256::from(5_000u64), rate).is_none());
     assert!(uncovered_raise(&plan(100, 500), U256::ZERO, rate).is_none());
     assert!(uncovered_raise(&run_plan(500, 100, 100, 100), U256::ZERO, rate).is_none());

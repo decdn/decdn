@@ -8,7 +8,7 @@
 
 use clap::Args;
 
-use super::node::ChainArgs;
+use super::node::{ChainArgs, MAX_DECLARED_MBPS};
 
 /// `decdn setup --mbps <N> --region <CC>` — run the operator through Phase 1
 /// pre-flight checks and Phase 2 on-chain setup, then print a go/no-go
@@ -17,10 +17,11 @@ use super::node::ChainArgs;
 /// `--json` flags as `node deposit fund` / `node register`.
 #[derive(Args, Debug)]
 pub struct SetupArgs {
-    /// Declared serving capacity in Mbps. The operator pays for
-    /// `max(MBPS, floor)` each epoch; setup funds the first deposit with 26
-    /// epochs of that burn at the current rate, read on chain.
-    #[arg(long, value_name = "MBPS")]
+    /// Declared serving capacity in Mbps, at most 1,000,000 (the registry's
+    /// `MAX_DECLARED_MBPS`). The operator pays for `max(MBPS, floor)` each
+    /// epoch; setup funds the first deposit with 26 epochs of that burn at
+    /// the current rate, read on chain.
+    #[arg(long, value_name = "MBPS", value_parser = clap::value_parser!(u64).range(..=MAX_DECLARED_MBPS))]
     pub mbps: u64,
 
     /// ISO 3166-1 alpha-2 country code submitted as the on-chain `regionHint`

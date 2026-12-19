@@ -108,7 +108,7 @@ Let `W` be the vote weight that counts toward quorum: for and abstain on an ordi
 - An ordinary proposal fails when `B > 24 × W`. That is `W < 4% × (W + B)`.
 - A sensitive proposal fails when `B > 4 × W`. That is `W < 20% × (W + B)`.
 
-A share cap that cuts a voter's weight below its capacity lowers both bounds. Each unit of `B` costs the capacity burn every epoch, and each new identity must also pay its floor. A blocker therefore needs declared capacity of about 24 times the voters' weight for an ordinary vote, and about 4 times for a sensitive one. The blocker pays that burn for as long as the block lasts.
+A share cap that cuts a voter's weight below its capacity lowers both bounds. Each unit of `B` costs the capacity burn every epoch, and each new identity must also pay its floor. A blocker therefore needs declared capacity of about 24 times the voters' weight for an ordinary vote, and about 4 times for a sensitive one. The blocker pays at least half that burn for as long as the block lasts. A deposit that pays exactly one epoch lapses at the next epoch. The capacity stays in `total` for that next epoch, because a settlement takes it out only from the epoch after ([ADR 042 § The capacity total](042-participation-and-capacity-burn.md#the-capacity-total)). A `fund` in the lapsed epoch starts a new run from the epoch after. So the blocker pays for every second epoch, and its capacity counts in every epoch.
 
 ### Instant governance via join-then-declare
 

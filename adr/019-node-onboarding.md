@@ -73,7 +73,7 @@ An origin runs Step 2.3 only. Registration needs no deposit ([ADR 042 § Origins
 
 #### Step 2.1: Declare capacity
 
-Call `OperatorRegistry.declareMbps(declaredMbps)` (`decdn node declare --mbps N`). The call reverts above 1,000,000 Mbps. The operator pays for `d = max(declaredMbps, floor)`, and the floor is fixed when the operator joins ([ADR 042 § The floor](042-participation-and-capacity-burn.md#the-floor)). During a run, a new declaration takes effect from the next epoch ([ADR 042 § Next-epoch rules](042-participation-and-capacity-burn.md#next-epoch-rules)). The CLI skips the transaction when the capacity is already declared.
+Call `OperatorRegistry.declareMbps(declaredMbps)` (`decdn node declare --mbps N`). The call reverts above 1,000,000 Mbps. The operator pays for `d = max(declaredMbps, floor)`, and the floor is fixed when the operator joins ([ADR 042 § The floor](042-participation-and-capacity-burn.md#the-floor)). During a run, a raise reverts `InsufficientDeposit` when the deposit does not cover one epoch of the new `d`, and the CLI refuses it first. During a run, a new declaration takes effect from the next epoch ([ADR 042 § Next-epoch rules](042-participation-and-capacity-burn.md#next-epoch-rules)). The CLI skips the transaction when the capacity is already declared.
 
 Declared capacity is self-attested. No contract checks it against delivery. It buys no traffic: requesters choose holders by their own measurements. It sets the operator's vote weight, capped by the share cap ([ADR 036 § Formula](036-capacity-voting-weight.md#formula)). A higher declaration costs more burn and buys only more vote weight.
 
@@ -120,7 +120,7 @@ Query `OperatorRegistry.getParticipatingNodes(offset=0, limit=100)` to bootstrap
 
 An origin has no run, so the list does not hold it. At the same block, the node reads `getNodeByAddress` and `nodeIdBoundEpoch` for each seated origin and for its own operator, when the list does not hold them. Thus the origin-seat snapshot comes before the registry snapshot.
 
-This registry snapshot is the initial node view. The node projects participation per epoch from it: the participating set changes only at an epoch boundary, and the node reads it again at each boundary ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates)). The node keeps the view fresh by reading the snapshot again ([§ Chain state reads](#chain-state-reads)).
+This registry snapshot is the initial node view. The node projects participation per epoch from it: a run starts, and a lapse takes effect, only at an epoch boundary, and the node reads the set again at each boundary. A run that its operator ends within an epoch (`deregisterNode`, `migrate` or a `withdraw` that leaves the deposit short) leaves the view at the next periodic read ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates)). The node keeps the view fresh by reading the snapshot again ([§ Chain state reads](#chain-state-reads)).
 
 If the read fails, the node retries it as [Boot-time chain reads](#boot-time-chain-reads) describes. If the retries do not succeed, the node cannot start: without a node view it cannot take part in DHT lookups or send discovery opens.
 
@@ -244,7 +244,7 @@ The protocol is content-agnostic: it has no on-chain content gate and no protoco
 ### Positive
 
 - Operators have a single, ordered reference for joining the PoC testnet.
-- A node participates from the epoch after its deposit covers one epoch, so every peer sees the same participating set for a whole epoch.
+- A node participates from the epoch after its deposit covers one epoch, so every peer sees the same joins and lapses for a whole epoch. A run that its operator ends within an epoch leaves each peer's view at that peer's next periodic read.
 - All startup prerequisites (notice lists, registry) are explicitly ordered, eliminating a silent-failure class.
 - The acceptance criteria table (Phase 4) provides a machine-checkable health signal for readiness probes and operational monitoring.
 - Re-onboarding after deregistration is explicitly covered.

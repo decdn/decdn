@@ -598,7 +598,7 @@ fn onboard_resume_hint_names_the_latest_step() {
         declare: Some(declare_tx),
         fund: deposit::FundOutcome::default(),
         fund_first: false,
-        declare_attempted: true,
+        declare_attempted: false,
     });
     assert!(
         only_declare.contains(&format!("{declare_tx:#x}")),
@@ -617,7 +617,7 @@ fn onboard_resume_hint_names_the_latest_step() {
             since_after: None,
         },
         fund_first: false,
-        declare_attempted: true,
+        declare_attempted: false,
     });
     assert!(funded.contains(&format!("{fund_tx:#x}")), "{funded}");
     assert!(!funded.contains(&format!("{declare_tx:#x}")), "{funded}");
@@ -720,7 +720,7 @@ fn build_summary_partial_keeps_the_shape_and_the_landed_hashes() {
             since_after: None,
         },
         fund_first: false,
-        declare_attempted: true,
+        declare_attempted: false,
     };
     let v = build_summary(
         &pf_with(None, 0, 50_000, 100, 10),
@@ -950,4 +950,71 @@ mod earnings_key {
         attach_earnings(&mut summary, &Err("ledger corrupt".to_owned()));
         assert_eq!(summary["earnings"]["error"], "ledger corrupt");
     }
+}
+
+/// The top-up goes first only for a live run on a registry that is not
+/// paused.
+#[test]
+fn fund_first_only_for_a_live_run_without_a_pause() {
+    let mut plan = sample_plan().declare;
+    assert!(
+        !fund_first(&plan, false),
+        "no run: declare, then a fund that joins"
+    );
+    plan.run_floor = U256::from(100u64);
+    assert!(fund_first(&plan, false), "live run: fund, then the raise");
+    assert!(
+        !fund_first(&plan, true),
+        "paused: the raise fails before any TOKEN moves"
+    );
+}
+
+/// The calldata `execute_onboard` sends for `plan`, in order, against a
+/// transport where every read covers the top-up and every send mines.
+async fn onboard_sends(plan: &OnboardPlan) -> (Vec<Vec<u8>>, OnboardOutcome) {
+    use alloy::sol_types::SolValue;
+    use decdn_incentive::test_rpc::{ScriptedRpc, mined_receipt};
+
+    // `check_balance` reads the payer's balance, then `execute_fund` its
+    // allowance: both cover the amount, so no `approve` goes out.
+    let rpc = ScriptedRpc::mined(mined_receipt(plan.fund.registry, Vec::new()))
+        .answering_calls([U256::MAX.abi_encode().into(), U256::MAX.abi_encode().into()]);
+    let provider = rpc.clone().provider();
+    let registry = OperatorRegistry::new(plan.fund.registry, provider.clone());
+    let mut outcome = OnboardOutcome::default();
+    execute_onboard(&registry, provider, plan, &mut outcome)
+        .await
+        .unwrap();
+    let sent = rpc.sent_inputs().iter().map(|b| b.to_vec()).collect();
+    (sent, outcome)
+}
+
+/// `execute_onboard` sends in the plan's order: the declaration first with no
+/// live run or under a pause, the top-up first during a live run.
+#[tokio::test]
+async fn execute_onboard_sends_in_the_plans_order() {
+    use alloy::sol_types::SolCall;
+
+    let declare_first = sample_plan_with(0, 52_000, 0);
+    let declare = OperatorRegistry::declareMbpsCall {
+        mbps: declare_first.declare.new_mbps,
+    }
+    .abi_encode();
+    let fund = OperatorRegistry::fundCall {
+        operator: declare_first.fund.operator,
+        amount: declare_first.fund.amount,
+    }
+    .abi_encode();
+
+    let (sent, outcome) = onboard_sends(&declare_first).await;
+    assert_eq!(sent, vec![declare.clone(), fund.clone()]);
+    assert!(!outcome.fund_first);
+
+    let fund_first = OnboardPlan {
+        fund_first: true,
+        ..sample_plan_with(0, 52_000, 0)
+    };
+    let (sent, outcome) = onboard_sends(&fund_first).await;
+    assert_eq!(sent, vec![fund, declare]);
+    assert!(outcome.fund_first && outcome.declare_attempted);
 }
