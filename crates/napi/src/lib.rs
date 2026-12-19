@@ -194,14 +194,15 @@ pub struct Progress {
 #[napi]
 #[derive(Debug)]
 pub enum Notice {
-    /// A closed pool of the key was replaced. It may still hold USDC.
+    /// A pool of the key no longer takes deposits, and a new one replaces it.
+    /// The closed pool may still hold USDC.
     PoolReplaced {
         /// The closed pool.
         closed: String,
         /// The pool that replaces it.
         opened: String,
     },
-    /// The download goes on after a fault.
+    /// The download or reader goes on after a fault.
     Warning {
         /// What it was.
         message: String,
@@ -221,7 +222,7 @@ struct Listener {
     on_running_low: Option<OnRunningLow>,
 }
 
-/// `status` of a call posted to JavaScript as the listener's answer.
+/// The listener's answer for a call posted to JavaScript with `status`.
 fn posted(status: Status) -> std::result::Result<(), ListenerError> {
     match status {
         Status::Ok => Ok(()),

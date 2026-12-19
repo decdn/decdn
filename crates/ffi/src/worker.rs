@@ -40,7 +40,7 @@ use crate::halt::{GRACE, Halt};
 use crate::locks::{Guard, Locks};
 use crate::payment::Payer;
 use crate::state::{Observer, State};
-use crate::{FileFailure, FundingListener, GetError, ListenerError, RunningLow};
+use crate::{FileFailure, FundingListener, GetError, ListenerError, PoolReplaced, RunningLow};
 
 /// The bound on one read of the node registry. A download falls back to the
 /// nodes an earlier one found.
@@ -290,8 +290,9 @@ impl Worker {
         // A worker that dies still names them.
         let _ = job.state.deposits.set(escrows.clone());
         let (payment, listener) = (Arc::clone(&job.state.payment), job.listener.clone());
+        let mut warnings = Vec::new();
         let result = {
-            let fetch = self.fetch(&mut puller, job);
+            let fetch = self.fetch(&mut puller, job, &mut warnings);
             match (&payment.payer, listener) {
                 (Payer::Capability(slot), Some(listener)) => {
                     let told =
@@ -304,6 +305,11 @@ impl Worker {
                 _ => fetch.await,
             }
         };
+        // A bundle's report holds the shortfall among its warnings.
+        if warnings.is_empty() {
+            warnings.extend(puller.funding_shortfall());
+        }
+        tell_end(job.listener.clone(), puller.replacements(), warnings).await;
         puller.finish().await;
         if let Payer::Own(key) = &payment.payer {
             self.deposits.hold(key.address(), escrows.pending());
@@ -364,18 +370,22 @@ impl Worker {
         .relays(settings.relays.clone())
         .namespace(job.uri.namespace)
         .max_rate_per_mb(settings.max_rate_per_mb)
-        .observer(Arc::new(Observer {
-            state: Arc::clone(&job.state),
-            listener: job.listener.clone(),
-        }))
+        .observer(Arc::new(Observer::of(job)))
         .build()
         .await
     }
 
-    async fn fetch(&self, puller: &mut BundlePuller, job: &mut Job) -> Result<(), GetError> {
+    /// Fetch what `job` asks for. The warnings of a bundle's report go to
+    /// `warnings`.
+    async fn fetch(
+        &self,
+        puller: &mut BundlePuller,
+        job: &mut Job,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), GetError> {
         let (uri, state) = (&job.uri, &job.state);
         match &mut job.work {
-            Work::Files { out } => Self::fetch_files(puller, uri, out, state).await,
+            Work::Files { out } => Self::fetch_files(puller, uri, out, state, warnings).await,
             Work::Stream { reads, read_ahead } => {
                 let reads = reads.take().ok_or(GetError::Cancelled)?;
                 self.stream(puller, uri, (reads, *read_ahead), &state.cancel)
@@ -384,12 +394,14 @@ impl Worker {
         }
     }
 
-    /// Write the content of `uri` to `out`.
+    /// Write the content of `uri` to `out`. A bundle's report puts its warnings
+    /// in `warnings`.
     async fn fetch_files(
         puller: &mut BundlePuller,
         uri: &DecdnUri,
         out: &Path,
         state: &Arc<State>,
+        warnings: &mut Vec<String>,
     ) -> Result<(), GetError> {
         let cancel = &state.cancel;
         let entry = match &uri.target {
@@ -423,6 +435,7 @@ impl Worker {
             Some(Err(err)) => return Err(GetError::other(&err.into())),
         }
         let outcome = puller.pull(&manifest, out, false, cancel).await;
+        warnings.extend(outcome.report.warnings);
         let failures = outcome
             .report
             .failures
@@ -596,6 +609,33 @@ pub(crate) async fn tell_running_low(
         if events.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
+    }
+}
+
+/// Tell `listener` what the end of a download leaves the application to act
+/// on: each pool that its funding recovery `replaced`, in order, then each of
+/// its `warnings`. The download ends once the calls return, so the application
+/// hears of them before its wait for the download does.
+pub(crate) async fn tell_end(
+    listener: Option<Arc<dyn FundingListener>>,
+    replaced: Vec<decdn_client::PoolReplaced>,
+    warnings: Vec<String>,
+) {
+    let Some(listener) = listener else {
+        return;
+    };
+    for replaced in replaced {
+        let event = PoolReplaced::from(&replaced);
+        call_listener(Arc::clone(&listener), move |listener| {
+            listener.pool_replaced(event)
+        })
+        .await;
+    }
+    for message in warnings {
+        call_listener(Arc::clone(&listener), move |listener| {
+            listener.warning(message)
+        })
+        .await;
     }
 }
 

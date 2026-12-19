@@ -90,7 +90,7 @@ If it throws or rejects, the process emits a warning, and it does not hear of th
 
 ## Hear of a replaced pool
 
-With `"own"` funds, a download whose pool is closed opens a new pool for the key and pays out of that. The closed pool may still hold USDC to reclaim. The process emits a `DecdnWarning` with the code `POOL_REPLACED`, whose message names both pools. A fault that the download goes on after is a `DecdnWarning` too, with no code:
+With `"own"` funds, a download whose pool no longer takes deposits opens a new pool for the key and pays out of that. The old pool may still hold USDC to reclaim once its dispute window ends. As the download or reader ends, also when it fails or is cancelled, the process emits a `DecdnWarning` with the code `POOL_REPLACED` for each replaced pool. Its message names both pools. A fault that the download goes on after, such as a key too short of USDC to top its pool up, is a `DecdnWarning` too, with no code:
 
 ```ts
 process.on("warning", (warning) => {

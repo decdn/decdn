@@ -13,7 +13,7 @@ use tokio::sync::watch;
 
 use super::payment::{Payer, Payment};
 use super::state::Observer;
-use super::worker::{ended, refuse_foreign, tell_running_low};
+use super::worker::{Job, Work, ended, refuse_foreign, tell_end, tell_running_low};
 use super::*;
 
 const URI: &str = "decdn:1111111111111111111111111111111111111111111111111111111111111111";
@@ -774,64 +774,133 @@ impl<F: Fn() -> Result<(), ListenerError> + Send + Sync> FundingListener for Cou
     }
 }
 
-/// The observer of a download that pays with its own key and tells `listener`.
-fn observer(listener: Option<Arc<dyn FundingListener>>) -> Observer {
-    Observer {
-        state: Arc::new(state_of_key()),
+/// A job that reads `URI`, paid with the key's own funds, and tells `listener`.
+fn job(listener: Option<Arc<dyn FundingListener>>) -> Job {
+    Job {
+        uri: URI.parse().unwrap(),
+        work: Work::Stream {
+            reads: None,
+            read_ahead: None,
+        },
         listener,
+        state: Arc::new(state_of_key()),
     }
 }
 
-fn replaced_pool() -> decdn_client::PoolReplaced {
+/// The observer of [`job`].
+fn observer(listener: Option<Arc<dyn FundingListener>>) -> Observer {
+    Observer::of(&job(listener))
+}
+
+fn replacement(closed: u8, opened: u8) -> decdn_client::PoolReplaced {
     decdn_client::PoolReplaced {
-        closed: B256::repeat_byte(0xc1),
-        opened: B256::repeat_byte(0x0e),
+        closed: B256::repeat_byte(closed),
+        opened: B256::repeat_byte(opened),
     }
 }
 
-/// The application hears of a replaced pool once, with both ids, and of a
-/// fault the download goes on after.
+/// What [`Counter`] notes of `replacement(closed, opened)`.
+fn heard_replaced(closed: u8, opened: u8) -> String {
+    let id = |byte: u8| format!("0x{}", format!("{byte:02x}").repeat(32));
+    format!("replaced {} by {}", id(closed), id(opened))
+}
+
+/// The observer a download builds tells the download's own listener.
+#[test]
+fn a_job_observer_tells_the_jobs_listener() {
+    let listener: Arc<dyn FundingListener> = Arc::new(Counter::new(|| Ok(())));
+    let job = job(Some(Arc::clone(&listener)));
+    let observer = Observer::of(&job);
+    assert!(Arc::ptr_eq(&observer.state, &job.state));
+    assert!(Arc::ptr_eq(observer.listener.as_ref().unwrap(), &listener));
+}
+
+/// The application hears of each replaced pool as the download ends, in order
+/// and with both ids, then of each warning, before the download ends.
 #[tokio::test]
-async fn a_replaced_pool_and_a_fault_reach_the_listener() {
+async fn the_end_of_a_download_tells_each_replacement_then_each_warning() {
     let listener = Arc::new(Counter::new(|| Ok(())));
-    let observer = observer(Some(listener.clone()));
-    observer.pool_replaced(&replaced_pool());
-    observer.warning("the manifest cache cannot be written");
-    let mut heard = listener.heard(2).await;
-    heard.sort();
-    let (closed, opened) = (
-        format!("0x{}", "c1".repeat(32)),
-        format!("0x{}", "0e".repeat(32)),
-    );
+    tell_end(
+        Some(listener.clone()),
+        vec![replacement(0xc1, 0x0e), replacement(0x0e, 0x0f)],
+        vec!["the key holds too little USDC".to_owned()],
+    )
+    .await;
     assert_eq!(
-        heard,
+        *listener.heard.lock().unwrap(),
         [
-            format!("replaced {closed} by {opened}"),
-            "warning the manifest cache cannot be written".to_owned(),
+            heard_replaced(0xc1, 0x0e),
+            heard_replaced(0x0e, 0x0f),
+            "warning the key holds too little USDC".to_owned(),
         ]
     );
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(listener.calls.load(Ordering::SeqCst), 2, "each once");
+    tell_end(None, vec![replacement(1, 2)], vec!["unheard".to_owned()]).await;
 }
 
-/// A listener that fails or panics holds nothing up: the observer returns at
-/// once, and the next call reaches it too.
+/// A listener that fails or panics hears of every replacement all the same.
 #[tokio::test]
-async fn a_listener_that_fails_or_panics_is_ignored() {
-    let failing = Arc::new(Counter::new(|| {
-        Err(ListenerError::Failed {
-            reason: "no backend".to_owned(),
-        })
-    }));
-    let observer_failing = observer(Some(failing.clone()));
-    observer_failing.pool_replaced(&replaced_pool());
-    observer_failing.warning("one");
-    assert_eq!(failing.heard(2).await.len(), 2);
+async fn a_listener_that_fails_or_panics_hears_every_replacement() {
+    for panics in [false, true] {
+        let listener = Arc::new(Counter::new(move || {
+            assert!(!panics, "the application's bug");
+            Err(ListenerError::Failed {
+                reason: "no backend".to_owned(),
+            })
+        }));
+        tell_end(
+            Some(listener.clone()),
+            vec![replacement(1, 2), replacement(2, 3)],
+            vec!["one".to_owned()],
+        )
+        .await;
+        assert_eq!(listener.calls.load(Ordering::SeqCst), 3);
+    }
+}
 
+/// A fault the download goes on after reaches the listener at once. A
+/// replacement waits for the download's end, which tells it from the puller's
+/// full list.
+#[tokio::test]
+async fn the_observer_tells_a_fault_and_leaves_a_replacement_to_the_end() {
+    let listener = Arc::new(Counter::new(|| Ok(())));
+    let observer = observer(Some(listener.clone()));
+    observer.pool_replaced(&replacement(0xc1, 0x0e));
+    observer.warning("the manifest cache cannot be written");
+    assert_eq!(
+        listener.heard(1).await,
+        ["warning the manifest cache cannot be written"]
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(listener.calls.load(Ordering::SeqCst), 1, "only the fault");
+}
+
+/// A listener that blocks holds the download up nowhere: the observer returns
+/// while the listener still waits.
+#[tokio::test]
+async fn a_listener_that_blocks_holds_nothing_up() {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    let listener = Arc::new(Counter::new(move || {
+        let _ = released.lock().unwrap().recv();
+        Ok(())
+    }));
+    let observer = observer(Some(listener.clone()));
+    observer.warning("one");
+    observer.warning("two");
+    // Both calls started, and neither returned.
+    assert_eq!(listener.heard(2).await.len(), 2);
+    observer.run_started(Some(5));
+    assert_eq!(observer.state.progress().total, Some(5));
+    drop(release);
+}
+
+/// A listener that fails or panics on a fault is ignored, and hears the next.
+#[tokio::test]
+async fn a_listener_that_fails_or_panics_on_a_fault_is_ignored() {
     let panicking = Arc::new(Counter::new(|| panic!("the application's bug")));
-    let observer_panicking = observer(Some(panicking.clone()));
-    observer_panicking.pool_replaced(&replaced_pool());
-    observer_panicking.warning("two");
+    let observer = observer(Some(panicking.clone()));
+    observer.warning("one");
+    observer.warning("two");
     assert_eq!(panicking.heard(2).await.len(), 2);
 }
 
@@ -839,7 +908,7 @@ async fn a_listener_that_fails_or_panics_is_ignored() {
 #[tokio::test]
 async fn an_observer_without_a_listener_only_logs() {
     let observer = observer(None);
-    observer.pool_replaced(&replaced_pool());
+    observer.pool_replaced(&replacement(1, 2));
     observer.warning("three");
     observer.run_started(Some(5));
     assert_eq!(observer.state.progress().total, Some(5));
@@ -850,7 +919,6 @@ async fn an_observer_without_a_listener_only_logs() {
 fn an_observer_outside_a_runtime_does_not_panic() {
     let listener = Arc::new(Counter::new(|| Ok(())));
     let observer = observer(Some(listener.clone()));
-    observer.pool_replaced(&replaced_pool());
     observer.warning("four");
     assert_eq!(listener.calls.load(Ordering::SeqCst), 0);
 }

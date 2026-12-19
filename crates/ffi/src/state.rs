@@ -10,8 +10,8 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::payment::Payment;
-use crate::worker::call_listener;
-use crate::{FundingListener, GetError, ListenerError, PoolReplaced as Replaced, Progress};
+use crate::worker::{Job, call_listener};
+use crate::{FundingListener, GetError, ListenerError, Progress};
 
 /// A download's shared state.
 #[derive(Debug)]
@@ -162,14 +162,24 @@ impl State {
     }
 }
 
-/// Reports a bundle's progress to its download, and what the application may
-/// act on to its listener.
+/// Reports a bundle's progress to its download, and a fault the download goes
+/// on after to its listener. The download tells the listener of a replaced
+/// pool as it ends, from the puller's list of them: a replacement can end a
+/// pass that runs nothing again, and the observer hears of none of those.
 pub(crate) struct Observer {
     pub(crate) state: Arc<State>,
     pub(crate) listener: Option<Arc<dyn FundingListener>>,
 }
 
 impl Observer {
+    /// The observer of `job`, which tells its listener.
+    pub(crate) fn of(job: &Job) -> Self {
+        Self {
+            state: Arc::clone(&job.state),
+            listener: job.listener.clone(),
+        }
+    }
+
     /// Run `call` with the listener, if there is one, on a thread of its own:
     /// the pull calls the observer from the task that awaits it.
     fn tell(
@@ -199,11 +209,6 @@ impl BundleObserver for Observer {
             opened = %replaced.opened,
             "a closed payment pool was replaced; it may hold a balance to reclaim"
         );
-        let event = Replaced {
-            closed: replaced.closed.to_string(),
-            opened: replaced.opened.to_string(),
-        };
-        self.tell(move |listener| listener.pool_replaced(event));
     }
 
     fn run_started(&self, total: Option<u64>) {

@@ -100,12 +100,12 @@ An exception in `running_low` is ignored, and the listener does not hear of that
 
 ## Hear of a replaced pool
 
-With `Funds.OWN()`, a download whose pool is closed opens a new pool for the key and pays out of that. The closed pool may still hold USDC to reclaim. The same listener hears of it with both pool ids, and of a fault that the download goes on after:
+With `Funds.OWN()`, a download whose pool no longer takes deposits opens a new pool for the key and pays out of that. The old pool may still hold USDC to reclaim once its dispute window ends. The same listener hears of each replaced pool with both pool ids as the download ends, also when it fails or is cancelled. It also hears of a fault that the download goes on after, such as a key too short of USDC to top its pool up:
 
 ```python
 class Notices(decdn.FundingListener):
     def pool_replaced(self, event: decdn.PoolReplaced) -> None:
-        print(f"pool {event.closed} is closed and may hold USDC; {event.opened} replaces it")
+        print(f"pool {event.closed} may hold USDC to reclaim; {event.opened} replaces it")
 
     def warning(self, message: str) -> None:
         print(f"the download goes on after a fault: {message}")
@@ -115,7 +115,7 @@ def download_own(client: decdn.Client, uri: str, out: str, key: bytes) -> decdn.
     return client.get(uri, out, key, decdn.Funds.OWN(), Notices())
 ```
 
-Each method of `FundingListener` is optional: a subclass hears only what it defines. Each call runs on a thread of its own, and an exception in it is ignored.
+Each method of `FundingListener` is optional: a subclass hears only what it defines. A method it leaves out raises `NotImplementedError`, which is logged and ignored. Each call runs on a thread of its own, and an exception in it is ignored. A download ends once its listener has heard of each replaced pool. Without a listener, the application does not learn of a replaced pool.
 
 ## Stream a file
 

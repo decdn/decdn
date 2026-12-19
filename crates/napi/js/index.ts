@@ -13,6 +13,7 @@
 import { inspect, types } from "node:util";
 
 import { load } from "./load.js";
+import { notices } from "./notices.js";
 import type * as addon from "./native.js";
 
 const native = load();
@@ -277,28 +278,6 @@ function warn(what: string, error?: DecdnError): void {
   });
 }
 
-/**
- * Warns the process of what the download or reader of `uri` tells. A closed
- * pool of the key that is replaced has the code `POOL_REPLACED`: the closed
- * pool may still hold USDC to reclaim.
- */
-function notices(uri: string): (notice: addon.Notice) => void {
-  return (notice) => {
-    if (notice.type === "PoolReplaced") {
-      process.emitWarning(
-        `the download of ${uri} pays out of pool ${notice.opened}, as pool ${notice.closed} of its key is closed`,
-        {
-          type: "DecdnWarning",
-          code: "POOL_REPLACED",
-          detail: `pool ${notice.closed} may still hold USDC to reclaim`,
-        },
-      );
-    } else {
-      warn(`the download of ${uri} goes on after a fault: ${notice.message}`);
-    }
-  };
-}
-
 /** `heard` for the addon, which has nowhere to send an error. */
 function listener(
   heard: PayOptions["onRunningLow"],
@@ -392,7 +371,7 @@ export class Client {
           typed("out", out, "string"),
           bytes(key),
           payer(funds),
-          notices(uri),
+          notices(`the download of ${uri}`),
           listener(onRunningLow),
         ),
       ),
@@ -420,7 +399,7 @@ export class Client {
           typed("uri", uri, "string"),
           bytes(key),
           payer(funds),
-          notices(uri),
+          notices(`the reader of ${uri}`),
           listener(onRunningLow),
           readAhead === undefined
             ? undefined
