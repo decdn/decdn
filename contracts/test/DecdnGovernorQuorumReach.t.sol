@@ -9,6 +9,7 @@ import { DecdnGovernor } from "../src/DecdnGovernor.sol";
 import { IOperatorRegistry } from "../src/interfaces/IOperatorRegistry.sol";
 
 import { MockOperatorRegistry } from "./mocks/MockOperatorRegistry.sol";
+import { ProposalDescription } from "./utils/ProposalDescription.sol";
 
 /// @notice #3115: a `voteCapBps` cut lowers every capped vote but not the
 ///         quorum. At the 1% floor, ten equal operators voting for together
@@ -53,7 +54,9 @@ contract DecdnGovernorQuorumReachTest is Test {
         bytes[] memory calldatas = new bytes[](1);
         calldatas[0] = abi.encodeCall(DecdnGovernor.setVoteCapBps, (100));
         vm.prank(ops[0]);
-        id = gov.propose(targets, values, calldatas, "cut the vote cap to its floor");
+        id = gov.propose(
+            targets, values, calldatas, ProposalDescription.withProposer("cut the vote cap to its floor", ops[0])
+        );
         vm.warp(gov.proposalSnapshot(id) + 1);
         for (uint256 i = 0; i < ops.length; ++i) {
             vm.prank(ops[i]);

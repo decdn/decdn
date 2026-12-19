@@ -10,6 +10,7 @@ import { DecdnGovernor } from "../src/DecdnGovernor.sol";
 import { IOperatorRegistry } from "../src/interfaces/IOperatorRegistry.sol";
 
 import { MockOperatorRegistry } from "./mocks/MockOperatorRegistry.sol";
+import { ProposalDescription } from "./utils/ProposalDescription.sol";
 
 /// @notice A governed target the Timelock calls: one sensitive setter and one
 ///         ordinary parameter.
@@ -132,7 +133,9 @@ contract DecdnGovernorSensitiveTest is Test {
 
     function _desc() internal returns (string memory) {
         _propCounter++;
-        return string(abi.encodePacked("sensitive test proposal #", vm.toString(_propCounter)));
+        return ProposalDescription.withProposer(
+            string(abi.encodePacked("sensitive test proposal #", vm.toString(_propCounter))), proposer
+        );
     }
 
     struct Proposal {
@@ -320,6 +323,59 @@ contract DecdnGovernorSensitiveTest is Test {
         emit DecdnGovernor.SensitiveProposal(id);
         vm.prank(proposer);
         gov.propose(targets, values, calldatas, desc);
+    }
+
+    // =================================================================
+    // Proposer suffix: the proposal id binds its proposer
+    // =================================================================
+
+    function _proposeRaw(address from, string memory desc) internal returns (uint256) {
+        (address[] memory targets, uint256[] memory values, bytes[] memory calldatas) =
+            _args(address(target), abi.encodeCall(SensitiveTarget.setParam, (7)));
+        vm.prank(from);
+        return gov.propose(targets, values, calldatas, desc);
+    }
+
+    function test_propose_revertsWithoutSuffix() public {
+        vm.expectRevert(DecdnGovernor.ProposerSuffixMissing.selector);
+        _proposeRaw(proposer, "a description long enough to hold a suffix but without one");
+    }
+
+    function test_propose_revertsOnShortDescription() public {
+        vm.expectRevert(DecdnGovernor.ProposerSuffixMissing.selector);
+        _proposeRaw(proposer, "short");
+        vm.expectRevert(DecdnGovernor.ProposerSuffixMissing.selector);
+        _proposeRaw(proposer, "");
+    }
+
+    function test_propose_revertsOnMalformedAddress() public {
+        vm.expectRevert(DecdnGovernor.ProposerSuffixMissing.selector);
+        _proposeRaw(proposer, "text#proposer=0xZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ");
+    }
+
+    function test_propose_revertsOnSuffixOfAnotherAddress() public {
+        vm.expectRevert(abi.encodeWithSelector(IGovernor.GovernorRestrictedProposer.selector, proposer));
+        _proposeRaw(proposer, ProposalDescription.withProposer("text", other));
+    }
+
+    /// @notice Operator B copies operator A's call and description. B's
+    ///         `propose` reverts, A's proposal opens, and B cannot cancel it.
+    function test_propose_copyCannotTakeOverAndCancel() public {
+        address b = _voter(THRESHOLD / BITS_PER_MBIT);
+        string memory desc = ProposalDescription.withProposer("raise the param", proposer);
+
+        vm.expectRevert(abi.encodeWithSelector(IGovernor.GovernorRestrictedProposer.selector, b));
+        _proposeRaw(b, desc);
+
+        uint256 id = _proposeRaw(proposer, desc);
+        assertEq(gov.proposalProposer(id), proposer);
+
+        (address[] memory targets, uint256[] memory values, bytes[] memory calldatas) =
+            _args(address(target), abi.encodeCall(SensitiveTarget.setParam, (7)));
+        vm.expectRevert(abi.encodeWithSelector(IGovernor.GovernorUnableToCancel.selector, id, b));
+        vm.prank(b);
+        gov.cancel(targets, values, calldatas, keccak256(bytes(desc)));
+        assertEq(uint256(gov.state(id)), uint256(IGovernor.ProposalState.Pending));
     }
 
     // =================================================================

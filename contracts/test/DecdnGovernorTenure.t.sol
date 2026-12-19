@@ -9,6 +9,7 @@ import { OperatorRegistry } from "../src/OperatorRegistry.sol";
 
 import { TestableDecdnGovernor } from "./DecdnGovernor.t.sol";
 import { OperatorRegistryFixture } from "./OperatorRegistry.t.sol";
+import { ProposalDescription } from "./utils/ProposalDescription.sol";
 
 /// @title DecdnGovernor tenure over the real registry
 /// @notice Capacity ramps over the time the operator paid for it, so capacity
@@ -84,7 +85,9 @@ contract DecdnGovernorTenureTest is OperatorRegistryFixture {
         bytes[] memory calldatas = new bytes[](1);
         calldatas[0] = abi.encodeWithSignature("setFeeRecipient(address)", attackers[0]);
         vm.prank(attackers[0]);
-        uint256 id = gov.propose(targets, new uint256[](1), calldatas, "take the fees");
+        uint256 id = gov.propose(
+            targets, new uint256[](1), calldatas, ProposalDescription.withProposer("take the fees", attackers[0])
+        );
         assertTrue(gov.isSensitive(id));
         uint256 snapshot = gov.proposalSnapshot(id);
         assertEq(

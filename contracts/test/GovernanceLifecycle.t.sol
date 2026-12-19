@@ -19,6 +19,7 @@ import { ManualVettingPolicy } from "../src/ManualVettingPolicy.sol";
 
 import { IMessageTransmitterV2 } from "../src/interfaces/ICctpV2.sol";
 import { LoopbackCctp } from "../testnet/LoopbackCctp.sol";
+import { ProposalDescription } from "./utils/ProposalDescription.sol";
 
 contract LifecycleUSDC is ERC20 {
     constructor() ERC20("USDC", "USDC") {
@@ -264,7 +265,9 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         calldatas = new bytes[](1);
         calldatas[0] = data;
         _propCounter++;
-        desc = string(abi.encodePacked("lifecycle proposal #", vm.toString(_propCounter)));
+        desc = ProposalDescription.withProposer(
+            string(abi.encodePacked("lifecycle proposal #", vm.toString(_propCounter))), proposer
+        );
     }
 
     // -----------------------------------------------------------------
@@ -550,7 +553,7 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
             targets[2 * i + 1] = targetList[i];
             calldatas[2 * i + 1] = abi.encodeCall(IAccessControl.grantRole, (FOUNDATION_ROLE, successor));
         }
-        string memory desc = "replace the foundation";
+        string memory desc = ProposalDescription.withProposer("replace the foundation", proposer);
 
         vm.prank(proposer);
         uint256 id = gov.propose(targets, values, calldatas, desc);

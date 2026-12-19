@@ -11,6 +11,7 @@ import { DecdnGovernor } from "../src/DecdnGovernor.sol";
 import { IOperatorRegistry } from "../src/interfaces/IOperatorRegistry.sol";
 
 import { MockOperatorRegistry } from "./mocks/MockOperatorRegistry.sol";
+import { ProposalDescription } from "./utils/ProposalDescription.sol";
 
 /// @notice Minimal EIP-1271 smart-contract wallet: approves a signature iff it
 ///         is a valid ECDSA signature from `owner`. Used to prove
@@ -115,7 +116,9 @@ contract DecdnGovernorDelegationTest is Test {
         bytes[] memory calldatas = new bytes[](1);
         calldatas[0] = "";
         _propCounter++;
-        string memory desc = string(abi.encodePacked("delegation test proposal #", vm.toString(_propCounter)));
+        string memory desc = ProposalDescription.withProposer(
+            string(abi.encodePacked("delegation test proposal #", vm.toString(_propCounter))), proposer
+        );
 
         vm.prank(proposer);
         proposalId = gov.propose(targets, values, calldatas, desc);
