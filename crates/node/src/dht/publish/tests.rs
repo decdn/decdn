@@ -1588,3 +1588,189 @@ async fn an_oversized_blobs_record_coverage_is_cut_for_the_wire() -> anyhow::Res
     assert_eq!(decoded, coverage, "the record's coverage decodes");
     Ok(())
 }
+
+/// A participating set that holds every id but this node's own, until
+/// [`Joinable::join`].
+#[derive(Debug)]
+struct Joinable {
+    own: NodeId,
+    joined: std::sync::atomic::AtomicBool,
+}
+
+impl ParticipatingSet for Joinable {
+    fn is_active(&self, node_id: &NodeId) -> bool {
+        *node_id != self.own || self.joined.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    // The drain path reads only `is_active`.
+    fn active_nodes(&self) -> Vec<NodeId> {
+        Vec::new()
+    }
+}
+
+/// A loopback endpoint with no relay and no discovery.
+async fn loopback_endpoint(
+    secret: iroh::SecretKey,
+    alpns: Vec<Vec<u8>>,
+) -> anyhow::Result<(iroh::Endpoint, std::net::SocketAddr)> {
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+    let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(secret)
+        .alpns(alpns)
+        .relay_mode(iroh::RelayMode::Disabled)
+        .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+        .map_err(|e| anyhow::anyhow!("bind_addr: {e}"))?
+        .bind()
+        .await
+        .map_err(|e| anyhow::anyhow!("bind: {e}"))?;
+    let addr = ep
+        .bound_sockets()
+        .into_iter()
+        .find(SocketAddr::is_ipv4)
+        .ok_or_else(|| anyhow::anyhow!("no IPv4 bound socket"))?;
+    Ok((ep, addr))
+}
+
+/// A bare `cdn/dht/v1` endpoint that counts the connections it accepts.
+async fn counting_peer() -> anyhow::Result<(
+    iroh::Endpoint,
+    std::net::SocketAddr,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+)> {
+    let (ep, addr) = loopback_endpoint(
+        iroh::SecretKey::generate(),
+        vec![decdn_protocol::ALPN_DHT.to_vec()],
+    )
+    .await?;
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let task = {
+        let (ep, accepted) = (ep.clone(), Arc::clone(&accepted));
+        tokio::spawn(async move {
+            while let Some(incoming) = ep.accept().await {
+                if let Ok(connecting) = incoming.accept()
+                    && connecting.await.is_ok()
+                {
+                    accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        })
+    };
+    Ok((ep, addr, accepted, task))
+}
+
+/// #3212: a drain cycle of a node that does not participate sends no batch
+/// and still reschedules each held hash. After the node joins, the next due
+/// cycle sends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drain_cycle_of_a_non_participant_sends_no_batch() -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+
+    // The routing peer counts the connections it accepts: any batch to it
+    // opens one.
+    let (peer_ep, peer_addr, accepted, accept_task) = counting_peer().await?;
+    let await_accepted = |want: usize| {
+        let accepted = Arc::clone(&accepted);
+        async move {
+            for _ in 0..200 {
+                if accepted.load(Ordering::SeqCst) >= want {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        }
+    };
+
+    let secret = iroh::SecretKey::generate();
+    let self_id = secret.public();
+    let own = NodeId::from_bytes(*self_id.as_bytes());
+    let (ep, _) = loopback_endpoint(secret, vec![]).await?;
+    // Loopback has no discovery: one direct dial teaches the endpoint the
+    // peer's path, so a dial by id alone resolves.
+    let _path = ep
+        .connect(
+            EndpointAddr::new(peer_ep.id()).with_ip_addr(peer_addr),
+            decdn_protocol::ALPN_DHT,
+        )
+        .await?;
+    assert!(await_accepted(1).await);
+
+    let mut table = RoutingTable::new(own);
+    table.insert(NodeId::from_bytes(*peer_ep.id().as_bytes()));
+    let routing = Arc::new(Mutex::new(table));
+    let cache_dir = tempfile::tempdir()?;
+    let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
+    let blob = cache.insert_blob(b"tick-batch".to_vec()).await?;
+    let hash = ContentHash::from_bytes(*blob.as_bytes());
+    let attestations = crate::dht::attestation::test_support::self_signing();
+    assert!(attestations.keep(
+        *hash.as_bytes(),
+        crate::dht::attestation::test_support::attest(*hash.as_bytes())
+    ));
+    let set = Arc::new(Joinable {
+        own,
+        joined: std::sync::atomic::AtomicBool::new(false),
+    });
+    let scheduler = Arc::new(RepublishScheduler::new());
+    scheduler.schedule_with_offset(hash, 0);
+    // The cache's own sender stays open: the test sends no insert event.
+    let (_inserts_tx, inserts_rx) = broadcast::channel::<iroh_blobs::Hash>(1);
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(run_republish(
+        Connections::with_options(ep.clone(), decdn_protocol::ALPN_DHT, None, None),
+        self_id,
+        Arc::clone(&routing),
+        Arc::clone(&set) as Arc<dyn ParticipatingSet>,
+        Arc::clone(&scheduler),
+        cache,
+        attestations,
+        true,
+        Arc::new(crate::metrics::Metrics::new()),
+        inserts_rx,
+        stop.clone(),
+    ));
+
+    // The due hash drains on the first tick and goes back to a steady-state
+    // due time: a drained hash is no longer due now.
+    let rescheduled = async {
+        for _ in 0..200 {
+            if scheduler.len() == 1 && plan_now_is_empty(&scheduler) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    };
+    assert!(rescheduled.await, "the cycle reschedules the held hash");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "a non-participant sends no batch"
+    );
+
+    set.joined.store(true, std::sync::atomic::Ordering::SeqCst);
+    scheduler.schedule_with_offset(hash, 0);
+    assert!(
+        await_accepted(2).await,
+        "after the join, the next due cycle sends its batch"
+    );
+
+    stop.cancel();
+    let _ = task.await;
+    accept_task.abort();
+    ep.close().await;
+    peer_ep.close().await;
+    Ok(())
+}
+
+/// Whether no hash in `s` is due now.
+fn plan_now_is_empty(s: &RepublishScheduler) -> bool {
+    let now = now_us();
+    s.scheduled
+        .lock()
+        .unwrap()
+        .values()
+        .all(|&due_us| due_us > now)
+}

@@ -22,6 +22,12 @@
 //! This is a "best-effort hygiene" task: a refresh that fails (peer
 //! unreachable, timeout) is silently ignored — the next tick will try
 //! the next bucket. Failure has no operator-actionable signal.
+//!
+//! A node that does not participate sends no refresh: no peer adds it to
+//! its routing table, so a refresh cannot make other nodes learn it, and it
+//! costs the peers work. The node's own table then learns no participant
+//! that joins later (see [`mod@super::bootstrap`]). Its ticks still stamp the
+//! refresh clock and publish `decdn_dht_routing_table_size`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -58,6 +64,8 @@ pub const BUCKET_REFRESH_TICK: Duration = Duration::from_hours(1);
 /// starts at 0 ("never refreshed") and is updated every tick regardless
 /// of whether any bucket was populated, so it tracks "the refresh task is
 /// alive and ran at T" rather than "a bucket received fresh entries".
+/// A node that does not participate stamps it too, though it sends no
+/// refresh.
 ///
 /// Each pass also counts its failed bucket refreshes into
 /// `decdn_dht_bucket_refresh_failures_total` and publishes the table's size
@@ -65,6 +73,9 @@ pub const BUCKET_REFRESH_TICK: Duration = Duration::from_hours(1);
 ///
 /// A response names whatever ids its sender likes, so only the ones
 /// `participating_set` holds as participating enter the table.
+///
+/// A pass sends nothing while this node does not participate, and counts
+/// no failure. The first pass after a join refreshes every non-empty bucket.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_bucket_refresh(
     conns: Connections,
@@ -89,9 +100,12 @@ pub async fn run_bucket_refresh(
                 return;
             }
             _ = ticker.tick() => {
-                let failures =
+                let failures = if participating_set.is_active(&self_node_id) {
                     refresh_all_non_empty_buckets(&conns, self_node_id, &routing, &participating_set)
-                        .await;
+                        .await
+                } else {
+                    0
+                };
                 for _ in 0..failures {
                     metrics.dht_bucket_refresh_failure();
                 }

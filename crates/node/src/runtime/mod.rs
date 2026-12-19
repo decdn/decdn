@@ -875,6 +875,10 @@ struct ChainHandlers<P: Provider + Clone + 'static> {
     attestations: Arc<crate::attestations::Attestations>,
     dht_handler: Arc<DhtHandler>,
     dht_routing: Arc<std::sync::Mutex<crate::dht::RoutingTable>>,
+    /// The DHT bootstrap outcome. The join-lookup task starts from it: from
+    /// whether the self-lookup ran, which it does only while this node
+    /// participates, and whether it reached a peer.
+    dht_bootstrap: crate::dht::bootstrap::BootstrapOutcome,
     /// The `OperatorRegistry`'s `operator address → regionHint` projection
     /// (ADR 001 § Node Region Metadata), threaded to the node-origin pull path for candidate regions.
     registry_regions: Arc<std::sync::RwLock<std::collections::HashMap<Address, String>>>,
@@ -1493,8 +1497,8 @@ async fn build_chain_and_handlers(
 
     // Bootstrap (ADR 022 §Bootstrap): seed the routing table from the
     // participating set + parallel `FindNode(self.node_id)` against a
-    // fan-out of seeds. Best-effort — failures here log but don't
-    // abort startup.
+    // fan-out of seeds, the latter only while this node participates.
+    // Best-effort — failures here log but don't abort startup.
     let bootstrap_outcome = crate::dht::bootstrap::bootstrap(
         &infra.dht_conns,
         infra.secret_key.public(),
@@ -1505,11 +1509,29 @@ async fn build_chain_and_handlers(
     tracing::info!(
         seeds = bootstrap_outcome.seeds_seen,
         inserted = bootstrap_outcome.seeds_inserted,
+        self_lookup = bootstrap_outcome.self_lookup_ran,
         find_node_ok = bootstrap_outcome.find_node_ok,
         find_node_err = bootstrap_outcome.find_node_err,
         closer_added = bootstrap_outcome.closer_peers_inserted,
         "dht bootstrap complete"
     );
+    if bootstrap_outcome.invalid_entries > 0 {
+        tracing::warn!(
+            invalid_entries = bootstrap_outcome.invalid_entries,
+            "dht bootstrap: participating set holds entries that are not valid Ed25519 \
+             public keys; the self-lookup skips them"
+        );
+    }
+    if !bootstrap_outcome.self_lookup_ran {
+        // Expected for an origin with no deposit (ADR 042 § Origins); a
+        // surprise otherwise, for example when the registered NodeId is not
+        // this node's key.
+        tracing::warn!(
+            node_id = %infra.secret_key.public(),
+            "dht: this node's NodeId does not participate; it sends no Store, self-lookup or \
+             bucket refresh until it does"
+        );
+    }
     infra.node_metrics.dht_bootstrap_find_node_failures(
         u64::try_from(bootstrap_outcome.find_node_err).unwrap_or(u64::MAX),
     );
@@ -1535,6 +1557,7 @@ async fn build_chain_and_handlers(
         attestations,
         dht_handler,
         dht_routing,
+        dht_bootstrap: bootstrap_outcome,
         registry_regions,
         client_handler,
         shed_controller,
@@ -1867,6 +1890,19 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         cfg.cache.relay_foreign_namespaces,
         Arc::clone(&infra.node_metrics),
         cache_inserts_rx,
+        republish_stop.clone(),
+    ));
+
+    // A node that does not participate skips the bootstrap self-lookup
+    // (ADR 022 §Bootstrap). This task runs it when the node joins, and
+    // again while no self-lookup has reached a peer.
+    tasks.spawn(crate::dht::bootstrap::run_join_lookup(
+        infra.dht_conns.clone(),
+        infra.secret_key.public(),
+        Arc::clone(&ch.dht_routing),
+        Arc::clone(&ch.participating_set),
+        crate::dht::bootstrap::JOIN_POLL_INTERVAL,
+        ch.dht_bootstrap,
         republish_stop.clone(),
     ));
 
