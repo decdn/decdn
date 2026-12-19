@@ -803,7 +803,14 @@ async fn intake(
     capability: &decdn_protocol::client::WireCapability,
 ) {
     if let Some(lane) = handler
-        .verify_capability(deployment, pool_id, signer, pool_owner, capability)
+        .verify_capability(
+            deployment,
+            pool_id,
+            signer,
+            pool_owner,
+            capability,
+            crate::pool_view::ReadPriority::Other,
+        )
         .await
     {
         handler.register_grant(deployment, lane).await;
@@ -820,7 +827,11 @@ struct FixedPoolView {
 
 #[async_trait::async_trait]
 impl crate::pool_view::PoolView for FixedPoolView {
-    async fn status(&self, _pool_id: B256) -> Option<crate::pool_view::PoolStatus> {
+    async fn status(
+        &self,
+        _pool_id: B256,
+        _priority: crate::pool_view::ReadPriority,
+    ) -> Option<crate::pool_view::PoolStatus> {
         Some(crate::pool_view::PoolStatus {
             owner: self.owner,
             remaining: U256::MAX,
@@ -1079,11 +1090,22 @@ struct IssuerPoolView {
 
 #[async_trait::async_trait]
 impl crate::pool_view::PoolView for IssuerPoolView {
-    async fn status(&self, pool_id: B256) -> Option<crate::pool_view::PoolStatus> {
-        FixedPoolView { owner: self.owner }.status(pool_id).await
+    async fn status(
+        &self,
+        pool_id: B256,
+        _priority: crate::pool_view::ReadPriority,
+    ) -> Option<crate::pool_view::PoolStatus> {
+        FixedPoolView { owner: self.owner }
+            .status(pool_id, crate::pool_view::ReadPriority::Other)
+            .await
     }
 
-    async fn issuer_valid_until(&self, _pool_id: B256, issuer: Address) -> Option<u64> {
+    async fn issuer_valid_until(
+        &self,
+        _pool_id: B256,
+        issuer: Address,
+        _priority: crate::pool_view::ReadPriority,
+    ) -> Option<u64> {
         if issuer == self.issuer {
             self.valid_until
         } else {
@@ -1133,7 +1155,14 @@ async fn intake_accepts_a_live_issuer_capability() {
         });
         let (handler, _dir) = handler_with_pool_view(&metrics, view).await;
         let lane = handler
-            .verify_capability(TEST_DEPLOYMENT, pool_id, signer, owner, &wire)
+            .verify_capability(
+                TEST_DEPLOYMENT,
+                pool_id,
+                signer,
+                owner,
+                &wire,
+                crate::pool_view::ReadPriority::Other,
+            )
             .await;
         assert_eq!(
             lane.is_some(),
@@ -1263,14 +1292,21 @@ struct SignerReadCountingView {
 
 #[async_trait::async_trait]
 impl crate::pool_view::PoolView for SignerReadCountingView {
-    async fn status(&self, pool_id: B256) -> Option<crate::pool_view::PoolStatus> {
-        FixedPoolView { owner: self.owner }.status(pool_id).await
+    async fn status(
+        &self,
+        pool_id: B256,
+        _priority: crate::pool_view::ReadPriority,
+    ) -> Option<crate::pool_view::PoolStatus> {
+        FixedPoolView { owner: self.owner }
+            .status(pool_id, crate::pool_view::ReadPriority::Other)
+            .await
     }
 
     async fn signer_authorization(
         &self,
         _pool_id: B256,
         _signer: Address,
+        _priority: crate::pool_view::ReadPriority,
     ) -> Option<decdn_incentive::payment_pool::SignerAuthorization> {
         self.signer_reads.fetch_add(1, Ordering::SeqCst);
         Some(decdn_incentive::payment_pool::SignerAuthorization::Unregistered)
@@ -1347,6 +1383,188 @@ async fn only_a_proven_requester_reads_its_signer() {
     );
 }
 
+/// A view that records the priority of every admission read it answers, as
+/// `(read, priority)`.
+#[derive(Debug)]
+struct PriorityRecordingView {
+    owner: Address,
+    issuer: Address,
+    reads: std::sync::Mutex<Vec<(&'static str, crate::pool_view::ReadPriority)>>,
+}
+
+impl PriorityRecordingView {
+    fn record(&self, read: &'static str, priority: crate::pool_view::ReadPriority) {
+        self.reads.lock().expect("reads").push((read, priority));
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::pool_view::PoolView for PriorityRecordingView {
+    async fn status(
+        &self,
+        pool_id: B256,
+        priority: crate::pool_view::ReadPriority,
+    ) -> Option<crate::pool_view::PoolStatus> {
+        self.record("pool", priority);
+        FixedPoolView { owner: self.owner }
+            .status(pool_id, priority)
+            .await
+    }
+
+    async fn signer_authorization(
+        &self,
+        _pool_id: B256,
+        _signer: Address,
+        priority: crate::pool_view::ReadPriority,
+    ) -> Option<decdn_incentive::payment_pool::SignerAuthorization> {
+        self.record("signer", priority);
+        Some(decdn_incentive::payment_pool::SignerAuthorization::Unregistered)
+    }
+
+    async fn issuer_valid_until(
+        &self,
+        _pool_id: B256,
+        issuer: Address,
+        priority: crate::pool_view::ReadPriority,
+    ) -> Option<u64> {
+        self.record("issuer", priority);
+        Some(if issuer == self.issuer { u64::MAX } else { 0 })
+    }
+}
+
+/// #3214: the pool and signer reads of a requester whose own lane has paid this
+/// node go out ahead of the others. Nothing free ranks: not a lane, not a
+/// voucher that opens a chain at zero, not another signer's paid lane on the
+/// pool. The issuer read ranks only for the capability the paid lane holds,
+/// since the requester picks the key that signs any other.
+#[allow(clippy::too_many_lines, reason = "one table of cases and its loop")]
+#[tokio::test]
+async fn only_a_lane_that_has_paid_reads_first() {
+    use crate::pool_view::ReadPriority::{Other, Paying};
+    use decdn_incentive::LaneChain;
+
+    /// The lane the node holds on the request's pool.
+    struct Held {
+        /// Whether it is the requester's own.
+        own: bool,
+        /// Whether it holds the capability the request presents.
+        same_capability: bool,
+        /// Whether it has an accepted voucher, its amount, and the chain it
+        /// opened.
+        voucher: Option<(u64, LaneChain)>,
+    }
+    let opened = LaneChain::opened(B256::repeat_byte(0x77), U256::from(5u64));
+    let revealed = LaneChain {
+        verified_index: 1,
+        ..opened
+    };
+    let held = |own, same_capability, voucher| {
+        Some(Held {
+            own,
+            same_capability,
+            voucher,
+        })
+    };
+    let cases = [
+        ("no lane", None, Other, Other),
+        ("no voucher", held(true, true, None), Other, Other),
+        (
+            "a voucher that opens a chain at zero",
+            held(true, true, Some((0, opened))),
+            Other,
+            Other,
+        ),
+        (
+            "another signer's paid lane",
+            held(false, true, Some((1, opened))),
+            Other,
+            Other,
+        ),
+        (
+            "a paid voucher",
+            held(true, true, Some((1, LaneChain::NONE))),
+            Paying,
+            Paying,
+        ),
+        (
+            "a paid chunk on a zero voucher",
+            held(true, true, Some((0, revealed))),
+            Paying,
+            Paying,
+        ),
+        (
+            "a paid lane and a new capability",
+            held(true, false, Some((1, opened))),
+            Paying,
+            Other,
+        ),
+    ];
+    for (name, held, lane_reads, issuer_read) in cases {
+        let metrics = Arc::new(Metrics::new());
+        let issuer = PrivateKeySigner::random();
+        let view = Arc::new(PriorityRecordingView {
+            owner: Address::repeat_byte(0x0A),
+            issuer: issuer.address(),
+            reads: std::sync::Mutex::default(),
+        });
+        let (handler, _dir) = handler_with_pool_view(&metrics, Arc::clone(&view) as _).await;
+        let pool_id = B256::repeat_byte(0x7d);
+        let signer = Address::repeat_byte(0x15);
+        let expiry = handler.coarse_clock.unix_seconds() + 86_400;
+        let grant = Capability {
+            signer,
+            spending_cap: 1_000_000,
+            pool_id,
+            expiry,
+        }
+        .sign(&issuer, &TEST_DEPLOYMENT.voucher_domain())
+        .expect("sign capability");
+        let owner_sig = grant.signature.as_bytes();
+        if let Some(held) = held {
+            let (amount, chain) = held.voucher.unwrap_or((0, LaneChain::NONE));
+            let mut lane = LaneState::hydrate(
+                pool_id,
+                if held.own {
+                    signer
+                } else {
+                    Address::repeat_byte(0x16)
+                },
+                handler.eth_signer.address(),
+                U256::from(1_000_000u64),
+                expiry,
+                U256::from(amount),
+                U256::ZERO,
+                held.voucher.map(|_| [9u8; 65]),
+                chain,
+            );
+            lane.owner_sig = Some(if held.same_capability {
+                owner_sig
+            } else {
+                [8u8; 65]
+            });
+            handler
+                .register_lane(TEST_DEPLOYMENT, lane)
+                .expect("register lane");
+        }
+        let capability = decdn_protocol::client::WireCapability {
+            spending_cap: 1_000_000,
+            expiry,
+            owner_signature: owner_sig.to_vec(),
+        };
+        let outcome = funding_gates_with_capability(&handler, pool_id, signer, capability).await;
+        assert!(outcome.is_ok(), "{name}: admitted, got {:?}", outcome.err());
+        assert_eq!(
+            *view.reads.lock().expect("reads"),
+            [
+                ("pool", lane_reads),
+                ("issuer", issuer_read),
+                ("signer", lane_reads)
+            ],
+            "{name}"
+        );
+    }
+}
+
 /// A [`FixedPoolView`] whose signers are all registered on fixed terms.
 #[derive(Debug)]
 struct RegisteredSignerView {
@@ -1358,14 +1576,21 @@ struct RegisteredSignerView {
 
 #[async_trait::async_trait]
 impl crate::pool_view::PoolView for RegisteredSignerView {
-    async fn status(&self, pool_id: B256) -> Option<crate::pool_view::PoolStatus> {
-        FixedPoolView { owner: self.owner }.status(pool_id).await
+    async fn status(
+        &self,
+        pool_id: B256,
+        _priority: crate::pool_view::ReadPriority,
+    ) -> Option<crate::pool_view::PoolStatus> {
+        FixedPoolView { owner: self.owner }
+            .status(pool_id, crate::pool_view::ReadPriority::Other)
+            .await
     }
 
     async fn signer_authorization(
         &self,
         _pool_id: B256,
         _signer: Address,
+        _priority: crate::pool_view::ReadPriority,
     ) -> Option<decdn_incentive::payment_pool::SignerAuthorization> {
         Some(
             decdn_incentive::payment_pool::SignerAuthorization::Registered {
@@ -2246,7 +2471,11 @@ struct LifecyclePoolView {
 
 #[async_trait::async_trait]
 impl crate::pool_view::PoolView for LifecyclePoolView {
-    async fn status(&self, _pool_id: B256) -> Option<crate::pool_view::PoolStatus> {
+    async fn status(
+        &self,
+        _pool_id: B256,
+        _priority: crate::pool_view::ReadPriority,
+    ) -> Option<crate::pool_view::PoolStatus> {
         Some(crate::pool_view::PoolStatus {
             owner: Address::repeat_byte(0x11),
             remaining: self.remaining,
@@ -2477,7 +2706,11 @@ async fn midstream_signer_recheck_trips_when_the_refresh_reads_a_drain() -> anyh
             ow.saturating_mul(8),
         )]),
     ));
-    anyhow::ensure!(view.signer_authorization(pool.1, signer).await.is_some());
+    anyhow::ensure!(
+        view.signer_authorization(pool.1, signer, crate::pool_view::ReadPriority::Other)
+            .await
+            .is_some()
+    );
     anyhow::ensure!(
         !handler
             .signer_cap_drained_midstream(pool, signer, U256::from(cap), TEST_RATE)

@@ -818,7 +818,11 @@ async fn run_e2e() -> anyhow::Result<()> {
         let view = Arc::clone(&pool_view);
         let owner = poll_until(Duration::from_secs(30), || {
             let view = Arc::clone(&view);
-            async move { view.status(pool_id).await.map(|s| s.owner) }
+            async move {
+                view.status(pool_id, decdn_node::pool_view::ReadPriority::Other)
+                    .await
+                    .map(|s| s.owner)
+            }
         })
         .await;
         anyhow::ensure!(
@@ -1326,7 +1330,11 @@ async fn run_e2e() -> anyhow::Result<()> {
         let view = Arc::clone(&pool_view);
         let owner = poll_until(Duration::from_secs(30), || {
             let view = Arc::clone(&view);
-            async move { view.status(buyer_pool_id).await.map(|s| s.owner) }
+            async move {
+                view.status(buyer_pool_id, decdn_node::pool_view::ReadPriority::Other)
+                    .await
+                    .map(|s| s.owner)
+            }
         })
         .await;
         anyhow::ensure!(

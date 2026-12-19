@@ -15,10 +15,18 @@ fn status(remaining: u64) -> PoolStatus {
 #[tokio::test]
 async fn a_read_answers_until_forgotten() {
     let projection = PoolProjection::new();
-    assert!(projection.status(pool(1)).await.is_none());
+    assert!(
+        projection
+            .status(pool(1), ReadPriority::Other)
+            .await
+            .is_none()
+    );
     projection.record_read(pool(1), status(10));
     assert_eq!(
-        projection.status(pool(1)).await.map(|s| s.remaining),
+        projection
+            .status(pool(1), ReadPriority::Other)
+            .await
+            .map(|s| s.remaining),
         Some(U256::from(10))
     );
     projection.record_read(pool(1), status(4));

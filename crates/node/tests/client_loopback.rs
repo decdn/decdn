@@ -4484,7 +4484,11 @@ impl RouteProbeView {
 
 #[async_trait]
 impl decdn_node::pool_view::PoolView for RouteProbeView {
-    async fn status(&self, _pool_id: B256) -> Option<decdn_node::pool_view::PoolStatus> {
+    async fn status(
+        &self,
+        _pool_id: B256,
+        _priority: decdn_node::pool_view::ReadPriority,
+    ) -> Option<decdn_node::pool_view::PoolStatus> {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         None
     }
@@ -5452,7 +5456,11 @@ struct FixedRemainingPoolView {
 
 #[async_trait]
 impl decdn_node::pool_view::PoolView for FixedRemainingPoolView {
-    async fn status(&self, _pool_id: B256) -> Option<decdn_node::pool_view::PoolStatus> {
+    async fn status(
+        &self,
+        _pool_id: B256,
+        _priority: decdn_node::pool_view::ReadPriority,
+    ) -> Option<decdn_node::pool_view::PoolStatus> {
         Some(decdn_node::pool_view::PoolStatus {
             owner: self.owner,
             remaining: self.remaining,
@@ -5473,7 +5481,11 @@ struct DrainedSignerPoolView {
 
 #[async_trait]
 impl decdn_node::pool_view::PoolView for DrainedSignerPoolView {
-    async fn status(&self, _pool_id: B256) -> Option<decdn_node::pool_view::PoolStatus> {
+    async fn status(
+        &self,
+        _pool_id: B256,
+        _priority: decdn_node::pool_view::ReadPriority,
+    ) -> Option<decdn_node::pool_view::PoolStatus> {
         Some(decdn_node::pool_view::PoolStatus {
             owner: self.owner,
             remaining: U256::from(50_000_000u64),
@@ -5485,6 +5497,7 @@ impl decdn_node::pool_view::PoolView for DrainedSignerPoolView {
         &self,
         _pool_id: B256,
         _signer: Address,
+        _priority: decdn_node::pool_view::ReadPriority,
     ) -> Option<decdn_incentive::payment_pool::SignerAuthorization> {
         Some(self.registered())
     }
@@ -5579,7 +5592,11 @@ struct ClosingPoolView {
 
 #[async_trait]
 impl decdn_node::pool_view::PoolView for ClosingPoolView {
-    async fn status(&self, _pool_id: B256) -> Option<decdn_node::pool_view::PoolStatus> {
+    async fn status(
+        &self,
+        _pool_id: B256,
+        _priority: decdn_node::pool_view::ReadPriority,
+    ) -> Option<decdn_node::pool_view::PoolStatus> {
         Some(decdn_node::pool_view::PoolStatus {
             owner: self.owner,
             remaining: U256::from(50_000_000u64),
@@ -5597,7 +5614,11 @@ struct CountingPoolView {
 
 #[async_trait]
 impl decdn_node::pool_view::PoolView for CountingPoolView {
-    async fn status(&self, _pool_id: B256) -> Option<decdn_node::pool_view::PoolStatus> {
+    async fn status(
+        &self,
+        _pool_id: B256,
+        _priority: decdn_node::pool_view::ReadPriority,
+    ) -> Option<decdn_node::pool_view::PoolStatus> {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         None
     }
@@ -5840,7 +5861,11 @@ struct DrainingPoolView {
 
 #[async_trait]
 impl decdn_node::pool_view::PoolView for DrainingPoolView {
-    async fn status(&self, _pool_id: B256) -> Option<decdn_node::pool_view::PoolStatus> {
+    async fn status(
+        &self,
+        _pool_id: B256,
+        _priority: decdn_node::pool_view::ReadPriority,
+    ) -> Option<decdn_node::pool_view::PoolStatus> {
         let remaining = if self.drained.load(std::sync::atomic::Ordering::Relaxed) {
             self.low
         } else {
@@ -5870,7 +5895,11 @@ struct ForgottenPoolView {
 
 #[async_trait]
 impl decdn_node::pool_view::PoolView for ForgottenPoolView {
-    async fn status(&self, _pool_id: B256) -> Option<decdn_node::pool_view::PoolStatus> {
+    async fn status(
+        &self,
+        _pool_id: B256,
+        _priority: decdn_node::pool_view::ReadPriority,
+    ) -> Option<decdn_node::pool_view::PoolStatus> {
         Some(decdn_node::pool_view::PoolStatus {
             owner: self.owner,
             remaining: self.remaining,
@@ -5901,7 +5930,11 @@ struct ClosesMidStreamPoolView {
 
 #[async_trait]
 impl decdn_node::pool_view::PoolView for ClosesMidStreamPoolView {
-    async fn status(&self, _pool_id: B256) -> Option<decdn_node::pool_view::PoolStatus> {
+    async fn status(
+        &self,
+        _pool_id: B256,
+        _priority: decdn_node::pool_view::ReadPriority,
+    ) -> Option<decdn_node::pool_view::PoolStatus> {
         let lifecycle = if self.closing.load(std::sync::atomic::Ordering::Relaxed) {
             decdn_node::pool_view::Lifecycle::Closing {
                 deadline: self.deadline,
@@ -6633,7 +6666,11 @@ struct CachedDrainPoolView {
 
 #[async_trait]
 impl decdn_node::pool_view::PoolView for CachedDrainPoolView {
-    async fn status(&self, _pool_id: B256) -> Option<decdn_node::pool_view::PoolStatus> {
+    async fn status(
+        &self,
+        _pool_id: B256,
+        _priority: decdn_node::pool_view::ReadPriority,
+    ) -> Option<decdn_node::pool_view::PoolStatus> {
         Some(decdn_node::pool_view::PoolStatus {
             owner: operator_addr(),
             remaining: self.deposit,
@@ -6642,7 +6679,9 @@ impl decdn_node::pool_view::PoolView for CachedDrainPoolView {
     }
 
     async fn cached_status(&self, pool_id: B256) -> Option<decdn_node::pool_view::PoolStatus> {
-        let mut status = self.status(pool_id).await?;
+        let mut status = self
+            .status(pool_id, decdn_node::pool_view::ReadPriority::Other)
+            .await?;
         let funded_read = self
             .funded_reads
             .try_update(
@@ -14057,7 +14096,11 @@ impl ReadCountingPoolView {
 
 #[async_trait]
 impl decdn_node::pool_view::PoolView for ReadCountingPoolView {
-    async fn status(&self, _pool_id: B256) -> Option<decdn_node::pool_view::PoolStatus> {
+    async fn status(
+        &self,
+        _pool_id: B256,
+        _priority: decdn_node::pool_view::ReadPriority,
+    ) -> Option<decdn_node::pool_view::PoolStatus> {
         self.status_reads
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Some(decdn_node::pool_view::PoolStatus {
@@ -14071,6 +14114,7 @@ impl decdn_node::pool_view::PoolView for ReadCountingPoolView {
         &self,
         _pool_id: B256,
         _signer: Address,
+        _priority: decdn_node::pool_view::ReadPriority,
     ) -> Option<decdn_incentive::payment_pool::SignerAuthorization> {
         self.signer_reads
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -15370,20 +15414,29 @@ impl ParksUnseenPoolsView {
 
 #[async_trait]
 impl decdn_node::pool_view::PoolView for ParksUnseenPoolsView {
-    async fn status(&self, pool: B256) -> Option<decdn_node::pool_view::PoolStatus> {
+    async fn status(
+        &self,
+        pool: B256,
+        _priority: decdn_node::pool_view::ReadPriority,
+    ) -> Option<decdn_node::pool_view::PoolStatus> {
         if pool != pool_id() {
             let _parked = ParkedRead::new(&self.parked);
             std::future::pending::<()>().await;
         }
-        self.known.status(pool).await
+        self.known
+            .status(pool, decdn_node::pool_view::ReadPriority::Other)
+            .await
     }
 
     async fn signer_authorization(
         &self,
         pool: B256,
         signer: Address,
+        _priority: decdn_node::pool_view::ReadPriority,
     ) -> Option<decdn_incentive::payment_pool::SignerAuthorization> {
-        self.known.signer_authorization(pool, signer).await
+        self.known
+            .signer_authorization(pool, signer, decdn_node::pool_view::ReadPriority::Other)
+            .await
     }
 }
 
