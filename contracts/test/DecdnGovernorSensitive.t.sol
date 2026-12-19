@@ -353,6 +353,57 @@ contract DecdnGovernorSensitiveTest is Test {
         _proposeRaw(proposer, "text#proposer=0xZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ");
     }
 
+    /// @dev `s` from byte `from` to byte `to`.
+    function _slice(string memory s, uint256 from, uint256 to) internal pure returns (string memory) {
+        bytes memory out = new bytes(to - from);
+        for (uint256 i = from; i < to; ++i) {
+            out[i - from] = bytes(s)[i];
+        }
+        return string(out);
+    }
+
+    function test_propose_revertsOnWrongMarker() public {
+        string memory addr = vm.toString(proposer);
+        string[3] memory markers = ["#Proposer=", "#proposer:", "?proposer="];
+        for (uint256 i = 0; i < markers.length; ++i) {
+            vm.expectRevert(DecdnGovernor.ProposerSuffixMissing.selector);
+            _proposeRaw(proposer, string.concat("a long enough text", markers[i], addr));
+        }
+    }
+
+    function test_propose_acceptsSuffixAlone() public {
+        string memory desc = ProposalDescription.withProposer("", proposer);
+        assertEq(bytes(desc).length, 52);
+        uint256 id = _proposeRaw(proposer, desc);
+        assertEq(gov.proposalProposer(id), proposer);
+    }
+
+    function test_propose_revertsOnSuffixOneByteShort() public {
+        string memory desc = ProposalDescription.withProposer("", proposer);
+        vm.expectRevert(DecdnGovernor.ProposerSuffixMissing.selector);
+        _proposeRaw(proposer, _slice(desc, 0, 51));
+    }
+
+    function test_propose_acceptsChecksummedAddress() public {
+        // `vm.toString` writes the EIP-55 mixed-case form a wallet sends.
+        uint256 id = _proposeRaw(proposer, string.concat("text#proposer=", vm.toString(proposer)));
+        assertEq(gov.proposalProposer(id), proposer);
+    }
+
+    function test_propose_revertsOnUppercasePrefix() public {
+        string memory hexDigits = _slice(vm.toString(proposer), 2, 42);
+        vm.expectRevert(DecdnGovernor.ProposerSuffixMissing.selector);
+        _proposeRaw(proposer, string.concat("text#proposer=0X", hexDigits));
+    }
+
+    function test_propose_revertsOnBytesAfterAddress() public {
+        string memory desc = ProposalDescription.withProposer("text", proposer);
+        vm.expectRevert(DecdnGovernor.ProposerSuffixMissing.selector);
+        _proposeRaw(proposer, string.concat(desc, "\n"));
+        vm.expectRevert(DecdnGovernor.ProposerSuffixMissing.selector);
+        _proposeRaw(proposer, string.concat(desc, " "));
+    }
+
     function test_propose_revertsOnSuffixOfAnotherAddress() public {
         vm.expectRevert(abi.encodeWithSelector(IGovernor.GovernorRestrictedProposer.selector, proposer));
         _proposeRaw(proposer, ProposalDescription.withProposer("text", other));

@@ -122,7 +122,7 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
     /// @notice `propose` before this Governor holds the timelock's `PROPOSER_ROLE`.
     error GovernorNotProposer();
     /// @notice `propose` with a description that does not end with
-    ///         `#proposer=<address>` (ADR 009).
+    ///         `#proposer=` and a well-formed `0x` address (ADR 009).
     error ProposerSuffixMissing();
     error ParamOutOfBounds(uint256 value, uint256 floor, uint256 ceiling);
     /// @notice `setVoteCapBps` rejects any value that does not strictly
@@ -528,9 +528,10 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
     ///         `ProposerSuffixMissing`. The Governor base reverts
     ///         `GovernorRestrictedProposer` when that address is not the
     ///         caller. The proposal id hashes the description, so it binds
-    ///         the proposer: another address cannot propose the same id and
-    ///         then cancel it. The proposal is classified sensitive or
-    ///         ordinary here.
+    ///         the proposer: another address cannot propose the same id
+    ///         first and then cancel it. That cancel would block the proposal
+    ///         for good, because a canceled id cannot be proposed again. The
+    ///         proposal is classified sensitive or ordinary here.
     function propose(
         address[] memory targets,
         uint256[] memory values,
@@ -559,7 +560,6 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
             marker := mload(add(add(raw, 32), sub(length, 52)))
         }
         if (marker != bytes10("#proposer=")) return false;
-        // The parsed address is compared to the caller in the Governor base.
         // slither-disable-next-line unused-return
         (bool parsed,) = Strings.tryParseAddress(description, length - 42, length);
         return parsed;
