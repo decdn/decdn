@@ -7,6 +7,7 @@ import { TimelockController } from "@openzeppelin/contracts/governance/TimelockC
 import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.sol";
 import { Checkpoints } from "@openzeppelin/contracts/utils/structs/Checkpoints.sol";
 import { Time } from "@openzeppelin/contracts/utils/types/Time.sol";
+import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 import { SafeCast } from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import { SignatureChecker } from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 
@@ -18,7 +19,8 @@ import { IOperatorRegistry } from "./interfaces/IOperatorRegistry.sol";
 ///         (`OperatorRegistry.declaredMbpsAtEpoch`), bounded by the
 ///         `voteCapBps` share cap. Each unit of it ramps over the time the
 ///         operator paid for it in its current run
-///         (`OperatorRegistry.participatingSince`). Quorum and the proposal
+///         (`OperatorRegistry.participatingSince`), and each epoch of the ramp
+///         counts at most the share cap of that epoch. Quorum and the proposal
 ///         threshold read the network sum of that capacity. Proposals execute
 ///         through a `TimelockController`.
 /// @dev    `VotingEscrow` and `IVotes`/IERC-5805 are intentionally NOT used:
@@ -251,8 +253,9 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
     ///      voteCapBps × others / (10_000 − voteCapBps))` in bit/s, for `e` the
     ///      last fully-elapsed epoch and `others` the network capacity sum
     ///      minus the operator's own. The weight is `capped`, ramped by
-    ///      `_rampedCapacity`. It is 0 unless the operator participates in `e`
-    ///      and still holds that run.
+    ///      `_rampedCapacity`, which applies the share cap of each epoch to
+    ///      the capacity that epoch counts. It is 0 unless the operator
+    ///      participates in `e` and still holds that run.
     function _getVotes(
         address account,
         uint256 timepoint,
@@ -275,17 +278,17 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
         if (!hasElapsed) return 0;
         if (!operatorRegistry.isParticipating(account, endEpoch)) return 0;
         uint256 own = operatorRegistry.declaredMbpsAtEpoch(account, endEpoch) * BITS_PER_MBIT;
-        uint256 cap = _shareCap(own, _windowTotal(timepoint), timepoint);
+        uint256 cap = _shareCap(own, _windowTotal(timepoint), voteCapBpsAt(timepoint.toUint48()));
         return own < cap ? own : cap;
     }
 
-    /// @dev Per-operator share cap (ADR 036), read at the proposal snapshot.
-    ///      The cap is sized from the OTHER operators' capacity, so an
-    ///      operator's own capacity never raises its own cap: at the cap its
-    ///      weight is exactly `capBps` of (others + cap).
-    function _shareCap(uint256 own, uint256 total, uint256 timepoint) internal view returns (uint256) {
+    /// @dev Per-address share cap (ADR 036) for one epoch, from the address's
+    ///      own capacity and the network total in that epoch. The cap is sized
+    ///      from the OTHER addresses' capacity, so an address's own capacity
+    ///      never raises its own cap: at the cap its capacity is exactly
+    ///      `capBps` of (others + cap).
+    function _shareCap(uint256 own, uint256 total, uint256 capBps) internal pure returns (uint256) {
         uint256 others = total > own ? total - own : 0;
-        uint256 capBps = voteCapBpsAt(timepoint.toUint48());
         return (others * capBps) / (BPS_DENOMINATOR - capBps);
     }
 
@@ -299,16 +302,20 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
         return (cur - 1, true);
     }
 
-    /// @dev The time average of `min(declaredMbpsAtEpoch, capped)`, in bit/s,
-    ///      over the ramp window: the `ageRampMonths × SECONDS_PER_MONTH`
-    ///      before `timepoint`. Time before `since`, the first epoch of the
-    ///      operator's run, counts as 0. Constant capacity thus ramps linearly
-    ///      from the start of the run, and added capacity ramps from the epoch
-    ///      the operator first pays for it. Counting at most `capped` in each
-    ///      epoch means one epoch of larger capacity cannot shorten the ramp.
+    /// @dev The time average of `min(declaredMbpsAtEpoch, capped, shareCap)`,
+    ///      in bit/s, with the share cap of each epoch, over the ramp window:
+    ///      the `ageRampMonths × SECONDS_PER_MONTH` before `timepoint`. Time
+    ///      before `since`, the first epoch of the operator's run, counts as 0.
+    ///      While the share cap of every epoch is at least `capped`, constant
+    ///      capacity thus ramps linearly from the start of the run, and added
+    ///      capacity ramps from the epoch the operator first pays for it.
+    ///      Counting at most `capped` in each epoch means one epoch of larger
+    ///      capacity cannot shorten the ramp.
+    ///      Applying each epoch's own share cap means capacity on another
+    ///      address lifts the count only in the epochs that hold it.
     ///
-    ///      Reads the registry once per epoch of the window, at most 104 times
-    ///      at `AGE_RAMP_MONTHS_CEILING`. Every epoch read has begun by
+    ///      Reads the registry twice per epoch of the window, at most 104
+    ///      epochs at `AGE_RAMP_MONTHS_CEILING`. Every epoch read has begun by
     ///      `timepoint`, so its capacity is final.
     function _rampedCapacity(address account, uint256 capped, uint256 since, uint256 timepoint)
         private
@@ -319,17 +326,22 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
         uint256 horizon = ageRampMonthsAt(timepoint.toUint48()) * SECONDS_PER_MONTH;
         uint256 from = since * epochLength;
         if (timepoint > from + horizon) from = timepoint - horizon;
-        return _paidCapacitySeconds(account, capped, from, timepoint, epochLength) / horizon;
+        uint256 capBps = voteCapBpsAt(timepoint.toUint48());
+        return _paidCapacitySeconds(account, capped, capBps, from, timepoint, epochLength) / horizon;
     }
 
-    /// @dev `min(declaredMbpsAtEpoch, capped)` in bit/s, summed over the
-    ///      seconds in `[from, to)`; 0 when that range is empty. Walks back
-    ///      from `to`, one epoch, or the part of it in the range, per step.
-    function _paidCapacitySeconds(address account, uint256 capped, uint256 from, uint256 to, uint256 epochLength)
-        private
-        view
-        returns (uint256 sum)
-    {
+    /// @dev `min(declaredMbpsAtEpoch, capped, shareCap)` in bit/s, with the
+    ///      share cap of each epoch at `capBps`, summed over the seconds in
+    ///      `[from, to)`; 0 when that range is empty. Walks back from `to`,
+    ///      one epoch, or the part of it in the range, per step.
+    function _paidCapacitySeconds(
+        address account,
+        uint256 capped,
+        uint256 capBps,
+        uint256 from,
+        uint256 to,
+        uint256 epochLength
+    ) private view returns (uint256 sum) {
         while (to > from) {
             uint256 epoch = (to - 1) / epochLength;
             // The division rounds down to the epoch, so this is its first second.
@@ -337,7 +349,9 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
             uint256 begin = epoch * epochLength; // forge-lint: disable-line(divide-before-multiply)
             if (begin < from) begin = from;
             uint256 paid = operatorRegistry.declaredMbpsAtEpoch(account, uint64(epoch)) * BITS_PER_MBIT;
-            sum += (paid < capped ? paid : capped) * (to - begin);
+            uint256 total = operatorRegistry.totalDeclaredMbpsAtEpoch(uint64(epoch)) * BITS_PER_MBIT;
+            uint256 counted = Math.min(Math.min(paid, capped), _shareCap(paid, total, capBps));
+            sum += counted * (to - begin);
             to = begin;
         }
     }
