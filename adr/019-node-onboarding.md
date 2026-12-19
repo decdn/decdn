@@ -67,13 +67,13 @@ All transactions must be confirmed on-chain before proceeding to Phase 3.
 
 Steps 2.1 and 2.2 assume the operator already holds the TOKEN for its deposit. The operator buys that TOKEN on any exchange or DEX before it runs `decdn setup`. Every Phase 2 call is an ordinary self-custodial transaction that the operator signs.
 
-`decdn setup` runs the whole phase. It asks for the declared capacity (`--mbps`), then runs `declareMbps` when the declaration differs, approve and `fund`, and `registerNode`, in that order. A second run converges: it skips each step that is already done (the capacity is declared, the deposit already meets the target, the node is registered).
+`decdn setup` runs the whole phase. It asks for the declared capacity (`--mbps`), then runs `declareMbps` when the declaration differs, approve and `fund`, and `registerNode`, in that order. During a run, approve and `fund` come before `declareMbps`, because the registry accepts a raise only when the deposit covers one epoch of it. A paused registry rejects a raise whatever the deposit, so `setup` then declares first and fails before any TOKEN moves. A second run converges: it skips each step that is already done (the capacity is declared, the deposit already meets the target, the node is registered).
 
 An origin runs Step 2.3 only. Registration needs no deposit ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins)).
 
 #### Step 2.1: Declare capacity
 
-Call `OperatorRegistry.declareMbps(declaredMbps)` (`decdn node declare --mbps N`). The call reverts above 1,000,000 Mbps. The operator pays for `d = max(declaredMbps, floor)`, and the floor is fixed when the operator joins ([ADR 042 § The floor](042-participation-and-capacity-burn.md#the-floor)). During a run, a new declaration takes effect from the next epoch ([ADR 042 § Next-epoch rules](042-participation-and-capacity-burn.md#next-epoch-rules)). The CLI skips the transaction when the capacity is already declared.
+Call `OperatorRegistry.declareMbps(declaredMbps)` (`decdn node declare --mbps N`). The call reverts above 1,000,000 Mbps. The operator pays for `d = max(declaredMbps, floor)`, and the floor is fixed when the operator joins ([ADR 042 § The floor](042-participation-and-capacity-burn.md#the-floor)). During a run, a raise reverts `InsufficientDeposit` when the deposit does not cover one epoch of the new `d`, and the CLI refuses it first. During a run, a new declaration takes effect from the next epoch ([ADR 042 § Next-epoch rules](042-participation-and-capacity-burn.md#next-epoch-rules)). The CLI skips the transaction when the capacity is already declared.
 
 Declared capacity is self-attested. No contract checks it against delivery. It buys no traffic: requesters choose holders by their own measurements. It sets the operator's vote weight, capped by the share cap ([ADR 036 § Formula](036-capacity-voting-weight.md#formula)). A higher declaration costs more burn and buys only more vote weight.
 
@@ -120,7 +120,7 @@ Query `OperatorRegistry.getParticipatingNodes(offset=0, limit=100)` to bootstrap
 
 An origin has no run, so the list does not hold it. At the same block, the node reads `getNodeByAddress` and `nodeIdBoundEpoch` for each seated origin and for its own operator, when the list does not hold them. Thus the origin-seat snapshot comes before the registry snapshot.
 
-This registry snapshot is the initial node view. The node projects participation per epoch from it: the participating set changes only at an epoch boundary, and the node reads it again at each boundary ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates)). The node keeps the view fresh by reading the snapshot again ([§ Chain state reads](#chain-state-reads)).
+This registry snapshot is the initial node view. The node projects participation per epoch from it: a run starts, and a lapse takes effect, only at an epoch boundary, and the node reads the set again at each boundary. A run that its operator ends within an epoch (`deregisterNode`, `migrate` or a `withdraw` that leaves the deposit short) leaves the view at the next periodic read ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates)). The node keeps the view fresh by reading the snapshot again ([§ Chain state reads](#chain-state-reads)).
 
 If the read fails, the node retries it as [Boot-time chain reads](#boot-time-chain-reads) describes. If the retries do not succeed, the node cannot start: without a node view it cannot take part in DHT lookups or send discovery opens.
 
@@ -244,7 +244,7 @@ The protocol is content-agnostic: it has no on-chain content gate and no protoco
 ### Positive
 
 - Operators have a single, ordered reference for joining the PoC testnet.
-- A node participates from the epoch after its deposit covers one epoch, so every peer sees the same participating set for a whole epoch.
+- A node participates from the epoch after its deposit covers one epoch, so every peer sees the same joins and lapses for a whole epoch. A run that its operator ends within an epoch leaves each peer's view at that peer's next periodic read.
 - All startup prerequisites (notice lists, registry) are explicitly ordered, eliminating a silent-failure class.
 - The acceptance criteria table (Phase 4) provides a machine-checkable health signal for readiness probes and operational monitoring.
 - Re-onboarding after deregistration is explicitly covered.
@@ -253,7 +253,7 @@ The protocol is content-agnostic: it has no on-chain content gate and no protoco
 
 ### Negative
 
-- Phase 2 requires up to four ordered on-chain transactions (`declareMbps`, `approve`, `fund`, `registerNode`), each confirmed before the node can start. Operator tooling must handle nonce management across them.
+- Phase 2 requires up to four dependent on-chain transactions (`declareMbps`, `approve`, `fund`, `registerNode`), each confirmed before the node can start. Operator tooling must handle nonce management across them.
 - Multiaddr registration before iroh starts requires either a static IP/port (suitable for most VPS deployments) or a two-step workflow (start node, observe addresses, then register or update).
 - Cold-start reputation (0.5, a 4× score penalty vs. a reputable node) means new nodes must price aggressively or build a track record before they compete for traffic. This is a known and accepted property of [ADR 008](008-reputation.md#adr-008-reputation-system).
 - The `TermsAccepted` record evidences assent, not compliance; substantive screening remains unverifiable on-chain and is enforced only by the operator's jurisdiction.

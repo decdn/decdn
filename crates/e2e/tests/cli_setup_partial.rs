@@ -3,8 +3,13 @@
 //!
 //! # Why this exists
 //!
-//! `setup` submits an irreversible sequence: `declareMbps`, then `approve` and
-//! `fund`, then `registerNode`. Under `--json` its aggregated
+//! `setup` submits an irreversible sequence: `declareMbps`, `approve` and
+//! `fund`, then `registerNode`. During a live run the top-up lands before the
+//! declaration, because the registry accepts a raise only when the deposit
+//! covers one epoch of it, unless the registry is paused: a pause blocks the
+//! raise whatever the deposit, so the declaration goes first and fails before
+//! any TOKEN moves. This journey's operator holds a live run under a pause, so
+//! it checks that second order. Under `--json`, the aggregated
 //! summary is the *only* machine-readable carrier of those transaction hashes:
 //! the human-mode progress lines are suppressed. A mid-sequence failure that
 //! propagated straight out would leave an operator whose TOKEN had already
@@ -89,7 +94,7 @@ async fn run() -> anyhow::Result<()> {
         "the run needs a real deposit shortfall; onboarding already funded {deposit_before}"
     );
 
-    // Reads stay live, writes revert.
+    // Reads and `fund` stay live; a `declareMbps` raise reverts.
     chain.pause_operator_registry().await?;
 
     let out = run_setup_json(&node).await?;

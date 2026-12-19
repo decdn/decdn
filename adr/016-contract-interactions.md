@@ -205,7 +205,7 @@ No deCDN contract uses a proxy (upgradeable) deployment pattern. An upgrade depl
 | --- | --- | --- |
 | Deposit | `fund(operator, amount)` (any caller), `withdraw(amount, to)` (`type(uint256).max` withdraws all), `rejoin()` | Never paused |
 | Settlement | `poke(operator)` and `poke(operators[])` (any caller; settle charges through the current epoch with one burn per call) | Never paused |
-| Capacity | `declareMbps(mbps)` (at most `MAX_DECLARED_MBPS`; the new `d` applies from the next epoch) | A raise is paused; a keep or a cut is not |
+| Capacity | `declareMbps(mbps)` (at most `MAX_DECLARED_MBPS`; the new `d` applies from the next epoch; during a run, a raise reverts `InsufficientDeposit` unless the deposit covers one epoch of the new `d`) | A raise is paused; a keep or a cut is not |
 | Registry | `registerNode(nodeId, multiaddrs, regionHint, termsHash)`, `bindNodeId(nodeId)`, `updateMultiaddrs(multiaddrs)`, `updateRegion(newRegion)`, `migrate(newAddress, acceptance)` | Paused |
 | Exit | `deregisterNode()` (ends the run; the deposit stays withdrawable) | Never paused |
 | Governance | `scaleK(bps, epoch)`, `setMinDeclaredMbps` (`GOVERNANCE_ROLE`); `setCurrentTermsHash` (`FOUNDATION_ROLE`); `pause` / `unpause` (`PAUSER_ROLE`, admined by `FOUNDATION_ROLE`) | Not applicable |

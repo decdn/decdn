@@ -313,7 +313,7 @@ fn short_deposit_note_only_for_a_live_run_left_short_of_one_epoch() {
     );
 
     let note = short_deposit_note(&p, Some(true), burn);
-    assert!(note.contains("the run lapses at the next epoch"), "{note}");
+    assert!(note.contains("the withdrawal ends the run now"), "{note}");
     let note = short_deposit_note(&p, Some(false), burn);
     assert!(note.contains("the withdrawal ends the run"), "{note}");
     assert!(!note.contains("lapses"), "{note}");

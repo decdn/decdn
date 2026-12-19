@@ -6,8 +6,10 @@
 //! also lowers that floor to a lower live `minDeclaredMbps`, so after
 //! governance cuts the minimum an unchanged figure under the old floor still
 //! declares. The new figure takes effect from the next epoch; the current
-//! epoch is already paid. An invocation with nothing to change submits
-//! nothing, so a re-run converges.
+//! epoch is already paid. During a run, a raise needs a deposit that covers
+//! one epoch of the new capacity at the live rate, or the registry reverts
+//! it; the command checks that first and refuses. An invocation with nothing
+//! to change submits nothing, so a re-run converges.
 
 use std::io;
 use std::path::Path;
@@ -19,7 +21,8 @@ use decdn_common::cli;
 use decdn_incentive::operator_registry::OperatorRegistry;
 
 use crate::commands::chain_ctx;
-use crate::commands::deposit::{tx_hex, write_tx_line};
+use crate::commands::deposit::{self, tx_hex, write_tx_line};
+use crate::commands::seat::format_token;
 
 /// Entry point for `decdn node declare`.
 pub async fn run(args: &cli::DeclareArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
@@ -28,6 +31,26 @@ pub async fn run(args: &cli::DeclareArgs, global_config: Option<&Path>) -> anyho
     let registry = session.operator_registry();
 
     let plan = build_plan(&registry, operator, args.mbps).await?;
+    // A pause rejects any raise of the declared figure, run or not.
+    if plan.new_mbps > plan.old_mbps
+        && registry.paused().call().await.with_context(|| {
+            format!(
+                "failed to read paused from the registry at {}",
+                registry.address()
+            )
+        })?
+    {
+        anyhow::bail!(
+            "the registry is paused, and a pause rejects a raise of the declared capacity; \
+             a cut or the same figure still goes through"
+        );
+    }
+    if plan.raises_run() {
+        let state = deposit::read_state(&registry, operator).await?;
+        if let Some(err) = uncovered_raise(&plan, state.deposit, state.rate) {
+            anyhow::bail!(err);
+        }
+    }
     let json = args.chain.common.json;
     if args.chain.common.dry_run {
         let mut out = io::stdout().lock();
@@ -78,6 +101,14 @@ impl Plan {
     /// declaration takes a floor cut.
     pub(crate) fn needs_declare(&self) -> bool {
         self.old_mbps != self.new_mbps || self.floor_cut()
+    }
+
+    /// Whether the plan raises the capacity a live run pays for, which the
+    /// registry accepts only when the deposit covers one epoch of it.
+    pub(crate) fn raises_run(&self) -> bool {
+        !self.run_floor.is_zero()
+            && self.needs_declare()
+            && self.effective_mbps() > self.old_mbps.max(self.run_floor)
     }
 
     /// The capacity the operator pays for once this plan runs: the
@@ -141,6 +172,22 @@ pub(crate) async fn build_plan<P: Provider + Clone>(
     })
 }
 
+/// The refusal for a raise during a run that `deposit`, the deposit after
+/// this epoch's charge, does not cover for one epoch at `rate`; `None` when
+/// it does, or when the plan raises no run.
+pub(crate) fn uncovered_raise(plan: &Plan, deposit: U256, rate: U256) -> Option<String> {
+    let mbps = plan.effective_mbps();
+    let burn = mbps.saturating_mul(rate);
+    (plan.raises_run() && deposit < burn).then(|| {
+        format!(
+            "the deposit ({deposit} base units) does not cover one epoch at {mbps} Mbps \
+             ({burn} base units), so the registry refuses this raise during a run. Top it up \
+             with `decdn node deposit fund --amount {}` first, then declare again.",
+            format_token(burn.saturating_sub(deposit))
+        )
+    })
+}
+
 /// Send `declareMbps` when the capacity differs or a floor cut is due. `tx` is caller-owned so a
 /// hash survives an error.
 pub(crate) async fn execute<P: Provider + Clone>(
@@ -153,8 +200,9 @@ pub(crate) async fn execute<P: Provider + Clone>(
             registry.declareMbps(plan.new_mbps),
             "declareMbps",
             Some(
-                "the registry may be paused, the figure may be above its maximum, or the \
-                 address may have migrated its registration away",
+                "the registry may be paused, the figure may be above its maximum, the address \
+                 may have migrated its registration away, or, during a run, the deposit may not \
+                 cover one epoch of the raised capacity (InsufficientDeposit)",
             ),
             tx,
         )

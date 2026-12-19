@@ -14,8 +14,10 @@
 //! `REGISTRY_REFRESH_INTERVAL` and at each epoch boundary. It reads no event
 //! log.
 //!
-//! Participation changes only at an epoch boundary (`epoch =
-//! block.timestamp / EPOCH_LENGTH_SECS`, chain time). An epoch watch reads the
+//! A run starts, and a lapse takes effect, only at an epoch boundary (`epoch =
+//! block.timestamp / EPOCH_LENGTH_SECS`, chain time). A run that its operator
+//! ends within an epoch (`deregisterNode`, `migrate`, or a `withdraw` that
+//! leaves the deposit short) leaves the set at the next periodic re-read. An epoch watch reads the
 //! head block, sleeps until just after the next boundary, and re-reads the
 //! snapshot at the first head block of the new epoch, so the participating set
 //! switches within seconds of the boundary. The watch re-reads the head at

@@ -145,9 +145,11 @@ pub enum NodeCommand {
     Deposit(DepositArgs),
     /// Declare serving capacity on-chain via `declareMbps` (ADR 042). The
     /// operator pays for `max(declared, floor)` Mbps each epoch, and the new
-    /// figure takes effect from the next epoch. Skips the transaction when
-    /// the capacity is already declared. Pass `--dry-run` to print the plan
-    /// without submitting.
+    /// figure takes effect from the next epoch. During a run, a raise needs
+    /// a deposit that covers one epoch of the new capacity; the command
+    /// refuses one that is not covered, or that a paused registry would
+    /// reject. Skips the transaction when the capacity is already declared.
+    /// Pass `--dry-run` to print the plan without submitting.
     Declare(DeclareArgs),
     /// Settle lapsed operators via `OperatorRegistry.poke` (ADR 042), so a
     /// lapsed run leaves the network capacity sum that quorum reads. Checks
@@ -815,10 +817,9 @@ pub enum DepositCommand {
     /// plan without submitting.
     Fund(DepositFundArgs),
     /// Withdraw TOKEN from the operator's own deposit via `withdraw(amount,
-    /// to)`. Withdraws everything by default. A deposit left short of the
-    /// next epoch's burn lapses at that epoch, and one left short before its
-    /// run starts ends the run at once. Pass `--dry-run`
-    /// to print the plan without submitting.
+    /// to)`. Withdraws everything by default. A withdrawal that leaves the
+    /// deposit short of the next epoch's burn ends the run in the same call.
+    /// Pass `--dry-run` to print the plan without submitting.
     Withdraw(DepositWithdrawArgs),
     /// Start a new run from the next epoch via `rejoin()`, for a registered
     /// operator with no run (after a lapse, after a withdrawal that ended a
@@ -888,7 +889,8 @@ pub struct DeclareArgs {
     /// `MAX_DECLARED_MBPS`). The operator pays for `max(MBPS, floor)` each
     /// epoch, where the floor is the `minDeclaredMbps` in force when its
     /// current run began. A declaration during a run lowers that floor to a
-    /// lower live `minDeclaredMbps`.
+    /// lower live `minDeclaredMbps`. During a run, a raise needs a deposit
+    /// that covers one epoch of the new capacity at the live rate.
     #[arg(long, value_name = "MBPS", value_parser = clap::value_parser!(u64).range(..=MAX_DECLARED_MBPS))]
     pub mbps: u64,
 

@@ -96,6 +96,10 @@ mod sol_types {
             /// The floor a joining operator takes (Mbps).
             function minDeclaredMbps() external view returns (uint256);
 
+            /// Whether the registry is paused: a pause blocks a `declareMbps`
+            /// raise, never a `fund`.
+            function paused() external view returns (bool);
+
             /// The capacity the operator paid for in `epoch` (Mbps).
             function declaredMbpsAtEpoch(address operator, uint64 epoch) external view returns (uint256);
 

@@ -31,8 +31,8 @@ interface IOperatorRegistry {
 
     /// @notice First epoch of the operator's current run of participation,
     ///         or 0 while it has none. A lapse, a deregistration or a
-    ///         `withdraw` that leaves a run that has not started short of its
-    ///         first epoch ends the run. A `rejoin`, or a `fund` from the operator's own address, that covers one
+    ///         `withdraw` that leaves the deposit short of the next epoch ends
+    ///         the run. A `rejoin`, or a `fund` from the operator's own address, that covers one
     ///         epoch starts a new one, and so does a `migrate`. A `fund` from
     ///         another caller starts no run. `DecdnGovernor` ramps vote weight
     ///         from no earlier than the start of this epoch.
@@ -49,7 +49,9 @@ interface IOperatorRegistry {
     ///         in Mbps. It counts every operator whose stored account holds a
     ///         run, so a lapsed operator stays in the sum until someone calls
     ///         `poke` for it. The sum is therefore at least the sum of
-    ///         `declaredMbpsAtEpoch` over the participating operators. A read
-    ///         for a past epoch never changes.
+    ///         `declaredMbpsAtEpoch` over the participating operators. A join,
+    ///         a raise or a withdrawal never leaves capacity in the sum that
+    ///         the deposit does not cover for the next epoch at the rate of
+    ///         that call. A read for a past epoch never changes.
     function totalDeclaredMbpsAtEpoch(uint64 epoch) external view returns (uint256);
 }
