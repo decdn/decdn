@@ -130,3 +130,36 @@ fn json_shape() {
     assert_eq!(v["dry_run"], true);
     assert_eq!(v["submitted"], false);
 }
+
+#[test]
+fn raises_run_only_for_a_raise_of_a_live_run() {
+    assert!(run_plan(100, 500, 100, 100).raises_run());
+    assert!(
+        !plan(100, 500).raises_run(),
+        "no run: the join checks the cover"
+    );
+    assert!(!run_plan(500, 100, 100, 100).raises_run(), "a cut");
+    assert!(
+        !run_plan(50, 80, 100, 100).raises_run(),
+        "still under the floor"
+    );
+    assert!(
+        !run_plan(300, 300, 100, 100).raises_run(),
+        "nothing to send"
+    );
+}
+
+#[test]
+fn uncovered_raise_refuses_a_raise_the_deposit_does_not_cover() {
+    let p = run_plan(100, 500, 100, 100);
+    let rate = U256::from(10u64);
+    let err = uncovered_raise(&p, U256::from(4_999u64), rate).unwrap();
+    assert!(
+        err.contains("does not cover one epoch at 500 Mbps (5000 base units)"),
+        "{err}"
+    );
+    assert!(err.contains("decdn node deposit fund"), "{err}");
+    assert!(uncovered_raise(&p, U256::from(5_000u64), rate).is_none());
+    assert!(uncovered_raise(&plan(100, 500), U256::ZERO, rate).is_none());
+    assert!(uncovered_raise(&run_plan(500, 100, 100, 100), U256::ZERO, rate).is_none());
+}

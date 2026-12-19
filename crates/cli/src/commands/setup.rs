@@ -10,8 +10,10 @@
 //! registry views).
 //!
 //! Flow: pre-flight → confirm → declare → fund → register → readiness. The
-//! declaration lands first so the deposit is sized for the declared capacity,
-//! and the deposit lands before the registration so `registerNode` joins the
+//! deposit is sized for the declared capacity. With no live run the
+//! declaration lands first; during a live run the deposit lands first, because
+//! the registry accepts a raise only when the deposit covers one epoch of it.
+//! The deposit lands before the registration so `registerNode` joins the
 //! node from the next epoch. Each step skips what is already in place (the
 //! capacity declared, the deposit at its target, the node registered), so a
 //! re-run converges. The deposit target is
@@ -878,17 +880,26 @@ async fn build_onboard_plan<P: Provider + Clone>(
     })
 }
 
-/// Declare (when the capacity differs), then fund the top-up (when there is
-/// one). `outcome` is caller-owned so a partial sequence survives the error.
+/// Declare (when the capacity differs) and fund the top-up (when there is
+/// one). With no live run the declaration lands first, so a `fund` that
+/// joins takes the new capacity. During a live run the top-up lands first:
+/// the registry accepts a raise only when the deposit covers one epoch of it.
+/// `outcome` is caller-owned so a partial sequence survives the error.
 async fn execute_onboard<P: Provider + Clone>(
     registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     provider: P,
     plan: &OnboardPlan,
     outcome: &mut OnboardOutcome,
 ) -> anyhow::Result<()> {
-    declare::execute(registry, &plan.declare, &mut outcome.declare).await?;
+    let fund_first = !plan.declare.run_floor.is_zero();
+    if !fund_first {
+        declare::execute(registry, &plan.declare, &mut outcome.declare).await?;
+    }
     if plan.fund.amount > U256::ZERO {
         deposit::execute_fund(registry, provider, &plan.fund, &mut outcome.fund).await?;
+    }
+    if fund_first {
+        declare::execute(registry, &plan.declare, &mut outcome.declare).await?;
     }
     Ok(())
 }
