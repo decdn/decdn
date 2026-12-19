@@ -1,0 +1,191 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use bytes::Bytes;
+
+use super::*;
+use crate::error::OriginPullError;
+use crate::origin::{MetaShard, OriginKind, OriginRangeFetch, OriginRangeRequest};
+
+/// What a [`Lister`] answers.
+#[derive(Debug, Clone)]
+enum Answer {
+    Shard(MetaShard),
+    Unsupported,
+    Fails,
+}
+
+/// An origin that only lists: `answer`, after `delay`.
+#[derive(Debug)]
+struct Lister {
+    answer: Mutex<Answer>,
+    delay: Duration,
+    calls: AtomicU32,
+}
+
+impl Lister {
+    fn new(answer: Answer, delay: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            answer: Mutex::new(answer),
+            delay,
+            calls: AtomicU32::new(0),
+        })
+    }
+
+    fn calls(&self) -> u32 {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Origin for Lister {
+    fn read_prefix(
+        &self,
+        _key: &str,
+        _max: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, OriginPullError>> + Send + '_>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn read_range(
+        &self,
+        _key: &str,
+        _req: OriginRangeRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<OriginRangeFetch, OriginPullError>> + Send + '_>> {
+        Box::pin(async { Ok(OriginRangeFetch::NotFound) })
+    }
+
+    fn list_meta_shard(
+        &self,
+        _shard: u8,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<MetaShard>, OriginPullError>> + Send + '_>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            tokio::time::sleep(self.delay).await;
+            let answer = self
+                .answer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            match answer {
+                Answer::Shard(shard) => Ok(Some(shard)),
+                Answer::Unsupported => Ok(None),
+                Answer::Fails => Err(OriginPullError::Permanent(anyhow::anyhow!("refused"))),
+            }
+        })
+    }
+
+    fn kind(&self) -> OriginKind {
+        OriginKind::S3
+    }
+}
+
+/// The `n`th hash of shard `shard`.
+fn hash(shard: u8, n: u8) -> Hash {
+    let mut bytes = [n; 32];
+    if let Some(first) = bytes.first_mut() {
+        *first = shard;
+    }
+    Hash::from_bytes(bytes)
+}
+
+fn shard_of(hashes: &[Hash], pages: u32) -> Answer {
+    Answer::Shard(MetaShard {
+        hashes: hashes.iter().copied().collect(),
+        pages,
+    })
+}
+
+fn as_origin(lister: &Arc<Lister>) -> Arc<dyn Origin> {
+    Arc::clone(lister) as Arc<dyn Origin>
+}
+
+/// An idle root takes the burst at once, then one read per interval, and
+/// idle time never buys more than the burst.
+#[tokio::test(start_paused = true)]
+async fn the_budget_is_a_burst_then_a_rate() {
+    let budget = PresenceBudget::default();
+    let take = |at| (0..1000).filter(|_| budget.try_take(at)).count();
+    let start = Instant::now();
+    assert_eq!(take(start), 200);
+    assert_eq!(take(start + Duration::from_millis(49)), 0);
+    assert_eq!(take(start + Duration::from_secs(1)), 20);
+    assert_eq!(take(start + Duration::from_secs(3600)), 200);
+}
+
+/// A listing answers every hash of its shard, and only its shard.
+#[tokio::test(start_paused = true)]
+async fn one_listing_answers_its_whole_shard() {
+    let lister = Lister::new(shard_of(&[hash(1, 1)], 1), Duration::ZERO);
+    let origin = as_origin(&lister);
+    let budget = PresenceBudget::default();
+    assert_eq!(budget.listed(&origin, hash(1, 1)).await, Listed::Yes);
+    for n in 2..50 {
+        assert_eq!(budget.listed(&origin, hash(1, n)).await, Listed::No);
+    }
+    assert_eq!(lister.calls(), 1);
+    budget.listed(&origin, hash(2, 1)).await;
+    assert_eq!(lister.calls(), 2, "another shard is another listing");
+}
+
+/// A listing of three pages stands for three minutes, then is read again and
+/// shows what was published since.
+#[tokio::test(start_paused = true)]
+async fn a_listing_stands_for_a_minute_a_page() {
+    let lister = Lister::new(shard_of(&[], 3), Duration::ZERO);
+    let origin = as_origin(&lister);
+    let budget = PresenceBudget::default();
+    assert_eq!(budget.listed(&origin, hash(1, 1)).await, Listed::No);
+    *lister.answer.lock().unwrap_or_else(PoisonError::into_inner) = shard_of(&[hash(1, 1)], 3);
+    tokio::time::advance(Duration::from_secs(179)).await;
+    assert_eq!(budget.listed(&origin, hash(1, 1)).await, Listed::No);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(budget.listed(&origin, hash(1, 1)).await, Listed::Yes);
+    assert_eq!(lister.calls(), 2);
+}
+
+/// A backend that cannot list, or refuses to, is asked once a minute.
+#[tokio::test(start_paused = true)]
+async fn no_listing_is_unknown_and_stands_for_a_minute() {
+    for answer in [Answer::Unsupported, Answer::Fails] {
+        let lister = Lister::new(answer, Duration::ZERO);
+        let origin = as_origin(&lister);
+        let budget = PresenceBudget::default();
+        for n in 0..20 {
+            assert_eq!(budget.listed(&origin, hash(1, n)).await, Listed::Unknown);
+        }
+        assert_eq!(lister.calls(), 1);
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert_eq!(budget.listed(&origin, hash(1, 1)).await, Listed::Unknown);
+        assert_eq!(lister.calls(), 2);
+    }
+}
+
+/// Concurrent callers share one listing, and one that gives up early does not
+/// stop it.
+#[tokio::test(start_paused = true)]
+async fn a_listing_outlives_the_caller_that_started_it() {
+    let lister = Lister::new(shard_of(&[hash(1, 1)], 1), Duration::from_secs(5));
+    let origin = as_origin(&lister);
+    let budget = PresenceBudget::default();
+    let gave_up =
+        tokio::time::timeout(Duration::from_secs(2), budget.listed(&origin, hash(1, 1))).await;
+    assert!(gave_up.is_err());
+    let (a, b) = tokio::join!(
+        budget.listed(&origin, hash(1, 1)),
+        budget.listed(&origin, hash(1, 2)),
+    );
+    assert_eq!((a, b), (Listed::Yes, Listed::No));
+    assert_eq!(lister.calls(), 1);
+}
+
+/// A listing that never ends is cut off and stands as no listing.
+#[tokio::test(start_paused = true)]
+async fn a_stuck_listing_is_cut_off() {
+    let lister = Lister::new(shard_of(&[], 1), Duration::from_secs(3600));
+    let origin = as_origin(&lister);
+    let budget = PresenceBudget::default();
+    let before = Instant::now();
+    assert_eq!(budget.listed(&origin, hash(1, 1)).await, Listed::Unknown);
+    assert!(before.elapsed() <= Duration::from_secs(11));
+}

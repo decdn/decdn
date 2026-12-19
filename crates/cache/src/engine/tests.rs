@@ -5116,7 +5116,7 @@ async fn probe_origin_chain_cause_prefers_the_permanent_error() -> anyhow::Resul
     let (transient, _c2) = faulting(false);
     let (engine, _tmp) = engine_with(vec![permanent, transient]).await?;
     let probe = engine
-        .probe_origin_chain(hash, ANY_NAMESPACE, Duration::from_secs(5), false)
+        .probe_origin_chain(hash, ANY_NAMESPACE, Duration::from_secs(5), WalkFor::Rescan)
         .await;
     anyhow::ensure!(matches!(probe.presence, OriginPresence::Fault));
     anyhow::ensure!(probe.transient, "one origin's fault is retry-eligible");
@@ -5132,7 +5132,7 @@ async fn probe_origin_chain_cause_prefers_the_permanent_error() -> anyhow::Resul
     let (transient, _c3) = faulting(false);
     let (engine, _tmp) = engine_with(vec![transient]).await?;
     let probe = engine
-        .probe_origin_chain(hash, ANY_NAMESPACE, Duration::from_secs(5), false)
+        .probe_origin_chain(hash, ANY_NAMESPACE, Duration::from_secs(5), WalkFor::Rescan)
         .await;
     let cause = probe
         .cause
@@ -5147,7 +5147,12 @@ async fn probe_origin_chain_cause_prefers_the_permanent_error() -> anyhow::Resul
     controls.slow_ms.store(5_000, Ordering::SeqCst);
     let (engine, _tmp) = engine_with(vec![Arc::new(slow) as Arc<dyn Origin>]).await?;
     let probe = engine
-        .probe_origin_chain(hash, ANY_NAMESPACE, Duration::from_millis(50), false)
+        .probe_origin_chain(
+            hash,
+            ANY_NAMESPACE,
+            Duration::from_millis(50),
+            WalkFor::Rescan,
+        )
         .await;
     anyhow::ensure!(matches!(probe.presence, OriginPresence::Fault));
     anyhow::ensure!(probe.transient, "a ceiling overrun is worth waiting out");

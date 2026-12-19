@@ -588,6 +588,12 @@ fn cache_metrics_counters_start_at_zero() {
         // The other leg of the same rescan. The struct field is
         // `origin_enumerate_failures`.
         "decdn_cache_origin_enumerate_failures_total",
+        // What a root answers once a flood of unseen hashes has spent its
+        // presence-read budget. The struct fields are
+        // `origin_presence_listed_absent` and
+        // `origin_presence_budget_refusals`.
+        "decdn_cache_origin_presence_listed_absent_total",
+        "decdn_cache_origin_presence_budget_refusals_total",
     ] {
         assert!(
             has_metric_line(&text, name, 0),

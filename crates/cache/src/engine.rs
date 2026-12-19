@@ -44,6 +44,7 @@ use crate::origin_range::{
 use crate::outboard_cache::{
     OUTBOARD_CACHE_BYTES, OUTBOARD_CACHE_ENTRIES, OUTBOARD_PAGE_BYTES, OutboardCache,
 };
+use crate::presence_budget::{Listed, PresenceBudget};
 use crate::range_pull::{AlignedRange, align_range_clamped};
 use crate::retry::{Deadline, ReadFailure, ReadGuard};
 use crate::size_proofs::{SIZE_PROOF_ENTRIES, SizeProofMemo};
@@ -193,6 +194,72 @@ struct ChainProbe {
     /// For a `Present(size)`, the verified proof that the blob is `size`
     /// bytes long. `None` for any other presence.
     proof: Option<Bytes>,
+    /// Whether a root refused the walk for want of presence-read budget, so a
+    /// `Fault` says nothing about the origin.
+    over_budget: bool,
+}
+
+impl ChainProbe {
+    /// The outcome of a walk that no root answered `Present`: a `Fault` when a
+    /// root gave a `cause` or refused for want of budget, else `Absent`.
+    fn without_presence(cause: Option<String>, transient: bool, over_budget: bool) -> Self {
+        let cause = cause.or_else(|| {
+            over_budget.then(|| {
+                "the presence-read budget is spent and the origin has no listing".to_owned()
+            })
+        });
+        Self {
+            presence: if cause.is_some() {
+                OriginPresence::Fault
+            } else {
+                OriginPresence::Absent
+            },
+            transient: transient || over_budget,
+            cause,
+            proof: None,
+            over_budget,
+        }
+    }
+}
+
+/// What a walk of the origin chain is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalkFor {
+    /// A rescan: it reads every root live and leaves the memo alone.
+    Rescan,
+    /// The node's own need, for content it already knows: it reads and writes
+    /// the memo.
+    Node,
+    /// An unpaid request from the network: as [`Self::Node`], and a live read
+    /// of a remote root spends that root's [`PresenceBudget`].
+    Request,
+}
+
+impl WalkFor {
+    /// Whether the walk reads and writes the per-root header memo.
+    fn memoises(self) -> bool {
+        self != Self::Rescan
+    }
+}
+
+/// Whether a request's walk reads one root live
+/// ([`CacheEngine::unproven_read`]).
+#[derive(Debug, Clone, Copy)]
+struct UnprovenRead {
+    verdict: UnprovenVerdict,
+    /// Whether the verdict waited for a listing, which took walk time.
+    waited: bool,
+}
+
+/// What to do at one root for a request's hash.
+#[derive(Debug, Clone, Copy)]
+enum UnprovenVerdict {
+    /// Read the hash's `.meta`.
+    Read,
+    /// The root's listing does not name the hash.
+    Absent,
+    /// The budget is spent and nothing says the root holds the hash.
+    Refuse,
 }
 
 /// The origin-held announce set plus what the rescan behind it could not
@@ -256,8 +323,42 @@ struct LiveRoot {
     id: RootId,
     /// The backend and the namespaces a miss reaches it in.
     root: OriginRoot,
-    /// The circuit breaker that fronts every read of the root (#963).
+    /// The circuit breaker of the reads a fill makes of the root: the
+    /// `.meta` header, outboard and data of a range (#963).
     breaker: Arc<OriginBreaker>,
+    /// The circuit breaker of the presence and rescan reads of the root.
+    /// Anyone can cause a presence read for free, so its failures never stop
+    /// the reads of a paid fill.
+    presence_breaker: Arc<OriginBreaker>,
+    /// What unpaid requests may still read of the root, and the listings that
+    /// answer them past that.
+    budget: Arc<PresenceBudget>,
+}
+
+impl LiveRoot {
+    /// A root new to the engine, with both breakers closed.
+    fn new(
+        id: RootId,
+        root: OriginRoot,
+        policy: CircuitBreakerPolicy,
+        clock: &Arc<dyn Clock>,
+        metrics: Option<&Arc<CacheMetrics>>,
+    ) -> Self {
+        let breaker = || {
+            Arc::new(OriginBreaker::new(
+                policy,
+                Arc::clone(clock),
+                metrics.cloned(),
+            ))
+        };
+        Self {
+            id,
+            root,
+            breaker: breaker(),
+            presence_breaker: breaker(),
+            budget: Arc::default(),
+        }
+    }
 }
 
 /// What one [`CacheEngine::set_origins`] call changed, counted in roots.
@@ -265,7 +366,7 @@ struct LiveRoot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OriginSwap {
     /// Roots whose backend the engine already served. Each keeps its id,
-    /// circuit breaker and memoised headers.
+    /// circuit breakers, presence-read budget and memoised headers.
     pub kept: usize,
     /// Roots whose backend is new to the engine.
     pub added: usize,
@@ -292,14 +393,14 @@ struct Inner {
     /// for [`ANY_NAMESPACE`]); the next root is consulted on `NotFound`, a
     /// permanent error, or retry-budget exhaustion.
     ///
-    /// Each root carries its circuit breaker (#963), which fronts every read
-    /// of it ([`CacheEngine::read_guard`]): a sustained outage on one backend
-    /// fast-fails its reads without burning retry/backoff, while the chain
-    /// still advances to the next root.
+    /// Each root carries two circuit breakers (#963), one for the reads of a
+    /// fill ([`CacheEngine::read_guard`]) and one for its presence reads: a
+    /// sustained outage on one backend fast-fails its reads without burning
+    /// retry/backoff, while the chain still advances to the next root.
     ///
     /// [`CacheEngine::set_origins`] swaps the list whole. Every walk loads
     /// one snapshot and reads only it, so a walk never sees half a swap, and
-    /// a fill in progress keeps the backend and breaker it opened with.
+    /// a fill in progress keeps the backend and breakers it opened with.
     origins: ArcSwap<Vec<Arc<LiveRoot>>>,
     /// Serialises [`CacheEngine::set_origins`] calls, each a read of
     /// `origins` followed by a store of the list built from it.
@@ -1786,7 +1887,7 @@ impl CacheEngine {
         let evicted_log_path = cache_dir.join("evicted.log");
         let evicted = load_evicted_log(&evicted_log_path)?;
 
-        // One breaker per root. Each shares the single injected clock and the
+        // Two breakers per root. Each shares the single injected clock and the
         // cache metrics handle so trip / recovery / short-circuit counters
         // land in the same encoder output as the rest of the cache group
         // (#963).
@@ -1794,15 +1895,13 @@ impl CacheEngine {
             .into_iter()
             .zip(0u64..)
             .map(|(root, id)| {
-                Arc::new(LiveRoot {
-                    id: RootId(id),
+                Arc::new(LiveRoot::new(
+                    RootId(id),
                     root,
-                    breaker: Arc::new(OriginBreaker::new(
-                        circuit_breaker,
-                        Arc::clone(&clock),
-                        metrics.clone(),
-                    )),
-                })
+                    circuit_breaker,
+                    &clock,
+                    metrics.as_ref(),
+                ))
             })
             .collect();
         let next_root_id = u64::try_from(roots.len()).unwrap_or(u64::MAX);
@@ -2363,7 +2462,7 @@ impl CacheEngine {
                 continue;
             }
             let probe = self
-                .probe_origin_chain(hash, ANY_NAMESPACE, RESCAN_PROBE_TIMEOUT, false)
+                .probe_origin_chain(hash, ANY_NAMESPACE, RESCAN_PROBE_TIMEOUT, WalkFor::Rescan)
                 .await;
             match probe.presence {
                 OriginPresence::Present(size) => {
@@ -2449,9 +2548,9 @@ impl CacheEngine {
     }
 
     /// Walk the origin roots that serve `ns` for `hash`, distinguishing a
-    /// genuine negative from a backend fault. With `memo`, each root's answer
-    /// is read from and written to the per-root header memo; without it, the
-    /// walk reads every root live and writes nothing.
+    /// genuine negative from a backend fault. `walk` says what the walk is
+    /// for, which decides its use of the per-root header memo and the
+    /// presence-read budget ([`WalkFor`]).
     ///
     /// Each root is asked for the header of its `.meta` object
     /// ([`Self::live_root_read`]): one prefix read of at most
@@ -2473,8 +2572,8 @@ impl CacheEngine {
     ///
     /// One `timeout` covers the whole walk rather than resetting per root,
     /// so a chain of slow roots cannot add up past the caller's budget.
-    /// Each read runs once under its root's circuit breaker, with no retry
-    /// ([`Self::presence_guard`]): a fault fails fast and leaves the time to
+    /// Each read runs once under its root's presence breaker, with no retry
+    /// ([`Self::header_guard`]): a fault fails fast and leaves the time to
     /// the next root. Only the first root read live counts its overrun
     /// against its breaker; a later root had only the time the earlier ones
     /// left. A walk that overruns keeps the cause an earlier root gave.
@@ -2497,10 +2596,10 @@ impl CacheEngine {
         hash: Hash,
         ns: NamespaceId,
         timeout: Duration,
-        memo: bool,
+        walk: WalkFor,
     ) -> ChainProbe {
         let roots = self.inner.origins.load_full();
-        self.probe_roots(&roots, hash, ns, timeout, memo).await
+        self.probe_roots(&roots, hash, ns, timeout, walk).await
     }
 
     /// [`Self::probe_origin_chain`] over the snapshot `roots`.
@@ -2510,7 +2609,7 @@ impl CacheEngine {
         hash: Hash,
         ns: NamespaceId,
         timeout: Duration,
-        memo: bool,
+        walk: WalkFor,
     ) -> ChainProbe {
         // One deadline for the whole walk. The first live read has the whole
         // budget, so its overrun counts against its breaker. A later one gets
@@ -2519,13 +2618,15 @@ impl CacheEngine {
         let mut cause = None;
         let mut kept_permanent_cause = false;
         let mut any_transient = false;
-        let mut live_reads = 0usize;
+        // Whether the next live read still has the whole `timeout`.
+        let mut whole_budget = true;
+        let mut over_budget = false;
         for live in roots {
             if !live.root.routes(&ns) {
                 continue;
             }
             let origin = &live.root.origin;
-            let memoised = if memo {
+            let memoised = if walk.memoises() {
                 self.memoised_root(hash, live.id)
             } else {
                 None
@@ -2533,14 +2634,29 @@ impl CacheEngine {
             let read = if let Some(read) = memoised {
                 read
             } else {
+                if walk == WalkFor::Request {
+                    let unproven = self.unproven_read(live, hash, at).await;
+                    whole_budget &= !unproven.waited;
+                    match unproven.verdict {
+                        UnprovenVerdict::Read => {}
+                        UnprovenVerdict::Absent => continue,
+                        UnprovenVerdict::Refuse => {
+                            over_budget = true;
+                            continue;
+                        }
+                    }
+                }
                 let deadline = Deadline {
                     at,
-                    charge: live_reads == 0,
+                    charge: whole_budget,
                 };
-                live_reads = live_reads.saturating_add(1);
-                match self.live_root_read(hash, live, deadline).await {
+                whole_budget = false;
+                match self
+                    .live_root_read(hash, live, &live.presence_breaker, deadline)
+                    .await
+                {
                     Ok(read) => {
-                        if memo {
+                        if walk.memoises() {
                             self.memoise_root(hash, live.id, read.clone());
                         }
                         read
@@ -2568,6 +2684,7 @@ impl CacheEngine {
                         transient: false,
                         cause: None,
                         proof: Some(meta.header.size_proof.clone()),
+                        over_budget,
                     };
                 }
                 RootRead::Absent => continue,
@@ -2589,24 +2706,11 @@ impl CacheEngine {
             }
             any_transient |= transient;
         }
-        match cause {
-            Some(cause) => ChainProbe {
-                presence: OriginPresence::Fault,
-                transient: any_transient,
-                cause: Some(cause),
-                proof: None,
-            },
-            None => ChainProbe {
-                presence: OriginPresence::Absent,
-                transient: false,
-                cause: None,
-                proof: None,
-            },
-        }
+        ChainProbe::without_presence(cause, any_transient, over_budget)
     }
 
     /// Read the `.meta` header of `hash` from the root `live` once, under
-    /// its circuit breaker with no retry, within `deadline`.
+    /// `breaker`, one of the root's two, with no retry, within `deadline`.
     ///
     /// `Ok(Absent)` for no object; `Ok(Present)` for a header that parses and
     /// whose size proof verifies against `hash`; `Ok(Fault)` for a read error
@@ -2616,13 +2720,14 @@ impl CacheEngine {
         &self,
         hash: Hash,
         live: &LiveRoot,
+        breaker: &Arc<OriginBreaker>,
         deadline: Deadline,
     ) -> Result<RootRead, Option<String>> {
         let key = decdn_bao_range::meta_key(&hash.to_hex());
         let max = u64::try_from(decdn_bao_range::MAX_META_HEADER_BYTES).unwrap_or(u64::MAX);
         let origin = &live.root.origin;
         let read = self
-            .presence_guard(live)
+            .header_guard(breaker)
             .run(hash, Some(deadline), || origin.read_prefix(&key, max))
             .await;
         match read {
@@ -2640,6 +2745,69 @@ impl CacheEngine {
             }),
             Err(ReadFailure::Deadline { last }) => Err(last),
         }
+    }
+
+    /// Spend every root's presence-read budget for the next `hold`
+    /// ([`Self::origin_presence_for_request`]), so a test asserts on a spent
+    /// budget without racing its refill.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn spend_presence_budget(&self, hold: Duration) {
+        for live in self.inner.origins.load().iter() {
+            live.budget.spend(tokio::time::Instant::now() + hold);
+        }
+    }
+
+    /// Whether a request's walk may read the `.meta` of `hash` at `live`,
+    /// waiting no later than `until` for a listing
+    /// ([`Self::origin_presence_for_request`]).
+    async fn unproven_read(
+        &self,
+        live: &LiveRoot,
+        hash: Hash,
+        until: tokio::time::Instant,
+    ) -> UnprovenRead {
+        let origin = &live.root.origin;
+        if matches!(origin.kind(), OriginKind::Filesystem)
+            || live.budget.try_take(tokio::time::Instant::now())
+        {
+            return UnprovenRead {
+                verdict: UnprovenVerdict::Read,
+                waited: false,
+            };
+        }
+        let listed = tokio::time::timeout_at(until, live.budget.listed(origin, hash))
+            .await
+            .unwrap_or(Listed::Unknown);
+        let verdict = if listed == Listed::Yes || self.holds_any(hash).await {
+            UnprovenVerdict::Read
+        } else if listed == Listed::No {
+            if let Some(m) = &self.inner.metrics {
+                m.origin_presence_listed_absent.inc();
+            }
+            UnprovenVerdict::Absent
+        } else {
+            if let Some(m) = &self.inner.metrics {
+                m.origin_presence_budget_refusals.inc();
+            }
+            UnprovenVerdict::Refuse
+        };
+        UnprovenRead {
+            verdict,
+            waited: true,
+        }
+    }
+
+    /// Whether this node already knows `hash` as content: a pin, an entry of
+    /// the origin-held index, or any bytes in the store. A store fault counts
+    /// as not held.
+    async fn holds_any(&self, hash: Hash) -> bool {
+        self.is_pinned(hash)
+            || self.origin_held_size(hash).is_some()
+            || matches!(
+                self.inner.store.blobs().status(hash).await,
+                Ok(iroh_blobs::api::blobs::BlobStatus::Complete { .. }
+                    | iroh_blobs::api::blobs::BlobStatus::Partial { .. })
+            )
     }
 
     /// The memoised answer of the root `root` for `hash`, or `None` to read
@@ -2676,7 +2844,10 @@ impl CacheEngine {
             at: tokio::time::Instant::now() + timeout,
             charge: true,
         };
-        let read = match self.live_root_read(hash, live, deadline).await {
+        let read = match self
+            .live_root_read(hash, live, &live.breaker, deadline)
+            .await
+        {
             Ok(read) => read,
             Err(last) => RootRead::Fault {
                 transient: true,
@@ -2778,10 +2949,27 @@ impl CacheEngine {
     /// that root with no read, and a broken publish costs one refused stream
     /// per fault TTL, not one per open.
     ///
-    /// Each root's read runs once under its circuit breaker, inside the
+    /// Each root's read runs once under its presence breaker, inside the
     /// ceiling. Only the first live read's overrun counts against its breaker.
     pub async fn origin_presence(&self, hash: Hash, ns: NamespaceId) -> OriginPresence {
-        self.origin_presence_with_proof(hash, ns, false).await
+        self.origin_presence_with_proof(hash, ns, false, WalkFor::Node)
+            .await
+    }
+
+    /// [`Self::origin_presence`] for a request from the network, whose sender
+    /// has not paid: a live read of a remote root spends its presence-read
+    /// budget, so a flood of unseen hashes cannot run up the backend's bill.
+    ///
+    /// Past the budget, the root's listing answers: a hash it does not name
+    /// is `Absent` with no read, and one it names is read as usual. A root
+    /// with no listing refuses: the answer is `Fault`, since the root may hold
+    /// the blob, and it is not memoised, so a retry is read as soon as the
+    /// budget allows. A hash this node already holds, in its store, its pins
+    /// or its origin-held index, is always worth the read. A filesystem root
+    /// has no budget, because its reads cost nothing.
+    pub async fn origin_presence_for_request(&self, hash: Hash, ns: NamespaceId) -> OriginPresence {
+        self.origin_presence_with_proof(hash, ns, false, WalkFor::Request)
+            .await
     }
 
     /// [`Self::origin_presence`]. With `need_proof`, a memoised `Present`
@@ -2792,6 +2980,7 @@ impl CacheEngine {
         hash: Hash,
         ns: NamespaceId,
         need_proof: bool,
+        walk: WalkFor,
     ) -> OriginPresence {
         if self.refuses(hash) {
             return OriginPresence::Absent;
@@ -2818,12 +3007,14 @@ impl CacheEngine {
         // root's memoised `Present` carries its proof, so the walk reads the
         // header memo even when the caller needs the proof.
         let roots = self.inner.origins.load_full();
-        let probe = self.probe_roots(&roots, hash, ns, timeout, true).await;
+        let probe = self.probe_roots(&roots, hash, ns, timeout, walk).await;
         let presence = probe.presence;
-        if let (OriginPresence::Present(size), Some(proof)) = (presence, probe.proof) {
+        if let (OriginPresence::Present(size), Some(proof)) = (presence, &probe.proof) {
             // Into the memo before the presence answer, so a caller that sees
             // `Present` finds the proof.
-            self.inner.size_proofs.insert(hash, size, proof, false);
+            self.inner
+                .size_proofs
+                .insert(hash, size, proof.clone(), false);
         }
         let memo_presence = match presence {
             OriginPresence::Present(size) => Presence::Present(size),
@@ -2831,22 +3022,12 @@ impl CacheEngine {
             OriginPresence::Fault => Presence::Fault,
         };
         if matches!(presence, OriginPresence::Fault) {
-            // Warn rather than debug: the memo answers the repeats, so this
-            // fires at most once per hash per fault TTL — and it is the only
-            // record that this node is about to refuse serves and answer opens
-            // with "not held" for content it may well hold. It names the walk's
-            // first operator-actionable per-origin error, so a permanent fault
-            // (a symlink escape, a permission denied, a broken size proof)
-            // shows at the default level; each per-origin error also logs at
-            // debug as the walk meets it.
-            tracing::warn!(
-                %hash,
-                fault_ttl_secs = self.probe_memo_lock().fault_ttl().as_secs(),
-                transient = probe.transient,
-                cause = probe.cause.as_deref().unwrap_or("unknown"),
-                "origin presence read faulted; memoising the fault: serves for this hash \
-                 answer InternalError and opens answer not-held until it expires"
-            );
+            self.log_presence_fault(hash, &probe);
+            // A refusal for want of budget says nothing about the hash, so a
+            // retry must not meet it again from the memo.
+            if probe.over_budget {
+                return presence;
+            }
         }
         // A swap during the walk may have changed the routing the answer was
         // read under, so only an answer over the current roots is memoised.
@@ -2859,6 +3040,34 @@ impl CacheEngine {
             memo.insert((hash, ns), memo_presence, now);
         }
         presence
+    }
+
+    /// Log the `Fault` a walk ended on.
+    ///
+    /// A refusal for want of budget logs at debug: a flood causes one for each
+    /// of its hashes, and `origin_presence_budget_refusals` carries the signal.
+    ///
+    /// Any other fault warns: the memo answers the repeats, so this fires at
+    /// most once per hash per fault TTL — and it is the only record that this
+    /// node is about to refuse serves and answer opens with "not held" for
+    /// content it may well hold. It names the walk's first
+    /// operator-actionable per-origin error, so a permanent fault (a symlink
+    /// escape, a permission denied, a broken size proof) shows at the default
+    /// level; each per-origin error also logs at debug as the walk meets it.
+    fn log_presence_fault(&self, hash: Hash, probe: &ChainProbe) {
+        let cause = probe.cause.as_deref().unwrap_or("unknown");
+        if probe.over_budget {
+            tracing::debug!(%hash, cause, "origin presence read refused");
+            return;
+        }
+        tracing::warn!(
+            %hash,
+            fault_ttl_secs = self.probe_memo_lock().fault_ttl().as_secs(),
+            transient = probe.transient,
+            cause,
+            "origin presence read faulted; memoising the fault: serves for this hash \
+             answer InternalError and opens answer not-held until it expires"
+        );
     }
 
     /// The memoised presence of `hash` in `ns`, or `None` to run the live
@@ -2915,7 +3124,8 @@ impl CacheEngine {
     /// roots.
     ///
     /// A root whose backend (its `origin`, compared by `Arc` identity) the
-    /// engine already serves is kept: it keeps its id, its circuit breaker,
+    /// engine already serves is kept: it keeps its id, its circuit breakers,
+    /// its presence-read budget,
     /// its memoised headers and its cached outboards, and takes the
     /// namespaces `roots` gives it. Each current root matches at most one
     /// entry of `roots`. Every other entry is added, with a fresh id and a
@@ -2952,18 +3162,18 @@ impl CacheEngine {
                     id: live.id,
                     root,
                     breaker: Arc::clone(&live.breaker),
+                    presence_breaker: Arc::clone(&live.presence_breaker),
+                    budget: Arc::clone(&live.budget),
                 }
             } else {
                 added = added.saturating_add(1);
-                LiveRoot {
-                    id: RootId(self.inner.next_root_id.fetch_add(1, Ordering::Relaxed)),
+                LiveRoot::new(
+                    RootId(self.inner.next_root_id.fetch_add(1, Ordering::Relaxed)),
                     root,
-                    breaker: Arc::new(OriginBreaker::new(
-                        self.inner.breaker_policy,
-                        Arc::clone(&self.inner.breaker_clock),
-                        self.inner.metrics.clone(),
-                    )),
-                }
+                    self.inner.breaker_policy,
+                    &self.inner.breaker_clock,
+                    self.inner.metrics.as_ref(),
+                )
             };
             next.push(Arc::new(live));
         }
@@ -4539,7 +4749,7 @@ impl CacheEngine {
             return None;
         }
         match self
-            .origin_presence_with_proof(hash, ANY_NAMESPACE, true)
+            .origin_presence_with_proof(hash, ANY_NAMESPACE, true, WalkFor::Node)
             .await
         {
             OriginPresence::Present(proven) if proven == size => {}
@@ -5856,13 +6066,12 @@ impl CacheEngine {
         )
     }
 
-    /// The guard of the `.meta` header read of the root `live`: its circuit
-    /// breaker with no retry. The presence memo is the retry: a fault stands
+    /// The guard of a `.meta` header read: `breaker` with no retry. The presence memo is the retry: a fault stands
     /// for the fault TTL and the next open reads again. A read that fails
     /// fast also leaves the walk its time for the next origin.
-    fn presence_guard(&self, live: &LiveRoot) -> ReadGuard {
+    fn header_guard(&self, breaker: &Arc<OriginBreaker>) -> ReadGuard {
         ReadGuard::new(
-            Some(Arc::clone(&live.breaker)),
+            Some(Arc::clone(breaker)),
             RetryPolicy::disabled(),
             self.inner.metrics.clone(),
         )
@@ -5993,6 +6202,9 @@ mod tests;
 #[cfg(test)]
 #[allow(clippy::cast_possible_truncation)] // test blob bytes are `i % 251`
 mod size_proof_tests;
+
+#[cfg(test)]
+mod presence_tests;
 
 #[cfg(test)]
 #[allow(

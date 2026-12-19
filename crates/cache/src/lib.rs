@@ -54,6 +54,7 @@ pub mod origin_probe;
 pub mod origin_range;
 mod outboard_cache;
 pub mod policy;
+mod presence_budget;
 pub mod range_pull;
 pub mod ranged_store;
 pub mod retry;
@@ -93,8 +94,8 @@ pub use flights::Flights;
 pub use iroh_blobs::Hash;
 pub use metrics::CacheMetrics;
 pub use origin::{
-    ANY_NAMESPACE, FilesystemOrigin, HttpOrigin, NamespaceId, Origin, OriginRangeFetch,
-    OriginRangeRequest, OriginRoot,
+    ANY_NAMESPACE, FilesystemOrigin, HttpOrigin, MAX_META_SHARD_PAGES, MetaShard, NamespaceId,
+    Origin, OriginRangeFetch, OriginRangeRequest, OriginRoot,
 };
 #[cfg(feature = "s3")]
 pub use origin::{S3Credentials, S3Origin, S3OriginConfig};

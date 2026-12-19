@@ -104,7 +104,7 @@ A node runs its network miss path only for a requester that is not a participati
 Before the first voucher, a node does this for an open, and nothing more:
 
 - one store lookup;
-- for a blob that the node serves from its own origin, one walk over the origin roots that the request namespace routes to. The walk stops at the first root that proves the size. Each root costs one bounded read of the header of the blob's `.meta` object ([ADR 038 § Size proof](038-bao-verified-range-streaming.md#size-proof)), and the node memoises each answer per hash and root;
+- for a blob that the node serves from its own origin, one walk over the origin roots that the request namespace routes to. The walk stops at the first root that proves the size. Each root costs one bounded read of the header of the blob's `.meta` object ([ADR 038 § Size proof](038-bao-verified-range-streaming.md#size-proof)), and the node memoises each answer per hash and root. A budget for each remote root bounds these reads ([§ Request rate limiting](#request-rate-limiting));
 - for a miss from a requester that is not a participating operator, a DHT lookup and unpaid opens to upstream nodes. The node answers with the size proof that it verified from its upstream, and fills only after the first credit ([ADR 037 § Node serving](037-regional-proxy-warming.md#node-serving-window-paced-pull-through)). The node can keep its upstream discovery stream open and use it as its paid upstream lane;
 - one signature.
 
@@ -296,6 +296,18 @@ The node limits inbound `cdn/client/v1` requests with two layered token buckets.
 Operators set the layers under `[serve.rate_limit]`. A rate of `0` turns a layer off. `cdn/dht/v1` uses the same two layers with its own defaults ([ADR 022 § DHT Rate Limiting](022-content-discovery.md#dht-rate-limiting)).
 
 **Why the node limits unpaid requests.** A request costs the node work before any payment binds it. Most refusals after the node reads the request carry a signed `StreamResponse`. An origin-only node reads the `.meta` header of an unseen hash from its backend before it checks a lane or a payment. An unseen pool or signer costs a chain read. Without a limit, a peer can spend the node's signing capacity, origin requests and RPC quota on requests that never pay.
+
+**Presence-read budget.** A remote origin root (S3, R2, B2 or HTTP) bills each `.meta` read. A flood of random hashes never repeats a hash, so the memo does not bound it. The node therefore gives each remote root a budget for the reads that unpaid requests cause: 20 reads/sec, with a burst of 200. These values are constants.
+
+- While the budget lasts, an unseen hash costs one `.meta` read.
+- When the budget is spent, the node lists the `.decdn/{hh}/` prefix of the hash. A hash that the listing does not name is not held, and the node does not read it. A hash that the listing names gets its `.meta` read.
+- A listing stands for 60 seconds for each page of 1000 keys. The rate of list requests thus does not grow with the root. Until a listing expires, content published after it reads as not held.
+- A root can have no listing: an HTTP origin, a bucket that refuses list requests, or a prefix longer than 8 pages. When its budget is spent, the node refuses an unseen hash as an origin fault. It does not memoise this refusal.
+- A hash that the node holds, pins or has indexed is always worth a read. The reads that the node makes for itself use no budget, and neither does a filesystem root.
+
+The node lists only after the budget is spent, because a store bills one list request at about the price of twelve reads, and because a listing hides content that is newer than it.
+
+Failed reads for unpaid requests count toward a circuit breaker of their own. They cannot stop the range reads of paid streams.
 
 **Why these defaults.** One request is one stream, and an honest client opens one stream per pull leg, with up to 100 at once on one connection ([§ Concurrent stream limits](#concurrent-stream-limits)). A discovery open is one stream too, so a fetch spends one request on each candidate before it pays. A node pulling on a cache miss shares one `NodeId` across all its pulls. A requester reads a `RATE_LIMITED` reset as back-off, not as a fault.
 

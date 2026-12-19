@@ -21,6 +21,7 @@
 //! false` on `aws-sdk-s3` and `aws-config` — bringing it in would force a
 //! second parallel TLS implementation into the dep tree.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -32,13 +33,18 @@ use aws_sdk_s3::Client;
 use aws_sdk_s3::config::Region;
 use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::operation::get_object::GetObjectError;
+use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error;
 use aws_smithy_http_client::{Builder as HttpBuilder, tls};
 use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use aws_smithy_types::retry::RetryConfig;
 use bytes::{Bytes, BytesMut};
 
 use super::io_runtime::IoRuntime;
-use super::{Origin, OriginKind, OriginRangeFetch, OriginRangeRequest, OriginUrl};
+use super::{
+    MAX_META_SHARD_PAGES, MetaShard, Origin, OriginKind, OriginRangeFetch, OriginRangeRequest,
+    OriginUrl,
+};
+use crate::Hash;
 use crate::error::OriginPullError;
 
 /// Validated, runtime-ready configuration for an [`S3Origin`].
@@ -453,6 +459,22 @@ impl S3Origin {
     }
 }
 
+/// Classify a failed `ListObjectsV2`. A listing has no "missing" answer: a
+/// 404 names a bucket that does not exist.
+fn classify_list_error(err: SdkError<ListObjectsV2Error>, log_target: &str) -> OriginPullError {
+    let transient = match &err {
+        SdkError::ServiceError(e) => is_transient_status(e.raw().status().as_u16()),
+        SdkError::TimeoutError(_) | SdkError::DispatchFailure(_) => true,
+        _ => false,
+    };
+    let err = anyhow::Error::from(err).context(format!("{log_target}: S3 ListObjectsV2 failed"));
+    if transient {
+        OriginPullError::Transient(err)
+    } else {
+        OriginPullError::Permanent(err)
+    }
+}
+
 /// The object a `GetObject` asked for does not exist.
 struct Missing;
 
@@ -648,6 +670,50 @@ impl Origin for S3Origin {
     ) -> Pin<Box<dyn Future<Output = Result<OriginRangeFetch, OriginPullError>> + Send + '_>> {
         let object_key = self.object_key(key);
         Box::pin(async move { self.range_at(&object_key, req).await })
+    }
+
+    fn list_meta_shard(
+        &self,
+        shard: u8,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<MetaShard>, OriginPullError>> + Send + '_>> {
+        let dir = self.object_key(&format!("{}/{shard:02x}/", decdn_bao_range::META_DIR));
+        Box::pin(async move {
+            let log_target = format!("s3://{}/{dir} (listing)", self.bucket);
+            let mut hashes = HashSet::new();
+            let mut token: Option<String> = None;
+            for pages in 1..=MAX_META_SHARD_PAGES {
+                let page = self
+                    .io
+                    .run(
+                        self.client
+                            .list_objects_v2()
+                            .bucket(self.bucket.as_ref())
+                            .prefix(&dir)
+                            .set_continuation_token(token.take())
+                            .send(),
+                    )
+                    .await?
+                    .map_err(|e| classify_list_error(e, &log_target))?;
+                hashes.extend(
+                    page.contents()
+                        .iter()
+                        .filter_map(|object| object.key()?.strip_prefix(&dir))
+                        .filter_map(decdn_bao_range::hash_from_meta_name)
+                        .filter(|hash| hash.first() == Some(&shard))
+                        .map(Hash::from_bytes),
+                );
+                match page.next_continuation_token() {
+                    Some(next) => token = Some(next.to_owned()),
+                    None if page.is_truncated() == Some(true) => {
+                        return Err(OriginPullError::Permanent(anyhow::anyhow!(
+                            "{log_target}: a truncated page carries no continuation token"
+                        )));
+                    }
+                    None => return Ok(Some(MetaShard { hashes, pages })),
+                }
+            }
+            Ok(None)
+        })
     }
 }
 

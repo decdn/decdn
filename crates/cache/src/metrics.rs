@@ -189,6 +189,34 @@ pub struct CacheMetrics {
     /// `decdn_cache_origin_probe_failures_total`.
     pub origin_probe_failures: Counter,
 
+    /// Requests for an unseen hash that a remote origin root answered "not
+    /// held" from its `.meta` listing, with no read of the hash's own `.meta`,
+    /// because the root's presence-read budget was spent. Counted once per
+    /// root.
+    ///
+    /// A nonzero rate means requests for unseen hashes arrive faster than the
+    /// budget, which a random-hash flood does. Content published after the
+    /// listing reads as not held until the listing expires, one minute for
+    /// each 1000 blobs of its shard.
+    ///
+    /// Field name omits `_total`: the `OpenMetrics` encoder appends it
+    /// automatically, so the emitted name is
+    /// `decdn_cache_origin_presence_listed_absent_total`.
+    pub origin_presence_listed_absent: Counter,
+
+    /// Requests for an unseen hash that a remote origin root refused with no
+    /// read, because the root's presence-read budget was spent and the root
+    /// has no listing to answer from: an HTTP origin, a bucket that refuses
+    /// list requests, or a shard too long to list. Counted once per root.
+    ///
+    /// The sibling of `origin_presence_listed_absent`, and the more severe of
+    /// the two: the refused hash may be content the origin holds.
+    ///
+    /// Field name omits `_total`: the `OpenMetrics` encoder appends it
+    /// automatically, so the emitted name is
+    /// `decdn_cache_origin_presence_budget_refusals_total`.
+    pub origin_presence_budget_refusals: Counter,
+
     /// Origins whose `enumerate` failed during a rescan, counted once per origin
     /// per rescan.
     ///

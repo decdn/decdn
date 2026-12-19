@@ -672,8 +672,8 @@ impl ClientHandler {
         // node asks its OWN backend whether a root that serves the request's
         // namespace (any root, for the zero namespace) publishes a verifying
         // `.meta` for this content hash. The probe is memoized
-        // (short negative TTL), so a foreign-hash flood costs at most one
-        // backend round-trip per hash per negative-TTL window. Above the
+        // (short negative TTL), and a flood of distinct foreign hashes is held
+        // to each remote root's presence-read budget. Above the
         // cache-hit branch on purpose: a foreign blob already sitting in this
         // node's cache (e.g. seeded by an earlier relay) is still declined, so
         // the policy is categorical rather than "foreign misses only".
@@ -689,7 +689,11 @@ impl ClientHandler {
         // path below. Both sign `Declined`: this node will not serve the hash
         // during this fetch.
         if !self.relay_foreign_namespaces {
-            match self.cache.origin_presence(hash, req.namespace_id).await {
+            match self
+                .cache
+                .origin_presence_for_request(hash, req.namespace_id)
+                .await
+            {
                 decdn_cache::OriginPresence::Present(_) => {}
                 decdn_cache::OriginPresence::Absent => {
                     // The probe reads a withdrawn hash as absent. Keep the
@@ -843,7 +847,11 @@ impl ClientHandler {
             // OWNS the local origin pull; a concurrent one ATTACHES as an observer
             // and streams the same filling cache to its own client (no double
             // origin egress).
-            match self.cache.origin_presence(hash, req.namespace_id).await {
+            match self
+                .cache
+                .origin_presence_for_request(hash, req.namespace_id)
+                .await
+            {
                 // The memo says present but the kept proof cannot be read
                 // back: an origin fault, latched like any other (#1129).
                 decdn_cache::OriginPresence::Present(total)

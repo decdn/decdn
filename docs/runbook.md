@@ -816,6 +816,34 @@ sustained nonzero rate means the rescan cadence is racing a backend that cannot
 serve it; raise `cache.fs_rescan_interval_sec` or the origin's request budget
 rather than restarting.
 
+## Origin presence budget spent
+
+**Symptoms:** requests for content the node has not served lately are refused,
+or content published in the last few minutes reads as not held, while content in
+the cache still serves.
+
+**Detect:** `decdn_cache_origin_presence_listed_absent_total` or
+`decdn_cache_origin_presence_budget_refusals_total` rising.
+
+**What it means:** requests for unseen hashes arrive faster than 20 a second for
+one S3 or HTTP origin root, usually a flood of random hashes. Each would cost a
+billed read of a `.decdn/{hh}/{H}.meta` object, so the node stops reading and
+answers from a listing of the `.decdn/{hh}/` prefix instead
+([ADR 005 § Request rate limiting](../adr/005-protocol.md#request-rate-limiting)).
+
+- `listed_absent` is the protection at work. Published content still serves. A
+  blob published after the listing appears when the listing expires: one minute
+  for each 1000 blobs of its prefix.
+- `budget_refusals` means a root has no listing to answer from, so the node
+  refuses hashes it may hold until the flood passes. An HTTP origin has none. For
+  an S3 root, look for a `listing failed` line at `WARN` and give the node's
+  credentials permission to list the bucket (`s3:ListBucket` on AWS). A root of
+  more than about two million blobs is too long to list.
+
+**Act:** pin the hashes that must serve through a flood (`cache.pinned_hashes`).
+The node reads pinned hashes whatever the budget. To shed the flood itself, lower
+the request limits under `[serve.rate_limit]`.
+
 ## Origin misses its own content
 
 **Symptoms:** clients get `NotFound` or `Declined` for a hash the origin

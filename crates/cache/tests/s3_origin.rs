@@ -19,14 +19,16 @@ use std::sync::Arc;
 
 use aws_sdk_s3::Client;
 use aws_sdk_s3::operation::get_object::{GetObjectError, GetObjectOutput};
+use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
+use aws_sdk_s3::types::Object;
 use aws_sdk_s3::types::error::NoSuchKey;
 use aws_smithy_mocks::{Rule, RuleMode, mock, mock_client};
 use aws_smithy_types::byte_stream::ByteStream;
 use aws_smithy_types::retry::RetryConfig;
 use decdn_cache::test_util::{meta_object, root};
 use decdn_cache::{
-    ANY_NAMESPACE, CacheEngine, Hash, Origin, OriginPresence, OriginPullError, OriginRangeFetch,
-    OriginRangeRequest, S3Origin,
+    ANY_NAMESPACE, CacheEngine, Hash, MAX_META_SHARD_PAGES, Origin, OriginPresence,
+    OriginPullError, OriginRangeFetch, OriginRangeRequest, S3Origin,
 };
 
 /// Bucket used across tests. Matching constants on every rule keep the test
@@ -486,4 +488,118 @@ async fn s3_read_range_missing_and_short() -> anyhow::Result<()> {
         origin.read_range("short", req).await.err(),
         "answered 2 bytes for a 8-byte range",
     )
+}
+
+/// The shard the listing tests read.
+const SHARD: u8 = 0xab;
+
+/// The `n`th hash of [`SHARD`].
+const fn shard_hash(n: u8) -> Hash {
+    let mut bytes = [n; 32];
+    bytes[0] = SHARD;
+    Hash::from_bytes(bytes)
+}
+
+/// One list page that holds `keys`, with a continuation token when `next`.
+fn list_page(keys: &[String], next: Option<&str>) -> ListObjectsV2Output {
+    ListObjectsV2Output::builder()
+        .set_contents(Some(
+            keys.iter()
+                .map(|key| Object::builder().key(key).build())
+                .collect(),
+        ))
+        .is_truncated(next.is_some())
+        .set_next_continuation_token(next.map(str::to_owned))
+        .build()
+}
+
+/// A shard listing asks for the shard under the configured prefix, follows
+/// the continuation token, and keeps only `.meta` names of the shard.
+#[tokio::test]
+async fn list_meta_shard_reads_every_page_of_the_shard() -> anyhow::Result<()> {
+    let dir = "pub/.decdn/ab/";
+    let key = move |n| format!("{dir}{}.meta", shard_hash(n).to_hex());
+    let first = mock!(Client::list_objects_v2)
+        .match_requests(move |req| {
+            req.bucket() == Some(BUCKET)
+                && req.prefix() == Some(dir)
+                && req.continuation_token().is_none()
+        })
+        .then_output(move || {
+            let strays = [
+                format!("{dir}notes.txt"),
+                format!("{dir}{}.meta", Hash::from_bytes([1; 32]).to_hex()),
+                format!("{dir}deeper/{}.meta", shard_hash(9).to_hex()),
+            ];
+            list_page(&[vec![key(1)], strays.to_vec()].concat(), Some("t1"))
+        });
+    let second = mock!(Client::list_objects_v2)
+        .match_requests(|req| req.continuation_token() == Some("t1"))
+        .then_output(move || list_page(&[key(2)], None));
+    let origin = s3_origin(mock_s3_client(&[&first, &second]), "pub/")?;
+
+    let shard = origin
+        .list_meta_shard(SHARD)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("S3 lists"))?;
+    anyhow::ensure!(shard.pages == 2, "{shard:?}");
+    anyhow::ensure!(
+        shard.hashes == [shard_hash(1), shard_hash(2)].into(),
+        "{shard:?}"
+    );
+    Ok(())
+}
+
+/// An empty shard is an answer, not "cannot list".
+#[tokio::test]
+async fn an_empty_shard_lists_no_hash() -> anyhow::Result<()> {
+    let rule = mock!(Client::list_objects_v2).then_output(|| list_page(&[], None));
+    let origin = s3_origin(mock_s3_client(&[&rule]), "")?;
+    let shard = origin.list_meta_shard(SHARD).await?;
+    anyhow::ensure!(
+        shard
+            .as_ref()
+            .is_some_and(|s| s.hashes.is_empty() && s.pages == 1),
+        "{shard:?}"
+    );
+    Ok(())
+}
+
+/// A shard longer than the page cap has no answer, and the listing stops at
+/// the cap.
+#[tokio::test]
+async fn a_shard_past_the_page_cap_has_no_listing() -> anyhow::Result<()> {
+    let token = std::sync::atomic::AtomicU32::new(0);
+    let rule = mock!(Client::list_objects_v2).then_output(move || {
+        let n = token.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        list_page(&[], Some(&format!("t{n}")))
+    });
+    let origin = s3_origin(mock_s3_client_match_any(&[&rule]), "")?;
+    anyhow::ensure!(origin.list_meta_shard(SHARD).await?.is_none());
+    anyhow::ensure!(
+        rule.num_calls() == usize::try_from(MAX_META_SHARD_PAGES)?,
+        "{} pages",
+        rule.num_calls()
+    );
+    Ok(())
+}
+
+/// A refused listing is permanent and a throttled one transient; neither is
+/// an empty shard.
+#[tokio::test]
+async fn a_failed_shard_listing_is_an_error() -> anyhow::Result<()> {
+    for (status, transient) in [(403, false), (503, true)] {
+        let rule = mock!(Client::list_objects_v2)
+            .sequence()
+            .http_status(status, None)
+            .build();
+        let origin = s3_origin(mock_s3_client(&[&rule]), "")?;
+        let err = origin.list_meta_shard(SHARD).await.err();
+        anyhow::ensure!(
+            err.as_ref().is_some_and(|e| e.is_transient() == transient),
+            "{status}: {err:?}"
+        );
+        anyhow::ensure!(rule.num_calls() == 1);
+    }
+    Ok(())
 }
