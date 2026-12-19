@@ -417,4 +417,43 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         assertTrue(oa.isAuthorizedOrigin(1, third));
         assertFalse(oa.isAuthorizedOrigin(1, to));
     }
+
+    /// Seating the new address drops the old seat, so the set never holds
+    /// both and the event names the old address.
+    function test_addOrigin_dropsTheSeatOfTheAddressThatMigratedToIt() public {
+        OriginAssignment oa = _seatFrom(1);
+        _migrate();
+        address publisher = makeAddr("publisher");
+
+        vm.expectEmit(true, true, true, true, address(oa));
+        emit OriginAssignment.InactiveOriginPruned(1, from, publisher);
+        vm.prank(publisher);
+        oa.addOrigin(1, to);
+
+        address[] memory seats = oa.getOrigins(1);
+        assertEq(seats.length, 1);
+        assertEq(seats[0], to);
+    }
+
+    /// A removal of the new address lasts: a prune of the old address does
+    /// not seat it again.
+    function test_pruneDoesNotRestoreARemovedOrigin() public {
+        OriginAssignment oa = _seatFrom(1);
+        _migrate();
+        address publisher = makeAddr("publisher");
+        vm.startPrank(publisher);
+        oa.addOrigin(1, to);
+        oa.removeOrigin(1, to);
+        vm.stopPrank();
+
+        // `addOrigin` dropped the old seat, so the prune has no seat to move.
+        vm.prank(makeAddr("anyone"));
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.NotAuthorizedOrigin.selector, uint256(1), from));
+        oa.pruneInactiveOrigin(1, from);
+
+        assertFalse(oa.isAuthorizedOrigin(1, to), "removed origin is seated again");
+        assertFalse(oa.isAuthorizedOrigin(1, from));
+        assertEq(oa.getOrigins(1).length, 0);
+        assertEq(oa.assignedNamespaceCount(), 0);
+    }
 }

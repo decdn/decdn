@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import { Test } from "forge-std/Test.sol";
+import { Test, Vm } from "forge-std/Test.sol";
 import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.sol";
 
 import { OriginAssignment } from "../src/OriginAssignment.sol";
@@ -517,6 +517,125 @@ contract OriginAssignmentTest is Test {
 
         assertTrue(oa.isAuthorizedOrigin(NS, opD));
         assertEq(oa.getOrigins(NS).length, 10);
+    }
+
+    /// Seating the end of a two-hop chain drops the seat of the address the
+    /// chain starts at, so one operator never holds two seats.
+    function test_addOrigin_dropsSeatOfTwoHopPredecessor() public {
+        _vet(publisher);
+        _seat(opA);
+        address opD = address(0xD);
+        address opE = address(0xE);
+        opReg.setRegistered(opA, false);
+        opReg.setMigratedTo(opA, opD);
+        opReg.setMigratedTo(opD, opE);
+        opReg.setRegistered(opE, true);
+
+        vm.expectEmit(true, true, true, true);
+        emit OriginAssignment.InactiveOriginPruned(NS, opA, publisher);
+        vm.expectEmit(true, true, true, true);
+        emit OriginAssignment.OriginAdded(NS, opE, publisher);
+        _seat(opE);
+
+        address[] memory seats = oa.getOrigins(NS);
+        assertEq(seats.length, 1);
+        assertEq(seats[0], opE);
+        assertEq(oa.assignedNamespaceCount(), 1);
+    }
+
+    /// The dropped predecessor frees its slot first, so a full set takes the
+    /// address it migrated to.
+    function test_addOrigin_atCapTakesSuccessorOfSeatedAddress() public {
+        _vet(publisher);
+        _seatFull();
+        address opD = address(0xD);
+        address first = address(0x1000);
+        opReg.setRegistered(first, false);
+        opReg.setMigratedTo(first, opD);
+        opReg.setRegistered(opD, true);
+
+        vm.expectEmit(true, true, true, true);
+        emit OriginAssignment.InactiveOriginPruned(NS, first, publisher);
+        _seat(opD);
+
+        assertTrue(oa.isAuthorizedOrigin(NS, opD));
+        assertFalse(oa.isAuthorizedOrigin(NS, first));
+        assertEq(oa.getOrigins(NS).length, 10);
+    }
+
+    /// A seat whose chain ends at a different address stays seated, and the
+    /// add emits no `InactiveOriginPruned`.
+    function test_addOrigin_keepsSeatsWhoseChainEndsElsewhere() public {
+        _vetAndSeatBoth();
+        address opD = address(0xD);
+        opReg.setRegistered(opA, false);
+        opReg.setMigratedTo(opA, opD);
+        opReg.setRegistered(opD, true);
+
+        vm.recordLogs();
+        _seat(opC);
+
+        assertEq(_countPruned(), 0);
+        assertTrue(oa.isAuthorizedOrigin(NS, opA));
+        assertTrue(oa.isAuthorizedOrigin(NS, opB));
+        assertTrue(oa.isAuthorizedOrigin(NS, opC));
+        assertEq(oa.getOrigins(NS).length, 3);
+    }
+
+    /// A full set whose migrated seat ends elsewhere frees no slot, so an
+    /// unrelated add still meets the cap and the seat stays.
+    function test_addOrigin_atCapRevertsWhenNoSeatChainsToOperator() public {
+        _vet(publisher);
+        _seatFull();
+        address opD = address(0xD);
+        address first = address(0x1000);
+        opReg.setRegistered(first, false);
+        opReg.setMigratedTo(first, opD);
+        opReg.setRegistered(opD, true);
+
+        vm.prank(publisher);
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.TooManyOrigins.selector, uint256(11), uint256(10)));
+        oa.addOrigin(NS, opB);
+
+        assertTrue(oa.isAuthorizedOrigin(NS, first));
+    }
+
+    /// One add drops every seat whose chain ends at the operator, a seated
+    /// middle hop included, and keeps the rest. The registry never lets two
+    /// chains share an end, but the loop must not stop after one drop or
+    /// skip the address a removal swaps in.
+    function test_addOrigin_dropsEveryPredecessorInOneCall() public {
+        _vet(publisher);
+        address opD = address(0xD);
+        address opE = address(0xE);
+        opReg.setRegistered(opD, true);
+        _seat(opA);
+        _seat(opB);
+        _seat(opC);
+        _seat(opD);
+        opReg.setRegistered(opA, false);
+        opReg.setRegistered(opC, false);
+        opReg.setRegistered(opD, false);
+        opReg.setMigratedTo(opA, opD);
+        opReg.setMigratedTo(opD, opE);
+        opReg.setMigratedTo(opC, opE);
+        opReg.setRegistered(opE, true);
+
+        vm.recordLogs();
+        _seat(opE);
+
+        assertEq(_countPruned(), 3);
+        assertTrue(oa.isAuthorizedOrigin(NS, opB));
+        assertTrue(oa.isAuthorizedOrigin(NS, opE));
+        assertEq(oa.getOrigins(NS).length, 2);
+    }
+
+    /// @dev The `InactiveOriginPruned` events since `vm.recordLogs`.
+    function _countPruned() internal view returns (uint256 n) {
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i = 0; i < logs.length; ++i) {
+            if (logs[i].topics[0] == OriginAssignment.InactiveOriginPruned.selector) ++n;
+        }
     }
 
     // -----------------------------------------------------------------
