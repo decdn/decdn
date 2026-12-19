@@ -589,7 +589,8 @@ pub(crate) async fn holder_snapshot(
                         hashes.insert(hash);
                     }
                     decdn_cache::OriginPresence::Absent => {}
-                    decdn_cache::OriginPresence::Fault => {
+                    decdn_cache::OriginPresence::Fault
+                    | decdn_cache::OriginPresence::OverBudget => {
                         ownership_probe_faults = ownership_probe_faults.saturating_add(1);
                     }
                 }

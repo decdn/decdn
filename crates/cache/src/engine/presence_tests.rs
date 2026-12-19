@@ -320,8 +320,8 @@ async fn a_root_that_cannot_list_refuses_past_the_budget() -> anyhow::Result<()>
             .await
         {
             OriginPresence::Absent => {}
-            OriginPresence::Fault => refused = Some(unseen(n)),
-            OriginPresence::Present(size) => anyhow::bail!("present at {size}"),
+            OriginPresence::OverBudget => refused = Some(unseen(n)),
+            other => anyhow::bail!("{other:?}"),
         }
     }
     let refused = refused.ok_or_else(|| anyhow::anyhow!("nothing was refused"))?;
@@ -373,8 +373,32 @@ async fn held_content_answers_past_the_budget() -> anyhow::Result<()> {
         engine
             .origin_presence_for_request(stranger.hash, ANY_NAMESPACE)
             .await
-            == OriginPresence::Fault,
+            == OriginPresence::OverBudget,
         "a hash the node does not know is refused"
+    );
+    Ok(())
+}
+
+/// Held content does not wait for a listing, so one that hangs refuses only
+/// hashes the node does not know.
+#[tokio::test]
+async fn held_content_does_not_wait_for_a_listing() -> anyhow::Result<()> {
+    let mut bucket = Bucket::new(OriginKind::S3);
+    bucket.list_delay = Some(Duration::from_secs(60));
+    let data = [7u8; 10_000];
+    let object = bucket.publish("stored.bin", &data)?;
+    let (engine, _tmp) = engine_over(Arc::new(bucket)).await?;
+    engine.insert_blob(Bytes::copy_from_slice(&data)).await?;
+    engine.spend_presence_budget(HOUR);
+    engine.set_origin_probe_config(OriginProbePolicy {
+        timeout: Duration::from_millis(500),
+        ..OriginProbePolicy::default()
+    });
+    anyhow::ensure!(
+        engine
+            .origin_presence_for_request(object.hash, ANY_NAMESPACE)
+            .await
+            == OriginPresence::Present(object.size)
     );
     Ok(())
 }
@@ -417,7 +441,7 @@ async fn a_slow_listing_refuses_and_charges_no_breaker() -> anyhow::Result<()> {
         timeout: Duration::from_millis(5),
         ..OriginProbePolicy::default()
     });
-    anyhow::ensure!(flood(&engine, 0, 20).await == Some(OriginPresence::Fault));
+    anyhow::ensure!(flood(&engine, 0, 20).await == Some(OriginPresence::OverBudget));
     anyhow::ensure!(metrics.origin_presence_budget_refusals.get() == 20);
     anyhow::ensure!(breakers(&engine) == Some((BreakerState::Closed, BreakerState::Closed)));
     Ok(())
@@ -433,7 +457,7 @@ async fn a_kept_root_keeps_its_budget() -> anyhow::Result<()> {
     kept.namespaces.push(crate::test_util::namespace(9));
     let swap = engine.set_origins(vec![kept]);
     anyhow::ensure!(swap.kept == 1, "{swap:?}");
-    anyhow::ensure!(flood(&engine, 0, 1).await == Some(OriginPresence::Fault));
+    anyhow::ensure!(flood(&engine, 0, 1).await == Some(OriginPresence::OverBudget));
     Ok(())
 }
 
@@ -471,8 +495,14 @@ async fn a_read_after_a_listing_is_not_charged() -> anyhow::Result<()> {
         engine
             .origin_presence_for_request(object.hash, ANY_NAMESPACE)
             .await
-            == OriginPresence::Fault
+            == OriginPresence::OverBudget,
+        "the listing took the read's time, which says nothing about the origin"
     );
     anyhow::ensure!(breakers(&engine) == Some((BreakerState::Closed, BreakerState::Closed)));
+    anyhow::ensure!(
+        engine
+            .memoised_presence(object.hash, ANY_NAMESPACE, false)
+            .is_none()
+    );
     Ok(())
 }

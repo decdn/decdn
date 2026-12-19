@@ -91,7 +91,7 @@ fn hash(shard: u8, n: u8) -> Hash {
 
 fn shard_of(hashes: &[Hash], pages: u32) -> Answer {
     Answer::Shard(MetaShard {
-        hashes: hashes.iter().copied().collect(),
+        hashes: hashes.to_vec(),
         pages,
     })
 }
@@ -128,6 +128,18 @@ async fn one_listing_answers_its_whole_shard() {
     assert_eq!(lister.calls(), 2, "another shard is another listing");
 }
 
+/// A backend lists in any order, and every hash it names is found.
+#[tokio::test(start_paused = true)]
+async fn a_listing_in_any_order_finds_every_hash() {
+    let hashes = [5, 1, 4, 2, 3].map(|n| hash(1, n));
+    let lister = Lister::new(shard_of(&hashes, 1), Duration::ZERO);
+    let origin = as_origin(&lister);
+    let budget = PresenceBudget::default();
+    for hash in hashes {
+        assert_eq!(budget.listed(&origin, hash).await, Listed::Yes);
+    }
+}
+
 /// A listing of three pages stands for three minutes, then is read again and
 /// shows what was published since.
 #[tokio::test(start_paused = true)]
@@ -144,21 +156,53 @@ async fn a_listing_stands_for_a_minute_a_page() {
     assert_eq!(lister.calls(), 2);
 }
 
-/// A backend that cannot list, or refuses to, is asked once a minute.
+/// A backend that refuses to list is asked once a minute.
 #[tokio::test(start_paused = true)]
-async fn no_listing_is_unknown_and_stands_for_a_minute() {
-    for answer in [Answer::Unsupported, Answer::Fails] {
-        let lister = Lister::new(answer, Duration::ZERO);
-        let origin = as_origin(&lister);
-        let budget = PresenceBudget::default();
-        for n in 0..20 {
-            assert_eq!(budget.listed(&origin, hash(1, n)).await, Listed::Unknown);
-        }
-        assert_eq!(lister.calls(), 1);
-        tokio::time::advance(Duration::from_secs(61)).await;
-        assert_eq!(budget.listed(&origin, hash(1, 1)).await, Listed::Unknown);
-        assert_eq!(lister.calls(), 2);
+async fn a_failed_listing_is_unknown_and_stands_for_a_minute() {
+    let lister = Lister::new(Answer::Fails, Duration::ZERO);
+    let origin = as_origin(&lister);
+    let budget = PresenceBudget::default();
+    for n in 0..20 {
+        assert_eq!(budget.listed(&origin, hash(1, n)).await, Listed::Unknown);
     }
+    assert_eq!(lister.calls(), 1);
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert_eq!(budget.listed(&origin, hash(1, 1)).await, Listed::Unknown);
+    assert_eq!(lister.calls(), 2);
+}
+
+/// A shard too long to list costs a full set of pages to find out, so that
+/// answer stands as long as a listing of that many pages.
+#[tokio::test(start_paused = true)]
+async fn a_shard_too_long_to_list_is_not_listed_every_minute() {
+    let lister = Lister::new(Answer::Unsupported, Duration::ZERO);
+    let origin = as_origin(&lister);
+    let budget = PresenceBudget::default();
+    assert_eq!(budget.listed(&origin, hash(1, 1)).await, Listed::Unknown);
+    tokio::time::advance(Duration::from_secs(479)).await;
+    assert_eq!(budget.listed(&origin, hash(1, 1)).await, Listed::Unknown);
+    assert_eq!(lister.calls(), 1);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    budget.listed(&origin, hash(1, 1)).await;
+    assert_eq!(lister.calls(), 2);
+}
+
+/// A refresh that fails keeps the listing it was to replace, and tries again
+/// a minute later.
+#[tokio::test(start_paused = true)]
+async fn a_failed_refresh_keeps_the_last_listing() {
+    let lister = Lister::new(shard_of(&[hash(1, 1)], 1), Duration::ZERO);
+    let origin = as_origin(&lister);
+    let budget = PresenceBudget::default();
+    assert_eq!(budget.listed(&origin, hash(1, 1)).await, Listed::Yes);
+    *lister.answer.lock().unwrap_or_else(PoisonError::into_inner) = Answer::Fails;
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert_eq!(budget.listed(&origin, hash(1, 1)).await, Listed::Yes);
+    assert_eq!(budget.listed(&origin, hash(1, 2)).await, Listed::No);
+    assert_eq!(lister.calls(), 2);
+    *lister.answer.lock().unwrap_or_else(PoisonError::into_inner) = shard_of(&[hash(1, 2)], 1);
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert_eq!(budget.listed(&origin, hash(1, 2)).await, Listed::Yes);
 }
 
 /// Concurrent callers share one listing, and one that gives up early does not

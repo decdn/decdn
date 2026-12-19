@@ -22,7 +22,6 @@ mod log_capture;
 #[cfg(feature = "s3")]
 pub mod s3;
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -147,8 +146,8 @@ pub const MAX_META_SHARD_PAGES: u32 = 8;
 /// shard holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetaShard {
-    /// The listed hashes.
-    pub hashes: HashSet<Hash>,
+    /// The listed hashes, in no particular order.
+    pub hashes: Vec<Hash>,
     /// How many list requests the listing took, at least 1.
     pub pages: u32,
 }
@@ -213,8 +212,9 @@ pub trait Origin: std::fmt::Debug + Send + Sync + 'static {
     /// The default returns an empty list. Only an *enumerable* backend
     /// overrides it: the local filesystem, whose `.decdn` directory listing
     /// is the hash set. HTTP has no listing endpoint, and an S3 bucket is
-    /// deliberately not walked whole (its listing is unbounded), so remote origins are advertised via the operator's
-    /// `pinned_hashes` instead of this method.
+    /// deliberately not walked whole (its listing is unbounded), so remote
+    /// origins are advertised via the operator's `pinned_hashes` instead of
+    /// this method.
     ///
     /// Enumeration is *presence-only* (trust model): it reads file names,
     /// never contents. Callers verify served bytes against the content

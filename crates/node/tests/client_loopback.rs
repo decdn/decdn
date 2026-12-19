@@ -9722,7 +9722,7 @@ async fn a_request_for_an_unseen_hash_spends_the_presence_budget() -> anyhow::Re
         cache.spend_presence_budget(Duration::from_secs(3600));
 
         let (store, signer, deposit) = seeded_store()?;
-        let (target, _server_eth_addr, server_ep, server_task, _metrics) = if origin_only {
+        let (target, _server_eth_addr, server_ep, server_task, metrics) = if origin_only {
             spawn_origin_only_server_with_metrics(cache, store).await?
         } else {
             spawn_pull_through_server(cache, store).await?
@@ -9740,7 +9740,18 @@ async fn a_request_for_an_unseen_hash_spends_the_presence_budget() -> anyhow::Re
             Duration::from_secs(20),
         )
         .await;
-        anyhow::ensure!(res.is_err(), "nothing can serve the hash");
+        let refusal = res.err().map_or_else(String::new, |e| e.to_string());
+        anyhow::ensure!(
+            refusal.contains("NotFound"),
+            "the shortage passes, so the client must not read it as a lasting decline: {refusal}"
+        );
+        anyhow::ensure!(
+            metric_line_present(
+                &metrics.encode()?,
+                "decdn_serve_stream_rejected_internal_error_total 0"
+            ),
+            "a spent budget is not a node fault"
+        );
         anyhow::ensure!(
             cache_metrics.origin_presence_budget_refusals.get() == 1,
             "origin_only={origin_only}: {} refusals",

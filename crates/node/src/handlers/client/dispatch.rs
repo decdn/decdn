@@ -708,6 +708,18 @@ impl ClientHandler {
                         .respond_error(&mut send, &req, reason, rate_per_mb)
                         .await;
                 }
+                // "Not now", as any other shed of miss work: the shortage passes
+                // in a moment, and the client may retry or ask another node.
+                decdn_cache::OriginPresence::OverBudget => {
+                    return self
+                        .respond_error(
+                            &mut send,
+                            &req,
+                            ServeRejectReason::LoadShedMiss,
+                            rate_per_mb,
+                        )
+                        .await;
+                }
                 decdn_cache::OriginPresence::Fault => {
                     return self
                         .respond_error(
@@ -906,8 +918,11 @@ impl ClientHandler {
                     .await;
                 }
                 // No origin holds the blob, or no origin is configured at all:
-                // nothing is served from the origin.
-                decdn_cache::OriginPresence::Absent => {}
+                // nothing is served from the origin. Over budget, the backend
+                // may hold the blob but the node may not look now: another
+                // holder can still serve it, and with none the refusal is
+                // `NotFound`, "not now".
+                decdn_cache::OriginPresence::Absent | decdn_cache::OriginPresence::OverBudget => {}
                 // An origin fault latches `fault_seen` (#1129) so a later-tier
                 // miss reports InternalError not NotFound. The probe logs the
                 // cause when it memoises the fault.

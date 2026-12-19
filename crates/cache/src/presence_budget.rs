@@ -12,14 +12,15 @@
 //! it. So a listing stands for a time that grows with its page count, which
 //! holds the rate of list requests flat for a root of any size.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use crate::Hash;
-use crate::origin::Origin;
+use crate::error::OriginPullError;
+use crate::origin::{MAX_META_SHARD_PAGES, Origin};
 
 /// Time between two unproven reads once the burst is spent: 20 a second.
 const READ_INTERVAL: Duration = Duration::from_millis(50);
@@ -46,8 +47,8 @@ pub(crate) enum Listed {
 /// One shard's listing, or the fact that it has none, until `expires_at`.
 #[derive(Debug)]
 struct Listing {
-    /// `None` when the root has no listing for the shard.
-    hashes: Option<HashSet<Hash>>,
+    /// Sorted; `None` when the root has no listing for the shard.
+    hashes: Option<Vec<Hash>>,
     expires_at: Instant,
 }
 
@@ -108,9 +109,10 @@ impl PresenceBudget {
             let origin = Arc::clone(origin);
             // The task owns the lock until the listing stands. It fails only
             // when the runtime shuts down or the backend panics, and leaves
-            // the slot as it was.
+            // the slot empty.
             let listing = tokio::spawn(async move {
-                *held = Some(list(&*origin, shard).await);
+                let last = held.take().and_then(|l| l.hashes);
+                *held = Some(list(&*origin, shard, last).await);
                 held
             });
             match listing.await {
@@ -119,41 +121,53 @@ impl PresenceBudget {
             }
         }
         match held.as_ref().and_then(|l| l.hashes.as_ref()) {
-            Some(hashes) if hashes.contains(&hash) => Listed::Yes,
+            Some(hashes) if hashes.binary_search(&hash).is_ok() => Listed::Yes,
             Some(_) => Listed::No,
             None => Listed::Unknown,
         }
     }
 }
 
-/// List `shard` of `origin`. A failed listing stands as no listing for one
-/// page's time, so a backend that refuses list requests is not asked again on
-/// every request.
-async fn list(origin: &dyn Origin, shard: u8) -> Listing {
-    let listed = tokio::time::timeout(LISTING_TIMEOUT, origin.list_meta_shard(shard)).await;
+/// List `shard` of `origin`, in place of the expired listing `last`.
+///
+/// A listing that fails leaves `last` standing for one page's time: it misses
+/// only what was published since, where no listing refuses the whole shard.
+/// The same time keeps a backend that refuses list requests from being asked
+/// on every request. A shard too long to list costs a full set of pages to
+/// find out, so that answer stands as long as they would.
+async fn list(origin: &dyn Origin, shard: u8, last: Option<Vec<Hash>>) -> Listing {
+    let listed = tokio::time::timeout(LISTING_TIMEOUT, origin.list_meta_shard(shard))
+        .await
+        .unwrap_or_else(|_| {
+            Err(OriginPullError::Transient(anyhow::anyhow!(
+                "the listing overran {LISTING_TIMEOUT:?}"
+            )))
+        });
     let (hashes, pages) = match listed {
-        Ok(Ok(Some(found))) => (Some(found.hashes), found.pages.max(1)),
-        Ok(Ok(None)) => (None, 1),
-        Ok(Err(err)) => {
-            tracing::warn!(
-                kind = ?origin.kind(),
-                shard = %format_args!("{shard:02x}"),
-                error = %format_args!("{err:#}"),
-                "origin `.meta` listing failed; until it is tried again, a hash of this shard \
-                 that the node does not hold is refused while the presence-read budget is spent"
-            );
-            (None, 1)
+        Ok(Some(found)) => {
+            let mut hashes = found.hashes;
+            hashes.sort_unstable();
+            (Some(hashes), found.pages.max(1))
         }
-        Err(_) => {
+        Ok(None) => {
+            tracing::debug!(
+                kind = ?origin.kind(),
+                shard = %format_args!("{shard:02x}"),
+                "the origin has no `.meta` listing for this shard"
+            );
+            (None, MAX_META_SHARD_PAGES)
+        }
+        Err(err) => {
             tracing::warn!(
                 kind = ?origin.kind(),
                 shard = %format_args!("{shard:02x}"),
-                timeout = ?LISTING_TIMEOUT,
-                "origin `.meta` listing timed out; until it is tried again, a hash of this \
-                 shard that the node does not hold is refused while the presence-read budget \
-                 is spent"
+                kept_last = last.is_some(),
+                error = %format_args!("{err:#}"),
+                "origin `.meta` listing failed; until it is tried again, a request past the \
+                 presence-read budget is answered from the last listing, or refused when there \
+                 is none"
             );
-            (None, 1)
+            (last, 1)
         }
     };
     Listing {

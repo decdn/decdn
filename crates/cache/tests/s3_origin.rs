@@ -543,10 +543,7 @@ async fn list_meta_shard_reads_every_page_of_the_shard() -> anyhow::Result<()> {
         .await?
         .ok_or_else(|| anyhow::anyhow!("S3 lists"))?;
     anyhow::ensure!(shard.pages == 2, "{shard:?}");
-    anyhow::ensure!(
-        shard.hashes == [shard_hash(1), shard_hash(2)].into(),
-        "{shard:?}"
-    );
+    anyhow::ensure!(shard.hashes == [shard_hash(1), shard_hash(2)], "{shard:?}");
     Ok(())
 }
 

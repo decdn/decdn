@@ -406,7 +406,7 @@ pub struct CacheConfig {
     /// want two entries with the same target for connection-pool
     /// sharding. Hot-reloadable (`decdn node reload` or SIGHUP): the new
     /// list applies to misses that start after the reload, and an entry
-    /// equal to a running one keeps its backend and circuit breaker. A
+    /// equal to a running one keeps its backend and circuit breakers. A
     /// filesystem root whose path is a symlink re-pointed elsewhere is
     /// therefore read through its old target until the entry's path changes
     /// or the node restarts.
@@ -446,13 +446,14 @@ pub struct CacheConfig {
     /// partial sections (e.g. just `max_retries = 5`) get the rest of
     /// the fields filled from defaults.
     pub origin_retry: Option<decdn_config_types::RetryPolicy>,
-    /// Per-origin circuit-breaker policy (#963). Fronts each origin's
-    /// `pull_through` fetch and its `.meta` header, outboard and
-    /// range-window reads (not `enumerate`): after `failure_threshold`
+    /// Per-origin circuit-breaker policy (#963). Each origin has two breakers
+    /// under it: one fronts the `.meta` header, outboard and range-window
+    /// reads of a fill, the other the presence reads that answer whether the
+    /// origin holds a hash (neither fronts `enumerate`). After `failure_threshold`
     /// consecutive origin-unavailable
     /// failures (transient errors that exhausted the retry budget — NOT
     /// 404s or other permanent per-object errors) the breaker trips OPEN
-    /// and fast-fails every read of that origin for `cooldown_ms`
+    /// and fast-fails its reads of that origin for `cooldown_ms`
     /// without incurring any retry/backoff, then admits
     /// `half_open_max_calls` trial pulls to probe recovery. Absent =>
     /// defaults from [`decdn_config_types::CircuitBreakerPolicy::default`]

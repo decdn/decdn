@@ -836,9 +836,12 @@ answers from a listing of the `.decdn/{hh}/` prefix instead
   for each 1000 blobs of its prefix.
 - `budget_refusals` means a root has no listing to answer from, so the node
   refuses hashes it may hold until the flood passes. An HTTP origin has none. For
-  an S3 root, look for a `listing failed` line at `WARN` and give the node's
-  credentials permission to list the bucket (`s3:ListBucket` on AWS). A root of
-  more than about two million blobs is too long to list.
+  an S3 root, look for a `listing failed` line at `WARN`, and for a permission
+  error give the node's credentials permission to list the bucket
+  (`s3:ListBucket` on AWS). A root of more than about two million blobs is too
+  long to list, which logs only at `DEBUG`. Clients see `NotFound`, which they may
+  retry. On an origin-only node these refusals also count in
+  `decdn_serve_stream_rejected_load_shed_miss_total`.
 
 **Act:** pin the hashes that must serve through a flood (`cache.pinned_hashes`).
 The node reads pinned hashes whatever the budget. To shed the flood itself, lower

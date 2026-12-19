@@ -207,7 +207,8 @@ pub struct CacheMetrics {
     /// Requests for an unseen hash that a remote origin root refused with no
     /// read, because the root's presence-read budget was spent and the root
     /// has no listing to answer from: an HTTP origin, a bucket that refuses
-    /// list requests, or a shard too long to list. Counted once per root.
+    /// list requests, or a shard too long to list. Counted once per root. The client sees
+    /// `NotFound` unless another root or node serves the hash.
     ///
     /// The sibling of `origin_presence_listed_absent`, and the more severe of
     /// the two: the refused hash may be content the origin holds.

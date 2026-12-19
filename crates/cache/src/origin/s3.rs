@@ -21,7 +21,6 @@
 //! false` on `aws-sdk-s3` and `aws-config` — bringing it in would force a
 //! second parallel TLS implementation into the dep tree.
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -679,7 +678,7 @@ impl Origin for S3Origin {
         let dir = self.object_key(&format!("{}/{shard:02x}/", decdn_bao_range::META_DIR));
         Box::pin(async move {
             let log_target = format!("s3://{}/{dir} (listing)", self.bucket);
-            let mut hashes = HashSet::new();
+            let mut hashes = Vec::new();
             let mut token: Option<String> = None;
             for pages in 1..=MAX_META_SHARD_PAGES {
                 let page = self

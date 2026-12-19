@@ -1974,7 +1974,9 @@ pub struct DecdnMetrics {
     pub serve_stream_rejected_load_shed_hit: Counter,
     /// `decdn_serve_stream_rejected_load_shed_miss_total`: cache-miss serves shed
     /// under node overload, for any of the three shed reasons (concurrency
-    /// pressure, egress saturation, or per-client fairness). Sibling of
+    /// pressure, egress saturation, or per-client fairness), or on an
+    /// origin-only node whose presence-read budget is spent
+    /// (`decdn_cache_origin_presence_budget_refusals_total`). Sibling of
     /// `serve_stream_rejected_load_shed_hit` on the cache-class axis.
     pub serve_stream_rejected_load_shed_miss: Counter,
     /// `decdn_serve_frame_accounting_fault_total`: a serve leg refused to cut or
