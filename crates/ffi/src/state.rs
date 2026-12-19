@@ -10,7 +10,8 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::payment::Payment;
-use crate::{GetError, Progress};
+use crate::worker::call_listener;
+use crate::{FundingListener, GetError, ListenerError, PoolReplaced as Replaced, Progress};
 
 /// A download's shared state.
 #[derive(Debug)]
@@ -161,12 +162,35 @@ impl State {
     }
 }
 
-/// Reports a bundle's progress to its download.
-pub(crate) struct Observer(pub(crate) Arc<State>);
+/// Reports a bundle's progress to its download, and what the application may
+/// act on to its listener.
+pub(crate) struct Observer {
+    pub(crate) state: Arc<State>,
+    pub(crate) listener: Option<Arc<dyn FundingListener>>,
+}
+
+impl Observer {
+    /// Run `call` with the listener, if there is one, on a thread of its own:
+    /// the pull calls the observer from the task that awaits it.
+    fn tell(
+        &self,
+        call: impl FnOnce(&dyn FundingListener) -> Result<(), ListenerError> + Send + 'static,
+    ) {
+        let Some(listener) = self.listener.clone() else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn(call_listener(listener, call))),
+            Err(err) => tracing::warn!(error = %err, "the funding listener was not called"),
+        }
+    }
+}
 
 impl BundleObserver for Observer {
     fn warning(&self, warning: &str) {
         tracing::warn!(warning, "a download goes on after a fault");
+        let message = warning.to_owned();
+        self.tell(move |listener| listener.warning(message));
     }
 
     fn pool_replaced(&self, replaced: &PoolReplaced) {
@@ -175,15 +199,20 @@ impl BundleObserver for Observer {
             opened = %replaced.opened,
             "a closed payment pool was replaced; it may hold a balance to reclaim"
         );
+        let event = Replaced {
+            closed: replaced.closed.to_string(),
+            opened: replaced.opened.to_string(),
+        };
+        self.tell(move |listener| listener.pool_replaced(event));
     }
 
     fn run_started(&self, total: Option<u64>) {
-        self.0.plan(total);
+        self.state.plan(total);
     }
 
     fn file_started(&self, paths: &[String], _total: u64) -> Arc<dyn FileObserver> {
         Arc::new(BlobObserver {
-            state: Arc::clone(&self.0),
+            state: Arc::clone(&self.state),
             path: paths.first().cloned().unwrap_or_default(),
         })
     }

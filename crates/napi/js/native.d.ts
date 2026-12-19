@@ -18,9 +18,9 @@ export declare class BlobReader {
 /** Downloads `decdn:` URIs. */
 export declare class Client {
   /** Start a download of `uri` to `out`. */
-  get(uri: string, out: string, key: Uint8Array, funds: Funds, onRunningLow?: (event: RunningLow) => void): Download
+  get(uri: string, out: string, key: Uint8Array, funds: Funds, onNotice: (notice: Notice) => void, onRunningLow?: (event: RunningLow) => void): Download
   /** Read `uri` at any offset. */
-  stream(uri: string, key: Uint8Array, funds: Funds, onRunningLow?: (event: RunningLow) => void, readAhead?: number | undefined | null): BlobReader
+  stream(uri: string, key: Uint8Array, funds: Funds, onNotice: (notice: Notice) => void, onRunningLow?: (event: RunningLow) => void, readAhead?: number | undefined | null): BlobReader
   /** Cancel every download and reader, and stop. */
   shutdown(): Promise<void>
 }
@@ -96,6 +96,14 @@ export type Funds =
   | { type: 'Capability'; /** Its `dcap1:` token for the key that pays. */
   token: string }
   | { type: 'Own' }
+
+/** What a download tells the package, which warns the process of it. */
+export type Notice =
+  | { type: 'PoolReplaced'; /** The closed pool. */
+    closed: string; /** The pool that replaces it. */
+  opened: string }
+  | { type: 'Warning'; /** What it was. */
+  message: string }
 
 /** How far a download is. */
 export interface Progress {

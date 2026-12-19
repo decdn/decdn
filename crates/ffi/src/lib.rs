@@ -286,6 +286,18 @@ pub struct RunningLow {
     pub expires_at: u64,
 }
 
+/// A closed payment pool of the paying key, and the pool that replaces it. A
+/// download pays out of the key's current pool, and opens another when that
+/// one is closed.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PoolReplaced {
+    /// The pool that no longer takes deposits, as `0x` and 64 hex digits. It
+    /// may still hold USDC, which the key's owner reclaims on chain.
+    pub closed: String,
+    /// The pool the download pays out of instead, in the same form.
+    pub opened: String,
+}
+
 /// Why the application could not answer a [`FundingListener`] call.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum ListenerError {
@@ -304,18 +316,34 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for ListenerError {
     }
 }
 
-/// Hears that a download's capability runs low. The application implements it.
+/// Hears what a download meets that the application may act on: a capability
+/// that runs low, a closed pool that is replaced, and a fault the download
+/// goes on after. The application implements it.
+///
+/// Each call runs on a thread of its own, and the download goes on meanwhile.
+/// A call that fails is logged and ignored.
 #[uniffi::export(with_foreign)]
 pub trait FundingListener: Send + Sync {
     /// The capability's cap or time runs out, or the nodes refuse it. Get one
     /// with a higher cap and a later expiry from the publisher's backend, and
     /// hand it to [`Download::swap`] or [`BlobReader::swap`], here or later.
     ///
-    /// It is called once for each capability, on a thread of its own. The
-    /// download goes on meanwhile. Once nothing is left to pay with, it waits a
-    /// minute for the swap and then fails with [`GetError::NewCapability`]. Of
-    /// a reader, only the read that waits fails. A call that fails is ignored.
+    /// It is called once for each capability. Once nothing is left to pay
+    /// with, the download waits a minute for the swap and then fails with
+    /// [`GetError::NewCapability`]. Of a reader, only the read that waits
+    /// fails. It is never called with [`Funds::Own`].
     fn running_low(&self, event: RunningLow) -> Result<(), ListenerError>;
+
+    /// The key's pool `event.closed` no longer takes deposits, so the download
+    /// opened `event.opened` and pays out of it. The closed pool may still
+    /// hold USDC to reclaim. It is called once for each replacement, and only
+    /// with [`Funds::Own`]: a publisher's pool is the publisher's to replace.
+    fn pool_replaced(&self, event: PoolReplaced) -> Result<(), ListenerError>;
+
+    /// The download goes on after a fault that does not fail it, such as a
+    /// file of its hidden state that cannot be read or written. `message`
+    /// says what it was.
+    fn warning(&self, message: String) -> Result<(), ListenerError>;
 }
 
 /// How far a download is.
@@ -367,7 +395,8 @@ impl Client {
     ///
     /// `key` is the secp256k1 private key that pays, 32 bytes, and `funds` is
     /// whose money it pays with. `listener` hears of a capability that runs
-    /// low, and of nothing with [`Funds::Own`].
+    /// low, of a closed pool of the key that is replaced, and of a fault the
+    /// download goes on after.
     ///
     /// Use a key with one client at a time: two clients on one capability
     /// spoil each other's payments.

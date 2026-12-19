@@ -88,6 +88,18 @@ const renewed = client.get("decdn:<hash>", "video.mp4", {
 
 If it throws or rejects, the process emits a warning, and it does not hear of that capability again. Once nothing is left to pay with, the download waits a minute for a swap and then fails with `NEW_CAPABILITY`. Start it again with a new token, and it resumes.
 
+## Hear of a replaced pool
+
+With `"own"` funds, a download whose pool is closed opens a new pool for the key and pays out of that. The closed pool may still hold USDC to reclaim. The process emits a `DecdnWarning` with the code `POOL_REPLACED`, whose message names both pools. A fault that the download goes on after is a `DecdnWarning` too, with no code:
+
+```ts
+process.on("warning", (warning) => {
+  if (warning.name === "DecdnWarning" && "code" in warning && warning.code === "POOL_REPLACED") {
+    console.warn(`reclaim later: ${warning.message}`);
+  }
+});
+```
+
 ## Stream a file
 
 `Client.stream` reads at any offset, for a player or a file view. It pays for what you read and for a read-ahead, 16 MiB by default:

@@ -190,31 +190,89 @@ pub struct Progress {
     pub total: Option<f64>,
 }
 
+/// What a download tells the package, which warns the process of it.
+#[napi]
+#[derive(Debug)]
+pub enum Notice {
+    /// A closed pool of the key was replaced. It may still hold USDC.
+    PoolReplaced {
+        /// The closed pool.
+        closed: String,
+        /// The pool that replaces it.
+        opened: String,
+    },
+    /// The download goes on after a fault.
+    Warning {
+        /// What it was.
+        message: String,
+    },
+}
+
 /// The application's `onRunningLow`. Weak: an application that waits for
 /// nothing else can exit.
 type OnRunningLow = ThreadsafeFunction<RunningLow, (), RunningLow, Status, false, true>;
 
+/// The package's own hearing of each [`Notice`]. Weak, as [`OnRunningLow`].
+type OnNotice = ThreadsafeFunction<Notice, (), Notice, Status, false, true>;
+
 /// Posts each event to JavaScript's thread, and does not wait for the answer.
-struct Listener(OnRunningLow);
+struct Listener {
+    on_notice: OnNotice,
+    on_running_low: Option<OnRunningLow>,
+}
+
+/// `status` of a call posted to JavaScript as the listener's answer.
+fn posted(status: Status) -> std::result::Result<(), ListenerError> {
+    match status {
+        Status::Ok => Ok(()),
+        status => Err(ListenerError::Failed {
+            reason: format!("JavaScript did not take the call: {status}"),
+        }),
+    }
+}
+
+impl Listener {
+    fn notice(&self, notice: Notice) -> std::result::Result<(), ListenerError> {
+        posted(
+            self.on_notice
+                .call(notice, ThreadsafeFunctionCallMode::NonBlocking),
+        )
+    }
+}
 
 impl FundingListener for Listener {
     fn running_low(&self, event: decdn_ffi::RunningLow) -> std::result::Result<(), ListenerError> {
+        let Some(on_running_low) = &self.on_running_low else {
+            return Ok(());
+        };
         let event = RunningLow {
             headroom: number(event.headroom),
             projected_need: number(event.projected_need),
             expires_at: number(event.expires_at),
         };
-        match self.0.call(event, ThreadsafeFunctionCallMode::NonBlocking) {
-            Status::Ok => Ok(()),
-            status => Err(ListenerError::Failed {
-                reason: format!("JavaScript did not take the call: {status}"),
-            }),
-        }
+        posted(on_running_low.call(event, ThreadsafeFunctionCallMode::NonBlocking))
+    }
+
+    fn pool_replaced(
+        &self,
+        event: decdn_ffi::PoolReplaced,
+    ) -> std::result::Result<(), ListenerError> {
+        self.notice(Notice::PoolReplaced {
+            closed: event.closed,
+            opened: event.opened,
+        })
+    }
+
+    fn warning(&self, message: String) -> std::result::Result<(), ListenerError> {
+        self.notice(Notice::Warning { message })
     }
 }
 
-fn listener(on_running_low: Option<OnRunningLow>) -> Option<Arc<dyn FundingListener>> {
-    on_running_low.map(|call| Arc::new(Listener(call)) as Arc<dyn FundingListener>)
+fn listener(on_notice: OnNotice, on_running_low: Option<OnRunningLow>) -> Arc<dyn FundingListener> {
+    Arc::new(Listener {
+        on_notice,
+        on_running_low,
+    })
 }
 
 /// The Ethereum address of `key`.
@@ -271,10 +329,12 @@ impl Client {
         out: String,
         key: &[u8],
         funds: Funds,
+        #[napi(ts_arg_type = "(notice: Notice) => void")] on_notice: OnNotice,
         #[napi(ts_arg_type = "(event: RunningLow) => void")] on_running_low: Option<OnRunningLow>,
     ) -> Result<Download> {
         let client = Arc::clone(&self.0);
-        let download = client.get(&uri, out, key, funds.into(), listener(on_running_low));
+        let listener = listener(on_notice, on_running_low);
+        let download = client.get(&uri, out, key, funds.into(), Some(listener));
         download.map(Download).map_err(|err| failed(&err))
     }
 
@@ -285,6 +345,7 @@ impl Client {
         uri: String,
         key: &[u8],
         funds: Funds,
+        #[napi(ts_arg_type = "(notice: Notice) => void")] on_notice: OnNotice,
         #[napi(ts_arg_type = "(event: RunningLow) => void")] on_running_low: Option<OnRunningLow>,
         read_ahead: Option<f64>,
     ) -> Result<BlobReader> {
@@ -292,8 +353,8 @@ impl Client {
             .map(|bytes| whole("readAhead", bytes))
             .transpose()?;
         let client = Arc::clone(&self.0);
-        let listener = listener(on_running_low);
-        let reader = client.stream(&uri, key, funds.into(), listener, read_ahead);
+        let listener = listener(on_notice, on_running_low);
+        let reader = client.stream(&uri, key, funds.into(), Some(listener), read_ahead);
         reader.map(BlobReader).map_err(|err| failed(&err))
     }
 
