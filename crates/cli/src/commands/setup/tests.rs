@@ -596,6 +596,7 @@ fn onboard_resume_hint_names_the_latest_step() {
     let only_declare = onboard_resume_hint(&OnboardOutcome {
         declare: Some(declare_tx),
         fund: deposit::FundOutcome::default(),
+        fund_first: false,
     });
     assert!(
         only_declare.contains(&format!("{declare_tx:#x}")),
@@ -613,11 +614,55 @@ fn onboard_resume_hint_names_the_latest_step() {
             fund: Some(fund_tx),
             since_after: None,
         },
+        fund_first: false,
     });
     assert!(funded.contains(&format!("{fund_tx:#x}")), "{funded}");
     assert!(!funded.contains(&format!("{declare_tx:#x}")), "{funded}");
 
     let nothing = onboard_resume_hint(&OnboardOutcome::default());
+    assert!(
+        nothing.contains("no transaction is recorded as having taken effect"),
+        "{nothing}"
+    );
+}
+
+/// During a live run the top-up runs first, so the hint names the declaration
+/// once it was sent, and otherwise says the declaration is still to come.
+#[test]
+fn onboard_resume_hint_follows_the_fund_first_order() {
+    let declare_tx = B256::repeat_byte(0xD1);
+    let fund_tx = B256::repeat_byte(0xF1);
+    let landed = deposit::FundOutcome {
+        approve: None,
+        fund: Some(fund_tx),
+        since_after: None,
+    };
+    let funded_only = onboard_resume_hint(&OnboardOutcome {
+        declare: None,
+        fund: landed,
+        fund_first: true,
+    });
+    assert!(
+        funded_only.contains(&format!("{fund_tx:#x}")),
+        "{funded_only}"
+    );
+    assert!(
+        funded_only.contains("The declaration was not sent"),
+        "{funded_only}"
+    );
+
+    let both = onboard_resume_hint(&OnboardOutcome {
+        declare: Some(declare_tx),
+        fund: landed,
+        fund_first: true,
+    });
+    assert!(both.contains(&format!("{declare_tx:#x}")), "{both}");
+    assert!(both.contains("Do NOT re-run until"), "{both}");
+
+    let nothing = onboard_resume_hint(&OnboardOutcome {
+        fund_first: true,
+        ..OnboardOutcome::default()
+    });
     assert!(
         nothing.contains("no transaction is recorded as having taken effect"),
         "{nothing}"
@@ -638,6 +683,7 @@ fn build_summary_partial_keeps_the_shape_and_the_landed_hashes() {
             fund: Some(B256::repeat_byte(0xB2)),
             since_after: None,
         },
+        fund_first: false,
     };
     let v = build_summary(
         &pf_with(None, 0, 50_000, 100, 10),
