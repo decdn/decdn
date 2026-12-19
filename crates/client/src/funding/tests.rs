@@ -262,3 +262,48 @@ fn an_unreadable_lane_salt_fails_the_payer_as_a_local_fault() {
         "{err:#}"
     );
 }
+
+/// A cleared shortfall no longer refuses the next top-up, but the run still
+/// reports it.
+#[test]
+fn a_cleared_shortfall_stays_reported() {
+    let funding = RunFunding::default();
+    assert!(funding.record_shortfall("wallet short"));
+    funding.clear_shortfall();
+    assert_eq!(funding.shortfall(), None, "the next top-up is tried");
+    assert_eq!(funding.shortfalls(), ["wallet short"]);
+
+    // The same wallet seen short again is one warning, not two.
+    assert!(funding.record_shortfall("wallet short"));
+    assert_eq!(funding.shortfalls(), ["wallet short"]);
+    funding.clear_shortfall();
+    assert_eq!(funding.shortfalls(), ["wallet short"]);
+
+    // A new warning follows the earlier one.
+    assert!(funding.record_shortfall("wallet shorter"));
+    assert!(!funding.record_shortfall("ignored while one is held"));
+    assert_eq!(funding.shortfalls(), ["wallet short", "wallet shorter"]);
+}
+
+/// A pass against a new pool starts with no current shortfall and no pool, on
+/// the same escrow handle, and keeps every shortfall the run has seen.
+#[test]
+fn a_successor_keeps_every_shortfall_and_the_escrow_handle() {
+    let escrows = crate::buyer_pool::UnconfirmedEscrows::default();
+    let funding = RunFunding::reporting_escrows_to(escrows.clone());
+    funding.note_pool(B256::repeat_byte(0x01));
+    assert!(funding.record_shortfall("first"));
+    funding.clear_shortfall();
+    assert!(funding.record_shortfall("second"));
+
+    let next = funding.successor();
+    assert_eq!(next.shortfall(), None, "its first top-up is tried");
+    assert_eq!(next.pool_id(), None, "it names no pool yet");
+    assert_eq!(next.shortfalls(), ["first", "second"]);
+    let _ = escrows.hold_untracked(&crate::buyer_pool::escrowed_but_untracked(
+        "pool 0x01 topped up by 5 µUSDC",
+        alloy::primitives::TxHash::repeat_byte(0xab),
+        "disk full",
+    ));
+    assert_eq!(next.escrows().untracked().len(), 1, "the same handle");
+}

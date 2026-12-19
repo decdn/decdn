@@ -966,13 +966,14 @@ async fn gate_replaced() -> RecoveryGate {
 /// (here reported without a rerun) starts as a pass against the new pool. Its
 /// funding facts name no pool yet, so its recovery step funds the pool its
 /// lanes reuse, not the closed one, which would open yet another pool. The
-/// escrow handle carries over.
+/// escrow handle and the wallet shortfalls carry over.
 #[tokio::test]
 async fn a_pull_after_a_carried_replacement_starts_on_the_new_pool() {
     let gate = gate_replaced().await;
     let escrows = crate::buyer_pool::UnconfirmedEscrows::default();
     let mut funding = RunFunding::reporting_escrows_to(escrows.clone());
     funding.note_pool(alloy::primitives::B256::repeat_byte(0x01));
+    assert!(funding.record_shortfall("wallet short on pool 0x01"));
     let mut ledgers = LaneLedgers::new();
     leave_carried_replacement(&gate, &mut ledgers, &mut funding);
     assert_eq!(gate.replaced(), None, "the gate steps on the new pool");
@@ -982,6 +983,12 @@ async fn a_pull_after_a_carried_replacement_starts_on_the_new_pool() {
         "the gate still lists it, for the caller to name"
     );
     assert_eq!(funding.pool_id(), None, "the closed pool is not the run's");
+    assert_eq!(funding.shortfall(), None, "the new pool's top-up is tried");
+    assert_eq!(
+        funding.shortfalls(),
+        ["wallet short on pool 0x01"],
+        "the run still reports the wallet shortfall"
+    );
     let _ = escrows.hold_untracked(&crate::buyer_pool::escrowed_but_untracked(
         "pool 0x01 topped up by 5 µUSDC",
         alloy::primitives::TxHash::repeat_byte(0xab),
