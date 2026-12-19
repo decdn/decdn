@@ -1889,8 +1889,9 @@ pub struct DecdnMetrics {
     /// recovery, a manual `decdn node evict`).
     pub serve_stream_rejected_chain_hash_denied: Counter,
     /// Delivery declined by the origin-only policy (#1759,
-    /// `cache.relay_foreign_namespaces = false`): a memoized live probe of this
-    /// node's own backend genuinely does not hold the hash. Signed as
+    /// `cache.relay_foreign_namespaces = false`): this node's own backend does
+    /// not hold the hash, by a memoized live probe or, past a root's
+    /// presence-read budget, by the root's shard listing. Signed as
     /// `Declined`: this node will not relay the hash, and another node may
     /// (ADR 005 §Open-time refusal classes). Distinct from a backend FAULT
     /// during that same probe, which is never counted here: a fault is not an
@@ -3151,8 +3152,8 @@ recorders! {
     serve_stream_rejected_chain_hash_denied => serve_stream_rejected_chain_hash_denied.inc();
 
     /// Record a `serve_stream` delivery declined by the origin-only policy
-    /// (#1759, #1766): a live probe of this node's own backend genuinely does
-    /// not hold the hash.
+    /// (#1759, #1766): this node's own backend does not hold the hash, by a live
+    /// probe or by the root's shard listing.
     serve_stream_rejected_foreign_declined => serve_stream_rejected_foreign_declined.inc();
 
     /// Record a `serve_stream` delivery declined because the node holds no

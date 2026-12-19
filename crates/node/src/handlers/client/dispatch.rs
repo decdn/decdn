@@ -678,16 +678,18 @@ impl ClientHandler {
         // node's cache (e.g. seeded by an earlier relay) is still declined, so
         // the policy is categorical rather than "foreign misses only".
         //
-        // Three-way outcome (#1766): `Present` is own content and falls through
-        // to the normal serve path. `Absent` (a genuine 404, or no origin
-        // configured at all) is a real foreign-content answer, declined under
+        // Four outcomes (#1766): `Present` is own content and falls through
+        // to the normal serve path. `Absent` (a genuine 404, a hash the root's
+        // listing does not name, or no origin configured at all) is a real
+        // foreign-content answer, declined under
         // its own reason so the operator's metrics separate policy declines
         // from real cache misses. `Fault` (a transport error, a permanent
         // fault such as an HTTP 403, an open breaker, a timed-out walk or a
         // proof that does not verify) is NOT an absence, so it refuses for
         // `InternalError`, matching the store-fault handling on the `has()`
         // path below. Both sign `Declined`: this node will not serve the hash
-        // during this fetch.
+        // during this fetch. `OverBudget` is a shortage, not an answer, so it
+        // refuses for `LoadShedMiss`, which signs `NotFound`.
         if !self.relay_foreign_namespaces {
             match self
                 .cache
@@ -847,12 +849,13 @@ impl ClientHandler {
             //
             // Before the response is signed, the node reads one object per
             // hash and root, memoised for the probe TTL: the root's `.meta`
-            // header (ADR 005 § Pull-through). It states the size and proves
-            // it, and the engine keeps the proof for the response. The outboard
-            // behind the header and the range windows of a source are read only
-            // after the first credit, in `serve_via_backend_origin`. A missing or
-            // broken object there is an origin fault: a `StreamError` before
-            // any `ChunkData`.
+            // header (ADR 005 § Pull-through). Past a root's presence-read
+            // budget it may list one prefix of the root first. The header
+            // states the size and proves it, and the engine keeps the proof for the
+            // response. The outboard behind the header and the range windows of a
+            // source are read only after the first credit, in
+            // `serve_via_backend_origin`. A missing or broken object there is an origin
+            // fault: a `StreamError` before any `ChunkData`.
             //
             // `serve_via_backend_origin` claims the fill itself
             // (`CacheEngine::claim_fill`) after the first credit: the first same-hash miss

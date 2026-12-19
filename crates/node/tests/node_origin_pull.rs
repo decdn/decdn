@@ -14904,6 +14904,71 @@ async fn build_serving_node(
     ))
 }
 
+/// A serving node whose own origin root is past its presence-read budget still
+/// serves a blob that another node holds: the refused root only means "not from
+/// here". The root is unreachable, so reading it would count an origin fault.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spent_presence_budget_still_relays_from_a_holder() -> Result<()> {
+    let payload: Vec<u8> = (0..32 * 1024u32)
+        .map(|i| u8::try_from(i % 251).unwrap_or(0))
+        .collect();
+    let hash = support::register_payload(&payload);
+    let total_bytes = u64::try_from(payload.len())?;
+    let ab_pool_id = B256::repeat_byte(0xA1);
+    let s_buyer = Arc::new(PrivateKeySigner::random());
+    let (a_id, a_addr, _a_eth, ep_a, task_a, _store_a) = spawn_partial_holder(
+        &payload,
+        ab_pool_id,
+        s_buyer.address(),
+        Coverage::from_block_indices(1, [0].into_iter()),
+        0,
+    )
+    .await?;
+
+    let leaf_eth = Arc::new(PrivateKeySigner::random());
+    let leaf_pool_id = B256::repeat_byte(0x1F);
+    let (handler_s, s_target, ep_s, _recorded, cache_s, s_operator, s_metrics, _origin_s) =
+        build_serving_node(
+            ab_pool_id,
+            &s_buyer,
+            FixtureDiscovery::directory_only(
+                vec![DhtNodeId::from_bytes(*a_id.as_bytes())],
+                U256::ZERO,
+            ),
+            CandidateCache::new(),
+            &[(a_id, a_addr)],
+            &[(leaf_pool_id, leaf_eth.address())],
+            U256::from(DEPOSIT_MICRO_USDC),
+        )
+        .await?;
+    let unreachable = decdn_cache::parse_origin_url("http://127.0.0.1:1/")?;
+    let root = decdn_cache::test_util::root(Arc::new(decdn_cache::HttpOrigin::new(unreachable)?));
+    anyhow::ensure!(cache_s.set_origins(vec![root]).added == 1);
+    cache_s.spend_presence_budget(Duration::from_secs(3600));
+    let task_s = spawn_server(ep_s.clone(), handler_s);
+
+    let leaf_sk = fresh_key();
+    let leaf_node_id = B256::from(*leaf_sk.public().as_bytes());
+    let (leaf_ep, _) = local_endpoint(leaf_sk, vec![]).await?;
+    let outcome = leaf_paced_pull(
+        &leaf_ep,
+        s_target,
+        leaf_node_id,
+        &leaf_eth,
+        s_operator,
+        leaf_pool_id,
+        hash,
+        RATE,
+        None,
+    )
+    .await?;
+    anyhow::ensure!(outcome.completed && outcome.hash_ok, "the leaf got no blob");
+    anyhow::ensure!(outcome.received == total_bytes);
+    assert_counter(&s_metrics, "node_pull_through_errors_total", 0)?;
+    shutdown([task_a, task_s], [&leaf_ep, &ep_s, &ep_a]).await?;
+    Ok(())
+}
+
 /// #1506: node S assembles a blob held only as A:{block 0} + B:{block 1} across
 /// two sequential paid lanes on one shared pool, and each holder is paid only for
 /// ITS block.

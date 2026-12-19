@@ -581,6 +581,26 @@ async fn a_shard_past_the_page_cap_has_no_listing() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A page that says more follow but does not say how to ask for them is an
+/// error. Taken as the whole shard, it would hide every hash past it.
+#[tokio::test]
+async fn a_truncated_page_with_no_token_is_an_error() -> anyhow::Result<()> {
+    let rule = mock!(Client::list_objects_v2).then_output(|| {
+        let key = format!(".decdn/ab/{}.meta", shard_hash(1).to_hex());
+        ListObjectsV2Output::builder()
+            .contents(Object::builder().key(key).build())
+            .is_truncated(true)
+            .build()
+    });
+    let origin = s3_origin(mock_s3_client(&[&rule]), "")?;
+    let listed = origin.list_meta_shard(SHARD).await;
+    anyhow::ensure!(
+        listed.as_ref().is_err_and(|e| !e.is_transient()),
+        "{listed:?}"
+    );
+    Ok(())
+}
+
 /// A refused listing is permanent and a throttled one transient; neither is
 /// an empty shard.
 #[tokio::test]

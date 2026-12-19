@@ -104,7 +104,7 @@ A node runs its network miss path only for a requester that is not a participati
 Before the first voucher, a node does this for an open, and nothing more:
 
 - one store lookup;
-- for a blob that the node serves from its own origin, one walk over the origin roots that the request namespace routes to. The walk stops at the first root that proves the size. Each root costs one bounded read of the header of the blob's `.meta` object ([ADR 038 § Size proof](038-bao-verified-range-streaming.md#size-proof)), and the node memoises each answer per hash and root. A budget for each remote root bounds these reads for hashes that the root does not hold ([§ Request rate limiting](#request-rate-limiting));
+- for a blob that the node serves from its own origin, one walk over the origin roots that the request namespace routes to. The walk stops at the first root that proves the size. Each root costs one bounded read of the header of the blob's `.meta` object ([ADR 038 § Size proof](038-bao-verified-range-streaming.md#size-proof)), and the node memoises each answer per hash and root. Each remote root has a budget for the reads of hashes that the node does not hold. When the budget is spent, the node can first list one `.decdn/{hh}/` prefix of the root, in at most 8 list requests ([§ Request rate limiting](#request-rate-limiting));
 - for a miss from a requester that is not a participating operator, a DHT lookup and unpaid opens to upstream nodes. The node answers with the size proof that it verified from its upstream, and fills only after the first credit ([ADR 037 § Node serving](037-regional-proxy-warming.md#node-serving-window-paced-pull-through)). The node can keep its upstream discovery stream open and use it as its paid upstream lane;
 - one signature.
 
@@ -297,18 +297,21 @@ Operators set the layers under `[serve.rate_limit]`. A rate of `0` turns a layer
 
 **Why the node limits unpaid requests.** A request costs the node work before any payment binds it. Most refusals after the node reads the request carry a signed `StreamResponse`. An origin-only node reads the `.meta` header of an unseen hash from its backend before it checks a lane or a payment. An unseen pool or signer costs a chain read. Without a limit, a peer can spend the node's signing capacity, origin requests and RPC quota on requests that never pay.
 
-**Presence-read budget.** A remote origin root (S3, R2, B2 or HTTP) bills each `.meta` read. A flood of random hashes never repeats a hash, so the memo does not bound it. The node therefore gives each remote root a budget for the reads that unpaid requests cause: 20 reads/sec, with a burst of 200. These values are constants.
+**Presence-read budget.** A remote origin root (S3, R2, B2 or HTTP) bills each `.meta` read. A flood of random hashes never repeats a hash, so the memo does not bound it. The node therefore gives each remote root a budget for the reads that unpaid requests cause. The budget is 20 reads/sec for a root that can list, and 200 reads/sec for an HTTP root. The burst is 200 reads. These values are constants.
 
 - While the budget lasts, an unseen hash costs one `.meta` read.
 - When the budget is spent, the node lists the `.decdn/{hh}/` prefix of the hash. A hash that the listing does not name is not held, and the node does not read it. A hash that the listing names gets its `.meta` read.
-- A listing stands for 60 seconds for each page of 1000 keys. The rate of list requests thus does not grow with the root. Until a listing expires, content published after it reads as not held.
+- A listing stands for 60 seconds for each page of 1000 keys. While listings complete, the rate of list requests thus does not grow with the root. Until a listing expires, content published after it reads as not held. An origin-only node answers `Declined` for such content.
 - A root can have no listing: an HTTP origin, a bucket that refuses list requests, or a prefix longer than 8 pages. When its budget is spent, the node does not look in that root for an unseen hash, and a request that nothing else can serve gets `NotFound` ([§ Error Handling and Retry Semantics](#error-handling-and-retry-semantics)). The node does not memoise this refusal, so a retry can succeed.
-- If a new listing fails, the last listing stands for 60 more seconds.
-- A hash that the node holds, pins or has indexed is always worth a read. The reads that the node makes for itself use no budget, and neither does a filesystem root.
+- If a new listing fails, the node tries again after 60 seconds. Until then, the last listing stands if it is less than 15 minutes old. An older listing does not stand, and the root then has no listing.
+- If a listing does not complete before the origin walk reaches its time limit, the node refuses the hash in the same way. The listing continues, and later requests use it.
+- A hash that the node holds, pins or has indexed is always worth a read, and its read uses no budget. The reads that the node makes for itself use no budget, and neither does a filesystem root.
+
+An HTTP root has a larger budget because it has no listing. When its budget is spent, the node refuses content that the root can hold.
 
 The node lists only after the budget is spent, because a store bills one list request at about the price of twelve reads, and because a listing hides content that is newer than it.
 
-Failed reads for unpaid requests count toward a circuit breaker of their own. They cannot stop the range reads of paid streams.
+Each root has two circuit breakers. One covers the reads of a fill. The other covers all presence reads: the reads for unpaid requests and the reads that the node makes for itself. Failed presence reads cannot stop the range reads of paid streams.
 
 The budget does not bound reads of hashes that the root holds. A requester that knows many published hashes can cause one read for each, at most once per memo TTL while the memo keeps the answer. The request rate limits bound those reads.
 

@@ -140,15 +140,22 @@ async fn engine_over(origin: Arc<Bucket>) -> anyhow::Result<(CacheEngine, tempfi
 async fn metered_engine_over(
     origin: Arc<Bucket>,
 ) -> anyhow::Result<(CacheEngine, Arc<CacheMetrics>, tempfile::TempDir)> {
+    engine_with(vec![root(origin)], CircuitBreakerPolicy::default()).await
+}
+
+async fn engine_with(
+    roots: Vec<OriginRoot>,
+    breaker: CircuitBreakerPolicy,
+) -> anyhow::Result<(CacheEngine, Arc<CacheMetrics>, tempfile::TempDir)> {
     let tmp = tempfile::tempdir()?;
     let metrics = Arc::new(CacheMetrics::default());
     let engine = CacheEngine::open_full(
         tmp.path(),
-        vec![root(origin)],
+        roots,
         64,
         PinnedHashes::empty(),
         RetryPolicy::default(),
-        CircuitBreakerPolicy::default(),
+        breaker,
         Some(Arc::clone(&metrics)),
         Duration::ZERO,
     )
@@ -170,12 +177,45 @@ async fn flood(engine: &CacheEngine, first: u32, count: u32) -> Option<OriginPre
     last
 }
 
+/// A breaker that one failure opens for good.
+const ONE_STRIKE: CircuitBreakerPolicy = CircuitBreakerPolicy {
+    enabled: true,
+    failure_threshold: 1,
+    cooldown_ms: 600_000,
+    half_open_max_calls: 1,
+};
+
+/// Set the ceiling on a whole walk.
+fn set_ceiling(engine: &CacheEngine, timeout: Duration) {
+    engine.set_origin_probe_config(OriginProbePolicy {
+        timeout,
+        ..OriginProbePolicy::default()
+    });
+}
+
+/// `bucket` as a root of the namespaces `ids`.
+fn root_of(bucket: &Arc<Bucket>, ids: &[u64]) -> OriginRoot {
+    let mut root = root(Arc::clone(bucket) as Arc<dyn Origin>);
+    root.namespaces = ids
+        .iter()
+        .map(|n| crate::test_util::namespace(*n))
+        .collect();
+    root
+}
+
+/// The presence breaker of each root, in order.
+fn presence_breakers(engine: &CacheEngine) -> Vec<BreakerState> {
+    let roots = engine.inner.origins.load();
+    roots.iter().map(|l| l.presence_breaker.state()).collect()
+}
+
 /// Long enough that no budget refills inside a test.
 const HOUR: Duration = Duration::from_secs(3600);
 
-/// The most reads the budget allows a root over `elapsed`, from idle.
-fn allowed(elapsed: Duration) -> u64 {
-    200 + 20 * (elapsed.as_secs() + 1)
+/// The most reads a root that earns `rate` a second allows over `elapsed`,
+/// from idle.
+fn allowed(rate: u64, elapsed: Duration) -> u64 {
+    200 + rate * (elapsed.as_secs() + 1)
 }
 
 /// The presence and range breakers of the one root.
@@ -258,7 +298,7 @@ async fn a_flood_costs_the_budget_and_one_listing_a_shard() -> anyhow::Result<()
                 == OriginPresence::Absent
         );
     }
-    let allowed = allowed(start.elapsed());
+    let allowed = allowed(20, start.elapsed());
     anyhow::ensure!(
         bucket.reads() <= allowed,
         "{} reads, {allowed} allowed",
@@ -325,7 +365,7 @@ async fn a_root_that_cannot_list_refuses_past_the_budget() -> anyhow::Result<()>
         }
     }
     let refused = refused.ok_or_else(|| anyhow::anyhow!("nothing was refused"))?;
-    let allowed = allowed(start.elapsed());
+    let allowed = allowed(200, start.elapsed());
     anyhow::ensure!(
         bucket.reads() <= allowed,
         "{} reads, {allowed} allowed",
@@ -390,10 +430,8 @@ async fn held_content_does_not_wait_for_a_listing() -> anyhow::Result<()> {
     let (engine, _tmp) = engine_over(Arc::new(bucket)).await?;
     engine.insert_blob(Bytes::copy_from_slice(&data)).await?;
     engine.spend_presence_budget(HOUR);
-    engine.set_origin_probe_config(OriginProbePolicy {
-        timeout: Duration::from_millis(500),
-        ..OriginProbePolicy::default()
-    });
+    // Far under the listing's delay, far over what the read takes.
+    set_ceiling(&engine, Duration::from_secs(10));
     anyhow::ensure!(
         engine
             .origin_presence_for_request(object.hash, ANY_NAMESPACE)
@@ -429,18 +467,15 @@ async fn a_filesystem_root_is_not_budgeted() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A walk that waits out its ceiling on a listing refuses, and neither the
-/// wait nor the read it left no time for counts against a breaker.
+/// A walk that waits out its ceiling on a listing refuses with no read, and
+/// the wait counts against no breaker.
 #[tokio::test]
 async fn a_slow_listing_refuses_and_charges_no_breaker() -> anyhow::Result<()> {
     let mut bucket = Bucket::new(OriginKind::S3);
     bucket.list_delay = Some(Duration::from_secs(5));
     let (engine, metrics, _tmp) = metered_engine_over(Arc::new(bucket)).await?;
     engine.spend_presence_budget(HOUR);
-    engine.set_origin_probe_config(OriginProbePolicy {
-        timeout: Duration::from_millis(5),
-        ..OriginProbePolicy::default()
-    });
+    set_ceiling(&engine, Duration::from_millis(5));
     anyhow::ensure!(flood(&engine, 0, 20).await == Some(OriginPresence::OverBudget));
     anyhow::ensure!(metrics.origin_presence_budget_refusals.get() == 20);
     anyhow::ensure!(breakers(&engine) == Some((BreakerState::Closed, BreakerState::Closed)));
@@ -462,35 +497,19 @@ async fn a_kept_root_keeps_its_budget() -> anyhow::Result<()> {
 }
 
 /// A read that had to wait for a listing had less than the whole ceiling, so
-/// its overrun does not count against the breaker.
+/// its overrun does not count against the breaker. It counts as a refusal,
+/// and is not memoised.
 #[tokio::test]
 async fn a_read_after_a_listing_is_not_charged() -> anyhow::Result<()> {
     let mut bucket = Bucket::new(OriginKind::S3);
     bucket.list_delay = Some(Duration::from_millis(50));
-    bucket.read_delay = Duration::from_millis(400);
+    bucket.read_delay = Duration::from_secs(60);
     let object = bucket.publish("blob.bin", &[7u8; 10_000])?;
-    let tmp = tempfile::tempdir()?;
-    let engine = CacheEngine::open_full(
-        tmp.path(),
-        vec![root(Arc::new(bucket))],
-        64,
-        PinnedHashes::empty(),
-        RetryPolicy::default(),
-        CircuitBreakerPolicy {
-            enabled: true,
-            failure_threshold: 1,
-            cooldown_ms: 600_000,
-            half_open_max_calls: 1,
-        },
-        None,
-        Duration::ZERO,
-    )
-    .await?;
+    let bucket = Arc::new(bucket);
+    let roots = vec![root(Arc::clone(&bucket) as Arc<dyn Origin>)];
+    let (engine, metrics, _tmp) = engine_with(roots, ONE_STRIKE).await?;
     engine.spend_presence_budget(HOUR);
-    engine.set_origin_probe_config(OriginProbePolicy {
-        timeout: Duration::from_millis(200),
-        ..OriginProbePolicy::default()
-    });
+    set_ceiling(&engine, Duration::from_secs(1));
     anyhow::ensure!(
         engine
             .origin_presence_for_request(object.hash, ANY_NAMESPACE)
@@ -498,11 +517,226 @@ async fn a_read_after_a_listing_is_not_charged() -> anyhow::Result<()> {
             == OriginPresence::OverBudget,
         "the listing took the read's time, which says nothing about the origin"
     );
+    anyhow::ensure!(bucket.reads() == 1, "the walk never reached the read");
+    anyhow::ensure!(metrics.origin_presence_budget_refusals.get() == 1);
     anyhow::ensure!(breakers(&engine) == Some((BreakerState::Closed, BreakerState::Closed)));
     anyhow::ensure!(
         engine
             .memoised_presence(object.hash, ANY_NAMESPACE, false)
             .is_none()
     );
+    Ok(())
+}
+
+/// A listing that already stands takes no time, so a read that stalls behind
+/// it is the origin's fault: charged to the breaker and memoised.
+#[tokio::test]
+async fn a_stall_behind_a_standing_listing_is_a_fault() -> anyhow::Result<()> {
+    let mut bucket = Bucket::new(OriginKind::S3);
+    bucket.read_delay = Duration::from_secs(60);
+    let object = bucket.publish("blob.bin", &[7u8; 10_000])?;
+    let roots = vec![root(Arc::new(bucket) as Arc<dyn Origin>)];
+    let (engine, metrics, _tmp) = engine_with(roots, ONE_STRIKE).await?;
+    engine.spend_presence_budget(HOUR);
+    set_ceiling(&engine, Duration::from_millis(500));
+    let same_shard = (0..10_000)
+        .map(unseen)
+        .find(|h| h.as_bytes().first() == object.hash.as_bytes().first())
+        .ok_or_else(|| anyhow::anyhow!("no hash in the shard"))?;
+    anyhow::ensure!(
+        engine
+            .origin_presence_for_request(same_shard, ANY_NAMESPACE)
+            .await
+            == OriginPresence::Absent
+    );
+    let got = engine
+        .origin_presence_for_request(object.hash, ANY_NAMESPACE)
+        .await;
+    anyhow::ensure!(got == OriginPresence::Fault, "{got:?}");
+    anyhow::ensure!(breakers(&engine) == Some((BreakerState::Open, BreakerState::Closed)));
+    anyhow::ensure!(metrics.origin_presence_budget_refusals.get() == 0);
+    Ok(())
+}
+
+/// The time one root's listing took is gone for every later root, so an
+/// overrun there is not that root's fault either.
+#[tokio::test]
+async fn a_listing_wait_excuses_the_roots_after_it() -> anyhow::Result<()> {
+    let mut slow_to_list = Bucket::new(OriginKind::S3);
+    slow_to_list.list_delay = Some(Duration::from_millis(50));
+    let mut cut_short = Bucket::new(OriginKind::Filesystem);
+    cut_short.read_delay = Duration::from_secs(60);
+    let cut_short = Arc::new(cut_short);
+    let roots = vec![
+        root(Arc::new(slow_to_list) as Arc<dyn Origin>),
+        root(Arc::clone(&cut_short) as Arc<dyn Origin>),
+    ];
+    let (engine, _metrics, _tmp) = engine_with(roots, ONE_STRIKE).await?;
+    engine.spend_presence_budget(HOUR);
+    set_ceiling(&engine, Duration::from_secs(1));
+    let got = engine
+        .origin_presence_for_request(unseen(1), ANY_NAMESPACE)
+        .await;
+    anyhow::ensure!(got == OriginPresence::OverBudget, "{got:?}");
+    anyhow::ensure!(cut_short.reads() == 1);
+    anyhow::ensure!(presence_breakers(&engine) == [BreakerState::Closed, BreakerState::Closed]);
+    anyhow::ensure!(
+        engine
+            .memoised_presence(unseen(1), ANY_NAMESPACE, false)
+            .is_none()
+    );
+    Ok(())
+}
+
+/// Reads of content the node holds take nothing from the budget, so steady
+/// demand for cached blobs never costs an unseen one its read.
+#[tokio::test]
+async fn held_content_spends_no_budget() -> anyhow::Result<()> {
+    let bucket = Arc::new(Bucket::new(OriginKind::S3));
+    let (engine, _tmp) = engine_over(Arc::clone(&bucket)).await?;
+    let held: HashSet<_> = (0..1000).map(|n| from_store_hash(unseen(n))).collect();
+    engine.set_pinned(&PinnedHashes::new(held));
+    flood(&engine, 0, 1000).await;
+    flood(&engine, 1000, 150).await;
+    anyhow::ensure!(bucket.reads() == 1150, "{} reads", bucket.reads());
+    anyhow::ensure!(bucket.lists() == 0, "{} listings", bucket.lists());
+    Ok(())
+}
+
+/// Each sign that the node holds a hash is enough alone: a pin, an entry of
+/// the origin-held index, or part of the blob in the store.
+#[tokio::test]
+async fn each_sign_of_held_content_is_enough() -> anyhow::Result<()> {
+    let group = crate::CHUNK_GROUP_BYTES;
+    let total = 4 * group;
+    let (blob_root, plaintext, outboard) = super::tests::synth_blob(usize::try_from(total)?);
+    let bucket = Arc::new(Bucket::new(OriginKind::Http));
+    let pinned = bucket.publish("pinned.bin", &[1u8; 10_000])?;
+    let indexed = bucket.publish("indexed.bin", &[2u8; 10_000])?;
+    let partial = bucket.publish("partial.bin", &plaintext)?;
+    let (engine, _tmp) = engine_over(Arc::clone(&bucket)).await?;
+
+    engine.set_pinned(&PinnedHashes::new([from_store_hash(indexed.hash)].into()));
+    engine.rescan_origins().await;
+    engine.set_pinned(&PinnedHashes::new([from_store_hash(pinned.hash)].into()));
+    anyhow::ensure!(engine.origin_held_size(pinned.hash).is_none());
+    anyhow::ensure!(engine.origin_held_size(indexed.hash).is_some());
+    let (hash, ranges, bao) =
+        super::tests::bao_for(blob_root, &plaintext, outboard, 0, group, total);
+    anyhow::ensure!(hash == partial.hash);
+    engine
+        .admit_bao_stream(hash, ranges, total, bao.slice(8..), None)
+        .await
+        .map_err(|(_, e)| e)?;
+    anyhow::ensure!(!engine.has(hash).await?, "only part of the blob is stored");
+    engine.spend_presence_budget(HOUR);
+
+    for (sign, object) in [("pin", &pinned), ("index", &indexed), ("partial", &partial)] {
+        let got = engine
+            .origin_presence_for_request(object.hash, ANY_NAMESPACE)
+            .await;
+        anyhow::ensure!(
+            got == OriginPresence::Present(object.size),
+            "{sign}: {got:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A root past its budget hides nothing another root holds, and the walk is
+/// an absence only when every root says so. The order of the roots does not
+/// matter.
+#[tokio::test]
+async fn a_root_over_budget_does_not_speak_for_the_others() -> anyhow::Result<()> {
+    let data = [7u8; 10_000];
+    let hash = Hash::new(data);
+    // The spent root either cannot list, or lists and does not name the hash.
+    for (spent, holds, faults, want) in [
+        (
+            OriginKind::Http,
+            true,
+            false,
+            OriginPresence::Present(10_000),
+        ),
+        (OriginKind::Http, false, false, OriginPresence::OverBudget),
+        (OriginKind::Http, false, true, OriginPresence::OverBudget),
+        (OriginKind::S3, true, false, OriginPresence::Present(10_000)),
+        (OriginKind::S3, false, false, OriginPresence::Absent),
+        (OriginKind::S3, false, true, OriginPresence::Fault),
+    ] {
+        for spent_first in [true, false] {
+            // A filesystem root has no budget to spend.
+            let mut other = Bucket::new(OriginKind::Filesystem);
+            other.missing_faults = faults;
+            if holds {
+                other.publish("blob.bin", &data)?;
+            }
+            let mut roots = vec![
+                root(Arc::new(Bucket::new(spent)) as Arc<dyn Origin>),
+                root(Arc::new(other) as Arc<dyn Origin>),
+            ];
+            if !spent_first {
+                roots.reverse();
+            }
+            let (engine, _metrics, _tmp) =
+                engine_with(roots, CircuitBreakerPolicy::default()).await?;
+            engine.spend_presence_budget(HOUR);
+            let got = engine
+                .origin_presence_for_request(hash, ANY_NAMESPACE)
+                .await;
+            let case = format!("{spent:?} holds={holds} faults={faults} first={spent_first}");
+            anyhow::ensure!(got == want, "{case}: {got:?}");
+            anyhow::ensure!(
+                engine
+                    .memoised_presence(hash, ANY_NAMESPACE, false)
+                    .is_none()
+                    == (want == OriginPresence::OverBudget),
+                "{case}: only a refusal is not memoised"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A flood in one namespace spends only the budgets of the roots that serve
+/// it.
+#[tokio::test]
+async fn a_flood_spends_only_the_roots_it_reaches() -> anyhow::Result<()> {
+    let flooded = Arc::new(Bucket::new(OriginKind::S3));
+    let quiet = Arc::new(Bucket::new(OriginKind::S3));
+    let roots = vec![root_of(&flooded, &[7]), root_of(&quiet, &[9])];
+    let (engine, _metrics, _tmp) = engine_with(roots, CircuitBreakerPolicy::default()).await?;
+    for n in 0..1000 {
+        engine
+            .origin_presence_for_request(unseen(n), crate::test_util::namespace(7))
+            .await;
+    }
+    anyhow::ensure!(flooded.lists() > 0, "the flood spent the budget");
+    for n in 0..150 {
+        engine
+            .origin_presence_for_request(unseen(n), crate::test_util::namespace(9))
+            .await;
+    }
+    anyhow::ensure!((quiet.reads(), quiet.lists()) == (150, 0));
+    Ok(())
+}
+
+/// A root's memoised header answers under another namespace with no read, so
+/// it needs no budget.
+#[tokio::test]
+async fn a_memoised_header_needs_no_budget() -> anyhow::Result<()> {
+    let bucket = Arc::new(Bucket::new(OriginKind::Http));
+    let object = bucket.publish("blob.bin", &[7u8; 10_000])?;
+    let roots = vec![root_of(&bucket, &[7, 9])];
+    let (engine, _metrics, _tmp) = engine_with(roots, CircuitBreakerPolicy::default()).await?;
+    for (ns, spend) in [(7, true), (9, false)] {
+        let ns = crate::test_util::namespace(ns);
+        let got = engine.origin_presence_for_request(object.hash, ns).await;
+        anyhow::ensure!(got == OriginPresence::Present(object.size), "{got:?}");
+        if spend {
+            engine.spend_presence_budget(HOUR);
+        }
+    }
+    anyhow::ensure!(bucket.reads() == 1, "{} reads", bucket.reads());
     Ok(())
 }

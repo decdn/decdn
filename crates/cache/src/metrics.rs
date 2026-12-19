@@ -181,8 +181,9 @@ pub struct CacheMetrics {
     /// same on every pass, so it carries no earlier entry. A candidate first
     /// seen inside the fault window has no earlier entry and is simply absent
     /// until a later rescan resolves it. Each read runs once under its root's
-    /// circuit breaker: the rescan does not retry it, and the next rescan
-    /// reads it again. Correlate with the origin backend's own error rate.
+    /// presence circuit breaker, which failed reads for client requests also
+    /// count toward: the rescan does not retry it, and the next rescan reads
+    /// it again. Correlate with the origin backend's own error rate.
     ///
     /// Field name omits `_total`: the `OpenMetrics` encoder appends it
     /// automatically, so the emitted name is
@@ -197,18 +198,21 @@ pub struct CacheMetrics {
     /// A nonzero rate means requests for unseen hashes arrive faster than the
     /// budget, which a random-hash flood does. Content published after the
     /// listing reads as not held until the listing expires, one minute for
-    /// each 1000 blobs of its shard.
+    /// each 1000 blobs of its shard, or up to 15 minutes while refreshes fail
+    /// (`origin_presence_listing_failures`).
     ///
     /// Field name omits `_total`: the `OpenMetrics` encoder appends it
     /// automatically, so the emitted name is
     /// `decdn_cache_origin_presence_listed_absent_total`.
     pub origin_presence_listed_absent: Counter,
 
-    /// Requests for an unseen hash that a remote origin root refused with no
-    /// read, because the root's presence-read budget was spent and the root
-    /// has no listing to answer from: an HTTP origin, a bucket that refuses
-    /// list requests, or a shard too long to list. Counted once per root. The client sees
-    /// `NotFound` unless another root or node serves the hash.
+    /// Requests for an unseen hash that a remote origin root did not answer
+    /// because its presence-read budget was spent and no listing answered: an
+    /// HTTP origin has none, the bucket refuses list requests, the shard is
+    /// too long to list, or the listing had not finished when the walk's time
+    /// ran out. A read cut short because the walk waited for a listing counts
+    /// too. Counted once per root. The client sees `NotFound` unless another
+    /// root or node serves the hash.
     ///
     /// The sibling of `origin_presence_listed_absent`, and the more severe of
     /// the two: the refused hash may be content the origin holds.
@@ -217,6 +221,19 @@ pub struct CacheMetrics {
     /// automatically, so the emitted name is
     /// `decdn_cache_origin_presence_budget_refusals_total`.
     pub origin_presence_budget_refusals: Counter,
+
+    /// Listings of one `.decdn/{hh}/` shard of a remote origin root that
+    /// failed or ran out of time. The node lists only once a root's
+    /// presence-read budget is spent, and tries a failed shard again after a
+    /// minute. Until a listing succeeds, the shard answers from its last one
+    /// for at most 15 minutes, and then refuses unseen hashes
+    /// (`origin_presence_budget_refusals`). The throttled
+    /// `origin .meta listing failed` warning names the cause.
+    ///
+    /// Field name omits `_total`: the `OpenMetrics` encoder appends it
+    /// automatically, so the emitted name is
+    /// `decdn_cache_origin_presence_listing_failures_total`.
+    pub origin_presence_listing_failures: Counter,
 
     /// Origins whose `enumerate` failed during a rescan, counted once per origin
     /// per rescan.
@@ -235,7 +252,9 @@ pub struct CacheMetrics {
     pub origin_enumerate_failures: Counter,
     /// Per-origin circuit-breaker trips from CLOSED/HALF-OPEN to OPEN
     /// (#963). Bumped once each time a breaker opens — on crossing the
-    /// `failure_threshold` from CLOSED, or on a failed HALF-OPEN trial.
+    /// `failure_threshold` from CLOSED, or on a failed HALF-OPEN trial. Each
+    /// origin has two breakers, one for the reads of a fill and one for
+    /// presence reads, so one outage can count twice.
     /// Sustained nonzero rate against a configured origin means that
     /// origin is having a sustained outage and the cache is shedding the
     /// retry-backoff storm by fast-failing its misses.

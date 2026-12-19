@@ -8,10 +8,12 @@
 //! index. This memo backs the per-request fallback that consults the origin
 //! directly (`CacheEngine::origin_presence`): it caches BOTH a positive answer
 //! (`Present(size)`) under a long positive TTL and a negative one (`Absent`)
-//! under a short negative TTL, so a flood of random-hash probes turns into at
-//! most one origin read per key per TTL window rather than one per probe,
-//! while a stale `Absent` cannot hide newly-available own content for more
-//! than the short negative window.
+//! under a short negative TTL, so repeated probes for one hash cost at most one
+//! origin read per TTL window, while a stale `Absent` read cannot hide
+//! newly-available own content for more than the short negative window. A flood
+//! of distinct hashes never repeats a key; the presence-read budget bounds that
+//! (`crate::presence_budget`), and while a root's budget is spent its listing
+//! can hide new content for longer.
 //!
 //! The memo is generic over its key and its answer: the engine keys presence
 //! answers by `(hash, namespace)` and each root's parsed `.meta` header by
@@ -33,8 +35,8 @@ use crate::Hash;
 pub const DEFAULT_ORIGIN_PROBE_TTL: Duration =
     Duration::from_secs(decdn_config_types::DEFAULT_ORIGIN_PROBE_TTL_SEC);
 /// Default negative TTL (`cache.origin_probe_negative_ttl_sec`). Short on
-/// purpose: it bounds how long a stale `Absent` can hide newly-available own
-/// content. A random-hash flood never repeats a hash within any window, so a
+/// purpose: it bounds how long a stale `Absent` read can hide newly-available
+/// own content. A random-hash flood never repeats a hash within any window, so a
 /// short negative TTL barely changes the flood cost while capping the
 /// fresh-content dark window.
 pub const DEFAULT_ORIGIN_PROBE_NEGATIVE_TTL: Duration =

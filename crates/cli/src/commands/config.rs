@@ -1065,9 +1065,10 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # Origin pull-through retry policy (#285); restart-required.
 # [cache.origin_retry]
 # max_retries = 3
-# Per-origin circuit breaker (#963); restart-required. Fronts the retry loop: after
+# Circuit breakers (#963), two per origin: one for the reads of a fill, in front of the retry loop,
+# and one for presence reads; restart-required. Each works the same way: after
 # failure_threshold consecutive origin-unavailable failures it trips OPEN and fast-fails
-# every miss for cooldown_ms, then admits half_open_max_calls trial pulls. Structurally
+# its reads for cooldown_ms, then admits half_open_max_calls trial pulls. Structurally
 # identical to [cache.origin_retry]. Set enabled = false (or failure_threshold = 0) to opt out.
 # [cache.circuit_breaker]
 # enabled = true

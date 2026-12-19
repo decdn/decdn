@@ -22,10 +22,11 @@ pub const DEFAULT_USER_AGENT: &str = concat!("decdn-node/", env!("CARGO_PKG_VERS
 pub const DEFAULT_ORIGIN_PROBE_TTL_SEC: u64 = 15;
 
 /// Default TTL in seconds for a memoised `Absent` live-origin probe
-/// answer. Short on purpose: it bounds how long a stale `Absent` can
+/// answer. Short on purpose: it bounds how long a stale `Absent` read can
 /// hide newly-available own content from a request, while a random-hash
 /// flood never repeats a hash within any window so the short TTL barely
-/// changes flood cost.
+/// changes flood cost. The presence-read budget of `decdn-cache` bounds
+/// that cost.
 pub const DEFAULT_ORIGIN_PROBE_NEGATIVE_TTL_SEC: u64 = 2;
 
 /// Default TTL in seconds for a memoised `Fault` live-origin probe

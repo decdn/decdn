@@ -9752,6 +9752,14 @@ async fn a_request_for_an_unseen_hash_spends_the_presence_budget() -> anyhow::Re
             ),
             "a spent budget is not a node fault"
         );
+        let shed = format!(
+            "decdn_serve_stream_rejected_load_shed_miss_total {}",
+            u8::from(origin_only)
+        );
+        anyhow::ensure!(
+            metric_line_present(&metrics.encode()?, &shed),
+            "only the origin-only gate refuses by itself; a relaying node goes on to its miss path"
+        );
         anyhow::ensure!(
             cache_metrics.origin_presence_budget_refusals.get() == 1,
             "origin_only={origin_only}: {} refusals",

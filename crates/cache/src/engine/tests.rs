@@ -3590,7 +3590,7 @@ async fn a_mid_stream_range_fault_memoises_an_origin_fault() -> anyhow::Result<(
 
 // -- #1607: admit_bao tags its partial so it survives GC --
 
-fn synth_blob(len: usize) -> ([u8; 32], Vec<u8>, bytes::Bytes) {
+pub(super) fn synth_blob(len: usize) -> ([u8; 32], Vec<u8>, bytes::Bytes) {
     let mut plaintext = vec![0u8; len];
     let mut x: u32 = 0x9e37_79b9;
     for b in &mut plaintext {
@@ -3606,7 +3606,7 @@ fn synth_blob(len: usize) -> ([u8; 32], Vec<u8>, bytes::Bytes) {
     (*ob.root.as_bytes(), plaintext, bytes::Bytes::from(ob.data))
 }
 
-fn bao_for(
+pub(super) fn bao_for(
     root: [u8; 32],
     plaintext: &[u8],
     outboard: bytes::Bytes,

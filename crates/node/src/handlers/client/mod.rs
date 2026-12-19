@@ -577,7 +577,8 @@ enum ServeRejectReason {
     /// [`Self::wire_error`].
     ChainHashDenied,
     /// The origin-only policy (#1759, `cache.relay_foreign_namespaces = false`)
-    /// declined a hash this node's own backend genuinely does not hold. Ships
+    /// declined a hash this node's own backend does not hold, by a live read or
+    /// by the root's shard listing. Ships
     /// [`StreamError::Declined`] (see [`Self::wire_error`]): this node will not
     /// relay the hash during this fetch, and another node may (ADR 002
     /// §Retrieval by namespace).

@@ -13,6 +13,7 @@
 //! |---|---|
 //! | Open a store | [`CacheEngine::open`] and its variants |
 //! | Learn whether an origin root of a namespace holds a blob, and its proven size | [`CacheEngine::origin_presence`], [`CacheEngine::origin_namespaces_holding`], [`CacheEngine::size_proof`] |
+//! | Answer the same for an unpaid request, within the root's presence-read budget | [`CacheEngine::origin_presence_for_request`] |
 //! | Stream a verified sub-range from the origin, one window per draw | [`CacheEngine::origin_range_wire`] |
 //! | Export a stored range as the bao wire encoding | [`CacheEngine::export_bao_range_stream`] |
 //! | Admit a verified bao stream into the store | [`CacheEngine::admit_bao_stream`] |

@@ -10,8 +10,9 @@
 //!
 //! ## State machine
 //!
-//! Standard three-state breaker, one instance per origin in the
-//! fallback chain:
+//! Standard three-state breaker, two instances per origin in the
+//! fallback chain: one for the reads of a fill, one for presence and
+//! rescan reads.
 //!
 //! - **CLOSED** — requests flow into the retry loop. Consecutive
 //!   origin-unavailable failures are counted; on reaching

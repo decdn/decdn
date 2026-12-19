@@ -242,7 +242,8 @@ impl WalkFor {
 #[derive(Debug, Clone, Copy)]
 struct UnprovenRead {
     verdict: UnprovenVerdict,
-    /// Whether the verdict waited for a listing, which took walk time.
+    /// Whether the verdict waited for a listing, which took walk time. One
+    /// that already stood took none.
     waited: bool,
 }
 
@@ -271,17 +272,18 @@ pub struct OriginHeldReport {
 }
 
 /// A live origin-existence answer (#1766), distinguishing a genuine negative
-/// from a backend fault ([`CacheEngine::origin_presence`]). It maps one to
-/// one onto the memoised `crate::origin_probe::Presence`.
+/// from a backend fault ([`CacheEngine::origin_presence`]). Every variant but
+/// `OverBudget`, which is never memoised, maps onto the memoised
+/// `crate::origin_probe::Presence`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OriginPresence {
     /// A configured origin root holds the blob: its `.meta` header's size
     /// proof proves the total byte size it carries.
     Present(u64),
     /// No origin root the walk tried holds the blob: every one answered that
-    /// it has no `.meta`, or its listing does not name the hash, or no root serves the namespace at all (a node with
-    /// nothing configured genuinely holds nothing; that is not a transient
-    /// condition).
+    /// it has no `.meta`, or its listing does not name the hash, or no root
+    /// serves the namespace at all (a node with nothing configured genuinely
+    /// holds nothing; that is not a transient condition).
     Absent,
     /// The walk could not get an authoritative answer: a transport error, a
     /// permanent fault (an HTTP 403, a symlink escape), a `.meta` that does
@@ -291,11 +293,11 @@ pub enum OriginPresence {
     /// caller that would otherwise sign an authoritative `NotFound` must not
     /// do so on a fault.
     Fault,
-    /// The walk read no root that could hold the blob, because a root's
-    /// presence-read budget is spent and nothing else says whether it holds
-    /// the hash. Only [`CacheEngine::origin_presence_for_request`] answers
-    /// this. It says nothing about the hash or the origin, and a retry a
-    /// moment later may be read.
+    /// No root answered `Present`, and at least one went unread, or its read
+    /// was cut short, because a presence-read budget is spent. It outranks
+    /// `Fault`. Only [`CacheEngine::origin_presence_for_request`] answers
+    /// this. It says nothing about whether a root holds the hash, and a retry
+    /// a moment later may be read.
     OverBudget,
 }
 
@@ -345,6 +347,7 @@ impl LiveRoot {
         clock: &Arc<dyn Clock>,
         metrics: Option<&Arc<CacheMetrics>>,
     ) -> Self {
+        let budget = Arc::new(PresenceBudget::new(root.origin.kind(), metrics.cloned()));
         let breaker = || {
             Arc::new(OriginBreaker::new(
                 policy,
@@ -357,7 +360,7 @@ impl LiveRoot {
             root,
             breaker: breaker(),
             presence_breaker: breaker(),
-            budget: Arc::default(),
+            budget,
         }
     }
 }
@@ -2566,20 +2569,23 @@ impl CacheEngine {
     ///   not parse or verify, or the whole walk overrunning `timeout`, is
     ///   `Fault`;
     /// - ahead of `Fault`, ANY root a request could not read for want of
-    ///   presence-read budget makes the answer `OverBudget`;
+    ///   presence-read budget makes the answer `OverBudget`, and so does an
+    ///   overrun of a walk that waited for a listing;
     /// - only when every routed root answered `Ok(None)` or does not list the
     ///   hash, or no root serves `ns` at all (a node that genuinely holds
-    ///   nothing), is the answer `Absent`. This is deliberately the lowest-precedence outcome: if at
-    ///   least one root is unreachable and none confirmed the object, the
-    ///   honest answer is "unknown", never an authoritative `NotFound`.
+    ///   nothing), is the answer `Absent`. This is deliberately the
+    ///   lowest-precedence outcome: if at least one root is unreachable and
+    ///   none confirmed the object, the honest answer is "unknown", never an
+    ///   authoritative `NotFound`.
     ///
     /// One `timeout` covers the whole walk rather than resetting per root,
     /// so a chain of slow roots cannot add up past the caller's budget.
     /// Each read runs once under its root's presence breaker, with no retry
     /// ([`Self::header_guard`]): a fault fails fast and leaves the time to
     /// the next root. Only the first root read live counts its overrun
-    /// against its breaker; a later root had only the time the earlier ones
-    /// left. A walk that overruns keeps the cause an earlier root gave.
+    /// against its breaker, and none does once the walk waited for a listing;
+    /// a later root had only the time the earlier ones left. A walk that
+    /// overruns keeps the cause an earlier root gave.
     ///
     /// A `Fault` also says whether it is worth waiting out
     /// ([`ChainProbe::transient`]): `true` when at least one root failed with
@@ -2621,9 +2627,11 @@ impl CacheEngine {
         let mut cause = None;
         let mut kept_permanent_cause = false;
         let mut any_transient = false;
-        // Whether the next live read still has the whole `timeout`.
-        let mut whole_budget = true;
+        let mut first_live_read = true;
         let mut over_budget = false;
+        // Whether the wait for a listing took some of the walk's time, at this
+        // root or an earlier one.
+        let mut waited = false;
         for live in roots {
             if !live.root.routes(&ns) {
                 continue;
@@ -2637,11 +2645,9 @@ impl CacheEngine {
             let read = if let Some(read) = memoised {
                 read
             } else {
-                let mut waited = false;
                 if walk == WalkFor::Request {
                     let unproven = self.unproven_read(live, hash, at).await;
-                    waited = unproven.waited;
-                    whole_budget &= !waited;
+                    waited |= unproven.waited;
                     match unproven.verdict {
                         UnprovenVerdict::Read => {}
                         UnprovenVerdict::Absent => continue,
@@ -2653,9 +2659,9 @@ impl CacheEngine {
                 }
                 let deadline = Deadline {
                     at,
-                    charge: whole_budget,
+                    charge: first_live_read && !waited,
                 };
-                whole_budget = false;
+                first_live_read = false;
                 match self
                     .live_root_read(hash, live, &live.presence_breaker, deadline)
                     .await
@@ -2669,10 +2675,13 @@ impl CacheEngine {
                     // A ceiling the root overran says nothing about whether it
                     // would answer given longer, so it is the waitable kind.
                     // The walk ends here, and an earlier root's cause stands.
-                    // Unless the wait for a listing took the read's time,
-                    // which says nothing about the root.
                     Err(last) => {
-                        over_budget |= waited;
+                        // The wait for a listing took some of the read's time,
+                        // so the overrun is the budget's doing.
+                        if waited {
+                            over_budget = true;
+                            self.count_budget_refusal();
+                        }
                         any_transient = true;
                         if cause.is_none() {
                             let last = last.map_or_else(String::new, |e| format!(" ({e})"));
@@ -2774,7 +2783,10 @@ impl CacheEngine {
         until: tokio::time::Instant,
     ) -> UnprovenRead {
         let origin = &live.root.origin;
+        // Held content first, so that demand for it leaves the budget to
+        // hashes the node does not know.
         if matches!(origin.kind(), OriginKind::Filesystem)
+            || self.holds_any(hash).await
             || live.budget.try_take(tokio::time::Instant::now())
         {
             return UnprovenRead {
@@ -2782,16 +2794,15 @@ impl CacheEngine {
                 waited: false,
             };
         }
-        // Before the listing, which can take the whole walk to arrive.
-        if self.holds_any(hash).await {
-            return UnprovenRead {
-                verdict: UnprovenVerdict::Read,
-                waited: false,
-            };
-        }
-        let listed = tokio::time::timeout_at(until, live.budget.listed(origin, hash))
-            .await
-            .unwrap_or(Listed::Unknown);
+        let (listed, waited) = match live.budget.standing(&hash) {
+            Some(listed) => (listed, false),
+            None => (
+                tokio::time::timeout_at(until, live.budget.listed(origin, hash))
+                    .await
+                    .unwrap_or(Listed::Unknown),
+                true,
+            ),
+        };
         let verdict = match listed {
             Listed::Yes => UnprovenVerdict::Read,
             Listed::No => {
@@ -2801,15 +2812,18 @@ impl CacheEngine {
                 UnprovenVerdict::Absent
             }
             Listed::Unknown => {
-                if let Some(m) = &self.inner.metrics {
-                    m.origin_presence_budget_refusals.inc();
-                }
+                self.count_budget_refusal();
                 UnprovenVerdict::Refuse
             }
         };
-        UnprovenRead {
-            verdict,
-            waited: true,
+        UnprovenRead { verdict, waited }
+    }
+
+    /// Count one root that a request's walk could not read for want of
+    /// presence-read budget.
+    fn count_budget_refusal(&self) {
+        if let Some(m) = &self.inner.metrics {
+            m.origin_presence_budget_refusals.inc();
         }
     }
 
@@ -2817,13 +2831,22 @@ impl CacheEngine {
     /// the origin-held index, or any bytes in the store. A store fault counts
     /// as not held.
     async fn holds_any(&self, hash: Hash) -> bool {
-        self.is_pinned(hash)
-            || self.origin_held_size(hash).is_some()
-            || matches!(
-                self.inner.store.blobs().status(hash).await,
-                Ok(iroh_blobs::api::blobs::BlobStatus::Complete { .. }
-                    | iroh_blobs::api::blobs::BlobStatus::Partial { .. })
-            )
+        use iroh_blobs::api::blobs::BlobStatus;
+        if self.is_pinned(hash) || self.origin_held_size(hash).is_some() {
+            return true;
+        }
+        match self.inner.store.blobs().status(hash).await {
+            Ok(BlobStatus::Complete { .. } | BlobStatus::Partial { .. }) => true,
+            Ok(BlobStatus::NotFound) => false,
+            Err(err) => {
+                tracing::debug!(
+                    %hash,
+                    error = %err,
+                    "store status failed; the hash counts as not held"
+                );
+                false
+            }
+        }
     }
 
     /// The memoised answer of the root `root` for `hash`, or `None` to read
@@ -2950,7 +2973,8 @@ impl CacheEngine {
     ///   is not re-read as often as an absence, eager enough that a recovered
     ///   origin is noticed soon — a memoised fault costs client-visible
     ///   availability for as long as it stands.
-    /// - `Absent` (every routed root answered `Ok(None)`, or none serves the
+    /// - `Absent` (every routed root answered `Ok(None)`, or a request's walk
+    ///   found the hash missing from a root's listing, or none serves the
     ///   namespace: a node with nothing configured genuinely holds nothing,
     ///   which is not transient) is memoised under the short negative TTL.
     ///   Every adapter reserves `Ok(None)` for an authoritative absence (a
@@ -2980,10 +3004,10 @@ impl CacheEngine {
     /// is `Absent` with no read, and one it names is read as usual. A root
     /// with no listing refuses: the answer is `OverBudget`, since the root may
     /// hold the blob, and it is not memoised, so a retry is read as soon as
-    /// the budget allows. A hash the listing does name gets its read with no
-    /// further limit. A hash this node already holds, in its store, its pins
-    /// or its origin-held index, is always worth the read. A filesystem root
-    /// has no budget, because its reads cost nothing.
+    /// the budget allows. A hash this node already holds, in its store, its
+    /// pins or its origin-held index, is always worth the read, and the read
+    /// takes nothing from the budget. A filesystem root has no budget, because
+    /// its reads cost nothing.
     pub async fn origin_presence_for_request(&self, hash: Hash, ns: NamespaceId) -> OriginPresence {
         self.origin_presence_with_proof(hash, ns, false, WalkFor::Request)
             .await
@@ -3141,16 +3165,15 @@ impl CacheEngine {
     ///
     /// A root whose backend (its `origin`, compared by `Arc` identity) the
     /// engine already serves is kept: it keeps its id, its circuit breakers,
-    /// its presence-read budget,
-    /// its memoised headers and its cached outboards, and takes the
-    /// namespaces `roots` gives it. Each current root matches at most one
-    /// entry of `roots`. Every other entry is added, with a fresh id and a
-    /// closed breaker. A current root that no entry matches is removed, and
-    /// its memoised headers and cached outboards are dropped. When the list
-    /// changed at all (a root added, removed or moved, or given other
-    /// namespaces), the presence memo is cleared, because a miss may now
-    /// route to another root. A list equal to the current one changes
-    /// nothing.
+    /// its presence-read budget, its memoised headers and its cached
+    /// outboards, and takes the namespaces `roots` gives it. Each current
+    /// root matches at most one entry of `roots`. Every other entry is added,
+    /// with a fresh id, closed breakers and an unspent budget. A current root
+    /// that no entry matches is removed, and its memoised headers and cached
+    /// outboards are dropped. When the list changed at all (a root added,
+    /// removed or moved, or given other namespaces), the presence memo is
+    /// cleared, because a miss may now route to another root. A list equal to
+    /// the current one changes nothing.
     ///
     /// The new list applies to every walk that starts after the call. A fill
     /// in progress keeps the root it opened on: its cursor holds that root's

@@ -5,7 +5,8 @@
 //! [`OriginPullError::Transient`] or [`OriginPullError::Permanent`]; this
 //! module only decides *how many* transient retries to run and *how long*
 //! to sleep between them. `ReadGuard` runs each read of an origin's ranged
-//! objects under the origin's circuit breaker, this retry loop and a deadline.
+//! objects under one of the origin's two circuit breakers, this retry loop and
+//! a deadline.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -133,7 +134,7 @@ where
 
 /// What every read of one origin's ranged objects runs under: one of that
 /// origin's two circuit breakers (#963), for the reads of a fill or for
-/// presence reads, and the retry policy (`cache.origin_retry`). The
+/// presence and rescan reads, and the retry policy (`cache.origin_retry`). The
 /// `.meta` header, outboard and range window reads all go through
 /// [`Self::run`], so one transport blip does not refuse a paid stream, and
 /// a down origin trips its breaker and stops costing backoff.
