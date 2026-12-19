@@ -268,6 +268,15 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
 
     /// @notice Publisher (own namespace) or the `FOUNDATION_ROLE` holder (any)
     ///         unseats one operator.
+    ///
+    ///         The call unseats `operator`, or else the first address on its
+    ///         `migratedTo` chain that holds a seat. A `pruneInactiveOrigin`
+    ///         moves a migrated seat to the chain end, so the removal still
+    ///         reaches a seat that the operator moved before the call lands.
+    ///         `OriginRemoved` names the address that lost the seat. The call
+    ///         reverts `NotAuthorizedOrigin` when no address on the chain holds
+    ///         a seat. The walk has no hop bound: its gas grows with the chain
+    ///         length, which only the operator sets.
     // slither-disable-next-line reentrancy-no-eth
     function removeOrigin(uint256 namespaceId, address operator) external nonReentrant {
         if (!hasRole(FOUNDATION_ROLE, msg.sender)) {
@@ -276,9 +285,17 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
                 revert NotNamespaceOwner(namespaceId, msg.sender);
             }
         }
-        if (!_origins[namespaceId].remove(operator)) revert NotAuthorizedOrigin(namespaceId, operator);
+        EnumerableSet.AddressSet storage set = _origins[namespaceId];
+        address seat = operator;
+        while (!set.remove(seat)) {
+            // Only the operator lengthens the chain, one `migrate` per hop,
+            // and the caller pays one read per hop.
+            // slither-disable-next-line calls-loop
+            seat = operatorRegistry.migratedTo(seat);
+            if (seat == address(0)) revert NotAuthorizedOrigin(namespaceId, operator);
+        }
         _pruneEmptyNamespace(namespaceId);
-        emit OriginRemoved(namespaceId, operator, msg.sender);
+        emit OriginRemoved(namespaceId, seat, msg.sender);
     }
 
     /// @notice Permissionless: remove an operator that has left the registry

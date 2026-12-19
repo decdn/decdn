@@ -347,6 +347,84 @@ contract OriginAssignmentTest is Test {
         oa.removeOrigin(NS, opC);
     }
 
+    /// Seat `opA`, migrate it to `to`, and prune it, so the seat moves to `to`.
+    function _seatAndMigrate(address to) internal {
+        _vet(publisher);
+        _seat(opA);
+        opReg.setRegistered(opA, false);
+        opReg.setMigratedTo(opA, to);
+        vm.prank(stranger);
+        oa.pruneInactiveOrigin(NS, opA);
+    }
+
+    /// An operator that migrates and prunes its own seat ahead of a removal
+    /// still loses the seat: the removal follows the `migratedTo` chain.
+    function test_removeOrigin_followsMigratedSeat() public {
+        address opD = address(0xD);
+        opReg.setRegistered(opD, true);
+        _seatAndMigrate(opD);
+        assertTrue(oa.isAuthorizedOrigin(NS, opD));
+
+        vm.expectEmit(true, true, true, true);
+        emit OriginAssignment.OriginRemoved(NS, opD, admin);
+        vm.prank(admin);
+        oa.removeOrigin(NS, opA);
+
+        assertFalse(oa.isAuthorizedOrigin(NS, opD));
+        assertEq(oa.getOrigins(NS).length, 0);
+        assertEq(oa.assignedNamespaceCount(), 0);
+    }
+
+    /// The removal follows a chain of two migrations to the seated address.
+    function test_removeOrigin_followsMigrationChain() public {
+        address opD = address(0xD);
+        address opE = address(0xE);
+        opReg.setMigratedTo(opD, opE);
+        opReg.setRegistered(opE, true);
+        _seatAndMigrate(opD);
+        assertTrue(oa.isAuthorizedOrigin(NS, opE));
+
+        vm.expectEmit(true, true, true, true);
+        emit OriginAssignment.OriginRemoved(NS, opE, admin);
+        vm.prank(admin);
+        oa.removeOrigin(NS, opA);
+
+        assertFalse(oa.isAuthorizedOrigin(NS, opE));
+        assertEq(oa.getOrigins(NS).length, 0);
+    }
+
+    /// The publisher's removal follows the chain too.
+    function test_removeOrigin_publisherFollowsMigratedSeat() public {
+        address opD = address(0xD);
+        opReg.setRegistered(opD, true);
+        _seatAndMigrate(opD);
+
+        vm.expectEmit(true, true, true, true);
+        emit OriginAssignment.OriginRemoved(NS, opD, publisher);
+        vm.prank(publisher);
+        oa.removeOrigin(NS, opA);
+
+        assertFalse(oa.isAuthorizedOrigin(NS, opD));
+    }
+
+    /// A chain that reaches no seated address reverts and names the address
+    /// the caller gave.
+    function test_removeOrigin_revertsWhenChainHoldsNoSeat() public {
+        address opD = address(0xD);
+        opReg.setRegistered(opD, true);
+        _seatAndMigrate(opD);
+        vm.prank(publisher);
+        oa.removeOrigin(NS, opD);
+
+        vm.prank(admin);
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.NotAuthorizedOrigin.selector, NS, opA));
+        oa.removeOrigin(NS, opA);
+
+        vm.prank(admin);
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.NotAuthorizedOrigin.selector, NS, opC));
+        oa.removeOrigin(NS, opC);
+    }
+
     function test_prune_removesUnregisteredOperator() public {
         _vetAndSeatBoth();
 
