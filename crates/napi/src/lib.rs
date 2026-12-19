@@ -202,7 +202,7 @@ pub enum Notice {
         /// The pool that replaces it.
         opened: String,
     },
-    /// The download or reader goes on after a fault.
+    /// The download or reader met a fault that does not end it by itself.
     Warning {
         /// What it was.
         message: String,

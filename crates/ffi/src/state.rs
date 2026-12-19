@@ -198,7 +198,7 @@ impl Observer {
 
 impl BundleObserver for Observer {
     fn warning(&self, warning: &str) {
-        tracing::warn!(warning, "a download goes on after a fault");
+        tracing::warn!(warning, "a download met a fault that does not end it");
         let message = warning.to_owned();
         self.tell(move |listener| listener.warning(message));
     }

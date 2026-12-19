@@ -478,3 +478,31 @@ async fn no_swap_inside_the_wait_times_out() {
     assert_eq!(gate.swap_step(&slot, 0).await, SwapStep::TimedOut);
     assert!(started.elapsed() >= Duration::from_secs(5));
 }
+
+/// A closed tracked pool that a lane build gave up is listed once, and runs
+/// nothing again: the gate's next step still tops up.
+#[tokio::test]
+async fn a_pool_a_lane_build_gave_up_is_listed_and_runs_nothing_again() {
+    let gate = RecoveryGate::new();
+    let retired = PoolReplaced {
+        closed: B256::repeat_byte(7),
+        opened: B256::repeat_byte(8),
+    };
+    gate.note_retired(retired);
+    gate.note_retired(retired);
+    assert_eq!(gate.replacements(), vec![retired]);
+    assert_eq!(gate.replaced(), None);
+    assert_eq!(gate.leave_carried(), None);
+    let mut top_ups = 0;
+    let funder = FakeFunder::new(Recovery::ToppedUp(U256::from(2_000u64)));
+    let stepped = gate
+        .step(
+            &funder,
+            DEPOSIT,
+            &mut top_ups,
+            || DEPOSIT,
+            U256::from(900u64),
+        )
+        .await;
+    assert_matches!(stepped, Stepped::Raised(_));
+}

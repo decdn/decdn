@@ -478,6 +478,9 @@ async fn a_tracked_pool_is_reused_only_while_the_chain_shows_it_open() {
             "{case}"
         );
         assert_eq!(funding.pool_id(), reused.then_some(id), "{case}");
+        // A pool given up is noted, for the lane build that replaces it.
+        assert_eq!(funding.take_retired(), (!reused).then_some(id), "{case}");
+        assert_eq!(funding.take_retired(), None, "{case}: noted once");
         // Only a read of this owner's open pool shows it live, so a recovery
         // step later tells a pool gone from a lagging read.
         assert_eq!(

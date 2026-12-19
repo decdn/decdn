@@ -1814,6 +1814,7 @@ pub(crate) async fn fetch_on(
             connections,
             writes,
             funding: &funding,
+            recovery: &recovery,
             marks: Some(timings),
             evidence: payer.evidence.as_deref(),
         };

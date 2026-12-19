@@ -44,7 +44,7 @@ test("a replaced pool is a warning that names both pools", async () => {
   assert.ok(warning.detail.includes(CLOSED), warning.detail);
 });
 
-test("a fault the download goes on after is a warning with no code", async () => {
+test("a fault that does not end the download is a warning with no code", async () => {
   const [warning, ...rest] = await warnings(() =>
     notices("the reader of decdn:x")({
       type: "Warning",
@@ -56,6 +56,16 @@ test("a fault the download goes on after is a warning with no code", async () =>
   assert.equal(warning.code, undefined);
   assert.equal(
     warning.message,
-    "the reader of decdn:x goes on after a fault: the manifest cache cannot be written",
+    "the reader of decdn:x met a fault: the manifest cache cannot be written",
   );
+});
+
+test("a notice of an unknown kind is a warning, not a throw", async () => {
+  const [warning, ...rest] = await warnings(() =>
+    notices("the download of decdn:x")({ type: "Later", detail: 1 }),
+  );
+  assert.deepEqual(rest, []);
+  assert.equal(warning.name, "DecdnWarning");
+  assert.equal(warning.code, undefined);
+  assert.match(warning.message, /^the download of decdn:x tells .*"Later"/);
 });

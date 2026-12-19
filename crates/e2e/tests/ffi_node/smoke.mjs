@@ -68,6 +68,52 @@ function checkFile(path, blob) {
   assert(readFileSync(path).equals(content(blob)), `${path} is wrong`);
 }
 
+/** The `DecdnWarning`s the process emits as `body` runs. */
+async function warnedDuring(body) {
+  const heard = [];
+  const hear = (warning) => {
+    if (warning.name === "DecdnWarning") heard.push(warning);
+  };
+  process.on("warning", hear);
+  try {
+    await body();
+    // The process emits a warning on the next tick.
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    process.off("warning", hear);
+  }
+  return heard;
+}
+
+/** Download `blob` to `out`, paid by `key`'s own pool, once the node sees the
+ * pool. */
+async function paysForItself(client, key, blob, out) {
+  for (;;) {
+    try {
+      await client.get(blob.uri, out, { key, funds: "own" }).wait();
+      return;
+    } catch (error) {
+      // The node takes a while to see a new pool.
+      if (error.code !== "OWN_FUNDS") throw error;
+      await sleep(1000);
+    }
+  }
+}
+
+/** Send `transaction` as its `from`, and wait until it mines. */
+async function sendsAndMines(transaction) {
+  await rpc("anvil_impersonateAccount", transaction.from);
+  const sent = await rpc("eth_sendTransaction", transaction);
+  for (;;) {
+    const receipt = await rpc("eth_getTransactionReceipt", sent);
+    if (receipt !== null) {
+      assert.equal(receipt.status, "0x1", JSON.stringify(receipt));
+      return;
+    }
+    await sleep(100);
+  }
+}
+
 async function rpc(method, ...params) {
   const response = await fetch(SETTINGS.network.payment_rpc_url, {
     method: "POST",
@@ -234,6 +280,48 @@ const PARTS = {
     }
   },
 
+  async "a closed pool of the key is replaced, and the process told"(client) {
+    const { closer, blobs } = SETTINGS;
+    const { key } = payer("closer");
+    const out = join(SCRATCH, "closer");
+    const before = await warnedDuring(() =>
+      paysForItself(client, key, blobs.before_close, join(out, "before.bin")),
+    );
+    assert.deepEqual(
+      before.filter((warning) => warning.code === "POOL_REPLACED"),
+      [],
+    );
+    await sendsAndMines(closer.close);
+    const after = await warnedDuring(() =>
+      paysForItself(client, key, blobs.after_close, join(out, "after.bin")),
+    );
+    checkFile(join(out, "after.bin"), blobs.after_close);
+    const replaced = after.filter((warning) => warning.code === "POOL_REPLACED");
+    assert.equal(replaced.length, 1, replaced.map((w) => w.message).join("\n"));
+    const [{ message, detail }] = replaced;
+    // The closed pool comes first, and is the one to reclaim.
+    const closed = message.indexOf(closer.first);
+    const opened = message.indexOf(closer.second);
+    assert(closed >= 0 && opened > closed, message);
+    assert(detail.includes(closer.first), detail);
+  },
+
+  async "a size its bundle gets wrong is a warning"(client) {
+    const out = join(SCRATCH, "sized");
+    const warned = await warnedDuring(() =>
+      client.get(SETTINGS.sized_bundle.uri, out, PAID).wait(),
+    );
+    checkFile(join(out, "small.bin"), SMALL);
+    assert(
+      warned.some(
+        (warning) =>
+          warning.code === undefined &&
+          warning.message.includes("manifest says 7 bytes"),
+      ),
+      warned.map((warning) => warning.message).join("\n"),
+    );
+  },
+
   async "a reader reads anywhere"(client) {
     const blob = content(LARGE);
     const { key, ample } = payer("reader");
@@ -336,9 +424,7 @@ const PARTS = {
 
   // Last: the publisher pays for nothing after it.
   async "a closed pool is the publisher's to fix"(client) {
-    const { from, to, data } = SETTINGS.close_pool;
-    await rpc("anvil_impersonateAccount", from);
-    await rpc("eth_sendTransaction", { from, to, data });
+    await sendsAndMines(SETTINGS.close_pool);
     // The node takes a while to see it.
     for (let attempt = 0; ; attempt += 1) {
       const out = join(SCRATCH, `closed/${attempt}.bin`);

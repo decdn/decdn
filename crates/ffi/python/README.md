@@ -100,7 +100,7 @@ An exception in `running_low` is ignored, and the listener does not hear of that
 
 ## Hear of a replaced pool
 
-With `Funds.OWN()`, a download whose pool no longer takes deposits opens a new pool for the key and pays out of that. The old pool may still hold USDC to reclaim once its dispute window ends. The same listener hears of each replaced pool with both pool ids as the download ends, also when it fails or is cancelled. It also hears of a fault that the download goes on after, such as a key too short of USDC to top its pool up:
+With `Funds.OWN()`, a download whose pool no longer takes deposits adopts another open pool of the key, or opens one, and pays out of that. This happens as the download starts, when the pool was closed elsewhere, or partway. The old pool may still hold USDC to reclaim once its dispute window ends. The same listener hears of each replaced pool with both pool ids as the download ends, also when it fails or is cancelled. It also hears of a fault that does not end the download by itself, such as a key too short of USDC to top its pool up. The download can still fail later; its result says so:
 
 ```python
 class Notices(decdn.FundingListener):
@@ -108,14 +108,14 @@ class Notices(decdn.FundingListener):
         print(f"pool {event.closed} may hold USDC to reclaim; {event.opened} replaces it")
 
     def warning(self, message: str) -> None:
-        print(f"the download goes on after a fault: {message}")
+        print(f"the download met a fault: {message}")
 
 
 def download_own(client: decdn.Client, uri: str, out: str, key: bytes) -> decdn.Download:
     return client.get(uri, out, key, decdn.Funds.OWN(), Notices())
 ```
 
-Each method of `FundingListener` is optional: a subclass hears only what it defines. A method it leaves out raises `NotImplementedError`, which is ignored. Each call runs on a thread other than the download's, and an exception in it is ignored. As a download ends, it waits up to 10 seconds for its listener to hear of each replaced pool and each fault told then. Without a listener, the application does not learn of a replaced pool.
+Each method of `FundingListener` is optional: a subclass hears only what it defines. A method it leaves out raises `NotImplementedError`, which is ignored. Each call runs on a thread other than the download's, and an exception in it is ignored. Two calls can run at once, so a listener must be thread-safe. As a download ends, it waits up to 10 seconds for its listener to hear of each replaced pool and each fault told then. A process that exits before the download ends does not hear of them: call `client.shutdown()` first. Without a listener, the application does not learn of a replaced pool.
 
 ## Stream a file
 

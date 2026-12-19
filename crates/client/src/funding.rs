@@ -104,6 +104,9 @@ pub struct RunFunding {
     spend: Mutex<RunSpend>,
     shortfall: Mutex<Option<String>>,
     pool_id: OnceLock<PoolId>,
+    /// The tracked pool the run's first lane build gave up, until that build
+    /// names the pool it pays from instead ([`Self::take_retired`]).
+    retired: Mutex<Option<PoolId>>,
     escrows: UnconfirmedEscrows,
     /// Held across each `topUp` of the run, from its refusal checks (an
     /// unconfirmed `topUp` or an untracked escrow in `escrows`) to the `topUp`'s
@@ -237,6 +240,21 @@ impl RunFunding {
     /// The pool the run's lanes pay from, once a lane is built.
     pub fn pool_id(&self) -> Option<PoolId> {
         self.pool_id.get().copied()
+    }
+
+    /// Note that the run gave up its tracked pool `pool_id`, because the chain
+    /// shows it `Closing` or `Closed` or holds no record of it ([`still_open`]).
+    fn note_retired(&self, pool_id: PoolId) {
+        *self.retired.lock().unwrap_or_else(PoisonError::into_inner) = Some(pool_id);
+    }
+
+    /// The pool [`Self::note_retired`] noted, once: the lane build that pays
+    /// from another pool names the replacement.
+    pub(crate) fn take_retired(&self) -> Option<PoolId> {
+        self.retired
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// Record that `lane` joins the run, paying through `ledger`.
@@ -1008,6 +1026,16 @@ where
         ended,
     )
     .await?;
+    // The tracked pool no longer takes deposits, so this lane pays from the
+    // pool that replaces it. The closed pool may still hold a balance.
+    if let Some(closed) = deps.funding.take_retired()
+        && closed != ctx.pool_id
+    {
+        deps.recovery.note_retired(PoolReplaced {
+            closed,
+            opened: ctx.pool_id,
+        });
+    }
     Ok((
         attach_client_binding(ctx, &deps.chain.governance, deps.endpoint)?,
         spend,
@@ -1257,9 +1285,11 @@ where
     // A lane of this run already pays from the pool, so its first build read it.
     let tracked = match tracked {
         Some(state) if funding.pool_id() != Some(state.pool_id) => {
+            let pool_id = state.pool_id;
             let kept = still_open(contract, store, self_address, funding.escrows(), state).await;
-            if let Some(state) = &kept {
-                funding.note_pool(state.pool_id);
+            match &kept {
+                Some(state) => funding.note_pool(state.pool_id),
+                None => funding.note_retired(pool_id),
             }
             kept
         }

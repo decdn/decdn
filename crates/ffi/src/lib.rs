@@ -239,8 +239,10 @@ pub enum GetError {
         reason: String,
     },
     /// A deposit of the key's own USDC was sent, and it is not known to have
-    /// arrived. The key's next download waits for it, up to a minute, before
-    /// it deposits again. A client opened anew does not know of it. It comes
+    /// arrived. The key's next download on the same client waits up to a
+    /// minute for it. It deposits again only once that deposit has arrived or
+    /// is lost, and otherwise fails the same way. A client opened anew does
+    /// not know of it. It comes
     /// before any other result, so the content can be in place.
     #[error("{reason}")]
     DepositUnconfirmed {
@@ -287,16 +289,18 @@ pub struct RunningLow {
 }
 
 /// A payment pool of the paying key that no longer takes deposits, and the
-/// pool that replaces it. A download pays out of the key's current pool, and
-/// opens another when that one is closing or closed, or the chain has no
-/// record of it.
+/// pool that replaces it. A download pays out of the key's current pool. When
+/// that one is closing or closed, or the chain has no record of it, the
+/// download adopts another open pool of the key or opens one. That happens as
+/// the download starts, or when a top-up is refused partway.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PoolReplaced {
     /// The pool that no longer takes deposits, as `0x` and 64 hex digits. It
     /// may still hold USDC, which the key's owner reclaims on chain once its
     /// dispute window ends.
     pub closed: String,
-    /// The pool the download pays out of instead, in the same form.
+    /// The pool the download pays out of instead, adopted or opened, in the
+    /// same form.
     pub opened: String,
 }
 
@@ -328,11 +332,12 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for ListenerError {
 }
 
 /// Hears what a download meets that the application may act on: a capability
-/// that runs low, a pool of the key that is replaced, and a fault the download
-/// goes on after. The application implements it.
+/// that runs low, a pool of the key that is replaced, and a fault that does
+/// not end the download by itself. The application implements it.
 ///
 /// Each call runs on a thread other than the download's. A call that fails is
-/// ignored. Calls of different methods can come in any order.
+/// ignored. Calls of different methods can come in any order, and two calls
+/// can run at the same time, so the listener must be thread-safe.
 #[uniffi::export(with_foreign)]
 pub trait FundingListener: Send + Sync {
     /// The capability's cap or time runs out, or the nodes refuse it. Get one
@@ -347,7 +352,8 @@ pub trait FundingListener: Send + Sync {
     fn running_low(&self, event: RunningLow) -> Result<(), ListenerError>;
 
     /// The key's pool `event.closed` no longer takes deposits, so the download
-    /// opened `event.opened`. The closed pool may still hold USDC to reclaim.
+    /// pays out of `event.opened`, which it adopted or opened. The closed pool
+    /// may still hold USDC to reclaim.
     /// It is called once for each replacement, in the order they were made,
     /// as the download or reader ends, also when it fails or is cancelled. It
     /// is called only with [`Funds::Own`]: a publisher's pool is the
@@ -355,12 +361,14 @@ pub trait FundingListener: Send + Sync {
     ///
     /// The calls at the end of a download run one after another. The download
     /// waits up to 10 seconds for them, and then ends while they go on. So a
-    /// call that waits for its own download or client holds it up no longer.
+    /// call that waits for its own download or client holds it up for 10
+    /// seconds at most.
     /// A process that exits before the download ends does not hear of it.
     fn pool_replaced(&self, event: PoolReplaced) -> Result<(), ListenerError>;
 
-    /// The download goes on after a fault that does not fail it. `message`
-    /// says what it was. A cached file list of a bundle that cannot be read or
+    /// The download met a fault that does not end it by itself. `message` says
+    /// what it was. The download can still fail later, as when its key runs out
+    /// of USDC: its result says so. A cached file list of a bundle that cannot be read or
     /// written is told at once, and the download goes on meanwhile. A file
     /// whose size differs from what its bundle declares is told as the
     /// download ends. So is a key too short of USDC to top its pool up. Those
@@ -418,8 +426,9 @@ impl Client {
     ///
     /// `key` is the secp256k1 private key that pays, 32 bytes, and `funds` is
     /// whose money it pays with. `listener` hears of a capability that runs
-    /// low, of a pool of the key that is replaced, and of a fault the download
-    /// goes on after. Without one, the application learns of none of them.
+    /// low, of a pool of the key that is replaced, and of a fault that does not
+    /// end the download by itself. Without one, the application learns of
+    /// none of them.
     ///
     /// Use a key with one client at a time: two clients on one capability
     /// spoil each other's payments.

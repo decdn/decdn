@@ -133,8 +133,9 @@ export interface FileFailure {
  * - `NO_PROGRESS`: no byte arrived for 10 minutes, as when no node has the content.
  * - `DEPOSIT_UNCONFIRMED`: a deposit of the key's own USDC was sent and is not
  *   known to have arrived. The content can be in place. Start the download again
- *   **with the same client**: it waits for the deposit, up to a minute, before
- *   it deposits again. A client opened anew does not know of it.
+ *   **with the same client**: it waits up to a minute for that deposit. It
+ *   deposits again only once that deposit has arrived or is lost, and otherwise
+ *   fails the same way. A client opened anew does not know of the deposit.
  * - `FILES`: some files of a bundle failed: {@link DecdnError.files} names them.
  * - `OTHER`: anything else. A later version can give some of it a code of its
  *   own.
@@ -360,6 +361,11 @@ export class Client {
    * or that changed since.
    *
    * The process stays up until the download ends.
+   *
+   * As it ends, the process emits a `DecdnWarning` with the code
+   * `POOL_REPLACED` for each pool of the key that no longer takes deposits and
+   * that another replaced. A fault that does not end the download by itself is
+   * a `DecdnWarning` with no code.
    */
   get(uri: string, out: string, options: PayOptions): Download {
     const { key, funds, onRunningLow } = known("options", options, PAY_OPTIONS);
@@ -386,6 +392,9 @@ export class Client {
    * and stops there until the next read. Each read elsewhere starts another
    * read-ahead. One in the middle of a fetch also loses what is paid for and not
    * stored yet: up to `readAhead` bytes, paid for again if read later.
+   *
+   * The reader emits the process warnings that {@link Client.get} does, as it
+   * is finished.
    */
   stream(uri: string, options: StreamOptions): BlobReader {
     const { key, funds, onRunningLow, readAhead } = known(
@@ -416,7 +425,8 @@ export class Client {
    * Await it before the process ends if a download pays with `"own"` funds. An
    * exit in the middle of a deposit loses track of it. The USDC still reaches a
    * pool of the key's, and a later download uses it, but one that starts before
-   * it arrives deposits again.
+   * it arrives deposits again. Each download and reader also emits its
+   * `POOL_REPLACED` warnings as it ends, which a process that exits first loses.
    */
   async shutdown(): Promise<void> {
     await settle(() => this.#native.shutdown());

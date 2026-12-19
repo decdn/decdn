@@ -11,6 +11,7 @@ use alloy::primitives::U256;
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol_types::SolCall as _;
 use anyhow::Context;
+use decdn_client::funding::predicted_pool_id;
 use decdn_incentive::payment_pool::PaymentPool;
 use tokio::process::Command;
 
@@ -29,7 +30,8 @@ const OWN_DEPOSIT_MICRO_USDC: u64 = 2_000_000;
 
 /// Run `application`, with its settings as the last argument, and `dir` as its
 /// home and its place for files. Its keys `own` and `gasless` must each have
-/// paid one deposit.
+/// paid one deposit, and `closer` two: one into the pool `closer.first`, which
+/// the application closes, and one into `closer.second`, which replaces it.
 ///
 /// # Errors
 ///
@@ -38,6 +40,8 @@ pub async fn run(mut application: Command, dir: &Path) -> anyhow::Result<()> {
     let chain = ChainFixture::launch().await?;
     let (warm, small, large) = (blob(1, MIB), blob(2, MIB), blob(3, 32 * MIB));
     let unread = blob(4, MIB);
+    // `closer` pays for one before its pool is closed, and one after.
+    let (before_close, after_close) = (blob(5, MIB), blob(6, MIB));
     let bundle_of = |small: &[u8]| {
         serde_json::json!({
             "version": 1,
@@ -49,6 +53,7 @@ pub async fn run(mut application: Command, dir: &Path) -> anyhow::Result<()> {
         .to_string()
     };
     let (bundle, next_bundle) = (bundle_of(&small), bundle_of(&warm));
+    let sized_bundle = sized_bundle(&small);
     let served = [
         &warm,
         &small,
@@ -56,6 +61,9 @@ pub async fn run(mut application: Command, dir: &Path) -> anyhow::Result<()> {
         &unread,
         bundle.as_bytes(),
         next_bundle.as_bytes(),
+        sized_bundle.as_bytes(),
+        &before_close,
+        &after_close,
     ];
     let (node, hashes) = NodeFixture::launch_with_blobs(&chain, "US", &served).await?;
     let [
@@ -65,31 +73,31 @@ pub async fn run(mut application: Command, dir: &Path) -> anyhow::Result<()> {
         unread_hash,
         bundle_hash,
         next_bundle_hash,
+        sized_bundle_hash,
+        before_close_hash,
+        after_close_hash,
     ] = hashes.as_slice()
     else {
         anyhow::bail!("one hash per blob, not {hashes:?}")
     };
     let owner = PoolOwner::open(&chain, &node, warm_hash).await?;
 
-    let mut blobs = serde_json::Map::new();
-    for (name, hash, bytes) in [
-        ("warm", warm_hash, &warm),
-        ("small", small_hash, &small),
-        ("large", large_hash, &large),
-        ("unread", unread_hash, &unread),
-    ] {
-        let path = dir.join(name);
-        std::fs::write(&path, bytes)?;
-        let uri = format!("decdn:{}", hash.to_hex());
-        blobs.insert(
-            name.to_owned(),
-            serde_json::json!({"uri": uri, "path": path}),
-        );
-    }
+    let blobs = blob_settings(
+        dir,
+        [
+            ("warm", warm_hash, &warm),
+            ("small", small_hash, &small),
+            ("large", large_hash, &large),
+            ("unread", unread_hash, &unread),
+            ("before_close", before_close_hash, &before_close),
+            ("after_close", after_close_hash, &after_close),
+        ],
+    )?;
 
     let own = PrivateKeySigner::random();
     let gasless = PrivateKeySigner::random();
-    let keys = keys(&chain, &owner, &own, &gasless).await?;
+    let closer = PrivateKeySigner::random();
+    let keys = keys(&chain, &owner, &own, &gasless, &closer).await?;
 
     let close_pool = PaymentPool::closePoolCall {
         poolId: owner.pool_id,
@@ -109,6 +117,8 @@ pub async fn run(mut application: Command, dir: &Path) -> anyhow::Result<()> {
         "blobs": blobs,
         "bundle": {"uri": format!("decdn:{}/", bundle_hash.to_hex())},
         "next_bundle": {"uri": format!("decdn:{}/", next_bundle_hash.to_hex())},
+        "sized_bundle": {"uri": format!("decdn:{}/", sized_bundle_hash.to_hex())},
+        "closer": closer_settings(&chain, &closer),
         "close_pool": {
             "from": owner.address.to_string(),
             "to": chain.addrs().payment_pool.to_string(),
@@ -126,15 +136,69 @@ pub async fn run(mut application: Command, dir: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("run {application:?}"))?;
     anyhow::ensure!(status.success(), "the application failed: {status}");
     for key in [own, gasless] {
-        deposited_once(&chain, &key).await?;
+        deposited(&chain, &key, 1).await?;
     }
+    deposited(&chain, &closer, 2).await?;
     Ok(())
 }
 
-/// `key` paid one deposit out of its USDC, and no second one.
-async fn deposited_once(chain: &ChainFixture, key: &PrivateKeySigner) -> anyhow::Result<()> {
+/// Each named blob as the application finds it: its URI, and a file of its
+/// bytes in `dir` to check a download against.
+fn blob_settings<const N: usize>(
+    dir: &Path,
+    named: [(&str, &decdn_cache::Hash, &Vec<u8>); N],
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    let mut blobs = serde_json::Map::new();
+    for (name, hash, bytes) in named {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes)?;
+        let uri = format!("decdn:{}", hash.to_hex());
+        blobs.insert(
+            name.to_owned(),
+            serde_json::json!({"uri": uri, "path": path}),
+        );
+    }
+    Ok(blobs)
+}
+
+/// A bundle of `small` that declares a size it does not have: the download
+/// succeeds, with a warning.
+fn sized_bundle(small: &[u8]) -> String {
+    serde_json::json!({
+        "version": 1,
+        "entries": [
+            {"path": "small.bin", "hash": blake3::hash(small).to_hex().as_str(), "size": 7},
+        ],
+    })
+    .to_string()
+}
+
+/// The pools of `closer`, a new owner: `first` and `second` are the ids its
+/// first two `openPool`s give, and `close` is the transaction that closes the
+/// first.
+fn closer_settings(chain: &ChainFixture, closer: &PrivateKeySigner) -> serde_json::Value {
+    let [first, second] =
+        [0u64, 1].map(|nonce| predicted_pool_id(closer.address(), U256::from(nonce)));
+    let close_first = PaymentPool::closePoolCall { poolId: first };
+    serde_json::json!({
+        "first": first.to_string(),
+        "second": second.to_string(),
+        "close": {
+            "from": closer.address().to_string(),
+            "to": chain.addrs().payment_pool.to_string(),
+            "data": alloy::hex::encode_prefixed(close_first.abi_encode()),
+        },
+    })
+}
+
+/// `key` paid `deposits` deposits out of its USDC, and no more.
+async fn deposited(
+    chain: &ChainFixture,
+    key: &PrivateKeySigner,
+    deposits: u64,
+) -> anyhow::Result<()> {
     let left = chain.usdc_balance(key.address()).await?;
-    let expected = U256::from(OWN_MICRO_USDC - OWN_DEPOSIT_MICRO_USDC);
+    let expected = U256::from(OWN_MICRO_USDC - deposits * OWN_DEPOSIT_MICRO_USDC);
     anyhow::ensure!(left == expected, "{} holds {left}", key.address());
     Ok(())
 }
@@ -145,6 +209,7 @@ async fn keys(
     owner: &PoolOwner,
     own: &PrivateKeySigner,
     gasless: &PrivateKeySigner,
+    closer: &PrivateKeySigner,
 ) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
     // Each key with the capabilities its publisher issues it: one that runs out
     // early, and one that does not.
@@ -166,10 +231,13 @@ async fn keys(
             }),
         );
     }
-    // Three that pay for themselves. Only `own` can at first: `gasless` has no
-    // ETH for it until the application gets it some, and `broke` has nothing.
-    chain.fund_eth(own.address(), 1).await?;
-    for key in [own, gasless] {
+    // Four that pay for themselves. Only `own` and `closer` can at first:
+    // `gasless` has no ETH for it until the application gets it some, and
+    // `broke` has nothing.
+    for key in [own, closer] {
+        chain.fund_eth(key.address(), 1).await?;
+    }
+    for key in [own, gasless, closer] {
         chain
             .mint_usdc(key.address(), U256::from(OWN_MICRO_USDC))
             .await?;
@@ -177,6 +245,7 @@ async fn keys(
     for (name, key) in [
         ("own", own),
         ("gasless", gasless),
+        ("closer", closer),
         ("broke", &PrivateKeySigner::random()),
     ] {
         keys.insert(

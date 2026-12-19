@@ -862,7 +862,7 @@ async fn a_listener_that_fails_or_panics_hears_every_replacement() {
     }
 }
 
-/// A fault the download goes on after reaches the listener at once. A
+/// A fault that does not end the download reaches the listener at once. A
 /// replacement waits for the download's end, which tells it from the puller's
 /// full list.
 #[tokio::test]
@@ -934,7 +934,9 @@ async fn a_listener_that_blocks_at_the_end_holds_it_up_for_a_while() {
         vec!["one".to_owned()],
         wait,
     );
-    tokio::time::timeout(SOON, told).await.unwrap();
+    // Well short of `END_WAIT`, so a wait of that long fails here.
+    tokio::time::timeout(END_WAIT / 2, told).await.unwrap();
+    listener.heard(1).await;
     assert_eq!(listener.calls.load(Ordering::SeqCst), 1, "the first blocks");
     drop(release);
     assert_eq!(

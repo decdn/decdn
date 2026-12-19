@@ -61,6 +61,23 @@ class Swapper(decdn.FundingListener):
         self.download.swap(self.key.bytes, self.capability.token)
 
 
+class Notices(decdn.FundingListener):
+    """Notes each replaced pool and each fault it hears of."""
+
+    def __init__(self):
+        self.replaced, self.warnings = [], []
+
+    def pool_replaced(self, event):
+        self.replaced.append((event.closed, event.opened))
+
+    def warning(self, message):
+        self.warnings.append(message)
+
+
+class Deaf(decdn.FundingListener):
+    """Defines none of the listener's methods: each call it gets is ignored."""
+
+
 class Failing(decdn.FundingListener):
     def __init__(self):
         self.events = []
@@ -302,6 +319,56 @@ async def a_key_pays_for_itself(client):
     raise AssertionError("it has no capability to swap")
 
 
+async def pays_for_itself(client, key, blob, out, listener=None):
+    """Download `blob` to `out`, paid by `key`'s own pool, once the node sees
+    the pool."""
+    while True:
+        try:
+            await client.get(blob["uri"], str(out), key.bytes, OWN, listener).wait()
+            return
+        except decdn.GetError.OwnFunds as error:
+            # The node takes a while to see a new pool.
+            print(f"  {error!r}", flush=True)
+            await asyncio.sleep(1)
+
+
+async def a_closed_pool_of_the_key_is_replaced_and_told(client):
+    """The owner closes the key's pool elsewhere. The next download adopts or
+    opens another, and tells the application which pool to reclaim, before
+    its wait returns."""
+    key, closer = Key("closer"), SETTINGS["closer"]
+    out = SCRATCH / "closer"
+    blobs = SETTINGS["blobs"]
+    heard = Notices()
+    await pays_for_itself(client, key, blobs["before_close"], out / "before.bin", heard)
+    assert heard.replaced == [], heard.replaced
+    await sends_and_mines(closer["close"])
+    await pays_for_itself(client, key, blobs["after_close"], out / "after.bin", heard)
+    check_file(out / "after.bin", blobs["after_close"])
+    assert heard.replaced == [(closer["first"], closer["second"])], heard.replaced
+
+
+async def a_size_its_bundle_gets_wrong_is_a_warning(client):
+    """The file lands, and the listener hears that its size differs, before the
+    wait returns. A listener without the method changes nothing."""
+    bundle, out = SETTINGS["sized_bundle"], SCRATCH / "sized"
+    await client.get(bundle["uri"], str(out / "deaf"), MAIN.bytes, MAIN.ample, Deaf()).wait()
+    heard = Notices()
+    await client.get(bundle["uri"], str(out / "heard"), MAIN.bytes, MAIN.ample, heard).wait()
+    check_file(out / "heard" / "small.bin", SMALL)
+    assert any("manifest says 7 bytes" in line for line in heard.warnings), heard.warnings
+    assert heard.replaced == [], heard.replaced
+
+
+async def sends_and_mines(transaction):
+    """Send `transaction` as its `from`, and wait until it mines."""
+    rpc("anvil_impersonateAccount", transaction["from"])
+    sent = rpc("eth_sendTransaction", transaction)
+    while (receipt := rpc("eth_getTransactionReceipt", sent)) is None:
+        await asyncio.sleep(0.1)
+    assert receipt["status"] == "0x1", receipt
+
+
 def content(blob):
     return Path(blob["path"]).read_bytes()
 
@@ -468,12 +535,7 @@ async def a_client_pays_no_more_than_its_limit(_client):
 
 
 async def a_closed_pool_is_the_publishers_to_fix(client):
-    close = SETTINGS["close_pool"]
-    rpc("anvil_impersonateAccount", close["from"])
-    closed = rpc("eth_sendTransaction", close)
-    while (receipt := rpc("eth_getTransactionReceipt", closed)) is None:
-        await asyncio.sleep(0.1)
-    assert receipt["status"] == "0x1", receipt
+    await sends_and_mines(SETTINGS["close_pool"])
 
     # The node takes a while to see it.
     attempt = 0
@@ -519,6 +581,8 @@ async def main():
             # The next part finds the pool, and deposits nothing more.
             a_cancel_in_the_middle_of_a_deposit_names_it,
             a_key_pays_for_itself,
+            a_closed_pool_of_the_key_is_replaced_and_told,
+            a_size_its_bundle_gets_wrong_is_a_warning,
             a_reader_reads_anywhere,
             a_seek_pays_for_no_more_than_the_read_ahead,
             a_reader_reads_one_file_of_a_bundle,

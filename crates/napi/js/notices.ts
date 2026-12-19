@@ -5,8 +5,9 @@ import type * as addon from "./native.js";
 /**
  * Warns the process of each notice of `what`, such as "the download of
  * decdn:…". A pool of the key that is replaced has the code `POOL_REPLACED`:
- * the closed pool may still hold USDC to reclaim. A fault that `what` goes on
- * after has no code.
+ * the closed pool may still hold USDC to reclaim. A fault that does not end
+ * `what` by itself has no code: `what` can still fail later, as its result
+ * says.
  */
 export function notices(what: string): (notice: addon.Notice) => void {
   return (notice) => {
@@ -22,12 +23,9 @@ export function notices(what: string): (notice: addon.Notice) => void {
         );
         break;
       case "Warning":
-        process.emitWarning(
-          `${what} goes on after a fault: ${notice.message}`,
-          {
-            type: "DecdnWarning",
-          },
-        );
+        process.emitWarning(`${what} met a fault: ${notice.message}`, {
+          type: "DecdnWarning",
+        });
         break;
       default: {
         // An addon of another version can tell more. A throw here would end
