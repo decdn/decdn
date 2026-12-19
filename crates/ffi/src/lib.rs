@@ -331,8 +331,8 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for ListenerError {
 /// that runs low, a pool of the key that is replaced, and a fault the download
 /// goes on after. The application implements it.
 ///
-/// Each call runs on a thread of its own. A call that fails is logged and
-/// ignored. The calls of one download can come in any order.
+/// Each call runs on a thread other than the download's. A call that fails is
+/// ignored. Calls of different methods can come in any order.
 #[uniffi::export(with_foreign)]
 pub trait FundingListener: Send + Sync {
     /// The capability's cap or time runs out, or the nodes refuse it. Get one
@@ -348,18 +348,24 @@ pub trait FundingListener: Send + Sync {
 
     /// The key's pool `event.closed` no longer takes deposits, so the download
     /// opened `event.opened`. The closed pool may still hold USDC to reclaim.
-    /// It is called once for each replacement, in order, as the download or
-    /// reader ends, also when it fails or is cancelled. The download ends once
-    /// the call returns. It is called only with [`Funds::Own`]: a publisher's
-    /// pool is the publisher's to replace.
+    /// It is called once for each replacement, in the order they were made,
+    /// as the download or reader ends, also when it fails or is cancelled. It
+    /// is called only with [`Funds::Own`]: a publisher's pool is the
+    /// publisher's to replace.
+    ///
+    /// The calls at the end of a download run one after another. The download
+    /// waits up to 10 seconds for them, and then ends while they go on. So a
+    /// call that waits for its own download or client holds it up no longer.
+    /// A process that exits before the download ends does not hear of it.
     fn pool_replaced(&self, event: PoolReplaced) -> Result<(), ListenerError>;
 
     /// The download goes on after a fault that does not fail it. `message`
-    /// says what it was. A file of the download's hidden state that cannot be
-    /// read or written is told at once, and the download goes on meanwhile.
-    /// A file whose size differs from what its bundle declares, and a key too
-    /// short of USDC to top its pool up, are told as the download ends, which
-    /// it does once the call returns.
+    /// says what it was. A cached file list of a bundle that cannot be read or
+    /// written is told at once, and the download goes on meanwhile. A file
+    /// whose size differs from what its bundle declares is told as the
+    /// download ends. So is a key too short of USDC to top its pool up. Those
+    /// come after each [`Self::pool_replaced`], and the download waits for
+    /// them as it does for those.
     fn warning(&self, message: String) -> Result<(), ListenerError>;
 }
 

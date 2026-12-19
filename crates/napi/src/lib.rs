@@ -190,7 +190,7 @@ pub struct Progress {
     pub total: Option<f64>,
 }
 
-/// What a download tells the package, which warns the process of it.
+/// What a download or reader tells the package, which warns the process of it.
 #[napi]
 #[derive(Debug)]
 pub enum Notice {
@@ -213,7 +213,7 @@ pub enum Notice {
 /// nothing else can exit.
 type OnRunningLow = ThreadsafeFunction<RunningLow, (), RunningLow, Status, false, true>;
 
-/// The package's own hearing of each [`Notice`]. Weak, as [`OnRunningLow`].
+/// The package's callback for each [`Notice`]. Weak, as [`OnRunningLow`] is.
 type OnNotice = ThreadsafeFunction<Notice, (), Notice, Status, false, true>;
 
 /// Posts each event to JavaScript's thread, and does not wait for the answer.

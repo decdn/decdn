@@ -115,7 +115,7 @@ def download_own(client: decdn.Client, uri: str, out: str, key: bytes) -> decdn.
     return client.get(uri, out, key, decdn.Funds.OWN(), Notices())
 ```
 
-Each method of `FundingListener` is optional: a subclass hears only what it defines. A method it leaves out raises `NotImplementedError`, which is logged and ignored. Each call runs on a thread of its own, and an exception in it is ignored. A download ends once its listener has heard of each replaced pool. Without a listener, the application does not learn of a replaced pool.
+Each method of `FundingListener` is optional: a subclass hears only what it defines. A method it leaves out raises `NotImplementedError`, which is ignored. Each call runs on a thread other than the download's, and an exception in it is ignored. As a download ends, it waits up to 10 seconds for its listener to hear of each replaced pool and each fault told then. Without a listener, the application does not learn of a replaced pool.
 
 ## Stream a file
 
@@ -163,7 +163,7 @@ async def finish(download: decdn.Download) -> bool:
 | `PublisherPool` | The publisher's pool cannot pay. The publisher tops it up. |
 | `OwnFunds` | The key lacks USDC or ETH, or the nodes refuse its pool. |
 | `NoProgress` | No byte arrived for 10 minutes, as when no node has the content. |
-| `DepositUnconfirmed` | A deposit of the key's own USDC was sent and is not known to have arrived. The content can be in place. Start the download again with the same client: it waits for the deposit, up to a minute, before it deposits again. A client opened anew does not know of it. |
+| `DepositUnconfirmed` | A deposit of the key's own USDC was sent and is not known to have arrived. The content can be in place. Start the download again with the same client: it waits up to a minute for that deposit. It deposits again only once that deposit has arrived or is lost, and otherwise fails the same way. A client opened anew does not know of the deposit. |
 | `KeyInUse` | Another download or reader pays with the key of a swap. |
 | `Busy` | Another client uses the data directory. |
 | `Files` | Some files of a bundle failed: `error.files` names them. |

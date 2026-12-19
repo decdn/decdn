@@ -30,8 +30,12 @@ export function notices(what: string): (notice: addon.Notice) => void {
         );
         break;
       default: {
+        // An addon of another version can tell more. A throw here would end
+        // the process.
         const unknown: never = notice;
-        throw new Error(`an unknown notice: ${JSON.stringify(unknown)}`);
+        process.emitWarning(`${what} tells ${JSON.stringify(unknown)}`, {
+          type: "DecdnWarning",
+        });
       }
     }
   };

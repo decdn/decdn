@@ -97,7 +97,7 @@ export type Funds =
   token: string }
   | { type: 'Own' }
 
-/** What a download tells the package, which warns the process of it. */
+/** What a download or reader tells the package, which warns the process of it. */
 export type Notice =
   | { type: 'PoolReplaced'; /** The closed pool. */
     closed: string; /** The pool that replaces it. */

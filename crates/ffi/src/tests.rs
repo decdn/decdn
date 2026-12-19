@@ -13,7 +13,9 @@ use tokio::sync::watch;
 
 use super::payment::{Payer, Payment};
 use super::state::Observer;
-use super::worker::{Job, Work, ended, refuse_foreign, tell_end, tell_running_low};
+use super::worker::{
+    END_WAIT, Job, Work, end_warnings, ended, refuse_foreign, tell_end, tell_running_low,
+};
 use super::*;
 
 const URI: &str = "decdn:1111111111111111111111111111111111111111111111111111111111111111";
@@ -824,6 +826,7 @@ async fn the_end_of_a_download_tells_each_replacement_then_each_warning() {
         Some(listener.clone()),
         vec![replacement(0xc1, 0x0e), replacement(0x0e, 0x0f)],
         vec!["the key holds too little USDC".to_owned()],
+        END_WAIT,
     )
     .await;
     assert_eq!(
@@ -834,7 +837,8 @@ async fn the_end_of_a_download_tells_each_replacement_then_each_warning() {
             "warning the key holds too little USDC".to_owned(),
         ]
     );
-    tell_end(None, vec![replacement(1, 2)], vec!["unheard".to_owned()]).await;
+    let unheard = vec!["unheard".to_owned()];
+    tell_end(None, vec![replacement(1, 2)], unheard, END_WAIT).await;
 }
 
 /// A listener that fails or panics hears of every replacement all the same.
@@ -851,6 +855,7 @@ async fn a_listener_that_fails_or_panics_hears_every_replacement() {
             Some(listener.clone()),
             vec![replacement(1, 2), replacement(2, 3)],
             vec!["one".to_owned()],
+            END_WAIT,
         )
         .await;
         assert_eq!(listener.calls.load(Ordering::SeqCst), 3);
@@ -894,14 +899,73 @@ async fn a_listener_that_blocks_holds_nothing_up() {
     drop(release);
 }
 
-/// A listener that fails or panics on a fault is ignored, and hears the next.
+/// A listener that fails or panics on a fault holds the download up nowhere,
+/// and hears the next.
 #[tokio::test]
-async fn a_listener_that_fails_or_panics_on_a_fault_is_ignored() {
-    let panicking = Arc::new(Counter::new(|| panic!("the application's bug")));
-    let observer = observer(Some(panicking.clone()));
-    observer.warning("one");
-    observer.warning("two");
-    assert_eq!(panicking.heard(2).await.len(), 2);
+async fn a_listener_that_fails_or_panics_on_a_fault_hears_the_next() {
+    for panics in [false, true] {
+        let listener = Arc::new(Counter::new(move || {
+            assert!(!panics, "the application's bug");
+            Err(ListenerError::Failed {
+                reason: "no backend".to_owned(),
+            })
+        }));
+        let observer = observer(Some(listener.clone()));
+        observer.warning("one");
+        observer.warning("two");
+        assert_eq!(listener.heard(2).await.len(), 2);
+    }
+}
+
+/// A listener that blocks at the end of a download holds it up for `wait` at
+/// most. The calls go on after it, in order.
+#[tokio::test]
+async fn a_listener_that_blocks_at_the_end_holds_it_up_for_a_while() {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    let listener = Arc::new(Counter::new(move || {
+        let _ = released.lock().unwrap().recv();
+        Ok(())
+    }));
+    let wait = Duration::from_millis(200);
+    let told = tell_end(
+        Some(listener.clone()),
+        vec![replacement(1, 2), replacement(2, 3)],
+        vec!["one".to_owned()],
+        wait,
+    );
+    tokio::time::timeout(SOON, told).await.unwrap();
+    assert_eq!(listener.calls.load(Ordering::SeqCst), 1, "the first blocks");
+    drop(release);
+    assert_eq!(
+        listener.heard(3).await,
+        [
+            heard_replaced(1, 2),
+            heard_replaced(2, 3),
+            "warning one".to_owned()
+        ]
+    );
+}
+
+/// The end of a download tells the warnings of its bundle's report, which
+/// hold the funding shortfall, or else the shortfall, once for each pool.
+#[test]
+fn the_end_of_a_download_tells_each_warning_once() {
+    let short = "pool A: the key holds too little USDC\npool B: so does this";
+    assert_eq!(
+        end_warnings(None, Some(short)),
+        [
+            "pool A: the key holds too little USDC",
+            "pool B: so does this"
+        ]
+    );
+    assert!(end_warnings(None, None).is_empty());
+    let report = vec!["a size differs".to_owned(), "pool A: short".to_owned()];
+    assert_eq!(
+        end_warnings(Some(report.clone()), Some("pool A: short")),
+        report
+    );
+    assert!(end_warnings(Some(Vec::new()), None).is_empty());
 }
 
 /// Without a listener the observer only logs.
