@@ -147,7 +147,7 @@ boot chain reads retry. The RPC preflight's own retries show only in its
 
 - A stale `decdn_operator_registry_last_resync_timestamp_seconds` (with
   `decdn_operator_registry_resync_failures_total` advancing) means the
-  5-minute `getRegisteredNodes` refresh fails. One snapshot feeds both the
+  5-minute `getParticipatingNodes` refresh fails. One snapshot feeds both the
   participating set and the `NodeId → operator` bindings, so while it fails:
   - The cached participating set drifts from chain state and mis-admits
     DHT `Store`s.
@@ -641,7 +641,9 @@ counts; see
 
 **Symptoms:** none directly visible. The node keeps serving, discovering and
 settling normally while the cached participating set drifts from chain state,
-gating DHT `Store` admission on stale membership.
+gating DHT `Store` admission on stale membership. Records of a newly seated
+origin also stay invalid here, even with a healthy seat set, until a registry
+read learns the origin's registration.
 
 **Detect:** `DecdnOperatorRegistryResyncFailing` on
 `rate(decdn_operator_registry_resync_failures_total[15m]) > 0`, or
@@ -650,11 +652,13 @@ gating DHT `Store` admission on stale membership.
 `operator registry re-read failed; keeping current projections` at `WARN`.
 
 **What it means:** the node reads the participating set as one
-`getRegisteredNodes` snapshot every 5 minutes and within seconds after each
-7-day epoch boundary (chain time). A failed
-read keeps the projection the node already has. A failed 5-minute read also
-bumps the counter; a failed boundary read logs at `DEBUG` and tries again after
-10 seconds. A stale
+`getParticipatingNodes` snapshot every 5 minutes and within seconds after each
+7-day epoch boundary (chain time), and reads the registration of each seated
+origin by address with it. A newly seated origin brings the next read forward,
+at most once a minute. A failed
+read keeps the projection the node already has. A failed periodic or early read
+also bumps the counter and tries again after a minute; a failed boundary read
+logs at `DEBUG` and tries again after 10 seconds. A stale
 gauge with a flat counter means the refresh loop itself stopped.
 
 **Remediate:** check the RPC provider's `eth_call` path. The refresh runs on
@@ -737,7 +741,7 @@ after someone settles it. Nodes have no incentive to settle a lapsed peer, and
 no node-side keeper does it. The foundation, or anyone, settles lapsed
 operators in a batch. Any caller can run
 `decdn node poke <operator> [<operator>...]` to do that, or
-`decdn node poke --all` to scan every registered operator. It sends
+`decdn node poke --all` to scan every operator with a run. It sends
 `poke(address[])` for the lapsed operators that are not yet settled, up to 100
 per transaction, and nothing when there is none (`--dry-run` prints the plan). Until
 then the operator stays in the total, which only raises quorum.

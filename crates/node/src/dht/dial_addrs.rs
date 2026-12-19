@@ -14,9 +14,10 @@
 //! loses the path race to the relay, and the QUIC handshake authenticates the
 //! node id, so an address cannot redirect a dial to a different node.
 //!
-//! Several operators may claim one `NodeId`, and an origin claims one with no
-//! deposit, so the claimant count has no on-chain bound. `DialClaims` merges
-//! the claimants' addresses into at most [`MAX_DIAL_ADDRS_PER_NODE`] per node,
+//! Several operators may claim one `NodeId`, and the contract sets no limit on
+//! them. The registry snapshot holds the claimants that have a run, the seated
+//! origins and the node's own operator. `DialClaims` merges
+//! their addresses into at most [`MAX_DIAL_ADDRS_PER_NODE`] per node,
 //! participating claimants first and then the earliest-bound, so claims added
 //! on a seated origin's `NodeId` cannot make every dialer send handshakes to
 //! a long list of junk or third-party addresses.

@@ -90,9 +90,9 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         assertEq(info.multiaddrs, hex"c0ffee");
         assertEq(info.regionHint, "us-east");
         assertEq(registry.getNodeByAddress(from).nodeId, bytes32(0));
-        assertEq(registry.getRegisteredNodeCount(), 1);
+        assertEq(registry.getParticipatingNodeCount(), 1);
         (OperatorRegistry.NodeInfo[] memory page,, uint64[] memory since, uint64[] memory bound) =
-            registry.getRegisteredNodes(0, 10);
+            registry.getParticipatingNodes(0, 10);
         assertEq(page[0].ethAddress, to);
         assertEq(since[0], cur);
         assertEq(bound[0], e0);
@@ -145,6 +145,7 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
 
         assertTrue(registry.isRegistered(to));
         assertEq(registry.participatingSince(to), 0, "no run to carry");
+        assertEq(registry.getParticipatingNodeCount(), 0, "neither address is listed");
         assertEq(registry.declaredMbpsAtEpoch(to, cur), 0);
         assertEq(_deposit(to), 0);
 

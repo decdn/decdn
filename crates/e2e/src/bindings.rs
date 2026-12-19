@@ -96,6 +96,16 @@ alloy::sol! {
             string regionHint;
         }
         function getNodeByAddress(address ethAddress) external view returns (NodeInfo memory);
+        // The list every node and client pages: operators with a run only.
+        function getParticipatingNodes(uint256 offset, uint256 limit)
+            external
+            view
+            returns (
+                NodeInfo[] memory page,
+                bool[] memory active,
+                uint64[] memory since,
+                uint64[] memory boundEpoch
+            );
         // Key-rotation surface (#1034, G-NODE-07). The raw claim is what the
         // journey asserts on, read directly rather than through `nodeIdOf`
         // because a rotation swaps the claim alone. An assertion routed

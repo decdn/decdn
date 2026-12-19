@@ -1181,7 +1181,7 @@ async fn discover_provider(
     }
     // Registry read-skip (identity-fresh, latency-stale): when the store still
     // holds enough recently-confirmed identities, build the candidate set from
-    // them and open each for a fresh RTT, issuing NO `getRegisteredNodes`.
+    // them and open each for a fresh RTT, issuing NO `getParticipatingNodes`.
     // This decouples "skip the registry read" (bounded by the 24h identity
     // horizon) from "skip the round" (bounded by the 10-min latency TTL, the
     // fast path above). Falls through to the registry read when too few

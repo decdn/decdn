@@ -111,8 +111,8 @@ pub struct HealthResponse {
     ///
     /// Unlike [`Self::binding`], this is read LIVE on every poll: it is a
     /// lookup in the registry projection the daemon keeps current with
-    /// `getRegisteredNodes` reads (every 5 minutes and just after each epoch
-    /// boundary), not a chain round trip per poll. An operator whose deposit
+    /// `getParticipatingNodes` reads (at least every 5 minutes and just after
+    /// each epoch boundary), not a chain round trip per poll. An operator whose deposit
     /// joins it from the next epoch watches it flip to `true` without
     /// restarting the daemon.
     ///

@@ -3,9 +3,13 @@
 //! [`ChainParticipatingSet`] (membership: `NodeId → active?`), the region map
 //! (`operator address → regionHint`), the operator reverse map (`operator address → NodeId`), and the
 //! [`DialAddrDirectory`] (`NodeId → registry multiaddrs`, as iroh direct-dial
-//! addresses) all derive from one paginated `getRegisteredNodes` read at a
+//! addresses) all derive from one paginated `getParticipatingNodes` read at a
 //! pinned block, beside the per-operator participation history
-//! ([`Participation`]). The node re-reads that snapshot every
+//! ([`Participation`]). That list holds the operators with a run only, because
+//! a registration costs just gas and an unbounded list of them would let anyone
+//! slow every node's read. An origin registers with no deposit and has no run,
+//! so the snapshot also reads, by address, the registration of each seated
+//! origin ([`SeatedOriginSet`]) and of the node's own operator. The node re-reads that snapshot every
 //! `REGISTRY_REFRESH_INTERVAL` and at each epoch boundary. It reads no event log.
 //!
 //! Participation changes only at an epoch boundary (`epoch =
@@ -25,13 +29,18 @@
 //! epochs than `blockchain.deposit_warn_epochs` or when the operator is
 //! registered but has no run.
 //!
+//! A newly seated origin pulls the next re-read forward, at most once per
+//! `EARLY_REFRESH_GAP`, so the node learns its `NodeId` without waiting
+//! out the interval. A re-read that installs nothing asks for the next one the
+//! same way, so a failed read does not lose the origin that asked for it.
+//!
 //! The selection geo-diversity tie-break reads the region map, the chain-backed origin
 //! directory resolves operators locally through the reverse map with no
 //! `nodeIdOf` RPC, and every node dial (DHT included) resolves direct addresses
 //! through the dial-address directory. No projection names a payee: a
 //! node-to-node pull pays the operator its node's signed answer recovers to.
 //!
-//! `active` takes the per-entry `active[i]` that `getRegisteredNodes` computes
+//! `active` takes the per-entry `active[i]` that `getParticipatingNodes` computes
 //! on-chain (`isActive(operator)`: registered AND a deposit that covers this
 //! epoch's burn). `regions`, the reverse map, the participation
 //! history and the dial-address directory are unfiltered: a lapsed operator
@@ -42,7 +51,7 @@
 //!
 //! A `NodeId` is its operator address's claim, and several addresses may
 //! claim one `NodeId` (ADR 016 § `NodeId` claims). Every projection keyed by
-//! `NodeId` therefore folds the rows of all its claimants. A `NodeId` is
+//! `NodeId` therefore folds the rows of all its claimants in the snapshot. A `NodeId` is
 //! active when any claimant participates. Its dial addresses are the union of
 //! its claimants' addresses, capped per node by `DialClaims`, which keeps
 //! those of participating and earliest-bound claimants first: iroh
@@ -73,11 +82,12 @@ use alloy::providers::Provider;
 use anyhow::{Context, Result};
 use decdn_incentive::node_register::decode_dial_addrs;
 use decdn_protocol::Region;
+use futures_util::{StreamExt, TryStreamExt};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::chain_events::boot_retry::{BootFault, BootRetry};
-use crate::chain_events::refresh::run_refresh_loop;
+use crate::chain_events::refresh::{RefreshTrigger, run_refresh_loop};
 use crate::chain_events::snapshot::snapshot_block;
 use crate::chain_events::timed;
 use crate::dht::chain_participating_set::ChainParticipatingSet;
@@ -85,12 +95,12 @@ use crate::dht::chain_projection::{with_read, with_write};
 use crate::dht::dial_addrs::{DialAddrDirectory, DialClaims};
 use crate::dht::participating_set::ParticipatingSet;
 use crate::dht::routing::NodeId;
-use crate::dht::seated_origins::SeatedOrigins;
+use crate::dht::seated_origins::{SeatedOriginSet, SeatedOrigins};
 use crate::metrics::Metrics;
 use decdn_common::redact::sanitize_err_chain;
 use decdn_incentive::operator_registry::OperatorRegistry;
 
-/// Page size for the paginated `getRegisteredNodes` read. Matches the `limit=100`
+/// Page size for the paginated `getParticipatingNodes` read. Matches the `limit=100`
 /// read in ADR 019 § Step 3.2 — Build initial node view from on-chain registry.
 const PAGE_SIZE: u64 = 100;
 
@@ -98,6 +108,13 @@ const PAGE_SIZE: u64 = 100;
 /// lapse or region change visible within one DHT republish cycle, at one
 /// paginated read per interval.
 pub(crate) const REGISTRY_REFRESH_INTERVAL: Duration = Duration::from_mins(5);
+
+/// The least time between two registry reads when a newly seated origin, or a
+/// re-read that installed nothing, pulls one forward.
+pub(crate) const EARLY_REFRESH_GAP: Duration = Duration::from_mins(1);
+
+/// How many by-address registration reads one snapshot runs at once.
+const ROW_READ_CONCURRENCY: usize = 8;
 
 /// Seconds in one `OperatorRegistry` epoch, the contract's `EPOCH_LENGTH`
 /// (7 days). The contract numbers epochs `block.timestamp / EPOCH_LENGTH_SECS`.
@@ -133,8 +150,9 @@ pub struct RegistryHandles {
     /// `NodeId → registry-published direct dial addresses`, always built. The
     /// runtime adds its [`DialAddrDirectory::lookup`] to the node's endpoint.
     pub dial_addrs: DialAddrDirectory,
-    /// `operator address → participation history` for every registered
-    /// operator, always built. Node-side admission policy reads it; the
+    /// `operator address → participation history` for every operator with a
+    /// run, every registered seated origin and the node's own operator, always
+    /// built. Node-side admission policy reads it; the
     /// protocol sets no wait.
     pub participation: Arc<RwLock<HashMap<Address, Participation>>>,
     /// The refresh loop and the epoch watch. The runtime stops them after
@@ -144,7 +162,8 @@ pub struct RegistryHandles {
 }
 
 /// A registered operator's participation, from the parallel `active[]`,
-/// `since[]` and `boundEpoch[]` arrays of `getRegisteredNodes`.
+/// `since[]` and `boundEpoch[]` arrays of `getParticipatingNodes`. An operator
+/// outside that list has no run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Participation {
     /// `isActive(operator)`: registered, with a deposit that covers this
@@ -288,7 +307,7 @@ pub(crate) trait RegistryChainReads: Send + Sync {
     ) -> impl Future<Output = Result<DepositReading>> + Send;
 }
 
-/// The registry projections one `getRegisteredNodes` read derives.
+/// The registry projections one snapshot derives.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RegistrySnapshot {
     /// `NodeId`s with at least one `isActive` claimant.
@@ -306,7 +325,7 @@ pub(crate) struct RegistrySnapshot {
 }
 
 impl RegistrySnapshot {
-    /// Fold one `getRegisteredNodes` row into every projection (see the
+    /// Fold one registry row into every projection (see the
     /// module's § Shared claims).
     fn add_row(&mut self, node: &OperatorRegistry::NodeInfo, participation: Participation) {
         let node_id = NodeId::from_bytes(node.nodeId.0);
@@ -325,6 +344,10 @@ impl RegistrySnapshot {
 struct ContractReads<P: Provider + Clone> {
     registry: OperatorRegistry::OperatorRegistryInstance<P>,
     metrics: Arc<Metrics>,
+    /// The seated origins, whose rows a snapshot reads by address.
+    seats: Arc<SeatedOriginSet>,
+    /// The node's own operator, whose row a snapshot reads by address.
+    own: Option<Address>,
 }
 
 impl<P: Provider + Clone> RegistryChainReads for ContractReads<P> {
@@ -338,7 +361,9 @@ impl<P: Provider + Clone> RegistryChainReads for ContractReads<P> {
     }
 
     async fn full_snapshot(&self, at: u64) -> Result<RegistrySnapshot> {
-        bootstrap_registry(&self.registry, BlockId::number(at)).await
+        let mut by_address = self.seats.operators();
+        by_address.extend(self.own);
+        bootstrap_registry(&self.registry, &by_address, BlockId::number(at)).await
     }
 
     async fn head(&self) -> Result<ChainHead> {
@@ -464,14 +489,16 @@ impl<R: RegistryChainReads> RegistrySync<R> {
 
     /// Read the snapshot at block `at`, swap it in, and check the own
     /// operator. `epoch` is the epoch of block `at` when the caller knows it.
-    async fn read_at(&self, at: u64, epoch: Option<u64>) -> Result<()> {
+    /// Returns whether the snapshot was installed.
+    async fn read_at(&self, at: u64, epoch: Option<u64>) -> Result<bool> {
         let snap = self.reads.full_snapshot(at).await?;
         let active = snap.active.len();
-        if self.install(at, epoch, snap) {
+        let installed = self.install(at, epoch, snap);
+        if installed {
             debug!(active, at, "operator registry re-read");
             self.check_own_operator(at).await;
         }
-        Ok(())
+        Ok(installed)
     }
 
     /// Re-read the snapshot and swap it in. Build-then-swap: a failed read
@@ -480,19 +507,22 @@ impl<R: RegistryChainReads> RegistrySync<R> {
     /// lagged snapshot block, or the installed block when that is later, so a
     /// re-read never moves the projections back in chain time. A failure
     /// counts `decdn_operator_registry_resync_failures_total`; a success
-    /// stamps `decdn_operator_registry_last_resync_timestamp_seconds`.
-    pub(crate) async fn refresh(&self) {
+    /// stamps `decdn_operator_registry_last_resync_timestamp_seconds`. Returns
+    /// whether a snapshot was installed: a failed read installs none, and
+    /// neither does one that the epoch watch overtook.
+    pub(crate) async fn refresh(&self) -> bool {
         let read = async {
             let at = self.reads.snapshot_block().await?;
             self.read_at(at.max(self.installed().block), None).await
         };
-        if let Err(err) = read.await {
+        read.await.unwrap_or_else(|err| {
             self.metrics.operator_registry_resync_failure();
             warn!(
                 error = %sanitize_err_chain(&err),
                 "operator registry re-read failed; keeping current projections"
             );
-        }
+            false
+        })
     }
 
     /// The installed snapshot's epoch, read from its block's timestamp the
@@ -617,15 +647,18 @@ pub(crate) async fn run_epoch_watch<R: RegistryChainReads>(
     }
 }
 
-/// One paginated `getRegisteredNodes` read feeding all five projections.
+/// One registry snapshot feeding all five projections: every operator with a
+/// run, plus the registration of each `by_address` operator that has none.
 ///
-/// `getRegisteredNodes` computes `isActive` per entry on-chain and returns it
+/// `getParticipatingNodes` computes `isActive` per entry on-chain and returns it
 /// as a parallel `active[]`, so a single call per page derives every
-/// projection with no per-entry round-trip. Every page reads at `at`, so the
-/// pages agree with each other: a load-balanced provider cannot answer one page
-/// from a lagging upstream and the next from a current one.
+/// projection with no per-entry round-trip. Every read is at `at`, so the
+/// pages agree with each other and with the by-address rows: a load-balanced
+/// provider cannot answer one read from a lagging upstream and the next from a
+/// current one.
 async fn bootstrap_registry<P>(
     registry: &OperatorRegistry::OperatorRegistryInstance<P>,
+    by_address: &[Address],
     at: BlockId,
 ) -> Result<RegistrySnapshot>
 where
@@ -633,18 +666,33 @@ where
 {
     let mut snap = RegistrySnapshot::default();
     let mut claims = DialClaims::default();
+    let mut add = |snap: &mut RegistrySnapshot, node: &OperatorRegistry::NodeInfo, run| {
+        let Participation {
+            active,
+            bound_epoch,
+            ..
+        } = run;
+        snap.add_row(node, run);
+        claims.add(
+            NodeId::from_bytes(node.nodeId.0),
+            node.ethAddress,
+            active,
+            bound_epoch,
+            decode_dial_addrs(&node.multiaddrs),
+        );
+    };
     let mut offset = 0u64;
     loop {
         let resp = timed(
             None,
-            "getRegisteredNodes",
+            "getParticipatingNodes",
             registry
-                .getRegisteredNodes(U256::from(offset), U256::from(PAGE_SIZE))
+                .getParticipatingNodes(U256::from(offset), U256::from(PAGE_SIZE))
                 .block(at)
                 .call(),
         )
         .await
-        .with_context(|| format!("getRegisteredNodes(offset={offset}, limit={PAGE_SIZE})"))?;
+        .with_context(|| format!("getParticipatingNodes(offset={offset}, limit={PAGE_SIZE})"))?;
         // `page` and the parallel arrays are equal-length by construction (the
         // contract fills them in one loop). A divergence is an ABI/decoder
         // fault; the `zip` below would silently truncate and drop
@@ -653,7 +701,7 @@ where
         let len = resp.page.len();
         if resp.active.len() != len || resp.since.len() != len || resp.boundEpoch.len() != len {
             return Err(BootFault(format!(
-                "getRegisteredNodes(offset={offset}) returned mismatched page/active/since/\
+                "getParticipatingNodes(offset={offset}) returned mismatched page/active/since/\
                  boundEpoch lengths ({len} vs {} vs {} vs {}): ABI or decoder fault",
                 resp.active.len(),
                 resp.since.len(),
@@ -671,24 +719,57 @@ where
             .zip(resp.active.iter())
             .zip(resp.since.iter().zip(resp.boundEpoch.iter()));
         for ((node, &active), (&since, &bound_epoch)) in rows {
-            let participation = Participation {
+            let run = Participation {
                 active,
                 since,
                 bound_epoch,
             };
-            snap.add_row(node, participation);
-            claims.add(
-                NodeId::from_bytes(node.nodeId.0),
-                node.ethAddress,
-                active,
-                bound_epoch,
-                decode_dial_addrs(&node.multiaddrs),
-            );
+            add(&mut snap, node, run);
         }
         offset = offset.saturating_add(page_len);
     }
+
+    let without_run: HashSet<Address> = by_address
+        .iter()
+        .copied()
+        .filter(|op| !snap.participation.contains_key(op))
+        .collect();
+    let rows: Vec<_> = futures_util::stream::iter(without_run)
+        .map(|op| registration(registry, op, at))
+        .buffer_unordered(ROW_READ_CONCURRENCY)
+        .try_collect()
+        .await?;
+    for (node, bound_epoch) in rows.into_iter().flatten() {
+        // The pages hold every run at `at`, so this operator has none.
+        let run = Participation {
+            active: false,
+            since: 0,
+            bound_epoch,
+        };
+        add(&mut snap, &node, run);
+    }
     snap.dial_addrs = claims.merge();
     Ok(snap)
+}
+
+/// `operator`'s registration and the epoch its `NodeId` was bound, or `None`
+/// when it is not registered: a seat outlives its operator's registration.
+async fn registration<P>(
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
+    operator: Address,
+    at: BlockId,
+) -> Result<Option<(OperatorRegistry::NodeInfo, u64)>>
+where
+    P: Provider + Clone,
+{
+    let node = registry.getNodeByAddress(operator).block(at);
+    let bound_epoch = registry.nodeIdBoundEpoch(operator).block(at);
+    let (node, bound_epoch) = tokio::try_join!(
+        timed(None, "getNodeByAddress", node.call()),
+        timed(None, "nodeIdBoundEpoch", bound_epoch.call()),
+    )
+    .with_context(|| format!("read the registration of {operator}"))?;
+    Ok(node.active.then_some((node, bound_epoch)))
 }
 
 /// Read `OperatorRegistry` once at a pinned block and return the projections with
@@ -696,9 +777,10 @@ where
 ///
 /// The snapshot-block read and the snapshot retry transient failures on
 /// `boot`'s budget; a deterministic fault or an exhausted budget fails the
-/// bootstrap. `own` names the operator whose
-/// deposit each read checks; the first check runs when the refresh task
-/// starts, so the boot read makes no deposit read.
+/// bootstrap. `seats` names the origins whose registrations the snapshot reads
+/// by address, so it must hold its own boot snapshot already. `own` names the
+/// operator whose deposit each read checks; the first check runs when the
+/// refresh task starts, so the boot read makes no deposit read.
 ///
 /// # Errors
 ///
@@ -707,6 +789,7 @@ where
 pub async fn bootstrap<P>(
     provider: P,
     registry_addr: Address,
+    seats: Arc<SeatedOriginSet>,
     own: Option<OwnOperator>,
     metrics: Arc<Metrics>,
     boot: &BootRetry,
@@ -715,9 +798,12 @@ pub async fn bootstrap<P>(
 where
     P: Provider + Clone + 'static,
 {
+    let new_origin = seats.new_origin_trigger();
     let reads = ContractReads {
         registry: OperatorRegistry::new(registry_addr, provider),
         metrics: Arc::clone(&metrics),
+        seats,
+        own: own.as_ref().map(|own| own.address),
     };
     let (snapshot_block, snapshot) = boot
         .run("OperatorRegistrysnapshot", || async {
@@ -725,9 +811,10 @@ where
                 .snapshot_block()
                 .await
                 .context("read the OperatorRegistrysnapshot block")?;
-            let snapshot = reads.full_snapshot(snapshot_block).await.with_context(|| {
-                format!("paginated getRegisteredNodes from OperatorRegistry at {registry_addr}")
-            })?;
+            let snapshot = reads
+                .full_snapshot(snapshot_block)
+                .await
+                .with_context(|| format!("snapshot of OperatorRegistry at {registry_addr}"))?;
             Ok((snapshot_block, snapshot))
         })
         .await?;
@@ -740,27 +827,35 @@ where
         "OperatorRegistrybootstrap complete"
     );
     let (handles, sync) = assemble(reads, own, metrics, snapshot_block, snapshot);
-    let refresh = refresh_task(Arc::new(sync), snapshot_block, shutdown);
+    let refresh = refresh_task(Arc::new(sync), snapshot_block, new_origin, shutdown);
     Ok(RegistryHandles { refresh, ..handles })
 }
 
 /// The task that keeps the projections current until `shutdown` is cancelled:
 /// it checks the own operator's deposit at `boot_block`, then runs the periodic
-/// re-read and the epoch watch side by side.
+/// re-read and the epoch watch side by side. `early` pulls a re-read forward:
+/// a newly seated origin requests it, and so does a re-read that installed
+/// nothing, because that read may have been the one an origin asked for.
 fn refresh_task<R: RegistryChainReads + 'static>(
     sync: Arc<RegistrySync<R>>,
     boot_block: u64,
+    early: RefreshTrigger,
     shutdown: CancellationToken,
 ) -> RefreshTask {
     let refresh_sync = Arc::clone(&sync);
     let refresh_loop = run_refresh_loop(
         REGISTRY_REFRESH_INTERVAL,
-        REGISTRY_REFRESH_INTERVAL,
-        None,
+        EARLY_REFRESH_GAP,
+        Some(early.clone()),
         shutdown.clone(),
         move || {
             let sync = Arc::clone(&refresh_sync);
-            async move { sync.refresh().await }
+            let early = early.clone();
+            async move {
+                if !sync.refresh().await {
+                    early.request();
+                }
+            }
         },
     );
     Box::pin(async move {

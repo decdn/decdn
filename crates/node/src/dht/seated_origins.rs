@@ -12,7 +12,10 @@
 //! current. Before the first successful read the set is empty, so no record is
 //! valid: the set fails closed. A lookup that finds no seat asks that snapshot
 //! for an early re-read, so a newly seated origin's records become valid, and
-//! its namespace routable, without waiting out the refresh interval.
+//! its namespace routable, without waiting out the refresh interval. A re-read
+//! that finds a newly seated operator asks the registry snapshot for an early
+//! re-read in turn, because that snapshot reads an origin's `NodeId` only once
+//! the operator is seated here.
 //!
 //! The set holds every seat in every namespace, so it also answers "which
 //! operators are origins for namespace `n`" ([`SeatedOrigins::origins_in`]):
@@ -94,6 +97,9 @@ pub struct SeatedOriginSet {
     seats: RwLock<Seats>,
     /// Asks the seat snapshot for an early re-read when a lookup misses.
     on_miss: RefreshTrigger,
+    /// Asks the registry snapshot for an early re-read when a seat re-read
+    /// finds an operator the set did not hold.
+    on_new_origin: RefreshTrigger,
 }
 
 impl SeatedOriginSet {
@@ -102,6 +108,25 @@ impl SeatedOriginSet {
     #[must_use]
     pub fn refresh_trigger(&self) -> RefreshTrigger {
         self.on_miss.clone()
+    }
+
+    /// The trigger a newly seated operator pulls; the registry snapshot's
+    /// refresh loop listens to it.
+    #[must_use]
+    pub fn new_origin_trigger(&self) -> RefreshTrigger {
+        self.on_new_origin.clone()
+    }
+
+    /// Every operator that holds at least one seat, in no particular order.
+    #[must_use]
+    pub fn operators(&self) -> Vec<Address> {
+        self.seats
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .by_operator
+            .keys()
+            .copied()
+            .collect()
     }
 
     /// An empty set: no attestation is valid until seats are added.
@@ -139,13 +164,20 @@ impl SeatedOriginSet {
             .remove(namespace, operator);
     }
 
-    /// Replace every seat with `seats`, an authoritative enumeration.
-    pub fn replace(&self, seats: impl IntoIterator<Item = (U256, Address)>) {
+    /// Replace every seat with `seats`, an authoritative enumeration. Returns
+    /// whether `seats` names an operator the set did not hold.
+    pub fn replace(&self, seats: impl IntoIterator<Item = (U256, Address)>) -> bool {
         let mut fresh = Seats::default();
         for (namespace, operator) in seats {
             fresh.insert(namespace, operator);
         }
-        *self.seats.write().unwrap_or_else(PoisonError::into_inner) = fresh;
+        let mut current = self.seats.write().unwrap_or_else(PoisonError::into_inner);
+        let found_new = fresh
+            .by_operator
+            .keys()
+            .any(|op| !current.by_operator.contains_key(op));
+        *current = fresh;
+        found_new
     }
 }
 

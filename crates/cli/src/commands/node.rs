@@ -1433,7 +1433,7 @@ fn format_interval(secs: u64) -> String {
 }
 
 /// `decdn node lookup` — client-side discovery of active nodes via
-/// `OperatorRegistry.getRegisteredNodes` (#1481). The listing loads no keystore:
+/// `OperatorRegistry.getParticipatingNodes` (#1481). The listing loads no keystore:
 /// [`discovery::active_nodes`] builds its own signer-less read-only provider,
 /// so `chain_ctx::resolve`'s `keystore`/`data_dir` outputs are unused here.
 ///

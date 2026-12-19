@@ -160,7 +160,8 @@ contract RegistryCapacityHandler is Test {
     }
 
     /// @notice A withdrawal from the settled deposit, which may leave it
-    ///         short of the next epoch, so the run lapses. With an empty
+    ///         short of the next epoch, so the run lapses, or ends at once
+    ///         when it has not started. With an empty
     ///         deposit it asks for one unit, which reverts.
     function withdraw(uint256 seed, uint256 amount) external observed {
         (uint256 i, address op) = _head(seed);
@@ -386,7 +387,8 @@ contract RegistryCapacityHandler is Test {
 ///         one epoch's burn buys at most one epoch's weight, however often an
 ///         operator moves by `migrate`; every lineage burned exactly the
 ///         cost of the weight it was seen to hold; a third-party fund never starts a run;
-///         an unregistered address holds no run; and the governor gives each
+///         an unregistered address holds no run; the list nodes page holds
+///         exactly the stored runs; and the governor gives each
 ///         operator exactly its capped, tenure-ramped weight from the last
 ///         elapsed epoch.
 /// forge-config: default.invariant.fail-on-revert = true
@@ -597,6 +599,30 @@ contract OperatorRegistryCapacityInvariantTest is Test {
                 }
             }
         }
+    }
+
+    /// @notice `getParticipatingNodes` lists every address that holds a stored
+    ///         run, lapsed or not, once, and nothing else.
+    function invariant_listHoldsExactlyTheStoredRuns() public view {
+        _assertGhosts();
+        uint256 count = registry.getParticipatingNodeCount();
+        (OperatorRegistry.NodeInfo[] memory page,,,) = registry.getParticipatingNodes(0, count);
+        assertEq(page.length, count);
+        uint256 runs;
+        uint256 n = handler.lineageCount();
+        for (uint256 i = 0; i < n; i++) {
+            address[] memory l = handler.lineage(i);
+            for (uint256 j = 0; j < l.length; j++) {
+                if (registry.floorMbps(l[j]) == 0) continue;
+                runs++;
+                uint256 hits;
+                for (uint256 p = 0; p < count; p++) {
+                    if (page[p].ethAddress == l[j]) hits++;
+                }
+                assertEq(hits, 1, "a stored run is not listed once");
+            }
+        }
+        assertEq(runs, count, "the list holds an address with no run");
     }
 
     /// @notice The governor's weight is exactly the capacity the operator

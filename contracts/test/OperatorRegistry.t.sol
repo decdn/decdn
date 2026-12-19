@@ -898,16 +898,84 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
 
     function test_withdraw_leavingShortLapsesAtNextEpoch() public {
         address op = _onboard("op", 0, 1000e18);
+        _warpEpochs(1);
         vm.prank(op);
-        registry.withdraw(950e18, op);
-        assertEq(registry.participatingSince(op), e0 + 1, "the run stands until it is charged");
-        assertFalse(registry.isParticipating(op, e0 + 1));
+        registry.withdraw(850e18, op);
+        assertEq(registry.participatingSince(op), e0 + 1, "the paid epoch stands");
+        assertTrue(registry.isActive(op));
+        assertFalse(registry.isParticipating(op, e0 + 2));
+        assertEq(registry.getParticipatingNodeCount(), 1);
 
         _warpEpochs(1);
+        assertEq(registry.getParticipatingNodeCount(), 1, "listed until someone settles the lapse");
         vm.expectEmit(true, false, false, true, address(registry));
-        emit OperatorRegistry.Lapsed(op, e0 + 1);
-        _poke(op);
+        emit OperatorRegistry.Lapsed(op, e0 + 2);
+        registry.poke(op);
         assertEq(_deposit(op), 50e18);
+        assertEq(registry.getParticipatingNodeCount(), 0);
+    }
+
+    /// @notice A run that has not started has paid nothing, so it does not
+    ///         outlive the deposit it needs: neither the list every node pages
+    ///         nor the capacity total keeps it.
+    function test_withdraw_beforeFirstEpochLeavingShortEndsRun() public {
+        address op = _onboard("op", 500, 1000e18);
+        assertEq(registry.getParticipatingNodeCount(), 1);
+        assertEq(registry.totalDeclaredMbpsAtEpoch(e0 + 1), 500);
+
+        vm.expectEmit(true, false, false, true, address(registry));
+        emit OperatorRegistry.Left(op, e0);
+        vm.expectEmit(true, true, false, true, address(registry));
+        emit OperatorRegistry.Withdrawn(op, op, 500e18 + 1, 500e18 - 1);
+        vm.prank(op);
+        registry.withdraw(500e18 + 1, op);
+
+        assertEq(registry.getParticipatingNodeCount(), 0);
+        assertEq(registry.totalDeclaredMbpsAtEpoch(e0 + 1), 0);
+        assertEq(registry.participatingSince(op), 0);
+        assertEq(registry.floorMbps(op), 0);
+        assertTrue(registry.isRegistered(op));
+
+        _warpEpochs(1);
+        assertFalse(registry.isActive(op));
+        registry.poke(op);
+        assertEq(_deposit(op), 500e18 - 1, "no charge");
+        assertEq(registry.totalDeclaredMbpsAtEpoch(e0 + 2), 0, "the capacity leaves once");
+    }
+
+    function test_withdraw_beforeFirstEpochLeavingOneEpochKeepsRun() public {
+        address op = _onboard("op", 500, 1000e18);
+        vm.prank(op);
+        registry.withdraw(500e18, op);
+        assertEq(registry.participatingSince(op), e0 + 1);
+        assertEq(registry.getParticipatingNodeCount(), 1);
+        assertEq(registry.totalDeclaredMbpsAtEpoch(e0 + 1), 500);
+        _warpEpochs(1);
+        assertTrue(registry.isActive(op));
+    }
+
+    function test_withdraw_endedPendingRunRejoinsByFund() public {
+        address op = _onboard("op", 0, 1000e18);
+        vm.prank(op);
+        registry.withdraw(type(uint256).max, op);
+        assertEq(registry.getParticipatingNodeCount(), 0);
+        _fund(op, 100e18);
+        assertEq(registry.participatingSince(op), e0 + 1);
+        assertEq(registry.getParticipatingNodeCount(), 1);
+        assertEq(registry.totalDeclaredMbpsAtEpoch(e0 + 1), 100);
+    }
+
+    /// @notice One deposit cycled through many addresses in one epoch leaves
+    ///         no row and no capacity behind.
+    function test_withdraw_cycledDepositLeavesNoRows() public {
+        for (uint256 i = 0; i < 5; i++) {
+            address op = _onboard(string.concat("sybil", vm.toString(i)), 0, 100e18);
+            assertEq(registry.getParticipatingNodeCount(), 1);
+            vm.prank(op);
+            registry.withdraw(type(uint256).max, op);
+        }
+        assertEq(registry.getParticipatingNodeCount(), 0);
+        assertEq(registry.totalDeclaredMbpsAtEpoch(e0 + 1), 0);
     }
 
     // -----------------------------------------------------------------
@@ -930,7 +998,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         assertFalse(registry.isRegistered(op));
         assertEq(registry.participatingSince(op), 0);
         assertEq(registry.floorMbps(op), 0);
-        assertEq(registry.getRegisteredNodeCount(), 0);
+        assertEq(registry.getParticipatingNodeCount(), 0);
 
         _warpEpochs(4);
         assertEq(registry.projectedDeposit(op), 800e18, "no charge after leaving");
@@ -969,51 +1037,49 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         assertEq(registry.declaredMbpsAtEpoch(origin, _ep()), 0);
         assertEq(registry.projectedDeposit(origin), 0);
 
-        (OperatorRegistry.NodeInfo[] memory page, bool[] memory active, uint64[] memory since,) =
-            registry.getRegisteredNodes(0, 10);
-        assertEq(page.length, 1);
-        assertEq(page[0].ethAddress, origin);
-        assertFalse(active[0]);
-        assertEq(since[0], 0);
+        // A registration costs only gas, so it stays off the paged list; a
+        // reader that knows the address reads its row.
+        assertEq(registry.getParticipatingNodeCount(), 0);
+        (OperatorRegistry.NodeInfo[] memory page,,,) = registry.getParticipatingNodes(0, 10);
+        assertEq(page.length, 0);
+        OperatorRegistry.NodeInfo memory info = registry.getNodeByAddress(origin);
+        assertTrue(info.active);
+        assertEq(info.nodeId, _nodeId(origin));
     }
 
-    function test_getRegisteredNodes_pagesAndFlags() public {
+    function test_getParticipatingNodes_pagesAndFlags() public {
         address a = _onboard("a", 0, 1000e18);
-        address b = _onboard("b", 0, 0);
+        _onboard("origin", 0, 0);
         _warpEpochs(1);
-        address c = _onboard("c", 0, 150e18); // runs e0+2 only, lapses at e0+3
-        _warpEpochs(1);
+        address b = _onboard("b", 0, 150e18); // runs e0+2 only, lapses at e0+3
+        _warpEpochs(2);
+        address c = _onboard("c", 0, 1000e18); // starts at e0+4
 
         OperatorRegistry.NodeInfo[] memory page;
         bool[] memory active;
         uint64[] memory since;
         uint64[] memory bound;
-        (page, active, since, bound) = registry.getRegisteredNodes(0, 10);
-        assertEq(since[2], e0 + 2, "c before its lapse");
-        assertTrue(active[2]);
-
-        _warpEpochs(1);
-        assertEq(registry.getRegisteredNodeCount(), 3);
-        (page, active, since, bound) = registry.getRegisteredNodes(0, 10);
+        assertEq(registry.getParticipatingNodeCount(), 3, "the origin is not listed");
+        (page, active, since, bound) = registry.getParticipatingNodes(0, 10);
         assertEq(page.length, 3);
         assertEq(active.length, 3);
         assertEq(since.length, 3);
         assertEq(bound.length, 3);
 
         assertEq(page[0].ethAddress, a);
+        assertEq(page[0].nodeId, _nodeId(a));
         assertTrue(active[0]);
         assertEq(since[0], e0 + 1);
         assertEq(bound[0], e0);
 
         assertEq(page[1].ethAddress, b);
-        assertFalse(active[1]);
-        assertEq(since[1], 0, "an origin has no run");
-        assertEq(bound[1], e0);
+        assertFalse(active[1], "an unsettled lapse stays listed, flagged inactive");
+        assertEq(since[1], 0, "an unsettled lapse reads as no run");
+        assertEq(bound[1], e0 + 1);
 
         assertEq(page[2].ethAddress, c);
-        assertFalse(active[2], "lapsed operators stay listed, flagged inactive");
-        assertEq(since[2], 0, "an unsettled lapse reads as no run");
-        assertEq(bound[2], e0 + 1);
+        assertFalse(active[2], "a run that starts next epoch is not active");
+        assertEq(since[2], e0 + 4);
 
         for (uint256 i = 0; i < 3; i++) {
             address op = page[i].ethAddress;
@@ -1022,28 +1088,56 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
             assertEq(bound[i], registry.nodeIdBoundEpoch(op));
         }
 
-        (page, active, since, bound) = registry.getRegisteredNodes(1, 1);
+        (page, active, since, bound) = registry.getParticipatingNodes(1, 1);
         assertEq(page.length, 1);
         assertEq(page[0].ethAddress, b);
         assertEq(bound.length, 1);
-        (page, active, since, bound) = registry.getRegisteredNodes(2, 10);
+        (page, active, since, bound) = registry.getParticipatingNodes(2, 10);
         assertEq(page.length, 1, "limit clamps to the tail");
-        (page, active, since, bound) = registry.getRegisteredNodes(3, 10);
+        (page, active, since, bound) = registry.getParticipatingNodes(3, 10);
         assertEq(page.length, 0);
         assertEq(since.length, 0);
-        (page, active, since, bound) = registry.getRegisteredNodes(0, 0);
+        (page, active, since, bound) = registry.getParticipatingNodes(0, 0);
         assertEq(page.length, 0);
-        (page,,,) = registry.getRegisteredNodes(type(uint256).max, type(uint256).max);
+        (page,,,) = registry.getParticipatingNodes(type(uint256).max, type(uint256).max);
         assertEq(page.length, 0);
 
         // Removing the first swaps the last into its slot.
         vm.prank(a);
         registry.deregisterNode();
-        (page,,, bound) = registry.getRegisteredNodes(0, 10);
+        (page,,, bound) = registry.getParticipatingNodes(0, 10);
         assertEq(page.length, 2);
         assertEq(page[0].ethAddress, c);
-        assertEq(bound[0], e0 + 1);
         assertEq(page[1].ethAddress, b);
+        assertEq(bound[1], e0 + 1);
+    }
+
+    /// @notice Membership follows the run through every way to start and end
+    ///         one.
+    function test_getParticipatingNodes_followsTheRun() public {
+        address op = _newOp("op");
+        _register(op);
+        assertEq(registry.getParticipatingNodeCount(), 0, "registered, no deposit");
+        vm.prank(admin);
+        registry.fund(op, 100e18);
+        assertEq(registry.getParticipatingNodeCount(), 0, "a third-party fund starts no run");
+        vm.prank(op);
+        registry.rejoin();
+        assertEq(registry.getParticipatingNodeCount(), 1, "rejoin");
+        _fund(op, 1e18);
+        assertEq(registry.getParticipatingNodeCount(), 1, "a top-up adds no second row");
+
+        _warpEpochs(3);
+        registry.poke(op);
+        assertEq(registry.getParticipatingNodeCount(), 0, "a settled lapse");
+        _fund(op, 1000e18);
+        assertEq(registry.getParticipatingNodeCount(), 1, "a fund from the operator");
+
+        vm.prank(op);
+        registry.deregisterNode();
+        assertEq(registry.getParticipatingNodeCount(), 0, "deregister");
+        _register(op);
+        assertEq(registry.getParticipatingNodeCount(), 1, "register with a deposit");
     }
 
     // -----------------------------------------------------------------
@@ -1610,7 +1704,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         assertEq(nodeIdB, shared);
         assertTrue(activeA);
         assertTrue(activeB);
-        assertEq(registry.getRegisteredNodeCount(), 2);
+        assertEq(registry.getParticipatingNodeCount(), 2);
     }
 
     function test_bindNodeId_toNodeIdAnotherAddressClaims() public {

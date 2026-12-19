@@ -185,7 +185,7 @@ pub(crate) mod coverage_plan;
 /// the capability runs low, and the funding signal that says when.
 pub mod credential;
 /// Client-side node discovery (#936): read + select the active node set from
-/// `OperatorRegistry.getRegisteredNodes`, then rank the blob-holders a discovery
+/// `OperatorRegistry.getParticipatingNodes`, then rank the blob-holders a discovery
 /// open finds.
 pub mod discovery;
 /// The `Downloader` consumption face (#1848): fetch a set of content-addressed

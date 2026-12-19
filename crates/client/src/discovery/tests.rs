@@ -59,7 +59,7 @@ fn with_dial_addrs_is_noop_without_registry_addresses() {
 }
 
 /// The filter keys on the on-chain `isActive` (the `active[]` column of
-/// `getRegisteredNodes`), NOT the raw `NodeInfo.active` registration flag. A
+/// `getParticipatingNodes`), NOT the raw `NodeInfo.active` registration flag. A
 /// node whose deposit lapsed is still `NodeInfo.active == true` but
 /// `isActive == false`, and the client must drop it up front rather than defer
 /// to probing.
@@ -619,7 +619,7 @@ fn valid_node_id(seed: u8) -> [u8; 32] {
 }
 
 /// Wrap a page of `NodeInfo` with an all-`true` `active[]` of matching length,
-/// mirroring what `getRegisteredNodes` returns for a page of active operators.
+/// mirroring what `getParticipatingNodes` returns for a page of active operators.
 /// These pagination tests exercise the retry/cursor control flow, not the
 /// active-filter, so every entry is active.
 fn active_page(
@@ -736,7 +736,7 @@ async fn a_permanent_failure_is_not_retried() {
     assert!(format!("{err:#}").contains("operator_registry_address"));
 }
 
-/// `getRegisteredNodes` returns `page` and `active` as equal-length arrays by
+/// `getParticipatingNodes` returns `page` and `active` as equal-length arrays by
 /// construction (the contract fills both in one loop). A divergence means an
 /// ABI/decoder fault, and zipping would silently truncate — dropping
 /// candidates without a trace. Fail loudly instead.

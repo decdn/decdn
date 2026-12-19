@@ -669,7 +669,17 @@ async fn run_withdraw(
 
     let state = read_state(&registry, operator).await?;
     let plan = WithdrawPlan::new(operator, registry_addr, to, state.deposit, requested)?;
-    if let Some(note) = lapse_note(&plan, state.since != 0, state.epoch_burn()) {
+    let run =
+        if state.since == 0 {
+            LiveRun::None
+        } else if registry.isActive(operator).call().await.with_context(|| {
+            format!("failed to read isActive({operator:#x}) from {registry_addr}")
+        })? {
+            LiveRun::Started
+        } else {
+            LiveRun::Pending
+        };
+    if let Some(note) = short_deposit_note(&plan, run, state.epoch_burn()) {
         eprintln!("{note}");
     }
 
@@ -701,16 +711,42 @@ async fn run_withdraw(
     Ok(())
 }
 
-/// A note for an operator with a live run (participating now, or joining
-/// from the next epoch) whose withdrawal leaves less than `epoch_burn`, one
-/// epoch's burn at the live rate: the run lapses at the next epoch.
-pub(crate) fn lapse_note(plan: &WithdrawPlan, in_run: bool, epoch_burn: U256) -> Option<String> {
-    (in_run && plan.deposit_after() < epoch_burn).then(|| {
+/// The withdrawing operator's live run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiveRun {
+    /// No live run: never joined, lapsed, or left.
+    None,
+    /// The run starts at the next epoch and has paid nothing yet.
+    Pending,
+    /// The operator participates in the current epoch.
+    Started,
+}
+
+/// A note for an operator with a live run whose withdrawal leaves less than
+/// `epoch_burn`, one epoch's burn at the live rate. A started run lapses at
+/// the next epoch; the withdrawal itself ends a run that has not started.
+pub(crate) fn short_deposit_note(
+    plan: &WithdrawPlan,
+    run: LiveRun,
+    epoch_burn: U256,
+) -> Option<String> {
+    let outcome = match run {
+        LiveRun::None => return None,
+        LiveRun::Pending => {
+            "so the withdrawal ends the run that was due to start at the next epoch. A `decdn \
+             node deposit fund` from this key, or `decdn node deposit rejoin` once the deposit \
+             covers an epoch, starts a new one."
+        }
+        LiveRun::Started => {
+            "so the run lapses at the next epoch. A `decdn node deposit fund` from this key \
+             before then keeps the run; after the lapse, it or `decdn node deposit rejoin` \
+             starts a new one."
+        }
+    };
+    (plan.deposit_after() < epoch_burn).then(|| {
         format!(
             "note: the deposit left ({} base units) is short of one epoch's burn ({epoch_burn} \
-             base units), so the run lapses at the next epoch. A `decdn node deposit fund` \
-             from this key before then keeps the run; after the lapse, it or `decdn node \
-             deposit rejoin` starts a new one.",
+             base units), {outcome}",
             plan.deposit_after()
         )
     })

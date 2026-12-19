@@ -3,7 +3,7 @@
 //! A lapse is lazy: an operator whose deposit ran out stays in the network
 //! capacity sum, which quorum reads, until something settles it.
 //! `poke(address[])` settles the operators it names. The command reads the
-//! named operators, or with `--all` every registered operator, and sends
+//! named operators, or with `--all` every operator with a run, and sends
 //! `poke` for those whose run has lapsed but is not yet settled, in batches
 //! of `POKE_BATCH`. A re-run with nothing to settle submits nothing.
 
@@ -22,7 +22,7 @@ use crate::commands::chain_ctx;
 /// builds a transaction near the block gas limit.
 pub(crate) const POKE_BATCH: usize = 100;
 
-/// Page size of the `getRegisteredNodes` scan behind `--all`.
+/// Page size of the `getParticipatingNodes` scan behind `--all`.
 const SCAN_PAGE: u64 = 100;
 
 /// Entry point for `decdn node poke`.
@@ -112,7 +112,7 @@ impl RunState {
 pub(crate) struct Plan {
     /// The operator registry.
     pub(crate) registry: Address,
-    /// With `--all`, how many registered operators the scan read; `None`
+    /// With `--all`, how many operators with a run the scan read; `None`
     /// for named operators.
     pub(crate) scanned: Option<u64>,
     /// The operators to report and their run states. Named operators all
@@ -176,9 +176,9 @@ pub(crate) async fn build_plan<P: Provider + Clone>(
     })
 }
 
-/// Read every registered operator through `getRegisteredNodes` and keep the
-/// lapsed ones. A lapse leaves the operator registered, so the registered
-/// set holds every lapsed run.
+/// Read every operator with a run through `getParticipatingNodes` and keep the
+/// lapsed ones. A lapsed run stays in that list until a settlement ends it, so
+/// the list holds every run `poke` can settle.
 pub(crate) async fn scan_plan<P: Provider + Clone>(
     registry: &OperatorRegistry::OperatorRegistryInstance<P>,
 ) -> anyhow::Result<Plan> {
@@ -186,18 +186,18 @@ pub(crate) async fn scan_plan<P: Provider + Clone>(
     let mut scanned: u64 = 0;
     loop {
         let resp = registry
-            .getRegisteredNodes(U256::from(scanned), U256::from(SCAN_PAGE))
+            .getParticipatingNodes(U256::from(scanned), U256::from(SCAN_PAGE))
             .call()
             .await
             .with_context(|| {
                 format!(
-                    "failed to read getRegisteredNodes(offset={scanned}) from {}",
+                    "failed to read getParticipatingNodes(offset={scanned}) from {}",
                     registry.address()
                 )
             })?;
         anyhow::ensure!(
             resp.page.len() == resp.since.len(),
-            "getRegisteredNodes(offset={scanned}) returned mismatched page/since lengths ({} vs {})",
+            "getParticipatingNodes(offset={scanned}) returned mismatched page/since lengths ({} vs {})",
             resp.page.len(),
             resp.since.len()
         );

@@ -8,6 +8,7 @@ import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.s
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { ERC20Burnable } from "@openzeppelin/contracts/token/ERC20/extensions/ERC20Burnable.sol";
 import { Checkpoints } from "@openzeppelin/contracts/utils/structs/Checkpoints.sol";
+import { EnumerableSet } from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 import { SafeCast } from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import { SignatureChecker } from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
@@ -47,6 +48,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     using SafeERC20 for IERC20;
     using SafeCast for uint256;
     using Checkpoints for Checkpoints.Trace208;
+    using EnumerableSet for EnumerableSet.AddressSet;
 
     // -----------------------------------------------------------------
     // Roles and constants
@@ -177,8 +179,12 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     /// @notice The NodeId the operator claims, or zero.
     mapping(address operator => bytes32 nodeId) public addressToNodeId;
 
-    address[] internal _registeredAddrs;
-    mapping(address operator => uint256 onePlusIndex) internal _registeredIndex;
+    /// @dev The operators whose stored account holds a run (`since != 0`), the
+    ///      set every node and client pages. A registration with no run is not
+    ///      in it, so the set grows only with deposits: a row costs its
+    ///      operator one epoch's burn, or a deposit that only a settlement,
+    ///      which ends an unpaid run, gives back.
+    EnumerableSet.AddressSet internal _running;
 
     /// @notice The operator-terms hash new registrants accept (ADR 016 §
     ///         Operator-terms acceptance). The `FOUNDATION_ROLE` holder sets it.
@@ -200,7 +206,8 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     /// @notice `operator`'s deposit did not cover `epoch`, so its run ended
     ///         before it.
     event Lapsed(address indexed operator, uint64 epoch);
-    /// @notice `operator` ended its run by leaving the registry.
+    /// @notice `operator` ended its run: it left the registry, or it withdrew
+    ///         the deposit a run that had not started needed.
     event Left(address indexed operator, uint64 epoch);
     /// @notice `operator` pays for `effectiveMbps` from `fromEpoch`.
     event EffectiveMbpsUpdated(address indexed operator, uint64 fromEpoch, uint256 effectiveMbps);
@@ -353,7 +360,9 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     ///         to `to`. `type(uint256).max` withdraws all of it, and reverts
     ///         `ZeroAmount` when the settled deposit is 0. The current
     ///         epoch is already paid, so a withdrawal never escapes a charge;
-    ///         a deposit left short of the next epoch lapses at that epoch.
+    ///         a deposit left short of the next epoch lapses at that epoch. A
+    ///         run that has not started has paid nothing, so a withdrawal that
+    ///         leaves it short of its first epoch ends it at once (`Left`).
     ///         Never paused.
     function withdraw(uint256 amount, address to) external nonReentrant burnsCharges {
         if (to == address(0)) revert ZeroAddress();
@@ -365,6 +374,9 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         if (amount == 0) revert ZeroAmount();
         if (amount > a.deposit) revert InsufficientDeposit(amount, a.deposit);
         a.deposit -= uint128(amount);
+        // Epochs are week numbers, so seconds of timestamp drift cannot matter.
+        // forge-lint: disable-next-line(block-timestamp)
+        if (a.since > _epoch() && a.deposit < _effectiveMbps(a.mbps, a.floor) * _rate()) _endRun(msg.sender, a);
         _accounts[msg.sender] = a;
         token.safeTransfer(to, amount);
         emit Withdrawn(msg.sender, to, amount, a.deposit);
@@ -462,7 +474,6 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         info.active = true;
         info.multiaddrs = multiaddrs;
         info.regionHint = regionHint;
-        _addToRegisteredSet(msg.sender);
 
         Account memory a = _settle(msg.sender);
         _tryJoin(msg.sender, a);
@@ -481,7 +492,6 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         if (!info.active) revert NodeNotActive();
         bytes32 nodeId = info.nodeId;
         info.active = false;
-        _removeFromRegisteredSet(msg.sender);
         _leave(msg.sender);
         emit NodeDeregistered(nodeId);
     }
@@ -526,6 +536,10 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         Account memory a = _settle(from);
         uint64 epoch = _epoch();
         if (a.since != 0) {
+            // slither-disable-next-line unused-return
+            _running.remove(from);
+            // slither-disable-next-line unused-return
+            _running.add(newAddress);
             // The current epoch is paid; tenure restarts with it.
             // forge-lint: disable-next-line(block-timestamp)
             if (a.since <= epoch) {
@@ -562,11 +576,6 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         uint64 boundEpoch = nodeIdBoundEpoch[from];
         nodeIdBoundEpoch[newAddress] = boundEpoch;
         delete nodeIdBoundEpoch[from];
-
-        uint256 idx = _registeredIndex[from];
-        _registeredAddrs[idx - 1] = newAddress;
-        _registeredIndex[newAddress] = idx;
-        delete _registeredIndex[from];
 
         emit Migrated(from, newAddress);
         emit NodeIdBound(newAddress, nodeId, boundEpoch);
@@ -778,31 +787,34 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         return _nodes[ethAddress];
     }
 
-    function getRegisteredNodeCount() external view returns (uint256) {
-        return _registeredAddrs.length;
+    /// @notice How many operators `getParticipatingNodes` pages.
+    function getParticipatingNodeCount() external view returns (uint256) {
+        return _running.length();
     }
 
-    /// @notice Paginated read of the registered set, with
+    /// @notice Paginated read of the operators with a run, with
     ///         `active[i] == isActive(page[i].ethAddress)`,
     ///         `since[i] == participatingSince(page[i].ethAddress)` and
     ///         `boundEpoch[i] == nodeIdBoundEpoch(page[i].ethAddress)`. The page
-    ///         holds every registered node, origins and lapsed operators
-    ///         included, because each stays payable; `active` gives the
-    ///         participating set in the same call, and `since` and
-    ///         `boundEpoch` the history a node's admission policy reads.
-    function getRegisteredNodes(uint256 offset, uint256 limit)
+    ///         holds every participating operator, plus runs that start next
+    ///         epoch and lapsed runs that nobody has settled; `active` tells
+    ///         them apart. A registration with no run, such as an origin's, is
+    ///         not listed: read it with `getNodeByAddress`.
+    /// @dev    Order is NOT stable across mutations (swap-and-pop on removal),
+    ///         so page every offset at one pinned block.
+    function getParticipatingNodes(uint256 offset, uint256 limit)
         external
         view
         returns (NodeInfo[] memory page, bool[] memory active, uint64[] memory since, uint64[] memory boundEpoch)
     {
-        uint256 len = _registeredAddrs.length;
+        uint256 len = _running.length();
         uint256 size = offset >= len ? 0 : Math.min(limit, len - offset);
         page = new NodeInfo[](size);
         active = new bool[](size);
         since = new uint64[](size);
         boundEpoch = new uint64[](size);
         for (uint256 i = 0; i < size; i++) {
-            address operator = _registeredAddrs[offset + i];
+            address operator = _running.at(offset + i);
             page[i] = _nodes[operator];
             active[i] = isActive(operator);
             since[i] = _participatingSince(operator);
@@ -907,9 +919,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         a = _accounts[operator];
         (uint256 charge, uint64 end, uint64 lapse) = _due(a, cur, _indexView());
         if (lapse != 0) {
-            _moveTotal(_effectiveMbps(a.mbps, a.floor), 0);
-            a.since = 0;
-            a.floor = 0;
+            _clearRun(operator, a);
             emit Lapsed(operator, lapse);
         }
         a.deposit -= uint128(charge);
@@ -935,6 +945,8 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         a.floor = uint32(floor);
         _recordEffective(operator, since, d);
         _moveTotal(0, d);
+        // slither-disable-next-line unused-return
+        _running.add(operator);
         emit Joined(operator, since, floor);
         return true;
     }
@@ -943,12 +955,26 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     function _leave(address operator) internal {
         Account memory a = _settle(operator);
         if (a.since != 0) {
-            _moveTotal(_effectiveMbps(a.mbps, a.floor), 0);
-            a.since = 0;
-            a.floor = 0;
+            _endRun(operator, a);
             _accounts[operator] = a;
-            emit Left(operator, _epoch());
         }
+    }
+
+    /// @dev End the run in `a` by the operator's own act. `a` must be settled
+    ///      and hold a run; the caller stores it.
+    function _endRun(address operator, Account memory a) internal {
+        _clearRun(operator, a);
+        emit Left(operator, _epoch());
+    }
+
+    /// @dev Take the run in `a` out of the network capacity sum, from the next
+    ///      epoch, and out of `_running`. The caller stores `a`.
+    function _clearRun(address operator, Account memory a) internal {
+        _moveTotal(_effectiveMbps(a.mbps, a.floor), 0);
+        a.since = 0;
+        a.floor = 0;
+        // slither-disable-next-line unused-return
+        _running.remove(operator);
     }
 
     /// @dev Replace `from_` with `to_` in the network capacity sum from the
@@ -962,29 +988,5 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     function _recordEffective(address operator, uint64 fromEpoch, uint256 d) internal {
         DeclaredMbpsHistoryLib.record(_effectiveMbpsHistory, operator, fromEpoch, d);
         emit EffectiveMbpsUpdated(operator, fromEpoch, d);
-    }
-
-    // -----------------------------------------------------------------
-    // Internal: registry helpers
-    // -----------------------------------------------------------------
-
-    function _addToRegisteredSet(address operator) internal {
-        if (_registeredIndex[operator] != 0) return;
-        _registeredAddrs.push(operator);
-        _registeredIndex[operator] = _registeredAddrs.length;
-    }
-
-    function _removeFromRegisteredSet(address operator) internal {
-        uint256 onePlusIdx = _registeredIndex[operator];
-        if (onePlusIdx == 0) return;
-        uint256 idx = onePlusIdx - 1;
-        uint256 lastIdx = _registeredAddrs.length - 1;
-        if (idx != lastIdx) {
-            address swapped = _registeredAddrs[lastIdx];
-            _registeredAddrs[idx] = swapped;
-            _registeredIndex[swapped] = idx + 1;
-        }
-        _registeredAddrs.pop();
-        delete _registeredIndex[operator];
     }
 }

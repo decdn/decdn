@@ -151,7 +151,7 @@ pub enum NodeCommand {
     Declare(DeclareArgs),
     /// Settle lapsed operators via `OperatorRegistry.poke` (ADR 042), so a
     /// lapsed run leaves the network capacity sum that quorum reads. Checks
-    /// the named operators, or every registered operator with `--all`, and
+    /// the named operators, or every operator with a run with `--all`, and
     /// pokes those whose run has lapsed but is not yet settled, up to 100 per
     /// transaction. Sends nothing when there is none. Anyone may poke; the
     /// signer pays the gas. Pass `--dry-run` to print the plan without
@@ -216,7 +216,7 @@ pub enum NodeCommand {
     /// submitting.
     UpdateRegion(UpdateRegionArgs),
     /// Unpaid client-side discovery of active nodes via
-    /// `OperatorRegistry.getRegisteredNodes` (#1481). Lists each active
+    /// `OperatorRegistry.getParticipatingNodes` (#1481). Lists each active
     /// registry row: the node id, the operator address that claims it, and its
     /// region, without spending anything: the listing
     /// builds a signer-less read-only provider and loads no keystore, unlike
@@ -816,7 +816,8 @@ pub enum DepositCommand {
     Fund(DepositFundArgs),
     /// Withdraw TOKEN from the operator's own deposit via `withdraw(amount,
     /// to)`. Withdraws everything by default. A deposit left short of the
-    /// next epoch's burn lapses at that epoch. Pass `--dry-run`
+    /// next epoch's burn lapses at that epoch, and one left short before its
+    /// run starts ends the run at once. Pass `--dry-run`
     /// to print the plan without submitting.
     Withdraw(DepositWithdrawArgs),
     /// Start a new run from the next epoch via `rejoin()`, for a registered
@@ -908,7 +909,7 @@ pub struct PokeArgs {
     )]
     pub operators: Vec<String>,
 
-    /// Scan every registered operator instead of naming them, and settle
+    /// Scan every operator with a run instead of naming them, and settle
     /// each lapsed one. Lists only the lapsed operators it finds.
     #[arg(long)]
     pub all: bool,
@@ -981,7 +982,7 @@ pub struct UpdateRegionArgs {
 }
 
 /// `decdn node lookup` — unpaid client-side discovery of active nodes via
-/// `OperatorRegistry.getRegisteredNodes` (#1481). See [`NodeCommand::Lookup`] for the
+/// `OperatorRegistry.getParticipatingNodes` (#1481). See [`NodeCommand::Lookup`] for the
 /// full description.
 #[derive(Args, Debug)]
 pub struct LookupArgs {
