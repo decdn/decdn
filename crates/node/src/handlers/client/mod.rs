@@ -1674,7 +1674,7 @@ impl ClientHandler {
             CapabilityVerifyOutcome::Owner(owner) if owner == pool_owner => {}
             CapabilityVerifyOutcome::Owner(recovered)
                 if self
-                    .is_issuer(deployment, pool_id, recovered, priority)
+                    .is_issuer(deployment, &grant, recovered, priority)
                     .await => {}
             CapabilityVerifyOutcome::Owner(recovered) => {
                 if let Some(suppressed) = self.wrong_owner_warn.admit() {
@@ -1744,17 +1744,58 @@ impl ClientHandler {
     /// The deadline a revocation sets is for capabilities nodes took before
     /// it: a lane that already holds one still lands it with its next
     /// redemption.
+    ///
+    /// The requester picks the key that signs its capability, so the read keeps
+    /// the requester's `priority` only for the capability its lane already
+    /// holds. That is one key per lane. Any other capability reads as
+    /// [`ReadPriority::Other`](crate::pool_view::ReadPriority::Other), or one
+    /// paid lane could queue any number of keys ahead of everyone.
     async fn is_issuer(
         &self,
         deployment: Deployment,
-        pool_id: B256,
+        grant: &SignedCapability,
         key: Address,
         priority: crate::pool_view::ReadPriority,
     ) -> bool {
         let Some(view) = self.pool_view(deployment) else {
             return false;
         };
+        let pool_id = grant.capability.pool_id;
+        let priority = if self.lane_holds(deployment, grant).await {
+            priority
+        } else {
+            crate::pool_view::ReadPriority::Other
+        };
         view.issuer_valid_until(pool_id, key, priority).await == Some(u64::MAX)
+    }
+
+    /// Whether the signer's lane on this node holds exactly `grant`: its cap,
+    /// expiry and signature.
+    async fn lane_holds(&self, deployment: Deployment, grant: &SignedCapability) -> bool {
+        let Capability {
+            signer,
+            spending_cap,
+            pool_id,
+            expiry,
+        } = grant.capability;
+        let key = LaneId {
+            deployment,
+            key: LaneKey {
+                pool_id,
+                signer,
+                provider: self.eth_signer.address(),
+            },
+        };
+        let Some(lane) = self.lanes.get(&key).map(|e| Arc::clone(e.value())) else {
+            return false;
+        };
+        let lane = lane.lock().await;
+        (lane.state.cap, lane.state.expiry, lane.state.owner_sig)
+            == (
+                U256::from(spending_cap),
+                expiry,
+                Some(grant.signature.as_bytes()),
+            )
     }
 
     /// Register the lane of a grant [`Self::verify_capability`] accepted, so the

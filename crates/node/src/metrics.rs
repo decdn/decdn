@@ -173,7 +173,7 @@ pub enum CapabilityIntakeDropReason {
     MalformedSignature,
     /// The signature recovers to neither the pool owner nor an issuer the node
     /// could confirm active: a key the owner never named, a revoked issuer, or
-    /// an issuer read that faulted. One of the two drops the node
+    /// an issuer read that faulted or that no round took in time. One of the two drops the node
     /// logs at `warn`.
     WrongOwner,
     /// The owner signature recovers to no address, for example a high-`s`
@@ -873,13 +873,15 @@ pub struct DecdnMetrics {
     /// cycle. Operator-visible name:
     /// `decdn_redemption_skipped_pool_unresolved_total`.
     pub redemption_skipped_pool_unresolved: Counter,
-    /// Admission chain reads (pool, signer or issuer) that no round took within the
-    /// slot wait and were refused without a read (#2706). The request answers
-    /// `NotFound` and counts on
-    /// `decdn_serve_stream_rejected_pool_unconfirmed_total` or the signer
-    /// refusal; this counter says the node was busy, not that the pool or
-    /// signer failed to resolve. Operator-visible name:
-    /// `decdn_serve_admit_read_slot_timeouts_total`.
+    /// Admission chain reads (pool, signer or issuer) that no round took within
+    /// the slot wait, so the node sent no read (#2706). A pool or signer timeout
+    /// refuses the request `NotFound` and counts on
+    /// `decdn_serve_stream_rejected_pool_unconfirmed_total`. An issuer timeout
+    /// drops the capability and counts on the `wrong_owner` reason of
+    /// `decdn_capability_intake_dropped_total`. Next to timeouts on
+    /// `decdn_rpc_requests_total` it says the endpoint is slow; next to `ok`
+    /// there, that more reads are queued than the rounds carry.
+    /// Operator-visible name: `decdn_serve_admit_read_slot_timeouts_total`.
     pub serve_admit_read_slot_timeouts: Counter,
     /// Lanes dropped because they carried no voucher long after they were
     /// registered (#2770). Such a lane holds no claim, so dropping it loses
@@ -2921,7 +2923,7 @@ recorders! {
     /// after the pre-submit `getPool` (`resolve_unknown_pools`).
     redemption_skipped_pool_unresolved_by(n: u64) => redemption_skipped_pool_unresolved.inc_by(n);
 
-    /// No admit batch took an admission chain read within its wait.
+    /// No admit round took an admission chain read within its wait.
     serve_admit_read_slot_timeout => serve_admit_read_slot_timeouts.inc();
 
     /// `n` lanes were dropped because they carried no voucher long after

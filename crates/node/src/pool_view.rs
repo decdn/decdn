@@ -17,8 +17,9 @@
 //!
 //! - **Admission** ([`PoolView::status`]) MAY block. The production wrapper
 //!   ([`crate::payment_settlement::ResolvingPoolView`]) answers from a read
-//!   younger than [`POOL_REFRESH_INTERVAL`] and otherwise does ONE `getPool`
-//!   before a serve is admitted. An absent, closed, or errored pool yields
+//!   younger than [`POOL_REFRESH_INTERVAL`] and otherwise reads the pool once,
+//!   in a batched `getPoolsByIds` call, before a serve is admitted. An absent,
+//!   closed or errored pool, or a read that found no round in time, yields
 //!   `None` and the admit gate refuses — it does not fail open.
 //! - **Mid-stream** ([`PoolView::cached_status`]) MUST NOT block: it reads the
 //!   held read only, whatever its age. The settlement service re-reads every
@@ -96,12 +97,13 @@ pub struct PoolStatus {
 /// round of calls holds (ADR 003 § Pool solvency and the refundable floor `M`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadPriority {
-    /// The requester's own lane on this node has an accepted voucher. These
-    /// reads go out first: a `NodeId` is free, but a lane has a voucher only
-    /// once its signer has paid this node.
+    /// The requester's own lane has paid this node: its claim is worth more
+    /// than zero. These reads go out first, because a `NodeId`, a lane and a
+    /// voucher that opens a chain at zero are all free.
     Paying,
     /// Any other requester: a client new to this node, or one that names a
-    /// random pool. Nothing it can present tells the two apart before the read.
+    /// random pool. Nothing it can present tells the two apart before the pool
+    /// read.
     Other,
 }
 
@@ -139,8 +141,9 @@ pub trait PoolView: Send + Sync + std::fmt::Debug {
     ///   presented capability) or no chain wired.
     /// - `Some(SignerAuthorization::Registered { .. })` — the registered terms and
     ///   the signer's `spent` at the read.
-    /// - `None` — the on-chain read faulted and no usable read of this signer is
-    ///   held. The caller refuses it as unconfirmed rather than fail open.
+    /// - `None` — the on-chain read faulted or found no round in time, and no
+    ///   fresh read of this signer is held. The caller refuses it as unconfirmed
+    ///   rather than fail open.
     ///
     /// The default reports every signer unregistered: the bare [`PoolProjection`]
     /// and test doubles hold no chain. The production wrapper
@@ -188,7 +191,8 @@ pub trait PoolView: Send + Sync + std::fmt::Debug {
     /// - `Some(0)` — the key was never an issuer, or no chain is wired.
     /// - `Some(u64::MAX)` — an active issuer.
     /// - `Some(t)` — a revoked issuer, valid through `t`.
-    /// - `None` — the read faulted; intake drops the capability.
+    /// - `None` — the read faulted or found no round in time; intake drops the
+    ///   capability.
     ///
     /// The default answers `Some(0)`: the bare [`PoolProjection`] and test
     /// doubles hold no chain. The production wrapper

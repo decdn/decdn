@@ -1432,24 +1432,74 @@ impl crate::pool_view::PoolView for PriorityRecordingView {
     }
 }
 
-/// #3214: every chain read of a requester whose own lane has an accepted
-/// voucher goes out ahead of the others. A lane that never carried a voucher,
-/// and a verified capability with no lane, do not rank: the owner of one pool
-/// can sign both for any number of signers.
+/// #3214: the pool and signer reads of a requester whose own lane has paid this
+/// node go out ahead of the others. Nothing free ranks: not a lane, not a
+/// voucher that opens a chain at zero, not another signer's paid lane on the
+/// pool. The issuer read ranks only for the capability the paid lane holds,
+/// since the requester picks the key that signs any other.
+#[allow(clippy::too_many_lines, reason = "one table of cases and its loop")]
 #[tokio::test]
-async fn only_a_lane_with_a_voucher_reads_first() {
-    use crate::pool_view::ReadPriority;
+async fn only_a_lane_that_has_paid_reads_first() {
+    use crate::pool_view::ReadPriority::{Other, Paying};
+    use decdn_incentive::LaneChain;
 
+    /// The lane the node holds on the request's pool.
+    struct Held {
+        /// Whether it is the requester's own.
+        own: bool,
+        /// Whether it holds the capability the request presents.
+        same_capability: bool,
+        /// Whether it has an accepted voucher, its amount, and the chain it
+        /// opened.
+        voucher: Option<(u64, LaneChain)>,
+    }
+    let opened = LaneChain::opened(B256::repeat_byte(0x77), U256::from(5u64));
+    let revealed = LaneChain {
+        verified_index: 1,
+        ..opened
+    };
+    let held = |own, same_capability, voucher| {
+        Some(Held {
+            own,
+            same_capability,
+            voucher,
+        })
+    };
     let cases = [
-        ("no lane", None, ReadPriority::Other),
-        ("a voucherless lane", Some(None), ReadPriority::Other),
+        ("no lane", None, Other, Other),
+        ("no voucher", held(true, true, None), Other, Other),
         (
-            "a lane with a voucher",
-            Some(Some([9u8; 65])),
-            ReadPriority::Paying,
+            "a voucher that opens a chain at zero",
+            held(true, true, Some((0, opened))),
+            Other,
+            Other,
+        ),
+        (
+            "another signer's paid lane",
+            held(false, true, Some((1, opened))),
+            Other,
+            Other,
+        ),
+        (
+            "a paid voucher",
+            held(true, true, Some((1, LaneChain::NONE))),
+            Paying,
+            Paying,
+        ),
+        (
+            "a paid chunk on a zero voucher",
+            held(true, true, Some((0, revealed))),
+            Paying,
+            Paying,
+        ),
+        (
+            "a paid lane and a new capability",
+            held(true, false, Some((1, opened))),
+            Paying,
+            Other,
         ),
     ];
-    for (name, held, expected) in cases {
+    for (name, held, lane_reads, issuer_read) in cases {
         let metrics = Arc::new(Metrics::new());
         let issuer = PrivateKeySigner::random();
         let view = Arc::new(PriorityRecordingView {
@@ -1461,24 +1511,6 @@ async fn only_a_lane_with_a_voucher_reads_first() {
         let pool_id = B256::repeat_byte(0x7d);
         let signer = Address::repeat_byte(0x15);
         let expiry = handler.coarse_clock.unix_seconds() + 86_400;
-        if let Some(voucher) = held {
-            handler
-                .register_lane(
-                    TEST_DEPLOYMENT,
-                    LaneState::hydrate(
-                        pool_id,
-                        signer,
-                        handler.eth_signer.address(),
-                        U256::from(1_000_000u64),
-                        expiry,
-                        U256::from(u64::from(voucher.is_some())),
-                        U256::ZERO,
-                        voucher,
-                        decdn_incentive::LaneChain::NONE,
-                    ),
-                )
-                .expect("register lane");
-        }
         let grant = Capability {
             signer,
             spending_cap: 1_000_000,
@@ -1487,19 +1519,46 @@ async fn only_a_lane_with_a_voucher_reads_first() {
         }
         .sign(&issuer, &TEST_DEPLOYMENT.voucher_domain())
         .expect("sign capability");
+        let owner_sig = grant.signature.as_bytes();
+        if let Some(held) = held {
+            let (amount, chain) = held.voucher.unwrap_or((0, LaneChain::NONE));
+            let mut lane = LaneState::hydrate(
+                pool_id,
+                if held.own {
+                    signer
+                } else {
+                    Address::repeat_byte(0x16)
+                },
+                handler.eth_signer.address(),
+                U256::from(1_000_000u64),
+                expiry,
+                U256::from(amount),
+                U256::ZERO,
+                held.voucher.map(|_| [9u8; 65]),
+                chain,
+            );
+            lane.owner_sig = Some(if held.same_capability {
+                owner_sig
+            } else {
+                [8u8; 65]
+            });
+            handler
+                .register_lane(TEST_DEPLOYMENT, lane)
+                .expect("register lane");
+        }
         let capability = decdn_protocol::client::WireCapability {
             spending_cap: 1_000_000,
             expiry,
-            owner_signature: grant.signature.as_bytes().to_vec(),
+            owner_signature: owner_sig.to_vec(),
         };
         let outcome = funding_gates_with_capability(&handler, pool_id, signer, capability).await;
         assert!(outcome.is_ok(), "{name}: admitted, got {:?}", outcome.err());
         assert_eq!(
             *view.reads.lock().expect("reads"),
             [
-                ("pool", expected),
-                ("issuer", expected),
-                ("signer", expected)
+                ("pool", lane_reads),
+                ("issuer", issuer_read),
+                ("signer", lane_reads)
             ],
             "{name}"
         );

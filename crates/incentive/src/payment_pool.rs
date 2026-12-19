@@ -228,7 +228,7 @@ mod sol_types {
 
             /// The batch companion to `getPool`: one record per id, in input
             /// order. An unknown id reads as a zero record. The node's
-            /// admission reads of unseen pools go out in one call.
+            /// admission reads of unseen pools go out in batched calls.
             function getPoolsByIds(bytes32[] calldata poolIds) external view returns (Pool[] memory);
 
             /// A signer's spending cap, expiry, and spent-so-far against a

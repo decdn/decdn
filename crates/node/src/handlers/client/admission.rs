@@ -203,15 +203,14 @@ impl ProofAccepted {
 
 impl ClientHandler {
     /// Where this request's chain reads go in the admission read queue:
-    /// [`ReadPriority::Paying`] when the requester's own lane has an accepted
-    /// voucher. A lane without one does not count: the owner of one pool can
-    /// register a lane for any number of signers.
+    /// [`ReadPriority::Paying`] when the requester's own lane has paid this
+    /// node. A registered lane, or one whose only voucher opened a chain at
+    /// zero, does not count: the owner of one pool can make any number of those
+    /// for free.
     async fn read_priority(&self, lane_key: Option<LaneId>) -> ReadPriority {
         let lane = lane_key.and_then(|key| self.lanes.get(&key).map(|e| Arc::clone(e.value())));
         match lane {
-            Some(lane) if lane.lock().await.state.last_signature().is_some() => {
-                ReadPriority::Paying
-            }
+            Some(lane) if !lane.lock().await.state.owed().is_zero() => ReadPriority::Paying,
             _ => ReadPriority::Other,
         }
     }
@@ -244,8 +243,8 @@ impl ClientHandler {
         // reused by every gate below. The wired view answers from its projection
         // and confirms a pool it has not folded with one batched read. `None` with a
         // view wired means the pool does not exist, is closed, or the read
-        // faulted, so the node refuses rather than serve a pool it cannot
-        // confirm.
+        // faulted or found no round in time, so the node refuses rather than
+        // serve a pool it cannot confirm.
         let pool_status = match pool_view {
             Some(view) => view.status(pool_id, priority).await,
             None => None,

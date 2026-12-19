@@ -51,10 +51,11 @@ pub(crate) fn counting_hanging_provider() -> (impl Provider + Clone, Arc<AtomicU
 /// One request a [`SlowFailingTransport`] took: when, and its JSON text.
 pub(crate) type RecordedRequest = (tokio::time::Instant, String);
 
-/// Records every request, then fails it once `delay` has passed.
+/// Records every request, then fails it after the delay of its place in the
+/// call order. The last delay serves every later call too.
 #[derive(Clone, Debug)]
 struct SlowFailingTransport {
-    delay: Duration,
+    delays: Arc<[Duration]>,
     log: Arc<Mutex<Vec<RecordedRequest>>>,
 }
 
@@ -69,11 +70,18 @@ impl tower::Service<RequestPacket> for SlowFailingTransport {
 
     fn call(&mut self, req: RequestPacket) -> Self::Future {
         let text = serde_json::to_string(&req).unwrap_or_default();
-        self.log
+        let mut log = self
+            .log
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((tokio::time::Instant::now(), text));
-        let delay = self.delay;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let delay = self
+            .delays
+            .get(log.len())
+            .or(self.delays.last())
+            .copied()
+            .unwrap_or_default();
+        log.push((tokio::time::Instant::now(), text));
+        drop(log);
         Box::pin(async move {
             tokio::time::sleep(delay).await;
             Err(TransportErrorKind::custom_str("slow failing transport"))
@@ -81,14 +89,14 @@ impl tower::Service<RequestPacket> for SlowFailingTransport {
     }
 }
 
-/// A `Provider` on which every RPC fails after `delay`, plus the log of the
-/// requests it took. Pair with `#[tokio::test(start_paused = true)]`.
+/// A `Provider` on which call `i` fails after `delays[i]`, and every later call
+/// after the last of them, plus the log of the requests it took. Pair with `#[tokio::test(start_paused = true)]`.
 pub(crate) fn slow_failing_provider(
-    delay: Duration,
+    delays: &[Duration],
 ) -> (impl Provider + Clone, Arc<Mutex<Vec<RecordedRequest>>>) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let transport = SlowFailingTransport {
-        delay,
+        delays: delays.into(),
         log: Arc::clone(&log),
     };
     let provider = ProviderBuilder::new().connect_client(RpcClient::new(transport, false));
