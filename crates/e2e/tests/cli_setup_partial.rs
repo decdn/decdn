@@ -154,23 +154,7 @@ async fn run() -> anyhow::Result<()> {
             "partial summary must keep the success shape, missing `{key}`: {summary}"
         );
     }
-    // The top-up landed before the declaration reverted, and the report carries
-    // its hash: under `--json` it is the only machine-readable record that TOKEN
-    // moved. The declaration did not take effect, and the report says so rather
-    // than omitting the field.
-    assert!(
-        summary["deposit"]
-            .get("fund_tx")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|tx| tx.starts_with("0x")),
-        "the top-up landed before `declareMbps` reverted, so `fund_tx` must be set: {summary}"
-    );
-    assert!(
-        summary["declare"]
-            .get("declare_tx")
-            .is_some_and(serde_json::Value::is_null),
-        "a run that reverted at `declareMbps` must report a null `declare_tx`: {summary}"
-    );
+    assert_fund_landed_before_declare(&summary);
 
     // The re-run guidance is the operator-facing half of the fix: it must never
     // tell them the chain is untouched, because a receipt-fetch timeout leaves a
@@ -199,6 +183,28 @@ async fn run() -> anyhow::Result<()> {
     );
 
     Ok(())
+}
+
+/// The top-up lands before the declaration during a live run, so the partial
+/// report carries the fund's hash and a null declaration.
+fn assert_fund_landed_before_declare(summary: &serde_json::Value) {
+    // The top-up landed before the declaration reverted, and the report carries
+    // its hash: under `--json` it is the only machine-readable record that TOKEN
+    // moved. The declaration did not take effect, and the report says so rather
+    // than omitting the field.
+    assert!(
+        summary["deposit"]
+            .get("fund_tx")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|tx| tx.starts_with("0x")),
+        "the top-up landed before `declareMbps` reverted, so `fund_tx` must be set: {summary}"
+    );
+    assert!(
+        summary["declare"]
+            .get("declare_tx")
+            .is_some_and(serde_json::Value::is_null),
+        "a run that reverted at `declareMbps` must report a null `declare_tx`: {summary}"
+    );
 }
 
 /// `decdn setup --json`, without asserting success — the whole point is the
