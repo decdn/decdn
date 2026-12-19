@@ -9,7 +9,8 @@
 //! the namespace list between blocks. The node re-reads it every
 //! `SEAT_REFRESH_INTERVAL`, and early when an attestation names an operator
 //! the set does not hold, at most once per `UNKNOWN_SEAT_REFRESH_GAP`. It
-//! reads no event log.
+//! reads no event log. A re-read that finds a newly seated operator pulls the
+//! registry snapshot forward, which then reads that operator's `NodeId`.
 //!
 //! The boot read and each successful re-read stamp
 //! `decdn_origin_seat_last_reseed_timestamp_seconds`. A failed re-read counts
@@ -125,7 +126,8 @@ impl<P: Provider + Clone> SeatReads for ContractReads<P> {
 }
 
 /// Re-read every seat at a pinned block, replace the set and stamp
-/// `decdn_origin_seat_last_reseed_timestamp_seconds`. A failed read keeps the
+/// `decdn_origin_seat_last_reseed_timestamp_seconds`. A newly seated operator
+/// asks the registry snapshot for an early re-read. A failed read keeps the
 /// current set and counts `decdn_origin_seat_reseed_failures_total`.
 async fn reseed<R: SeatReads>(reads: &R, seated: &SeatedOriginSet, metrics: &Metrics) {
     let read = async {
@@ -134,7 +136,9 @@ async fn reseed<R: SeatReads>(reads: &R, seated: &SeatedOriginSet, metrics: &Met
     };
     match read.await {
         Ok(seats) => {
-            seated.replace(seats);
+            if seated.replace(seats) {
+                seated.new_origin_trigger().request();
+            }
             metrics.seated_origins(seated.len());
             metrics.origin_seat_reseed();
         }

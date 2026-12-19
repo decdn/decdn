@@ -5,14 +5,15 @@
 //! `contracts/src/OperatorRegistry.sol`: the read paths the node runtime and
 //! the CLI consume, the deposit writes (`fund`, `withdraw`, `rejoin`,
 //! `declareMbps`), the node-registry writes, `migrate`, and the events that
-//! change the registered or participating set. Two points worth flagging here
+//! change a registration or a run. Two points worth flagging here
 //! rather than at the call site:
 //!
-//! - `getRegisteredNodes` returns every registered node (origins and lapsed
-//!   operators included, since each stays payable) alongside a parallel
-//!   `active[]` that the contract computes with `isActive(operator)`, which is
-//!   "participates in the current epoch". Callers take the participating set
-//!   from `active[]` and keep the full page for the payout bindings.
+//! - `getParticipatingNodes` returns the operators with a run alongside a
+//!   parallel `active[]` that the contract computes with `isActive(operator)`,
+//!   which is "participates in the current epoch". The page also holds runs
+//!   that start next epoch and lapsed runs nobody has settled, so callers take
+//!   the participating set from `active[]`. A registration with no run, such
+//!   as an origin's, is not in it: `getNodeByAddress` reads that row.
 //! - `nodeIdOf` returns `(bytes32 nodeId, bool active)` where the bool is the
 //!   same `isActive` predicate, not a separate "registered" flag.
 
@@ -132,12 +133,12 @@ mod sol_types {
             /// The epoch the operator's current node id was bound.
             function nodeIdBoundEpoch(address operator) external view returns (uint64);
 
-            /// Paginated snapshot of every registered node, paired with
+            /// Paginated snapshot of every operator with a run, paired with
             /// parallel arrays: `active[i] == isActive(op)`,
             /// `since[i] == participatingSince(op)` and
             /// `boundEpoch[i] == nodeIdBoundEpoch(op)` for
             /// `op = page[i].ethAddress`.
-            function getRegisteredNodes(uint256 offset, uint256 limit)
+            function getParticipatingNodes(uint256 offset, uint256 limit)
                 external
                 view
                 returns (
@@ -147,8 +148,8 @@ mod sol_types {
                     uint64[] memory boundEpoch
                 );
 
-            /// Number of registered nodes.
-            function getRegisteredNodeCount() external view returns (uint256);
+            /// Number of operators `getParticipatingNodes` pages.
+            function getParticipatingNodeCount() external view returns (uint256);
 
             /// The operator's raw registration record. `active` here is the
             /// registration flag `deregisterNode` gates on, not `isActive`.

@@ -1005,8 +1005,8 @@ async fn build_chain_and_handlers(
     let mut chain_sync_tasks: Vec<crate::dht::operator_registry::RefreshTask> = Vec::new();
 
     // One boot deadline for the four fail-closed chain bootstraps below (three
-    // when no `origin_assignment_address` is set) — the registry, origin-seat
-    // snapshot, `usdc()` self-check and blacklist reads (#2159). Each
+    // when no `origin_assignment_address` is set) — the origin-seat
+    // snapshot, the registry snapshot, the `usdc()` self-check and blacklist reads (#2159). Each
     // retries its reads on transient provider errors and fails only on a
     // deterministic fault or once the shared deadline passes. The best-effort
     // fee-share reads retry on a capped sub-budget of it and fall back to the
@@ -1016,18 +1016,44 @@ async fn build_chain_and_handlers(
     let boot = BootRetry::new(BOOT_CHAIN_RETRY_BUDGET, Arc::clone(&infra.node_metrics));
 
     // The seated-origin set every DHT record's attestation is checked against
-    // (ADR 022 § Origin Attestation). The `OriginAssignment` snapshot below
-    // fills it at boot and keeps it current. Without that address it stays
-    // empty, and no record is valid here: the check fails closed. The
-    // registry's own-operator check reads it too: a seated origin has no run
-    // by design.
+    // (ADR 022 § Origin Attestation). The `OriginAssignment` snapshot fills it
+    // at boot and keeps it current. Without that address it stays empty, and no
+    // record is valid here: the check fails closed. It boots before the
+    // registry snapshot, which reads each seated origin's registration by
+    // address, and whose own-operator check reads it too: a seated origin has
+    // no run by design.
     let seated_origins = Arc::new(crate::dht::SeatedOriginSet::new());
+    let origin_assignment_addr = cfg
+        .blockchain
+        .origin_assignment_address
+        .as_deref()
+        .map(|addr| parse_nonzero_address(addr, "blockchain.origin_assignment_address"))
+        .transpose()?;
+    if let Some(origin_assignment_addr) = origin_assignment_addr {
+        let seat_refresh = crate::origin_seat_watcher::bootstrap(
+            providers.read_only(receipt_poll_interval),
+            origin_assignment_addr,
+            Arc::clone(&seated_origins),
+            Arc::clone(&infra.node_metrics),
+            &boot,
+            chain_sync_stop.clone(),
+        )
+        .await
+        .context("bootstrap the origin seat snapshot")?;
+        chain_sync_tasks.push(seat_refresh);
+    } else {
+        tracing::warn!(
+            "blockchain.origin_assignment_address is not set: no origin seat is known, \
+             so this node accepts and follows no DHT record"
+        );
+    }
 
     // One OperatorRegistry snapshot feeding every registry projection (#1110).
     // Each read also checks this node's own operator deposit.
     let registry = crate::dht::operator_registry::bootstrap(
         providers.read_only(receipt_poll_interval),
         operator_registry_addr,
+        Arc::clone(&seated_origins),
         Some(crate::dht::operator_registry::OwnOperator {
             address: infra.eth_signer.address(),
             warn_epochs: cfg.blockchain.deposit_warn_epochs,
@@ -1045,9 +1071,9 @@ async fn build_chain_and_handlers(
     // current by the same registry snapshot. The `ChainOriginDirectory` resolves
     // against it directly.
     let operator_to_node = Arc::clone(&registry.operator_to_node);
-    // The registered set the origin directory and the attestation check share:
-    // every registered operator, origins included (they register with no
-    // deposit and never participate).
+    // The registrations the origin directory and the attestation check share:
+    // every operator with a run, plus the seated origins (they register with
+    // no deposit and never participate).
     let registered_operators =
         crate::dht::attestation::RegisteredOperators::new(Arc::clone(&operator_to_node));
     // Registry multiaddrs as an endpoint address lookup
@@ -1119,29 +1145,12 @@ async fn build_chain_and_handlers(
     // address it is an `EmptyOriginDirectory`: the FIND_VALUE fallback
     // resolves nothing.
     let origin_directory: Arc<dyn crate::dht::origin::OriginDirectory> =
-        if let Some(origin_addr) = cfg.blockchain.origin_assignment_address.as_deref() {
-            let origin_assignment_addr =
-                parse_nonzero_address(origin_addr, "blockchain.origin_assignment_address")?;
-            let seat_refresh = crate::origin_seat_watcher::bootstrap(
-                providers.read_only(receipt_poll_interval),
-                origin_assignment_addr,
-                Arc::clone(&seated_origins),
-                Arc::clone(&infra.node_metrics),
-                &boot,
-                chain_sync_stop.clone(),
-            )
-            .await
-            .context("bootstrap the origin seat snapshot")?;
-            chain_sync_tasks.push(seat_refresh);
+        if origin_assignment_addr.is_some() {
             Arc::new(crate::dht::ChainOriginDirectory::new(
                 Arc::clone(&seated_origins) as Arc<dyn crate::dht::SeatedOrigins>,
                 registered_operators.clone(),
             ))
         } else {
-            tracing::warn!(
-                "blockchain.origin_assignment_address is not set: no origin seat is known, \
-                 so this node accepts and follows no DHT record"
-            );
             Arc::new(crate::dht::origin::EmptyOriginDirectory)
         };
     let attestation_verifier = crate::dht::AttestationVerifier::new(

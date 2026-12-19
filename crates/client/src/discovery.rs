@@ -1,5 +1,5 @@
 //! Client-side node discovery (#936): read the active node set from
-//! `OperatorRegistry.getRegisteredNodes` so a client can pick a node instead of being
+//! `OperatorRegistry.getParticipatingNodes` so a client can pick a node instead of being
 //! handed an explicit `--node-id`/`--addr`. Read from
 //! `fetch::discover_provider` and from the discovery branch of
 //! `bundle_pull::bundle_pull`; the ranking half is also used by the target
@@ -41,12 +41,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::provider::is_permanent_contract_error;
 
-/// Page size for the paginated `getRegisteredNodes` read (ADR 019 § Step 3.3's
+/// Page size for the paginated `getParticipatingNodes` read (ADR 019 § Step 3.2's
 /// worked-example limit). At `PoC` scale (tens of nodes) one page suffices; the
 /// loop preserves the pattern for production scale.
 const PAGE_SIZE: u64 = 100;
 
-/// Backoff before each retry of a failed `getRegisteredNodes` page call: the
+/// Backoff before each retry of a failed `getParticipatingNodes` page call: the
 /// bounded retry budget of ADR 012 § Bootstrap Procedure, step 3. The length of
 /// the table is the retry count, so a fully-failing page costs
 /// 1 + 5 + 30 = 36 s across four attempts.
@@ -164,7 +164,7 @@ pub fn with_dial_addrs(mut target: iroh::EndpointAddr, cand: &NodeCandidate) -> 
 /// row's claimant, or `None` if the row is not currently active or its `nodeId`
 /// is not a valid ed25519 key.
 ///
-/// `is_active` is the on-chain `isActive` predicate that `getRegisteredNodes`
+/// `is_active` is the on-chain `isActive` predicate that `getParticipatingNodes`
 /// returns per entry (registered, and its deposit covers the current epoch)
 /// — NOT the raw `NodeInfo.active` registration flag, which stays `true` for
 /// a lapsed operator. Filtering on the strict predicate drops
@@ -189,7 +189,7 @@ fn candidate_from(info: &OperatorRegistry::NodeInfo, is_active: bool) -> Option<
     })
 }
 
-/// Drive `fetch_page` across the paginated `getRegisteredNodes` read, retrying on
+/// Drive `fetch_page` across the paginated `getParticipatingNodes` read, retrying on
 /// the ADR 012 § Bootstrap Procedure step 3 budget ([`REGISTRY_RETRY_BACKOFF`]) and
 /// distilling every entry through [`candidate_from`].
 ///
@@ -198,7 +198,7 @@ fn candidate_from(info: &OperatorRegistry::NodeInfo, is_active: bool) -> Option<
 /// a page that succeeds after two retries leaves one for everything after it.
 /// That is what bounds the worst case at the schedule's own 36 s instead of
 /// 36 s × page-count — a figure the caller cannot see, since the page count
-/// depends on how many nodes are registered.
+/// depends on how many operators have a run.
 ///
 /// A successful page deliberately does NOT refund the budget. Refunding would
 /// restore the unbounded case exactly: a registry that fails every *other* call
@@ -237,7 +237,7 @@ where
                 Err(e) if is_permanent_contract_error(&e) => {
                     return Err(e).with_context(|| {
                         format!(
-                            "OperatorRegistry.getRegisteredNodes(offset={offset}) failed and will not \
+                            "OperatorRegistry.getParticipatingNodes(offset={offset}) failed and will not \
                              succeed on retry — check that blockchain.operator_registry_address \
                              holds the registry contract and that rpc_url points at the same \
                              chain and accepts this key"
@@ -248,7 +248,7 @@ where
                     let Some(backoff) = REGISTRY_RETRY_BACKOFF.get(attempt).copied() else {
                         return Err(e).with_context(|| {
                             format!(
-                                "OperatorRegistry.getRegisteredNodes(offset={offset}) failed after {} \
+                                "OperatorRegistry.getParticipatingNodes(offset={offset}) failed after {} \
                                  retries across the whole registry read",
                                 REGISTRY_RETRY_BACKOFF.len()
                             )
@@ -266,7 +266,7 @@ where
                         attempt,
                         backoff_ms = backoff.as_millis(),
                         error = %sanitize_error_sources(&e),
-                        "OperatorRegistry.getRegisteredNodes page failed; retrying"
+                        "OperatorRegistry.getParticipatingNodes page failed; retrying"
                     );
                     tokio::time::sleep(backoff).await;
                     attempt = attempt.saturating_add(1);
@@ -278,7 +278,7 @@ where
         // `zip` below would silently truncate and drop candidates, so fail loudly.
         anyhow::ensure!(
             page.len() == active.len(),
-            "OperatorRegistry.getRegisteredNodes(offset={offset}) returned mismatched \
+            "OperatorRegistry.getParticipatingNodes(offset={offset}) returned mismatched \
              page/active lengths ({} vs {}) — ABI or decoder fault",
             page.len(),
             active.len()
@@ -301,7 +301,7 @@ where
     Ok(out)
 }
 
-/// Read every active registry row from `OperatorRegistry.getRegisteredNodes`
+/// Read every active registry row from `OperatorRegistry.getParticipatingNodes`
 /// at `operator_registry_addr` over `rpc_url` (a read-only HTTP provider — no
 /// signer needed for a view call): one candidate per row, its operator the
 /// row's claimant. Paginated; inactive / undecodable entries are skipped.
@@ -317,7 +317,7 @@ where
 /// # Errors
 ///
 /// Fails if `rpc_url` is not a valid URL (before any retry is attempted) or a
-/// `getRegisteredNodes` page call fails permanently or past its retries.
+/// `getParticipatingNodes` page call fails permanently or past its retries.
 #[doc(hidden)]
 pub async fn active_nodes(
     rpc_url: &str,
@@ -341,7 +341,7 @@ pub async fn active_nodes(
         let registry = &registry;
         async move {
             registry
-                .getRegisteredNodes(U256::from(offset), U256::from(PAGE_SIZE))
+                .getParticipatingNodes(U256::from(offset), U256::from(PAGE_SIZE))
                 .call()
                 .await
                 .map(|resp| (resp.page, resp.active))
@@ -579,8 +579,8 @@ pub const SELECT_K: usize = 5;
 ///
 /// The shuffle is the load-bearing step. The input order is never one the
 /// ranker chose. A live registry read arrives in the `OperatorRegistry`
-/// array order — push on `registerNode`, swap-and-pop on deregister — so an
-/// operator that registers or leaves decides who takes the slot it frees,
+/// array order — push when a run starts, swap-and-pop when it ends — so an
+/// operator that joins or leaves decides who takes the slot it frees,
 /// and every client reading the same block sees the same order. A
 /// peer-store fallback or the store's identity-fresh set arrives in
 /// whatever order the filesystem returns the `<operator>.json` entries in,

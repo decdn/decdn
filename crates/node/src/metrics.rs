@@ -995,7 +995,7 @@ pub struct DecdnMetrics {
     /// `decdn_settlement_ledger_skipped_rows_total`.
     pub settlement_ledger_skipped_rows: Counter,
     /// `decdn_operator_registry_resync_failures_total`: registry re-reads
-    /// of `getRegisteredNodes` that could not read chain state and kept the
+    /// (`getParticipatingNodes` and the by-address rows) that could not read chain state and kept the
     /// projections they already had. The participating set gates DHT `Store`
     /// admission, so a persistently failing re-read leaves it stale. Pairs
     /// with the liveness gauge below. Field has no `_total` suffix because the
@@ -2113,8 +2113,8 @@ pub struct DecdnMetrics {
 
     // ---- Chain-state refresh liveness ----
     /// `decdn_operator_registry_last_resync_timestamp_seconds`: Unix time
-    /// of the operator registry's last successful read of
-    /// `getRegisteredNodes`, the boot snapshot included. Reads `0` until
+    /// of the operator registry's last successful snapshot
+    /// (`getParticipatingNodes` and the by-address rows), boot included. Reads `0` until
     /// bootstrap completes. A dead or failing
     /// refresh loop stops advancing it; alert when it trails `time()` by more
     /// than a few refresh intervals (5 min each).

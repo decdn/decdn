@@ -76,7 +76,7 @@
 //! fixture's own anvil hits the same wall, because one anvil serves both
 //! chains. Covering the fallback needs a governance RPC (`--governance-rpc-url`)
 //! that fails while the payment RPC answers, or a fixture seam that fails
-//! `OperatorRegistry.getRegisteredNodes` in isolation; the fixture has neither.
+//! `OperatorRegistry.getParticipatingNodes` in isolation; the fixture has neither.
 //! Items 1 and 2 are exercised in full below.
 //!
 //! Gated behind the `anvil-e2e` feature (off by default). Requires `anvil` +

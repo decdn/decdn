@@ -99,8 +99,8 @@ boot chain reads retry. The RPC preflight's own retries show only in its
   one loop. A stale watcher timestamp matters most: the node may serve a hash
   whose tag a followed list added since its last poll; see
   [ContentBlacklist compliance](#contentblacklist-compliance). Each failed
-  refresh keeps the projection the node already has and retries on its next
-  interval.
+  refresh keeps the projection the node already has. The registry read tries
+  again after a minute; the other loops retry on their next interval.
 - `DecdnRpcErrorRatioHigh` fires when more than 10% of the node's JSON-RPC
   requests fail for 15 minutes, which catches a provider that is reachable but
   unreliable. `decdn_rpc_requests_total{method,outcome}` counts every request
@@ -122,8 +122,9 @@ boot chain reads retry. The RPC preflight's own retries show only in its
   re-read points at the provider's state window. The registry and
   origin-seat reads then pin at the head, where a load-balanced provider's
   upstream lag can fail them. At boot a failed read retries with backoff; on
-  a refresh the node keeps its current view until the next interval and
-  counts `decdn_operator_registry_resync_failures_total` or
+  a refresh the node keeps its current view until the next successful read (the
+  registry tries again after a minute, the origin seats at their next interval)
+  and counts `decdn_operator_registry_resync_failures_total` or
   `decdn_origin_seat_reseed_failures_total`. Such a provider usually cannot
   serve the `safe` block either, so the boot then fails at the notice-list
   read (see above).
@@ -147,15 +148,13 @@ boot chain reads retry. The RPC preflight's own retries show only in its
 
 - A stale `decdn_operator_registry_last_resync_timestamp_seconds` (with
   `decdn_operator_registry_resync_failures_total` advancing) means the
-  5-minute `getRegisteredNodes` refresh fails. One snapshot feeds both the
+  5-minute `getParticipatingNodes` refresh fails. One snapshot feeds both the
   participating set and the `NodeId → operator` bindings, so while it fails:
   - The cached participating set drifts from chain state and mis-admits
     DHT `Store`s.
-  - New node registrations are missed, so those providers stay unpayable and
-    are skipped — the pull path's reachable-provider set may be capped by
-    stale bindings. (Only on nodes with
-    `cache.node_to_node_pull_through_enabled` on; the projection is not built
-    otherwise.)
+  - The bindings of operators that join, and of newly seated origins, are
+    missed, so this node does not find them as providers and rejects the
+    origins' records.
 
   This loop is **not** covered by `decdn_rpc_healthy`. See
   [ADR 019 § Chain state reads](../adr/019-node-onboarding.md#chain-state-reads).
@@ -641,7 +640,9 @@ counts; see
 
 **Symptoms:** none directly visible. The node keeps serving, discovering and
 settling normally while the cached participating set drifts from chain state,
-gating DHT `Store` admission on stale membership.
+gating DHT `Store` admission on stale membership. Records of a newly seated
+origin also stay invalid here, even with a healthy seat set, until a registry
+read learns the origin's registration.
 
 **Detect:** `DecdnOperatorRegistryResyncFailing` on
 `rate(decdn_operator_registry_resync_failures_total[15m]) > 0`, or
@@ -650,12 +651,15 @@ gating DHT `Store` admission on stale membership.
 `operator registry re-read failed; keeping current projections` at `WARN`.
 
 **What it means:** the node reads the participating set as one
-`getRegisteredNodes` snapshot every 5 minutes and within seconds after each
-7-day epoch boundary (chain time). A failed
-read keeps the projection the node already has. A failed 5-minute read also
-bumps the counter; a failed boundary read logs at `DEBUG` and tries again after
-10 seconds. A stale
-gauge with a flat counter means the refresh loop itself stopped.
+`getParticipatingNodes` snapshot every 5 minutes and within seconds after each
+7-day epoch boundary (chain time). With it, the node reads by address the
+registration of each seated origin that has no run. A seated operator with no
+registration is left out, with a `DEBUG` line that names it. A newly seated
+origin brings the next read forward, at most once a minute. A failed read keeps
+the projection the node already has. A failed periodic or early read also bumps
+the counter and tries again after a minute; a failed boundary read logs at
+`DEBUG` and tries again after 10 seconds. A stale gauge with a flat counter
+means the refresh loop itself stopped.
 
 **Remediate:** check the RPC provider's `eth_call` path. The refresh runs on
 its own when the provider recovers. A restart reads the snapshot at bootstrap
@@ -705,7 +709,7 @@ it and its vote weight stops. `decdn node health` shows
 `blockchain.deposit_warn_epochs` (default 4) with
 `operator deposit covers fewer epochs than blockchain.deposit_warn_epochs` at
 `WARN`, or `decdn_operator_participating` at `0` with
-`operator is registered but does not participate` at `WARN`. The node sets
+`operator is registered but has no run` at `WARN`. The node sets
 both gauges on each registry read. `registry_active: false`, the `seat=` line
 of `decdn node status` (projected deposit, epochs left, burn per epoch), the
 seat panel of `decdn dashboard` and the `operator.seat` check of
@@ -718,7 +722,7 @@ Participation is optional for an origin. A registered origin with no run
 reads `seat=origin` in `decdn node status`, "Origin" in the dashboard seat
 panel, and passes `operator.seat` in `decdn doctor`. Its node reads
 `decdn_operator_deposit_epochs_remaining` as `i64::MAX` and logs no
-`does not participate` warning. `decdn doctor` reports a namespace that the
+`has no run` warning. `decdn doctor` reports a namespace that the
 config backs but that does not seat the operator (`operator.origin_unseated`),
 and a namespace that seats the operator with no backend
 (`operator.origin_unbacked`).
@@ -737,7 +741,7 @@ after someone settles it. Nodes have no incentive to settle a lapsed peer, and
 no node-side keeper does it. The foundation, or anyone, settles lapsed
 operators in a batch. Any caller can run
 `decdn node poke <operator> [<operator>...]` to do that, or
-`decdn node poke --all` to scan every registered operator. It sends
+`decdn node poke --all` to scan every operator with a run. It sends
 `poke(address[])` for the lapsed operators that are not yet settled, up to 100
 per transaction, and nothing when there is none (`--dry-run` prints the plan). Until
 then the operator stays in the total, which only raises quorum.

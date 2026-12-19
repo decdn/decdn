@@ -62,6 +62,9 @@ contract RegistryCapacityHandler is Test {
     /// Set when a third-party fund started a run on an address that held
     /// none.
     bool public ghostThirdPartyStartedRun;
+    /// Set when a withdrawal ended a run that had not started and that the
+    /// rest of the deposit covers, or kept one that it does not cover.
+    bool public ghostEarlyEndWrong;
 
     /// The epoch of the handler's last `k` step call, and `k` at that
     /// epoch's first call. A reverted step leaves `k` unchanged, so this is
@@ -75,6 +78,7 @@ contract RegistryCapacityHandler is Test {
     uint256 public reregistrations;
     uint256 public sharedClaims;
     uint256 public kSteps;
+    uint256 public earlyEnds;
 
     modifier observed() {
         _;
@@ -160,7 +164,8 @@ contract RegistryCapacityHandler is Test {
     }
 
     /// @notice A withdrawal from the settled deposit, which may leave it
-    ///         short of the next epoch, so the run lapses. With an empty
+    ///         short of the next epoch, so the run lapses, or ends at once
+    ///         when it has not started. With an empty
     ///         deposit it asks for one unit, which reverts.
     function withdraw(uint256 seed, uint256 amount) external observed {
         (uint256 i, address op) = _head(seed);
@@ -173,8 +178,14 @@ contract RegistryCapacityHandler is Test {
         }
         amount = bound(amount, 1, dep);
         ghostOut[i] += amount;
+        bool pending = registry.participatingSince(op) > _epoch();
+        bool covered = dep - amount >= registry.effectiveMbps(op) * _nextRate();
         vm.prank(op);
         registry.withdraw(amount, address(this));
+        if (!pending) return;
+        bool kept = registry.participatingSince(op) != 0;
+        if (kept != covered) ghostEarlyEndWrong = true;
+        if (!kept) earlyEnds++;
     }
 
     function declare(uint256 seed, uint256 mbps) external observed {
@@ -337,7 +348,12 @@ contract RegistryCapacityHandler is Test {
     function _joinCost(address op) internal view returns (uint256) {
         uint256 mbps = registry.declaredMbps(op);
         uint256 floor = registry.minDeclaredMbps();
-        return (mbps > floor ? mbps : floor) * (registry.k() * token.totalSupply() / 1e18);
+        return (mbps > floor ? mbps : floor) * _nextRate();
+    }
+
+    /// @dev The burn per Mbps the next epoch is priced at.
+    function _nextRate() internal view returns (uint256) {
+        return registry.k() * token.totalSupply() / 1e18;
     }
 
     // -----------------------------------------------------------------
@@ -386,7 +402,8 @@ contract RegistryCapacityHandler is Test {
 ///         one epoch's burn buys at most one epoch's weight, however often an
 ///         operator moves by `migrate`; every lineage burned exactly the
 ///         cost of the weight it was seen to hold; a third-party fund never starts a run;
-///         an unregistered address holds no run; and the governor gives each
+///         an unregistered address holds no run; the list nodes page holds
+///         exactly the stored runs; and the governor gives each
 ///         operator exactly its capped, tenure-ramped weight from the last
 ///         elapsed epoch.
 /// forge-config: default.invariant.fail-on-revert = true
@@ -451,6 +468,7 @@ contract OperatorRegistryCapacityInvariantTest is Test {
     ///      fails it.
     function _assertGhosts() internal view {
         assertFalse(handler.ghostThirdPartyStartedRun(), "a third-party fund started a run");
+        assertFalse(handler.ghostEarlyEndWrong(), "a withdrawal ended or kept the wrong pending run");
     }
 
     /// @notice Every capacity-sum write lands at the next epoch, so the sum
@@ -599,6 +617,30 @@ contract OperatorRegistryCapacityInvariantTest is Test {
         }
     }
 
+    /// @notice `getParticipatingNodes` lists every address that holds a stored
+    ///         run, lapsed or not, once, and nothing else.
+    function invariant_listHoldsExactlyTheStoredRuns() public view {
+        _assertGhosts();
+        uint256 count = registry.getParticipatingNodeCount();
+        (OperatorRegistry.NodeInfo[] memory page,,,) = registry.getParticipatingNodes(0, count);
+        assertEq(page.length, count);
+        uint256 runs;
+        uint256 n = handler.lineageCount();
+        for (uint256 i = 0; i < n; i++) {
+            address[] memory l = handler.lineage(i);
+            for (uint256 j = 0; j < l.length; j++) {
+                if (registry.floorMbps(l[j]) == 0) continue;
+                runs++;
+                uint256 hits;
+                for (uint256 p = 0; p < count; p++) {
+                    if (page[p].ethAddress == l[j]) hits++;
+                }
+                assertEq(hits, 1, "a stored run is not listed once");
+            }
+        }
+        assertEq(runs, count, "the list holds an address with no run");
+    }
+
     /// @notice The governor's weight is exactly the capacity the operator
     ///         paid for in the last elapsed epoch, capped at its share of the
     ///         others' capacity, with each unit ramped over the time the
@@ -660,5 +702,6 @@ contract OperatorRegistryCapacityInvariantTest is Test {
         console2.log("reregistrations", handler.reregistrations());
         console2.log("sharedClaims", handler.sharedClaims());
         console2.log("kSteps", handler.kSteps());
+        console2.log("earlyEnds", handler.earlyEnds());
     }
 }

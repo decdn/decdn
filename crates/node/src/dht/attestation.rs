@@ -6,7 +6,8 @@
 //! - its namespace is not 0, and its signature recovers to an operator that
 //!   holds an origin seat in that namespace now;
 //! - the operator is in the node's current registered set: the
-//!   `OperatorRegistry` snapshot binds it to a `NodeId`. Registration is the
+//!   `OperatorRegistry` snapshot, which reads each seated origin's
+//!   registration by address, binds it to a `NodeId`. Registration is the
 //!   whole test. An origin registers with no deposit and never participates,
 //!   so the participating set does not gate an attestation. A seat outlives
 //!   its operator's registration until someone prunes it, so the seat alone
@@ -33,12 +34,13 @@ use decdn_protocol::OriginAttestation;
 use crate::dht::routing::NodeId;
 use crate::dht::seated_origins::SeatedOrigins;
 
-/// The node's current registered set, read per operator from the registry
-/// snapshot's `operator → NodeId` binding. The snapshot holds every registered
-/// node, origins and lapsed operators included, and the binding is live, so a
-/// registry refresh takes effect at the next check. A miss asks for no early
-/// re-read: any key can sign an attestation, so a miss costs the signer
-/// nothing, and the registry's periodic re-read admits a new registration.
+/// The registrations the node knows, read per operator from the registry
+/// snapshot's `operator → NodeId` binding. The snapshot holds every operator
+/// with a run, every registered seated origin and the node's own operator. It
+/// does not hold another registration, which costs only gas and which no check
+/// here needs. The binding is live, so a registry refresh takes effect at the
+/// next check. A miss asks for no early re-read: a newly seated origin pulls
+/// the registry snapshot forward itself.
 #[derive(Clone)]
 pub struct RegisteredOperators {
     operator_to_node: Arc<RwLock<HashMap<Address, NodeId>>>,
@@ -139,9 +141,10 @@ impl AttestationVerifier {
 
     /// Ask the seat set for an early re-read, rate-limited by the seat
     /// snapshot. A node whose own backend holds a hash it cannot attest calls
-    /// this, so a newly seated origin attests its content within a minute once
-    /// the registry snapshot holds its registration. The registry's periodic
-    /// re-read brings in a new registration.
+    /// this, so a newly seated origin attests its content within a minute when
+    /// the registry snapshot already holds its registration. An operator that
+    /// registered after the last registry read also waits for the registry
+    /// read its new seat pulls forward, at most a minute more.
     pub fn request_seat_refresh(&self) {
         self.seated.request_refresh();
     }
@@ -155,15 +158,16 @@ impl AttestationVerifier {
     }
 
     /// Whether `signer` may attest in `namespace` now: the namespace is not
-    /// 0, `signer` is in the registered set, and `signer` holds a seat in it.
-    /// Registration is checked first: a seat miss asks for an early seat
-    /// re-read, and registration is a paid on-chain act, so an unknown key
-    /// cannot pull seat re-reads forward.
+    /// 0, `signer` holds a seat in it, and `signer` is in the registered set.
+    /// The seat is checked first: the registry snapshot reads an origin with no
+    /// run only once the seat set holds it, so a newly seated origin can be in
+    /// neither, and its seat miss asks for the early seat re-read. Any key can
+    /// cause a miss; the seat snapshot runs at most one early re-read a minute.
     #[must_use]
     pub fn admits(&self, namespace: U256, signer: &Address) -> bool {
         !namespace.is_zero()
-            && self.registered.is_registered(signer)
             && self.seated.is_seated_in(namespace, signer)
+            && self.registered.is_registered(signer)
     }
 
     /// The signer of `attestation` for `hash` when it is valid at `now_us`,

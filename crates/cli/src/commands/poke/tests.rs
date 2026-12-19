@@ -122,3 +122,59 @@ fn json_output_carries_states_and_txs() {
     assert_eq!(v["poke_txs"].as_array().map(Vec::len), Some(0));
     assert_eq!(v["submitted"], false);
 }
+
+/// A removal between two pages moves the last row into a slot already read,
+/// so the scan reads the list and each lapsed row's floor at one block.
+#[tokio::test]
+async fn a_scan_reads_every_page_at_one_block() {
+    use alloy::primitives::{Bytes, U64};
+    use alloy::providers::ProviderBuilder;
+    use alloy::providers::mock::Asserter;
+    use alloy::sol_types::SolCall;
+
+    let asserter = Asserter::new();
+    asserter.push_success(&U64::from(0x2a));
+    for rows in [100u8, 1] {
+        let n = usize::from(rows);
+        let page: Vec<_> = (0..rows)
+            .map(|b| OperatorRegistry::NodeInfo {
+                nodeId: B256::repeat_byte(b),
+                ethAddress: addr(b),
+                active: true,
+                multiaddrs: Bytes::new(),
+                regionHint: String::new(),
+            })
+            .collect();
+        // The last page holds the one lapsed run.
+        let since = vec![u64::from(rows != 1); n];
+        asserter.push_success(&Bytes::from(
+            OperatorRegistry::getParticipatingNodesCall::abi_encode_returns_tuple(&(
+                page,
+                vec![rows != 1; n],
+                since,
+                vec![0u64; n],
+            )),
+        ));
+    }
+    asserter.push_success(&Bytes::from(
+        OperatorRegistry::floorMbpsCall::abi_encode_returns(&U256::from(100u64)),
+    ));
+    let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+
+    let plan = scan_plan(&OperatorRegistry::new(addr(0x11), provider))
+        .await
+        .unwrap();
+
+    assert_eq!(plan.scanned, Some(101));
+    assert_eq!(plan.operators, vec![(addr(0), RunState::Lapsed)]);
+    let calls: Vec<String> = asserter
+        .take_requests()
+        .iter()
+        .map(|r| format!("{r:?}"))
+        .filter(|r| r.contains("eth_call"))
+        .collect();
+    assert_eq!(calls.len(), 3);
+    for call in calls {
+        assert!(call.contains("0x2a"), "{call}");
+    }
+}

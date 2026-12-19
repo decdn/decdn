@@ -38,7 +38,7 @@ Startup sequence from first launch to ready state:
 ```
 1. Load or generate the iroh identity key (see Key Management below)
 2. Load the Ethereum key from the encrypted keystore
-3. Read the on-chain registry with paginated getRegisteredNodes calls.
+3. Read the on-chain registry with paginated getParticipatingNodes calls.
      Retry with a bounded budget for the whole read. The whole read stays
      under the user's timeout.
 4. If the registry read fails:

@@ -37,13 +37,14 @@ async fn a_transient_boot_snapshot_error_is_retried() {
         Vec<u64>,
     ) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     asserter.push_success(&Bytes::from(
-        OperatorRegistry::getRegisteredNodesCall::abi_encode_returns_tuple(&empty),
+        OperatorRegistry::getParticipatingNodesCall::abi_encode_returns_tuple(&empty),
     ));
     let metrics = Arc::new(Metrics::new());
 
     let handles = bootstrap(
         ProviderBuilder::new().connect_mocked_client(asserter.clone()),
         Address::repeat_byte(0x11),
+        Arc::new(SeatedOriginSet::new()),
         None,
         Arc::clone(&metrics),
         &BootRetry::new(BOOT_CHAIN_RETRY_BUDGET, Arc::clone(&metrics)),
@@ -83,13 +84,14 @@ async fn a_boot_head_fallback_counts_on_the_shared_metrics() {
         Vec<u64>,
     ) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     asserter.push_success(&Bytes::from(
-        OperatorRegistry::getRegisteredNodesCall::abi_encode_returns_tuple(&empty),
+        OperatorRegistry::getParticipatingNodesCall::abi_encode_returns_tuple(&empty),
     ));
     let metrics = Arc::new(Metrics::new());
 
     bootstrap(
         ProviderBuilder::new().connect_mocked_client(asserter.clone()),
         Address::repeat_byte(0x11),
+        Arc::new(SeatedOriginSet::new()),
         None,
         Arc::clone(&metrics),
         &BootRetry::new(BOOT_CHAIN_RETRY_BUDGET, Arc::clone(&metrics)),
@@ -116,14 +118,17 @@ async fn a_stalled_provider_fails_the_snapshot_read() {
     let registry = OperatorRegistry::new(Address::repeat_byte(0x11), hanging_provider());
     let err = bounded(
         "registry snapshot",
-        bootstrap_registry(&registry, BlockId::latest()),
+        bootstrap_registry(&registry, &[], BlockId::latest()),
     )
     .await
     .err()
     .map(|e| format!("{e:#}"))
     .unwrap();
 
-    assert!(err.contains("getRegisteredNodes timed out after"), "{err}");
+    assert!(
+        err.contains("getParticipatingNodes timed out after"),
+        "{err}"
+    );
 }
 
 /// A page whose `active[]` length differs from its `page` length is a
@@ -142,7 +147,7 @@ async fn a_page_length_mismatch_is_a_permanent_boot_fault() {
     let since: Vec<u64> = Vec::new();
     let bound: Vec<u64> = Vec::new();
     asserter.push_success(&Bytes::from(
-        OperatorRegistry::getRegisteredNodesCall::abi_encode_returns_tuple(&(
+        OperatorRegistry::getParticipatingNodesCall::abi_encode_returns_tuple(&(
             page, active, since, bound,
         )),
     ));
@@ -150,6 +155,7 @@ async fn a_page_length_mismatch_is_a_permanent_boot_fault() {
 
     let err = bootstrap_registry(
         &OperatorRegistry::new(Address::repeat_byte(0x11), provider),
+        &[],
         BlockId::latest(),
     )
     .await
@@ -176,6 +182,8 @@ struct StubReads {
     /// Block number → timestamp for `block_timestamp`.
     timestamps: std::sync::Mutex<HashMap<u64, u64>>,
     deposit: std::sync::Mutex<std::result::Result<DepositReading, &'static str>>,
+    /// Held back by a test to park a `full_snapshot` read.
+    gate: tokio::sync::Semaphore,
 }
 
 impl StubReads {
@@ -187,6 +195,7 @@ impl StubReads {
             head: std::sync::Mutex::new(Err("no head")),
             timestamps: std::sync::Mutex::new(HashMap::new()),
             deposit: std::sync::Mutex::new(Err("no deposit")),
+            gate: tokio::sync::Semaphore::new(1),
         }
     }
 
@@ -215,6 +224,7 @@ impl RegistryChainReads for StubReads {
 
     async fn full_snapshot(&self, at: u64) -> Result<RegistrySnapshot> {
         self.pinned.lock().unwrap().push(at);
+        let _open = self.gate.acquire().await?;
         match &self.snapshot {
             Ok(v) => Ok(v.clone()),
             Err(msg) => Err(anyhow::anyhow!(*msg)),
@@ -331,7 +341,7 @@ async fn a_failed_refresh_keeps_the_previous_projections() {
 }
 
 /// The refresh task re-reads the registry once per
-/// [`REGISTRY_REFRESH_INTERVAL`], so a node registered after the boot snapshot
+/// [`REGISTRY_REFRESH_INTERVAL`], so a node that joins after the boot snapshot
 /// becomes active on that read and a lookup miss does not bring it forward.
 /// The stub has no head, so the epoch watch makes no snapshot read here.
 #[tokio::test(start_paused = true)]
@@ -343,7 +353,12 @@ async fn the_refresh_task_re_reads_every_interval() {
     );
     let sync = Arc::new(sync);
     let shutdown = CancellationToken::new();
-    let task = tokio::spawn(refresh_task(Arc::clone(&sync), 7, shutdown.clone()));
+    let task = tokio::spawn(refresh_task(
+        Arc::clone(&sync),
+        7,
+        RefreshTrigger::new(),
+        shutdown.clone(),
+    ));
 
     assert!(!handles.participating_set.is_active(&nid(9)));
     tokio::time::sleep(Duration::from_secs(299)).await;
@@ -359,6 +374,71 @@ async fn the_refresh_task_re_reads_every_interval() {
 
     tokio::time::sleep(Duration::from_secs(300)).await;
     assert_eq!(sync.reads.pinned(), vec![7, 7]);
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+/// A newly seated origin pulls the next re-read forward, and a flood of them
+/// costs one read per [`EARLY_REFRESH_GAP`].
+#[tokio::test(start_paused = true)]
+async fn a_new_origin_pulls_a_rate_limited_re_read() {
+    let (_handles, sync) = assemble_stub(
+        StubReads::new(Ok(snapshot_of(&[1]))),
+        Arc::new(Metrics::new()),
+        snapshot_of(&[1]),
+    );
+    let sync = Arc::new(sync);
+    let shutdown = CancellationToken::new();
+    let new_origin = RefreshTrigger::new();
+    let task = tokio::spawn(refresh_task(
+        Arc::clone(&sync),
+        7,
+        new_origin.clone(),
+        shutdown.clone(),
+    ));
+    tokio::task::yield_now().await;
+    for _ in 0..10 {
+        new_origin.request();
+    }
+    tokio::time::sleep(EARLY_REFRESH_GAP.saturating_sub(Duration::from_secs(1))).await;
+    assert!(sync.reads.pinned().is_empty(), "held back by the gap");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(sync.reads.pinned(), vec![7]);
+    // A request can outlive the wake it coalesced into, so one more read may
+    // follow a gap later, and nothing after that until the interval.
+    tokio::time::sleep(EARLY_REFRESH_GAP * 3).await;
+    assert!(sync.reads.pinned().len() <= 2, "ten requests, few reads");
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+/// A re-read that fails retries after [`EARLY_REFRESH_GAP`], not after the
+/// interval, so the newly seated origin that asked for it is not lost.
+#[tokio::test(start_paused = true)]
+async fn a_failed_re_read_retries_after_the_gap() {
+    let (_handles, sync) = assemble_stub(
+        StubReads::new(Err("upstream down")),
+        Arc::new(Metrics::new()),
+        snapshot_of(&[1]),
+    );
+    let sync = Arc::new(sync);
+    let shutdown = CancellationToken::new();
+    let early = RefreshTrigger::new();
+    let task = tokio::spawn(refresh_task(
+        Arc::clone(&sync),
+        7,
+        early.clone(),
+        shutdown.clone(),
+    ));
+    early.request();
+    tokio::time::sleep(EARLY_REFRESH_GAP + Duration::from_secs(1)).await;
+    assert_eq!(sync.reads.pinned().len(), 1);
+    tokio::time::sleep(EARLY_REFRESH_GAP).await;
+    assert_eq!(sync.reads.pinned().len(), 2, "the failed read is retried");
+    tokio::time::sleep(EARLY_REFRESH_GAP).await;
+    assert_eq!(sync.reads.pinned().len(), 3, "one attempt per gap");
 
     shutdown.cancel();
     task.await.unwrap();
@@ -388,7 +468,7 @@ async fn snapshot_from_page(
 ) -> RegistrySnapshot {
     let asserter = Asserter::new();
     asserter.push_success(&Bytes::from(
-        OperatorRegistry::getRegisteredNodesCall::abi_encode_returns_tuple(&(
+        OperatorRegistry::getParticipatingNodesCall::abi_encode_returns_tuple(&(
             rows, active, since, bound,
         )),
     ));
@@ -399,11 +479,12 @@ async fn snapshot_from_page(
         Vec<u64>,
     ) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     asserter.push_success(&Bytes::from(
-        OperatorRegistry::getRegisteredNodesCall::abi_encode_returns_tuple(&empty),
+        OperatorRegistry::getParticipatingNodesCall::abi_encode_returns_tuple(&empty),
     ));
     let provider = ProviderBuilder::new().connect_mocked_client(asserter);
     bootstrap_registry(
         &OperatorRegistry::new(Address::repeat_byte(0x11), provider),
+        &[],
         BlockId::latest(),
     )
     .await
@@ -411,7 +492,7 @@ async fn snapshot_from_page(
 }
 
 /// The page's parallel `active[]`, `since[]` and `boundEpoch[]` land in the
-/// participation map for every registered operator, participating or not.
+/// participation map for every listed operator, participating or not.
 #[tokio::test]
 async fn a_page_fills_the_participation_map() {
     let snap = snapshot_from_page(
@@ -440,6 +521,206 @@ async fn a_page_fills_the_participation_map() {
         })
     );
     assert_eq!(snap.operator_to_node.len(), 2);
+}
+
+/// Push the empty page that ends the list.
+fn push_empty_page(asserter: &Asserter) {
+    let empty: (
+        Vec<OperatorRegistry::NodeInfo>,
+        Vec<bool>,
+        Vec<u64>,
+        Vec<u64>,
+    ) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    asserter.push_success(&Bytes::from(
+        OperatorRegistry::getParticipatingNodesCall::abi_encode_returns_tuple(&empty),
+    ));
+}
+
+/// Push the answers to one by-address registration read.
+fn push_registration(asserter: &Asserter, node: &OperatorRegistry::NodeInfo, bound_epoch: u64) {
+    asserter.push_success(&Bytes::from(
+        OperatorRegistry::getNodeByAddressCall::abi_encode_returns(node),
+    ));
+    asserter.push_success(&Bytes::from(
+        OperatorRegistry::nodeIdBoundEpochCall::abi_encode_returns(&bound_epoch),
+    ));
+}
+
+/// Read a snapshot that lists operator 1 with a run and reads `by_address` by
+/// address, answered by `registration`. Returns it with the calls left over.
+async fn snapshot_with_by_address(
+    by_address: &[Address],
+    registration: Option<(OperatorRegistry::NodeInfo, u64)>,
+) -> (RegistrySnapshot, usize) {
+    let asserter = Asserter::new();
+    for rows in [vec![row(1, 1, "", Bytes::new())], Vec::new()] {
+        let n = rows.len();
+        asserter.push_success(&Bytes::from(
+            OperatorRegistry::getParticipatingNodesCall::abi_encode_returns_tuple(&(
+                rows,
+                vec![true; n],
+                vec![5; n],
+                vec![3; n],
+            )),
+        ));
+    }
+    if let Some((node, bound_epoch)) = registration {
+        push_registration(&asserter, &node, bound_epoch);
+    }
+    let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+    let snap = bootstrap_registry(
+        &OperatorRegistry::new(Address::repeat_byte(0x11), provider),
+        by_address,
+        BlockId::latest(),
+    )
+    .await
+    .unwrap();
+    let left = asserter.read_q().len();
+    (snap, left)
+}
+
+/// A seated origin has no run, so the pages do not list it. Its by-address row
+/// feeds every projection but the participating set.
+#[tokio::test]
+async fn a_seated_origin_with_no_run_is_read_by_address() {
+    let sock: std::net::SocketAddr = "192.0.2.9:4433".parse().unwrap();
+    let packed = Bytes::from(
+        decdn_incentive::node_register::pack_multiaddrs(&[
+            "/ip4/192.0.2.9/udp/4433/quic-v1".to_owned()
+        ])
+        .unwrap(),
+    );
+    let (snap, left) =
+        snapshot_with_by_address(&[addr(9)], Some((row(9, 9, "DE", packed), 4))).await;
+
+    assert_eq!(left, 0);
+    assert_eq!(snap.operator_to_node.get(&addr(9)), Some(&nid(9)));
+    assert_eq!(snap.regions.get(&addr(9)).map(String::as_str), Some("DE"));
+    assert_eq!(snap.dial_addrs.get(&nid(9)), Some(&vec![sock]));
+    assert_eq!(
+        snap.participation.get(&addr(9)),
+        Some(&Participation {
+            active: false,
+            since: 0,
+            bound_epoch: 4
+        })
+    );
+    assert_eq!(snap.active, HashSet::from([nid(1)]));
+}
+
+/// A seat outlives its operator's registration, so a by-address row that is
+/// not registered lands in no projection.
+#[tokio::test]
+async fn a_seated_origin_that_left_the_registry_is_dropped() {
+    let mut gone = row(9, 9, "DE", Bytes::new());
+    gone.active = false;
+    let (snap, left) = snapshot_with_by_address(&[addr(9)], Some((gone, 4))).await;
+
+    assert_eq!(left, 0);
+    assert_eq!(snap.operator_to_node, HashMap::from([(addr(1), nid(1))]));
+    assert!(!snap.participation.contains_key(&addr(9)));
+    assert!(!snap.regions.contains_key(&addr(9)));
+}
+
+/// The by-address reads pin the snapshot's block, like the pages: a row read
+/// at another block can contradict the list.
+#[tokio::test]
+async fn every_snapshot_read_pins_one_block() {
+    let asserter = Asserter::new();
+    push_empty_page(&asserter);
+    push_registration(&asserter, &row(9, 9, "", Bytes::new()), 4);
+    let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+    bootstrap_registry(
+        &OperatorRegistry::new(Address::repeat_byte(0x11), provider),
+        &[addr(9)],
+        BlockId::number(0x2a),
+    )
+    .await
+    .unwrap();
+    let calls: Vec<String> = asserter
+        .take_requests()
+        .iter()
+        .map(|r| format!("{r:?}"))
+        .collect();
+    assert_eq!(calls.len(), 3);
+    for call in calls {
+        assert!(call.contains("0x2a"), "{call}");
+    }
+}
+
+/// A by-address read that fails fails the snapshot, so the caller keeps the
+/// projections it has and retries. Skipping the row would drop a seated origin
+/// behind a read that counts as a success.
+#[tokio::test]
+async fn a_failed_by_address_read_fails_the_snapshot() {
+    let asserter = Asserter::new();
+    push_empty_page(&asserter);
+    asserter.push_failure_msg("upstream down");
+    asserter.push_failure_msg("upstream down");
+    let provider = ProviderBuilder::new().connect_mocked_client(asserter);
+    let err = bootstrap_registry(
+        &OperatorRegistry::new(Address::repeat_byte(0x11), provider),
+        &[addr(9)],
+        BlockId::latest(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains(&format!("read the registration of {}", addr(9))),
+        "{err:#}"
+    );
+}
+
+/// An origin that also has a run is in the pages, so it costs no second read,
+/// and its run stands.
+#[tokio::test]
+async fn a_listed_origin_is_not_read_again() {
+    let (snap, _) = snapshot_with_by_address(&[addr(1), addr(1)], None).await;
+    assert_eq!(
+        snap.participation.get(&addr(1)),
+        Some(&Participation {
+            active: true,
+            since: 5,
+            bound_epoch: 3
+        })
+    );
+}
+
+/// The boot snapshot reads the node's own operator by address: one with no run
+/// must stay known, or the check that warns about it sees an unregistered one.
+#[tokio::test]
+async fn the_boot_snapshot_reads_the_own_operator_with_no_run() {
+    let asserter = Asserter::new();
+    asserter.push_success(&U64::from(1_000));
+    asserter.push_success(&Bytes::from_static(&[0x60]));
+    push_empty_page(&asserter);
+    push_registration(&asserter, &row(2, 2, "", Bytes::new()), 6);
+    let metrics = Arc::new(Metrics::new());
+    // It holds no seat, so only the own-operator read can bring it in.
+    let seats = Arc::new(SeatedOriginSet::new());
+
+    let handles = bootstrap(
+        ProviderBuilder::new().connect_mocked_client(asserter.clone()),
+        Address::repeat_byte(0x11),
+        Arc::clone(&seats),
+        Some(own(addr(2), seats)),
+        Arc::clone(&metrics),
+        &BootRetry::new(BOOT_CHAIN_RETRY_BUDGET, metrics),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert!(asserter.read_q().is_empty());
+    assert_eq!(
+        handles.participation.read().unwrap().get(&addr(2)),
+        Some(&Participation {
+            active: false,
+            since: 0,
+            bound_epoch: 6
+        })
+    );
+    assert!(!handles.participating_set.is_active(&nid(2)));
 }
 
 /// Two addresses claim one `NodeId` and only the second participates: the
@@ -655,6 +936,31 @@ async fn an_older_snapshot_never_replaces_a_newer_one() {
     assert!(handles.participating_set.is_active(&nid(1)));
     assert!(sync.install(8, None, snapshot_of(&[2])));
     assert!(handles.participating_set.is_active(&nid(2)));
+}
+
+/// A re-read that a later snapshot overtakes installs nothing and says so,
+/// which is what makes the refresh loop ask again.
+#[tokio::test]
+async fn an_overtaken_refresh_reports_that_it_installed_nothing() {
+    let (handles, sync) = assemble_stub(
+        StubReads::new(Ok(snapshot_of(&[1]))),
+        Arc::new(Metrics::new()),
+        snapshot_of(&[1]),
+    );
+    let closed = sync.reads.gate.acquire().await.unwrap();
+    let overtake = async {
+        while sync.reads.pinned().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert!(sync.install(500, None, snapshot_of(&[2])));
+        drop(closed);
+    };
+    let (installed, ()) = tokio::join!(sync.refresh(), overtake);
+    assert!(!installed);
+    assert!(handles.participating_set.is_active(&nid(2)));
+
+    assert!(sync.refresh().await, "nothing overtakes this one");
+    assert_eq!(sync.reads.pinned(), vec![7, 500]);
 }
 
 /// The spawned watch re-reads within seconds of a chain-time boundary.

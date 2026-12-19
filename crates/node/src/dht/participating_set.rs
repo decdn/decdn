@@ -54,7 +54,7 @@ pub trait ParticipatingSet: Send + Sync + std::fmt::Debug {
 /// In-memory [`ParticipatingSet`] over a fixed `NodeId` set: a test double.
 ///
 /// The runtime wires the chain-backed `ChainParticipatingSet` (reads
-/// `OperatorRegistry.getRegisteredNodes()` at startup, then again on each registry
+/// `OperatorRegistry.getParticipatingNodes()` at startup, then again on each registry
 /// refresh) — see `operator_registry::bootstrap`.
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]

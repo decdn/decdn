@@ -2,7 +2,8 @@
 //!
 //! A snapshot is re-read on a fixed interval. A [`RefreshTrigger`] lets the
 //! code that meets an unknown key (an origin the seat set does not hold) ask
-//! for an early re-read; the loop runs at most one re-read per `min_gap`, so a
+//! for an early re-read. A newly seated origin and a registry re-read that
+//! installed nothing ask the same way. The loop runs at most one re-read per `min_gap`, so a
 //! flood of unknown keys costs one snapshot per gap.
 
 use std::sync::Arc;

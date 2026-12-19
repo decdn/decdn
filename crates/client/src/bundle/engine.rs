@@ -790,7 +790,7 @@ pub(super) fn rate_hints_of(
 
 /// The run's [`Registry`]. The peer store's identity-fresh records serve as
 /// the list when enough of them qualify ([`cached_registry`]), and the run
-/// issues no `getRegisteredNodes`. Otherwise the registry is read once. A
+/// issues no `getParticipatingNodes`. Otherwise the registry is read once. A
 /// cached list that runs out of holders falls back to a live read through the
 /// in-run rediscovery ([`LaneSources`]).
 pub(super) async fn discover_candidates(

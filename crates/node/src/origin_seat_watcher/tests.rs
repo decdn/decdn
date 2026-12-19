@@ -113,6 +113,57 @@ async fn a_failed_reseed_keeps_the_set_and_counts() {
     }
 }
 
+/// A re-read that finds a newly seated operator asks the registry snapshot for
+/// an early re-read. One that finds only known operators, or drops one, does
+/// not.
+#[tokio::test(start_paused = true)]
+async fn a_newly_seated_operator_pulls_the_registry_forward() {
+    let seated = SeatedOriginSet::from_seats([(U256::from(1), Address::repeat_byte(1))]);
+    let metrics = Metrics::new();
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let shutdown = CancellationToken::new();
+    let count = Arc::clone(&pulled);
+    tokio::spawn(run_refresh_loop(
+        Duration::from_hours(1),
+        Duration::ZERO,
+        Some(seated.new_origin_trigger()),
+        shutdown.clone(),
+        move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(())
+        },
+    ));
+    let both = vec![
+        (U256::from(1), Address::repeat_byte(1)),
+        (U256::from(1), Address::repeat_byte(2)),
+    ];
+    for (seats, expected) in [
+        // The known operator in another namespace.
+        (vec![(U256::from(3), Address::repeat_byte(1))], 0),
+        (both.clone(), 1),
+        (both, 1),
+        (vec![(U256::from(1), Address::repeat_byte(2))], 1),
+        (Vec::new(), 1),
+    ] {
+        reseed(&Arc::new(Stub::new(seats)), &seated, &metrics).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(pulled.load(Ordering::SeqCst), expected);
+    }
+
+    // A registry read that began before a seat arrived asks again; one that
+    // covered every seated operator does not.
+    seated.seat(U256::from(1), Address::repeat_byte(3));
+    for (read, expected) in [
+        (vec![Address::repeat_byte(3), Address::repeat_byte(4)], 1),
+        (vec![Address::repeat_byte(4)], 2),
+    ] {
+        seated.request_if_seated_since(&read);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(pulled.load(Ordering::SeqCst), expected);
+    }
+    shutdown.cancel();
+}
+
 fn mocked() -> (Asserter, impl Provider + Clone + 'static) {
     let asserter = Asserter::new();
     let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());

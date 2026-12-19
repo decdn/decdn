@@ -2,8 +2,8 @@
 //!
 //! `build_chain_and_handlers` runs four fail-closed chain bootstraps in
 //! sequence (three when no `origin_assignment_address` is set): the
-//! `OperatorRegistry` snapshot, the `OriginAssignment` seat snapshot
-//! (`origin_seat_watcher::bootstrap`), the `PaymentPool` `usdc()` self-check
+//! `OriginAssignment` seat snapshot (`origin_seat_watcher::bootstrap`), the
+//! `OperatorRegistry` snapshot, the `PaymentPool` `usdc()` self-check
 //! and the `ContentBlacklist` deny-set enumeration with its enforcement pass.
 //! Each one must succeed before
 //! the node serves, and a boot is only as likely to succeed as the product of

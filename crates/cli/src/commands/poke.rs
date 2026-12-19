@@ -3,13 +3,14 @@
 //! A lapse is lazy: an operator whose deposit ran out stays in the network
 //! capacity sum, which quorum reads, until something settles it.
 //! `poke(address[])` settles the operators it names. The command reads the
-//! named operators, or with `--all` every registered operator, and sends
+//! named operators, or with `--all` every operator with a run, and sends
 //! `poke` for those whose run has lapsed but is not yet settled, in batches
 //! of `POKE_BATCH`. A re-run with nothing to settle submits nothing.
 
 use std::io;
 use std::path::Path;
 
+use alloy::eips::BlockId;
 use alloy::primitives::{Address, B256, U256};
 use alloy::providers::Provider;
 use anyhow::Context;
@@ -22,7 +23,7 @@ use crate::commands::chain_ctx;
 /// builds a transaction near the block gas limit.
 pub(crate) const POKE_BATCH: usize = 100;
 
-/// Page size of the `getRegisteredNodes` scan behind `--all`.
+/// Page size of the `getParticipatingNodes` scan behind `--all`.
 const SCAN_PAGE: u64 = 100;
 
 /// Entry point for `decdn node poke`.
@@ -112,7 +113,7 @@ impl RunState {
 pub(crate) struct Plan {
     /// The operator registry.
     pub(crate) registry: Address,
-    /// With `--all`, how many registered operators the scan read; `None`
+    /// With `--all`, how many operators with a run the scan read; `None`
     /// for named operators.
     pub(crate) scanned: Option<u64>,
     /// The operators to report and their run states. Named operators all
@@ -137,16 +138,22 @@ async fn run_state<P: Provider + Clone>(
     registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     op: Address,
     since: u64,
+    at: BlockId,
 ) -> anyhow::Result<RunState> {
     if since != 0 {
         return Ok(RunState::Participating);
     }
-    let floor = registry.floorMbps(op).call().await.with_context(|| {
-        format!(
-            "failed to read floorMbps({op:#x}) from {}",
-            registry.address()
-        )
-    })?;
+    let floor = registry
+        .floorMbps(op)
+        .block(at)
+        .call()
+        .await
+        .with_context(|| {
+            format!(
+                "failed to read floorMbps({op:#x}) from {}",
+                registry.address()
+            )
+        })?;
     Ok(RunState::classify(0, floor))
 }
 
@@ -167,7 +174,10 @@ pub(crate) async fn build_plan<P: Provider + Clone>(
                     registry.address()
                 )
             })?;
-        states.push((*op, run_state(registry, *op, since).await?));
+        states.push((
+            *op,
+            run_state(registry, *op, since, BlockId::latest()).await?,
+        ));
     }
     Ok(Plan {
         registry: *registry.address(),
@@ -176,34 +186,43 @@ pub(crate) async fn build_plan<P: Provider + Clone>(
     })
 }
 
-/// Read every registered operator through `getRegisteredNodes` and keep the
-/// lapsed ones. A lapse leaves the operator registered, so the registered
-/// set holds every lapsed run.
+/// Read every operator with a run through `getParticipatingNodes` and keep the
+/// lapsed ones. A lapsed run stays in that list until a settlement ends it, so
+/// the list holds every run `poke` can settle. Every page reads at one block,
+/// since a settlement that removes a row reorders the list.
 pub(crate) async fn scan_plan<P: Provider + Clone>(
     registry: &OperatorRegistry::OperatorRegistryInstance<P>,
 ) -> anyhow::Result<Plan> {
+    let at = BlockId::number(
+        registry
+            .provider()
+            .get_block_number()
+            .await
+            .context("failed to read the block number for the scan")?,
+    );
     let mut lapsed = Vec::new();
     let mut scanned: u64 = 0;
     loop {
         let resp = registry
-            .getRegisteredNodes(U256::from(scanned), U256::from(SCAN_PAGE))
+            .getParticipatingNodes(U256::from(scanned), U256::from(SCAN_PAGE))
+            .block(at)
             .call()
             .await
             .with_context(|| {
                 format!(
-                    "failed to read getRegisteredNodes(offset={scanned}) from {}",
+                    "failed to read getParticipatingNodes(offset={scanned}) from {}",
                     registry.address()
                 )
             })?;
         anyhow::ensure!(
             resp.page.len() == resp.since.len(),
-            "getRegisteredNodes(offset={scanned}) returned mismatched page/since lengths ({} vs {})",
+            "getParticipatingNodes(offset={scanned}) returned mismatched page/since lengths ({} vs {})",
             resp.page.len(),
             resp.since.len()
         );
         let page_len = resp.page.len() as u64;
         for (info, &since) in resp.page.iter().zip(resp.since.iter()) {
-            let state = run_state(registry, info.ethAddress, since).await?;
+            let state = run_state(registry, info.ethAddress, since, at).await?;
             if state == RunState::Lapsed {
                 lapsed.push((info.ethAddress, state));
             }

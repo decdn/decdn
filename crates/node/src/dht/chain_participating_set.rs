@@ -3,11 +3,11 @@
 //! This module owns the **projection** only: the cached `NodeId → active?` set
 //! and its accessors. The `OperatorRegistry` snapshot that keeps it current lives in
 //! [`crate::dht::operator_registry`], which builds this via
-//! `ChainParticipatingSet::from_parts` and shares one `getRegisteredNodes` read with
+//! `ChainParticipatingSet::from_parts` and shares one `getParticipatingNodes` read with
 //! the other registry projections.
 //!
 //! The cached set is the parallel `active[]` that
-//! `OperatorRegistry.getRegisteredNodes()` computes per entry — the full `isActive`
+//! `OperatorRegistry.getParticipatingNodes()` computes per entry — the full `isActive`
 //! predicate: registered, with a deposit that covers this epoch's burn. The
 //! registry re-reads it every five minutes and at each epoch boundary. A lookup
 //! is a plain set read: a `NodeId` is a free key, so a miss costs no chain read.
@@ -15,8 +15,8 @@
 //! # Spec mapping
 //!
 //! - ADR 022 §STORE Flow: the receiver checks `holder` is in the cached
-//!   participating set populated from `OperatorRegistry.getRegisteredNodes()`.
-//! - ADR 019 § Step 3.3: the registry snapshot pattern.
+//!   participating set populated from `OperatorRegistry.getParticipatingNodes()`.
+//! - ADR 019 § Step 3.2: the registry snapshot pattern.
 //!
 //! # Failure model
 //!

@@ -3,7 +3,7 @@
 //!
 //! An operator who ran `decdn node register` with the wrong `--region`, or whose
 //! node has physically relocated, needs to correct the on-chain `regionHint`
-//! every downstream reader (`getRegisteredNodes`, off-chain DHT locality
+//! every downstream reader (`getParticipatingNodes`, off-chain DHT locality
 //! ranking, the regional notice list the node follows) keys on. `register`
 //! cannot fix it (a second call reverts `NodeAlreadyRegistered`), and the only
 //! other route is a hand-encoded `cast send … updateRegion(string)`. This

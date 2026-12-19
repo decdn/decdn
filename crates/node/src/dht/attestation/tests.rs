@@ -125,13 +125,14 @@ impl SeatedOrigins for CountingSeats {
     }
 }
 
-/// An unregistered signer is refused before the seat lookup, so it cannot
-/// pull a seat re-read forward; a registered one reaches the lookup.
+/// The registry snapshot reads an origin with no run only once the seat set
+/// holds it, so a newly seated origin can be in neither. Its check must reach the seat lookup,
+/// whose miss asks for the early re-read that brings it in.
 #[test]
-fn an_unregistered_signer_never_reaches_the_seat_lookup() {
+fn a_signer_neither_seated_nor_registered_reaches_the_seat_lookup() {
     use std::sync::atomic::Ordering;
 
-    let stranger = PrivateKeySigner::random();
+    let newcomer = PrivateKeySigner::random();
     let seats = Arc::new(CountingSeats {
         seats: SeatedOriginSet::from_seats([(NAMESPACE, ORIGIN.address())]),
         lookups: std::sync::atomic::AtomicUsize::new(0),
@@ -141,11 +142,11 @@ fn an_unregistered_signer_never_reaches_the_seat_lookup() {
         registered([ORIGIN.address()]),
         domain(),
     );
-    assert!(!v.admits(NAMESPACE, &stranger.address()));
-    assert_eq!(seats.lookups.load(Ordering::SeqCst), 0);
+    assert!(!v.admits(NAMESPACE, &newcomer.address()));
+    assert_eq!(seats.lookups.load(Ordering::SeqCst), 1);
 
     assert!(v.admits(NAMESPACE, &ORIGIN.address()));
-    assert_eq!(seats.lookups.load(Ordering::SeqCst), 1);
+    assert_eq!(seats.lookups.load(Ordering::SeqCst), 2);
 }
 
 #[test]

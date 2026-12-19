@@ -30,7 +30,7 @@ The registry's first charged epoch is `startEpoch`, the epoch after its deployme
 Each operator has one TOKEN deposit in `OperatorRegistry`. The deposit pays the burn and nothing else. It earns nothing. It gives no vote and no traffic. Governance cannot move it. Only the burn takes from it, and only the operator withdraws it.
 
 - **`fund(operator, amount)`.** Any caller adds `amount` TOKEN from its own balance to `operator`'s deposit. The call settles the operator first ([§ The rate index and the lazy charge](#the-rate-index-and-the-lazy-charge)). An operator can top up from any wallet, so the node's keys stay on the node. A `fund` from the operator itself can join the operator. The operator joins from the next epoch when it is registered and has no run, and the new deposit covers one epoch at the current rate. A `fund` from another caller only adds to the deposit. It never starts a run. A run burns the deposit, and only the operator agrees to that burn. A `fund` for an address that migrated away reverts `AddressMigrated`. The call emits `Funded(operator, from, amount, newDeposit)`.
-- **`withdraw(amount, to)`.** The operator sends `amount` of its deposit to `to`. The call settles first. `type(uint256).max` withdraws the whole settled deposit. The current epoch is already paid, so a withdrawal never escapes a charge. A deposit left short of the next epoch lapses at that epoch. The call emits `Withdrawn(operator, to, amount, newDeposit)`.
+- **`withdraw(amount, to)`.** The operator sends `amount` of its deposit to `to`. The call settles first. `type(uint256).max` withdraws the whole settled deposit. The current epoch is already paid, so a withdrawal never escapes a charge. A started run whose deposit is left short of the next epoch lapses at that epoch. A run that has not started has paid nothing. A withdrawal that leaves such a run short of its first epoch ends the run at once. The registry then also emits `Left`, and the capacity leaves the total for that first epoch. Without this rule, one deposit could start a run for each of many addresses and burn nothing. Each withdrawal emits `Withdrawn(operator, to, amount, newDeposit)`.
 - **`rejoin()`.** A registered operator with no run starts a new run from the next epoch. The deposit must cover one epoch at the current rate, or the call reverts `InsufficientDeposit`. A participating operator gets `AlreadyParticipating`.
 - **Views.** `depositOf(op)` returns the settled deposit and the epoch it is settled through. `projectedDeposit(op)` returns the deposit after the charges due through the current epoch.
 
@@ -40,10 +40,11 @@ A pause never blocks `fund`, `withdraw`, `rejoin`, `deregisterNode` or a capacit
 
 An operator participates in epoch `e` when it is registered and its deposit paid the burn for `e`.
 
-Participation comes in runs. A run is a sequence of consecutive epochs. It starts in the epoch after a join and ends at a lapse or an exit.
+Participation comes in runs. A run is a sequence of consecutive epochs. It starts in the epoch after a join and ends at a lapse, an early end or an exit.
 
 - **Join.** Three calls join an operator: `registerNode` with a deposit that covers one epoch, a `fund` that a registered operator with no run sends to its own deposit when the new deposit covers one epoch, and `rejoin()`. Each join emits `Joined(operator, sinceEpoch, floorMbps)`.
 - **Lapse.** The run ends before the first epoch the deposit cannot pay ([§ Lapse](#lapse)).
+- **Early end.** A `withdraw` that leaves a run that has not started short of its first epoch ends the run in the same call. The operator joins again with `fund` or `rejoin()`.
 - **Exit.** `deregisterNode` ends the run. It emits `Left(operator, epoch)`.
 - **`migrate`.** The run moves to the new address ([§ Migrate](#migrate)).
 
@@ -93,7 +94,7 @@ The current epoch is always paid at the values it began with. Every change to th
 
 ### The capacity total
 
-`OperatorRegistry` keeps the network sum of `d` as an aggregate, keyed by the epoch each value takes effect. A join, a `rejoin`, a declaration, a leave and a lapse each write the aggregate at `epoch + 1`. A `migrate` moves the run and leaves the aggregate unchanged. Keys only grow, so a read for a past epoch never changes. `DecdnGovernor` reads the sum for quorum, proposal threshold and the share cap ([ADR 036 § The network capacity total](036-capacity-voting-weight.md#the-network-capacity-total)).
+`OperatorRegistry` keeps the network sum of `d` as an aggregate, keyed by the epoch each value takes effect. A join, a `rejoin`, a declaration, an early end, a leave and a lapse each write the aggregate at `epoch + 1`. A `migrate` moves the run and leaves the aggregate unchanged. Keys only grow, so a read for a past epoch never changes. `DecdnGovernor` reads the sum for quorum, proposal threshold and the share cap ([ADR 036 § The network capacity total](036-capacity-voting-weight.md#the-network-capacity-total)).
 
 A lapse counts only after someone settles the operator. `poke(operator)` is permissionless. It settles the operator's charges through the current epoch. `poke(operators[])` does the same for a batch with one burn for the whole call. A lapse that the settlement finds ends the run, and the aggregate drops from the next epoch. An operator with no run settles nothing. Any other call that settles the operator has the same effect. A lapsed operator that nobody has settled stays in the sum. The sum is therefore at least the sum of the participating operators' capacity, which only raises the quorum. `poke` is never paused. Nodes have no incentive to settle a lapsed peer, and no node-side keeper does it. The foundation, or anyone, pokes lapsed operators in a batch.
 
@@ -120,7 +121,7 @@ Every operator pays for at least a floor capacity.
 - **A raise reaches only new runs.** No participating operator's `d`, burn or deposit coverage changes when governance raises `minDeclaredMbps`.
 - **A cut reaches an operator at its next `declareMbps`.** During a run, `declareMbps` sets `floor(op) = min(floor(op), minDeclaredMbps)`. A repeat of the same declaration is enough. The new `d` applies from the next epoch.
 - **This keeps `d` constant between the operator's own transactions.**
-- **End of the floor.** A lapse or a deregistration clears the floor. `migrate` carries it.
+- **End of the floor.** A lapse, an early end or a deregistration clears the floor. `migrate` carries it.
 - **Views.** `floorMbps(op)` returns the floor of the current run, or 0 without a run. `effectiveMbps(op)` returns `max(declaredMbps, floor)` during a run, and `max(declaredMbps, minDeclaredMbps)` without one, which is what a join would take. `declaredMbps(op)` returns the declared capacity.
 - **Ceiling.** `declareMbps` reverts `DeclaredMbpsTooHigh` above `MAX_DECLARED_MBPS` = 1,000,000 Mbps (1 Tbps).
 
@@ -147,6 +148,7 @@ An origin registers and claims its NodeId with `registerNode`, like any operator
 
 - A vetted publisher seats the origin in `OriginAssignment` for its own namespaces. `addOrigin` and `pruneInactiveOrigin` check `isRegistered` ([ADR 011 § Contract: OriginAssignment](011-content-takedown.md#contract-originassignment)).
 - An origin signs origin attestations for the namespaces that seat it, appears in their origin directory and serves their content. Nodes pay it like any node ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)).
+- `getParticipatingNodes` does not list an origin, because registration is free. Nodes read the row of each seated origin by its address ([ADR 019 § Chain state reads](019-node-onboarding.md#chain-state-reads)).
 - An origin holds no routing-table slot, is not a STORE holder and holds no vote weight.
 - An origin that does not participate sends no DHT upkeep traffic: no self-lookup, no `Store` and no bucket refresh. It still looks up content on a cache miss. It starts the upkeep traffic when it participates, and stops it when it leaves the set ([ADR 022 § Bootstrap](022-content-discovery.md#bootstrap)).
 - One node can have both roles. An origin that funds its own deposit participates like any operator and keeps its seats. A `fund` from another caller never makes an origin participate.

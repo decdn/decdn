@@ -1374,6 +1374,22 @@ impl ChainFixture {
         )
     }
 
+    /// The operators `OperatorRegistry.getParticipatingNodes` lists, up to 100:
+    /// the rows every node and client pages.
+    pub async fn listed_operators(&self) -> anyhow::Result<Vec<Address>> {
+        Ok(
+            OperatorRegistry::new(self.addrs.operator_registry, &self.admin)
+                .getParticipatingNodes(U256::ZERO, U256::from(100))
+                .call()
+                .await
+                .context("read getParticipatingNodes")?
+                .page
+                .into_iter()
+                .map(|node| node.ethAddress)
+                .collect(),
+        )
+    }
+
     /// TOKEN balance of `who` (base units).
     pub async fn token_balance(&self, who: Address) -> anyhow::Result<U256> {
         Erc20::new(self.addrs.token, &self.admin)

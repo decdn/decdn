@@ -20,9 +20,10 @@
 //!   carries `type(uint256).max`, which the contract reads as "all of it".
 //!
 //! - `rejoin` starts a new run from the next epoch for a registered operator
-//!   with no run: one whose run lapsed, or one whose deposit came from
-//!   another wallet. It checks first that the signer is registered, holds no
-//!   run, and holds a deposit that covers one epoch at the current rate.
+//!   with no run: one whose run lapsed, one whose withdrawal ended a run
+//!   before it started, or one whose deposit came from another wallet. It
+//!   checks first that the signer is registered, holds no run, and holds a
+//!   deposit that covers one epoch at the current rate.
 //!
 //! Each command prints the same `key=value` / `--json` report on success, on
 //! failure and under `--dry-run`, so the hashes of any transaction that may
@@ -176,7 +177,7 @@ pub(crate) struct DepositState {
     /// The deposit after the charges due through the current epoch.
     pub(crate) deposit: U256,
     /// The first epoch of the operator's live run (`participatingSince`), or
-    /// 0 with no live run (never joined, or lapsed).
+    /// 0 with no live run (never joined, lapsed, or left).
     pub(crate) since: u64,
     /// The operator holds a registration, so a deposit that covers one epoch
     /// joins it.
@@ -669,8 +670,11 @@ async fn run_withdraw(
 
     let state = read_state(&registry, operator).await?;
     let plan = WithdrawPlan::new(operator, registry_addr, to, state.deposit, requested)?;
-    if let Some(note) = lapse_note(&plan, state.since != 0, state.epoch_burn()) {
-        eprintln!("{note}");
+    if leaves_run_short(&plan, state.since, state.epoch_burn()) {
+        // The answer only words the note, so a failed read never stops the
+        // withdrawal.
+        let started = registry.isActive(operator).call().await.ok();
+        eprintln!("{}", short_deposit_note(&plan, started, state.epoch_burn()));
     }
 
     let json = args.chain.common.json;
@@ -701,19 +705,39 @@ async fn run_withdraw(
     Ok(())
 }
 
-/// A note for an operator with a live run (participating now, or joining
-/// from the next epoch) whose withdrawal leaves less than `epoch_burn`, one
-/// epoch's burn at the live rate: the run lapses at the next epoch.
-pub(crate) fn lapse_note(plan: &WithdrawPlan, in_run: bool, epoch_burn: U256) -> Option<String> {
-    (in_run && plan.deposit_after() < epoch_burn).then(|| {
-        format!(
-            "note: the deposit left ({} base units) is short of one epoch's burn ({epoch_burn} \
-             base units), so the run lapses at the next epoch. A `decdn node deposit fund` \
-             from this key before then keeps the run; after the lapse, it or `decdn node \
-             deposit rejoin` starts a new one.",
-            plan.deposit_after()
-        )
-    })
+/// Whether the withdrawal leaves an operator with a live run (`since` is its
+/// `participatingSince`) less than `epoch_burn`, one epoch's burn at the live
+/// rate.
+pub(crate) fn leaves_run_short(plan: &WithdrawPlan, since: u64, epoch_burn: U256) -> bool {
+    since != 0 && plan.deposit_after() < epoch_burn
+}
+
+/// The note for a withdrawal that [`leaves_run_short`]. `started` is the
+/// operator's `isActive`, or `None` when it could not be read. A started run
+/// lapses at the next epoch; the withdrawal itself ends a run that has not
+/// started.
+pub(crate) fn short_deposit_note(
+    plan: &WithdrawPlan,
+    started: Option<bool>,
+    epoch_burn: U256,
+) -> String {
+    let outcome = match started {
+        Some(true) => {
+            "so the run lapses at the next epoch. A `decdn node deposit fund` from this key that \
+             covers the epoch before then keeps the run."
+        }
+        Some(false) => "so the withdrawal ends the run that was due to start at the next epoch.",
+        None => {
+            "so the withdrawal ends a run that has not started, and a started run lapses at the \
+             next epoch. Whether the run has started could not be read."
+        }
+    };
+    format!(
+        "note: the deposit left ({} base units) is short of one epoch's burn ({epoch_burn} base \
+         units), {outcome} Once the run has ended and the deposit covers an epoch again, a \
+         `decdn node deposit fund` from this key or `decdn node deposit rejoin` starts a new one.",
+        plan.deposit_after()
+    )
 }
 
 /// Guidance attached to a failed `withdraw`.

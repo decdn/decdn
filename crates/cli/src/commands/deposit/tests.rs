@@ -292,9 +292,9 @@ fn withdraw_report_lists_every_key() {
 }
 
 /// A live run includes one that joins from the next epoch: a withdrawal
-/// right after onboarding can lapse it before it starts.
+/// right after onboarding ends it before it starts.
 #[test]
-fn lapse_note_only_for_a_live_run_left_short_of_one_epoch() {
+fn short_deposit_note_only_for_a_live_run_left_short_of_one_epoch() {
     let p = WithdrawPlan::new(
         addr(1),
         addr(2),
@@ -304,10 +304,21 @@ fn lapse_note_only_for_a_live_run_left_short_of_one_epoch() {
     )
     .unwrap();
     // One epoch burns 100; 50 is left.
-    let note = lapse_note(&p, true, U256::from(100u64)).unwrap();
-    assert!(note.contains("lapses at the next epoch"), "{note}");
-    assert!(lapse_note(&p, false, U256::from(100u64)).is_none());
-    assert!(lapse_note(&p, true, U256::from(10u64)).is_none());
+    let burn = U256::from(100u64);
+    assert!(leaves_run_short(&p, 8, burn));
+    assert!(!leaves_run_short(&p, 0, burn), "no live run");
+    assert!(
+        !leaves_run_short(&p, 8, U256::from(50u64)),
+        "the rest covers the epoch exactly"
+    );
+
+    let note = short_deposit_note(&p, Some(true), burn);
+    assert!(note.contains("the run lapses at the next epoch"), "{note}");
+    let note = short_deposit_note(&p, Some(false), burn);
+    assert!(note.contains("the withdrawal ends the run"), "{note}");
+    assert!(!note.contains("lapses"), "{note}");
+    let note = short_deposit_note(&p, None, burn);
+    assert!(note.contains("could not be read"), "{note}");
 }
 
 #[test]

@@ -116,7 +116,9 @@ The node snapshots its followed regional lists as [ADR 011 § Enumerating the de
 
 #### Step 3.2 — Build initial node view from on-chain registry
 
-Query `OperatorRegistry.getRegisteredNodes(offset=0, limit=100)` to bootstrap the local node view. For PoC (tens of nodes) a single call suffices; for larger networks, paginate until all registered nodes are fetched. Each page carries `active[i] = isActive(operator)`, the operator's participation in the current epoch, plus `since[i] = participatingSince(operator)` and `boundEpoch[i] = nodeIdBoundEpoch(operator)` for the node's own admission policy.
+Query `OperatorRegistry.getParticipatingNodes(offset=0, limit=100)` to bootstrap the local node view. For PoC (tens of nodes) a single call suffices; for larger networks, paginate until the list ends. The list holds only operators with a run. Each page carries `active[i] = isActive(operator)`, the operator's participation in the current epoch, plus `since[i] = participatingSince(operator)` and `boundEpoch[i] = nodeIdBoundEpoch(operator)` for the node's own admission policy.
+
+An origin has no run, so the list does not hold it. At the same block, the node reads `getNodeByAddress` and `nodeIdBoundEpoch` for each seated origin and for its own operator, when the list does not hold them. Thus the origin-seat snapshot comes before the registry snapshot.
 
 This registry snapshot is the initial node view. The node projects participation per epoch from it: the participating set changes only at an epoch boundary, and the node reads it again at each boundary ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates)). The node keeps the view fresh by reading the snapshot again ([§ Chain state reads](#chain-state-reads)).
 
@@ -126,8 +128,8 @@ If the read fails, the node retries it as [Boot-time chain reads](#boot-time-cha
 
 Four boot reads must succeed before the node serves. When `blockchain.origin_assignment_address` is not set, there are three. The reads are:
 
-1. The registry snapshot (Step 3.2).
-2. The origin-seat snapshot of `OriginAssignment`, only when `blockchain.origin_assignment_address` is set.
+1. The origin-seat snapshot of `OriginAssignment`, only when `blockchain.origin_assignment_address` is set.
+2. The registry snapshot (Step 3.2).
 3. The `PaymentPool.usdc()` self-check.
 4. The notice-list snapshot with its enforcement pass (Step 3.1).
 
@@ -148,13 +150,14 @@ The node reads all chain state by `eth_call`. It reads no event log. After boot,
 
 | State | Interval | Read | Block |
 |-------|----------|------|-------|
-| Registry: participating set, `NodeId → operator` bindings, regions, multiaddrs | 5 minutes, and at each epoch boundary | `getRegisteredNodes`, paged | Snapshot block |
+| Registry: participating set, `NodeId → operator` bindings, regions, multiaddrs | 5 minutes, and at each epoch boundary | `getParticipatingNodes`, paged, then `getNodeByAddress` and `nodeIdBoundEpoch` for each seated origin and for the own operator, when they have no run | Snapshot block |
 | Seated origins | 10 minutes | The full seat set | Snapshot block |
 | `ContentBlacklist` tag set | `content_blacklist_poll_interval_sec`, at most 5 minutes | `mutationCount`, own `regionHint`, then `getMutations` for new records | `safe` |
 | Payment pools with a live lane | 30 seconds | `getPool` and `getAuthorizations` | Head |
 
 - A seat lookup that misses triggers a seat read before the interval ends. The trigger runs at most once a minute.
-- A failed refresh keeps the state that the node already holds. The next interval tries again.
+- A seat read that finds a newly seated operator triggers a registry read before the interval ends. The trigger runs at most once a minute.
+- A failed refresh keeps the state that the node already holds. A failed registry read tries again after one minute, so a newly seated origin does not lose its early read. A failed registry read at an epoch boundary tries again after 10 seconds. Each other read tries again at its next interval.
 - A payment pool that the node sees for the first time at admission costs one `getPool` read. A read stays valid for 30 seconds. A pool with no live lane is not read again until a request names it.
 - The node learns its own redemptions from the receipts of its own `redeemMany` transactions. It reads `getWatermarks` before each redemption. It reads `getPool` before each redemption to learn whether the pool is closing. It records each sent transaction hash and reads the receipt again after a restart ([ADR 003 § Off-chain voucher state persistence](003-payments.md#off-chain-voucher-state-persistence)).
 
