@@ -407,6 +407,47 @@ contract OriginAssignmentTest is Test {
         assertFalse(oa.isAuthorizedOrigin(NS, opD));
     }
 
+    /// The removal unseats the first seated address on the chain, not the
+    /// chain end.
+    function test_removeOrigin_unseatsFirstSeatedAddressMidChain() public {
+        address opD = address(0xD);
+        address opE = address(0xE);
+        opReg.setRegistered(opD, true);
+        _seatAndMigrate(opD);
+        opReg.setRegistered(opD, false);
+        opReg.setMigratedTo(opD, opE);
+        opReg.setRegistered(opE, true);
+
+        vm.expectEmit(true, true, true, true);
+        emit OriginAssignment.OriginRemoved(NS, opD, admin);
+        vm.prank(admin);
+        oa.removeOrigin(NS, opA);
+
+        assertFalse(oa.isAuthorizedOrigin(NS, opD));
+        assertFalse(oa.isAuthorizedOrigin(NS, opE));
+        assertEq(oa.getOrigins(NS).length, 0);
+        assertEq(oa.assignedNamespaceCount(), 0);
+    }
+
+    /// A seated operator with a pending migration loses its own seat, and the
+    /// call reads no chain.
+    function test_removeOrigin_unseatsNamedOperatorBeforeWalking() public {
+        address opD = address(0xD);
+        _vet(publisher);
+        _seat(opA);
+        opReg.setMigratedTo(opA, opD);
+        opReg.setRegistered(opD, true);
+
+        vm.expectCall(address(opReg), abi.encodeCall(opReg.migratedTo, (opA)), 0);
+        vm.expectEmit(true, true, true, true);
+        emit OriginAssignment.OriginRemoved(NS, opA, admin);
+        vm.prank(admin);
+        oa.removeOrigin(NS, opA);
+
+        assertFalse(oa.isAuthorizedOrigin(NS, opA));
+        assertEq(oa.assignedNamespaceCount(), 0);
+    }
+
     /// A chain that reaches no seated address reverts and names the address
     /// the caller gave.
     function test_removeOrigin_revertsWhenChainHoldsNoSeat() public {
