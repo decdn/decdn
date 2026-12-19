@@ -62,6 +62,9 @@ contract RegistryCapacityHandler is Test {
     /// Set when a third-party fund started a run on an address that held
     /// none.
     bool public ghostThirdPartyStartedRun;
+    /// Set when a withdrawal or a raise left a run whose deposit does not
+    /// cover its next epoch at the rate of that call.
+    bool public ghostUncoveredRun;
 
     /// The epoch of the handler's last `k` step call, and `k` at that
     /// epoch's first call. A reverted step leaves `k` unchanged, so this is
@@ -160,8 +163,8 @@ contract RegistryCapacityHandler is Test {
     }
 
     /// @notice A withdrawal from the settled deposit, which may leave it
-    ///         short of the next epoch, so the run lapses. With an empty
-    ///         deposit it asks for one unit, which reverts.
+    ///         short of the next epoch, so the run ends in the same call. With
+    ///         an empty deposit it asks for one unit, which reverts.
     function withdraw(uint256 seed, uint256 amount) external observed {
         (uint256 i, address op) = _head(seed);
         uint256 dep = registry.projectedDeposit(op);
@@ -175,13 +178,34 @@ contract RegistryCapacityHandler is Test {
         ghostOut[i] += amount;
         vm.prank(op);
         registry.withdraw(amount, address(this));
+        _checkCovered(op);
     }
 
+    /// @notice A declaration. During a run, a raise that the settled deposit
+    ///         does not cover for one epoch at the live rate reverts.
     function declare(uint256 seed, uint256 mbps) external observed {
         (, address op) = _head(seed);
         mbps = bound(mbps, 0, 1000);
+        bool raise;
+        if (registry.participatingSince(op) != 0) {
+            uint256 floor = registry.floorMbps(op);
+            uint256 newFloor = Math.min(floor, registry.minDeclaredMbps());
+            uint256 oldD = Math.max(registry.declaredMbps(op), floor);
+            uint256 newD = Math.max(mbps, newFloor);
+            uint256 dep = registry.projectedDeposit(op);
+            raise = newD > oldD;
+            if (raise && dep < newD * _rate()) {
+                raise = false;
+                vm.expectRevert(
+                    abi.encodeWithSelector(OperatorRegistry.InsufficientDeposit.selector, newD * _rate(), dep)
+                );
+            }
+        }
         vm.prank(op);
         registry.declareMbps(mbps);
+        // Only a raise that lands needs cover: a run that charges left short
+        // lapses at the next settlement.
+        if (raise) _checkCovered(op);
     }
 
     /// @notice Start a new run. It succeeds for a registered operator with
@@ -337,7 +361,21 @@ contract RegistryCapacityHandler is Test {
     function _joinCost(address op) internal view returns (uint256) {
         uint256 mbps = registry.declaredMbps(op);
         uint256 floor = registry.minDeclaredMbps();
-        return (mbps > floor ? mbps : floor) * (registry.k() * token.totalSupply() / 1e18);
+        return (mbps > floor ? mbps : floor) * _rate();
+    }
+
+    /// @dev One epoch's burn per Mbps at the live `k` and supply.
+    function _rate() internal view returns (uint256) {
+        return registry.k() * token.totalSupply() / 1e18;
+    }
+
+    /// @dev After a withdrawal or a raise, a run that `op` still holds
+    ///      has a deposit that covers its next epoch at the live rate. The
+    ///      check runs right after the call, so a later `k` step or charge
+    ///      cannot make it fail: those lapses wait for a settlement.
+    function _checkCovered(address op) internal {
+        if (registry.floorMbps(op) == 0) return;
+        if (registry.projectedDeposit(op) < registry.effectiveMbps(op) * _rate()) ghostUncoveredRun = true;
     }
 
     // -----------------------------------------------------------------
@@ -386,6 +424,8 @@ contract RegistryCapacityHandler is Test {
 ///         one epoch's burn buys at most one epoch's weight, however often an
 ///         operator moves by `migrate`; every lineage burned exactly the
 ///         cost of the weight it was seen to hold; a third-party fund never starts a run;
+///         a withdrawal or a raise never leaves a run its deposit does not
+///         cover for the next epoch;
 ///         an unregistered address holds no run; and the governor gives each
 ///         operator exactly its capped, tenure-ramped weight from the last
 ///         elapsed epoch.
@@ -451,6 +491,7 @@ contract OperatorRegistryCapacityInvariantTest is Test {
     ///      fails it.
     function _assertGhosts() internal view {
         assertFalse(handler.ghostThirdPartyStartedRun(), "a third-party fund started a run");
+        assertFalse(handler.ghostUncoveredRun(), "a withdrawal or a raise left a run its deposit does not cover");
     }
 
     /// @notice Every capacity-sum write lands at the next epoch, so the sum

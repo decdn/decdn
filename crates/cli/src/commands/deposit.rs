@@ -703,14 +703,15 @@ async fn run_withdraw(
 
 /// A note for an operator with a live run (participating now, or joining
 /// from the next epoch) whose withdrawal leaves less than `epoch_burn`, one
-/// epoch's burn at the live rate: the run lapses at the next epoch.
+/// epoch's burn at the live rate: the withdrawal ends the run in the same
+/// call, and its capacity leaves the network total from the next epoch.
 pub(crate) fn lapse_note(plan: &WithdrawPlan, in_run: bool, epoch_burn: U256) -> Option<String> {
     (in_run && plan.deposit_after() < epoch_burn).then(|| {
         format!(
             "note: the deposit left ({} base units) is short of one epoch's burn ({epoch_burn} \
-             base units), so the run lapses at the next epoch. A `decdn node deposit fund` \
-             from this key before then keeps the run; after the lapse, it or `decdn node \
-             deposit rejoin` starts a new one.",
+             base units), so this withdrawal ends the run now. A `decdn node deposit fund` \
+             from this key, or `decdn node deposit rejoin` once the deposit covers one epoch, \
+             starts a new run from the next epoch.",
             plan.deposit_after()
         )
     })

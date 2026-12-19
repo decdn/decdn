@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import { Test } from "forge-std/Test.sol";
+import { Test, Vm } from "forge-std/Test.sol";
 
 import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.sol";
 import { Pausable } from "@openzeppelin/contracts/utils/Pausable.sol";
@@ -896,18 +896,104 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         vm.stopPrank();
     }
 
-    function test_withdraw_leavingShortLapsesAtNextEpoch() public {
+    function test_withdraw_leavingShortEndsTheRunNow() public {
         address op = _onboard("op", 0, 1000e18);
+        _warpEpochs(1);
+        assertTrue(registry.isActive(op));
+
+        // The settle charges e0+1, so 900 remains; 50 is short of e0+2.
+        vm.expectEmit(true, false, false, true, address(registry));
+        emit OperatorRegistry.Lapsed(op, e0 + 2);
         vm.prank(op);
-        registry.withdraw(950e18, op);
-        assertEq(registry.participatingSince(op), e0 + 1, "the run stands until it is charged");
-        assertFalse(registry.isParticipating(op, e0 + 1));
+        registry.withdraw(850e18, op);
+
+        assertEq(registry.participatingSince(op), 0);
+        assertEq(registry.floorMbps(op), 0);
+        assertFalse(registry.isActive(op), "the weight ends at once");
+        assertEq(registry.totalDeclaredMbpsAtEpoch(e0 + 1), 100, "the paid epoch keeps its total");
+        assertEq(registry.totalDeclaredMbpsAtEpoch(e0 + 2), 0);
+        assertEq(_deposit(op), 50e18);
 
         _warpEpochs(1);
-        vm.expectEmit(true, false, false, true, address(registry));
-        emit OperatorRegistry.Lapsed(op, e0 + 1);
+        uint256 supply = token.totalSupply();
         _poke(op);
+        assertEq(token.totalSupply(), supply, "a later settlement charges nothing");
+        assertEq(registry.totalDeclaredMbpsAtEpoch(e0 + 2), 0);
+        assertEq(registry.totalDeclaredMbpsAtEpoch(e0 + 3), 0, "the total moves no further");
         assertEq(_deposit(op), 50e18);
+    }
+
+    function test_withdraw_leavingOneEpochKeepsTheRun() public {
+        address op = _onboard("op", 0, 1000e18);
+        vm.recordLogs();
+        vm.prank(op);
+        registry.withdraw(900e18, op);
+        assertEq(registry.participatingSince(op), e0 + 1);
+        assertEq(registry.totalDeclaredMbpsAtEpoch(e0 + 1), 100);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i = 0; i < logs.length; i++) {
+            assertTrue(logs[i].topics[0] != OperatorRegistry.Lapsed.selector, "a covered run does not lapse");
+        }
+    }
+
+    /// @dev Settle `x` one epoch on and return the network total for the
+    ///      epoch it settled into.
+    function _totalAfterSettle(address x) internal returns (uint256 total) {
+        uint64 e = _ep();
+        _warpEpochs(1);
+        address[] memory ops = new address[](1);
+        ops[0] = x;
+        registry.poke(ops);
+        total = registry.totalDeclaredMbpsAtEpoch(e + 1);
+    }
+
+    function test_total_excludesAnUncoveredRaise() public {
+        address x = _onboard("x", 0, 100e18);
+        uint256 required = 1_000_000 * _liveRate();
+        vm.prank(x);
+        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.InsufficientDeposit.selector, required, 100e18));
+        registry.declareMbps(1_000_000);
+        assertEq(_totalAfterSettle(x), 100, "the total counts only the paid floor");
+        assertEq(registry.participatingSince(x), e0 + 1, "the floor run is paid");
+    }
+
+    function test_total_excludesAJoinWithdrawnInTheSameEpoch() public {
+        address x = _onboard("x", 1_000_000, 1_000_000e18);
+        assertEq(registry.totalDeclaredMbpsAtEpoch(e0 + 1), 1_000_000);
+        uint256 supply = token.totalSupply();
+        vm.expectEmit(true, false, false, true, address(registry));
+        emit OperatorRegistry.Lapsed(x, e0 + 1);
+        vm.prank(x);
+        registry.withdraw(type(uint256).max, x);
+        assertEq(registry.totalDeclaredMbpsAtEpoch(e0 + 1), 0);
+        assertEq(_totalAfterSettle(x), 0, "the total counts no unpaid capacity");
+        assertEq(registry.participatingSince(x), 0);
+        assertEq(token.totalSupply(), supply, "nothing burned");
+    }
+
+    /// @notice The loop `declareMbps(0)`, `rejoin()`, raise, once per epoch,
+    ///         cannot hold capacity it does not pay for: each raise reverts,
+    ///         so the total keeps only the floor the deposit pays.
+    function test_total_uncoveredRaiseLoopKeepsOnlyTheFloor() public {
+        _onboard("v1", 1000, 100_000e18);
+        _onboard("v2", 1000, 100_000e18);
+        address x = _onboard("x", 0, 1000e18);
+        for (uint256 i = 0; i < 4; i++) {
+            _declare(x, 0);
+            vm.prank(x);
+            vm.expectRevert(OperatorRegistry.AlreadyParticipating.selector);
+            registry.rejoin();
+            vm.prank(x);
+            vm.expectPartialRevert(OperatorRegistry.InsufficientDeposit.selector);
+            registry.declareMbps(1_000_000);
+            assertEq(registry.totalDeclaredMbpsAtEpoch(_ep() + 1), 2100);
+            uint256 supply = token.totalSupply();
+            _warpEpochs(1);
+            _poke(x);
+            assertTrue(registry.isActive(x));
+            assertEq(registry.totalDeclaredMbpsAtEpoch(_ep()), 2100);
+            assertGt(supply - token.totalSupply(), 0, "x pays for its floor");
+        }
     }
 
     // -----------------------------------------------------------------
@@ -1108,11 +1194,41 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         assertEq(_deposit(op), 100_000e18 - 700e18);
     }
 
-    function test_declareMbps_raiseBeyondDepositLapsesNextEpoch() public {
+    function test_declareMbps_raiseBeyondDepositReverts() public {
         address op = _onboard("op", 0, 1000e18);
-        _declare(op, 5000);
-        assertTrue(registry.participatingSince(op) == e0 + 1);
-        assertFalse(registry.isParticipating(op, e0 + 1), "5000 TOKEN an epoch is beyond the deposit");
+        uint256 required = 5000 * _liveRate();
+        vm.prank(op);
+        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.InsufficientDeposit.selector, required, 1000e18));
+        registry.declareMbps(5000);
+        assertEq(registry.declaredMbps(op), 0);
+        assertEq(registry.declaredMbpsAtEpoch(op, e0 + 1), 100);
+        assertEq(registry.totalDeclaredMbpsAtEpoch(e0 + 1), 100);
+
+        // A started run checks the deposit left after the current epoch.
+        _warpEpochs(1);
+        required = 1000 * _liveRate();
+        vm.prank(op);
+        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.InsufficientDeposit.selector, required, 900e18));
+        registry.declareMbps(1000);
+    }
+
+    function test_declareMbps_coveredRaiseAndCutStillWork() public {
+        address op = _onboard("op", 0, 1000e18);
+        _declare(op, 1000);
+        assertEq(registry.totalDeclaredMbpsAtEpoch(e0 + 1), 1000, "a deposit of exactly one epoch covers");
+        _declare(op, 0);
+        assertEq(registry.totalDeclaredMbpsAtEpoch(e0 + 1), 100);
+
+        // A cut needs no cover: charges left this run short of its next epoch.
+        address short = _onboard("short", 500, 600e18);
+        _warpEpochs(1);
+        _declare(short, 200);
+        assertEq(registry.declaredMbpsAtEpoch(short, e0 + 2), 200);
+
+        // Without a run a raise records the declaration; a join checks it.
+        address idle = _newOp("idle");
+        _declare(idle, 5000);
+        assertEq(registry.declaredMbps(idle), 5000);
     }
 
     // -----------------------------------------------------------------

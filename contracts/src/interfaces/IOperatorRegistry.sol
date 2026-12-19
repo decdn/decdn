@@ -48,7 +48,9 @@ interface IOperatorRegistry {
     ///         in Mbps. It counts every operator whose stored account holds a
     ///         run, so a lapsed operator stays in the sum until someone calls
     ///         `poke` for it. The sum is therefore at least the sum of
-    ///         `declaredMbpsAtEpoch` over the participating operators. A read
-    ///         for a past epoch never changes.
+    ///         `declaredMbpsAtEpoch` over the participating operators. A join,
+    ///         a raise or a withdrawal never leaves capacity in the sum that
+    ///         the deposit does not cover for the next epoch at the rate of
+    ///         that call. A read for a past epoch never changes.
     function totalDeclaredMbpsAtEpoch(uint64 epoch) external view returns (uint256);
 }
