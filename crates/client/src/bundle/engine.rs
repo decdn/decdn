@@ -2022,8 +2022,8 @@ impl<P: Provider + Clone> PullCtx<P> {
     }
 
     /// Every warning for a wallet seen to hold too little USDC to top a pool
-    /// up, once each, in the order the passes saw them
-    /// ([`RunFunding::shortfalls`]): those a pass carried past a pool
+    /// up, once each: the current pass's first, then each parked pass's
+    /// ([`RunFunding::shortfalls`]). Those a pass carried past a pool
     /// replacement or cleared to ask again count too.
     pub(super) fn funding_shortfalls(&self) -> Vec<String> {
         let mut all: Vec<String> = Vec::new();

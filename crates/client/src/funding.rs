@@ -329,8 +329,9 @@ impl RunFunding {
         Err(anyhow::Error::new(RefusedAfterUntracked(held.join("; "))))
     }
 
-    /// The warning for a wallet seen to hold too little USDC for a top-up in
-    /// this run, if one was.
+    /// The shortfall warning that refuses the run's next top-up, if the run
+    /// holds one. [`Self::clear_shortfall`] drops it; [`Self::shortfalls`]
+    /// lists every warning the run has seen.
     pub fn shortfall(&self) -> Option<String> {
         self.shortfall
             .lock()

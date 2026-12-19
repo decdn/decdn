@@ -263,7 +263,7 @@ fn an_unreadable_lane_salt_fails_the_payer_as_a_local_fault() {
     );
 }
 
-/// A cleared shortfall no longer refuses the next top-up, but the run still
+/// A cleared shortfall does not refuse the next top-up, but the run still
 /// reports it.
 #[test]
 fn a_cleared_shortfall_stays_reported() {

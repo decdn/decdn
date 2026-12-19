@@ -616,7 +616,7 @@ pub(crate) const END_WAIT: Duration = Duration::from_secs(10);
 
 /// The warnings the end of a download tells: those of its bundle `report`,
 /// which hold the funding shortfall, or else the puller's `shortfall`, one
-/// line for each pool.
+/// line for each distinct warning.
 pub(crate) fn end_warnings(report: Option<Vec<String>>, shortfall: Option<&str>) -> Vec<String> {
     report.unwrap_or_else(|| {
         let lines = shortfall.into_iter().flat_map(str::lines);
