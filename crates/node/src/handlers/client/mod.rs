@@ -275,8 +275,8 @@ struct LaneDeliveryState {
     last_voucher_at: AtomicU64,
     /// Unix seconds when this process registered the lane, or `0` for a lane
     /// it loaded from disk. In memory only.
-    /// [`ClientHandler::forget_voucherless_lanes`] drops a lane with no voucher
-    /// once it is old.
+    /// [`ClientHandler::forget_unpaid_lanes`] drops a lane that has paid
+    /// nothing once it is old.
     registered_at: u64,
 }
 
@@ -2007,19 +2007,21 @@ impl ClientHandler {
             .map_err(|e| StoreError::Backend(format!("forget_lane join: {e}")))?
     }
 
-    /// Drop every lane of `deployment` that never carried a voucher and that
-    /// this process registered more than `older_than` ago, or loaded from
-    /// disk, from the live map and the lane store (#2770). Returns how many it
-    /// dropped.
+    /// Drop every lane of `deployment` that has paid nothing
+    /// ([`LaneState::owed`] is zero) and that this process registered more than
+    /// `older_than` ago, or loaded from disk, from the live map and the lane
+    /// store (#2770). Returns how many it dropped.
     ///
-    /// Capability intake registers a lane before its first voucher, and a pool
-    /// owner can sign a new signer for every request, so without this pass
-    /// such lanes grow without bound. A lane with no voucher holds no claim,
-    /// so dropping it loses nothing. A lane that a stream holds or locks is
+    /// Capability intake registers a lane before its first voucher, and that
+    /// voucher can open a chain at zero, so neither costs the payer anything. A
+    /// pool owner can sign a new signer for every request, so without this pass
+    /// such lanes grow without bound. A claim worth zero collects nothing, so
+    /// dropping the lane loses nothing. A lane that a stream holds or locks is
     /// kept: the map entry goes only while no other handle to it exists, so
     /// no stream can pay into a dropped lane. A later request that presents
-    /// its capability again registers the lane again.
-    pub async fn forget_voucherless_lanes(
+    /// its capability again registers the lane again, and each stream carries
+    /// the root voucher of the chain it pays on.
+    pub async fn forget_unpaid_lanes(
         &self,
         deployment: Deployment,
         older_than: std::time::Duration,
@@ -2039,7 +2041,7 @@ impl ClientHandler {
             let Ok(guard) = state.try_lock() else {
                 continue;
             };
-            if guard.state.last_signature().is_some() || guard.registered_at > cutoff {
+            if !guard.state.owed().is_zero() || guard.registered_at > cutoff {
                 continue;
             }
             // The map and `handles` hold the only two handles.
@@ -2058,14 +2060,14 @@ impl ClientHandler {
                     pool_id = %lane.key.pool_id,
                     signer = %lane.key.signer,
                     error = %e,
-                    "failed to drop a lane that carried no voucher"
+                    "failed to drop a lane that has paid nothing"
                 ),
             }
         }
         if dropped > 0 {
             self.metrics
-                .lanes_dropped_voucherless_by(u64::try_from(dropped).unwrap_or(u64::MAX));
-            tracing::info!(dropped, "dropped lanes that carried no voucher");
+                .lanes_dropped_unpaid_by(u64::try_from(dropped).unwrap_or(u64::MAX));
+            tracing::info!(dropped, "dropped lanes that have paid nothing");
         }
         dropped
     }
