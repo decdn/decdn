@@ -287,14 +287,14 @@ pub struct StreamRequestExt {
     /// so a half-populated state (address without signature, or vice versa) is
     /// unrepresentable; absent ⇒ a registered/on-chain client.
     pub binding: Option<ClientBinding>,
-    /// The pool owner's spending capability for this stream's `signer`,
-    /// attached at session start so the delivering node can register the
-    /// signer on that signer's first on-chain redemption (ADR 003 §Capability
-    /// delegation). Node-agnostic: the same capability is valid at every node
-    /// the client streams from, since it grants spend against the pool, not
-    /// against a specific delivering node. Absent ⇒ the node already has the
-    /// signer registered (or the client is relying on a capability it sent on
-    /// an earlier stream to a different node this session).
+    /// The pool owner's spending capability for this stream's `signer`, from
+    /// which the delivering node opens a lane for the signer and registers it
+    /// on that signer's first on-chain redemption (ADR 003 §Capability
+    /// delegation). A client SHOULD attach it to every request. A request
+    /// without one is served only while the node holds a lane for the signer.
+    /// Node-agnostic: the same capability is valid at every node the client
+    /// streams from, since it grants spend against the pool, not against a
+    /// specific delivering node.
     pub capability: Option<WireCapability>,
 }
 
