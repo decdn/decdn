@@ -1895,7 +1895,7 @@ async fn a_later_expiry_serves_a_lane_whose_capability_ran_out() {
 
 /// #2770, #3275: the lane GC drops a lane that has paid nothing once it is old,
 /// whatever its capability expiry, from the live map and the pool store. A
-/// voucher that only opens a chain at zero pays nothing. The GC keeps a young
+/// voucher that only opens a chain at zero pays nothing. This pass keeps a young
 /// lane, a lane with a claim worth more than zero, redeemed or not, and a lane a
 /// stream still holds.
 #[tokio::test]
@@ -2029,91 +2029,104 @@ async fn an_unpaid_lane_loaded_from_disk_is_dropped_at_any_age_limit() {
     assert_eq!(dropped, 1);
 }
 
-/// #3277: above the cap on dust lanes, the GC drops the lowest claims, from the
-/// live map and the pool store, until the count is back at the cap. It keeps a
-/// lane at the idle floor, a lane a redemption has paid, a lane a stream holds,
-/// and a lane that has paid nothing, which [`ClientHandler::forget_unpaid_lanes`]
-/// drops by age.
-#[tokio::test]
-async fn dust_lanes_above_the_cap_are_dropped_lowest_claim_first() {
-    const FLOOR: u64 = 100;
-    let metrics = Arc::new(Metrics::new());
-    let (handler, _dir) = handler_with_capability_intake(&metrics, Address::ZERO).await;
-    let provider = handler.eth_signer.address();
-    let lane = |signer: u8, owed: u64| {
-        LaneState::hydrate(
-            B256::repeat_byte(0x79),
-            Address::repeat_byte(signer),
-            provider,
-            U256::from(1_000_000u64),
-            u64::MAX,
-            U256::from(owed),
-            U256::ZERO,
-            (owed > 0).then_some([9u8; 65]),
-            decdn_incentive::LaneChain::NONE,
-        )
-    };
-    let unpaid = lane(1, 0);
-    let held = lane(2, 1);
-    let redeemed = lane(3, 5);
-    let at_floor = lane(4, FLOOR);
-    // Registered out of claim order.
-    let dust = [lane(5, 40), lane(6, 10), lane(7, 30), lane(8, 20)];
-    for state in [&unpaid, &held, &redeemed, &at_floor]
-        .into_iter()
-        .chain(&dust)
-    {
-        handler
-            .register_lane(TEST_DEPLOYMENT, state.clone())
-            .expect("register lane");
-    }
-    let store = handler
-        .pool_route(TEST_DEPLOYMENT)
-        .map(|route| Arc::clone(&route.store))
-        .expect("route");
-    // The redeemer records a payment on the lane's store row alone.
-    store
-        .set_paid_cumulative(redeemed.key(), U256::from(5u64))
-        .expect("record the redemption");
-    let stream_handle = handler
-        .lanes
-        .get(&tid(held.key()))
-        .map(|e| Arc::clone(e.value()))
-        .expect("held lane");
+/// A lane on pool `0x79` whose chain has proved `chunks` chunks of five on a
+/// voucher of `amount`.
+fn chain_lane(amount: u64, chunks: u8) -> LaneState {
+    LaneState::hydrate(
+        B256::repeat_byte(0x79),
+        Address::repeat_byte(1),
+        Address::repeat_byte(2),
+        U256::from(1_000_000u64),
+        u64::MAX,
+        U256::from(amount),
+        U256::ZERO,
+        Some([9u8; 65]),
+        decdn_incentive::LaneChain {
+            verified_index: chunks,
+            ..decdn_incentive::LaneChain::opened(B256::repeat_byte(0x77), U256::from(5u64))
+        },
+    )
+}
 
-    // Five dust lanes: the four and the held one.
-    let at_cap = handler
-        .forget_dust_lanes(TEST_DEPLOYMENT, U256::from(FLOOR), 5)
-        .await;
-    assert_eq!(at_cap, 0, "at the cap nothing is dropped");
+/// #3277: a dust lane goes from the live map and the pool store only while its
+/// whole claim, the chunks its chain has proved included, stands where the sweep
+/// found it, and while no stream holds it.
+#[tokio::test]
+async fn a_dust_lane_is_dropped_at_its_swept_claim_while_no_stream_holds_it() {
+    let lane = chain_lane(10, 2);
+    let id = tid(lane.key());
+    let store = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
+    store.record(&lane).expect("record the lane");
+    let metrics = Arc::new(Metrics::new());
+    let (handler, _dir) =
+        handler_over_store(&metrics, Arc::clone(&store) as Arc<dyn PoolStateStore>).await;
+    let drop_at = |owed: u64| handler.forget_dust_lane(id, U256::from(owed));
+
+    assert!(
+        !drop_at(10).await.expect("drop"),
+        "the voucher's amount alone is not the claim"
+    );
+    let stream_handle = handler.lanes.get(&id).map(|e| Arc::clone(e.value()));
+    assert!(!drop_at(20).await.expect("drop"), "a stream holds the lane");
+    drop(stream_handle);
+    assert!(store.get(lane.key()).expect("read the row").is_some());
+
+    assert!(drop_at(20).await.expect("drop"));
+    assert!(!handler.lanes.contains_key(&id));
+    assert!(store.get(lane.key()).expect("read the row").is_none());
+    assert!(!drop_at(20).await.expect("drop"), "the lane is gone");
+    let text = metrics.encode().expect("metrics encode");
+    assert!(text.contains("decdn_lanes_open 0"), "{text}");
+}
+
+/// A lane store whose `forget` always fails.
+struct FailingForgetStore {
+    inner: decdn_incentive::MemoryPoolStateStore,
+}
+
+impl PoolStateStore for FailingForgetStore {
+    fn load_all(&self) -> Result<Vec<LaneState>, StoreError> {
+        self.inner.load_all()
+    }
+
+    fn record(&self, state: &LaneState) -> Result<(), StoreError> {
+        self.inner.record(state)
+    }
+
+    fn forget(&self, _key: LaneKey) -> Result<(), StoreError> {
+        Err(StoreError::Backend("forget refused".into()))
+    }
+
+    fn get(&self, key: LaneKey) -> Result<Option<LaneState>, StoreError> {
+        self.inner.get(key)
+    }
+}
+
+/// A lane whose row the store refuses to drop stays live, and neither cleanup
+/// pass counts it as dropped.
+#[tokio::test]
+async fn a_lane_the_store_refuses_to_drop_is_kept() {
+    let unpaid = chain_lane(0, 0);
+    let store = Arc::new(FailingForgetStore {
+        inner: decdn_incentive::MemoryPoolStateStore::new(),
+    });
+    store.record(&unpaid).expect("record the lane");
+    let metrics = Arc::new(Metrics::new());
+    let (handler, _dir) = handler_over_store(&metrics, store as Arc<dyn PoolStateStore>).await;
 
     let dropped = handler
-        .forget_dust_lanes(TEST_DEPLOYMENT, U256::from(FLOOR), 3)
+        .forget_unpaid_lanes(TEST_DEPLOYMENT, std::time::Duration::ZERO)
         .await;
-    assert_eq!(dropped, 2);
-    drop(stream_handle);
-    let signers = |mut lanes: Vec<Address>| {
-        lanes.sort_unstable();
-        lanes
-    };
-    let live = signers(handler.lanes.iter().map(|e| e.key().key.signer).collect());
-    let stored = signers(
-        store
-            .load_all()
-            .expect("load lanes")
-            .iter()
-            .map(|lane| lane.signer)
-            .collect(),
-    );
-    // Signers 6 and 8 held the two lowest claims no stream holds.
-    let kept: Vec<Address> = [1u8, 2, 3, 4, 5, 7].map(Address::repeat_byte).to_vec();
-    assert_eq!(live, kept, "the live map keeps every other lane");
-    assert_eq!(stored, kept, "the pool store keeps every other lane");
+    assert_eq!(dropped, 0);
+    let dust = handler
+        .forget_dust_lane(tid(unpaid.key()), U256::ZERO)
+        .await;
+    assert!(dust.is_err(), "the caller learns of the refusal");
+    assert!(handler.lanes.contains_key(&tid(unpaid.key())));
     let text = metrics.encode().expect("metrics encode");
-    assert!(
-        text.contains("decdn_lanes_dropped_dust_total 2"),
-        "the drops are counted:\n{text}"
-    );
+    for line in ["decdn_lanes_dropped_unpaid_total 0", "decdn_lanes_open 1"] {
+        assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+    }
 }
 
 /// Every `reason` label of `decdn_capability_intake_dropped_total`.

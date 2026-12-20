@@ -337,7 +337,9 @@ pub struct PaymentChainConfig {
     /// accepted no voucher for half a redeem interval redeems once its
     /// unredeemed value reaches this, even when its chunk stays below
     /// `blockchain.redeem_threshold_micro_usdc`. Size it above the chain's gas
-    /// for one lane plus one transaction. Default
+    /// for one lane plus one transaction. Above a fixed count of idle lanes below
+    /// this floor, the node gives up the lowest claims that were never redeemed.
+    /// Default
     /// [`crate::config::DEFAULT_REDEEM_IDLE_FLOOR_MICRO_USDC`]; must be > 0.
     pub redeem_idle_floor_micro_usdc: Option<u64>,
 }

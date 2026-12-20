@@ -9160,40 +9160,61 @@ async fn a_client_returns_after_its_unpaid_lane_is_dropped() -> anyhow::Result<(
 }
 
 /// #3277: a client whose dust lane the cap dropped returns with the same ledger,
-/// which stands above the node's fresh lane. Its next voucher states all it has
-/// ever paid, so the fetch completes with no voucher rejected and the node holds
-/// its whole claim again. A multi-chunk first fetch leaves the client on a live
-/// chain, and a sub-chunk one on a sealed voucher.
+/// which stands above the node's fresh lane. Its next voucher, with the next
+/// preimage if its chain is live, restores its whole claim, so the fetch
+/// completes with no voucher rejected. The first fetch leaves the client on a
+/// live chain with reveals no voucher has folded, on a live chain a residual
+/// voucher opened, or on a sealed voucher.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_returns_after_its_dust_lane_is_dropped() -> anyhow::Result<()> {
-    let big = vec![0x3Cu8; 3 * 1024 * 1024 + 512 * 1024];
-    let small = vec![0x4Du8; 400_000];
-    for big_first in [true, false] {
-        let (cache, big_hash, small_hash, _cache_tmp) = cache_with_two_blobs(&big, &small).await?;
+    // A client pays for wire bytes, so this blob's encoding fills two chunks.
+    let wire = 2 * CHUNK_BYTES;
+    let whole_len = (0..wire)
+        .rev()
+        .find(|len| support::bao_wire_len_whole(*len) <= wire)
+        .unwrap_or(0);
+    anyhow::ensure!(
+        support::bao_wire_len_whole(whole_len) == wire,
+        "the blob must leave no residual"
+    );
+    let whole_chunks = vec![0x5Eu8; usize::try_from(whole_len)?];
+    let residual = vec![0x3Cu8; 3 * 1024 * 1024 + 512 * 1024];
+    let sub_chunk = vec![0x4Du8; 400_000];
+    for (first, second, live_chain, unfolded) in [
+        (&whole_chunks, &sub_chunk, true, true),
+        (&residual, &sub_chunk, true, false),
+        (&sub_chunk, &residual, false, false),
+    ] {
+        let (cache, first_hash, second_hash, _cache_tmp) =
+            cache_with_two_blobs(first, second).await?;
         let client = CapabilityClient::spawn(cache).await?;
-        let mut blobs = [(big_hash, &big), (small_hash, &small)];
-        if !big_first {
-            blobs.reverse();
-        }
-        let [first, second] = blobs;
-
-        client.fetch(first.0, first.1).await?;
+        client.fetch(first_hash, first).await?;
+        let lane = client
+            .lane()?
+            .ok_or_else(|| anyhow::anyhow!("the first fetch pays a lane"))?;
+        let owed = lane.owed();
         anyhow::ensure!(
-            client.ledger.chain_root().is_some() == big_first,
-            "only the multi-chunk fetch leaves a live chain"
+            client.ledger.chain_root().is_some() == live_chain
+                && (owed > lane.last_amount()) == unfolded,
+            "after a {} byte fetch: live chain {}, owed {owed}, last voucher {}",
+            first.len(),
+            client.ledger.chain_root().is_some(),
+            lane.last_amount()
         );
-        let floor = client.ledger.committed().amount + U256::ONE;
+        let id = decdn_node::handlers::client::LaneId {
+            deployment: loopback_deployment(),
+            key: lane.key(),
+        };
         client
-            .drop_lane(|| {
-                client
-                    .handler
-                    .forget_dust_lanes(loopback_deployment(), floor, 0)
+            .drop_lane(|| async {
+                let dropped = client.handler.forget_dust_lane(id, owed).await;
+                usize::from(dropped.unwrap_or(false))
             })
             .await?;
         client
-            .fetch(second.0, second.1)
+            .fetch(second_hash, second)
             .await
-            .map_err(|e| anyhow::anyhow!("big first {big_first}: {e:#}"))?;
+            .map_err(|e| anyhow::anyhow!("after a {} byte fetch: {e:#}", first.len()))?;
         client.shutdown().await?;
     }
     Ok(())

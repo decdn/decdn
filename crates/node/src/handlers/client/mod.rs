@@ -212,6 +212,36 @@ impl std::fmt::Debug for PoolRoute {
     }
 }
 
+/// The lanes one cleanup pass could not drop because the lane store refused,
+/// for one log line per pass.
+#[derive(Default)]
+pub(crate) struct RefusedDrops {
+    lanes: usize,
+    first: Option<StoreError>,
+}
+
+impl RefusedDrops {
+    /// Count one lane the store refused to drop.
+    pub(crate) fn add(&mut self, error: StoreError) {
+        self.lanes = self.lanes.saturating_add(1);
+        self.first.get_or_insert(error);
+    }
+
+    /// Log the refused drops of the `pass` over `deployment`, if it had any.
+    pub(crate) fn warn(&self, deployment: Deployment, pass: &str) {
+        if let Some(error) = &self.first {
+            tracing::warn!(
+                chain_id = deployment.chain_id,
+                payment_pool = %deployment.payment_pool,
+                pass,
+                lanes = self.lanes,
+                first_error = %error,
+                "the lane store refused to drop lanes; they stay until a later pass"
+            );
+        }
+    }
+}
+
 /// A seller lane on one pool: the pool's [`Deployment`] and the
 /// [`LaneKey`] within it. Pool ids repeat across deployments, so the handler
 /// keys its lane registry by this pair. Dereferences to the [`LaneKey`], so
@@ -1243,8 +1273,8 @@ impl ClientHandler {
                 );
             }
         }
-        // Seed the atomic lane counter once at hydrate; `register_lane` /
-        // `forget_lane` tune it from then on (#1789 item 3). The pool deposit
+        // Seed the atomic lane counter once at hydrate; `register_lane`,
+        // `forget_lane` and `forget_lane_if` tune it from then on (#1789 item 3). The pool deposit
         // behind these lanes is published separately, by the redeemer tick that
         // can actually see it (#2072).
         let open_lanes = map.len();
@@ -2026,90 +2056,52 @@ impl ClientHandler {
             .unix_seconds()
             .saturating_sub(older_than.as_secs());
         let mut dropped = 0usize;
+        let mut refused = RefusedDrops::default();
         for (lane, state) in self.lane_handles(deployment) {
             let old_and_unpaid = |lane: &LaneDeliveryState| {
                 lane.state.owed().is_zero() && lane.registered_at <= cutoff
             };
-            if self.forget_lane_if(lane, &state, old_and_unpaid).await {
-                dropped = dropped.saturating_add(1);
+            match self.forget_lane_if(lane, &state, old_and_unpaid).await {
+                Ok(true) => dropped = dropped.saturating_add(1),
+                Ok(false) => {}
+                Err(e) => refused.add(e),
             }
         }
+        refused.warn(deployment, "unpaid");
         if dropped > 0 {
             self.metrics
                 .lanes_dropped_unpaid_by(u64::try_from(dropped).unwrap_or(u64::MAX));
-            tracing::info!(dropped, "dropped lanes that have paid nothing");
+            tracing::info!(
+                chain_id = deployment.chain_id,
+                payment_pool = %deployment.payment_pool,
+                dropped,
+                "dropped lanes that have paid nothing"
+            );
         }
         dropped
     }
 
-    /// Drop the dust lanes of `deployment` beyond the `keep` with the highest
-    /// claims, from the live map and the lane store (#3277). Returns how many it
-    /// dropped. A dust lane owes more than zero and less than `floor`, and no
-    /// redemption has paid it.
+    /// Drop `lane` from the live map and the lane store if its claim still stands
+    /// at `owed`, which gives that claim up. A lane that a stream holds or locks
+    /// is kept, as in [`Self::forget_unpaid_lanes`]. Returns whether it dropped
+    /// the lane.
     ///
-    /// Such a claim does not redeem on its own, so it costs the payer nothing. A
-    /// pool owner can sign a new signer for every request, so without this pass
-    /// such lanes grow without bound, and they dilute the redemption batches the
-    /// small honest claims ride in. The lowest claims go first: to outrank an
-    /// honest lane a payer must owe more, and a batch that owes enough redeems.
+    /// If a client replays the vouchers of the dropped lane, the node serves
+    /// their bytes again. A returning client registers the lane again, and its
+    /// next voucher, with the next preimage if its chain is live, restores its
+    /// whole claim. The node refuses that voucher if it has raised its rate since
+    /// the client paid (#3280).
     ///
-    /// The node gives up the claims it drops, and serves the bytes of a replayed
-    /// voucher again, each for less than `floor`. A lane that a redemption has
-    /// paid is kept: the pool pays nothing for a replay of its vouchers. A lane
-    /// that a stream holds or locks is kept, as in [`Self::forget_unpaid_lanes`].
-    /// A returning client registers the lane again, and its next voucher states
-    /// all it has ever paid on the lane.
-    pub async fn forget_dust_lanes(
-        &self,
-        deployment: Deployment,
-        floor: U256,
-        keep: usize,
-    ) -> usize {
-        let Some(route) = self.pool_route(deployment) else {
-            return 0;
+    /// # Errors
+    ///
+    /// Returns the [`StoreError`] of a store that refuses to drop the row. The
+    /// lane is kept.
+    pub async fn forget_dust_lane(&self, lane: LaneId, owed: U256) -> Result<bool, StoreError> {
+        let Some(state) = self.lanes.get(&lane).map(|entry| Arc::clone(entry.value())) else {
+            return Ok(false);
         };
-        let mut dust: Vec<(U256, LaneId, Arc<Mutex<LaneDeliveryState>>)> = self
-            .lane_handles(deployment)
-            .into_iter()
-            .filter_map(|(lane, state)| {
-                let owed = state.try_lock().ok()?.state.owed();
-                (!owed.is_zero() && owed < floor).then_some((owed, lane, state))
-            })
-            .collect();
-        if dust.len() <= keep {
-            return 0;
-        }
-        // The redeemer records a payment on the store row alone. A row that does
-        // not read keeps its lane.
-        dust.retain(|(_, lane, _)| {
-            matches!(route.store.get(lane.key), Ok(Some(row)) if row.paid_cumulative.is_zero())
-        });
-        let excess = dust.len().saturating_sub(keep);
-        dust.sort_unstable_by_key(|(owed, _, _)| *owed);
-        let mut dropped = 0usize;
-        let mut forfeited = U256::ZERO;
-        for (owed, lane, state) in dust {
-            if dropped == excess {
-                break;
-            }
-            // A lane that was paid since the scan keeps its place.
-            let unchanged = |lane: &LaneDeliveryState| lane.state.owed() == owed;
-            if self.forget_lane_if(lane, &state, unchanged).await {
-                dropped = dropped.saturating_add(1);
-                forfeited = forfeited.saturating_add(owed);
-            }
-        }
-        if dropped > 0 {
-            self.metrics
-                .lanes_dropped_dust_by(u64::try_from(dropped).unwrap_or(u64::MAX));
-            tracing::info!(
-                dropped,
-                keep,
-                forfeited_micro_usdc = %forfeited,
-                "dropped the lowest dust lanes above the cap"
-            );
-        }
-        dropped
+        self.forget_lane_if(lane, &state, |lane| lane.state.owed() == owed)
+            .await
     }
 
     /// Every lane of `deployment` with a handle to its state.
@@ -2128,24 +2120,28 @@ impl ClientHandler {
     ///
     /// The store row goes while the map entry is locked, as
     /// [`Self::register_lane`] records it. A client that returns during the drop
-    /// therefore registers after it, and keeps both its entry and its row. A row
-    /// the store refuses to drop keeps its lane.
+    /// therefore registers after it, and keeps both its entry and its row.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`StoreError`] of a store that refuses to drop the row. The
+    /// lane is kept.
     async fn forget_lane_if(
         &self,
         lane: LaneId,
         state: &Arc<Mutex<LaneDeliveryState>>,
         condition: impl FnOnce(&LaneDeliveryState) -> bool,
-    ) -> bool {
+    ) -> Result<bool, StoreError> {
         // A pass can drop thousands of lanes, so it yields between them.
         tokio::task::consume_budget().await;
         let Some(route) = self.pool_route(lane.deployment) else {
-            return false;
+            return Ok(false);
         };
         let Ok(guard) = state.try_lock() else {
-            return false;
+            return Ok(false);
         };
         if !condition(&guard) {
-            return false;
+            return Ok(false);
         }
         let mut refused = None;
         let removed = self.lanes.remove_if(&lane, |_, held| {
@@ -2157,18 +2153,13 @@ impl ClientHandler {
                     .is_ok()
         });
         if let Some(e) = refused {
-            tracing::warn!(
-                pool_id = %lane.key.pool_id,
-                signer = %lane.key.signer,
-                error = %e,
-                "failed to drop a lane from the lane store"
-            );
+            return Err(e);
         }
         if removed.is_none() {
-            return false;
+            return Ok(false);
         }
         self.tune_lane_gauge(-1);
-        true
+        Ok(true)
     }
 
     /// Minimum gap between insufficient-deposit `warn!` lines (#1520).

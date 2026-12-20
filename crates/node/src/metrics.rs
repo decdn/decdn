@@ -891,9 +891,11 @@ pub struct DecdnMetrics {
     /// pay. Operator-visible name: `decdn_lanes_dropped_unpaid_total`.
     pub lanes_dropped_unpaid: Counter,
     /// Lanes dropped because the node held more dust lanes than it keeps
-    /// (#3277): lanes that owe less than the idle floor and were never redeemed.
-    /// The lowest claims go first, and the node gives them up. A steady rate
-    /// shows a pool owner that spreads dust over many signers.
+    /// (#3277): idle lanes that owe more than zero and less than the idle floor,
+    /// with no recorded redemption. Claims the node cannot collect go first, then
+    /// the lowest, and the node gives them up. A steady rate shows many signers
+    /// that each pay very little: a pool owner that spreads dust, or a large
+    /// publisher with small clients.
     /// Operator-visible name: `decdn_lanes_dropped_dust_total`.
     pub lanes_dropped_dust: Counter,
     /// Lanes with value owed that the redeemer skipped because the signer's
