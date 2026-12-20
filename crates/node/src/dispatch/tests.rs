@@ -599,3 +599,100 @@ async fn released_holder_frees_its_slot_without_preemption() {
     assert!(!preempted(&stays_closed));
     assert_eq!(metrics.dispatch_in_flight_value(), 2);
 }
+
+/// A paid connection keeps its slot while the node works on one of its
+/// streams, and loses the shield once its last such stream has stalled.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_paid_holder_is_preempted() {
+    let metrics = Arc::new(Metrics::new());
+    let limiter = ConnectionLimiter::new(&security(1), Arc::clone(&metrics));
+    let (paid, paid_closed) = admit(&limiter);
+    let shield = paid.shield();
+    let (mut first, mut second) = (shield.earn(), shield.earn());
+    tokio::time::advance(PREEMPT_GRACE * 10).await;
+
+    let first_wait = first.wait_on_client(tokio::time::Instant::now() + PREEMPT_GRACE);
+    tokio::time::advance(PREEMPT_GRACE * 10).await;
+    assert!(shield.is_raised(), "the second stream is in service");
+
+    let second_wait = second.wait_on_client(tokio::time::Instant::now() + PREEMPT_GRACE);
+    tokio::time::advance(PREEMPT_GRACE.saturating_sub(Duration::from_millis(1))).await;
+    let (_, close) = closer();
+    assert_eq!(
+        limiter.admit(None, close).map(drop),
+        Err(RejectReason::GlobalFull),
+        "the second stream is inside its grace"
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(!shield.is_raised(), "every stream is stalled");
+
+    drop(second_wait);
+    assert!(shield.is_raised(), "a stream that moves again shields it");
+    let second_wait = second.wait_on_client(tokio::time::Instant::now());
+    let (_newcomer, _) = admit(&limiter);
+    assert!(preempted(&paid_closed), "the stalled holder loses its slot");
+    drop((first_wait, second_wait));
+    assert!(first.is_preempted() && second.is_preempted());
+}
+
+/// The shield outlasts a paid stream by the waiting that the stream still had
+/// paid for. The end of a stalled stream leaves no shield behind, however many
+/// of them end.
+#[tokio::test(start_paused = true)]
+async fn the_shield_lasts_for_the_waits_a_stream_paid_for() {
+    let shield = super::Shield::default();
+    assert!(!shield.is_raised(), "an unpaid connection has none");
+    let mut stream = shield.earn();
+    drop(stream.wait_on_client(tokio::time::Instant::now() + PREEMPT_GRACE));
+    drop(stream);
+    tokio::time::advance(PREEMPT_GRACE.saturating_sub(Duration::from_millis(1))).await;
+    assert!(shield.is_raised());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(!shield.is_raised());
+
+    for _ in 0..3 {
+        let mut stalled = shield.earn();
+        let wait = stalled.wait_on_client(tokio::time::Instant::now());
+        assert!(!shield.is_raised(), "a stalled stream shields nothing");
+        drop(wait);
+        drop(stalled);
+        assert!(!shield.is_raised(), "nor does its end");
+    }
+
+    // A stream with no time left does not cut a sibling's short.
+    let (mut paid, mut spent) = (shield.earn(), shield.earn());
+    let waits = (
+        paid.wait_on_client(tokio::time::Instant::now() + PREEMPT_GRACE),
+        spent.wait_on_client(tokio::time::Instant::now()),
+    );
+    assert!(shield.is_raised());
+    tokio::time::advance(PREEMPT_GRACE).await;
+    assert!(!shield.is_raised());
+    drop(waits);
+
+    shield.raise();
+    tokio::time::advance(PREEMPT_GRACE * 10).await;
+    assert!(shield.is_raised(), "a free connection keeps it for good");
+}
+
+/// A paid connection is unshielded for a moment between two streams. However old
+/// it is, it goes after an unpaid connection that has outstayed the grace, so a
+/// flood of unpaid connections does not push it out.
+#[tokio::test(start_paused = true)]
+async fn a_lapsed_paid_holder_goes_after_an_unpaid_one() {
+    let metrics = Arc::new(Metrics::new());
+    let limiter = ConnectionLimiter::new(&security(2), Arc::clone(&metrics));
+    let (paid, paid_closed) = admit(&limiter);
+    let stream = paid.shield().earn();
+    tokio::time::advance(PREEMPT_GRACE * 10).await;
+    let (_unpaid, unpaid_closed) = admit(&limiter);
+    tokio::time::advance(PREEMPT_GRACE + Duration::from_millis(1)).await;
+    drop(stream);
+    assert!(!paid.shield().is_raised());
+
+    let (_first, _) = admit(&limiter);
+    assert!(preempted(&unpaid_closed), "the unpaid holder goes first");
+    assert!(!preempted(&paid_closed));
+    let (_second, _) = admit(&limiter);
+    assert!(preempted(&paid_closed), "then the lapsed one");
+}

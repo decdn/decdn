@@ -7,7 +7,15 @@
 //! before each send. It reads the payer's proofs while the stream's credit
 //! falls short of the frame. It also runs the checks that must hold before each
 //! send: the takedown check and the pool and signer re-checks.
+//!
+//! The loops also time every wait on the client here
+//! ([`SendGuards::wait_on_client`]): a proof read, a write, the last message of
+//! a stream, and the drain after it. A stream that stalls in one can be told to
+//! end, so that another stream takes its place (ADR 005 § Stalled streams). A
+//! last `StreamError` ends at [`FINAL_WRITE_TIMEOUT`](super::FINAL_WRITE_TIMEOUT)
+//! instead.
 
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 use super::admission::{Payer, ProofAccepted, ServeHold};
@@ -19,6 +27,8 @@ use super::{
     Arc, BufferedProofReader, ClientHandler, Connection, Hash, LaneDeliveryState, LaneId,
     MAX_PROOFS_PER_CHUNK, Mutex, RecvStream, SendStream, U256, VoucherRejectReason, VoucherStop,
 };
+use crate::dispatch::{Earned, EarnedWait};
+use crate::load_shed::SlotWait;
 
 /// What a stream holds for the checks that run before each send: the request's
 /// namespace for the attestation check, the signer's held cap for the signer
@@ -40,9 +50,107 @@ pub(super) struct SendGuards {
     /// The stream's load-shed slot and blob pin. Until a proof credits the
     /// stream, its slot counts against its client alone and it pins nothing.
     hold: ServeHold,
+    /// The stream's part in its connection's shield, from its first credit.
+    /// A stream without one never stalls: an unpaid stream holds nothing that
+    /// another could take, and a free stream keeps its place.
+    earned: Option<Earned>,
+}
+
+/// One wait of a stream on its client, from [`SendGuards::wait_on_client`].
+#[must_use = "the wait ends when this drops"]
+pub(super) struct ClientWait<'a>(Option<(SlotWait<'a>, EarnedWait<'a>)>);
+
+impl ClientWait<'_> {
+    /// Resolve once the stream must end to make room for another. Never
+    /// resolves for a stream that cannot stall.
+    pub(super) async fn ended(&self) {
+        match &self.0 {
+            Some((slot, _)) => slot.ended().await,
+            None => std::future::pending().await,
+        }
+    }
 }
 
 impl SendGuards {
+    /// Start a wait on the stream's client. It ends when the guard drops.
+    pub(super) fn wait_on_client(&mut self) -> ClientWait<'_> {
+        ClientWait(self.earned.as_mut().map(|earned| {
+            let slot = self.hold.shed.wait_on_client();
+            let conn = earned.wait_on_client(slot.stalls_at());
+            (slot, conn)
+        }))
+    }
+
+    /// Record a sent frame of `bytes` paid bytes, which pays for the stream's
+    /// next waits on its client.
+    pub(super) fn sent(&mut self, bytes: u64) {
+        self.hold.shed.pay(bytes);
+    }
+
+    /// Give up the waits the stream has paid for, because its credit returned to
+    /// its lane.
+    pub(super) const fn forfeit(&mut self) {
+        self.hold.shed.forfeit();
+    }
+
+    /// Whether `fault`, an error of the stream, follows from a lost work slot
+    /// ([`Self::is_preempted`]). Such an error counts as a stall, so this logs it.
+    pub(super) fn explained_by_preemption(&self, fault: &anyhow::Error) -> bool {
+        let preempted = self.is_preempted();
+        if preempted {
+            tracing::debug!(
+                error = %format_args!("{fault:#}"),
+                "a fault on a preempted connection counts as a stall"
+            );
+        }
+        preempted
+    }
+
+    /// Whether a newcomer took the work slot of the stream's connection over,
+    /// because every credited stream on it had stalled. The node has closed the
+    /// connection, so a fault of the stream is this node's doing and not a
+    /// client that left.
+    pub(super) fn is_preempted(&self) -> bool {
+        self.earned.as_ref().is_some_and(Earned::is_preempted)
+    }
+
+    /// Run `wait`, which only the client can end, until it ends or the stream
+    /// must make room for another.
+    pub(super) async fn until_ended(&mut self, wait: impl Future<Output = ()>) {
+        let client = self.wait_on_client();
+        tokio::select! {
+            biased;
+            () = wait => {}
+            () = client.ended() => {}
+        }
+    }
+
+    /// Run `write`, a write to the stream, as a wait on its client. Returns
+    /// whether it finished: `false` when the stream ended to make room for
+    /// another, or when its connection did ([`Self::is_preempted`]). Part of the
+    /// message can be on the wire then, so the caller resets the stream
+    /// ([`ClientHandler::end_stalled_write`]).
+    ///
+    /// # Errors
+    ///
+    /// The error of `write`.
+    pub(super) async fn write(
+        &mut self,
+        write: impl Future<Output = anyhow::Result<()>>,
+    ) -> anyhow::Result<bool> {
+        let wait = self.wait_on_client();
+        let written = tokio::select! {
+            biased;
+            written = write => written.map(|()| true),
+            () = wait.ended() => Ok(false),
+        };
+        drop(wait);
+        match written {
+            Err(e) if self.explained_by_preemption(&e) => Ok(false),
+            written => written,
+        }
+    }
+
     /// The checks state for a free stream: the takedown and attestation
     /// checks alone run before each send, since the stream reads no pool and
     /// holds no cap. It has its whole `hold` from admission, because no proof
@@ -59,6 +167,7 @@ impl SendGuards {
             interval: Duration::MAX,
             proof_accepted,
             hold,
+            earned: None,
         }
     }
 }
@@ -91,6 +200,7 @@ impl ClientHandler {
             interval: self.pool_recheck_interval(),
             proof_accepted,
             hold,
+            earned: None,
         }
     }
 
@@ -144,11 +254,13 @@ impl ClientHandler {
         // The settlement service forgets a lane whose capability the pool
         // will not register: no voucher on it redeems, so the stream stops.
         if self.pool_view(lane_key.deployment).is_some() && !self.lanes.contains_key(lane_key) {
+            let _wait = guards.wait_on_client();
             self.write_reject(send, VoucherRejectReason::SignerCapExhausted, None)
                 .await?;
             return Ok(Some(ServeStop::SignerCapExhausted));
         }
         if let Some(stop) = self.pool_recheck_stop(lane_key, &hash).await {
+            let _wait = guards.wait_on_client();
             self.write_reject(send, VoucherRejectReason::PoolExhausted, None)
                 .await?;
             return Ok(Some(stop));
@@ -158,6 +270,7 @@ impl ClientHandler {
                 .signer_cap_drained_midstream(lane_key.pool(), lane_key.signer, held, rate_per_mb)
                 .await
         {
+            let _wait = guards.wait_on_client();
             self.write_reject(send, VoucherRejectReason::SignerCapExhausted, None)
                 .await?;
             tracing::warn!(
@@ -184,7 +297,9 @@ impl ClientHandler {
     /// short end the stream as [`ServeStop::ProofBudgetExhausted`], because a payer
     /// that sends proofs that credit nothing is at fault, not this node. The
     /// per-frame proof-wait ceiling and the no-progress timeout of
-    /// [`super::proof_wait`] end a payer that sends nothing.
+    /// [`super::proof_wait`] end a payer that sends nothing. On a pressured node
+    /// a stalled stream ends sooner, as [`ServeStop::Stalled`], when a new one
+    /// takes its place.
     ///
     /// The first proof that credits the stream takes the rest of the stream's
     /// [`ServeHold`]. Load pressure does not refuse it: the node has taken the
@@ -241,6 +356,7 @@ impl ClientHandler {
                 return Ok(Acquired::Ready);
             }
             if proofs.exhausted() {
+                let _wait = guards.wait_on_client();
                 self.reject_spent_budget(send, lane, proofs.attempts(), len, credit)
                     .await?;
                 return Ok(Acquired::Stopped(ServeStop::ProofBudgetExhausted));
@@ -262,6 +378,7 @@ impl ClientHandler {
                     Some(lane),
                     rate_per_mb,
                     &proofs,
+                    guards,
                 )
                 .await;
             waits.end();
@@ -276,14 +393,29 @@ impl ClientHandler {
                     // Only a proof that credits the lane marks the connection
                     // paid: a replayed reveal or a voucher with nothing left
                     // to claim buys no idle slot.
-                    if credited_bytes > 0 {
-                        guards.proof_accepted.mark();
+                    if credited_bytes > 0 && guards.earned.is_none() {
+                        guards.earned = Some(guards.proof_accepted.mark());
+                        guards.hold.shed.pay(credited_bytes);
                         self.take_hold(&mut guards.hold, hash);
                     }
                     *paid = paid.saturating_add(credited_bytes);
                 }
                 VoucherStop::Rejected => {
                     return Ok(Acquired::Stopped(ServeStop::VoucherRejected));
+                }
+                VoucherStop::Stalled => {
+                    let preempted = guards.is_preempted();
+                    tracing::debug!(
+                        %hash,
+                        delivered,
+                        preempted,
+                        "ended a stalled stream that waited for a proof"
+                    );
+                    if !preempted {
+                        let _wait = guards.wait_on_client();
+                        self.write_stalled(send).await?;
+                    }
+                    return Ok(Acquired::Stopped(ServeStop::Stalled));
                 }
             }
         }

@@ -7,7 +7,7 @@ use decdn_cache::CacheResult;
 use futures_util::{Stream, StreamExt};
 
 use super::admission::{Admitted, DeferredAdmission};
-use super::credit::Acquired;
+use super::credit::{Acquired, SendGuards};
 use super::outcome::ServeEnd;
 use super::serve_waits::{ServeWaits, Wait};
 use super::voucher::StreamAnchor;
@@ -176,8 +176,9 @@ impl ClientHandler {
     /// stream's own proofs claimed covers it, and reads the payer's proofs while
     /// the credit falls short. Returns how the stream ended: `Completed`, a
     /// mid-stream stop (a rejected voucher, a drained pool or signer cap, a
-    /// takedown, a spent proof budget), or `Refused` when the stream answered
-    /// before admission and its admission refused at the payer's first proof.
+    /// takedown, a spent proof budget, a stall on a pressured node), or `Refused`
+    /// when the stream answered before admission and its admission refused at the
+    /// payer's first proof.
     ///
     /// Every stream answers before admission: the loop waits for the payer's
     /// first proof while the store sets up its export, then runs `admission`
@@ -313,7 +314,7 @@ impl ClientHandler {
         if total_bytes == 0 {
             drop(export);
             return self
-                .complete_delivery(send, recv, &mut waits, hash, 0, None)
+                .complete_delivery(send, recv, &mut waits, None, hash, 0, None)
                 .await;
         }
         // The wait for the proof is the payer's: the first-byte clock leaves it
@@ -422,9 +423,16 @@ impl ClientHandler {
                 self.cache.touch_recency(hash);
             }
 
-            waits
-                .time(Wait::Send, self.write_chunk_payload_multi(send, &frame))
+            let written = waits
+                .time(
+                    Wait::Send,
+                    guards.write(self.write_chunk_payload_multi(send, &frame)),
+                )
                 .await?;
+            if !written {
+                return Ok(Self::end_stalled_write(send, recv, hash, delivered));
+            }
+            guards.sent(len);
             if let Some(clock) = first_byte.take() {
                 clock.record(&self.metrics);
             }
@@ -437,6 +445,7 @@ impl ClientHandler {
             send,
             recv,
             &mut waits,
+            Some(&mut guards),
             hash,
             delivered,
             payer.as_ref().map(|payer| payer.lane_key.deployment),
@@ -446,27 +455,36 @@ impl ClientHandler {
 
     /// End a delivery cleanly: the whole request is on the wire and every byte
     /// was paid for before it was sent. Writes `StreamEnd`, finishes the
-    /// stream, and records the served request.
+    /// stream, and records the served request. `guards` is `None` for the empty
+    /// blob, which holds nothing. A stream that stalls on the `StreamEnd`, with
+    /// a client that does not read, ends as any other stalled write.
+    #[allow(clippy::too_many_arguments)]
     async fn complete_delivery(
         &self,
         send: &mut SendStream,
         recv: &mut RecvStream,
         waits: &mut ServeWaits,
+        mut guards: Option<&mut SendGuards>,
         hash: Hash,
         delivered: u64,
         deployment: Option<super::Deployment>,
     ) -> anyhow::Result<ServeEnd> {
-        waits
-            .time(
-                Wait::Send,
-                self.write_message(send, &ClientMessage::StreamEnd),
-            )
-            .await?;
+        let end = self.write_message(send, &ClientMessage::StreamEnd);
+        let written = match guards.as_deref_mut() {
+            Some(guards) => waits.time(Wait::Send, guards.write(end)).await?,
+            None => waits.time(Wait::Send, end).await.map(|()| true)?,
+        };
+        if !written {
+            return Ok(Self::end_stalled_write(send, recv, hash, delivered));
+        }
         let _ = send.finish();
         // Drain the client's send half to its FIN before `recv` drops, so its
         // finish is not stopped by the implicit `STOP_SENDING(0)` a dropped
         // `RecvStream` issues (see `drain_recv_to_fin`).
-        super::drain_recv_to_fin(recv).await;
+        match guards {
+            Some(guards) => guards.until_ended(super::drain_recv_to_fin(recv)).await,
+            None => super::drain_recv_to_fin(recv).await,
+        }
         // ADR 040: emit the ONE hit sighting for this served request, only after the
         // terminal StreamEnd frame is written — so a serve that fails to finish cleanly
         // is never counted. Fires exactly once per served blob (a multi-range or

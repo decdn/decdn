@@ -40,16 +40,6 @@ impl ResourcePressure {
             pressured: AtomicBool::new(false),
         }
     }
-
-    /// Update and read the hysteresis latch from the live concurrency count.
-    fn update_pressure(&self, streams_in_flight: u32) -> bool {
-        if streams_in_flight >= self.params.max_serves_high {
-            self.pressured.store(true, Ordering::Relaxed);
-        } else if streams_in_flight <= self.params.max_serves_low {
-            self.pressured.store(false, Ordering::Relaxed);
-        }
-        self.pressured.load(Ordering::Relaxed)
-    }
 }
 
 impl LoadShedPolicy for ResourcePressure {
@@ -74,11 +64,23 @@ impl LoadShedPolicy for ResourcePressure {
 
         // Concurrency pressure sheds the miss tier first (it fronts upstream
         // cost and stresses disk/CPU); hits ride until egress is the constraint.
-        if pressured && class == RequestClass::CacheMiss {
+        // With a stalled stream on the node the miss passes: at its first credit
+        // it takes that stream's place.
+        if pressured && class == RequestClass::CacheMiss && !snap.has_stalled_stream {
             return ShedDecision::Shed(ShedReason::NodeAtCapacity);
         }
 
         ShedDecision::Admit
+    }
+
+    /// Update and read the hysteresis latch.
+    fn update_pressure(&self, streams_in_flight: u32) -> bool {
+        if streams_in_flight >= self.params.max_serves_high {
+            self.pressured.store(true, Ordering::Relaxed);
+        } else if streams_in_flight <= self.params.max_serves_low {
+            self.pressured.store(false, Ordering::Relaxed);
+        }
+        self.pressured.load(Ordering::Relaxed)
     }
 
     fn pressure_active(&self) -> bool {

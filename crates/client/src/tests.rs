@@ -1680,3 +1680,36 @@ async fn a_refusal_at_admission_rewinds_the_streams_proof() -> anyhow::Result<()
     }
     Ok(())
 }
+
+/// A node that resets a stalled stream to make room is loaded, not down, so the
+/// mid-stream read names the shed and the node keeps its reputation.
+#[tokio::test]
+async fn a_midstream_shed_is_not_an_unreachable_node() -> anyhow::Result<()> {
+    use iroh::endpoint::{ReadError, VarInt};
+
+    struct ResetBy(u32);
+    impl tokio::io::AsyncRead for ResetBy {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let reset = ReadError::Reset(VarInt::from_u32(self.0));
+            std::task::Poll::Ready(Err(reset.into()))
+        }
+    }
+
+    for (code, cause) in [
+        (
+            decdn_protocol::APP_ERR_RATE_LIMITED,
+            super::Cause::RateLimited,
+        ),
+        (0x3F, super::Cause::Unreachable),
+    ] {
+        let Err(err) = super::read_client_message(&mut ResetBy(code)).await else {
+            anyhow::bail!("a reset stream reads no message");
+        };
+        assert_eq!(super::verdict(&err).cause, cause, "{err:#}");
+    }
+    Ok(())
+}

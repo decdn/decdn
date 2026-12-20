@@ -171,3 +171,23 @@ fn transport_error_types_a_timestamp_refusal_and_leaves_unknown_codes_plain() ->
     assert!(unknown.to_string().starts_with("read response: "));
     Ok(())
 }
+
+/// Past the open, only a shed is typed: a node checks the clock at the open, so
+/// a later `0x04` stays a plain fault of the node.
+#[test]
+fn midstream_error_types_a_shed_and_no_timestamp_refusal() {
+    let shed = midstream_error(
+        "write failed",
+        app_close(APP_ERR_RATE_LIMITED, b"preempted"),
+    );
+    assert_eq!(
+        crate::verdict(&shed).cause,
+        crate::Cause::RateLimited,
+        "{shed:#}"
+    );
+    let forged = midstream_error(
+        "frame read failed",
+        ReadError::Reset(VarInt::from_u32(APP_ERR_TIMESTAMP_SKEW)),
+    );
+    assert_eq!(crate::verdict(&forged).cause, crate::Cause::Unreachable);
+}

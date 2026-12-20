@@ -250,7 +250,7 @@ When the tag set changes, and at boot, the node does these steps in order:
 
 Eviction is one-way. A later `removeTag` lifts the tag refusal and leaves the eviction in place.
 
-An in-flight stream for a listed hash ends at the next chunk boundary, after the node reveals the preimage for the chunk it already delivered. Termination is a stream reset with no `StreamEnd` sentinel, not an error frame. [ADR 005 § `VoucherRejected` semantics](005-protocol.md#voucherrejected-semantics) makes `VoucherRejected` the only `StreamError` that travels mid-stream. The QUIC code is `NO_ERROR`, so the client does not score the node as faulty for a takedown ([ADR 005 § Application error codes](005-protocol.md#application-error-codes)). A client that asks for the hash again gets `Declined` from the open-time gate and tries other nodes.
+An in-flight stream for a listed hash ends at the next chunk boundary, after the node reveals the preimage for the chunk it already delivered. Termination is a stream reset with no `StreamEnd` sentinel, not an error frame. The QUIC code is `NO_ERROR`, so the client does not score the node as faulty for a takedown ([ADR 005 § Application error codes](005-protocol.md#application-error-codes)). A client that asks for the hash again gets `Declined` from the open-time gate and tries other nodes.
 
 ### Serving while chain-stale
 

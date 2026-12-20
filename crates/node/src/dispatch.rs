@@ -33,17 +33,24 @@
 //! # Preemption
 //!
 //! A full work pool does not refuse a newcomer while an unshielded connection
-//! has held its work slot for [`PREEMPT_GRACE`]. The limiter gives the oldest
-//! such slot to the newcomer and closes its holder with `preempted` (#3206).
-//! A connection's [`Shield`] goes up once a payment proof credits it, or once
-//! the node serves it free (ADR 005 § Quote rules), and a shielded connection
-//! is never preempted. This is priority, not refusal: a flood of unpaid
-//! connections cannot lock honest clients out, because each unpaid slot is
-//! up for grabs after the grace, and an attacker keeps the pool only by
-//! dialing faster than the grace, at the cost of a QUIC handshake per slot
-//! per grace. A connection that holds no work slot (parked) is never
-//! preempted, and a parked connection that wakes into a full pool preempts
-//! like a newcomer.
+//! has held its work slot for [`PREEMPT_GRACE`]. The limiter gives the newcomer
+//! the slot that has been up for grabs the longest, and closes its holder with
+//! `preempted` (#3206). So a paid connection between two streams goes after the
+//! unpaid ones that have outstayed the grace, however old it is.
+//!
+//! A connection's [`Shield`] is up while a stream that a payment proof credited
+//! is in service and not stalled (ADR 005 § Stalled streams). It outlasts the
+//! stream by the waiting that the stream still had paid for, at most
+//! [`PREEMPT_GRACE`]. It stays up for good once the node serves the connection
+//! free (ADR 005 § Quote rules). A shielded connection is never preempted.
+//!
+//! This is priority, not refusal: a flood of unpaid connections cannot lock
+//! honest clients out, because each unpaid slot is up for grabs after the
+//! grace, and an attacker keeps the pool only by dialing faster than the grace,
+//! at the cost of a QUIC handshake per slot per grace, or by paying for half a
+//! chunk per slot per grace. A connection that holds no work slot (parked) is
+//! never preempted, and a parked connection that wakes into a full pool
+//! preempts like a newcomer.
 //!
 //! The limiter keeps no per-source state. A source-address key binds no
 //! attacker: a relay-routed connection carries no client address, so an
@@ -52,8 +59,7 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
@@ -67,29 +73,114 @@ use crate::geo_filter::GeoFilter;
 use crate::metrics::Metrics;
 use decdn_common::config::ResolvedSecurity;
 
-/// How long an unshielded connection keeps its work slot safe from
+/// How long a connection that no payment shields keeps its work slot safe from
 /// preemption, from the moment it took the slot. It covers an honest
 /// requester's first answer and first proof (ADR 005 § Unpaid streams: the
 /// node waits 2 s for the first voucher), and it equals the unpaid idle close,
 /// so a connection that opens no stream closes before anyone can preempt it.
 pub const PREEMPT_GRACE: Duration = Duration::from_secs(3);
 
-/// A connection's exemption from preemption. A handler raises it once the
-/// connection has earned its work slot: a payment proof credited the lane, or
-/// the node serves the peer free. It never lowers. Clones share one flag.
+/// A connection's exemption from preemption. A connection earns it with the
+/// streams that a payment proof credited ([`Shield::earn`]), and keeps it for
+/// good once the node serves the peer free ([`Shield::raise`]). Clones share
+/// one state.
 #[derive(Debug, Clone, Default)]
-pub struct Shield(Arc<AtomicBool>);
+pub struct Shield(Arc<Mutex<ShieldState>>);
+
+/// What a [`Shield`] rests on.
+#[derive(Debug, Default)]
+struct ShieldState {
+    /// The node serves the connection free.
+    free: bool,
+    /// Credited streams in service that do not wait on their client.
+    on_node: usize,
+    /// Until when the connection's other credited streams keep the shield up, or
+    /// kept it up: the latest instant that one of them stalls, would have stalled
+    /// had it not ended, or ended.
+    until: Option<Instant>,
+    /// A newcomer took the connection's work slot over.
+    preempted: bool,
+}
 
 impl Shield {
+    fn state(&self) -> MutexGuard<'_, ShieldState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Exempt the connection from preemption for the rest of its life.
     pub fn raise(&self) {
-        self.0.store(true, Ordering::Release);
+        self.state().free = true;
+    }
+
+    /// Shield the connection for one stream that a payment proof credited,
+    /// until the stream stalls or ends.
+    pub fn earn(&self) -> Earned {
+        self.state().on_node += 1;
+        Earned(self.clone())
     }
 
     /// Whether the connection is exempt from preemption.
     #[must_use]
     pub fn is_raised(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        let now = Instant::now();
+        self.unprotected_since(now, now).is_none()
+    }
+
+    /// Since when nothing has protected a connection whose first grace ended at
+    /// `grace_end`, or `None` while something does at `now`.
+    fn unprotected_since(&self, grace_end: Instant, now: Instant) -> Option<Instant> {
+        let state = self.state();
+        if state.free || state.on_node > 0 {
+            return None;
+        }
+        let since = state.until.map_or(grace_end, |until| until.max(grace_end));
+        (since <= now).then_some(since)
+    }
+}
+
+/// One credited stream's part in its connection's [`Shield`]. Its end adds no
+/// time: the shield stays up until the stream's last wait would have stalled,
+/// so a stream that had stalled leaves no shield behind.
+#[derive(Debug)]
+#[must_use = "the stream shields its connection until this drops"]
+pub struct Earned(Shield);
+
+impl Earned {
+    /// Start a wait of the stream on its client. From `stalls_at` on, the
+    /// stream shields nothing, until the guard drops.
+    pub fn wait_on_client(&mut self, stalls_at: Instant) -> EarnedWait<'_> {
+        let mut state = self.0.state();
+        state.on_node = state.on_node.saturating_sub(1);
+        state.until = state.until.max(Some(stalls_at));
+        drop(state);
+        EarnedWait(self)
+    }
+
+    /// Whether a newcomer took the connection's work slot over, which closes
+    /// the connection.
+    #[must_use]
+    pub fn is_preempted(&self) -> bool {
+        self.0.state().preempted
+    }
+}
+
+impl Drop for Earned {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.on_node = state.on_node.saturating_sub(1);
+        state.until = state.until.max(Some(Instant::now()));
+    }
+}
+
+/// One wait of a credited stream on its client, from
+/// [`Earned::wait_on_client`].
+#[derive(Debug)]
+#[must_use = "the wait ends when this drops"]
+pub struct EarnedWait<'a>(&'a Earned);
+
+impl Drop for EarnedWait<'_> {
+    fn drop(&mut self) {
+        self.0.0.state().on_node += 1;
     }
 }
 
@@ -219,8 +310,8 @@ impl Permit {
         self.parked
     }
 
-    /// The connection's exemption from preemption. The handler raises it
-    /// once the connection earns its slot ([`Shield`]).
+    /// The connection's exemption from preemption. The handler earns or raises
+    /// it ([`Shield`]).
     #[must_use]
     pub fn shield(&self) -> Shield {
         self.shield.clone()
@@ -382,31 +473,39 @@ impl Pools {
             .remove(&seq);
     }
 
-    /// Take the slot of the oldest unshielded hold past [`PREEMPT_GRACE`]
-    /// out of its owner's hands, or `None` when no hold qualifies. Returns the
-    /// slot and the closer of the connection that lost it.
+    /// Take the slot of the hold that nothing has protected for the longest time
+    /// ([`Shield::unprotected_since`]) out of its owner's hands, or `None` when
+    /// no hold qualifies. Returns the slot and the closer of the connection that
+    /// lost it.
     fn preempt(&self) -> Option<(OwnedSemaphorePermit, Closer)> {
         let mut holders = self.holders.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
-        let mut taken = None;
-        for (&seq, hold) in &holders.map {
+        let mut candidates: Vec<(Instant, u64)> = holders
+            .map
+            .iter()
+            .map(|(&seq, hold)| (seq, hold, hold.since + PREEMPT_GRACE))
             // `since` grows with `seq`: once one hold is in its grace, every
             // later one is too.
-            if now.saturating_duration_since(hold.since) < PREEMPT_GRACE {
-                break;
-            }
-            if hold.shield.is_raised() {
-                continue;
-            }
-            // `None`: its owner released the slot and forgets it next.
-            if let Some(slot) = hold.take_slot() {
-                taken = Some((seq, slot, Arc::clone(&hold.close)));
-                break;
+            .take_while(|&(_, _, grace_end)| grace_end <= now)
+            .filter_map(|(seq, hold, grace_end)| {
+                let since = hold.shield.unprotected_since(grace_end, now)?;
+                Some((since, seq))
+            })
+            .collect();
+        candidates.sort_unstable();
+        for (_, seq) in candidates {
+            // `take_slot` gives `None` when the owner released the slot and
+            // forgets it next.
+            if let Some(hold) = holders.map.get(&seq)
+                && let Some(slot) = hold.take_slot()
+            {
+                hold.shield.state().preempted = true;
+                let close = Arc::clone(&hold.close);
+                holders.map.remove(&seq);
+                return Some((slot, close));
             }
         }
-        let (seq, slot, close) = taken?;
-        holders.map.remove(&seq);
-        Some((slot, close))
+        None
     }
 }
 
@@ -543,10 +642,6 @@ impl ConnectionLimiter {
             // raises it again.
             self.metrics.dispatch_permit_released();
             self.metrics.dispatch_preempted();
-            tracing::debug!(
-                reason = RejectReason::Preempted.as_str(),
-                "dispatch work pool full: preempted the oldest unshielded connection"
-            );
             close_preempted();
             Ok(slot)
         })?;
@@ -558,8 +653,8 @@ impl ConnectionLimiter {
     ///
     /// On success returns a [`Permit`] that holds a work slot and updates the
     /// in-flight gauge. With the work pool full, the slot is preempted from
-    /// the oldest unshielded connection past [`PREEMPT_GRACE`], which the
-    /// limiter closes with `RATE_LIMITED` and the reason `preempted`. On
+    /// the connection longest without protection past [`PREEMPT_GRACE`], which
+    /// the limiter closes with `RATE_LIMITED` and the reason `preempted`. On
     /// failure returns the [`RejectReason`], records the appropriate metric
     /// counter, and emits a `tracing::debug!` breadcrumb with `reason`/`ip`
     /// so operators investigating a counter spike have something to grep for.
@@ -571,6 +666,11 @@ impl ConnectionLimiter {
         self.admit(
             peer_ip(conn),
             Arc::new(move || {
+                tracing::debug!(
+                    reason = RejectReason::Preempted.as_str(),
+                    peer = %preempted.remote_id(),
+                    "dispatch work pool full: preempted the longest-unprotected connection"
+                );
                 preempted.close(
                     VarInt::from_u32(APP_ERR_RATE_LIMITED),
                     RejectReason::Preempted.as_str().as_bytes(),

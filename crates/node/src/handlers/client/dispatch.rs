@@ -121,10 +121,10 @@ impl ClientHandler {
     /// takes a work slot back when its next stream arrives. With the idle pool
     /// full it keeps its work slot for the unpaid idle only, then closes with
     /// `idle-full`; with the work pool full when a stream arrives, it
-    /// preempts an unpaid connection's slot or closes with `global-full`.
-    /// A connection with no crediting proof and no free stream holds its work
-    /// slot open to preemption once it is
-    /// [`PREEMPT_GRACE`](crate::dispatch::PREEMPT_GRACE) old (#3206).
+    /// preempts an unshielded connection's slot or closes with `global-full`.
+    /// An unshielded connection ([`Shield`](crate::dispatch::Shield)) can lose
+    /// its work slot once it has held it for
+    /// [`PREEMPT_GRACE`](crate::dispatch::PREEMPT_GRACE) (#3206).
     #[allow(clippy::cognitive_complexity, clippy::too_many_lines)] // linear accept/select loop; splitting obscures it.
     pub(super) async fn serve(self: Arc<Self>, conn: Connection) -> anyhow::Result<()> {
         let mut permit = match self.limiter.acquire(&conn) {
@@ -155,8 +155,8 @@ impl ClientHandler {
         // sign for.
         let bound_addr: Arc<ArcSwapOption<Address>> = Arc::new(ArcSwapOption::empty());
         // Set once the node accepts a payment proof on any stream of the
-        // connection; it picks the idle close below, and it shields the
-        // connection's work slot from preemption.
+        // connection; it picks the idle close below. The streams it credits
+        // shield the connection's work slot from preemption.
         let proof_accepted = ProofAccepted::new(permit.shield());
         let peer = conn.remote_id();
 
@@ -187,7 +187,7 @@ impl ClientHandler {
                 accepted = conn.accept_bi() => match accepted {
                     Ok((send, recv)) => {
                         // A parked connection takes a work slot back for this
-                        // stream, preempting an unpaid one if it must. With no
+                        // stream, preempting an unshielded one if it must. With no
                         // slot to take it closes with the `global-full` signal
                         // a fresh dial would get; the close ends the stream
                         // with it.
@@ -773,9 +773,9 @@ impl ClientHandler {
         // A covering partial hit answers with the blocks it holds and the
         // span it serves, not the whole blob (`partial_hit_coverage`).
         let mut partial_hit = false;
-        // The serve tier. The shed gate at admission admits under it and the
-        // first-byte clock records under it. The tier pick ends the clock's
-        // admission phase.
+        // The serve tier. The shed gate at admission admits under it, unless
+        // the own-origin arm raises it, and the first-byte clock records under it.
+        // The tier pick ends the clock's admission phase.
         let request_class;
         let admitted_at = std::time::Instant::now();
         // A node serves a hash only while it holds a live origin attestation
@@ -892,6 +892,20 @@ impl ClientHandler {
                         .await;
                 }
                 decdn_cache::OriginPresence::Present(total) => {
+                    // A seated origin's own backend is its main job, so it sheds
+                    // in the hit tier. A node with a backend and no seat in the
+                    // request's namespace keeps the miss tier, and so does a
+                    // request that names no namespace. The first-byte clock
+                    // keeps the miss class: these bytes come off the origin.
+                    let seated = self
+                        .attestations
+                        .as_ref()
+                        .is_some_and(|a| a.may_attest_own_in(req.namespace_id));
+                    let shed_class = if seated {
+                        RequestClass::CacheHit
+                    } else {
+                        request_class
+                    };
                     let adm = DeferredAdmission::new(
                         req.clone(),
                         ext,
@@ -901,7 +915,7 @@ impl ClientHandler {
                         peer,
                         rate_per_mb,
                         total,
-                        request_class,
+                        shed_class,
                         client_node_id,
                         proof_accepted,
                     );

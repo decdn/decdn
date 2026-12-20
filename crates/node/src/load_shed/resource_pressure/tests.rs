@@ -14,6 +14,7 @@ fn snap(n: u32, c: u32, bps: u64) -> PressureSnapshot {
         streams_in_flight: n,
         client_streams_in_flight: c,
         egress_bps: bps,
+        has_stalled_stream: false,
     }
 }
 
@@ -116,5 +117,26 @@ fn zero_per_client_cap_disables_client_fairness() {
     assert_eq!(
         p.decide(RequestClass::CacheHit, &snap(120, 9_999, 500)),
         ShedDecision::Admit
+    );
+}
+
+#[test]
+fn a_stalled_stream_lets_a_miss_past_concurrency_pressure_only() {
+    let p = ResourcePressure::new(params());
+    let with_stalled = |n, c, bps| PressureSnapshot {
+        has_stalled_stream: true,
+        ..snap(n, c, bps)
+    };
+    assert_eq!(
+        p.decide(RequestClass::CacheMiss, &with_stalled(120, 1, 500)),
+        ShedDecision::Admit
+    );
+    assert_eq!(
+        p.decide(RequestClass::CacheMiss, &with_stalled(120, 10, 500)),
+        ShedDecision::Shed(ShedReason::ClientAtCapacity)
+    );
+    assert_eq!(
+        p.decide(RequestClass::CacheMiss, &with_stalled(120, 1, 1_000)),
+        ShedDecision::Shed(ShedReason::EgressSaturated)
     );
 }

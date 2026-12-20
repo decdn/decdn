@@ -22,7 +22,7 @@
 //!   negative cache and the wedged-provider list (ADR 008). A holder whose
 //!   source fault is not backpressure leaves the pull. A backpressure refusal
 //!   holds its holder off for a short wait instead, up to
-//!   [`MAX_BACKPRESSURE_RETRIES`] waits without a verified byte (#2178).
+//!   [`MAX_BACKPRESSURE_RETRIES`] waits with no leg that delivers (#2178).
 //! - **Funding.** [`NodeFunder`] tops this node's buyer pool up when every
 //!   holder refuses its funding, and the pull continues at the paid frontier
 //!   (#1682).
@@ -77,15 +77,15 @@ const CHUNK_BYTES: u64 = 1024;
 /// node's buyer pool ends a pass, and the next pass runs against the new pool.
 const MAX_POOL_PASSES: usize = 2;
 
-/// Upper bound on backpressure waits without a verified byte (#2178).
+/// Upper bound on backpressure waits with no leg that delivers (#2178).
 ///
 /// A holder that refuses for backpressure is held off for
 /// [`backpressure_backoff`] and asked again. The count is kept across the pull
-/// and resets on each verified byte, so a long pull survives separate cap
-/// events. A holder that refuses again after this many waits leaves the pull,
-/// suppressed for the hash: the refusal has outlasted the time this node's
-/// other pulls need to pay and release the cap, so it is probably not one that
-/// clears by waiting.
+/// and resets when a leg delivers bytes and ends without a fault, so a long pull
+/// survives separate cap events. A holder that refuses again after this many
+/// waits leaves the pull, suppressed for the hash: the refusal has outlasted the
+/// time this node's other pulls need to pay and release the cap, so it is
+/// probably not one that clears by waiting.
 const MAX_BACKPRESSURE_RETRIES: u32 = 6;
 
 /// The first backpressure wait (#2178). Each later wait doubles, up to
@@ -200,7 +200,7 @@ struct NodeSources<'a> {
     /// Every candidate [`Self::admit`] was offered, admitted or not, so a
     /// rediscovery opens none of them again.
     seen: Mutex<HashSet<[u8; 32]>>,
-    /// Backpressure waits since the pull last verified a byte, bounded by
+    /// Backpressure waits since a leg of the pull last delivered, bounded by
     /// [`MAX_BACKPRESSURE_RETRIES`].
     backpressure_waits: AtomicU32,
     /// The handshake's lane, for its holder's first start.
@@ -500,7 +500,7 @@ impl<'a> SourceProvider for NodeSources<'a> {
     /// source fault that is not a decline). A backpressure refusal usually
     /// clears with time, so that holder is held off for
     /// [`backpressure_backoff`] and asked again, until the pull has waited
-    /// [`MAX_BACKPRESSURE_RETRIES`] times without a verified byte (#2178).
+    /// [`MAX_BACKPRESSURE_RETRIES`] times with no leg that delivers (#2178).
     fn on_outcome(&self, holder: &Holder, outcome: LaneOutcome<'_>) -> OutcomeAction {
         let (pk, rate_per_mb, speculative, span) = {
             let holders = self.lock_holders();

@@ -3794,7 +3794,8 @@ impl UpstreamPull {
     ///
     /// A node stops our send half only once it needs nothing more from us: a
     /// completed delivery leaves a `StreamEnd` on the wire, a mid-stream rejection a
-    /// `StreamError`. The write half and the read half run in lock-step in the
+    /// `StreamError`. A loaded node also stops it, with `RATE_LIMITED`, to end a
+    /// stalled stream. The write half and the read half run in lock-step in the
     /// receive loop, so a raw voucher-write failure — the end-of-stream
     /// `STOP_SENDING(0)` a node emits when it finishes and drops `recv` — would
     /// otherwise mask that terminal signal and abort a complete, paid fetch (or
@@ -3911,6 +3912,9 @@ impl UpstreamPull {
             ))),
             // The ceiling stays typed: it is terminal, not a peer to fail over from.
             Ok(Err(read_err)) if read_err.is::<BlobTooLarge>() => Err(read_err),
+            // So does a shed: the write failed because the node had ended the
+            // stream to make room, which is no fault of the node's.
+            Ok(Err(read_err)) if read_err.is::<UpstreamRateLimited>() => Err(read_err),
             Ok(Err(read_err)) => Err(write_err.context(format!(
                 "no terminal signal after the voucher write failed; recovery read failed: \
                  {read_err:#}"
@@ -4620,14 +4624,11 @@ async fn write_message(send: &mut SendStream, msg: &ClientMessage) -> anyhow::Re
     // The encode is ours; the write below is the peer's connection.
     let payload = encode_message(msg)
         .map_err(|e| anyhow::anyhow!("encode failed: {e}").context(LocalPullFault))?;
-    // A mid-stream voucher write, past the open handshake: `APP_ERR_RATE_LIMITED`
-    // (`0x10`) is only ever sent before any application stream exists (ADR 005
-    // § Application error codes), so it cannot reach this site. Keep the plain text
-    // rather than route through `transport_error` — typing a shed here would trust
-    // that invariant instead of scoping the recovery to the open-stage sites.
+    // A loaded node can shed the stream here, past the open (ADR 005 § Stalled
+    // streams), and a shed is no evidence against the node.
     write_frame(send, &payload)
         .await
-        .map_err(|e| anyhow::anyhow!("write failed: {e}"))
+        .map_err(|e| rate_limited::midstream_error("write failed", e))
 }
 
 /// Read the open-stage `StreamResponse` together with its trailing
@@ -4659,14 +4660,11 @@ async fn read_stream_response(
 async fn read_client_message<R: tokio::io::AsyncRead + Unpin>(
     recv: &mut R,
 ) -> anyhow::Result<ClientMessage> {
-    // A mid-stream read, past the open handshake. `0x10` reaches only the
-    // open-stage sites (`connect` / `open_bi` / the initial request write and
-    // [`read_stream_response`]), never here — the limiters shed before any stream
-    // exists (ADR 005 § Application error codes). Plain text, not `transport_error`.
     // Capped at one full `ChunkData` interval, the largest message after the open.
+    // A loaded node can shed the stream here, as in [`write_message`].
     let frame = read_frame(recv, decdn_protocol::MAX_CHUNK_FRAME)
         .await
-        .map_err(|e| anyhow::anyhow!("frame read failed: {e}"))?;
+        .map_err(|e| rate_limited::midstream_error("frame read failed", e))?;
     let (msg, _rest) = decode_message::<ClientMessage>(&frame)
         .map_err(|e| anyhow::anyhow!("decode failed: {e}"))?;
     Ok(msg)

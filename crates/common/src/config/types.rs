@@ -1009,7 +1009,8 @@ pub struct LoadShedConfig {
     pub policy: Option<String>,
     /// Serving egress budget in Mbps; `0` disables the egress ceiling.
     pub egress_budget_mbps: Option<u64>,
-    /// Concurrency high-water mark (start shedding misses at/above).
+    /// Concurrency high-water mark (at/above it, shed misses, or end a
+    /// stalled stream to make room).
     pub max_concurrent_serves_high: Option<u32>,
     /// Concurrency low-water mark (resume at/below).
     pub max_concurrent_serves_low: Option<u32>,

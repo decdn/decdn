@@ -21,7 +21,8 @@
 //! another client's serves nor hold a blob against capacity eviction, and a
 //! client cannot pass its own cap with streams it has not paid yet. No
 //! load-shed gate runs at the first credit: the node has taken the payer's
-//! proof, so it serves the stream.
+//! proof, so it serves the stream. On a pressured node the stream takes the
+//! place of a stalled one there ([`ClientHandler::take_hold`]).
 //!
 //! The empty blob sells no byte and skips admission. A free stream, one this
 //! node quoted zero, admits at once with its hold and no funding gate.
@@ -35,7 +36,7 @@ use super::{
     Hash, LaneDeliveryState, LaneId, Mutex, PublicKey, RecvStream, SendStream, ServeRejectReason,
     StreamRequest, StreamRequestExt,
 };
-use crate::dispatch::Shield;
+use crate::dispatch::{Earned, Shield};
 use crate::load_shed::{RequestClass, ShedSlot};
 use crate::pool_view::{Lifecycle, PoolStatus, ReadPriority};
 
@@ -152,7 +153,7 @@ pub(super) struct Admitted {
 pub(super) struct ServeHold {
     /// The stream's load-shed slot: per-client from admission, node-wide too
     /// from the first credit.
-    shed: ShedSlot,
+    pub(super) shed: ShedSlot,
     /// The pin that keeps capacity eviction away from the stream's blob, from
     /// the first credit.
     pin: Option<decdn_cache::InUse>,
@@ -166,8 +167,9 @@ pub(super) struct ServeHold {
 /// with the paid idle close (ADR 005 § Unpaid streams, § Connection lifetime).
 /// Every stream on the connection shares one mark.
 ///
-/// It also carries the connection's dispatch [`Shield`]: a crediting proof,
-/// or a free stream, exempts the connection from work-slot preemption.
+/// It also carries the connection's dispatch [`Shield`]: a credited stream
+/// exempts the connection from work-slot preemption until it stalls, and a
+/// free stream exempts it for good.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ProofAccepted {
     paid: Arc<AtomicBool>,
@@ -183,10 +185,11 @@ impl ProofAccepted {
         }
     }
 
-    /// Mark the connection as one that has paid, and shield it.
-    pub(super) fn mark(&self) {
+    /// Mark the connection as one that has paid, and shield it for the stream
+    /// that a proof just credited.
+    pub(super) fn mark(&self) -> Earned {
         self.paid.store(true, Ordering::Release);
-        self.shield.raise();
+        self.shield.earn()
     }
 
     /// Shield a connection the node serves free (ADR 005 § Quote rules). It
@@ -462,12 +465,13 @@ impl ClientHandler {
     }
 
     /// Take the rest of a stream's hold of `hash`: count its slot against the
-    /// node and pin the blob. A second call does nothing.
+    /// node, which on a pressured node ends the longest-stalled stream, and pin
+    /// the blob. A stream takes it once: a free one at admission, a paid one at
+    /// its first credit.
     pub(super) fn take_hold(&self, hold: &mut ServeHold, hash: Hash) {
-        if hold.pin.is_none() {
-            hold.shed.promote();
-            hold.pin = Some(self.cache.hold_in_use(hash));
-        }
+        hold.shed.promote();
+        self.shed.relieve();
+        hold.pin = Some(self.cache.hold_in_use(hash));
     }
 
     /// The load-shed gate: whether the node takes one more stream of the open's
