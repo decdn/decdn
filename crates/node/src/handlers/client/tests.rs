@@ -671,6 +671,99 @@ impl PoolStateStore for SlowRecordStore {
     }
 }
 
+/// A store whose `forget` starts a returning client's registration of the same
+/// lane, and gives it time to finish before the row goes.
+struct ReturningClientStore {
+    inner: decdn_incentive::MemoryPoolStateStore,
+    handler: std::sync::OnceLock<std::sync::Weak<ClientHandler>>,
+    returning: std::sync::Mutex<Option<LaneState>>,
+    registration: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl PoolStateStore for ReturningClientStore {
+    fn load_all(&self) -> Result<Vec<LaneState>, StoreError> {
+        self.inner.load_all()
+    }
+
+    fn record(&self, state: &LaneState) -> Result<(), StoreError> {
+        self.inner.record(state)
+    }
+
+    fn forget(&self, key: LaneKey) -> Result<(), StoreError> {
+        let handler = self.handler.get().and_then(std::sync::Weak::upgrade);
+        let returning = self.returning.lock().expect("returning").take();
+        if let (Some(handler), Some(state)) = (handler, returning) {
+            let registration = std::thread::spawn(move || {
+                handler
+                    .register_lane(TEST_DEPLOYMENT, state)
+                    .expect("register the returning lane");
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+            while !registration.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            *self.registration.lock().expect("registration") = Some(registration);
+        }
+        self.inner.forget(key)
+    }
+
+    fn get(&self, key: LaneKey) -> Result<Option<LaneState>, StoreError> {
+        self.inner.get(key)
+    }
+}
+
+/// A client that returns while the lane GC drops its lane gets a whole new lane:
+/// the drop removes the map entry and the store row as one step, so it cannot
+/// take the row of the lane registered in its place.
+#[tokio::test]
+async fn a_lane_registered_during_its_drop_keeps_its_store_row() {
+    let lane = LaneState::hydrate(
+        B256::repeat_byte(0xA3),
+        Address::repeat_byte(0x12),
+        Address::repeat_byte(0x23),
+        U256::from(10u64),
+        u64::MAX,
+        U256::ZERO,
+        U256::ZERO,
+        None,
+        decdn_incentive::LaneChain::NONE,
+    );
+    let store = Arc::new(ReturningClientStore {
+        inner: decdn_incentive::MemoryPoolStateStore::new(),
+        handler: std::sync::OnceLock::new(),
+        returning: std::sync::Mutex::new(Some(lane.clone())),
+        registration: std::sync::Mutex::new(None),
+    });
+    store.record(&lane).expect("record the old lane");
+    let metrics = Arc::new(Metrics::new());
+    let (handler, _dir) =
+        handler_over_store(&metrics, Arc::clone(&store) as Arc<dyn PoolStateStore>).await;
+    store
+        .handler
+        .set(Arc::downgrade(&handler))
+        .expect("handler set once");
+
+    let dropped = handler
+        .forget_unpaid_lanes(TEST_DEPLOYMENT, std::time::Duration::ZERO)
+        .await;
+    assert_eq!(dropped, 1);
+    let registration = store.registration.lock().expect("registration").take();
+    registration
+        .expect("the client returned during the drop")
+        .join()
+        .expect("registration");
+
+    assert!(
+        handler.lanes.contains_key(&tid(lane.key())),
+        "the returning client's lane is live"
+    );
+    assert!(
+        store.get(lane.key()).expect("read the row").is_some(),
+        "the returning client's lane keeps its store row"
+    );
+    assert_eq!(handler.lane_count.load(Ordering::Relaxed), 1);
+}
+
 /// #2701: only the stream that wins the lane's vacant slot records the fresh
 /// zero lane. A racing first stream that recorded too would overwrite a voucher
 /// the winner's lane recorded in between, and roll the stored frontier back.

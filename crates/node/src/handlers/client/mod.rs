@@ -2125,38 +2125,50 @@ impl ClientHandler {
     /// under its lock and nothing but the map and the caller's `state` holds a
     /// handle to it, so no stream can pay into a dropped lane. Returns whether
     /// it dropped the lane.
+    ///
+    /// The store row goes while the map entry is locked, as
+    /// [`Self::register_lane`] records it. A client that returns during the drop
+    /// therefore registers after it, and keeps both its entry and its row. A row
+    /// the store refuses to drop keeps its lane.
     async fn forget_lane_if(
         &self,
         lane: LaneId,
         state: &Arc<Mutex<LaneDeliveryState>>,
         condition: impl FnOnce(&LaneDeliveryState) -> bool,
     ) -> bool {
-        {
-            let Ok(guard) = state.try_lock() else {
-                return false;
-            };
-            if !condition(&guard)
-                || self
-                    .lanes
-                    .remove_if(&lane, |_, held| Arc::strong_count(held) == 2)
-                    .is_none()
-            {
-                return false;
-            }
+        // A pass can drop thousands of lanes, so it yields between them.
+        tokio::task::consume_budget().await;
+        let Some(route) = self.pool_route(lane.deployment) else {
+            return false;
+        };
+        let Ok(guard) = state.try_lock() else {
+            return false;
+        };
+        if !condition(&guard) {
+            return false;
+        }
+        let mut refused = None;
+        let removed = self.lanes.remove_if(&lane, |_, held| {
+            Arc::strong_count(held) == 2
+                && route
+                    .store
+                    .forget(lane.key)
+                    .map_err(|e| refused = Some(e))
+                    .is_ok()
+        });
+        if let Some(e) = refused {
+            tracing::warn!(
+                pool_id = %lane.key.pool_id,
+                signer = %lane.key.signer,
+                error = %e,
+                "failed to drop a lane from the lane store"
+            );
+        }
+        if removed.is_none() {
+            return false;
         }
         self.tune_lane_gauge(-1);
-        match self.forget_lane(lane).await {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!(
-                    pool_id = %lane.key.pool_id,
-                    signer = %lane.key.signer,
-                    error = %e,
-                    "failed to drop a lane from the lane store"
-                );
-                false
-            }
-        }
+        true
     }
 
     /// Minimum gap between insufficient-deposit `warn!` lines (#1520).

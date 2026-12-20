@@ -76,6 +76,9 @@ pub trait PoolStateStore: Send + Sync {
     /// [`flush`](PoolStateStore::flush); it is not required to fsync before
     /// returning `Ok`.
     ///
+    /// Implementations MUST NOT block, as for [`record`](PoolStateStore::record):
+    /// the node calls this inline while it holds a lock on its lane map.
+    ///
     /// # Errors
     ///
     /// Returns a [`StoreError`] if the underlying delete fails.
