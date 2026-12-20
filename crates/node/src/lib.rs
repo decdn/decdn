@@ -41,6 +41,7 @@ pub mod dispatch;
 pub mod fee_shares;
 pub mod geo_filter;
 pub mod handlers;
+pub(crate) mod handshake_gate;
 pub mod load_shed;
 pub mod metrics;
 pub mod net;

@@ -39,6 +39,7 @@ use crate::dht::{DhtRateLimiter, ParticipatingSet, RecordStore, RecordStoreConfi
 use crate::dispatch::ConnectionLimiter;
 use crate::handlers::client::{ClientHandler, ClientProtocol, MAX_CLIENT_STREAMS};
 use crate::handlers::dht::DhtHandler;
+use crate::handshake_gate::{HandshakeGate, UNVALIDATED_PER_SEC};
 use crate::metrics;
 use crate::payment_settlement::PoolSettlementService;
 use crate::pool_store::PersistentPoolStateStore;
@@ -772,6 +773,7 @@ struct ServeInputs {
     client_handler: Arc<ClientHandler>,
     dht_handler: Arc<DhtHandler>,
     blacklist_ready_rx: oneshot::Receiver<crate::blacklist_watcher::InitialSyncResult>,
+    metrics: Arc<metrics::Metrics>,
 }
 
 /// Serve phase of [`run`] (#1253): build the paid-delivery router behind the
@@ -792,6 +794,7 @@ async fn serve_until_shutdown(
         client_handler,
         dht_handler,
         blacklist_ready_rx,
+        metrics,
     } = serve_in;
 
     // No Client or DHT ALPN is registered before the mandatory first
@@ -805,6 +808,7 @@ async fn serve_until_shutdown(
     // rather than ever serving un-vetted content.
     let router = gate_listener_on_blacklist_sync(blacklist_ready_rx, || {
         Router::builder(ep.clone())
+            .incoming_filter(HandshakeGate::new(UNVALIDATED_PER_SEC, metrics).into_filter())
             .accept(ClientProtocol::ALPN, ClientProtocol::new(client_handler))
             .accept(DhtHandler::ALPN, dht_handler)
             .spawn()
@@ -2484,6 +2488,7 @@ pub async fn run(
             client_handler: ch.client_handler,
             dht_handler: ch.dht_handler,
             blacklist_ready_rx: ch.blacklist_ready_rx,
+            metrics: Arc::clone(&infra.node_metrics),
         },
     )
     .await?;

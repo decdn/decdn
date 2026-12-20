@@ -885,6 +885,36 @@ refusals also count in `decdn_serve_stream_rejected_load_shed_miss_total`.
   `per_peer_burst` under `[serve.rate_limit]`. That does not stop a flood from
   many NodeIds.
 
+## Handshake flood
+
+**Symptoms:** new connections take one extra round trip. Open connections and
+downloads are not affected.
+
+**Detect:** `decdn_dispatch_address_validation_retries_total` rises.
+
+**What it means:** more than 100 direct connection attempts a second arrive
+without a proven source address. The node answers the rest with a QUIC `Retry`
+and keeps no state for them
+([ADR 005 § Connection lifetime](../adr/005-protocol.md#connection-lifetime)).
+Compare the rate with `decdn_inbound_connections_direct_total`, which counts
+finished handshakes:
+
+- It stays flat: the attempts are forged, and the limit does its work.
+- It rises too: real clients connect this fast, or an attacker uses its own
+  addresses.
+
+**Act:**
+
+- Against forged addresses, do nothing unless the flood fills the link or the CPU.
+  Then ask the host or its upstream to filter it. The source addresses are forged,
+  so a firewall rule on them blocks the wrong hosts.
+- Against real addresses, a firewall rule on the sources works, because each one
+  has answered the `Retry`.
+
+A client that dials two direct addresses of the node at once can fail with
+`received an invalid Retry Token` while the counter rises, because of a fault in
+its QUIC library. A new dial can succeed.
+
 ## Origin misses its own content
 
 **Symptoms:** clients get `NotFound` or `Declined` for a hash the origin
