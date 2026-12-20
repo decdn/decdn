@@ -291,6 +291,28 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         registry.migrate(from, hex"");
     }
 
+    /// No move reaches back into its own chain, so a walk of `migratedTo`
+    /// always ends.
+    function test_migrate_chainNeverLoops() public {
+        _migrate();
+        vm.prank(to);
+        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.MigrationTargetUsed.selector, from));
+        registry.migrate(from, hex"");
+
+        uint256 thirdPk = 0xF00D;
+        address third = vm.addr(thirdPk);
+        bytes memory sig = _accept(thirdPk, to, third);
+        vm.prank(to);
+        registry.migrate(third, sig);
+
+        vm.startPrank(third);
+        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.MigrationTargetUsed.selector, from));
+        registry.migrate(from, hex"");
+        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.MigrationTargetUsed.selector, to));
+        registry.migrate(to, hex"");
+        vm.stopPrank();
+    }
+
     function test_migrate_revertsWhenCallerNotRegistered() public {
         address stranger = _newOp("stranger");
         vm.prank(stranger);
@@ -456,5 +478,46 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         assertFalse(oa.isAuthorizedOrigin(1, from));
         assertEq(oa.getOrigins(1).length, 0);
         assertEq(oa.assignedNamespaceCount(), 0);
+    }
+
+    /// A removal of the old address follows a migration and a prune to the
+    /// seat, and the event names the address that lost it.
+    function test_removeOrigin_ofOldAddressUnseatsMigratedSeat() public {
+        OriginAssignment oa = _seatFrom(1);
+        _migrate();
+        oa.pruneInactiveOrigin(1, from);
+        address publisher = makeAddr("publisher");
+
+        vm.expectEmit(true, true, true, true, address(oa));
+        emit OriginAssignment.OriginRemoved(1, to, publisher);
+        vm.prank(publisher);
+        oa.removeOrigin(1, from);
+
+        assertFalse(oa.isAuthorizedOrigin(1, to));
+        assertEq(oa.getOrigins(1).length, 0);
+        assertEq(oa.assignedNamespaceCount(), 0);
+    }
+
+    /// A move and a prune ahead of a removal that names the seated address
+    /// do not save the seat: the removal follows one hop to it.
+    function test_removeOrigin_ofSeatedAddressSurvivesOneMoreMove() public {
+        OriginAssignment oa = _seatFrom(1);
+        _migrate();
+        oa.pruneInactiveOrigin(1, from);
+        uint256 thirdPk = 0xF00D;
+        address third = vm.addr(thirdPk);
+        bytes memory sig = _accept(thirdPk, to, third);
+        vm.prank(to);
+        registry.migrate(third, sig);
+        oa.pruneInactiveOrigin(1, to);
+        address publisher = makeAddr("publisher");
+
+        vm.expectEmit(true, true, true, true, address(oa));
+        emit OriginAssignment.OriginRemoved(1, third, publisher);
+        vm.prank(publisher);
+        oa.removeOrigin(1, to);
+
+        assertFalse(oa.isAuthorizedOrigin(1, third));
+        assertEq(oa.getOrigins(1).length, 0);
     }
 }
