@@ -54,8 +54,8 @@
 //!   floor (`redeem_interval_secs` is capped well below it at config load), so it
 //!   redeems every lane worth the gas before the owner can `reclaim`. A lane below
 //!   the redemption floors is left for the owner to reclaim — spending more gas than
-//!   it recovers is not worth it — and a node offline for the whole grace window
-//!   forfeits its unredeemed vouchers, a node-ops failure, not a protocol gap.
+//!   it recovers is not worth it — or dropped by the cap on dust lanes. A node
+//!   offline for the whole grace window forfeits its unredeemed vouchers, a node-ops failure, not a protocol gap.
 //!   The pre-submit pool read gives the redeemer the pool's lifecycle, so it
 //!   drops a drained lane, or one whose deadline falls within the landing
 //!   slack, instead of submitting a claim `redeemMany` rejects as `PoolClosed`.
@@ -67,7 +67,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use alloy::contract::Error as ContractError;
@@ -91,7 +91,7 @@ use tracing::{Instrument as _, debug, error, info, warn};
 
 use crate::chain_events::boot_retry::BootRetry;
 use crate::chain_events::timed;
-use crate::handlers::client::{ClientHandler, LaneActivityClock};
+use crate::handlers::client::{ClientHandler, LaneActivityClock, LaneId, RefusedDrops};
 use crate::metrics::Metrics;
 use crate::onchain_tx::{TxOutcome, send_and_await_receipt};
 use crate::pool_view::{
@@ -354,6 +354,16 @@ impl RejectedClaims {
     /// Hold `key`'s claim `owed` out of later redemptions.
     fn hold(&self, key: LaneKey, owed: U256) {
         self.lock().insert(key, owed);
+    }
+
+    /// Whether `key`'s claim `owed` is held out.
+    fn holds(&self, key: &LaneKey, owed: U256) -> bool {
+        self.lock().get(key).is_some_and(|held| owed <= *held)
+    }
+
+    /// Stop holding `key`, whose lane is gone.
+    fn release(&self, key: &LaneKey) {
+        self.lock().remove(key);
     }
 
     /// Release and return the dead lanes.
@@ -724,7 +734,12 @@ impl<P: Provider + Clone + 'static> PoolSettlementService<P> {
             deployment,
             idle_secs: idle_secs(redeem_interval.as_secs()),
         };
-        let refresher = tokio::spawn(pool_refresh_loop(view, handler, deployment, closed));
+        let refresher = tokio::spawn(pool_refresh_loop(
+            view,
+            Arc::clone(&handler),
+            deployment,
+            closed,
+        ));
 
         let redeemer = tokio::spawn(redeemer_loop(
             contract.clone(),
@@ -741,6 +756,10 @@ impl<P: Provider + Clone + 'static> PoolSettlementService<P> {
             recorder.clone(),
             rejected.clone(),
             schedule.clone(),
+            DustCap {
+                handler: Arc::downgrade(&handler),
+                keep: MAX_DUST_LANES,
+            },
         ));
 
         Ok(Self {
@@ -941,7 +960,7 @@ impl ClosedPools {
 
     /// Forget the lane `key`: no further voucher on it can be redeemed.
     async fn forget_lane(&self, key: LaneKey) {
-        let lane = crate::handlers::client::LaneId {
+        let lane = LaneId {
             deployment: self.deployment,
             key,
         };
@@ -1751,6 +1770,153 @@ async fn pool_refresh_loop<P: Provider + Clone + 'static>(
     }
 }
 
+/// How many dust lanes ([`DustLane`]) the node keeps per payment pool contract.
+/// The redeemer deals lanes over chunks ([`chunk_redemptions`]), and a dust
+/// claim redeems only in a chunk that clears the chunk floor. At the default 300
+/// lanes a chunk, this many dust lanes fill 55 chunks. At the default 0.05 USDC
+/// chunk floor, all of them clear once the other claims add about 2.75 USDC,
+/// spread evenly over the chunks.
+const MAX_DUST_LANES: usize = 16_384;
+
+/// A dust lane, as a sweep loads it: an idle lane of this node that owes more
+/// than zero and less than the idle floor, and that has no recorded redemption.
+struct DustLane {
+    key: LaneKey,
+    owed: U256,
+    expiry: u64,
+}
+
+/// The dust lanes among `states`, where `idle` names the idle lanes.
+fn dust_lanes(
+    states: &[LaneState],
+    paid: &PaidWatermarks,
+    self_address: Address,
+    idle_floor: U256,
+    idle: impl Fn(&LaneKey) -> bool,
+) -> Vec<DustLane> {
+    states
+        .iter()
+        .filter(|st| st.provider == self_address && lane_paid(paid, st).is_zero())
+        .filter(|st| idle(&st.key()))
+        .map(|st| DustLane {
+            key: st.key(),
+            owed: st.owed(),
+            expiry: st.expiry,
+        })
+        .filter(|lane| !lane.owed.is_zero() && lane.owed < idle_floor)
+        .collect()
+}
+
+/// The cap on the dust lanes the node keeps (#3277).
+///
+/// A pool owner can sign a new signer for every request, and a dust claim
+/// redeems only in a chunk that clears the chunk floor. Without a cap such lanes
+/// grow without bound, and they dilute the chunks the small honest claims
+/// redeem in.
+struct DustCap {
+    /// The handler that drops the lanes. Weak, because the handler holds a hint
+    /// sender, and the redeemer ends once every hint sender is gone.
+    handler: Weak<ClientHandler>,
+    /// How many dust lanes to keep: [`MAX_DUST_LANES`].
+    keep: usize,
+}
+
+impl DustCap {
+    /// Drop the lowest lanes of `dust` until `keep` are left, and give up their
+    /// claims. `dust` holds the dust lanes a sweep loaded
+    /// ([`dust_lanes`]), and the sweep must have finished without a chain fault:
+    /// each lane then had its chance to redeem, and no `redeemMany` of the sweep
+    /// is in flight. The one exception is a failed store flush, which skips the
+    /// submit and is no chain fault.
+    ///
+    /// A claim the node cannot collect goes first: its capability has expired,
+    /// its pool cannot pay, or the pool refused it ([`RejectedClaims`]). Then the
+    /// lowest claim goes first: to outrank an honest lane a payer must owe more,
+    /// and a chunk that owes enough redeems.
+    ///
+    /// A lane with a recorded redemption is kept, because the pool pays nothing
+    /// for a replay of its vouchers. A lane whose claim grew since the sweep, or
+    /// that a stream holds, is kept, and the next lowest goes in its place.
+    #[allow(clippy::too_many_arguments)]
+    async fn trim(
+        &self,
+        deployment: Deployment,
+        dust: Vec<DustLane>,
+        idle_floor: U256,
+        store: &dyn PoolStateStore,
+        paid: &PaidWatermarks,
+        pool_view: &PoolProjection,
+        rejected: &RejectedClaims,
+        metrics: &Metrics,
+    ) {
+        if dust.len() <= self.keep {
+            return;
+        }
+        let Some(handler) = self.handler.upgrade() else {
+            return;
+        };
+        let now = unix_now();
+        // The sweep records what it redeemed on the store row. A row that does
+        // not read keeps its lane.
+        let mut ranked: Vec<(bool, U256, LaneKey)> = Vec::with_capacity(dust.len());
+        for lane in dust {
+            tokio::task::consume_budget().await;
+            let unpaid = matches!(
+                store.get(lane.key),
+                Ok(Some(row)) if lane_paid(paid, &row).is_zero()
+            );
+            if unpaid {
+                let collectable = !capability_expired(lane.expiry, now)
+                    && pool_is_redeemable(pool_view.snapshot(lane.key.pool_id), now)
+                    && !rejected.holds(&lane.key, lane.owed);
+                ranked.push((collectable, lane.owed, lane.key));
+            }
+        }
+        let excess = ranked.len().saturating_sub(self.keep);
+        if excess == 0 {
+            return;
+        }
+        ranked.sort_unstable_by_key(|(collectable, owed, _)| (*collectable, *owed));
+        let (mut dropped, mut uncollectable) = (0usize, 0usize);
+        let mut forfeited = U256::ZERO;
+        let mut refused = RefusedDrops::default();
+        for (collectable, owed, key) in ranked {
+            if dropped == excess {
+                break;
+            }
+            match handler
+                .forget_dust_lane(LaneId { deployment, key }, owed)
+                .await
+            {
+                Ok(true) => {
+                    rejected.release(&key);
+                    dropped = dropped.saturating_add(1);
+                    if collectable {
+                        forfeited = forfeited.saturating_add(owed);
+                    } else {
+                        uncollectable = uncollectable.saturating_add(1);
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => refused.add(e),
+            }
+        }
+        refused.warn(deployment, "dust");
+        metrics.lanes_dropped_dust_by(u64::try_from(dropped).unwrap_or(u64::MAX));
+        info!(
+            chain_id = deployment.chain_id,
+            payment_pool = %deployment.payment_pool,
+            idle_floor_micro_usdc = %idle_floor,
+            keep = self.keep,
+            dropped,
+            uncollectable,
+            forfeited_micro_usdc = %forfeited,
+            still_above_cap = excess.saturating_sub(dropped),
+            "dropped the lowest dust lanes above the cap"
+        );
+    }
+}
+
 /// Redemption task: chunk lanes' accrued claims and `redeemMany` a chunk once
 /// its aggregate unredeemed value clears the floor, driven by three sources —
 /// advisory hints ([`LaneKey`]) from the voucher-accept path, a low-frequency
@@ -1778,6 +1944,9 @@ async fn pool_refresh_loop<P: Provider + Clone + 'static>(
 /// retry. Hints for a parked lane stay dropped until a sweep finishes without a
 /// chain fault. Parking delays only the hint path: the sweep retries every lane
 /// each interval, and an idle lane still wakes a sweep, so no claim strands.
+///
+/// A sweep without a chain fault then trims the dust lanes to the cap
+/// ([`DustCap::trim`]).
 #[allow(clippy::too_many_arguments)]
 async fn redeemer_loop<P: Provider + Clone>(
     contract: PaymentPool::PaymentPoolInstance<P>,
@@ -1794,6 +1963,7 @@ async fn redeemer_loop<P: Provider + Clone>(
     recorder: SettlementRecorder,
     rejected: RejectedClaims,
     schedule: RedeemSchedule,
+    dust_cap: DustCap,
 ) {
     let mut ticker = tokio::time::interval(redeem_interval);
     let interval_secs = redeem_interval.as_secs();
@@ -1862,6 +2032,9 @@ async fn redeemer_loop<P: Provider + Clone>(
         let ages = activity.ages().await;
         next_wake = next_idle_wake(&states, &paid, self_address, &ages, idle, swept_at);
         schedule.publish(Some(swept_at), next_sweep_at(next_tick_at, next_wake));
+        let dust = dust_lanes(&states, &paid, self_address, floors.idle, |key| {
+            is_idle(&ages, key, idle)
+        });
         let chain_fault = redeem_sweep(
             &contract,
             &store,
@@ -1880,9 +2053,22 @@ async fn redeemer_loop<P: Provider + Clone>(
         .await;
         // Release the parked lanes only after a sweep without a chain fault. A
         // sweep with a fault keeps the whole set: one failed attempt per lane
-        // per interval, the sweep's own batched retry.
+        // per interval, the sweep's own batched retry. The dust cap waits for a
+        // clean sweep too: a claim in a chunk that did not land may still redeem.
         if !chain_fault {
             parked.clear();
+            dust_cap
+                .trim(
+                    activity.deployment,
+                    dust,
+                    floors.idle,
+                    store.as_ref(),
+                    &paid,
+                    &pool_view,
+                    &rejected,
+                    &metrics,
+                )
+                .await;
         }
     }
     debug!("PaymentPool redeemer loop ended (all hint senders dropped)");
@@ -1989,7 +2175,8 @@ pub struct RedeemFloors {
     /// An idle lane redeems once its unredeemed value reaches this, alone when
     /// its chunk stays below [`Self::chunk`]
     /// (`blockchain.payment_chains[].redeem_idle_floor_micro_usdc`). Never
-    /// above [`Self::chunk`].
+    /// above [`Self::chunk`]. An idle lane below it that was never redeemed is
+    /// dust, which the node caps ([`DustCap`]).
     idle: U256,
 }
 
@@ -2556,7 +2743,8 @@ async fn redeem_sweep<P: Provider + Clone>(
     }
     // Publish the pending-redemption total once per sweep. This is the whole
     // planned set, before the floors defer any dust — a lane below the
-    // floor is still owed and rides a later sweep, so counting it here is what
+    // floor is still owed and rides a later sweep, unless the dust cap drops it
+    // first, so counting it here is what
     // makes the gauge "USDC waiting to be redeemed" rather than "redeeming now".
     metrics.set_unredeemed_usdc(sum_unredeemed(&plans));
     // Only when there is something to measure. An empty plan set is the HEALTHY

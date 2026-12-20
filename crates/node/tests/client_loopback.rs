@@ -8968,52 +8968,168 @@ async fn a_stale_stream_on_a_warm_connection_is_typed_and_refused_alone() -> any
     Ok(())
 }
 
-/// Open a stream, send the voucher that opens `ledger`'s chain at zero, wait
-/// until the node has recorded it in `store`, and leave before the first reveal.
-async fn open_ledger_chain_and_leave(
-    client_ep: &Endpoint,
+/// A server that registers lanes from capabilities its pool owner signs, and one
+/// client holding such a capability and the ledger it pays from.
+struct CapabilityClient {
+    handler: Arc<ClientHandler>,
+    metrics: Arc<Metrics>,
+    store: Arc<MemoryPoolStateStore>,
     target: EndpointAddr,
-    hash: [u8; 32],
-    ext: &StreamRequestExt,
-    signer: &PrivateKeySigner,
-    ledger: &PoolLedger,
-    store: &MemoryPoolStateStore,
-) -> anyhow::Result<()> {
-    let conn = client_ep
-        .connect(target, ALPN_CLIENT)
-        .await
-        .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
-    let (mut send, _recv) = open_paid_stream(&conn, hash, Some(ext)).await?;
-    ledger
-        .issue(
-            0,
+    server_ep: Endpoint,
+    server_task: tokio::task::JoinHandle<()>,
+    client_ep: Endpoint,
+    signer: Arc<PrivateKeySigner>,
+    grant: decdn_incentive::SignedCapability,
+    ledger: Arc<PoolLedger>,
+}
+
+impl CapabilityClient {
+    async fn spawn(cache: CacheEngine) -> anyhow::Result<Self> {
+        let store = Arc::new(MemoryPoolStateStore::new());
+        let store_dyn: Arc<dyn PoolStateStore> = Arc::clone(&store) as _;
+        let pool_owner = PrivateKeySigner::random();
+        let view = Arc::new(FixedRemainingPoolView {
+            owner: pool_owner.address(),
+            remaining: U256::from(50_000_000u64),
+        });
+        let server_sk = fresh_key();
+        let server_id = server_sk.public();
+        let metrics = Arc::new(Metrics::new());
+        let limiter = permissive_limiter(&metrics);
+        let handler = build_handler_configured(
+            server_id,
+            &operator_signer(),
+            &metrics,
+            limiter,
+            cache,
+            store_dyn,
             RATE_PER_MB,
-            decdn_client::EpochAction::Open,
-            |cum, commit| {
-                open_chain(
-                    &mut send,
-                    signer,
-                    commit.chain_root,
-                    RATE_PER_MB,
-                    cum.amount,
-                    0,
-                )
-            },
-        )
-        .await?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while store
-        .get(lane_key(signer.address()))?
-        .is_none_or(|lane| lane.last_signature().is_none())
-    {
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "the node never took the root voucher"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+            |deps| support::set_pool_view(deps, view),
+        )?;
+        let (server_ep, server_addr) =
+            local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
+        let server_task = spawn_server(server_ep.clone(), Arc::clone(&handler));
+        let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
+        let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
+        let signer = Arc::new(PrivateKeySigner::random());
+        let grant = decdn_incentive::Capability {
+            signer: signer.address(),
+            spending_cap: 10_000_000,
+            pool_id: pool_id(),
+            expiry: u64::MAX,
+        }
+        .sign(&pool_owner, &payment_domain())?;
+        Ok(Self {
+            handler,
+            metrics,
+            store,
+            target,
+            server_ep,
+            server_task,
+            client_ep,
+            signer,
+            grant,
+            ledger: Arc::new(PoolLedger::new(Cumulative::default())),
+        })
     }
-    conn.close(0u32.into(), b"done");
-    Ok(())
+
+    /// Open a stream, send the voucher that opens the ledger's chain at zero,
+    /// wait until the node has recorded it, and leave before the first reveal.
+    async fn open_chain_and_leave(&self, hash: decdn_cache::Hash) -> anyhow::Result<()> {
+        let node_id = B256::from(*self.client_ep.id().as_bytes());
+        let mut ext = binding_ext(&self.signer, node_id)?;
+        ext.capability = Some(decdn_protocol::client::WireCapability {
+            spending_cap: self.grant.capability.spending_cap,
+            expiry: self.grant.capability.expiry,
+            owner_signature: self.grant.signature.as_bytes().to_vec(),
+        });
+        let conn = self
+            .client_ep
+            .connect(self.target.clone(), ALPN_CLIENT)
+            .await
+            .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
+        let (mut send, _recv) = open_paid_stream(&conn, *hash.as_bytes(), Some(&ext)).await?;
+        let open = decdn_client::EpochAction::Open;
+        self.ledger
+            .issue(0, RATE_PER_MB, open, |cum, commit| {
+                let root = commit.chain_root;
+                open_chain(&mut send, &self.signer, root, RATE_PER_MB, cum.amount, 0)
+            })
+            .await?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self
+            .lane()?
+            .is_none_or(|lane| lane.last_signature().is_none())
+        {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "the node never took the root voucher"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        conn.close(0u32.into(), b"done");
+        Ok(())
+    }
+
+    /// The client's lane row on the node.
+    fn lane(&self) -> anyhow::Result<Option<LaneState>> {
+        Ok(self.store.get(lane_key(self.signer.address()))?)
+    }
+
+    /// Run `pass` until it drops a lane: it keeps the client's lane until the
+    /// node's stream lets go of it.
+    async fn drop_lane<F: Future<Output = usize>>(
+        &self,
+        pass: impl Fn() -> F,
+    ) -> anyhow::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pass().await == 0 {
+            anyhow::ensure!(Instant::now() < deadline, "the pass never dropped the lane");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        anyhow::ensure!(self.lane()?.is_none(), "the lane leaves the store");
+        Ok(())
+    }
+
+    /// Fetch `payload` whole on the client's ledger, with no voucher rejected,
+    /// and check that the node's claim is what the client has paid in all.
+    async fn fetch(&self, hash: decdn_cache::Hash, payload: &[u8]) -> anyhow::Result<()> {
+        let deposit = U256::from(50_000_000u64);
+        let ctx = pool_context(&self.client_ep, Arc::clone(&self.signer), deposit)
+            .with_capability(self.grant.clone());
+        let got = stream_fetch_shared(
+            &self.client_ep,
+            self.target.clone(),
+            &ctx,
+            &self.ledger,
+            &stream_domain(),
+            *hash.as_bytes(),
+            0,
+            now_us(),
+            PullDeadlines::whole_transfer(Duration::from_secs(15)),
+            0,
+            0,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("fetch: {e:#}"))?;
+        anyhow::ensure!(got.as_ref() == payload, "fetched bytes match");
+        anyhow::ensure!(
+            counter(&self.metrics, "decdn_serve_stream_voucher_rejected_total")? == 0,
+            "the client draws no voucher rejection"
+        );
+        let owed = self.lane()?.map(|lane| lane.owed());
+        let paid = self.ledger.committed().amount;
+        anyhow::ensure!(
+            owed == Some(paid) && paid > U256::ZERO,
+            "the lane holds what the client paid: node {owed:?}, client {paid}"
+        );
+        Ok(())
+    }
+
+    async fn shutdown(self) -> anyhow::Result<()> {
+        shutdown([self.server_task], [&self.client_ep, &self.server_ep]).await?;
+        Ok(())
+    }
 }
 
 /// #3275: the lane GC drops a lane whose only voucher opened a chain at zero,
@@ -9025,109 +9141,82 @@ async fn open_ledger_chain_and_leave(
 async fn a_client_returns_after_its_unpaid_lane_is_dropped() -> anyhow::Result<()> {
     let payload: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 239) as u8).collect();
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
-    let store = Arc::new(MemoryPoolStateStore::new());
-    let store_dyn: Arc<dyn PoolStateStore> = Arc::clone(&store) as _;
-    let deposit = U256::from(50_000_000u64);
-    let pool_owner = PrivateKeySigner::random();
-    let view = Arc::new(FixedRemainingPoolView {
-        owner: pool_owner.address(),
-        remaining: deposit,
-    });
-    let server_sk = fresh_key();
-    let server_id = server_sk.public();
-    let metrics = Arc::new(Metrics::new());
-    let limiter = permissive_limiter(&metrics);
-    let handler = build_handler_configured(
-        server_id,
-        &operator_signer(),
-        &metrics,
-        limiter,
-        cache,
-        store_dyn,
-        RATE_PER_MB,
-        |deps| support::set_pool_view(deps, Arc::clone(&view) as _),
-    )?;
-    let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
-    let server_task = spawn_server(server_ep.clone(), Arc::clone(&handler));
-    let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
+    let client = CapabilityClient::spawn(cache).await?;
 
-    let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
-    let signer = Arc::new(PrivateKeySigner::random());
-    let grant = decdn_incentive::Capability {
-        signer: signer.address(),
-        spending_cap: 10_000_000,
-        pool_id: pool_id(),
-        expiry: u64::MAX,
-    }
-    .sign(&pool_owner, &payment_domain())?;
-    let mut ext = binding_ext(&signer, B256::from(*client_ep.id().as_bytes()))?;
-    ext.capability = Some(decdn_protocol::client::WireCapability {
-        spending_cap: grant.capability.spending_cap,
-        expiry: grant.capability.expiry,
-        owner_signature: grant.signature.as_bytes().to_vec(),
-    });
-    let ledger = Arc::new(PoolLedger::new(Cumulative::default()));
-
-    open_ledger_chain_and_leave(
-        &client_ep,
-        target.clone(),
-        *hash.as_bytes(),
-        &ext,
-        &signer,
-        &ledger,
-        store.as_ref(),
-    )
-    .await?;
+    client.open_chain_and_leave(hash).await?;
     anyhow::ensure!(
-        ledger.chain_root().is_some(),
+        client.ledger.chain_root().is_some(),
         "the ledger must hold a live chain"
     );
-    let key = lane_key(signer.address());
+    client
+        .drop_lane(|| {
+            client
+                .handler
+                .forget_unpaid_lanes(loopback_deployment(), Duration::ZERO)
+        })
+        .await?;
+    client.fetch(hash, &payload).await?;
+    client.shutdown().await
+}
 
-    // The pass keeps the lane until the node's stream lets go of it.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while handler
-        .forget_unpaid_lanes(loopback_deployment(), Duration::ZERO)
-        .await
-        == 0
-    {
+/// #3277: a client whose dust lane the cap dropped returns with the same ledger,
+/// which stands above the node's fresh lane. Its next voucher, with the next
+/// preimage if its chain is live, restores its whole claim, so the fetch
+/// completes with no voucher rejected. The first fetch leaves the client on a
+/// live chain with reveals no voucher has folded, on a live chain a residual
+/// voucher opened, or on a sealed voucher.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_returns_after_its_dust_lane_is_dropped() -> anyhow::Result<()> {
+    // A client pays for wire bytes, so this blob's encoding fills two chunks.
+    let wire = 2 * CHUNK_BYTES;
+    let whole_len = (0..wire)
+        .rev()
+        .find(|len| support::bao_wire_len_whole(*len) <= wire)
+        .unwrap_or(0);
+    anyhow::ensure!(
+        support::bao_wire_len_whole(whole_len) == wire,
+        "the blob must leave no residual"
+    );
+    let whole_chunks = vec![0x5Eu8; usize::try_from(whole_len)?];
+    let residual = vec![0x3Cu8; 3 * 1024 * 1024 + 512 * 1024];
+    let sub_chunk = vec![0x4Du8; 400_000];
+    for (first, second, live_chain, unfolded) in [
+        (&whole_chunks, &sub_chunk, true, true),
+        (&residual, &sub_chunk, true, false),
+        (&sub_chunk, &residual, false, false),
+    ] {
+        let (cache, first_hash, second_hash, _cache_tmp) =
+            cache_with_two_blobs(first, second).await?;
+        let client = CapabilityClient::spawn(cache).await?;
+        client.fetch(first_hash, first).await?;
+        let lane = client
+            .lane()?
+            .ok_or_else(|| anyhow::anyhow!("the first fetch pays a lane"))?;
+        let owed = lane.owed();
         anyhow::ensure!(
-            Instant::now() < deadline,
-            "the pass never dropped the unpaid lane"
+            client.ledger.chain_root().is_some() == live_chain
+                && (owed > lane.last_amount()) == unfolded,
+            "after a {} byte fetch: live chain {}, owed {owed}, last voucher {}",
+            first.len(),
+            client.ledger.chain_root().is_some(),
+            lane.last_amount()
         );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        let id = decdn_node::handlers::client::LaneId {
+            deployment: loopback_deployment(),
+            key: lane.key(),
+        };
+        client
+            .drop_lane(|| async {
+                let dropped = client.handler.forget_dust_lane(id, owed).await;
+                usize::from(dropped.unwrap_or(false))
+            })
+            .await?;
+        client
+            .fetch(second_hash, second)
+            .await
+            .map_err(|e| anyhow::anyhow!("after a {} byte fetch: {e:#}", first.len()))?;
+        client.shutdown().await?;
     }
-    anyhow::ensure!(store.get(key)?.is_none(), "the lane leaves the store");
-
-    let ctx = pool_context(&client_ep, Arc::clone(&signer), deposit).with_capability(grant);
-    let got = stream_fetch_shared(
-        &client_ep,
-        target,
-        &ctx,
-        &ledger,
-        &stream_domain(),
-        *hash.as_bytes(),
-        0,
-        now_us(),
-        PullDeadlines::whole_transfer(Duration::from_secs(15)),
-        0,
-        0,
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("the returning client's fetch: {e:#}"))?;
-    anyhow::ensure!(got.as_ref() == payload.as_slice(), "returned bytes match");
-    anyhow::ensure!(
-        counter(&metrics, "decdn_serve_stream_voucher_rejected_total")? == 0,
-        "the returning client draws no voucher rejection"
-    );
-    let owed = store.get(key)?.map(|lane| lane.owed());
-    anyhow::ensure!(
-        owed == Some(ledger.committed().amount) && owed > Some(U256::ZERO),
-        "the new lane holds what the client paid: node {owed:?}, client {}",
-        ledger.committed().amount
-    );
-
-    shutdown([server_task], [&client_ep, &server_ep]).await?;
     Ok(())
 }
 

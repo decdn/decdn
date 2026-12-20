@@ -285,6 +285,279 @@ fn mocked_getpool_view(
     (view, projection, asserter)
 }
 
+/// A client handler over `store` for the pool the redeemer tests settle, with
+/// the directory of its cache.
+async fn handler_over(
+    store: &Arc<dyn PoolStateStore>,
+    metrics: &Arc<Metrics>,
+) -> Result<(Arc<ClientHandler>, tempfile::TempDir)> {
+    let dir = tempfile::tempdir()?;
+    let domain = alloy::sol_types::eip712_domain! { name: "t", version: "1", };
+    let deps = crate::handlers::client::ClientHandlerDeps::new(
+        iroh::SecretKey::generate().public(),
+        Arc::clone(metrics),
+        Arc::new(crate::dispatch::ConnectionLimiter::new(
+            &decdn_common::config::ResolvedSecurity::default(),
+            Arc::clone(metrics),
+        )),
+        decdn_cache::CacheEngine::open(dir.path(), Vec::new(), 16).await?,
+        Arc::new(alloy::signers::local::PrivateKeySigner::random()),
+        domain.clone(),
+        domain,
+        crate::handlers::client::PoolRoute::new(test_deployment(), Arc::clone(store)),
+        1,
+        16,
+        U256::ZERO,
+        crate::load_shed::LoadShedController::from_config(
+            &decdn_common::config::ResolvedLoadShed {
+                policy: decdn_common::config::LoadShedPolicyKind::AlwaysAdmit,
+                ..Default::default()
+            },
+        ),
+    );
+    Ok((Arc::new(ClientHandler::new(deps)?), dir))
+}
+
+/// The first byte of each lane's signer in `store`, in order.
+fn stored_signers(store: &dyn PoolStateStore) -> Result<Vec<u8>> {
+    let mut signers: Vec<u8> = store
+        .load_all()?
+        .iter()
+        .filter_map(|lane| lane.signer.first().copied())
+        .collect();
+    signers.sort_unstable();
+    Ok(signers)
+}
+
+/// The dust lanes of a sweep are the idle lanes of this node that owe more than
+/// zero and less than the idle floor, with no recorded redemption.
+#[test]
+fn dust_lanes_are_idle_unredeemed_and_below_the_idle_floor() {
+    let floor = 100;
+    let active = owed_lane(5, 10);
+    let mut partly_redeemed = owed_lane(6, 10);
+    partly_redeemed.paid_cumulative = U256::from(3u64);
+    let mut of_another_node = owed_lane(7, 10);
+    of_another_node.provider = Address::repeat_byte(0x99);
+    let states = [
+        owed_lane(1, 0),
+        owed_lane(2, 1),
+        owed_lane(3, floor - 1),
+        owed_lane(4, floor),
+        active.clone(),
+        partly_redeemed,
+        of_another_node,
+    ];
+    let dust = dust_lanes(
+        &states,
+        &PaidWatermarks::default(),
+        Address::from([20u8; 20]),
+        U256::from(floor),
+        |key| *key != active.key(),
+    );
+    let found: Vec<Address> = dust.iter().map(|lane| lane.key.signer).collect();
+    assert_eq!(found, [2u8, 3].map(Address::repeat_byte));
+}
+
+/// The dust lane of `state` as a sweep loads it.
+fn swept(state: &LaneState) -> DustLane {
+    DustLane {
+        key: state.key(),
+        owed: state.owed(),
+        expiry: state.expiry,
+    }
+}
+
+/// Trim `dust` to `keep` lanes over an idle floor of 100, with pool 1 open and
+/// pool 2 drained.
+async fn trim_to(
+    keep: usize,
+    dust: Vec<DustLane>,
+    handler: &Arc<ClientHandler>,
+    store: &dyn PoolStateStore,
+    rejected: &RejectedClaims,
+    metrics: &Metrics,
+) {
+    let pools = open_pools();
+    pools.record_read(
+        PoolId::from([2u8; 32]),
+        PoolStatus {
+            owner: Address::from([1u8; 20]),
+            remaining: U256::ZERO,
+            lifecycle: Lifecycle::Open,
+        },
+    );
+    let cap = DustCap {
+        handler: Arc::downgrade(handler),
+        keep,
+    };
+    cap.trim(
+        test_deployment(),
+        dust,
+        U256::from(100u64),
+        store,
+        &PaidWatermarks::default(),
+        &pools,
+        rejected,
+        metrics,
+    )
+    .await;
+}
+
+/// #3277: the cap first drops the claims the node cannot collect, though they
+/// are the highest: one on an expired capability, one on a drained pool, and one
+/// the pool refused. It then drops the lowest claim. At the cap it drops
+/// nothing.
+#[tokio::test]
+async fn the_dust_cap_drops_uncollectable_claims_then_the_lowest() -> Result<()> {
+    let metrics = Arc::new(Metrics::new());
+    let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
+    let mut expired = owed_lane(4, 70);
+    expired.expiry = 1;
+    let mut drained = owed_lane(5, 80);
+    drained.pool_id = PoolId::from([2u8; 32]);
+    let refused = owed_lane(6, 90);
+    let lanes = [
+        owed_lane(1, 20),
+        owed_lane(2, 10),
+        owed_lane(3, 30),
+        expired,
+        drained,
+        refused.clone(),
+    ];
+    for lane in &lanes {
+        store.record(lane)?;
+    }
+    let (handler, _dir) = handler_over(&store, &metrics).await?;
+    let rejected = RejectedClaims::default();
+    rejected.hold(refused.key(), refused.owed());
+
+    let dust = || lanes.iter().map(swept).collect();
+    trim_to(6, dust(), &handler, store.as_ref(), &rejected, &metrics).await;
+    assert_eq!(stored_signers(store.as_ref())?, [1, 2, 3, 4, 5, 6]);
+
+    trim_to(3, dust(), &handler, store.as_ref(), &rejected, &metrics).await;
+    assert_eq!(stored_signers(store.as_ref())?, [1, 2, 3]);
+    assert!(
+        !rejected.holds(&refused.key(), refused.owed()),
+        "a dropped lane leaves no held claim behind"
+    );
+
+    trim_to(2, dust(), &handler, store.as_ref(), &rejected, &metrics).await;
+    assert_eq!(stored_signers(store.as_ref())?, [1, 3]);
+    ensure_metric_lines(
+        &metrics,
+        &["decdn_lanes_dropped_dust_total 4", "decdn_lanes_open 2"],
+    )
+}
+
+/// The cap does not count a lane the sweep redeemed, in part or in full. It
+/// keeps a lane whose claim grew since the sweep, and drops the next lowest in
+/// its place.
+#[tokio::test]
+async fn the_dust_cap_keeps_lanes_that_were_redeemed_or_paid_since_the_sweep() -> Result<()> {
+    let metrics = Arc::new(Metrics::new());
+    let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
+    let lanes = [
+        owed_lane(1, 10),
+        owed_lane(2, 20),
+        owed_lane(3, 30),
+        owed_lane(4, 40),
+    ];
+    for lane in &lanes {
+        store.record(lane)?;
+    }
+    let (handler, _dir) = handler_over(&store, &metrics).await?;
+    let [redeemed, grown, lower, higher] = lanes;
+    store.set_paid_cumulative(redeemed.key(), U256::from(3u64))?;
+    let mut grown = swept(&grown);
+    grown.owed = U256::from(15u64);
+    let dust = vec![swept(&redeemed), grown, swept(&lower), swept(&higher)];
+
+    let rejected = RejectedClaims::default();
+    trim_to(2, dust, &handler, store.as_ref(), &rejected, &metrics).await;
+    assert_eq!(stored_signers(store.as_ref())?, [1, 2, 4]);
+    Ok(())
+}
+
+/// A clean sweep trims the dust lanes it loaded to the cap. A lane that is still
+/// active is no dust, though it owes the least.
+#[tokio::test]
+async fn a_clean_sweep_trims_the_dust_lanes() -> Result<()> {
+    let metrics = Arc::new(Metrics::new());
+    let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
+    let active = owed_lane(1, 5);
+    for lane in [
+        &active,
+        &owed_lane(2, 10),
+        &owed_lane(3, 20),
+        &owed_lane(4, 30),
+    ] {
+        store.record(lane)?;
+    }
+    let (handler, _dir) = handler_over(&store, &metrics).await?;
+    let (contract, _asserter) = mocked_getwatermarks_pool(&[]);
+    let (tx, handle) = spawn_redeemer_capped(
+        contract,
+        Arc::clone(&store),
+        RedeemFloors::new(U256::from(1_000u64), U256::from(100u64)),
+        LaneActivity {
+            clock: LaneActivityClock::with_stamped_lanes(&[LaneId {
+                deployment: test_deployment(),
+                key: active.key(),
+            }]),
+            deployment: test_deployment(),
+            idle_secs: 3_600,
+        },
+        Duration::from_secs(1),
+        Arc::clone(&metrics),
+        DustCap {
+            handler: Arc::downgrade(&handler),
+            keep: 1,
+        },
+    );
+
+    await_metric_line(&metrics, "decdn_lanes_dropped_dust_total 2").await?;
+    drop(tx);
+    handle.await?;
+    assert_eq!(stored_signers(store.as_ref())?, [1, 4]);
+    Ok(())
+}
+
+/// A sweep that hits a chain fault drops no dust lane: a claim in a chunk that
+/// did not land may still redeem.
+#[tokio::test]
+async fn a_faulted_sweep_trims_no_dust_lane() -> Result<()> {
+    let metrics = Arc::new(Metrics::new());
+    let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
+    // Together the lanes clear the chunk floor, so each sweep reads the chain.
+    for lane in [owed_lane(1, 60), owed_lane(2, 70)] {
+        store.record(&lane)?;
+    }
+    let (handler, _dir) = handler_over(&store, &metrics).await?;
+    // Nothing queued: every read fails.
+    let (contract, _asserter) = mocked_getwatermarks_pool(&[]);
+    let (tx, handle) = spawn_redeemer_capped(
+        contract,
+        Arc::clone(&store),
+        RedeemFloors::new(U256::from(100u64), U256::from(100u64)),
+        no_activity(3_600),
+        Duration::from_secs(1),
+        Arc::clone(&metrics),
+        DustCap {
+            handler: Arc::downgrade(&handler),
+            keep: 0,
+        },
+    );
+
+    // The second failed read follows the end of the first sweep.
+    await_metric_line(&metrics, "decdn_redemption_reconcile_failures_total 2").await?;
+    drop(tx);
+    handle.await?;
+    assert_eq!(stored_signers(store.as_ref())?, [1, 2]);
+    ensure_metric_lines(&metrics, &["decdn_lanes_dropped_dust_total 0"])
+}
+
 /// Admit path (i): a pool the projection has not observed triggers ONE
 /// `getPool`; a solvent pool is folded into the projection and admitted. A
 /// second request is a projection hit and issues no further `getPool`.
@@ -3148,6 +3421,14 @@ fn spawn_redeemer<P: Provider + Clone + 'static>(
     )
 }
 
+/// A dust cap with no handler, which drops nothing.
+fn no_dust_cap() -> DustCap {
+    DustCap {
+        handler: Weak::new(),
+        keep: MAX_DUST_LANES,
+    }
+}
+
 /// [`spawn_redeemer`] with explicit floors and activity clock.
 fn spawn_redeemer_with<P: Provider + Clone + 'static>(
     contract: PaymentPool::PaymentPoolInstance<P>,
@@ -3156,6 +3437,22 @@ fn spawn_redeemer_with<P: Provider + Clone + 'static>(
     activity: LaneActivity,
     interval: Duration,
     metrics: Arc<Metrics>,
+) -> (mpsc::Sender<LaneKey>, JoinHandle<()>) {
+    let dust_cap = no_dust_cap();
+    spawn_redeemer_capped(
+        contract, store, floors, activity, interval, metrics, dust_cap,
+    )
+}
+
+/// [`spawn_redeemer_with`] and an explicit dust cap.
+fn spawn_redeemer_capped<P: Provider + Clone + 'static>(
+    contract: PaymentPool::PaymentPoolInstance<P>,
+    store: Arc<dyn PoolStateStore>,
+    floors: RedeemFloors,
+    activity: LaneActivity,
+    interval: Duration,
+    metrics: Arc<Metrics>,
+    dust_cap: DustCap,
 ) -> (mpsc::Sender<LaneKey>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(8);
     let handle = tokio::spawn(redeemer_loop(
@@ -3173,6 +3470,7 @@ fn spawn_redeemer_with<P: Provider + Clone + 'static>(
         test_recorder(),
         RejectedClaims::default(),
         RedeemSchedule::default(),
+        dust_cap,
     ));
     (tx, handle)
 }
@@ -5281,6 +5579,7 @@ mod redeem_schedule {
             test_recorder(),
             RejectedClaims::default(),
             schedule.clone(),
+            no_dust_cap(),
         ));
         let published = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -5331,6 +5630,7 @@ mod redeem_schedule {
             test_recorder(),
             RejectedClaims::default(),
             schedule.clone(),
+            no_dust_cap(),
         ));
         let wait_for = |pred: Box<dyn Fn(Option<u64>) -> bool + Send>| {
             let schedule = schedule.clone();

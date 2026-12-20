@@ -890,6 +890,14 @@ pub struct DecdnMetrics {
     /// nothing. A steady rate shows capabilities that register lanes and never
     /// pay. Operator-visible name: `decdn_lanes_dropped_unpaid_total`.
     pub lanes_dropped_unpaid: Counter,
+    /// Lanes dropped because the node held more dust lanes than it keeps
+    /// (#3277): idle lanes that owe more than zero and less than the idle floor,
+    /// with no recorded redemption. Claims the node cannot collect go first, then
+    /// the lowest, and the node gives them up. A steady rate shows many signers
+    /// that each pay very little: a pool owner that spreads dust, or a large
+    /// publisher with small clients.
+    /// Operator-visible name: `decdn_lanes_dropped_dust_total`.
+    pub lanes_dropped_dust: Counter,
     /// Lanes with value owed that the redeemer skipped because the signer's
     /// capability has expired, or expires within the redeemer's landing slack
     /// (ADR 003 §Revocation). The contract pays 0 for an expired capability, so
@@ -2930,6 +2938,10 @@ recorders! {
 
     /// `n` old lanes were dropped because they had paid nothing.
     lanes_dropped_unpaid_by(n: u64) => lanes_dropped_unpaid.inc_by(n);
+
+    /// `n` lanes were dropped because the node held more dust lanes than it
+    /// keeps.
+    lanes_dropped_dust_by(n: u64) => lanes_dropped_dust.inc_by(n);
 
     /// `n` lanes were dropped from a redeem batch by the pre-submit on-chain
     /// watermark reconciliation because the chain already shows them settled to
