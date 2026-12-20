@@ -1,32 +1,32 @@
-//! Two-layer token-bucket rate limiter for inbound `cdn/client/v1` requests
+//! Per-peer token-bucket rate limiter for inbound `cdn/client/v1` requests
 //! (ADR 005 §Request rate limiting).
 //!
 //! A thin serve-flavoured wrapper over the shared
-//! [`crate::rate_limit::LayeredRateLimiter`] engine, like
+//! [`crate::rate_limit::PeerRateLimiter`] engine, like
 //! [`crate::dht::rate_limit`]: it pins the serve-specific operator-visible
-//! metric names (via a private metrics sink). The layering and narrowest-first
-//! ordering (per-peer → global) live in the shared engine.
+//! metric names (via a private metrics sink). The buckets live in the shared
+//! engine.
 //!
 //! The client handler charges one token per stream, before it reads the
 //! request. A refused stream is reset with `RATE_LIMITED` and gets no signed
-//! response, so a flood of unpaid requests reaches neither a signature, an
+//! response, so what a peer sends past its rate reaches neither a signature, an
 //! origin `HEAD` nor a chain read.
 
 use std::sync::Arc;
 
 use crate::metrics::Metrics;
-use crate::rate_limit::{LayeredRateLimiter, RateLimitConfig, RateLimitMetricsSink, RejectLayer};
+use crate::rate_limit::{PeerRateLimiter, RateLimitConfig, RateLimitMetricsSink, RateLimited};
 
 /// Routes shared-limiter metric events to the serve operator-visible counters
 /// (`decdn_serve_rate_limit_*`), like the DHT sink, with one
 /// difference: a refusal is not counted here. A refused stream is an inbound
 /// failure, and the client handler's dispatch sink counts every failed end on
 /// exactly one reason ([`crate::metrics::INBOUND_FAILURE_REASONS`]), so it
-/// counts the refusal on the layer's `rejected_*` counter when the stream ends.
+/// counts the refusal on `rejected_per_peer` when the stream ends.
 struct ServeRateLimitMetrics(Arc<Metrics>);
 
 impl RateLimitMetricsSink for ServeRateLimitMetrics {
-    fn rejected(&self, _layer: RejectLayer) {}
+    fn rejected(&self) {}
 
     fn prune_sweep_per_peer(&self) {
         self.0.serve_rate_limit_prune_sweep_per_peer();
@@ -37,10 +37,10 @@ impl RateLimitMetricsSink for ServeRateLimitMetrics {
     }
 }
 
-/// Two-layer rate limiter for inbound `cdn/client/v1` requests. Newtype over
-/// the shared [`LayeredRateLimiter`] that injects the serve metrics sink.
+/// Per-peer rate limiter for inbound `cdn/client/v1` requests. Newtype over
+/// the shared [`PeerRateLimiter`] that injects the serve metrics sink.
 #[allow(missing_debug_implementations)]
-pub struct ServeRateLimiter(LayeredRateLimiter);
+pub struct ServeRateLimiter(PeerRateLimiter);
 
 impl ServeRateLimiter {
     /// Build a limiter straight from the resolved `[serve.rate_limit]` section.
@@ -51,22 +51,22 @@ impl ServeRateLimiter {
         resolved: &decdn_common::config::ResolvedServe,
         metrics: Arc<Metrics>,
     ) -> Self {
-        Self(LayeredRateLimiter::new(
+        Self(PeerRateLimiter::new(
             &RateLimitConfig::from(resolved),
             Arc::new(ServeRateLimitMetrics(metrics)),
         ))
     }
 
-    /// Try to admit one inbound request. See [`LayeredRateLimiter::check`].
+    /// Try to admit one inbound request. See [`PeerRateLimiter::check`].
     ///
     /// The limiter counts no refusal itself: a caller that is refused must end
     /// the stream as `ResetCause::RateLimited`, which the client handler's
-    /// dispatch sink counts on the layer's `serve_rate_limit_rejected_*`.
+    /// dispatch sink counts on `serve_rate_limit_rejected_per_peer`.
     ///
     /// # Errors
     ///
-    /// Returns the layer that refused the request.
-    pub fn check(&self, peer_node_id: &crate::dht::routing::NodeId) -> Result<(), RejectLayer> {
+    /// [`RateLimited`] when the peer's bucket is empty.
+    pub fn check(&self, peer_node_id: &crate::dht::routing::NodeId) -> Result<(), RateLimited> {
         self.0.check(peer_node_id)
     }
 

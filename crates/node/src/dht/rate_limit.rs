@@ -1,18 +1,17 @@
-//! Two-layer token-bucket rate limiter for `cdn/dht/v1` inbound traffic
+//! Per-peer token-bucket rate limiter for `cdn/dht/v1` inbound traffic
 //! (ADR 022 §DHT Rate Limiting).
 //!
 //! This is a thin DHT-flavoured wrapper over the shared
-//! [`crate::rate_limit::LayeredRateLimiter`] engine: it pins the
+//! [`crate::rate_limit::PeerRateLimiter`] engine: it pins the
 //! DHT-specific operator-visible metric names (via a private metrics sink)
-//! and re-exports the config/reject types under DHT names.
-//! The layering, narrowest-first ordering, keyspace bound, and batch-token
-//! accounting all live in the shared engine — see its
-//! module docs.
+//! and re-exports the config type under a DHT name. The buckets, the keyspace
+//! bound and the batch-token accounting all live in the shared engine — see
+//! its module docs.
 
 use std::sync::Arc;
 
 use crate::metrics::Metrics;
-use crate::rate_limit::{LayeredRateLimiter, RateLimitConfig, RateLimitMetricsSink, RejectLayer};
+use crate::rate_limit::{PeerRateLimiter, RateLimitConfig, RateLimitMetricsSink, RateLimited};
 
 #[cfg(test)]
 use std::time::Duration;
@@ -21,33 +20,16 @@ use std::time::Duration;
 use crate::dht::routing::NodeId;
 
 /// Resolved DHT rate-limit configuration. See ADR 022 §DHT Rate Limiting.
-/// [`Default`] returns the ADR 022 values (per-peer 20/40, global 1000/2000).
+/// [`Default`] returns the ADR 022 values (20/40).
 pub type DhtRateLimitConfig = RateLimitConfig;
 
-/// Layer that triggered a `cdn/dht/v1` rejection. Alias of the shared
-/// [`RejectLayer`]; the `per_peer`/`global` label strings are stable.
-pub type DhtRejectLayer = RejectLayer;
-
 /// Routes shared-limiter metric events to the DHT operator-visible counters
-/// (`decdn_dht_rate_limit_*`): one unlabeled Counter per layer, per the
-/// sibling-counter convention recorded in
-/// `adr/appendix-observability.md` § Reason splits. Operators recover the
-/// rolled-up rate with
-/// `sum(rate({__name__=~"decdn_dht_rate_limit_rejected_(per_peer|global)_total"}[1m]))`.
-///
-/// **This is a choice, not a backend limitation** — `iroh_metrics` supports
-/// per-field labels: `DecdnMetrics::streams_active` is a `Family<L, M>`
-/// (a private field). Each layer here has an unrelated remedy (one abusive peer,
-/// aggregate load), so no alert spans the family and a shared label would buy
-/// nothing.
+/// (`decdn_dht_rate_limit_*`).
 struct DhtRateLimitMetrics(Arc<Metrics>);
 
 impl RateLimitMetricsSink for DhtRateLimitMetrics {
-    fn rejected(&self, layer: RejectLayer) {
-        match layer {
-            RejectLayer::Global => self.0.dht_rate_limit_rejected_global(),
-            RejectLayer::PerPeer => self.0.dht_rate_limit_rejected_per_peer(),
-        }
+    fn rejected(&self) {
+        self.0.dht_rate_limit_rejected_per_peer();
     }
 
     fn prune_sweep_per_peer(&self) {
@@ -59,16 +41,16 @@ impl RateLimitMetricsSink for DhtRateLimitMetrics {
     }
 }
 
-/// Two-layer rate limiter for inbound `cdn/dht/v1` requests. Newtype over the
-/// shared [`LayeredRateLimiter`] that injects the DHT metrics sink.
+/// Per-peer rate limiter for inbound `cdn/dht/v1` requests. Newtype over the
+/// shared [`PeerRateLimiter`] that injects the DHT metrics sink.
 #[allow(missing_debug_implementations)]
-pub struct DhtRateLimiter(LayeredRateLimiter);
+pub struct DhtRateLimiter(PeerRateLimiter);
 
 impl DhtRateLimiter {
     /// Build a limiter from the resolved DHT config snapshot.
     #[must_use]
     pub fn new(cfg: &DhtRateLimitConfig, metrics: Arc<Metrics>) -> Self {
-        Self(LayeredRateLimiter::new(
+        Self(PeerRateLimiter::new(
             cfg,
             Arc::new(DhtRateLimitMetrics(metrics)),
         ))
@@ -90,17 +72,17 @@ impl DhtRateLimiter {
     }
 
     /// Try to admit one inbound DHT request. See
-    /// [`LayeredRateLimiter::check`].
+    /// [`PeerRateLimiter::check`].
     ///
     /// # Errors
     ///
-    /// Returns the layer that refused the request.
-    pub fn check(&self, peer_node_id: &crate::dht::routing::NodeId) -> Result<(), DhtRejectLayer> {
+    /// [`RateLimited`] when the peer's bucket is empty.
+    pub fn check(&self, peer_node_id: &crate::dht::routing::NodeId) -> Result<(), RateLimited> {
         self.0.check(peer_node_id)
     }
 
     /// Stage 2 of batch admission. See
-    /// [`LayeredRateLimiter::admit_batch_extra`].
+    /// [`PeerRateLimiter::admit_batch_extra`].
     #[must_use]
     pub fn admit_batch_extra(
         &self,

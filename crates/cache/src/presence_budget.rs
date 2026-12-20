@@ -1,11 +1,19 @@
-//! What a flood of unseen hashes can cost one remote origin root.
+//! What a flood of unpaid requests can cost one remote origin root.
 //!
 //! Anyone can ask a node for a hash for free, and the answer for a hash the
-//! presence memo has not seen is a billed read of the root's `.meta` object.
-//! [`PresenceBudget`] caps those reads per root. While the budget lasts, each
-//! unseen hash costs one read and nothing else. Once it is spent, the root's
-//! listing of the hash's `.decdn/{hh}/` shard tells a published hash, which
-//! is worth a read, from an unpublished one, which is absent.
+//! presence memo does not keep is a billed read of the root's `.meta` object.
+//! [`PresenceBudget`] caps those reads per root, with two budgets that spend
+//! nothing of each other.
+//!
+//! The unseen budget is for hashes nothing says the root holds. While it
+//! lasts, each unseen hash costs one read and nothing else. Once it is spent,
+//! the root's listing of the hash's `.decdn/{hh}/` shard tells a published
+//! hash, which is worth a read, from an unpublished one, which is absent.
+//!
+//! The known budget is for hashes the node holds or a listing names. It is
+//! far larger, because a requester has to know real hashes to spend it, and
+//! the memo answers a repeated hash. It bounds the bill of a root with more
+//! blobs than the memo keeps.
 //!
 //! Listings are not the first resort because a store bills a list request at
 //! about twelve reads, and because a listing hides content published after
@@ -32,6 +40,11 @@ const READ_INTERVAL: Duration = Duration::from_millis(50);
 const HTTP_READ_INTERVAL: Duration = Duration::from_millis(5);
 /// Unproven reads a root that has been idle takes at once.
 const READ_BURST: u32 = 200;
+/// Time between two reads of hashes the node holds or a listing names, once
+/// the burst is spent: 2000 a second.
+const KNOWN_READ_INTERVAL: Duration = Duration::from_micros(500);
+/// Reads of such hashes a root that has been idle takes at once.
+const KNOWN_READ_BURST: u32 = 5000;
 /// How long a listing stands for each page it took. 256 shards at one list
 /// request a minute are about four requests a second for a root of any size
 /// whose listings complete.
@@ -167,45 +180,36 @@ impl ListingReport {
 /// The listing of one shard. A listing in progress holds the lock.
 type Slot = Arc<tokio::sync::Mutex<Option<Listing>>>;
 
-/// One root's budget of unproven `.meta` reads, and its shard listings.
+/// A budget of reads: a burst, then a rate.
 #[derive(Debug)]
-pub(crate) struct PresenceBudget {
+struct ReadBucket {
     /// Time that pays off one read.
     interval: Duration,
+    /// Reads an idle bucket gives at once.
+    burst: u32,
     /// When the reads taken so far are paid off at `interval` each. `None`
     /// before the first.
     paid_off_at: Mutex<Option<Instant>>,
-    slots: Mutex<HashMap<u8, Slot>>,
-    report: Arc<ListingReport>,
 }
 
-impl PresenceBudget {
-    /// The unspent budget of a root of kind `kind`.
-    pub(crate) fn new(kind: OriginKind, metrics: Option<Arc<CacheMetrics>>) -> Self {
+impl ReadBucket {
+    fn new(interval: Duration, burst: u32) -> Self {
         Self {
-            interval: if kind == OriginKind::Http {
-                HTTP_READ_INTERVAL
-            } else {
-                READ_INTERVAL
-            },
+            interval,
+            burst,
             paid_off_at: Mutex::default(),
-            slots: Mutex::default(),
-            report: Arc::new(ListingReport {
-                metrics,
-                ..ListingReport::default()
-            }),
         }
     }
 
-    /// Take one unproven read at `now`, or `false` when the budget is spent.
-    pub(crate) fn try_take(&self, now: Instant) -> bool {
+    /// Take one read at `now`, or `false` when the bucket is spent.
+    fn try_take(&self, now: Instant) -> bool {
         let mut paid_off_at = self
             .paid_off_at
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let from = paid_off_at.map_or(now, |at| at.max(now));
         let next = from + self.interval;
-        if next.duration_since(now) > self.interval * READ_BURST {
+        if next.duration_since(now) > self.interval * self.burst {
             return false;
         }
         *paid_off_at = Some(next);
@@ -214,11 +218,69 @@ impl PresenceBudget {
 
     /// Leave no read to take before `until`.
     #[cfg(any(test, feature = "test-util"))]
-    pub(crate) fn spend(&self, until: Instant) {
+    fn spend(&self, until: Instant) {
         *self
             .paid_off_at
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(until + self.interval * READ_BURST);
+            .unwrap_or_else(PoisonError::into_inner) = Some(until + self.interval * self.burst);
+    }
+}
+
+/// One root's budgets of `.meta` reads for unpaid requests, and its shard
+/// listings.
+#[derive(Debug)]
+pub(crate) struct PresenceBudget {
+    /// Reads of hashes nothing says the root holds.
+    unseen: ReadBucket,
+    /// Reads of hashes the node holds or a listing names.
+    known: ReadBucket,
+    slots: Mutex<HashMap<u8, Slot>>,
+    report: Arc<ListingReport>,
+}
+
+impl PresenceBudget {
+    /// The unspent budget of a root of kind `kind`.
+    pub(crate) fn new(kind: OriginKind, metrics: Option<Arc<CacheMetrics>>) -> Self {
+        Self {
+            unseen: ReadBucket::new(
+                if kind == OriginKind::Http {
+                    HTTP_READ_INTERVAL
+                } else {
+                    READ_INTERVAL
+                },
+                READ_BURST,
+            ),
+            known: ReadBucket::new(KNOWN_READ_INTERVAL, KNOWN_READ_BURST),
+            slots: Mutex::default(),
+            report: Arc::new(ListingReport {
+                metrics,
+                ..ListingReport::default()
+            }),
+        }
+    }
+
+    /// Take one read of an unseen hash at `now`, or `false` when that budget
+    /// is spent.
+    pub(crate) fn take_unseen(&self, now: Instant) -> bool {
+        self.unseen.try_take(now)
+    }
+
+    /// Take one read of a hash the node holds or a listing names at `now`, or
+    /// `false` when that budget is spent.
+    pub(crate) fn take_known(&self, now: Instant) -> bool {
+        self.known.try_take(now)
+    }
+
+    /// Leave no read of an unseen hash to take before `until`.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn spend_unseen(&self, until: Instant) {
+        self.unseen.spend(until);
+    }
+
+    /// Leave no read of a known hash to take before `until`.
+    #[cfg(test)]
+    pub(crate) fn spend_known(&self, until: Instant) {
+        self.known.spend(until);
     }
 
     /// What the standing listing of `hash`'s shard says, or `None` when

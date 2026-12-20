@@ -233,10 +233,6 @@ const DEFAULT_LOAD_SHED_PER_CLIENT_CAP: u32 = 32;
 const DEFAULT_DHT_PER_PEER_RATE_PER_SEC: f64 = 20.0;
 /// Default per-peer burst capacity for `cdn/dht/v1`. ADR 022 default: 40.
 const DEFAULT_DHT_PER_PEER_BURST: u32 = 40;
-/// Default sustained global rate for `cdn/dht/v1`. ADR 022 default: 1000.
-const DEFAULT_DHT_GLOBAL_RATE_PER_SEC: f64 = 1000.0;
-/// Default global burst capacity for `cdn/dht/v1`. ADR 022 default: 2000.
-const DEFAULT_DHT_GLOBAL_BURST: u32 = 2000;
 /// Default hard cap on tracked per-peer (`NodeId`) entries in the DHT
 /// keyed limiter (#645).
 const DEFAULT_DHT_MAX_TRACKED_PER_PEER: usize = 4096;
@@ -246,10 +242,6 @@ const DEFAULT_DHT_MAX_TRACKED_PER_PEER: usize = 4096;
 const DEFAULT_SERVE_PER_PEER_RATE_PER_SEC: f64 = 100.0;
 /// Default per-peer burst capacity for `cdn/client/v1`. ADR 005 default: 400.
 const DEFAULT_SERVE_PER_PEER_BURST: u32 = 400;
-/// Default sustained global rate for `cdn/client/v1`. ADR 005 default: 2000.
-const DEFAULT_SERVE_GLOBAL_RATE_PER_SEC: f64 = 2000.0;
-/// Default global burst capacity for `cdn/client/v1`. ADR 005 default: 5000.
-const DEFAULT_SERVE_GLOBAL_BURST: u32 = 5000;
 /// Default hard cap on tracked per-peer (`NodeId`) entries in the serve keyed
 /// limiter.
 const DEFAULT_SERVE_MAX_TRACKED_PER_PEER: usize = 4096;
@@ -3169,10 +3161,10 @@ pub fn resolve_load_shed_into(
 
 /// Resolve `cdn/dht/v1` rate-limit settings (ADR 022 §DHT Rate Limiting).
 ///
-/// Each `*_rate_per_sec == 0.0` paired with `*_burst == 0` disables that
-/// layer (operator opt-out). Mixing `rate > 0` with `burst == 0` is
-/// rejected as a deny-all corner case, so a typo turns into a config error
-/// rather than a black-hole node.
+/// A rate of `0.0` paired with a burst of `0` disables the limiter (operator
+/// opt-out). Mixing `rate > 0` with `burst == 0` is rejected as a deny-all
+/// corner case, so a typo turns into a config error rather than a black-hole
+/// node.
 #[allow(clippy::cognitive_complexity)] // linear "default-or-file → validate" rows.
 pub fn resolve_dht_into(
     file: Option<&types::DhtConfig>,
@@ -3189,7 +3181,7 @@ pub fn resolve_dht_into(
     bag.check(
         per_peer_rate_per_sec.is_finite() && per_peer_rate_per_sec >= 0.0,
         "dht.rate_limit.per_peer_rate_per_sec",
-        "dht.rate_limit.per_peer_rate_per_sec must be a finite non-negative number (0 disables the layer)",
+        "dht.rate_limit.per_peer_rate_per_sec must be a finite non-negative number (0 disables the limiter)",
     );
     let per_peer_burst = rate_limit
         .and_then(|r| r.per_peer_burst)
@@ -3198,23 +3190,6 @@ pub fn resolve_dht_into(
         per_peer_rate_per_sec == 0.0 || per_peer_burst > 0,
         "dht.rate_limit.per_peer_burst",
         "dht.rate_limit.per_peer_burst must be > 0 when per_peer_rate_per_sec > 0 (set both to 0 to disable)",
-    );
-
-    let global_rate_per_sec = rate_limit
-        .and_then(|r| r.global_rate_per_sec)
-        .unwrap_or(DEFAULT_DHT_GLOBAL_RATE_PER_SEC);
-    bag.check(
-        global_rate_per_sec.is_finite() && global_rate_per_sec >= 0.0,
-        "dht.rate_limit.global_rate_per_sec",
-        "dht.rate_limit.global_rate_per_sec must be a finite non-negative number (0 disables the layer)",
-    );
-    let global_burst = rate_limit
-        .and_then(|r| r.global_burst)
-        .unwrap_or(DEFAULT_DHT_GLOBAL_BURST);
-    bag.check(
-        global_rate_per_sec == 0.0 || global_burst > 0,
-        "dht.rate_limit.global_burst",
-        "dht.rate_limit.global_burst must be > 0 when global_rate_per_sec > 0 (set both to 0 to disable)",
     );
 
     let max_tracked_per_peer = rate_limit
@@ -3231,8 +3206,6 @@ pub fn resolve_dht_into(
     ResolvedDht {
         per_peer_rate_per_sec,
         per_peer_burst,
-        global_rate_per_sec,
-        global_burst,
         max_tracked_per_peer,
     }
 }
@@ -3246,8 +3219,8 @@ pub fn resolve_dht(file: Option<&types::DhtConfig>) -> anyhow::Result<ResolvedDh
 
 /// Resolve the `[serve.rate_limit]` section into [`ResolvedServe`], applying
 /// the ADR 005 §Request rate limiting defaults and the same validation the DHT
-/// layer uses: each `*_rate_per_sec` finite and `>= 0` (0 disables the layer),
-/// and the matching `*_burst > 0` whenever its rate is `> 0` (no deny-all).
+/// limiter uses: the rate finite and `>= 0` (0 disables the limiter), and the
+/// burst `> 0` whenever the rate is `> 0` (no deny-all).
 /// Mirrors [`resolve_dht_into`]; only the
 /// defaults and the `serve.rate_limit.*` field keys differ.
 #[allow(clippy::cognitive_complexity)] // linear "default-or-file → validate" rows.
@@ -3262,7 +3235,7 @@ pub fn resolve_serve_into(
     bag.check(
         per_peer_rate_per_sec.is_finite() && per_peer_rate_per_sec >= 0.0,
         "serve.rate_limit.per_peer_rate_per_sec",
-        "serve.rate_limit.per_peer_rate_per_sec must be a finite non-negative number (0 disables the layer)",
+        "serve.rate_limit.per_peer_rate_per_sec must be a finite non-negative number (0 disables the limiter)",
     );
     let per_peer_burst = rate_limit
         .and_then(|r| r.per_peer_burst)
@@ -3271,23 +3244,6 @@ pub fn resolve_serve_into(
         per_peer_rate_per_sec == 0.0 || per_peer_burst > 0,
         "serve.rate_limit.per_peer_burst",
         "serve.rate_limit.per_peer_burst must be > 0 when per_peer_rate_per_sec > 0 (set both to 0 to disable)",
-    );
-
-    let global_rate_per_sec = rate_limit
-        .and_then(|r| r.global_rate_per_sec)
-        .unwrap_or(DEFAULT_SERVE_GLOBAL_RATE_PER_SEC);
-    bag.check(
-        global_rate_per_sec.is_finite() && global_rate_per_sec >= 0.0,
-        "serve.rate_limit.global_rate_per_sec",
-        "serve.rate_limit.global_rate_per_sec must be a finite non-negative number (0 disables the layer)",
-    );
-    let global_burst = rate_limit
-        .and_then(|r| r.global_burst)
-        .unwrap_or(DEFAULT_SERVE_GLOBAL_BURST);
-    bag.check(
-        global_rate_per_sec == 0.0 || global_burst > 0,
-        "serve.rate_limit.global_burst",
-        "serve.rate_limit.global_burst must be > 0 when global_rate_per_sec > 0 (set both to 0 to disable)",
     );
 
     let max_tracked_per_peer = rate_limit
@@ -3304,8 +3260,6 @@ pub fn resolve_serve_into(
     ResolvedServe {
         per_peer_rate_per_sec,
         per_peer_burst,
-        global_rate_per_sec,
-        global_burst,
         max_tracked_per_peer,
     }
 }

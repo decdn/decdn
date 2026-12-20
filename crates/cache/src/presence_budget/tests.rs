@@ -115,7 +115,7 @@ fn as_origin(lister: &Arc<Lister>) -> Arc<dyn Origin> {
 #[tokio::test(start_paused = true)]
 async fn the_budget_is_a_burst_then_a_rate() {
     let budget = s3_budget();
-    let take = |at| (0..1000).filter(|_| budget.try_take(at)).count();
+    let take = |at| (0..1000).filter(|_| budget.take_unseen(at)).count();
     let start = Instant::now();
     assert_eq!(take(start), 200);
     assert_eq!(take(start + Duration::from_millis(49)), 0);
@@ -128,11 +128,31 @@ async fn the_budget_is_a_burst_then_a_rate() {
 #[tokio::test(start_paused = true)]
 async fn an_http_root_earns_reads_faster() {
     let budget = PresenceBudget::new(OriginKind::Http, None);
-    let take = |at| (0..1000).filter(|_| budget.try_take(at)).count();
+    let take = |at| (0..1000).filter(|_| budget.take_unseen(at)).count();
     let start = Instant::now();
     assert_eq!(take(start), 200);
     assert_eq!(take(start + Duration::from_millis(500)), 100);
     assert_eq!(take(start + Duration::from_secs(3600)), 200);
+}
+
+/// Reads of known hashes have their own budget, the same for a root of any
+/// kind, and neither budget spends the other.
+#[tokio::test(start_paused = true)]
+async fn known_hashes_have_a_larger_budget_of_their_own() {
+    for kind in [OriginKind::S3, OriginKind::Http] {
+        let budget = PresenceBudget::new(kind, None);
+        let take = |at| (0..10_000).filter(|_| budget.take_known(at)).count();
+        let start = Instant::now();
+        assert_eq!(take(start), 5000);
+        assert_eq!(
+            (0..1000).filter(|_| budget.take_unseen(start)).count(),
+            200,
+            "spent known reads leave the unseen budget whole"
+        );
+        assert_eq!(take(start + Duration::from_secs(1)), 2000);
+        budget.spend_unseen(start + Duration::from_secs(7200));
+        assert_eq!(take(start + Duration::from_secs(3600)), 5000);
+    }
 }
 
 /// Only a listing that already stands answers without a wait.

@@ -139,8 +139,6 @@ fn permissive_dht_rate_limiter(metrics: &Arc<Metrics>) -> Arc<DhtRateLimiter> {
     let cfg = DhtRateLimitConfig {
         per_peer_rate_per_sec: 1e6,
         per_peer_burst: u32::MAX,
-        global_rate_per_sec: 1e6,
-        global_burst: u32::MAX,
         max_tracked_per_peer: 4096,
     };
     Arc::new(DhtRateLimiter::new(&cfg, Arc::clone(metrics)))

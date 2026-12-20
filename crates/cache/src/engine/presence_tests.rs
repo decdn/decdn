@@ -328,6 +328,60 @@ async fn a_published_hash_answers_during_a_flood() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Spend the one root's budget for hashes the node holds or a listing names.
+fn spend_known_budget(engine: &CacheEngine) {
+    for live in engine.inner.origins.load().iter() {
+        live.budget.spend_known(tokio::time::Instant::now() + HOUR);
+    }
+}
+
+/// A hash the listing names spends the known budget: past it the root refuses
+/// with no read, and the refusal is neither an absence nor memoised.
+#[tokio::test]
+async fn listed_hashes_stop_at_the_known_budget() -> anyhow::Result<()> {
+    let bucket = Arc::new(Bucket::new(OriginKind::S3));
+    let object = bucket.publish("blob.bin", &[7u8; 10_000])?;
+    let (engine, metrics, _tmp) = metered_engine_over(Arc::clone(&bucket)).await?;
+    engine.spend_presence_budget(HOUR);
+    spend_known_budget(&engine);
+    let ask = || engine.origin_presence_for_request(object.hash, ANY_NAMESPACE);
+    anyhow::ensure!(ask().await == OriginPresence::OverBudget);
+    anyhow::ensure!(bucket.reads() == 0, "{} reads", bucket.reads());
+    anyhow::ensure!(metrics.origin_presence_budget_refusals.get() == 1);
+    anyhow::ensure!(
+        engine
+            .memoised_presence(object.hash, ANY_NAMESPACE, false)
+            .is_none()
+    );
+    // An unlisted hash needs no read, so it still answers.
+    anyhow::ensure!(flood(&engine, 0, 1).await == Some(OriginPresence::Absent));
+    Ok(())
+}
+
+/// Held hashes stop at the known budget too, and leave unseen hashes their own
+/// budget. Once the memo keeps an answer, a spent budget does not matter.
+#[tokio::test]
+async fn held_hashes_stop_at_the_known_budget() -> anyhow::Result<()> {
+    let bucket = Arc::new(Bucket::new(OriginKind::S3));
+    let read = bucket.publish("read.bin", &[7u8; 10_000])?;
+    let unread = bucket.publish("unread.bin", &[8u8; 10_000])?;
+    let (engine, metrics, _tmp) = metered_engine_over(Arc::clone(&bucket)).await?;
+    let held = [read.hash, unread.hash].map(from_store_hash);
+    engine.set_pinned(&PinnedHashes::new(held.into_iter().collect()));
+    let ask = |hash| engine.origin_presence_for_request(hash, ANY_NAMESPACE);
+    anyhow::ensure!(ask(read.hash).await == OriginPresence::Present(read.size));
+
+    spend_known_budget(&engine);
+    anyhow::ensure!(ask(read.hash).await == OriginPresence::Present(read.size));
+    anyhow::ensure!(ask(unread.hash).await == OriginPresence::OverBudget);
+    anyhow::ensure!(bucket.reads() == 1, "{} reads", bucket.reads());
+    anyhow::ensure!(metrics.origin_presence_budget_refusals.get() == 1);
+    flood(&engine, 0, 100).await;
+    anyhow::ensure!(bucket.reads() == 101, "{} reads", bucket.reads());
+    anyhow::ensure!(bucket.lists() == 0, "{} listings", bucket.lists());
+    Ok(())
+}
+
 /// With no flood, a hash published a moment ago answers from its own `.meta`
 /// and the bucket is never listed.
 #[tokio::test]
@@ -457,11 +511,17 @@ async fn the_nodes_own_reads_are_not_budgeted() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A filesystem read costs nothing, so a filesystem root has no budget.
+/// A filesystem read costs nothing, so a filesystem root has no budget for
+/// held or unseen hashes.
 #[tokio::test]
 async fn a_filesystem_root_is_not_budgeted() -> anyhow::Result<()> {
     let bucket = Arc::new(Bucket::new(OriginKind::Filesystem));
     let (engine, _tmp) = engine_over(Arc::clone(&bucket)).await?;
+    engine.set_pinned(&PinnedHashes::new(
+        [from_store_hash(unseen(0))].into_iter().collect(),
+    ));
+    engine.spend_presence_budget(HOUR);
+    spend_known_budget(&engine);
     anyhow::ensure!(flood(&engine, 0, 500).await == Some(OriginPresence::Absent));
     anyhow::ensure!(bucket.reads() == 500, "{} reads", bucket.reads());
     Ok(())
@@ -588,10 +648,10 @@ async fn a_listing_wait_excuses_the_roots_after_it() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reads of content the node holds take nothing from the budget, so steady
-/// demand for cached blobs never costs an unseen one its read.
+/// Reads of content the node holds take nothing from the unseen budget, so
+/// steady demand for cached blobs never costs an unseen one its read.
 #[tokio::test]
-async fn held_content_spends_no_budget() -> anyhow::Result<()> {
+async fn held_content_spends_no_unseen_budget() -> anyhow::Result<()> {
     let bucket = Arc::new(Bucket::new(OriginKind::S3));
     let (engine, _tmp) = engine_over(Arc::clone(&bucket)).await?;
     let held: HashSet<_> = (0..1000).map(|n| from_store_hash(unseen(n))).collect();

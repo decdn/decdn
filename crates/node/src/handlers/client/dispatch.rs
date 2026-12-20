@@ -420,14 +420,15 @@ impl ClientHandler {
         // footing as the stream cap: refuse before the request is read, with no
         // signed response. Most refusals after the request is read sign a
         // response, and an origin-only node probes its backend for an unseen
-        // hash before any payment check, so an unpaid flood must stop here.
+        // hash before any payment check, so a peer's flood must stop here.
         if let Some(limiter) = &self.request_limiter
-            && let Err(layer) =
-                limiter.check(&crate::dht::routing::NodeId::from_bytes(*peer.as_bytes()))
+            && limiter
+                .check(&crate::dht::routing::NodeId::from_bytes(*peer.as_bytes()))
+                .is_err()
         {
-            tracing::debug!(layer = layer.as_str(), %peer, "client request rate-limited");
+            tracing::debug!(%peer, "client request rate-limited");
             reset_stream(&mut send, &mut recv, APP_ERR_RATE_LIMITED);
-            return Ok(ServeEnd::Reset(ResetCause::RateLimited(layer)));
+            return Ok(ServeEnd::Reset(ResetCause::RateLimited));
         }
 
         let client_node_id = B256::from(*peer.as_bytes());
@@ -649,9 +650,9 @@ impl ClientHandler {
         // an unseen pool costs it a `getPool`: a stream of unbound requests for
         // fresh hashes or random `pool_id`s would otherwise spend one of each.
         // A bound request reads the chain once, at admission on its first
-        // voucher, before any fill work. The per-request limiter and the admit-read cap bound
-        // what bound requests can spend. With no pool-view wired (dev/test) the
-        // admission refuses it. The check reads the binding alone, so a request
+        // voucher, before any fill work. The roots' presence-read budgets and the
+        // admit-read cap bound what bound requests can spend. With no pool-view
+        // wired (dev/test) the admission refuses it. The check reads the binding alone, so a request
         // that names a pool this node does not accept takes the same path. A
         // free peer pays on no lane, so it needs no binding.
         if !free && self.wires_pool_views() && verified_client.is_none() {

@@ -20,8 +20,6 @@ fn strict_cfg() -> DhtRateLimitConfig {
     DhtRateLimitConfig {
         per_peer_rate_per_sec: 1.0,
         per_peer_burst: 1,
-        global_rate_per_sec: 1.0,
-        global_burst: 1,
         max_tracked_per_peer: 4096,
     }
 }
@@ -33,67 +31,15 @@ fn admits_first_request_under_default_caps() {
 }
 
 #[test]
-fn per_peer_layer_rejects_after_burst() {
-    let mut cfg = strict_cfg();
-    // Loosen the global layer so we're testing per-peer alone.
-    cfg.global_burst = u32::MAX;
-    cfg.global_rate_per_sec = 1e9;
-    let lim = DhtRateLimiter::new(&cfg, metrics());
+fn a_peer_is_rejected_after_its_burst() {
+    let lim = DhtRateLimiter::new(&strict_cfg(), metrics());
     let p = peer(1);
     assert_eq!(lim.check(&p), Ok(()));
-    assert_eq!(lim.check(&p), Err(DhtRejectLayer::PerPeer));
+    assert_eq!(lim.check(&p), Err(RateLimited));
 }
 
 #[test]
-fn global_layer_rejects_after_burst() {
-    let mut cfg = strict_cfg();
-    cfg.per_peer_burst = u32::MAX;
-    cfg.per_peer_rate_per_sec = 1e9;
-    let lim = DhtRateLimiter::new(&cfg, metrics());
-    // A different peer every time — only the global cap can fire.
-    assert_eq!(lim.check(&peer(1)), Ok(()));
-    assert_eq!(lim.check(&peer(2)), Err(DhtRejectLayer::Global));
-}
-
-#[test]
-fn narrowest_first_per_peer_short_circuits_global() {
-    // burst=1 everywhere. The first request consumes every bucket; the second
-    // from the same peer must be reported as per-peer (narrowest layer), not
-    // global.
-    let lim = DhtRateLimiter::new(&strict_cfg(), metrics());
-    assert_eq!(lim.check(&peer(1)), Ok(()));
-    assert_eq!(lim.check(&peer(1)), Err(DhtRejectLayer::PerPeer));
-}
-
-/// A request the per-peer layer refuses spends no token of the shared global
-/// budget: one peer that floods past its own cap cannot starve the others.
-#[test]
-fn a_refused_flooder_leaves_the_global_budget_to_other_peers() {
-    let mut cfg = strict_cfg();
-    // Global burst 2 and no refill: the flooder's one admitted request and one
-    // honest request are the whole budget.
-    cfg.global_burst = 2;
-    cfg.global_rate_per_sec = 1e-9;
-    cfg.per_peer_rate_per_sec = 1e-9;
-    let lim = DhtRateLimiter::new(&cfg, metrics());
-    assert_eq!(lim.check(&peer(1)), Ok(()));
-    for _ in 0..100 {
-        assert_eq!(lim.check(&peer(1)), Err(DhtRejectLayer::PerPeer));
-    }
-    assert_eq!(
-        lim.check(&peer(2)),
-        Ok(()),
-        "the flooder's refused requests must not have spent the global budget"
-    );
-}
-
-#[test]
-fn rejection_increments_layer_metric_in_scrape() {
-    // One unlabeled Counter per layer — the sibling-counter convention
-    // settled in #1475, not a backend limitation (`iroh_metrics` does support
-    // labels via `Family<L, M>`; `streams_active` uses one).
-    // Operators recover the rolled-up rate with
-    // `sum(rate({__name__=~"decdn_dht_rate_limit_rejected_(per_peer|global)_total"}[1m]))`.
+fn rejection_increments_the_metric_in_scrape() {
     let metrics = metrics();
     let lim = DhtRateLimiter::new(&strict_cfg(), Arc::clone(&metrics));
     lim.check(&peer(1)).expect("first ok");
@@ -106,12 +52,10 @@ fn rejection_increments_layer_metric_in_scrape() {
 }
 
 #[test]
-fn disabled_layer_admits_all() {
+fn a_disabled_limiter_admits_all() {
     let cfg = DhtRateLimitConfig {
         per_peer_rate_per_sec: 0.0,
         per_peer_burst: 0,
-        global_rate_per_sec: 0.0,
-        global_burst: 0,
         max_tracked_per_peer: 0,
     };
     let lim = DhtRateLimiter::new(&cfg, metrics());
@@ -123,8 +67,7 @@ fn disabled_layer_admits_all() {
 // ---- #648: two-stage batch token accounting (ADR 022 § DHT Rate
 // Limiting). `admit_batch_extra` is stage 2: after `check` has
 // charged the stage-1 frame token, it consumes up to `extra` (= n-1)
-// more units narrowest-first with short-circuit, exactly as `extra`
-// separate `StoreRequest` admissions would. ----
+// more tokens of the peer's bucket, exactly as `extra` separate `StoreRequest` admissions would. ----
 
 #[test]
 fn admit_batch_extra_grants_full_budget_when_permissive() {
@@ -146,13 +89,11 @@ fn admit_batch_extra_returns_zero_for_zero_extra() {
 
 #[test]
 fn admit_batch_extra_bounded_by_per_peer_remaining() {
-    // per-peer burst 5, global loose. Stage 1 burns 1 (4 left); a batch
+    // Burst 5. Stage 1 burns 1 (4 left); a batch
     // wanting 10 extra gets only the 4 remaining.
     let mut cfg = strict_cfg();
     cfg.per_peer_rate_per_sec = 1.0;
     cfg.per_peer_burst = 5;
-    cfg.global_burst = u32::MAX;
-    cfg.global_rate_per_sec = 1e9;
     let lim = DhtRateLimiter::new(&cfg, metrics());
     let p = peer(1);
     assert_eq!(lim.check(&p), Ok(()));
@@ -162,32 +103,15 @@ fn admit_batch_extra_bounded_by_per_peer_remaining() {
 }
 
 #[test]
-fn admit_batch_extra_bounded_by_min_across_layers() {
-    // Global is the tightest layer (burst 3). Stage 1 burns 1 from each
-    // (global 2 left); the batch gets min remaining = 2.
-    let mut cfg = strict_cfg();
-    cfg.per_peer_rate_per_sec = 1e9;
-    cfg.per_peer_burst = u32::MAX;
-    cfg.global_rate_per_sec = 1.0;
-    cfg.global_burst = 3;
-    let lim = DhtRateLimiter::new(&cfg, metrics());
-    let p = peer(1);
-    assert_eq!(lim.check(&p), Ok(()));
-    assert_eq!(lim.admit_batch_extra(&p, 8), 2);
-}
-
-#[test]
-fn admit_batch_extra_does_not_bump_rejection_counters() {
+fn admit_batch_extra_does_not_bump_the_rejection_counter() {
     // The partial-admit boundary is NOT a request rejection — the
     // frame was already admitted at stage 1. Draining the budget in
-    // stage 2 must leave the rate-limit rejection counters at 0 so
+    // stage 2 must leave the rate-limit rejection counter at 0 so
     // operators don't see phantom rejections for a partially-admitted
     // batch.
     let mut cfg = strict_cfg();
     cfg.per_peer_rate_per_sec = 1.0;
     cfg.per_peer_burst = 2;
-    cfg.global_burst = u32::MAX;
-    cfg.global_rate_per_sec = 1e9;
     let metrics = metrics();
     let lim = DhtRateLimiter::new(&cfg, Arc::clone(&metrics));
     let p = peer(1);
@@ -196,18 +120,16 @@ fn admit_batch_extra_does_not_bump_rejection_counters() {
     // the budget is exhausted for the rest (no counter bump).
     assert_eq!(lim.admit_batch_extra(&p, 5), 1);
     let text = metrics.encode().unwrap();
-    for layer in ["per_peer", "global"] {
-        assert!(
-            text.contains(&format!("decdn_dht_rate_limit_rejected_{layer}_total 0")),
-            "stage-2 partial admit must not bump the {layer} rejection counter:\n{text}"
-        );
-    }
+    assert!(
+        text.contains("decdn_dht_rate_limit_rejected_per_peer_total 0"),
+        "stage-2 partial admit must not bump the rejection counter:\n{text}"
+    );
 }
 
 // ---- #645: keyspace bound — periodic GC + lazy prune ----
 
 #[test]
-fn gc_per_peer_is_noop_when_layer_disabled() {
+fn gc_per_peer_is_noop_when_disabled() {
     let mut cfg = strict_cfg();
     cfg.per_peer_rate_per_sec = 0.0;
     cfg.per_peer_burst = 0;
@@ -223,8 +145,6 @@ async fn gc_per_peer_drops_refilled_buckets() {
     let cfg = DhtRateLimitConfig {
         per_peer_rate_per_sec: 1000.0,
         per_peer_burst: 1,
-        global_rate_per_sec: 1e6,
-        global_burst: u32::MAX,
         // 0 so lazy-prune in `check` is out of scope here — the GC
         // method is the only path that can drop refilled buckets.
         max_tracked_per_peer: 0,
@@ -237,7 +157,7 @@ async fn gc_per_peer_drops_refilled_buckets() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let (before, after) = lim
         .gc_per_peer()
-        .expect("per-peer layer enabled and CAS uncontended");
+        .expect("limiter enabled and CAS uncontended");
     assert_eq!(before, 8);
     assert_eq!(after, 0);
     assert_eq!(lim.per_peer_tracked(), 0);
@@ -252,8 +172,6 @@ fn unbounded_when_cap_is_zero_per_peer() {
     let cfg = DhtRateLimitConfig {
         per_peer_rate_per_sec: 1e6,
         per_peer_burst: u32::MAX,
-        global_rate_per_sec: 1e6,
-        global_burst: u32::MAX,
         max_tracked_per_peer: 0,
     };
     let lim = DhtRateLimiter::new(&cfg, metrics());
@@ -273,8 +191,6 @@ async fn lazy_prune_bounds_per_peer_under_flood() {
     let cfg = DhtRateLimitConfig {
         per_peer_rate_per_sec: 1000.0,
         per_peer_burst: 1,
-        global_rate_per_sec: 1e6,
-        global_burst: u32::MAX,
         max_tracked_per_peer: cap,
     };
     let metrics_handle = metrics();
@@ -311,8 +227,6 @@ async fn gauge_and_sweep_counter_emit_in_scrape() {
     let cfg = DhtRateLimitConfig {
         per_peer_rate_per_sec: 1000.0,
         per_peer_burst: 1,
-        global_rate_per_sec: 1e6,
-        global_burst: u32::MAX,
         max_tracked_per_peer: 0,
     };
     let lim = DhtRateLimiter::new(&cfg, Arc::clone(&metrics_handle));

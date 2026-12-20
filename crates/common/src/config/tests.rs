@@ -6809,8 +6809,6 @@ fn resolve_dht_absent_yields_adr022_defaults() {
     let resolved = resolve_dht(None).expect("absent section is valid");
     assert!((resolved.per_peer_rate_per_sec - 20.0).abs() < f64::EPSILON);
     assert_eq!(resolved.per_peer_burst, 40);
-    assert!((resolved.global_rate_per_sec - 1000.0).abs() < f64::EPSILON);
-    assert_eq!(resolved.global_burst, 2000);
     assert_eq!(
         resolved.max_tracked_per_peer,
         DEFAULT_DHT_MAX_TRACKED_PER_PEER
@@ -6820,7 +6818,7 @@ fn resolve_dht_absent_yields_adr022_defaults() {
 /// `ResolvedDht::default()` must agree with what the resolver produces for
 /// an absent section.
 ///
-/// The two are independent copies of the same five values —
+/// The two are independent copies of the same three values —
 /// `DEFAULT_DHT_*` is what production resolves through, while
 /// `ResolvedDht::default()` is what hand-built `ResolvedConfig` fixtures
 /// across `node`, `cli`, and the e2e suite use. Nothing in the type system
@@ -6832,8 +6830,6 @@ fn resolved_dht_default_matches_resolver() {
     let hand = ResolvedDht::default();
     assert!((resolved.per_peer_rate_per_sec - hand.per_peer_rate_per_sec).abs() < f64::EPSILON);
     assert_eq!(resolved.per_peer_burst, hand.per_peer_burst);
-    assert!((resolved.global_rate_per_sec - hand.global_rate_per_sec).abs() < f64::EPSILON);
-    assert_eq!(resolved.global_burst, hand.global_burst);
     assert_eq!(resolved.max_tracked_per_peer, hand.max_tracked_per_peer);
 }
 
@@ -6846,7 +6842,7 @@ fn resolve_dht_max_tracked_per_peer_file_override() {
 
 #[test]
 fn resolve_dht_max_tracked_per_peer_default_when_field_absent() {
-    let d = dht_rl_with(|r| r.global_burst = Some(1500));
+    let d = dht_rl_with(|r| r.per_peer_burst = Some(60));
     let resolved = resolve_dht(Some(&d)).expect("valid partial config");
     assert_eq!(
         resolved.max_tracked_per_peer,
@@ -7059,8 +7055,6 @@ fn resolve_serve_absent_yields_adr005_defaults() {
     let resolved = resolve_serve(None).expect("absent section is valid");
     assert!((resolved.per_peer_rate_per_sec - 100.0).abs() < f64::EPSILON);
     assert_eq!(resolved.per_peer_burst, 400);
-    assert!((resolved.global_rate_per_sec - 2000.0).abs() < f64::EPSILON);
-    assert_eq!(resolved.global_burst, 5000);
     assert_eq!(resolved.max_tracked_per_peer, 4096);
 }
 
@@ -7072,8 +7066,6 @@ fn resolved_serve_default_matches_resolver() {
     let hand = ResolvedServe::default();
     assert!((resolved.per_peer_rate_per_sec - hand.per_peer_rate_per_sec).abs() < f64::EPSILON);
     assert_eq!(resolved.per_peer_burst, hand.per_peer_burst);
-    assert!((resolved.global_rate_per_sec - hand.global_rate_per_sec).abs() < f64::EPSILON);
-    assert_eq!(resolved.global_burst, hand.global_burst);
     assert_eq!(resolved.max_tracked_per_peer, hand.max_tracked_per_peer);
 }
 
@@ -7086,17 +7078,17 @@ fn resolve_serve_file_override_applies() {
     let resolved = resolve_serve(Some(&p)).expect("valid override");
     assert!((resolved.per_peer_rate_per_sec - 7.0).abs() < f64::EPSILON);
     assert_eq!(resolved.per_peer_burst, 9);
-    assert_eq!(resolved.global_burst, 5000);
+    assert_eq!(resolved.max_tracked_per_peer, 4096);
 }
 
 #[test]
 fn resolve_serve_rate_positive_with_zero_burst_rejects() {
     let p = serve_rl_with(|r| {
-        r.global_rate_per_sec = Some(5.0);
-        r.global_burst = Some(0);
+        r.per_peer_rate_per_sec = Some(5.0);
+        r.per_peer_burst = Some(0);
     });
     let err = resolve_serve(Some(&p)).expect_err("rate>0+burst=0 must reject");
-    assert!(format!("{err:#}").contains("serve.rate_limit.global_burst"));
+    assert!(format!("{err:#}").contains("serve.rate_limit.per_peer_burst"));
 }
 
 fn network_with_external_addrs(addrs: &[&str]) -> types::NetworkConfig {

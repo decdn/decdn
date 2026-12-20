@@ -841,8 +841,10 @@ answers from a listing of the `.decdn/{hh}/` prefix instead
   blob published after the listing appears when the listing expires: one minute
   for each 1000 blobs of its prefix. Until then an origin-only node answers
   `Declined` for it.
-- `budget_refusals` means no listing could answer, so the node refuses hashes the
-  root may hold until the flood passes. Clients see `NotFound`, which they may
+- `budget_refusals` means the node refuses hashes the root may hold until the
+  flood passes. Usually no listing could answer. If `listed_absent` stays flat and
+  listings succeed, the flood names published hashes: those have a budget of their
+  own, 2000 a second for each root. Clients see `NotFound`, which they may
   retry. On an origin-only node these refusals also count in
   `decdn_serve_stream_rejected_load_shed_miss_total`.
 
@@ -862,9 +864,10 @@ answers from a listing of the `.decdn/{hh}/` prefix instead
   wait for it, then answers later ones. Raise that setting. At `DEBUG`, a `listed
   an origin .meta shard` line gives the time each listing took.
 
-**Act:** pin the hashes that must serve through a flood (`cache.pinned_hashes`).
-The node reads pinned hashes whatever the budget. To shed the flood itself, lower
-the request limits under `[serve.rate_limit]`.
+**Act:** pin the hashes that must serve through a flood of random hashes
+(`cache.pinned_hashes`). The node reads pinned hashes from the larger budget. To
+slow each peer that floods, lower `per_peer_rate_per_sec` and `per_peer_burst`
+under `[serve.rate_limit]`. That does not stop a flood from many NodeIds.
 
 ## Origin misses its own content
 

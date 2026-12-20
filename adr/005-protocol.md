@@ -104,7 +104,7 @@ A node runs its network miss path only for a requester that is not a participati
 Before the first voucher, a node does this for an open, and nothing more:
 
 - one store lookup;
-- for a blob that the node serves from its own origin, one walk over the origin roots that the request namespace routes to. The walk stops at the first root that proves the size. Each root costs one bounded read of the header of the blob's `.meta` object ([ADR 038 § Size proof](038-bao-verified-range-streaming.md#size-proof)), and the node memoises each answer per hash and root. Each remote root has a budget for the reads of hashes that the node does not hold. When the budget is spent, the node can first list one `.decdn/{hh}/` prefix of the root, in at most 8 list requests ([§ Request rate limiting](#request-rate-limiting));
+- for a blob that the node serves from its own origin, one walk over the origin roots that the request namespace routes to. The walk stops at the first root that proves the size. Each root costs one bounded read of the header of the blob's `.meta` object ([ADR 038 § Size proof](038-bao-verified-range-streaming.md#size-proof)), and the node memoises each answer per hash and root. Each remote root has budgets for these reads. When the budget for unseen hashes is spent, the node can first list one `.decdn/{hh}/` prefix of the root, in at most 8 list requests ([§ Request rate limiting](#request-rate-limiting));
 - for a miss from a requester that is not a participating operator, a DHT lookup and unpaid opens to upstream nodes. The node answers with the size proof that it verified from its upstream, and fills only after the first credit ([ADR 037 § Node serving](037-regional-proxy-warming.md#node-serving-window-paced-pull-through)). The node can keep its upstream discovery stream open and use it as its paid upstream lane;
 - one signature.
 
@@ -300,18 +300,13 @@ On `cdn/client/v1` the node also caps each connection at 100 streams in service.
 
 #### Request rate limiting
 
-The node limits inbound `cdn/client/v1` requests with two layered token buckets. The node checks them once per stream, after the stream cap and **before** it reads the request. A stream that fails either layer is reset with `RATE_LIMITED` ([§ Application error codes](#application-error-codes)), and the node signs no response for it. Checks fire narrowest-first (per-peer → global). The global layer charges its token only after the per-peer layer admits the request. A request that its own peer bucket refuses therefore spends no token of the global budget, so one `NodeId` that floods past its cap cannot starve the other requesters.
+The node limits inbound `cdn/client/v1` requests with one token bucket for each peer. The default refill is 100 requests/sec and the default burst is 400. The key is the source iroh `NodeId` on the QUIC connection. The node checks the bucket once per stream, after the stream cap and **before** it reads the request. When the bucket is empty, the node resets the stream with `RATE_LIMITED` ([§ Application error codes](#application-error-codes)) and signs no response for it. A peer that floods past its rate refuses only its own streams.
 
-| Layer | Default refill | Default burst | Scope |
-|---|---:|---:|---|
-| Per-peer (NodeId) | 100 requests/sec | 400 | The source iroh `NodeId` on the QUIC connection. |
-| Global node | 2000 requests/sec | 5000 | Single global bucket across all inbound `cdn/client/v1` requests to this node. |
-
-Operators set the layers under `[serve.rate_limit]`. A rate of `0` turns a layer off. `cdn/dht/v1` uses the same two layers with its own defaults ([ADR 022 § DHT Rate Limiting](022-content-discovery.md#dht-rate-limiting)).
+Operators set the limit under `[serve.rate_limit]`. A rate of `0` turns it off. `cdn/dht/v1` uses the same limiter with its own defaults ([ADR 022 § DHT Rate Limiting](022-content-discovery.md#dht-rate-limiting)).
 
 **Why the node limits unpaid requests.** A request costs the node work before any payment binds it. Most refusals after the node reads the request carry a signed `StreamResponse`. An origin-only node reads the `.meta` header of an unseen hash from its backend before it checks a lane or a payment. An unseen pool or signer costs a chain read. Without a limit, a peer can spend the node's signing capacity, origin requests and RPC quota on requests that never pay.
 
-**Presence-read budget.** A remote origin root (S3, R2, B2 or HTTP) bills each `.meta` read. A flood of random hashes never repeats a hash, so the memo does not bound it. The node therefore gives each remote root a budget for the reads that unpaid requests cause. The budget is 20 reads/sec for a root that can list, and 200 reads/sec for an HTTP root. The burst is 200 reads. These values are constants.
+**Presence-read budget.** A remote origin root (S3, R2, B2 or HTTP) bills each `.meta` read. A flood of random hashes never repeats a hash, so the memo does not bound it. The node therefore gives each remote root a budget for the reads of unseen hashes that unpaid requests cause. The budget is 20 reads/sec for a root that can list, and 200 reads/sec for an HTTP root. The burst is 200 reads. These values are constants.
 
 - While the budget lasts, an unseen hash costs one `.meta` read.
 - When the budget is spent, the node lists the `.decdn/{hh}/` prefix of the hash. A hash that the listing does not name is not held, and the node does not read it. A hash that the listing names gets its `.meta` read.
@@ -319,7 +314,7 @@ Operators set the layers under `[serve.rate_limit]`. A rate of `0` turns a layer
 - A root can have no listing: an HTTP origin, a bucket that refuses list requests, or a prefix longer than 8 pages. When its budget is spent, the node does not look in that root for an unseen hash, and a request that nothing else can serve gets `NotFound` ([§ Error Handling and Retry Semantics](#error-handling-and-retry-semantics)). The node does not memoise this refusal, so a retry can succeed.
 - If a new listing fails, the node tries again after 60 seconds. Until then, the last listing stands if it is less than 15 minutes old. An older listing does not stand, and the root then has no listing.
 - If a listing does not complete before the origin walk reaches its time limit, the node refuses the hash in the same way. The listing continues, and later requests use it.
-- A hash that the node holds, pins or has indexed is always worth a read, and its read uses no budget. The reads that the node makes for itself use no budget, and neither does a filesystem root.
+- A hash that the node holds, pins or has indexed is always worth a read, and its read uses none of this budget. The reads that the node makes for itself use no budget, and neither does a filesystem root.
 
 An HTTP root has a larger budget because it has no listing. When its budget is spent, the node refuses content that the root can hold.
 
@@ -327,11 +322,20 @@ The node lists only after the budget is spent, because a store bills one list re
 
 Each root has two circuit breakers. One covers the reads of a fill. The other covers all presence reads: the reads for unpaid requests and the reads that the node makes for itself. Failed presence reads cannot stop the range reads of paid streams.
 
-The budget does not bound reads of hashes that the root holds. A requester that knows many published hashes can cause one read for each, at most once per memo TTL while the memo keeps the answer. The request rate limits bound those reads.
+**Known-hash read budget.** A requester that knows many published hashes can cause one read for each, at most once per memo TTL while the memo keeps the answer. The memo does not keep all hashes of a large root. Each remote root therefore has a second budget, for the reads of hashes that the node holds, pins or has indexed, or that a listing names. The budget is 2000 reads/sec with a burst of 5000. These values are constants. When the budget is spent, the node does not look in that root for such a hash, and the request ends as for an unseen hash without a listing. The node does not memoise this refusal. The two budgets are separate, so a flood of random hashes does not spend the budget of published content.
 
 **Why these defaults.** One request is one stream, and an honest client opens one stream per pull leg, with up to 100 at once on one connection ([§ Concurrent stream limits](#concurrent-stream-limits)). A discovery open is one stream too, so a fetch spends one request on each candidate before it pays. A node pulling on a cache miss shares one `NodeId` across all its pulls. A requester reads a `RATE_LIMITED` reset as back-off, not as a fault.
 
-**Why NodeId and global, not signer or IP.** The layers key on the connection, not on the voucher signer. A signer key is free to rotate, and a node keeps no per-signer rate memory ([ADR 003](003-payments.md#adr-003-payment-model)). The per-peer layer bounds a peer that keeps its `NodeId`. Clients are unregistered and can rotate `NodeId` for free ([ADR 003 § Discovery-open load](003-payments.md#discovery-open-load)), so a peer that rotates its `NodeId` meets only the global cap. The global cap bounds the work of the node against all requesters together. The node keys no layer and no connection count on the source IP. The relay does not show the client address to the node, so an attacker that dials through a relay skips such a layer at no cost. Honest peers behind one NAT share one address, so such a layer refuses them together ([#2505](https://github.com/decdn/decdn/issues/2505)).
+**Why NodeId, not signer or IP.** The limiter keys on the connection, not on the voucher signer. A signer key is free to rotate, and a node keeps no per-signer rate memory ([ADR 003](003-payments.md#adr-003-payment-model)). The node keys no limit and no connection count on the source IP. The relay does not show the client address to the node, so an attacker that dials through a relay skips such a limit at no cost. Honest peers behind one NAT share one address, so such a limit refuses them together ([#2505](https://github.com/decdn/decdn/issues/2505)).
+
+**Why no node-wide request limit.** A `NodeId` is free ([ADR 003 § Discovery-open load](003-payments.md#discovery-open-load)). A few peers can thus drain a bucket that all peers share, with streams that carry no request. The node then refuses every honest stream, and the attacker does less work than the node saves. The node instead bounds each scarce resource where a request uses it:
+
+- The presence-read budgets bound the origin requests.
+- Admission batches the chain reads, and reads the pool of a paying client first ([ADR 003 § Pool solvency and the refundable floor `M`](003-payments.md#pool-solvency-and-the-refundable-floor-m)).
+- An unpaid stream holds no pin, no load-shed slot and no fill ([§ Unpaid streams](#unpaid-streams)).
+- The work pool bounds the connections in service, and each connection has the stream cap and the rate of its peer ([§ Connection lifetime](#connection-lifetime)). A peer that rotates its `NodeId` pays one handshake for each new burst.
+
+The other costs of an unpaid request are the CPU time for its checks and its signed answer, and the upstream work of a miss: a DHT lookup and unpaid opens ([§ Pull-through](#pull-through)). The node has no budget for this upstream work. Each upstream node limits it, because the pulling node is one peer there.
 
 #### Payment lanes and concurrent streams
 
@@ -606,7 +610,7 @@ Endpoints SHOULD deliver these codes via `RESET_STREAM` / `STOP_SENDING`, so tha
 
 - The path RTT does not time the connect, because iroh's NAT traversal on a first connection adds time that the paid stream does not see. A peer still on the relay reads its relay RTT, which can be high. That RTT decides only which waiting holder gets the next free lane, and a client records the RTT again after its lanes run.
 - A node under load can answer discovery opens quickly but deliver slowly. Path RTT is necessary but not sufficient; reputation provides the longer-term signal.
-- Each candidate in a discovery round signs an answer and, when it serves, sends a size proof, though only one candidate gets paid. The request rate limit bounds this unpaid work.
+- Each candidate in a discovery round signs an answer and, when it serves, sends a size proof, though only one candidate gets paid. The request rate limit bounds this unpaid work for each peer.
 - An unpaid stream holds no pin, so capacity eviction can remove its blob before the first credit. A payer sends its first voucher and its first reveal together, so this window is about one round trip.
 - Frame size is a node-local choice, so a serve path buffers to its target size before it emits a frame. This is sound because the bao codec verifies chunk groups independently of frame boundaries and the meter counts bytes, not frames.
 - Concurrent streams on a lane share one hash chain and one signing task. Credit does not carry from one stream to another, so a stream that ends strands its unused credit, and each stream carries the current `chain_root` voucher before its first preimage of an epoch: one extra signed message per stream per rollover.

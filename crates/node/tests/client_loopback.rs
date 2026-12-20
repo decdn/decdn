@@ -12418,14 +12418,11 @@ async fn a_rate_limited_stream_is_reset_before_its_request_is_read() -> anyhow::
     let server_id = server_sk.public();
     let server_eth = operator_signer();
     let metrics = Arc::new(Metrics::new());
-    // One request per peer, refilled far slower than the test runs; the global
-    // layer is off.
+    // One request per peer, refilled far slower than the test runs.
     let request_limiter = Arc::new(ServeRateLimiter::from_resolved(
         &decdn_common::config::ResolvedServe {
             per_peer_rate_per_sec: 0.001,
             per_peer_burst: 1,
-            global_rate_per_sec: 0.0,
-            global_burst: 0,
             max_tracked_per_peer: 16,
         },
         Arc::clone(&metrics),
@@ -12481,6 +12478,85 @@ async fn a_rate_limited_stream_is_reset_before_its_request_is_read() -> anyhow::
 
     conn.close(0u32.into(), b"done");
     shutdown([server_task], [&client_ep, &server_ep]).await?;
+    Ok(())
+}
+
+/// #3216: a `NodeId` costs nothing, so peers that flood refuse only their own
+/// streams. Each of 60 peers spends its whole bucket, a peer that floods is
+/// reset over the wire, and a peer with one request to spend still gets a
+/// served answer to its discovery open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_of_peers_does_not_refuse_an_honest_open() -> anyhow::Result<()> {
+    use decdn_node::dht::routing::NodeId;
+    use decdn_node::handlers::serve_rate_limit::ServeRateLimiter;
+
+    let (cache, hash, _cache_tmp) = cache_with_blob(&[0x4Fu8; 1024]).await?;
+    let (store, signer, deposit) = seeded_store()?;
+    let server_sk = fresh_key();
+    let server_id = server_sk.public();
+    let metrics = Arc::new(Metrics::new());
+    // One request per peer, refilled far slower than the test runs.
+    let request_limiter = Arc::new(ServeRateLimiter::from_resolved(
+        &decdn_common::config::ResolvedServe {
+            per_peer_rate_per_sec: 0.001,
+            per_peer_burst: 1,
+            max_tracked_per_peer: 4096,
+        },
+        Arc::clone(&metrics),
+    ));
+    let handler = build_handler_limited_configured(
+        server_id,
+        &operator_signer(),
+        &metrics,
+        permissive_limiter(&metrics),
+        cache,
+        store,
+        RATE_PER_MB,
+        16,
+        |deps| deps.request_limiter = Some(Arc::clone(&request_limiter)),
+    )?;
+    let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
+    let server_task = spawn_server(server_ep.clone(), handler);
+    let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
+
+    let (flooder_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
+    let flooders = (1..60u8)
+        .map(|n| NodeId::from_bytes([n; 32]))
+        .chain([NodeId::from_bytes(*flooder_ep.id().as_bytes())]);
+    for flooder in flooders {
+        anyhow::ensure!(request_limiter.check(&flooder).is_ok());
+        anyhow::ensure!(request_limiter.check(&flooder).is_err());
+    }
+
+    let (honest_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
+    let open = async |ep: &Endpoint| {
+        decdn_client::discovery_open(
+            &decdn_client::Connections::new(ep.clone()),
+            &target,
+            &pool_context(ep, Arc::clone(&signer), deposit),
+            &stream_domain(),
+            *hash.as_bytes(),
+            decdn_protocol::client::NO_NAMESPACE,
+            (0, 0),
+            Duration::from_secs(10),
+        )
+        .await
+    };
+    let refused = open(&flooder_ep)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("the flooder has no request left"))?;
+    anyhow::ensure!(
+        refused
+            .downcast_ref::<decdn_client::UpstreamRateLimited>()
+            .is_some(),
+        "{refused:#}"
+    );
+    let answer = open(&honest_ep).await?;
+    anyhow::ensure!(answer.served(), "the honest open is served");
+    answer.cancel();
+
+    shutdown([server_task], [&flooder_ep, &honest_ep, &server_ep]).await?;
     Ok(())
 }
 

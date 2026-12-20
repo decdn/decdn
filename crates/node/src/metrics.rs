@@ -114,7 +114,6 @@ pub const INBOUND_FAILURE_REASONS: &[&str] = &[
     "decdn_serve_stream_unclaimed_total",
     "decdn_serve_stream_node_fault_total",
     "decdn_serve_rate_limit_rejected_per_peer_total",
-    "decdn_serve_rate_limit_rejected_global_total",
 ];
 
 #[derive(
@@ -589,15 +588,9 @@ pub struct DecdnMetrics {
     /// Operator-visible name: `decdn_node_public_address`.
     pub node_public_address: Gauge,
     /// `cdn/dht/v1` requests rejected by the per-peer (`NodeId`) token
-    /// bucket (ADR 022 §DHT Rate Limiting). One Counter per layer to match
-    /// the existing `dispatch_rejected_*` convention: a plain counter field
-    /// carries no label dimension (a labeled series would need a `Family`). Operator-visible name:
+    /// bucket (ADR 022 §DHT Rate Limiting). Operator-visible name:
     /// `decdn_dht_rate_limit_rejected_per_peer_total`.
     pub dht_rate_limit_rejected_per_peer: Counter,
-    /// `cdn/dht/v1` requests rejected by the global token bucket. Sibling
-    /// to `dht_rate_limit_rejected_per_peer` — see its docs. Operator-
-    /// visible name: `decdn_dht_rate_limit_rejected_global_total`.
-    pub dht_rate_limit_rejected_global: Counter,
     /// `retain_recent` sweeps of the per-peer (`NodeId`) DHT keyed-limiter
     /// map that actually ran (single-flight CAS won, layer enabled). Bumped
     /// from both the lazy-prune path in `DhtRateLimiter::check` and the
@@ -618,15 +611,10 @@ pub struct DecdnMetrics {
     pub dht_rate_limit_tracked_per_peer: Gauge,
     /// Inbound `cdn/client/v1` streams refused by the per-peer (`NodeId`) token
     /// bucket before the request was read (ADR 005 §Request rate limiting).
-    /// One Counter per layer, like `dht_rate_limit_rejected_*`. Each bump
-    /// ends exactly one inbound stream as failed. Operator-visible name:
+    /// Each bump ends exactly one inbound stream as failed. Operator-visible
+    /// name:
     /// `decdn_serve_rate_limit_rejected_per_peer_total`.
     pub serve_rate_limit_rejected_per_peer: Counter,
-    /// Sibling of `serve_rate_limit_rejected_per_peer` for the global bucket.
-    /// A rise while the per-peer sibling stays flat means aggregate load, or
-    /// one source that cycles node IDs.
-    /// Operator-visible name: `decdn_serve_rate_limit_rejected_global_total`.
-    pub serve_rate_limit_rejected_global: Counter,
     /// `retain_recent` sweeps of the per-peer serve keyed-limiter map that
     /// ran. Operator-visible name:
     /// `decdn_serve_rate_limit_prune_sweeps_per_peer_total`.
@@ -1149,7 +1137,7 @@ pub struct DecdnMetrics {
     /// configured deposit), not infrastructure. A plain counter
     /// field carries no label dimension (a labeled series would need a `Family`),
     /// so the issue's `{reason=…}` split is realized as
-    /// three sibling counters (mirroring `dht_rate_limit_rejected_*`); the
+    /// three sibling counters (mirroring `dispatch_rejected_*`); the
     /// `reason` value is the field-name token. The `OpenMetrics` encoder appends
     /// the `_total` suffix.
     pub pool_open_failures_insufficient_deposit: Counter,
@@ -1814,8 +1802,8 @@ pub struct DecdnMetrics {
     /// zero from startup.
     ///
     /// A labelled reason split, a documented exception to the sibling-counter
-    /// convention (#1475): `dispatch_rejected_*`, `dht_rate_limit_rejected_*`
-    /// and `pool_open_failures_*` fan out to sibling unlabeled counters, and
+    /// convention (#1475): `dispatch_rejected_*` and
+    /// `pool_open_failures_*` fan out to sibling unlabeled counters, and
     /// that stays the default for a new split. The label is earned because the
     /// values share one aggregate: an operator asks "does intake drop
     /// capabilities?" first and "why?" second.
@@ -3458,11 +3446,8 @@ recorders! {
     /// `network.external_addrs` address, or one on the host's default route.
     node_public_address(public: bool) => node_public_address.set(i64::from(public));
 
-    /// Record a `cdn/dht/v1` request rejected at the per-peer layer.
+    /// Record a `cdn/dht/v1` request rejected by the per-peer rate limiter.
     dht_rate_limit_rejected_per_peer => dht_rate_limit_rejected_per_peer.inc();
-
-    /// Record a `cdn/dht/v1` request rejected at the global layer.
-    dht_rate_limit_rejected_global => dht_rate_limit_rejected_global.inc();
 
     /// Record a `retain_recent` sweep of the per-peer DHT keyed-limiter
     /// map (#645).
@@ -3471,11 +3456,8 @@ recorders! {
     /// Set the per-peer DHT keyed-limiter tracked-size gauge (#645).
     dht_rate_limit_tracked_per_peer_set(n: usize) => dht_rate_limit_tracked_per_peer.set(sat(n));
 
-    /// Record an inbound `cdn/client/v1` stream refused at the per-peer layer.
+    /// Record an inbound `cdn/client/v1` stream refused by the per-peer rate limiter.
     serve_rate_limit_rejected_per_peer => serve_rate_limit_rejected_per_peer.inc();
-
-    /// Record an inbound `cdn/client/v1` stream refused at the global layer.
-    serve_rate_limit_rejected_global => serve_rate_limit_rejected_global.inc();
 
     /// Record a `retain_recent` sweep of the per-peer serve keyed-limiter map.
     serve_rate_limit_prune_sweep_per_peer => serve_rate_limit_prune_sweeps_per_peer.inc();

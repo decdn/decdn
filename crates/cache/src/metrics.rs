@@ -206,13 +206,15 @@ pub struct CacheMetrics {
     /// `decdn_cache_origin_presence_listed_absent_total`.
     pub origin_presence_listed_absent: Counter,
 
-    /// Requests for an unseen hash that a remote origin root did not answer
-    /// because its presence-read budget was spent and no listing answered: an
-    /// HTTP origin has none, the bucket refuses list requests, the shard is
-    /// too long to list, or the listing had not finished when the walk's time
-    /// ran out. A read cut short because the walk waited for a listing counts
-    /// too. Counted once per root. The client sees `NotFound` unless another
-    /// root or node serves the hash.
+    /// Requests that a remote origin root did not answer because a
+    /// presence-read budget of the root was spent. For an unseen hash, no
+    /// listing answered either: an HTTP origin has none, the bucket refuses
+    /// list requests, the shard is too long to list, or the listing had not
+    /// finished when the walk's time ran out. A read cut short because the walk
+    /// waited for a listing counts too. A hash the node holds or a listing
+    /// names counts once the root's larger budget for such reads is spent.
+    /// Counted once per root. The client sees `NotFound` unless another root or
+    /// node serves the hash.
     ///
     /// The sibling of `origin_presence_listed_absent`, and the more severe of
     /// the two: the refused hash may be content the origin holds.
