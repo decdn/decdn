@@ -399,7 +399,7 @@ delete them after that. Check these places:
 
 - **The node's own logs.** At `info` level and above, the node does not log
   client addresses. At `debug` level it logs the client address when the
-  dispatch cap refuses a connection. Run `debug` only while you investigate.
+  dispatch cap refuses a connection or a handshake does not finish. Run `debug` only while you investigate.
 - **Your firewall, load balancer and cloud flow logs.** These record client
   addresses whatever the node does. Set their retention to the shortest value
   that you need.
@@ -887,32 +887,44 @@ refusals also count in `decdn_serve_stream_rejected_load_shed_miss_total`.
 
 ## Handshake flood
 
-**Symptoms:** new connections take one extra round trip. Open connections and
-downloads are not affected.
+**Symptoms:** the node's memory grows by up to about 800 MB and does not shrink
+until a restart. New direct connections take one extra round trip. Open
+connections keep working unless the flood fills the link or the CPU.
 
-**Detect:** `decdn_dispatch_address_validation_retries_total` rises.
+**Detect:** one of these counters rises steadily:
 
-**What it means:** more than 100 direct connection attempts a second arrive
-without a proven source address. The node answers the rest with a QUIC `Retry`
-and keeps no state for them
+- `decdn_dispatch_address_validation_retries_total`
+- `decdn_dispatch_handshake_timeouts_total`
+
+**What it means:** many connection attempts do not finish their handshake. The
+node closes each one after 10 seconds. It holds at most 3000 of them from direct
+addresses that nothing proves, and answers the rest with a QUIC `Retry`, for which
+it keeps no state
 ([ADR 005 § Connection lifetime](../adr/005-protocol.md#connection-lifetime)).
-Compare the rate with `decdn_inbound_connections_direct_total`, which counts
-finished handshakes:
+The rate of timeouts tells the two kinds of flood apart:
 
-- It stays flat: the attempts are forged, and the limit does its work.
-- It rises too: real clients connect this fast, or an attacker uses its own
-  addresses.
+- **At most 300 a second:** the limits hold. The sender can forge its addresses,
+  or it ignores the `Retry`.
+- **More than 300 a second:** the senders proved their address or use a relay. The
+  cap does not count them, so memory can grow past 800 MB.
 
 **Act:**
 
-- Against forged addresses, do nothing unless the flood fills the link or the CPU.
-  Then ask the host or its upstream to filter it. The source addresses are forged,
-  so a firewall rule on them blocks the wrong hosts.
-- Against real addresses, a firewall rule on the sources works, because each one
-  has answered the `Retry`.
+- At most 300 a second: do nothing unless the flood fills the link or the CPU.
+  Then ask the host or its upstream to filter it. Do not block the source
+  addresses, because they can be forged.
+- More than 300 a second: find the senders. Restart the node with
+  `RUST_LOG=info,decdn_node::router=debug`. Each `handshake timed out` line with
+  `proven=true` names one:
+  - `Ip(…)` is a real address. Block it in the firewall.
+  - `Relay { … }` names the relay and the sender's NodeId. A NodeId is free to
+    replace, so report the flood to the relay's operator.
 
-A client that dials two direct addresses of the node at once can fail with
-`received an invalid Retry Token` while the counter rises, because of a fault in
+  These lines hold client addresses. Set the log level back when you are done
+  ([§ Client IPs and logs](#client-ips-and-logs)).
+
+While the retry counter rises, a client that dials two direct addresses of the
+node at once can fail with `received an invalid Retry Token`, because of a fault in
 its QUIC library. A new dial can succeed.
 
 ## Origin misses its own content

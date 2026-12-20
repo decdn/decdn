@@ -2,9 +2,10 @@
 //!
 //! # Problem
 //!
-//! iroh's `Router` spawns one task per accepted QUIC connection with no
-//! concurrency cap. A single attacker can exhaust the node's task capacity by
-//! flooding connections faster than the idle timeout reaps them.
+//! The node's `Router` (`crate::router`) spawns one task per accepted QUIC
+//! connection. It bounds the unfinished handshakes, not the connections. A
+//! single attacker can exhaust the node's task capacity by flooding connections
+//! faster than the idle timeout reaps them.
 //!
 //! # Solution
 //!

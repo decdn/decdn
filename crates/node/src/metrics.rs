@@ -570,14 +570,19 @@ pub struct DecdnMetrics {
     /// `security.max_concurrent_handlers` holds.
     /// Operator-visible name: `decdn_dispatch_preempted_total`.
     pub dispatch_preempted: Counter,
-    /// Inbound connection attempts answered with a QUIC `Retry`: an unvalidated
-    /// direct attempt past the node's accepted rate (ADR 005 § Connection
-    /// lifetime). Each is stateless; an honest dialer comes back with the
-    /// token and connects one round trip later. A sustained rate means a flood
-    /// of handshakes, and most of them are forged when the rate of
-    /// `inbound_connections_direct` does not rise with it.
+    /// Inbound connection attempts answered with a QUIC `Retry`, because the cap
+    /// on open handshakes from unproven addresses is full (ADR 005 § Connection
+    /// lifetime). Each is stateless; an honest dialer comes back with the token.
+    /// One dial can count twice, once for each datagram of its first flight. A
+    /// sustained rate means a flood of handshakes that do not complete.
     /// Operator-visible name: `decdn_dispatch_address_validation_retries_total`.
     pub dispatch_address_validation_retries: Counter,
+    /// Inbound handshakes closed because they did not complete within 10 s
+    /// (ADR 005 § Connection lifetime). Senders with no proven address cause at
+    /// most 300 a second; a higher rate means senders that proved their address
+    /// or use a relay, and leave their handshakes open.
+    /// Operator-visible name: `decdn_dispatch_handshake_timeouts_total`.
+    pub dispatch_handshake_timeouts: Counter,
     /// Inbound connections (all ALPNs) that arrived with a direct IP path.
     /// Operator-visible name: `decdn_inbound_connections_direct_total`.
     pub inbound_connections_direct: Counter,
@@ -3447,6 +3452,9 @@ recorders! {
 
     /// Record an inbound attempt answered with a QUIC `Retry`.
     dispatch_address_validation_retry => dispatch_address_validation_retries.inc();
+
+    /// Record an inbound handshake closed at its deadline.
+    dispatch_handshake_timeout => dispatch_handshake_timeouts.inc();
 
     /// Record an inbound connection that arrived with a direct IP path.
     inbound_connection_direct => inbound_connections_direct.inc();

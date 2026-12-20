@@ -1578,7 +1578,9 @@ async fn router_holding_a_connection(
             .await
             .expect("dial on the test runtime")
     };
-    (Router::builder(ep).spawn(), conn, peer)
+    let metrics = Arc::new(crate::metrics::Metrics::new());
+    let router = Router::spawn(ep, Vec::new(), HandshakeLimits::default(), metrics);
+    (router, conn, peer)
 }
 
 /// A router whose endpoint holds a connection with no driver never finishes
@@ -1590,7 +1592,7 @@ async fn close_router_gives_up_on_a_stranded_connection_at_its_deadline() {
     let deadline = Duration::from_millis(500);
     let started = std::time::Instant::now();
     assert!(
-        !close_router(&router, deadline).await,
+        !close_router(router, deadline).await,
         "a close stuck on a stranded connection must be reported as unfinished"
     );
     assert!(
@@ -1607,7 +1609,7 @@ async fn close_router_gives_up_on_a_stranded_connection_at_its_deadline() {
 async fn close_router_finishes_when_every_connection_drains() {
     let (router, _conn, _peer) = router_holding_a_connection(false).await;
     assert!(
-        close_router(&router, Duration::from_secs(10)).await,
+        close_router(router, Duration::from_secs(10)).await,
         "a close with a driven connection must finish inside the deadline"
     );
 }

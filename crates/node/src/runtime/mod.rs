@@ -25,7 +25,6 @@ use decdn_common::config::{
 };
 use iroh::address_lookup::{DnsAddressLookup, MemoryLookup, PkarrPublisher};
 use iroh::endpoint::{BindOpts, IdleTimeout, QuicTransportConfig, VarInt, presets};
-use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMap, RelayMode, RelayUrl, SecretKey};
 
 use addr_publish::node_publish_filter;
@@ -39,10 +38,10 @@ use crate::dht::{DhtRateLimiter, ParticipatingSet, RecordStore, RecordStoreConfi
 use crate::dispatch::ConnectionLimiter;
 use crate::handlers::client::{ClientHandler, ClientProtocol, MAX_CLIENT_STREAMS};
 use crate::handlers::dht::DhtHandler;
-use crate::handshake_gate::{HandshakeGate, UNVALIDATED_PER_SEC};
 use crate::metrics;
 use crate::payment_settlement::PoolSettlementService;
 use crate::pool_store::PersistentPoolStateStore;
+use crate::router::{HandshakeLimits, Router};
 use crate::stop_handle::StopHandle;
 use alloy::network::EthereumWallet;
 use alloy::primitives::{Address, U256};
@@ -807,11 +806,18 @@ async fn serve_until_shutdown(
     // way: the gate returns `Err`, `run` propagates it, and the process exits
     // rather than ever serving un-vetted content.
     let router = gate_listener_on_blacklist_sync(blacklist_ready_rx, || {
-        Router::builder(ep.clone())
-            .incoming_filter(HandshakeGate::new(UNVALIDATED_PER_SEC, metrics).into_filter())
-            .accept(ClientProtocol::ALPN, ClientProtocol::new(client_handler))
-            .accept(DhtHandler::ALPN, dht_handler)
-            .spawn()
+        Router::spawn(
+            ep,
+            vec![
+                (
+                    ClientProtocol::ALPN,
+                    Box::new(ClientProtocol::new(client_handler)),
+                ),
+                (DhtHandler::ALPN, Box::new(dht_handler)),
+            ],
+            HandshakeLimits::default(),
+            metrics,
+        )
     })
     .await?;
 
@@ -2579,7 +2585,7 @@ struct ShutdownHandles<P: Provider + Clone + 'static> {
 /// closing rather than closed, so nothing after this call may wait on
 /// [`iroh::Endpoint::closed`]. A router task that panicked also counts as not
 /// finished: its endpoint close may never have run.
-async fn close_router(router: &Router, deadline: Duration) -> bool {
+async fn close_router(router: Router, deadline: Duration) -> bool {
     match tokio::time::timeout(deadline, router.shutdown()).await {
         Ok(Ok(())) => true,
         Ok(Err(err)) => {
@@ -2724,9 +2730,9 @@ async fn shutdown<P: Provider + Clone + 'static>(
         None
     };
 
-    // Router::shutdown waits for ProtocolHandler::shutdown on each handler,
-    // then closes the endpoint. Bounded, so every step below still runs.
-    close_router(&router, SHUTDOWN_DEADLINE).await;
+    // Router::shutdown cancels the handlers, then closes the endpoint.
+    // Bounded, so every step below still runs.
+    close_router(router, SHUTDOWN_DEADLINE).await;
     // The governance-chain refresh loops stop here, once, after
     // `router.shutdown` deliberately: the registry's cached participating set
     // gates DHT `Store` admission, so freezing it before the drain would miss
