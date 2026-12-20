@@ -1030,11 +1030,11 @@ pub struct LoadShedConfig {
 #[serde(deny_unknown_fields)]
 pub struct DhtConfig {
     /// Rate-limiter settings (ADR 022 §DHT Rate Limiting). Absent =>
-    /// the defaults from the ADR (20/1000 req/s with 40/2000 bursts).
+    /// the defaults from the ADR (20 req/s with a burst of 40).
     pub rate_limit: Option<DhtRateLimitConfig>,
 }
 
-/// `[dht.rate_limit]` — two-layer token-bucket settings (ADR 022 §DHT
+/// `[dht.rate_limit]` — per-peer token-bucket settings (ADR 022 §DHT
 /// Rate Limiting).
 ///
 /// Defaults match the ADR's conservative ceilings on adversarial load;
@@ -1043,22 +1043,18 @@ pub struct DhtConfig {
 /// shows realistic node traffic is two orders of magnitude below the
 /// per-peer cap.
 ///
-/// Setting any `*_rate_per_sec` to `0.0` disables that layer (operator
-/// opt-out), whatever its `*_burst`. A nonzero rate needs a nonzero burst: the
+/// Setting the rate to `0.0` disables the limiter (operator opt-out),
+/// whatever the burst. A nonzero rate needs a nonzero burst: the
 /// resolver rejects `rate > 0, burst == 0` as a deny-all.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DhtRateLimitConfig {
     /// Per-peer (source `NodeId`) sustained rate. Absent => 20 req/s
-    /// (ADR 022 §DHT Rate Limiting). `0.0` disables the layer.
+    /// (ADR 022 §DHT Rate Limiting). `0.0` disables the limiter.
     pub per_peer_rate_per_sec: Option<f64>,
     /// Per-peer burst capacity. Absent => 40. Required `> 0` when
     /// `per_peer_rate_per_sec > 0`.
     pub per_peer_burst: Option<u32>,
-    /// Global inbound DHT sustained rate. Absent => 1000 req/s.
-    pub global_rate_per_sec: Option<f64>,
-    /// Global inbound DHT burst capacity. Absent => 2000.
-    pub global_burst: Option<u32>,
     /// Hard cap on the per-peer (`NodeId`) keyed-limiter map. Absent =>
     /// 4096. `0` makes the map unbounded (#645).
     pub max_tracked_per_peer: Option<usize>,
@@ -1073,32 +1069,28 @@ pub struct DhtRateLimitConfig {
 #[serde(deny_unknown_fields)]
 pub struct ServeConfig {
     /// Rate-limiter settings (ADR 005 §Request rate limiting). Absent =>
-    /// the defaults from the ADR (100/2000 req/s with 400/5000 bursts).
+    /// the defaults from the ADR (100 req/s with a burst of 400).
     pub rate_limit: Option<ServeRateLimitConfig>,
 }
 
-/// `[serve.rate_limit]` — two-layer token-bucket settings for inbound
+/// `[serve.rate_limit]` — per-peer token-bucket settings for inbound
 /// `cdn/client/v1` requests (ADR 005 §Request rate limiting).
 ///
 /// Mirrors `[dht.rate_limit]` in shape; only the defaults differ. One
 /// request is one stream, and an honest client opens many of them (one per
-/// pull leg, up to 100 at once on one connection), so the caps sit well above
-/// the DHT ones. Setting any `*_rate_per_sec` to `0.0` disables that layer,
-/// whatever its `*_burst`. A nonzero rate needs a nonzero burst: the resolver
+/// pull leg, up to 100 at once on one connection), so the cap sits well above
+/// the DHT one. Setting the rate to `0.0` disables the limiter,
+/// whatever the burst. A nonzero rate needs a nonzero burst: the resolver
 /// rejects `rate > 0, burst == 0` as a deny-all.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServeRateLimitConfig {
     /// Per-peer (source `NodeId`) sustained rate. Absent => 100 req/s
-    /// (ADR 005 §Request rate limiting). `0.0` disables the layer.
+    /// (ADR 005 §Request rate limiting). `0.0` disables the limiter.
     pub per_peer_rate_per_sec: Option<f64>,
     /// Per-peer burst capacity. Absent => 400. Required `> 0` when
     /// `per_peer_rate_per_sec > 0`.
     pub per_peer_burst: Option<u32>,
-    /// Global inbound request sustained rate. Absent => 2000 req/s.
-    pub global_rate_per_sec: Option<f64>,
-    /// Global inbound request burst capacity. Absent => 5000.
-    pub global_burst: Option<u32>,
     /// Hard cap on the per-peer (`NodeId`) keyed-limiter map. Absent =>
     /// 4096. `0` makes the map unbounded (#645).
     pub max_tracked_per_peer: Option<usize>,

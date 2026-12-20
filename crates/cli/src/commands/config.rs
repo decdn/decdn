@@ -358,18 +358,8 @@ pub fn write_validate_summary<W: std::io::Write>(
     )?;
     writeln!(
         w,
-        "  dht.global_rate_per_sec:  {}",
-        resolved.dht.global_rate_per_sec
-    )?;
-    writeln!(
-        w,
         "  serve.per_peer_rate_per_sec: {}",
         resolved.serve.per_peer_rate_per_sec
-    )?;
-    writeln!(
-        w,
-        "  serve.global_rate_per_sec: {}",
-        resolved.serve.global_rate_per_sec
     )?;
     // Counts, not contents. An operator running `config validate` after adding a
     // takedown wants confirmation the entries were accepted — and a zero here is
@@ -1137,17 +1127,13 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # per_client_serve_cap = 32                 # per-client concurrent-serve cap under pressure; 0 disables
 
 [dht.rate_limit]
-# per_peer_rate_per_sec = 20.0              # per-peer (NodeId) sustained rate (ADR 022); 0.0 disables the layer
+# per_peer_rate_per_sec = 20.0              # per-peer (NodeId) sustained rate (ADR 022); 0.0 disables the limiter
 # per_peer_burst = 40                       # per-peer burst capacity; required > 0 when the rate is > 0
-# global_rate_per_sec = 1000.0              # global inbound DHT sustained rate; 0.0 disables
-# global_burst = 2000                       # global inbound DHT burst capacity
 # max_tracked_per_peer = 4096               # cap on the per-peer keyed-limiter map (#645); 0 = unbounded
 
 [serve.rate_limit]
 # per_peer_rate_per_sec = 100.0             # inbound cdn/client/v1 requests per peer (NodeId), sustained (ADR 005); 0.0 disables
 # per_peer_burst = 400                      # per-peer burst capacity; required > 0 when the rate is > 0
-# global_rate_per_sec = 2000.0              # global inbound request sustained rate; 0.0 disables
-# global_burst = 5000                       # global inbound request burst capacity
 # max_tracked_per_peer = 4096               # cap on the per-peer keyed-limiter map; 0 = unbounded
 
 [content]

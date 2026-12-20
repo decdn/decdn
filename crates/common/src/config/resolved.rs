@@ -571,9 +571,9 @@ pub struct ResolvedObservability {
 
 /// Resolved `cdn/dht/v1` settings (ADR 022).
 ///
-/// Each `*_rate_per_sec == 0.0` and matching `*_burst == 0` disables that
-/// layer. The resolver guarantees every rate is finite and `>= 0`, and that
-/// each `*_burst > 0` whenever its rate is `> 0` (no deny-all).
+/// A rate of `0.0` disables the limiter, whatever the burst. The resolver
+/// guarantees that the rate is finite and `>= 0`, and that the burst is `> 0`
+/// whenever the rate is `> 0` (no deny-all).
 ///
 /// `Default` returns the ADR 022 §DHT Rate Limiting defaults so test sites
 /// that build a `ResolvedConfig` by hand can write `ResolvedDht::default()`
@@ -585,15 +585,9 @@ pub struct ResolvedDht {
     /// Token refill rate for the per-peer (`NodeId`) limiter, in requests/second.
     pub per_peer_rate_per_sec: f64,
     /// Bucket capacity for the per-peer limiter: how many requests one
-    /// peer may send back to back before the refill rate binds. `0` alongside
-    /// a `0.0` rate disables the layer; `0` against a nonzero rate is rejected
-    /// as a deny-all. The same pairing rule holds for the global layer.
+    /// peer may send back to back before the refill rate binds. `0` against a
+    /// nonzero rate is rejected as a deny-all.
     pub per_peer_burst: u32,
-    /// Token refill rate for the handler-wide limiter, in requests/second. Applies
-    /// across all peers together.
-    pub global_rate_per_sec: f64,
-    /// Bucket capacity for the handler-wide limiter.
-    pub global_burst: u32,
     /// Hard cap on the per-peer (`NodeId`) keyed-limiter map (#645). `0`
     /// => unbounded.
     pub max_tracked_per_peer: usize,
@@ -604,8 +598,6 @@ impl Default for ResolvedDht {
         Self {
             per_peer_rate_per_sec: 20.0,
             per_peer_burst: 40,
-            global_rate_per_sec: 1000.0,
-            global_burst: 2000,
             max_tracked_per_peer: 4096,
         }
     }
@@ -624,15 +616,9 @@ pub struct ResolvedServe {
     /// requests/second.
     pub per_peer_rate_per_sec: f64,
     /// Bucket capacity for the per-peer limiter: how many requests one peer
-    /// may open back to back before the refill rate binds. `0` alongside a
-    /// `0.0` rate disables the layer; `0` against a nonzero rate is rejected
-    /// as a deny-all. The same pairing rule holds for the global layer.
+    /// may open back to back before the refill rate binds. `0` against a
+    /// nonzero rate is rejected as a deny-all.
     pub per_peer_burst: u32,
-    /// Token refill rate for the handler-wide limiter, in requests/second.
-    /// Applies across all peers together.
-    pub global_rate_per_sec: f64,
-    /// Bucket capacity for the handler-wide limiter.
-    pub global_burst: u32,
     /// Hard cap on the per-peer (`NodeId`) keyed-limiter map (#645). `0`
     /// => unbounded.
     pub max_tracked_per_peer: usize,
@@ -643,8 +629,6 @@ impl Default for ResolvedServe {
         Self {
             per_peer_rate_per_sec: 100.0,
             per_peer_burst: 400,
-            global_rate_per_sec: 2000.0,
-            global_burst: 5000,
             max_tracked_per_peer: 4096,
         }
     }

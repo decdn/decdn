@@ -192,8 +192,8 @@ pub struct CacheMetrics {
 
     /// Requests for an unseen hash that a remote origin root answered "not
     /// held" from its `.meta` listing, with no read of the hash's own `.meta`,
-    /// because the root's presence-read budget was spent. Counted once per
-    /// root.
+    /// because the root's budget for unseen hashes was spent. Counted once
+    /// per root.
     ///
     /// A nonzero rate means requests for unseen hashes arrive faster than the
     /// budget, which a random-hash flood does. Content published after the
@@ -207,12 +207,12 @@ pub struct CacheMetrics {
     pub origin_presence_listed_absent: Counter,
 
     /// Requests for an unseen hash that a remote origin root did not answer
-    /// because its presence-read budget was spent and no listing answered: an
-    /// HTTP origin has none, the bucket refuses list requests, the shard is
-    /// too long to list, or the listing had not finished when the walk's time
-    /// ran out. A read cut short because the walk waited for a listing counts
-    /// too. Counted once per root. The client sees `NotFound` unless another
-    /// root or node serves the hash.
+    /// because the root's budget for unseen hashes was spent and no listing
+    /// answered: an HTTP origin has none, the bucket refuses list requests, the
+    /// shard is too long to list, or the listing had not finished when the
+    /// walk's time ran out. A read cut short because the walk waited for a
+    /// listing counts too. Counted once per root. The client sees `NotFound`
+    /// unless another root or node serves the hash.
     ///
     /// The sibling of `origin_presence_listed_absent`, and the more severe of
     /// the two: the refused hash may be content the origin holds.
@@ -222,9 +222,25 @@ pub struct CacheMetrics {
     /// `decdn_cache_origin_presence_budget_refusals_total`.
     pub origin_presence_budget_refusals: Counter,
 
+    /// Reads of a hash the node holds or a listing names that a remote origin
+    /// root refused because the root's budget for such hashes was spent.
+    /// Counted once per root and walk, so a request that also needs an origin
+    /// attestation can count more than once. A node still serves the hash from
+    /// its store when it holds the requested span. Otherwise the client sees
+    /// `NotFound` unless another root or node serves it.
+    ///
+    /// The sibling of `origin_presence_budget_refusals`. A nonzero rate means
+    /// requests name real content faster than 2000 reads a second, so a flood
+    /// of random hashes never raises it.
+    ///
+    /// Field name omits `_total`: the `OpenMetrics` encoder appends it
+    /// automatically, so the emitted name is
+    /// `decdn_cache_origin_presence_known_budget_refusals_total`.
+    pub origin_presence_known_budget_refusals: Counter,
+
     /// Listings of one `.decdn/{hh}/` shard of a remote origin root that
     /// failed or ran out of time. The node lists only once a root's
-    /// presence-read budget is spent, and tries a failed shard again after a
+    /// budget for unseen hashes is spent, and tries a failed shard again after a
     /// minute. Until a listing succeeds, the shard answers from its last one
     /// for at most 15 minutes, and then refuses unseen hashes
     /// (`origin_presence_budget_refusals`). The throttled

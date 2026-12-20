@@ -1,6 +1,6 @@
 //! Shared single-flight guard for the keyed rate-limiter prune sweeps.
 //!
-//! [`crate::rate_limit::LayeredRateLimiter`] (#645) bounds its keyed
+//! [`crate::rate_limit::PeerRateLimiter`] (#645) bounds its keyed
 //! `governor` map with a `retain_recent` sweep that runs single-flighted
 //! behind an [`AtomicBool`]: the thread that wins the `false -> true` CAS owns
 //! the sweep and must reset the flag to `false` when it finishes.

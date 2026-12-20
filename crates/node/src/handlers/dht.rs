@@ -44,8 +44,8 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 
 use crate::dht::chain_projection::with_lock;
 use crate::dht::{
-    AttestationVerifier, AttestedBy, AuthenticatedNodeId, DhtRateLimiter, DhtRejectLayer, NodeId,
-    ParticipatingSet, RecordStore, RoutingTable,
+    AttestationVerifier, AttestedBy, AuthenticatedNodeId, DhtRateLimiter, NodeId, ParticipatingSet,
+    RecordStore, RoutingTable,
 };
 use crate::dispatch::ConnectionLimiter;
 use crate::metrics::Metrics;
@@ -351,9 +351,9 @@ impl DhtHandler {
             }
             served = served.saturating_add(1);
             // `Some` when a response frame went out on this stream.
-            let answered = if let Err(layer) = self.rate_limiter.check(&peer.node_id()) {
+            let answered = if self.rate_limiter.check(&peer.node_id()).is_err() {
                 // Rate-limit per request (ADR 022 §DHT Rate Limiting).
-                Self::close_stream_with_rate_limit(send, recv, layer);
+                Self::close_stream_with_rate_limit(send, recv);
                 None
             } else {
                 // The requester authenticated its NodeId via QUIC and spent a
@@ -415,18 +415,11 @@ impl DhtHandler {
     // No `self` needed — kept as an inherent fn so the rate-limit close
     // path lives next to the only call site (the per-stream loop in
     // `serve`).
-    fn close_stream_with_rate_limit(
-        mut send: SendStream,
-        mut recv: RecvStream,
-        layer: DhtRejectLayer,
-    ) {
+    fn close_stream_with_rate_limit(mut send: SendStream, mut recv: RecvStream) {
         let code = VarInt::from_u32(APP_ERR_RATE_LIMITED);
         let _ = send.reset(code);
         let _ = recv.stop(code);
-        tracing::debug!(
-            layer = layer.as_str(),
-            "dht request rejected by rate limiter",
-        );
+        tracing::debug!("dht request rejected by rate limiter");
     }
 
     /// Insert or refresh the peer in the routing table if it participates.

@@ -234,16 +234,11 @@ The receiving node MUST reject any record whose `holder` does not equal the auth
 
 #### DHT Rate Limiting
 
-`cdn/dht/v1` inbound requests pass two layered token buckets **before** any routing-table lookup, quota check or response serialization. They follow the same model and rationale as the `cdn/client/v1` limiter ([ADR 005 § Request rate limiting](005-protocol.md#request-rate-limiting)): narrowest first, and the global layer charges only after the per-peer layer admits. A request that fails either layer has its stream closed with `RATE_LIMITED`.
+`cdn/dht/v1` inbound requests pass one token bucket for each peer **before** any routing-table lookup, quota check or response serialization. The limiter follows the same model as the `cdn/client/v1` limiter ([ADR 005 § Request rate limiting](005-protocol.md#request-rate-limiting)): the key is the source iroh `NodeId` on the QUIC connection. No bucket is shared between peers, because a `NodeId` is free and a few peers can drain a shared bucket. A peer that rotates its `NodeId` pays one handshake for each new burst. The default refill is 20 requests/sec and the default burst is 40. When the bucket is empty, the node closes the stream with `RATE_LIMITED`.
 
-| Layer | Sustained rate | Burst | Source |
-|-------|----------------|-------|--------|
-| Per-peer (NodeId) | 20 requests/sec | 40 | The source iroh `NodeId` on the QUIC connection |
-| Global | 1000 requests/sec | 2000 | All inbound DHT traffic across all peers |
+Each admitted `FindValueRequest`, `FindNodeRequest` or `StoreRequest` costs one token, whatever its contents. Any QUIC client can open a `cdn/dht/v1` connection, and FIND_VALUE and FIND_NODE require no participation, so the limit fires before any work. A request is cheap (`FindValueRequest` is 65 bytes) and its response is expensive (a k-bucket walk and K closer-node entries), which makes unlimited DHT flooding economical.
 
-Each admitted `FindValueRequest`, `FindNodeRequest` or `StoreRequest` costs one token from each bucket, whatever its contents. Any QUIC client can open a `cdn/dht/v1` connection, and FIND_VALUE and FIND_NODE require no participation, so the limit fires before any work. A request is cheap (`FindValueRequest` is 65 bytes) and its response is expensive (a k-bucket walk and K closer-node entries), which makes unlimited DHT flooding economical.
-
-**Batch token accounting.** A `BatchStoreRequest` of `n` entries costs between 1 and `n` tokens per bucket. The frame costs 1 token before the receiver decodes the body. The receiver then checks the batch `holder` and charges up to `n − 1` more tokens, bounded by the remaining budget of both buckets. The first `k` entries that the tokens cover go through per-entry admission. The rest are `accepted: false` in the ack, and the publisher retries only those. A batch therefore does the same work per second as `n` separate `StoreRequest`s. A rate-limited STORE consumes no quota slot.
+**Batch token accounting.** A `BatchStoreRequest` of `n` entries costs between 1 and `n` tokens. The frame costs 1 token before the receiver decodes the body. The receiver then checks the batch `holder` and charges up to `n − 1` more tokens, bounded by the remaining tokens of the peer. The first `k` entries that the tokens cover go through per-entry admission. The rest are `accepted: false` in the ack, and the publisher retries only those. A batch therefore does the same work per second as `n` separate `StoreRequest`s. A rate-limited STORE consumes no quota slot.
 
 #### FIND_VALUE Flow (Cache Miss → DHT Lookup)
 
