@@ -160,9 +160,10 @@ impl MissStream {
     /// ([`LaneDeliveryState::unclaim`](super::LaneDeliveryState)), for a stream
     /// this node refuses before any `ChunkData` and before it paid an upstream
     /// for the stream. Call it before the refusal goes out: the payer can send
-    /// its proof again as soon as it reads the refusal. A free stream has no
-    /// credit to return.
-    pub(super) async fn return_credit(&mut self) {
+    /// its proof again as soon as it reads the refusal. The stream gives up the
+    /// waits that the credit paid for. A free stream has no credit to return.
+    pub(super) async fn return_credit(&mut self, guards: &mut SendGuards) {
+        guards.forfeit();
         let credit = std::mem::take(&mut self.paid);
         if let Some(payer) = &self.payer
             && credit > 0
@@ -373,6 +374,7 @@ impl ClientHandler {
         e: anyhow::Error,
         hash: Hash,
         delivered: u64,
+        guards: &mut SendGuards,
     ) -> anyhow::Result<ServeEnd> {
         let cap = self
             .pull_through_origin
@@ -396,6 +398,7 @@ impl ClientHandler {
             error = %format_args!("{e:#}"),
             "pull-through fill ended at this node's cap on bytes held; refusing the rest"
         );
+        let _wait = guards.wait_on_client();
         self.write_midstream_refusal(send, ServeRejectReason::BlobTooLarge)
             .await
             .map_err(|write| write.context(format!("{e:#}")))?;
@@ -426,6 +429,7 @@ impl ClientHandler {
         hash: Hash,
         delivered: u64,
         stream: &mut MissStream,
+        guards: &mut SendGuards,
     ) -> anyhow::Result<ServeEnd> {
         if delivered > 0 || super::wire::is_peer_attributable(&e) {
             return Err(e);
@@ -436,8 +440,9 @@ impl ClientHandler {
             "fill faulted before the first chunk; refusing the stream"
         );
         if stream.fills_from_own_origin {
-            stream.return_credit().await;
+            stream.return_credit(guards).await;
         }
+        let _wait = guards.wait_on_client();
         self.write_midstream_refusal(send, ServeRejectReason::InternalError)
             .await
             .map_err(|write| write.context(format!("{e:#}")))?;
@@ -448,8 +453,10 @@ impl ClientHandler {
     /// peer-attributable fault or a stop that the payer caused counts as a
     /// pull-through abandon. A chunk that passes its proof-wait ceiling does not:
     /// its connection was still sending, so a slow path or a busy sibling stream
-    /// may be the cause rather than a client that left. A node-side fault carries
-    /// neither marker, and the dispatch sink meters it on
+    /// may be the cause rather than a client that left. Nor does a stall that
+    /// made room for another stream, for the same reason.
+    ///
+    /// A node-side fault carries neither marker, and the dispatch sink meters it on
     /// `decdn_serve_stream_node_fault_total` instead.
     #[allow(clippy::too_many_arguments)]
     async fn acquire_credit_for_leg(
@@ -660,12 +667,15 @@ impl ClientHandler {
                     });
                 }
                 Err(e) => {
-                    let e = match self.stop_at_held_cap(send, e, hash, delivered).await {
+                    let e = match self
+                        .stop_at_held_cap(send, e, hash, delivered, guards)
+                        .await
+                    {
                         Err(e) => e,
                         stopped => return stopped,
                     };
                     return self
-                        .refuse_fill_fault(send, e, hash, delivered, stream)
+                        .refuse_fill_fault(send, e, hash, delivered, stream, guards)
                         .await;
                 }
             };
@@ -703,15 +713,19 @@ impl ClientHandler {
             // a stream this node already closed carries no marker: the dispatch
             // sink meters it as a node fault instead. Either way, propagate so
             // the caller drops the pull leg.
-            if let Err(e) = stream
+            match stream
                 .waits
-                .time(Wait::Send, self.write_chunk_bufs(send, bufs))
+                .time(Wait::Send, guards.write(self.write_chunk_bufs(send, bufs)))
                 .await
             {
-                if super::wire::is_peer_attributable(&e) {
-                    self.metrics.node_pull_through_client_abandoned();
+                Ok(true) => guards.sent(clen),
+                Ok(false) => return Ok(Self::end_stalled_write(send, recv, hash, delivered)),
+                Err(e) => {
+                    if super::wire::is_peer_attributable(&e) {
+                        self.metrics.node_pull_through_client_abandoned();
+                    }
+                    return Err(e);
                 }
-                return Err(e);
             }
             if let Some(clock) = first_byte.take() {
                 clock.record(&self.metrics);
@@ -724,18 +738,21 @@ impl ClientHandler {
         // Fully delivered, and every byte was paid for before it was sent. Every
         // byte was bao-verified into the cache by the pull leg's admit before this
         // leg read it, so the served bytes are sound.
-        stream
+        let written = stream
             .waits
             .time(
                 Wait::Send,
-                self.write_message(send, &ClientMessage::StreamEnd),
+                guards.write(self.write_message(send, &ClientMessage::StreamEnd)),
             )
             .await?;
+        if !written {
+            return Ok(Self::end_stalled_write(send, recv, hash, delivered));
+        }
         let _ = send.finish();
         // Drain the client's send half to its FIN before `recv` drops, so its
         // finish is not stopped by the implicit `STOP_SENDING(0)` a dropped
         // `RecvStream` issues (see `drain_recv_to_fin`).
-        super::drain_recv_to_fin(recv).await;
+        guards.until_ended(super::drain_recv_to_fin(recv)).await;
         // ADR 040: emit the ONE hit sighting for this served request, only after the
         // terminal StreamEnd frame is written — so a serve that fails to finish cleanly
         // is never counted. This is necessarily after the concurrent pull leg filled the

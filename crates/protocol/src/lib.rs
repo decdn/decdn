@@ -119,17 +119,21 @@ pub const ALPN_DHT: &[u8] = b"cdn/dht/v1";
 /// Connection or stream rejected by a node's concurrency cap or rate limiter
 /// (ADR 005 § Application error codes).
 ///
-/// A node that sheds a whole connection (the connection cap or a per-connection
-/// limiter, before any application stream exists) sends it as
-/// `CONNECTION_CLOSE`, and the close-frame reason bytes carry a short layer
-/// label (e.g. `global-full`, `per_peer`) so the peer can pick an appropriate
-/// backoff. A node that sheds one stream on an open connection (the
-/// `cdn/client/v1` stream cap or request limiter) sends it as `RESET_STREAM`,
-/// which carries no reason bytes. Peers that receive this code SHOULD back off before
+/// A node that sheds a whole connection (the connection cap, a per-connection
+/// limiter, or a full node that gives the slot of an unpaid or stalled
+/// connection to another) sends it as `CONNECTION_CLOSE`, and the close-frame
+/// reason bytes carry a short layer label (e.g. `global-full`, `per_peer`) so the
+/// peer can pick an appropriate backoff. A node that sheds one stream on an open
+/// connection (the `cdn/client/v1` stream cap or request limiter, a stalled
+/// stream in a write, or a last message that the peer leaves no room for) sends
+/// it as `RESET_STREAM`, which carries no reason bytes.
+///
+/// Peers that receive this code SHOULD back off before
 /// reconnecting; they MUST NOT treat it as a protocol error (the server is
 /// functioning normally — the client is overloading it). The requester side
 /// (`decdn-client`) types this code as `UpstreamRateLimited` so the pull
-/// orchestrator suppresses the peer briefly instead of scoring it unreachable.
+/// orchestrator suppresses the peer briefly, or waits and asks it again, instead
+/// of scoring it unreachable.
 pub const APP_ERR_RATE_LIMITED: u32 = 0x10;
 
 /// Request refused because its `timestamp_us` differs from the node's clock

@@ -9,6 +9,14 @@
 //! decision together can overshoot the high-water mark, but no client passes
 //! its own cap.
 //!
+//! A pressured node also ends stalled streams: paid streams whose client has
+//! stopped paying or reading ([`STALL_GRACE`]). Each stream that takes a
+//! node-wide slot ends the one that has been stalled the longest, so clients
+//! that pay once and then stop cannot hold the node against clients that pay.
+//! A miss passes the decision on a pressured node while a stalled stream
+//! exists, so one stalled stream can let several misses past it. The decision
+//! itself ends no stream, because the proof it runs on is not checked yet.
+//!
 //! The decision is a pluggable [`LoadShedPolicy`]; the node wiring layer selects
 //! the implementation from config, mirroring the ADR 040 eviction/admission
 //! policy split.
@@ -21,15 +29,17 @@ mod state;
 pub use controller::LoadShedController;
 pub use egress::EgressMeter;
 pub use resource_pressure::{Params as ResourcePressureParams, ResourcePressure};
-pub use state::{ShedSlot, ShedState};
+pub use state::{STALL_GRACE, ShedSlot, ShedState, SlotWait};
 
 /// Which serve tier a request falls into, resolved where `cache.has` is known.
 /// A hit is local — zero upstream cost, pure margin — so it is shed last; a
 /// miss fronts origin egress / upstream USDC and stresses disk and CPU, so it
-/// is shed first.
+/// is shed first. A seated origin serves its own backend in the hit tier:
+/// that is its main job, not a cost it can shed to another node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestClass {
-    /// The blob is already local: zero upstream cost, so it sheds last.
+    /// The blob is already local, or this node holds an origin seat in the
+    /// request's namespace and its own backend has the blob: it sheds last.
     CacheHit,
     /// The blob must be pulled: origin egress plus upstream USDC, so it
     /// sheds first.
@@ -47,13 +57,15 @@ pub struct PressureSnapshot {
     pub client_streams_in_flight: u32,
     /// Rolling measured egress, bytes/sec.
     pub egress_bps: u64,
+    /// Whether a paid stream is stalled, so that this one can take its place.
+    pub has_stalled_stream: bool,
 }
 
 /// Why a request was shed. Metrics/observability granularity only — every
 /// reason is `NotFound` on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShedReason {
-    /// Node-wide concurrency is above the high-water mark (sheds the miss tier).
+    /// The node is pressured and no stream is stalled (sheds the miss tier).
     NodeAtCapacity,
     /// Measured egress has reached the configured budget (sheds any class).
     EgressSaturated,
@@ -76,6 +88,13 @@ pub enum ShedDecision {
 pub trait LoadShedPolicy: Send + Sync {
     /// Judge one request against a single pressure sample.
     fn decide(&self, class: RequestClass, snap: &PressureSnapshot) -> ShedDecision;
+
+    /// Judge the pressure anew from the live count of node-wide streams, and
+    /// return whether the node is pressured. Defaults to `false` for policies
+    /// with no pressure notion.
+    fn update_pressure(&self, _streams_in_flight: u32) -> bool {
+        false
+    }
 
     /// Whether the policy currently considers the node pressured. Drives the
     /// `load_shed_pressure_active` gauge; defaults to `false` for policies with

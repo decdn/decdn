@@ -104,6 +104,7 @@ pub const INBOUND_FAILURE_REASONS: &[&str] = &[
     "decdn_serve_stream_midstream_pool_closed_total",
     "decdn_serve_stream_midstream_signer_cap_exhausted_total",
     "decdn_serve_stream_midstream_blob_too_large_total",
+    "decdn_serve_stream_midstream_stalled_total",
     "decdn_serve_stream_terminated_takedown_total",
     "decdn_serve_stream_terminated_unattested_total",
     "decdn_serve_stream_voucher_rejected_total",
@@ -561,11 +562,12 @@ pub struct DecdnMetrics {
     /// `decdn_dispatch_rejected_global_total` instead.
     /// Operator-visible name: `decdn_dispatch_wake_refused_total`.
     pub dispatch_wake_refused: Counter,
-    /// Work slots a new or waking connection took over from the oldest
-    /// connection that held one past the 3 s grace with no crediting proof
-    /// and no free quote; the node closes that connection with `preempted`
-    /// (ADR 005 § Connection Management). A sustained rate means unpaid
-    /// connections fill the work pool: a flood, or more honest load than
+    /// Work slots a new or waking connection took over from an unshielded
+    /// connection past the 3 s grace, the one longest without protection: it is
+    /// not served free, and its paid streams have all ended or stalled. The node
+    /// closes that connection with `preempted` (ADR 005 § Connection
+    /// Management). A sustained rate means unpaid or stalled connections fill
+    /// the work pool: a flood, or more honest load than
     /// `security.max_concurrent_handlers` holds.
     /// Operator-visible name: `decdn_dispatch_preempted_total`.
     pub dispatch_preempted: Counter,
@@ -1257,7 +1259,7 @@ pub struct DecdnMetrics {
     /// alongside it. One tick costs an hour of that provider's capacity, not the deposit.
     pub node_pull_pool_wedged: Counter,
     /// `decdn_node_pull_refused_total` (#1144): a selected upstream refused
-    /// delivery up front (a `StreamResponse` with `ok == false`). Counts every
+    /// delivery, in its `StreamResponse` or in a later `StreamError`. Counts every
     /// wire class, and none of them tars the provider's reputation. It is not
     /// split by class (a labeled series would need a `Family`). Most refusals
     /// are honest and benign: a `NotFound` is simply a healthy-but-empty node, so
@@ -1269,8 +1271,8 @@ pub struct DecdnMetrics {
     /// upstream — `NotFound` and `Unfunded`, i.e.
     /// `decdn_client::Cause::Refused(RefusalCause::Transient)`.
     /// Those briefly suppress the `(peer, hash)` pair without touching reputation,
-    /// except an open-stage `NotFound` on a node-origin leg, which is backpressure
-    /// and suppresses nothing unless it outlasts the wait budget (#2178).
+    /// except a `NotFound` on a node-origin leg, at the open or mid-stream, which is
+    /// backpressure and suppresses nothing unless it outlasts the wait budget (#2178).
     ///
     /// Split out because it is the shape a *buyer-side* misconfiguration takes:
     /// `Unfunded` is what a seller signs when it refuses OUR pool for its
@@ -1289,8 +1291,9 @@ pub struct DecdnMetrics {
     /// `decdn_node_upstream_rate_limited_total` (#1986): a discovery open or pull
     /// to a candidate was shed at the transport with `APP_ERR_RATE_LIMITED`
     /// (`0x10`, ADR 005 § Application error codes) — the upstream's connection
-    /// limiter, request limiter, or per-connection stream cap refused the work before any
-    /// signed message existed. The transport-level twin of a load-shed `NotFound`
+    /// limiter, request limiter, or per-connection stream cap refused the work, or
+    /// the upstream ended a stalled stream or connection under load (ADR 005
+    /// § Stalled streams). The transport-level twin of a load-shed `NotFound`
     /// refusal, treated the same way: NO reputation outcome is recorded, and the
     /// `(peer, hash)` pair is suppressed for the short refusal TTL except on a
     /// node-origin leg, where the shed is backpressure (#2178). So this is the
@@ -1312,7 +1315,7 @@ pub struct DecdnMetrics {
     /// clock is wrong. The matching `warn!` line is throttled.
     pub node_upstream_timestamp_rejected: Counter,
     /// `decdn_node_pull_backpressure_backoffs_total` (#2178): a pull lane's
-    /// upstream refused the stream open for backpressure (`NotFound` or a
+    /// upstream refused a stream, or ended it, for backpressure (`NotFound` or a
     /// transport rate-limit), and the pull held the upstream off for one
     /// backoff wait to ask it again instead of dropping it. The common cause is
     /// a load shed at the upstream: the refusal clears as its load drains.
@@ -1843,6 +1846,18 @@ pub struct DecdnMetrics {
     /// rising value means clients ask this node for more of a blob than its cap
     /// lets it hold. Visible name: `decdn_serve_stream_midstream_blob_too_large_total`.
     pub serve_stream_midstream_blob_too_large: Counter,
+    /// `decdn_serve_stream_midstream_stalled_total`: paid streams this node
+    /// ended under load because their client had stopped paying or reading (ADR
+    /// 005 § Stalled streams). The node ends one on a pressured node for a stream
+    /// that had just paid, or a free one, and all those of a connection that
+    /// lost its work slot (`decdn_dispatch_preempted_total`) before their
+    /// `StreamEnd`. A high rate means many clients hold streams they do not use:
+    /// a slot-holding attack, or clients on paths slower than one chunk per
+    /// [`STALL_GRACE`](crate::load_shed::STALL_GRACE). Raise
+    /// `load_shed.max_concurrent_serves_high`, or
+    /// `security.max_concurrent_handlers` for lost work slots, if the node has
+    /// room for them.
+    pub serve_stream_midstream_stalled: Counter,
     /// `decdn_serve_origin_passthrough_streams_total`: own-origin serves that
     /// passed at least one leaf through from the origin without storing it,
     /// because this node holds its cap on bytes of the blob (`max_blob_size`,
@@ -1979,7 +1994,8 @@ pub struct DecdnMetrics {
     /// The in-flight sibling of [`Self::serve_stream_rejected_unattested`],
     /// which counts the refusals at stream open.
     pub serve_stream_terminated_unattested: Counter,
-    /// `decdn_serve_stream_rejected_load_shed_hit_total`: cache-hit serves shed
+    /// `decdn_serve_stream_rejected_load_shed_hit_total`: cache-hit serves, and
+    /// own-origin serves of a node seated in the request's namespace, shed
     /// under node overload: egress saturation, or per-client fairness while
     /// the node is pressured. Concurrency pressure alone never sheds a hit.
     /// This is the cache-class split of a shed; the reason split is the
@@ -2090,7 +2106,7 @@ pub struct DecdnMetrics {
     /// the mark is crossed, not the headroom.
     pub load_shed_streams_in_flight: Gauge,
     /// `decdn_load_shed_refused_node_at_capacity_total`: new serves shed because
-    /// node-wide concurrency was above the high-water mark. The
+    /// the node was pressured and no stream was stalled. The
     /// [`crate::load_shed::ShedReason::NodeAtCapacity`] sibling — per
     /// `adr/appendix-observability.md` § Reason splits each shed reason is a
     /// sibling counter, because the remedy differs: this one says add capacity or
@@ -3136,6 +3152,10 @@ recorders! {
     /// Record a pull-through serve stopped mid-stream with `Declined` because its
     /// fill ended at this node's cap on bytes held for the blob.
     serve_stream_midstream_blob_too_large => serve_stream_midstream_blob_too_large.inc();
+
+    /// Record a paid stream ended because it had stalled and a new stream took
+    /// its place.
+    serve_stream_midstream_stalled => serve_stream_midstream_stalled.inc();
 
     /// Record an own-origin serve that passed at least one leaf through from the
     /// origin without storing it.

@@ -11,10 +11,10 @@ use decdn_protocol::{Coverage, OriginAttestation};
 use iroh::endpoint::WriteError;
 
 use super::{
-    ClientHandler, ClientMessage, FrameError, Hash, MissPath, MissRefusal, SendStream,
-    ServeRejectReason, StreamError, StreamRequest, StreamResponse, StreamResponseBody,
-    StreamResponseExt, StreamSigData, VoucherRejectReason, WatermarkBundle, encode_message,
-    write_frame,
+    APP_ERR_RATE_LIMITED, ClientHandler, ClientMessage, FrameError, Hash, MissPath, MissRefusal,
+    RecvStream, SendStream, ServeRejectReason, StreamError, StreamRequest, StreamResponse,
+    StreamResponseBody, StreamResponseExt, StreamSigData, VoucherRejectReason, WatermarkBundle,
+    encode_message, write_frame,
 };
 
 /// What [`ClientHandler::sign_served`] produced.
@@ -373,7 +373,8 @@ impl ClientHandler {
     ///
     /// Every caller ends the stream with the stop this frame names, whether or not
     /// the peer is still there to read it, so a write that fails because the peer
-    /// left returns `Ok`. An encoding fault or a write to a stream this node
+    /// left returns `Ok`, and so does one the peer leaves no room for
+    /// ([`Self::write_last`]). An encoding fault or a write to a stream this node
     /// already closed is this node's own and returns the error.
     pub(super) async fn write_reject(
         &self,
@@ -381,16 +382,12 @@ impl ClientHandler {
         reason: VoucherRejectReason,
         bundle: Option<WatermarkBundle>,
     ) -> anyhow::Result<()> {
-        tolerate_departed_peer(
-            self.write_message(
-                send,
-                &ClientMessage::StreamError(StreamError::VoucherRejected { reason, bundle }),
-            )
-            .await,
+        self.write_last(
+            send,
+            StreamError::VoucherRejected { reason, bundle },
             "voucher reject",
-        )?;
-        let _ = send.finish();
-        Ok(())
+        )
+        .await
     }
 
     /// Write a mid-stream `StreamError` carrying `reason`'s wire class
@@ -402,11 +399,62 @@ impl ClientHandler {
         send: &mut SendStream,
         reason: ServeRejectReason,
     ) -> anyhow::Result<()> {
-        tolerate_departed_peer(
-            self.write_message(send, &ClientMessage::StreamError(reason.wire_error()))
-                .await,
-            "mid-stream refusal",
-        )?;
+        self.write_last(send, reason.wire_error(), "mid-stream refusal")
+            .await
+    }
+
+    /// End a stalled stream that waits for a proof: every frame it was sent is
+    /// whole on the wire, so a `NotFound` tells the client to ask another node.
+    /// The credit it can leave behind is less than the smallest frame, because
+    /// the node cuts each frame to the stream's credit down to that size.
+    pub(super) async fn write_stalled(&self, send: &mut SendStream) -> anyhow::Result<()> {
+        self.write_last(send, StreamError::NotFound, "stalled-stream refusal")
+            .await
+    }
+
+    /// End a stalled stream in the middle of a write: reset it, because the
+    /// message can be partly on the wire. The client reads `RATE_LIMITED` as
+    /// this node shedding load, and asks another node.
+    pub(super) fn end_stalled_write(
+        send: &mut SendStream,
+        recv: &mut RecvStream,
+        hash: Hash,
+        bytes: u64,
+    ) -> super::outcome::ServeEnd {
+        tracing::debug!(
+            %hash,
+            delivered = bytes,
+            "ended a stalled stream that waited in a write"
+        );
+        super::reset_stream(send, recv, APP_ERR_RATE_LIMITED);
+        super::outcome::ServeEnd::Stopped {
+            stop: super::outcome::ServeStop::Stalled,
+            bytes,
+        }
+    }
+
+    /// Write `error` as the stream's last message, named `what` in the logs,
+    /// and finish the stream cleanly. A write that fails because the peer left
+    /// returns `Ok`. So does one that does not leave within
+    /// [`FINAL_WRITE_TIMEOUT`](super::FINAL_WRITE_TIMEOUT), which resets the
+    /// stream: a client that does not read cannot keep the stream open.
+    async fn write_last(
+        &self,
+        send: &mut SendStream,
+        error: StreamError,
+        what: &str,
+    ) -> anyhow::Result<()> {
+        let message = ClientMessage::StreamError(error);
+        let write = self.write_message(send, &message);
+        let Ok(written) = tokio::time::timeout(super::FINAL_WRITE_TIMEOUT, write).await else {
+            record_stream_error(format_args!(
+                "{what} found no room: the client does not read"
+            ));
+            tracing::debug!(what, "no room for the last message; reset the stream");
+            let _ = send.reset(super::VarInt::from_u32(APP_ERR_RATE_LIMITED));
+            return Ok(());
+        };
+        tolerate_departed_peer(written, what)?;
         let _ = send.finish();
         Ok(())
     }

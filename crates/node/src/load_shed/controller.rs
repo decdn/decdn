@@ -69,6 +69,7 @@ impl LoadShedController {
             streams_in_flight: node,
             client_streams_in_flight: per,
             egress_bps: self.egress.current_bps(),
+            has_stalled_stream: self.state.has_stalled(),
         };
         let policy = self.policy.load();
         match policy.decide(class, &snap) {
@@ -91,6 +92,22 @@ impl LoadShedController {
     #[must_use]
     pub fn reserve(&self, client: B256) -> ShedSlot {
         self.state.reserve(client)
+    }
+
+    /// Make room for a stream that has just taken its node-wide slot: on a
+    /// pressured node, end the stream that has been stalled the longest. It
+    /// judges the pressure now, because the newcomer's admission can be long
+    /// past. The caller runs it when a paid stream gets its first credit, or
+    /// when a free stream is admitted, so a proof that pays nothing ends no
+    /// stream.
+    pub fn relieve(&self) {
+        let pressured = self
+            .policy
+            .load()
+            .update_pressure(self.state.node_in_flight());
+        if pressured {
+            self.state.end_longest_stalled();
+        }
     }
 
     /// Feed delivered bytes into the egress meter (delivery hot path). `bytes`

@@ -251,18 +251,20 @@ fn each_refusal_class_has_its_cause() {
     );
 }
 
-/// #2178: backpressure is a transport shed or a `NotFound` refusal to admit
-/// the stream: at the open, or as the first frame after a served answer, where
-/// an upstream admits a hit at its first proof and its load shed and
-/// per-signer cap refuse. A `NotFound` after delivered bytes is not: the
-/// per-signer cap refuses only at admission, and a source that serves some
-/// bytes and then refuses must not reset the wait budget on every retry.
-/// `Unfunded` and `Declined` are never backpressure. The open-stage `NotFound`
-/// case needs a signed refusal, which only the client crate can build; the
+/// #2178: backpressure is a transport shed or a `NotFound`: at the open, as the
+/// first frame after a served answer, where an upstream admits a hit at its
+/// first proof and its load shed and per-signer cap refuse, or after delivered
+/// bytes, where a loaded upstream ends a stalled stream. A leg that ends in a
+/// refusal reports no delivery, so a source that serves some bytes and then
+/// refuses each time spends the wait budget. `Unfunded` and `Declined` are never
+/// backpressure.
+///
+/// The open-stage `NotFound` case needs a signed refusal, which only the client
+/// crate can build; the
 /// `a_sole_coverer_backpressure_refusal_is_retried_not_dropped` integration
 /// test drives it through a real signed `StreamResponse`.
 #[test]
-fn backpressure_is_a_transport_shed_or_a_refusal_at_admission() {
+fn backpressure_is_a_transport_shed_or_a_not_found() {
     let backpressure = |err: &anyhow::Error| backpressure_cause(err, cause_of(err));
     assert_eq!(
         backpressure(&anyhow::Error::new(UpstreamRateLimited { label: None })),
@@ -283,11 +285,14 @@ fn backpressure_is_a_transport_shed_or_a_refusal_at_admission() {
             "an admission {error:?} is not backpressure"
         );
     }
-    for error in [
-        StreamError::NotFound,
-        StreamError::Unfunded,
-        StreamError::Declined,
-    ] {
+    assert_eq!(
+        backpressure(&anyhow::Error::new(UpstreamRefused::mid_stream(
+            StreamError::NotFound
+        ))),
+        Some(Cause::Refused(RefusalCause::Transient)),
+        "a loaded upstream ends a stalled stream with NotFound"
+    );
+    for error in [StreamError::Unfunded, StreamError::Declined] {
         let mid_stream = anyhow::Error::new(UpstreamRefused::mid_stream(error.clone()));
         assert_eq!(
             backpressure(&mid_stream),

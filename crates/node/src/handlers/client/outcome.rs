@@ -128,6 +128,9 @@ pub(super) enum ServeStop {
     /// blob (`max_blob_size`), so the rest of the range cannot land here. The
     /// node sends a `Declined` refusal, and the requester asks another node.
     BlobTooLarge,
+    /// The client had stopped paying or reading, and a new stream took this
+    /// one's place on a pressured node (ADR 005 § Stalled streams).
+    Stalled,
 }
 
 impl ServeStop {
@@ -142,6 +145,7 @@ impl ServeStop {
             Self::Unattested => "unattested",
             Self::ProofBudgetExhausted => "proof_budget_exhausted",
             Self::BlobTooLarge => "blob_too_large",
+            Self::Stalled => "stalled",
         }
     }
 }
@@ -175,6 +179,7 @@ impl ServeEnd {
                 ServeStop::Unattested => metrics.serve_stream_terminated_unattested(),
                 ServeStop::ProofBudgetExhausted => metrics.serve_stream_proof_budget_exhausted(),
                 ServeStop::BlobTooLarge => metrics.serve_stream_midstream_blob_too_large(),
+                ServeStop::Stalled => metrics.serve_stream_midstream_stalled(),
             },
             Self::Reset(cause) => match cause {
                 ResetCause::StreamCapFull => metrics.serve_stream_rejected_stream_cap_full(),

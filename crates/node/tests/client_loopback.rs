@@ -15725,6 +15725,17 @@ impl HoldFixture {
         high: u32,
         per_client: u32,
     ) -> anyhow::Result<Self> {
+        Self::with_caps(cache, view, high, per_client, u32::MAX).await
+    }
+
+    /// [`Self::with_client_cap`], with `handlers` dispatch work slots.
+    async fn with_caps(
+        cache: CacheEngine,
+        view: Option<Arc<dyn decdn_node::pool_view::PoolView>>,
+        high: u32,
+        per_client: u32,
+        handlers: u32,
+    ) -> anyhow::Result<Self> {
         let (store, signer, deposit) = seeded_store()?;
         let shed = decdn_node::load_shed::LoadShedController::from_config(
             &decdn_common::config::ResolvedLoadShed {
@@ -15745,7 +15756,7 @@ impl HoldFixture {
             server_id,
             &server_eth,
             &metrics,
-            permissive_limiter(&metrics),
+            support::capped_limiter(&metrics, handlers),
             cache.clone(),
             store,
             RATE_PER_MB,
@@ -15760,7 +15771,7 @@ impl HoldFixture {
         )?;
         let (server_ep, server_addr) =
             local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
-        let server_task = spawn_server(server_ep.clone(), handler);
+        let server_task = support::spawn_server_concurrent(server_ep.clone(), handler);
         let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
         let client_sk = fresh_key();
         let client_node_id = B256::from(*client_sk.public().as_bytes());
@@ -15817,6 +15828,79 @@ impl HoldFixture {
             "the node takes the root voucher"
         );
         Ok((send, recv))
+    }
+
+    /// Open `hash` and pay for `share` bytes of it with one chunk's voucher
+    /// ([`pay_share`]).
+    async fn open_with_share(
+        &self,
+        hash: decdn_cache::Hash,
+        share: u64,
+    ) -> anyhow::Result<(SendStream, RecvStream)> {
+        let (mut send, recv, _, _) = open_and_read_answer(
+            self.warm.connection(),
+            &whole_blob_request(*hash.as_bytes()),
+            Some(&self.ext),
+        )
+        .await?;
+        pay_share(&mut send, &self.signer, HARNESS_INTERVAL_BYTES, share).await?;
+        Ok((send, recv))
+    }
+
+    /// Whether the load-shed gate lets a miss of another client pass. On a full
+    /// node it does only while a stream is stalled.
+    fn admits_a_miss(&self) -> bool {
+        self.shed
+            .check(
+                decdn_node::load_shed::RequestClass::CacheMiss,
+                B256::repeat_byte(0xAA),
+            )
+            .is_ok()
+    }
+
+    /// Wait until exactly one stream holds a node-wide slot, or fail with `what`.
+    async fn await_one_slot(&self, what: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            eventually(Duration::from_secs(5), || self.shed.node_in_flight() == 1).await,
+            "{what}"
+        );
+        Ok(())
+    }
+
+    /// Wait until a stream of this full node is stalled, so that a miss of
+    /// another client passes its admission.
+    async fn await_stalled(&self, within: Duration) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            eventually(within, || self.admits_a_miss()).await,
+            "no stream stalled within {within:?}"
+        );
+        anyhow::ensure!(
+            self.shed.node_in_flight() > 0,
+            "the stalled stream has its slot"
+        );
+        Ok(())
+    }
+
+    /// Assert that the node counts `n` streams as stalled, and none as left by
+    /// its client. The count follows the end of a stream.
+    async fn ensure_stalled_ends(&self, n: u64) -> anyhow::Result<()> {
+        eventually(Duration::from_secs(5), || {
+            self.stalled().is_ok_and(|got| got >= n)
+        })
+        .await;
+        anyhow::ensure!(self.stalled()? == n, "{} streams stalled", self.stalled()?);
+        for abandoned in [
+            "decdn_serve_stream_client_abandoned_total",
+            "decdn_node_pull_through_client_abandoned_total",
+        ] {
+            anyhow::ensure!(counter(&self.metrics, abandoned)? == 0, "{abandoned}");
+        }
+        Ok(())
+    }
+
+    /// The streams this node has ended because they had stalled.
+    fn stalled(&self) -> anyhow::Result<u64> {
+        counter(&self.metrics, "decdn_serve_stream_midstream_stalled_total")
     }
 
     /// Fetch `hash` with the client, paying out of `ledger`, inside 8 s. That
@@ -16385,4 +16469,505 @@ async fn a_refused_closing_voucher_does_not_wedge_a_same_price_blob() -> anyhow:
 async fn a_refused_closing_voucher_does_not_stall_a_multi_chunk_blob() -> anyhow::Result<()> {
     fetch_after_a_refused_closing_voucher(&vec![0x39u8; 60 * 1024], &vec![0x3Au8; 3 * 1024 * 1024])
         .await
+}
+
+/// A little more than the waiting one paid chunk buys a stream.
+const PAST_THE_GRACE: Duration = Duration::from_millis(3_500);
+const _: () = assert!(
+    PAST_THE_GRACE.as_millis() > decdn_node::load_shed::STALL_GRACE.as_millis(),
+    "a test that waits this long sees a stalled stream"
+);
+
+/// A client that pays for one chunk and then sends no more proofs loses its
+/// slot on a full node to a stream that pays. Until the newcomer pays, nothing
+/// ends: its first proof only opens a chain.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payer_that_stops_paying_gives_its_slot_to_a_new_one() -> anyhow::Result<()> {
+    let held = vec![0x41u8; 3 * 1024 * 1024];
+    let wanted = vec![0x42u8; 64 * 1024];
+    let (cache, held_hash, _cache_metrics, origin_tmp, _cache_tmp) =
+        empty_cache_with_fs_origin(&held).await?;
+    let wanted_hash = support::seed_origin_object(origin_tmp.path(), &wanted)?;
+    let fx = HoldFixture::new(cache, None, 1).await?;
+
+    let (mut held_send, mut held_recv) = fx.open_uncredited(held_hash).await?;
+    release(&mut held_send, 1).await?;
+    read_exact_chunks(&mut held_recv, HARNESS_INTERVAL_BYTES).await?;
+
+    // Inside its grace the stream keeps the node full, and a miss is shed.
+    let refusal = request_refused_at_first_proof(
+        fx.warm.connection(),
+        &whole_blob_request(*wanted_hash.as_bytes()),
+        Some(&fx.ext),
+        &fx.signer,
+    )
+    .await?;
+    anyhow::ensure!(refusal == StreamError::NotFound, "got {refusal:?}");
+
+    fx.await_stalled(Duration::from_secs(10)).await?;
+    let (mut send, mut recv) = fx.open_uncredited(wanted_hash).await?;
+    anyhow::ensure!(
+        tokio::time::timeout(Duration::from_millis(300), read_client_msg(&mut held_recv))
+            .await
+            .is_err(),
+        "a newcomer that has not paid ends no stream"
+    );
+    anyhow::ensure!(
+        fx.stalled()? == 0 && fx.shed.node_in_flight() == 1 && fx.cache.is_in_use(held_hash),
+        "a newcomer that has not paid ends no stream"
+    );
+    release(&mut send, 2).await?;
+    let got = read_to_stream_end(&mut recv).await?;
+    anyhow::ensure!(
+        got == support::bao_wire_len_whole(wanted.len() as u64),
+        "the newcomer is served, got {got} wire bytes"
+    );
+    ensure_ends_not_found(&mut held_recv).await?;
+    fx.await_nothing_held(held_hash, "after the stall").await?;
+    fx.ensure_stalled_ends(1).await?;
+    fx.shutdown().await
+}
+
+/// Assert that the next message of a stalled stream is a last `NotFound`.
+async fn ensure_ends_not_found(recv: &mut RecvStream) -> anyhow::Result<()> {
+    match tokio::time::timeout(Duration::from_secs(5), read_client_msg(recv)).await?? {
+        ClientMessage::StreamError(StreamError::NotFound) => Ok(()),
+        other => anyhow::bail!("the stalled stream must end with `NotFound`, got {other:?}"),
+    }
+}
+
+/// Read `recv` to its end, and assert that it ends in a `RATE_LIMITED` reset.
+async fn ensure_shed_reset(recv: &mut RecvStream) -> anyhow::Result<()> {
+    let read =
+        tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(32 * 1024 * 1024)).await?;
+    anyhow::ensure!(
+        matches!(
+            &read,
+            Err(ReadToEndError::Read(ReadError::Reset(code)))
+                if *code == VarInt::from_u32(decdn_protocol::APP_ERR_RATE_LIMITED)
+        ),
+        "expected a RATE_LIMITED reset, got {:?}",
+        read.map(|bytes| bytes.len())
+    );
+    Ok(())
+}
+
+/// A client that pays for a run of chunks and reads none of them blocks the
+/// node's write, which no proof wait bounds. It loses its slot the same way,
+/// with a reset, because a frame is partly on the wire.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_stops_reading_a_miss_gives_its_slot_to_a_new_one() -> anyhow::Result<()> {
+    a_client_that_stops_reading_gives_its_slot_to_a_new_one(false).await
+}
+
+/// The same for a blob that the node holds, which another loop serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_stops_reading_a_hit_gives_its_slot_to_a_new_one() -> anyhow::Result<()> {
+    a_client_that_stops_reading_gives_its_slot_to_a_new_one(true).await
+}
+
+async fn a_client_that_stops_reading_gives_its_slot_to_a_new_one(hit: bool) -> anyhow::Result<()> {
+    // More than the client's stream receive window, so the write blocks.
+    let held = vec![0x43u8; 12 * 1024 * 1024];
+    let wanted = vec![0x44u8; 64 * 1024];
+    let (cache, held_hash, _cache_metrics, origin_tmp, _cache_tmp) =
+        empty_cache_with_fs_origin(&held).await?;
+    if hit {
+        cache.insert_blob(held.clone()).await?;
+    }
+    let wanted_hash = support::seed_origin_object(origin_tmp.path(), &wanted)?;
+    let fx = HoldFixture::new(cache, None, 1).await?;
+
+    let (mut held_send, mut held_recv) = fx.open_uncredited(held_hash).await?;
+    // Each reveal pays for one chunk, so together they cover the whole blob.
+    for index in 1..=13 {
+        release(&mut held_send, index).await?;
+    }
+    fx.await_one_slot("the paid stream holds its slot").await?;
+    fx.await_stalled(Duration::from_secs(10)).await?;
+    anyhow::ensure!(
+        counter(&fx.metrics, "decdn_serve_cache_hit_total")? == u64::from(hit),
+        "the stream takes the loop under test"
+    );
+
+    let (mut send, mut recv) = fx.open_uncredited(wanted_hash).await?;
+    release(&mut send, 14).await?;
+    read_to_stream_end(&mut recv).await?;
+    // Past the frames the client has room for, the stream ends in a reset.
+    ensure_shed_reset(&mut held_recv).await?;
+    fx.await_nothing_held(held_hash, "after the stall").await?;
+    fx.ensure_stalled_ends(1).await?;
+    fx.shutdown().await
+}
+
+/// A client that pays a chunk a second never stalls: a stream that pays and takes
+/// a slot on a full node does not end it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_steady_payer_of_a_miss_keeps_its_slot() -> anyhow::Result<()> {
+    a_steady_payer_keeps_its_slot(false).await
+}
+
+/// The same for a blob that the node holds, which another loop serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_steady_payer_of_a_hit_keeps_its_slot() -> anyhow::Result<()> {
+    a_steady_payer_keeps_its_slot(true).await
+}
+
+async fn a_steady_payer_keeps_its_slot(hit: bool) -> anyhow::Result<()> {
+    let paid = vec![0x45u8; 7 * 1024 * 1024];
+    let wanted = vec![0x46u8; 64 * 1024];
+    let (cache, paid_hash, _cache_metrics, origin_tmp, _cache_tmp) =
+        empty_cache_with_fs_origin(&paid).await?;
+    // A hit passes the shed gate of a full node, so it reaches its first credit.
+    let wanted_hash = support::seed_origin_object(origin_tmp.path(), &wanted)?;
+    cache.insert_blob(wanted.clone()).await?;
+    if hit {
+        cache.insert_blob(paid.clone()).await?;
+    }
+    let fx = HoldFixture::new(cache, None, 1).await?;
+
+    let (mut send, mut recv) = fx.open_uncredited(paid_hash).await?;
+    for index in 1..=5 {
+        release(&mut send, index).await?;
+        read_exact_chunks(&mut recv, HARNESS_INTERVAL_BYTES).await?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let (mut new_send, mut new_recv) = fx.open_uncredited(wanted_hash).await?;
+    release(&mut new_send, 6).await?;
+    read_to_stream_end(&mut new_recv).await?;
+    release(&mut send, 7).await?;
+    read_exact_chunks(&mut recv, HARNESS_INTERVAL_BYTES).await?;
+    anyhow::ensure!(fx.stalled()? == 0, "no stream stalled");
+    anyhow::ensure!(
+        counter(&fx.metrics, "decdn_serve_cache_hit_total")? == 1 + u64::from(hit),
+        "the stream takes the loop under test"
+    );
+    fx.shutdown().await
+}
+
+/// A free stream never stalls: its client can stop reading, and the node still
+/// sheds a miss rather than end it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_free_stream_that_is_not_read_keeps_its_slot() -> anyhow::Result<()> {
+    let payload = vec![0x4Bu8; 12 * 1024 * 1024];
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    let fx = HoldFixture::new(cache, None, 1).await?;
+    fx.free_peers
+        .store(Arc::new(std::collections::HashSet::from([fx
+            .client_ep
+            .id()])));
+    let (_send, mut recv, _, _) = open_and_read_answer(
+        fx.warm.connection(),
+        &whole_blob_request(*hash.as_bytes()),
+        None,
+    )
+    .await?;
+    fx.await_one_slot("the free stream takes its slot").await?;
+    tokio::time::sleep(PAST_THE_GRACE).await;
+    anyhow::ensure!(!fx.admits_a_miss(), "no stream of the node is stalled");
+    fx.shed.relieve();
+    let got = read_to_stream_end(&mut recv).await?;
+    anyhow::ensure!(got == support::bao_wire_len_whole(payload.len() as u64));
+    fx.ensure_stalled_ends(0).await?;
+    fx.shutdown().await
+}
+
+/// A client can leave room for every frame and none for the `StreamEnd`. That
+/// write is a wait like any other, so the stream stalls in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_stalls_on_an_unread_stream_end() -> anyhow::Result<()> {
+    let payload = vec![0x4Cu8; 16 * 1024];
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    let fx = HoldFixture::new(cache, None, 1).await?;
+    let share = support::bao_wire_len_whole(payload.len() as u64);
+    let open = async |conn: &Connection, ext: &StreamRequestExt| {
+        let (mut send, recv) = conn.open_bi().await?;
+        let request = whole_blob_request(*hash.as_bytes());
+        write_frame(&mut send, &encode_stream_request(&request, Some(ext))?).await?;
+        pay_share(&mut send, &fx.signer, HARNESS_INTERVAL_BYTES, share).await?;
+        anyhow::Ok((send, recv))
+    };
+
+    // The length of the whole answer, from a client that reads it.
+    let (mut send, mut recv) = open(fx.warm.connection(), &fx.ext).await?;
+    send.finish()?;
+    let whole = recv.read_to_end(1024 * 1024).await?.len();
+    fx.await_nothing_held(hash, "after the whole delivery")
+        .await?;
+
+    let narrow_ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .relay_mode(iroh::RelayMode::Disabled)
+        .transport_config(
+            iroh::endpoint::QuicTransportConfig::builder()
+                .stream_receive_window(VarInt::from_u32(u32::try_from(whole)? - 1))
+                .build(),
+        )
+        .bind()
+        .await?;
+    let conn = narrow_ep.connect(fx.target.clone(), ALPN_CLIENT).await?;
+    let ext = binding_ext(&fx.signer, B256::from(*narrow_ep.id().as_bytes()))?;
+    let (_send, mut recv) = open(&conn, &ext).await?;
+    fx.await_one_slot("the stream takes its slot").await?;
+    fx.await_stalled(Duration::from_secs(5)).await?;
+    let _newcomer = fx.shed.acquire(B256::repeat_byte(0xAA));
+    fx.shed.relieve();
+    ensure_shed_reset(&mut recv).await?;
+    fx.ensure_stalled_ends(1).await?;
+    conn.close(0u32.into(), b"done");
+    narrow_ep.close().await;
+    fx.shutdown().await
+}
+
+/// A client that keeps its side of a finished stream open holds the slot no
+/// longer than it paid for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_stream_left_open_gives_up_its_slot() -> anyhow::Result<()> {
+    let payload = vec![0x4Du8; 16 * 1024];
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    let fx = HoldFixture::new(cache, None, 1).await?;
+    let share = support::bao_wire_len_whole(payload.len() as u64);
+    let (_send, mut recv) = fx.open_with_share(hash, share).await?;
+    read_to_stream_end(&mut recv).await?;
+    let ended = std::time::Instant::now();
+    let _newcomer = fx.shed.acquire(B256::repeat_byte(0xAA));
+    anyhow::ensure!(
+        eventually(Duration::from_secs(5), || {
+            fx.shed.relieve();
+            fx.shed.node_in_flight() == 1
+        })
+        .await,
+        "the finished stream frees its slot"
+    );
+    // The node drains the client's side for 2 s when nothing else wants the slot.
+    anyhow::ensure!(
+        ended.elapsed() < Duration::from_millis(1_500),
+        "the slot waited out the drain: {:?}",
+        ended.elapsed()
+    );
+    fx.shutdown().await
+}
+
+/// A paid connection whose only stream has stalled gives its work slot to a new
+/// connection, and one whose stream is inside its grace does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_paid_connection_gives_up_its_work_slot() -> anyhow::Result<()> {
+    let payload = vec![0x47u8; 3 * 1024 * 1024];
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    let fx = HoldFixture::with_caps(cache, None, 100, 0, 1).await?;
+    let (mut send, mut recv) = fx.open_uncredited(hash).await?;
+    // Past the grace of an unpaid connection, so only the shield protects it.
+    tokio::time::sleep(PAST_THE_GRACE).await;
+    release(&mut send, 1).await?;
+    read_exact_chunks(&mut recv, HARNESS_INTERVAL_BYTES).await?;
+
+    let closed_with = |conn: Connection| async move {
+        tokio::time::timeout(Duration::from_secs(10), conn.closed())
+            .await
+            .map(|reason| format!("{reason}"))
+    };
+    let early = fx.client_ep.connect(fx.target.clone(), ALPN_CLIENT).await?;
+    let reason = closed_with(early).await;
+    anyhow::ensure!(
+        reason.as_ref().is_ok_and(|r| r.contains("global-full")),
+        "the shielded connection keeps its slot, got {reason:?}"
+    );
+
+    tokio::time::sleep(PAST_THE_GRACE).await;
+    let late = fx.client_ep.connect(fx.target.clone(), ALPN_CLIENT).await?;
+    let reason = closed_with(fx.warm.connection().clone()).await;
+    anyhow::ensure!(
+        reason.as_ref().is_ok_and(|r| r.contains("preempted")),
+        "the stalled connection loses its slot, got {reason:?}"
+    );
+    // The node closed the connection, so the stream did not lose its client.
+    fx.ensure_stalled_ends(1).await?;
+    late.close(0u32.into(), b"done");
+    fx.shutdown().await
+}
+
+/// A full node sheds a miss. It does not shed an own-origin serve in a
+/// namespace it holds a seat in. A request that names no namespace, or one the
+/// node has no seat in, keeps the miss tier.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seated_origin_serves_its_own_backend_on_a_full_node() -> anyhow::Result<()> {
+    let seated = decdn_node::dht::attestation::test_support::NAMESPACE.to_be_bytes::<32>();
+    let payload = vec![0x48u8; 64 * 1024];
+    // The node's backend serves two namespaces, and it holds a seat in one.
+    let unseated = [0x77; 32];
+    let origin_dir = tempfile::tempdir()?;
+    let hash = support::seed_origin_object(origin_dir.path(), &payload)?;
+    let cache_dir = tempfile::tempdir()?;
+    let mut root = decdn_cache::test_util::root(Arc::new(
+        decdn_cache::FilesystemOrigin::new(origin_dir.path()).await?,
+    ));
+    root.namespaces.push(unseated);
+    let cache = CacheEngine::open(cache_dir.path(), vec![root], 16).await?;
+    let fx = HoldFixture::new(cache, None, 1).await?;
+    let _busy = fx.shed.acquire(B256::repeat_byte(0xAA));
+
+    for namespace_id in [decdn_protocol::client::NO_NAMESPACE, unseated] {
+        let mut req = whole_blob_request(*hash.as_bytes());
+        req.namespace_id = namespace_id;
+        let refusal =
+            request_refused_at_first_proof(fx.warm.connection(), &req, Some(&fx.ext), &fx.signer)
+                .await?;
+        anyhow::ensure!(refusal == StreamError::NotFound, "got {refusal:?}");
+    }
+    anyhow::ensure!(
+        counter(
+            &fx.metrics,
+            "decdn_serve_stream_rejected_load_shed_miss_total"
+        )? == 2,
+        "an own-origin serve with no seat sheds as a miss"
+    );
+
+    let mut req = whole_blob_request(*hash.as_bytes());
+    req.namespace_id = seated;
+    let (mut send, mut recv, resp, _) =
+        open_and_read_answer(fx.warm.connection(), &req, Some(&fx.ext)).await?;
+    anyhow::ensure!(resp.body.ok, "the open answers before admission");
+    open_chain(
+        &mut send,
+        &fx.signer,
+        chain_root(),
+        RATE_PER_MB,
+        U256::ZERO,
+        0,
+    )
+    .await?;
+    release(&mut send, 1).await?;
+    let got = read_to_stream_end(&mut recv).await?;
+    anyhow::ensure!(
+        got == support::bao_wire_len_whole(payload.len() as u64),
+        "the seated origin serves it, got {got} wire bytes"
+    );
+    fx.shutdown().await
+}
+
+/// Send the lane's voucher for `bytes_delivered` again, claiming `share` of the
+/// bytes it pays for and no stream has claimed yet.
+async fn pay_share(
+    send: &mut SendStream,
+    signer: &PrivateKeySigner,
+    bytes_delivered: u64,
+    share: u64,
+) -> anyhow::Result<()> {
+    let voucher = Voucher {
+        pool_id: pool_id(),
+        signer: signer.address(),
+        provider: operator_addr(),
+        amount: min_payment(bytes_delivered, RATE_PER_MB),
+        bytes_delivered: U256::from(bytes_delivered),
+        chain_root: B256::ZERO,
+        chunk_price: U256::ZERO,
+    }
+    .sign(signer, &payment_domain())
+    .map_err(|e| anyhow::anyhow!("sign voucher: {e}"))?;
+    let mut wire = signed_to_wire_voucher(&voucher)?;
+    wire.stream_bytes = share;
+    write_client_msg(send, &ClientMessage::Voucher(wire)).await
+}
+
+/// One voucher can credit any number of streams, a byte each. Such a stream has
+/// paid for no wait on its client, so it is stalled as soon as it waits, and
+/// gives its slot on a full node to a stream that pays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_one_byte_credit_holds_no_slot() -> anyhow::Result<()> {
+    let held = vec![0x49u8; 3 * 1024 * 1024];
+    let wanted = vec![0x4Au8; 64 * 1024];
+    let (cache, held_hash, _cache_metrics, origin_tmp, _cache_tmp) =
+        empty_cache_with_fs_origin(&held).await?;
+    let wanted_hash = support::seed_origin_object(origin_tmp.path(), &wanted)?;
+    let fx = HoldFixture::new(cache, None, 1).await?;
+
+    let (_held_send, mut held_recv) = fx.open_with_share(held_hash, 1).await?;
+    fx.await_one_slot("the byte takes the stream its slot")
+        .await?;
+    // Inside the time that a whole chunk would have paid for.
+    fx.await_stalled(Duration::from_secs(1)).await?;
+
+    let wire = support::bao_wire_len_whole(wanted.len() as u64);
+    let (_send, mut recv) = fx.open_with_share(wanted_hash, wire).await?;
+    anyhow::ensure!(read_to_stream_end(&mut recv).await? == wire);
+    ensure_ends_not_found(&mut held_recv).await?;
+    fx.await_nothing_held(held_hash, "after the one-byte stream")
+        .await?;
+    fx.shutdown().await
+}
+
+/// A filesystem origin whose range reads wait until the test lets them run.
+#[derive(Debug)]
+struct GatedOrigin {
+    inner: decdn_cache::FilesystemOrigin,
+    gate: tokio::sync::Semaphore,
+}
+
+impl decdn_cache::Origin for GatedOrigin {
+    fn read_prefix(
+        &self,
+        key: &str,
+        max: u64,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Option<bytes::Bytes>, decdn_cache::OriginPullError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        self.inner.read_prefix(key, max)
+    }
+
+    fn read_range(
+        &self,
+        key: &str,
+        req: decdn_cache::OriginRangeRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<decdn_cache::OriginRangeFetch, decdn_cache::OriginPullError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        let key = key.to_owned();
+        Box::pin(async move {
+            let _open = self.gate.acquire().await;
+            self.inner.read_range(&key, req).await
+        })
+    }
+
+    fn kind(&self) -> decdn_cache::OriginKind {
+        self.inner.kind()
+    }
+}
+
+/// The time a stream waits for this node's own fill is not its client's, so a
+/// slow origin stalls no stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_fill_stalls_no_stream() -> anyhow::Result<()> {
+    let payload = vec![0x4Eu8; 3 * 1024 * 1024];
+    let origin_dir = tempfile::tempdir()?;
+    let hash = support::seed_origin_object(origin_dir.path(), &payload)?;
+    let origin = Arc::new(GatedOrigin {
+        inner: decdn_cache::FilesystemOrigin::new(origin_dir.path()).await?,
+        gate: tokio::sync::Semaphore::new(0),
+    });
+    let cache_dir = tempfile::tempdir()?;
+    let root = decdn_cache::test_util::root(Arc::clone(&origin) as _);
+    let cache = CacheEngine::open(cache_dir.path(), vec![root], 16).await?;
+    let fx = HoldFixture::new(cache, None, 1).await?;
+
+    let (mut send, mut recv) = fx.open_uncredited(hash).await?;
+    release(&mut send, 1).await?;
+    fx.await_one_slot("the paid stream takes its slot").await?;
+    tokio::time::sleep(PAST_THE_GRACE).await;
+    anyhow::ensure!(
+        !fx.admits_a_miss(),
+        "the stream waits on the node, so it is not stalled"
+    );
+    origin.gate.add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+    read_exact_chunks(&mut recv, HARNESS_INTERVAL_BYTES).await?;
+    fx.ensure_stalled_ends(0).await?;
+    fx.shutdown().await
 }

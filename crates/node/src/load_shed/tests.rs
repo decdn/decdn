@@ -5,6 +5,7 @@ fn snap(n: u32, c: u32, bps: u64) -> PressureSnapshot {
         streams_in_flight: n,
         client_streams_in_flight: c,
         egress_bps: bps,
+        has_stalled_stream: false,
     }
 }
 

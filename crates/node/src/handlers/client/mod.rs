@@ -12,7 +12,8 @@
 //! finishing with [`ClientMessage::StreamEnd`]. A delivery fault rides in the
 //! initial response (`ok: false` + [`StreamError`]); a mid-stream voucher
 //! rejection is sent as a [`ClientMessage::StreamError`] and the stream is
-//! closed **cleanly** (no QUIC reset) so the client can read the reason. An
+//! closed **cleanly** (no QUIC reset, unless the client leaves the message no
+//! room) so the client can read the reason. An
 //! open that does no fill work answers before funding admission, which runs at
 //! the payer's first proof. A refusal there, or of a fill that then cannot run,
 //! rides in a [`ClientMessage::StreamError`] before any `ChunkData` (see
@@ -125,6 +126,10 @@ const UNPAID_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 /// trip; this only bounds a client that completes delivery but never FINs from
 /// pinning the serve task.
 const POST_END_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the last `StreamError` of a stream may take to leave.
+/// A client that does not read can leave no room for it, and the stream keeps
+/// its load-shed slot and its pin until the write returns.
+const FINAL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Fallback overall deadline for opening a window-paced pull (#856) when no
 /// pull-through deadline is configured. In practice the runtime always sets
 /// one alongside the window provider, so this only guards a misconfiguration.
@@ -566,14 +571,15 @@ enum ServeRejectReason {
     /// on a verified binding for a registered signer or a lane, so the
     /// requester is proven.
     CapabilityExpired,
-    /// A cache-HIT serve shed under node overload — egress saturation, or this
+    /// A serve in the hit tier (a cache hit, or an own-origin serve in a namespace
+    /// this node holds a seat in) shed under node overload — egress saturation, or this
     /// client's fair-share cap while the node is pressured. Distinct from
     /// [`Self::LoadShedMiss`] for the per-reason metric ONLY — both collapse to
     /// `NotFound` on the wire (see [`Self::wire_error`]) so a client cannot
     /// read node load, and both are reputation-benign (a client scores
     /// `NotFound` as no fault).
     LoadShedHit,
-    /// A cache-MISS serve shed under node overload — concurrency pressure,
+    /// A serve in the miss tier shed under node overload — concurrency pressure,
     /// per-client fairness, egress saturation, or, on an origin-only node, a
     /// spent presence-read budget. See [`Self::LoadShedHit`].
     LoadShedMiss,
@@ -2324,12 +2330,10 @@ impl ClientHandler {
     /// Cut off an in-flight delivery whose hash or funder was taken down
     /// mid-stream, by resetting both directions.
     ///
-    /// A reset, not a `StreamError` frame: ADR 005's stream-error domain split
-    /// makes `VoucherRejected` the only code that travels mid-stream, and the
-    /// client's cue here is the absence of the `StreamEnd` sentinel — the same
-    /// convention every other mid-stream fault uses. The QUIC code is
-    /// [`APP_ERR_NO_ERROR`] because this is a compliance action, not a protocol
-    /// fault by either party, and ADR 005 § Application error codes reserves
+    /// A reset, not a `StreamError` frame: the client's cue is the absence of the
+    /// `StreamEnd` sentinel. The QUIC code is [`APP_ERR_NO_ERROR`] because this
+    /// is a compliance action, not a protocol fault by either party, and ADR 005
+    /// § Application error codes reserves
     /// `0x03` for peers that misbehaved; coding it as a fault would have the
     /// client penalise this node's reputation for discharging a takedown. A
     /// client that re-requests the hash gets the signed `Declined`
@@ -2349,10 +2353,9 @@ impl ClientHandler {
     /// rule).
     ///
     /// The same reset as [`Self::terminate_for_takedown`], for the same
-    /// reasons: no mid-stream `StreamError` fits, and [`APP_ERR_NO_ERROR`]
-    /// keeps the client from scoring the node as faulty for a lapse it did not
-    /// cause. A client that re-requests the hash gets the signed `Declined`
-    /// refusal from the open-time gate. The caller returns
+    /// reasons: [`APP_ERR_NO_ERROR`] keeps the client from scoring the node as
+    /// faulty for a lapse it did not cause. A client that re-requests the hash
+    /// gets the signed `Declined` refusal from the open-time gate. The caller returns
     /// `Stopped { Unattested }`, which the dispatch sink counts on
     /// `decdn_serve_stream_terminated_unattested_total`.
     pub(super) fn terminate_unattested(send: &mut SendStream, recv: &mut RecvStream, hash: Hash) {
@@ -2400,6 +2403,9 @@ enum VoucherStop {
     /// Rejected — the reject frame was written and the stream finishes cleanly;
     /// the loop returns `Ok(())`.
     Rejected,
+    /// No proof came, and the stream must end to make room for another: it has
+    /// stalled on a pressured node. Nothing was written.
+    Stalled,
 }
 
 /// Router-facing `ProtocolHandler` for `cdn/client/v1`.

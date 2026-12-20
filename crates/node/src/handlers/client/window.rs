@@ -4,6 +4,7 @@ use alloy::primitives::U256;
 use bao_tree::ChunkRanges;
 
 use super::admission::{Admitted, DeferredAdmission};
+use super::credit::SendGuards;
 use super::dispatch::range_out_of_bounds;
 use super::outcome::{ServeEnd, ServeStop};
 use super::serve_encoder::{encoded_ranges, serve_end};
@@ -97,10 +98,12 @@ impl ClientHandler {
     /// # Errors
     ///
     /// As [`Self::refuse_admission`].
+    #[allow(clippy::too_many_arguments)]
     async fn refuse_unspawned_fill(
         &self,
         send: &mut SendStream,
         stream: &mut MissStream,
+        guards: &mut SendGuards,
         hash: Hash,
         session: &decdn_cache::FillSession,
         leases: Vec<decdn_cache::ObserverLease>,
@@ -108,10 +111,12 @@ impl ClientHandler {
     ) -> anyhow::Result<ServeEnd> {
         tracing::error!(%hash, reason, "serve-miss: cannot start the pull; refusing the stream");
         session.mark_ended(Err(decdn_cache::FillError::new(reason)));
-        stream.return_credit().await;
+        stream.return_credit(guards).await;
+        let wait = guards.wait_on_client();
         let end = self
             .refuse_admission(send, ServeRejectReason::InternalError)
             .await;
+        drop(wait);
         release_leases(leases).await;
         end
     }
@@ -124,11 +129,13 @@ impl ClientHandler {
     /// # Errors
     ///
     /// As [`Self::refuse_after_answer`].
+    #[allow(clippy::too_many_arguments)]
     async fn refuse_claimed_fill(
         &self,
         send: &mut SendStream,
         req: &StreamRequest,
         stream: &mut MissStream,
+        guards: &mut SendGuards,
         session: &decdn_cache::FillSession,
         leases: Vec<decdn_cache::ObserverLease>,
         refusal: MissRefusal,
@@ -136,8 +143,10 @@ impl ClientHandler {
         session.mark_ended(Err(decdn_cache::FillError::new(
             "no upstream can fill the claimed range",
         )));
-        stream.return_credit().await;
+        stream.return_credit(guards).await;
+        let wait = guards.wait_on_client();
         let end = self.refuse_after_answer(send, req, refusal).await;
+        drop(wait);
         release_leases(leases).await;
         end
     }
@@ -532,6 +541,7 @@ impl ClientHandler {
                             &mut send,
                             req,
                             &mut stream,
+                            &mut guards,
                             &serve_session,
                             leases,
                             refusal,
@@ -558,7 +568,15 @@ impl ClientHandler {
         {
             let refusal = MissRefusal::new(fault_seen, MissPath::CoverageGate(shortfall));
             return self
-                .refuse_claimed_fill(&mut send, req, &mut stream, &serve_session, leases, refusal)
+                .refuse_claimed_fill(
+                    &mut send,
+                    req,
+                    &mut stream,
+                    &mut guards,
+                    &serve_session,
+                    leases,
+                    refusal,
+                )
                 .await;
         }
 
@@ -600,6 +618,7 @@ impl ClientHandler {
                     .refuse_unspawned_fill(
                         &mut send,
                         &mut stream,
+                        &mut guards,
                         hash,
                         &serve_session,
                         leases,
@@ -650,6 +669,7 @@ impl ClientHandler {
                         .refuse_unspawned_fill(
                             &mut send,
                             &mut stream,
+                            &mut guards,
                             hash,
                             &serve_session,
                             leases,
@@ -962,6 +982,7 @@ impl ClientHandler {
                         .refuse_unspawned_fill(
                             &mut send,
                             &mut stream,
+                            &mut guards,
                             hash,
                             &serve_session,
                             leases,

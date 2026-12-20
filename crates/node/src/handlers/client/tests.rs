@@ -3451,3 +3451,92 @@ fn full_coverage_of_a_blob_past_the_wire_bound_decodes() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// No kind of last `StreamError` can hold a stream open: a client that leaves no
+/// room for it gets a reset after [`FINAL_WRITE_TIMEOUT`].
+#[tokio::test(flavor = "multi_thread")]
+async fn a_last_message_with_no_room_resets_the_stream() -> anyhow::Result<()> {
+    use iroh::endpoint::{QuicTransportConfig, ReadError, presets};
+
+    const ALPN: &[u8] = b"decdn/test/last-message";
+    let bind = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0);
+    let server = iroh::Endpoint::builder(presets::Minimal)
+        .alpns(vec![ALPN.to_vec()])
+        .relay_mode(iroh::RelayMode::Disabled)
+        .bind_addr(bind)?
+        .bind()
+        .await?;
+    // One byte of room, which the client never adds to: it does not read.
+    let client = iroh::Endpoint::builder(presets::Minimal)
+        .relay_mode(iroh::RelayMode::Disabled)
+        .transport_config(
+            QuicTransportConfig::builder()
+                .stream_receive_window(VarInt::from_u32(1))
+                .build(),
+        )
+        .bind_addr(bind)?
+        .bind()
+        .await?;
+    let socket = server
+        .bound_sockets()
+        .into_iter()
+        .find(std::net::SocketAddr::is_ipv4)
+        .ok_or_else(|| anyhow::anyhow!("no IPv4 bound socket"))?;
+    let target = iroh::EndpointAddr::new(server.id()).with_ip_addr(socket);
+    let (handler, _dir) = handler_for_tests(&Arc::new(Metrics::new())).await;
+    let serve = {
+        let server = server.clone();
+        tokio::spawn(async move {
+            let incoming = server
+                .accept()
+                .await
+                .ok_or_else(|| anyhow::anyhow!("server closed"))?;
+            let conn = incoming.await?;
+            let (mut stalled, _r1) = conn.accept_bi().await?;
+            let (mut rejected, _r2) = conn.accept_bi().await?;
+            let (mut refused, _r3) = conn.accept_bi().await?;
+            let start = std::time::Instant::now();
+            let timed = |ended: anyhow::Result<()>| ended.map(|()| start.elapsed());
+            let (a, b, c) = tokio::join!(
+                async { timed(handler.write_stalled(&mut stalled).await) },
+                async {
+                    let reason = VoucherRejectReason::PoolExhausted;
+                    timed(handler.write_reject(&mut rejected, reason, None).await)
+                },
+                async {
+                    let reason = ServeRejectReason::InternalError;
+                    timed(handler.write_midstream_refusal(&mut refused, reason).await)
+                },
+            );
+            anyhow::Ok((conn, [a?, b?, c?]))
+        })
+    };
+    let conn = client.connect(target, ALPN).await?;
+    let mut streams = Vec::new();
+    for _ in 0..3 {
+        let (mut send, recv) = conn.open_bi().await?;
+        send.write_all(b"x").await?;
+        streams.push((send, recv));
+    }
+    let (_server_conn, took) = tokio::time::timeout(FINAL_WRITE_TIMEOUT * 4, serve)
+        .await
+        .map_err(|_| anyhow::anyhow!("the last message holds the stream open"))???;
+    anyhow::ensure!(
+        took.iter().all(|took| *took >= FINAL_WRITE_TIMEOUT),
+        "a write had room: {took:?}"
+    );
+    for (_send, mut recv) in streams {
+        let read = tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(1024)).await?;
+        anyhow::ensure!(
+            matches!(
+                &read,
+                Err(iroh::endpoint::ReadToEndError::Read(ReadError::Reset(code)))
+                    if *code == VarInt::from_u32(APP_ERR_RATE_LIMITED)
+            ),
+            "expected a RATE_LIMITED reset, got {read:?}"
+        );
+    }
+    client.close().await;
+    server.close().await;
+    Ok(())
+}
