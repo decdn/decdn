@@ -929,18 +929,20 @@ fn replaced_pool(run: &PullRun) -> Option<PoolReplaced> {
 
 /// Start a pass against the pool a funding recovery step opened (ADR 003 §
 /// Funding recovery). Lanes key on the pool, so the pass starts with fresh
-/// `ledgers` and `funding` facts on the same escrow handle: the funding
-/// recovery step tops up the pool the run's first lane names
-/// ([`RunFunding::note_pool`]), and a run that kept the closed pool there
-/// would open yet another pool instead of funding the new one. The gate
-/// steps on the new pool ([`RecoveryGate::start_next_pass`]).
+/// `ledgers` and `funding` facts on the same escrow handle
+/// ([`RunFunding::successor`]): the funding recovery step tops up the pool the
+/// run's first lane names ([`RunFunding::note_pool`]), and a run that kept the
+/// closed pool there would open yet another pool instead of funding the new
+/// one. The new facts keep every wallet shortfall the run has seen, for the
+/// run's warnings. The gate steps on the new pool
+/// ([`RecoveryGate::start_next_pass`]).
 fn start_pass_on_new_pool(
     recovery: &RecoveryGate,
     ledgers: &mut LaneLedgers,
     funding: &mut RunFunding,
 ) {
     *ledgers = LaneLedgers::new();
-    *funding = RunFunding::reporting_escrows_to(funding.escrows().clone());
+    *funding = funding.successor();
     recovery.start_next_pass();
 }
 
@@ -2019,13 +2021,21 @@ impl<P: Provider + Clone> PullCtx<P> {
             .collect()
     }
 
-    /// The warning for a wallet seen to hold too little USDC to top a pool
-    /// up, one per pool that saw one.
+    /// Every warning for a wallet seen to hold too little USDC to top a pool
+    /// up, once each: the current pass's first, then each parked pass's
+    /// ([`RunFunding::shortfalls`]). Those a pass carried past a pool
+    /// replacement or cleared to ask again count too.
     pub(super) fn funding_shortfalls(&self) -> Vec<String> {
-        std::iter::once(&self.pass)
+        let mut all: Vec<String> = Vec::new();
+        for shortfall in std::iter::once(&self.pass)
             .chain(self.parked.values())
-            .filter_map(|pass| pass.funding.shortfall())
-            .collect()
+            .flat_map(|pass| pass.funding.shortfalls())
+        {
+            if !all.contains(&shortfall) {
+                all.push(shortfall);
+            }
+        }
+        all
     }
 
     /// Start the passes of a manifest fetch or a pull afresh, on the current
