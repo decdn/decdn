@@ -1208,8 +1208,9 @@ impl crate::pool_view::PoolView for IssuerPoolView {
 }
 
 /// Capability intake accepts a grant signed by an issuer the pool view
-/// confirms active, and drops one from a revoked issuer, whatever its deadline,
-/// or when the issuer read faults.
+/// confirms active. It drops one from a revoked issuer, whatever its deadline,
+/// on the `wrong_owner` reason, and one whose issuer read faults on the
+/// `issuer_unconfirmed` reason.
 #[tokio::test]
 async fn intake_accepts_a_live_issuer_capability() {
     let owner = Address::repeat_byte(0x0A);
@@ -1232,13 +1233,13 @@ async fn intake_accepts_a_live_issuer_capability() {
     };
     let now = crate::coarse_clock::CoarseClock::new().unix_seconds();
 
-    for (valid_until, accepted) in [
-        (Some(u64::MAX), true),
-        (Some(u64::MAX - 1), false),
-        (Some(now + 30 * 86_400), false),
-        (Some(now.saturating_sub(3_600)), false),
-        (Some(0), false),
-        (None, false),
+    for (valid_until, dropped) in [
+        (Some(u64::MAX), None),
+        (Some(u64::MAX - 1), Some("wrong_owner")),
+        (Some(now + 30 * 86_400), Some("wrong_owner")),
+        (Some(now.saturating_sub(3_600)), Some("wrong_owner")),
+        (Some(0), Some("wrong_owner")),
+        (None, Some("issuer_unconfirmed")),
     ] {
         let metrics = Arc::new(Metrics::new());
         let view = Arc::new(IssuerPoolView {
@@ -1259,9 +1260,10 @@ async fn intake_accepts_a_live_issuer_capability() {
             .await;
         assert_eq!(
             lane.is_some(),
-            accepted,
+            dropped.is_none(),
             "issuer valid until {valid_until:?} at {now}"
         );
+        assert_intake_dropped(&metrics, dropped);
     }
 }
 
@@ -2130,11 +2132,12 @@ async fn a_lane_the_store_refuses_to_drop_is_kept() {
 }
 
 /// Every `reason` label of `decdn_capability_intake_dropped_total`.
-const INTAKE_DROP_LABELS: [&str; 6] = [
+const INTAKE_DROP_LABELS: [&str; 7] = [
     "expiry_zero",
     "not_eoa_signature",
     "malformed_signature",
     "wrong_owner",
+    "issuer_unconfirmed",
     "invalid_signature",
     "store_failed",
 ];
