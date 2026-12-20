@@ -10,6 +10,7 @@ import { Time } from "@openzeppelin/contracts/utils/types/Time.sol";
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 import { SafeCast } from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import { SignatureChecker } from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
+import { Strings } from "@openzeppelin/contracts/utils/Strings.sol";
 
 import { IOperatorRegistry } from "./interfaces/IOperatorRegistry.sol";
 
@@ -120,6 +121,9 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
     error ZeroTimelock();
     /// @notice `propose` before this Governor holds the timelock's `PROPOSER_ROLE`.
     error GovernorNotProposer();
+    /// @notice `propose` with a description that does not end with
+    ///         `#proposer=` and a well-formed `0x` address (ADR 009).
+    error ProposerSuffixMissing();
     error ParamOutOfBounds(uint256 value, uint256 floor, uint256 ceiling);
     /// @notice `setVoteCapBps` rejects any value that does not strictly
     ///         decrease the current cap. The cap is decrease-only.
@@ -520,6 +524,13 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
 
     /// @notice Proposals open only once this Governor holds the timelock's
     ///         `PROPOSER_ROLE` (ADR 009 bootstrap-multisig phase). The
+    ///         description must end with `#proposer=<address>`, else
+    ///         `ProposerSuffixMissing`. The Governor base reverts
+    ///         `GovernorRestrictedProposer` when that address is not the
+    ///         caller. The proposal id hashes the description, so it binds
+    ///         the proposer: another address cannot propose the same id
+    ///         first and then cancel it. That cancel would block that id for
+    ///         good, because a canceled id cannot be proposed again. The
     ///         proposal is classified sensitive or ordinary here.
     function propose(
         address[] memory targets,
@@ -528,11 +539,30 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
         string memory description
     ) public override returns (uint256 proposalId) {
         if (!_timelock.hasRole(PROPOSER_ROLE, address(this))) revert GovernorNotProposer();
+        if (!_hasProposerSuffix(description)) revert ProposerSuffixMissing();
         proposalId = super.propose(targets, values, calldatas, description);
         if (_isSensitive(targets, calldatas)) {
             _sensitive[proposalId] = true;
             emit SensitiveProposal(proposalId);
         }
+    }
+
+    /// @dev True when `description` ends with `#proposer=` and a 42-character
+    ///      `0x` address. The address is not compared to the caller here:
+    ///      `Governor._isValidDescriptionForProposer` does that.
+    function _hasProposerSuffix(string memory description) internal pure returns (bool) {
+        bytes memory raw = bytes(description);
+        uint256 length = raw.length;
+        if (length < 52) return false;
+        bytes10 marker;
+        // slither-disable-next-line assembly
+        assembly ("memory-safe") {
+            marker := mload(add(add(raw, 32), sub(length, 52)))
+        }
+        if (marker != bytes10("#proposer=")) return false;
+        // slither-disable-next-line unused-return
+        (bool parsed,) = Strings.tryParseAddress(description, length - 42, length);
+        return parsed;
     }
 
     /// @dev True when any call changes the fee recipient or who may act on the

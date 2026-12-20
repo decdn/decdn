@@ -100,13 +100,15 @@ struct Proposal {
 }
 
 impl Proposal {
-    /// A proposal with one call to `target`.
-    fn single(target: Address, calldata: Vec<u8>, description: &str) -> Self {
+    /// A proposal with one call to `target`, from `proposer`. The
+    /// description ends with `#proposer=<proposer>`, which
+    /// `DecdnGovernor.propose` requires (ADR 009).
+    fn single(target: Address, calldata: Vec<u8>, description: &str, proposer: Address) -> Self {
         Self {
             targets: vec![target],
             values: vec![U256::ZERO],
             calldatas: vec![Bytes::from(calldata)],
-            description: description.to_owned(),
+            description: format!("{description}#proposer={proposer}"),
         }
     }
 
@@ -229,7 +231,8 @@ async fn run() -> anyhow::Result<()> {
     }
 
     // ---- 3. Propose. The Governor classifies each proposal from its calls.
-    let proposer = chain.provider_for(&operators[0]);
+    let proposer_key = operators.first().context("no operator")?;
+    let proposer = chain.provider_for(proposer_key);
     let new_recipient = Address::repeat_byte(0xFE);
     let sensitive = Proposal::single(
         addrs.fee_router,
@@ -238,6 +241,7 @@ async fn run() -> anyhow::Result<()> {
         }
         .abi_encode(),
         "g-burn-04: pay fees to a new recipient",
+        proposer_key.address(),
     );
     let ordinary = Proposal::single(
         addrs.operator_registry,
@@ -246,6 +250,7 @@ async fn run() -> anyhow::Result<()> {
         }
         .abi_encode(),
         "g-burn-04: raise the joining floor",
+        proposer_key.address(),
     );
     let under_voted = Proposal::single(
         addrs.fee_router,
@@ -254,6 +259,7 @@ async fn run() -> anyhow::Result<()> {
         }
         .abi_encode(),
         "g-burn-04: pay fees elsewhere, one vote",
+        proposer_key.address(),
     );
     let sensitive_id = sensitive.propose(addrs.governor, &proposer).await?;
     let ordinary_id = ordinary.propose(addrs.governor, &proposer).await?;
