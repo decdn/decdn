@@ -883,11 +883,12 @@ pub struct DecdnMetrics {
     /// there, that more reads are queued than the rounds carry.
     /// Operator-visible name: `decdn_serve_admit_read_slot_timeouts_total`.
     pub serve_admit_read_slot_timeouts: Counter,
-    /// Lanes dropped because they had paid nothing long after they were
-    /// registered (#2770): they carried no voucher, or only one that opened a
-    /// chain at zero. Such a lane holds no claim worth redeeming, so dropping it
-    /// loses nothing. A steady rate shows capabilities that register lanes and
-    /// never pay. Operator-visible name: `decdn_lanes_dropped_unpaid_total`.
+    /// Lanes dropped because they had paid nothing two pool-refresh intervals
+    /// after they were registered, or at the first refresh after a restart
+    /// (#2770): they carried no voucher, or only vouchers that opened a chain at
+    /// zero. Such a lane holds no claim worth redeeming, so dropping it loses
+    /// nothing. A steady rate shows capabilities that register lanes and never
+    /// pay. Operator-visible name: `decdn_lanes_dropped_unpaid_total`.
     pub lanes_dropped_unpaid: Counter,
     /// Lanes with value owed that the redeemer skipped because the signer's
     /// capability has expired, or expires within the redeemer's landing slack
@@ -2927,8 +2928,7 @@ recorders! {
     /// No admit round took an admission chain read within its wait.
     serve_admit_read_slot_timeout => serve_admit_read_slot_timeouts.inc();
 
-    /// `n` lanes were dropped because they had paid nothing long after they
-    /// were registered.
+    /// `n` old lanes were dropped because they had paid nothing.
     lanes_dropped_unpaid_by(n: u64) => lanes_dropped_unpaid.inc_by(n);
 
     /// `n` lanes were dropped from a redeem batch by the pre-submit on-chain

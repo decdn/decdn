@@ -2008,7 +2008,7 @@ impl ClientHandler {
     }
 
     /// Drop every lane of `deployment` that has paid nothing
-    /// ([`LaneState::owed`] is zero) and that this process registered more than
+    /// ([`LaneState::owed`] is zero) and that this process registered at least
     /// `older_than` ago, or loaded from disk, from the live map and the lane
     /// store (#2770). Returns how many it dropped.
     ///
@@ -2019,8 +2019,9 @@ impl ClientHandler {
     /// dropping the lane loses nothing. A lane that a stream holds or locks is
     /// kept: the map entry goes only while no other handle to it exists, so
     /// no stream can pay into a dropped lane. A later request that presents
-    /// its capability again registers the lane again, and each stream carries
-    /// the root voucher of the chain it pays on.
+    /// its capability again registers the lane again. A stream names its chain in
+    /// a root voucher before its first reveal, so a payer whose chain is still
+    /// live continues it on the new lane.
     pub async fn forget_unpaid_lanes(
         &self,
         deployment: Deployment,

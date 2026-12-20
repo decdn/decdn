@@ -1803,8 +1803,8 @@ async fn a_later_expiry_serves_a_lane_whose_capability_ran_out() {
 /// #2770, #3275: the lane GC drops a lane that has paid nothing once it is old,
 /// whatever its capability expiry, from the live map and the pool store. A
 /// voucher that only opens a chain at zero pays nothing. The GC keeps a young
-/// lane, a lane with a claim worth more than zero, and a lane a stream still
-/// holds.
+/// lane, a lane with a claim worth more than zero, redeemed or not, and a lane a
+/// stream still holds.
 #[tokio::test]
 async fn old_unpaid_lanes_are_dropped() {
     use decdn_incentive::LaneChain;
@@ -1837,7 +1837,16 @@ async fn old_unpaid_lanes_are_dropped() {
     let held = lane(3, None);
     let opened_at_zero = lane(4, Some((0, opened)));
     let paid_by_chunk = lane(5, Some((0, revealed)));
-    for state in [&unused, &paid, &held, &opened_at_zero, &paid_by_chunk] {
+    let mut redeemed = lane(6, Some((1, LaneChain::NONE)));
+    redeemed.paid_cumulative = redeemed.owed();
+    for state in [
+        &unused,
+        &paid,
+        &held,
+        &opened_at_zero,
+        &paid_by_chunk,
+        &redeemed,
+    ] {
         handler
             .register_lane(TEST_DEPLOYMENT, state.clone())
             .expect("register lane");
@@ -1867,6 +1876,10 @@ async fn old_unpaid_lanes_are_dropped() {
         live(&paid_by_chunk),
         "a chunk proved on a zero voucher is a claim"
     );
+    assert!(
+        live(&redeemed),
+        "a redeemed lane guards against a replay of its vouchers"
+    );
     assert!(live(&held), "a lane a stream holds is kept");
     assert_eq!(dropped, 2);
     drop(stream_handle);
@@ -1883,7 +1896,7 @@ async fn old_unpaid_lanes_are_dropped() {
     stored.sort_unstable();
     assert_eq!(
         stored,
-        [paid.signer, held.signer, paid_by_chunk.signer],
+        [2u8, 3, 5, 6].map(Address::repeat_byte),
         "the dropped lanes leave the pool store"
     );
     let text = metrics.encode().expect("metrics encode");
@@ -1891,6 +1904,36 @@ async fn old_unpaid_lanes_are_dropped() {
         text.contains("decdn_lanes_dropped_unpaid_total 2"),
         "the drops are counted:\n{text}"
     );
+    assert!(
+        text.contains("decdn_lanes_open 4"),
+        "the gauge counts the kept lanes:\n{text}"
+    );
+}
+
+/// An unpaid lane loaded from disk has no known age, so the lane GC drops it at
+/// any age limit: such lanes do not pile up across restarts.
+#[tokio::test]
+async fn an_unpaid_lane_loaded_from_disk_is_dropped_at_any_age_limit() {
+    let lane = LaneState::hydrate(
+        B256::repeat_byte(0x79),
+        Address::repeat_byte(1),
+        Address::repeat_byte(2),
+        U256::from(1_000_000u64),
+        u64::MAX,
+        U256::ZERO,
+        U256::ZERO,
+        Some([9u8; 65]),
+        decdn_incentive::LaneChain::opened(B256::repeat_byte(0x77), U256::from(5u64)),
+    );
+    let store = Arc::new(decdn_incentive::store::MemoryPoolStateStore::new());
+    store.record(&lane).expect("record the stored lane");
+    let (handler, _dir) = handler_over_store(&Arc::new(Metrics::new()), store).await;
+    assert!(handler.lanes.contains_key(&tid(lane.key())));
+
+    let dropped = handler
+        .forget_unpaid_lanes(TEST_DEPLOYMENT, std::time::Duration::from_secs(3_600))
+        .await;
+    assert_eq!(dropped, 1);
 }
 
 /// Every `reason` label of `decdn_capability_intake_dropped_total`.
