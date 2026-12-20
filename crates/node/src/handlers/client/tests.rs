@@ -671,6 +671,99 @@ impl PoolStateStore for SlowRecordStore {
     }
 }
 
+/// A store whose `forget` starts a returning client's registration of the same
+/// lane, and gives it time to finish before the row goes.
+struct ReturningClientStore {
+    inner: decdn_incentive::MemoryPoolStateStore,
+    handler: std::sync::OnceLock<std::sync::Weak<ClientHandler>>,
+    returning: std::sync::Mutex<Option<LaneState>>,
+    registration: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl PoolStateStore for ReturningClientStore {
+    fn load_all(&self) -> Result<Vec<LaneState>, StoreError> {
+        self.inner.load_all()
+    }
+
+    fn record(&self, state: &LaneState) -> Result<(), StoreError> {
+        self.inner.record(state)
+    }
+
+    fn forget(&self, key: LaneKey) -> Result<(), StoreError> {
+        let handler = self.handler.get().and_then(std::sync::Weak::upgrade);
+        let returning = self.returning.lock().expect("returning").take();
+        if let (Some(handler), Some(state)) = (handler, returning) {
+            let registration = std::thread::spawn(move || {
+                handler
+                    .register_lane(TEST_DEPLOYMENT, state)
+                    .expect("register the returning lane");
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+            while !registration.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            *self.registration.lock().expect("registration") = Some(registration);
+        }
+        self.inner.forget(key)
+    }
+
+    fn get(&self, key: LaneKey) -> Result<Option<LaneState>, StoreError> {
+        self.inner.get(key)
+    }
+}
+
+/// A client that returns while the lane GC drops its lane gets a whole new lane:
+/// the drop removes the map entry and the store row as one step, so it cannot
+/// take the row of the lane registered in its place.
+#[tokio::test]
+async fn a_lane_registered_during_its_drop_keeps_its_store_row() {
+    let lane = LaneState::hydrate(
+        B256::repeat_byte(0xA3),
+        Address::repeat_byte(0x12),
+        Address::repeat_byte(0x23),
+        U256::from(10u64),
+        u64::MAX,
+        U256::ZERO,
+        U256::ZERO,
+        None,
+        decdn_incentive::LaneChain::NONE,
+    );
+    let store = Arc::new(ReturningClientStore {
+        inner: decdn_incentive::MemoryPoolStateStore::new(),
+        handler: std::sync::OnceLock::new(),
+        returning: std::sync::Mutex::new(Some(lane.clone())),
+        registration: std::sync::Mutex::new(None),
+    });
+    store.record(&lane).expect("record the old lane");
+    let metrics = Arc::new(Metrics::new());
+    let (handler, _dir) =
+        handler_over_store(&metrics, Arc::clone(&store) as Arc<dyn PoolStateStore>).await;
+    store
+        .handler
+        .set(Arc::downgrade(&handler))
+        .expect("handler set once");
+
+    let dropped = handler
+        .forget_unpaid_lanes(TEST_DEPLOYMENT, std::time::Duration::ZERO)
+        .await;
+    assert_eq!(dropped, 1);
+    let registration = store.registration.lock().expect("registration").take();
+    registration
+        .expect("the client returned during the drop")
+        .join()
+        .expect("registration");
+
+    assert!(
+        handler.lanes.contains_key(&tid(lane.key())),
+        "the returning client's lane is live"
+    );
+    assert!(
+        store.get(lane.key()).expect("read the row").is_some(),
+        "the returning client's lane keeps its store row"
+    );
+    assert_eq!(handler.lane_count.load(Ordering::Relaxed), 1);
+}
+
 /// #2701: only the stream that wins the lane's vacant slot records the fresh
 /// zero lane. A racing first stream that recorded too would overwrite a voucher
 /// the winner's lane recorded in between, and roll the stored frontier back.
@@ -803,7 +896,14 @@ async fn intake(
     capability: &decdn_protocol::client::WireCapability,
 ) {
     if let Some(lane) = handler
-        .verify_capability(deployment, pool_id, signer, pool_owner, capability)
+        .verify_capability(
+            deployment,
+            pool_id,
+            signer,
+            pool_owner,
+            capability,
+            crate::pool_view::ReadPriority::Other,
+        )
         .await
     {
         handler.register_grant(deployment, lane).await;
@@ -820,7 +920,11 @@ struct FixedPoolView {
 
 #[async_trait::async_trait]
 impl crate::pool_view::PoolView for FixedPoolView {
-    async fn status(&self, _pool_id: B256) -> Option<crate::pool_view::PoolStatus> {
+    async fn status(
+        &self,
+        _pool_id: B256,
+        _priority: crate::pool_view::ReadPriority,
+    ) -> Option<crate::pool_view::PoolStatus> {
         Some(crate::pool_view::PoolStatus {
             owner: self.owner,
             remaining: U256::MAX,
@@ -1079,11 +1183,22 @@ struct IssuerPoolView {
 
 #[async_trait::async_trait]
 impl crate::pool_view::PoolView for IssuerPoolView {
-    async fn status(&self, pool_id: B256) -> Option<crate::pool_view::PoolStatus> {
-        FixedPoolView { owner: self.owner }.status(pool_id).await
+    async fn status(
+        &self,
+        pool_id: B256,
+        _priority: crate::pool_view::ReadPriority,
+    ) -> Option<crate::pool_view::PoolStatus> {
+        FixedPoolView { owner: self.owner }
+            .status(pool_id, crate::pool_view::ReadPriority::Other)
+            .await
     }
 
-    async fn issuer_valid_until(&self, _pool_id: B256, issuer: Address) -> Option<u64> {
+    async fn issuer_valid_until(
+        &self,
+        _pool_id: B256,
+        issuer: Address,
+        _priority: crate::pool_view::ReadPriority,
+    ) -> Option<u64> {
         if issuer == self.issuer {
             self.valid_until
         } else {
@@ -1133,7 +1248,14 @@ async fn intake_accepts_a_live_issuer_capability() {
         });
         let (handler, _dir) = handler_with_pool_view(&metrics, view).await;
         let lane = handler
-            .verify_capability(TEST_DEPLOYMENT, pool_id, signer, owner, &wire)
+            .verify_capability(
+                TEST_DEPLOYMENT,
+                pool_id,
+                signer,
+                owner,
+                &wire,
+                crate::pool_view::ReadPriority::Other,
+            )
             .await;
         assert_eq!(
             lane.is_some(),
@@ -1263,14 +1385,21 @@ struct SignerReadCountingView {
 
 #[async_trait::async_trait]
 impl crate::pool_view::PoolView for SignerReadCountingView {
-    async fn status(&self, pool_id: B256) -> Option<crate::pool_view::PoolStatus> {
-        FixedPoolView { owner: self.owner }.status(pool_id).await
+    async fn status(
+        &self,
+        pool_id: B256,
+        _priority: crate::pool_view::ReadPriority,
+    ) -> Option<crate::pool_view::PoolStatus> {
+        FixedPoolView { owner: self.owner }
+            .status(pool_id, crate::pool_view::ReadPriority::Other)
+            .await
     }
 
     async fn signer_authorization(
         &self,
         _pool_id: B256,
         _signer: Address,
+        _priority: crate::pool_view::ReadPriority,
     ) -> Option<decdn_incentive::payment_pool::SignerAuthorization> {
         self.signer_reads.fetch_add(1, Ordering::SeqCst);
         Some(decdn_incentive::payment_pool::SignerAuthorization::Unregistered)
@@ -1347,6 +1476,188 @@ async fn only_a_proven_requester_reads_its_signer() {
     );
 }
 
+/// A view that records the priority of every admission read it answers, as
+/// `(read, priority)`.
+#[derive(Debug)]
+struct PriorityRecordingView {
+    owner: Address,
+    issuer: Address,
+    reads: std::sync::Mutex<Vec<(&'static str, crate::pool_view::ReadPriority)>>,
+}
+
+impl PriorityRecordingView {
+    fn record(&self, read: &'static str, priority: crate::pool_view::ReadPriority) {
+        self.reads.lock().expect("reads").push((read, priority));
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::pool_view::PoolView for PriorityRecordingView {
+    async fn status(
+        &self,
+        pool_id: B256,
+        priority: crate::pool_view::ReadPriority,
+    ) -> Option<crate::pool_view::PoolStatus> {
+        self.record("pool", priority);
+        FixedPoolView { owner: self.owner }
+            .status(pool_id, priority)
+            .await
+    }
+
+    async fn signer_authorization(
+        &self,
+        _pool_id: B256,
+        _signer: Address,
+        priority: crate::pool_view::ReadPriority,
+    ) -> Option<decdn_incentive::payment_pool::SignerAuthorization> {
+        self.record("signer", priority);
+        Some(decdn_incentive::payment_pool::SignerAuthorization::Unregistered)
+    }
+
+    async fn issuer_valid_until(
+        &self,
+        _pool_id: B256,
+        issuer: Address,
+        priority: crate::pool_view::ReadPriority,
+    ) -> Option<u64> {
+        self.record("issuer", priority);
+        Some(if issuer == self.issuer { u64::MAX } else { 0 })
+    }
+}
+
+/// #3214: the pool and signer reads of a requester whose own lane has paid this
+/// node go out ahead of the others. Nothing free ranks: not a lane, not a
+/// voucher that opens a chain at zero, not another signer's paid lane on the
+/// pool. The issuer read ranks only for the capability the paid lane holds,
+/// since the requester picks the key that signs any other.
+#[allow(clippy::too_many_lines, reason = "one table of cases and its loop")]
+#[tokio::test]
+async fn only_a_lane_that_has_paid_reads_first() {
+    use crate::pool_view::ReadPriority::{Other, Paying};
+    use decdn_incentive::LaneChain;
+
+    /// The lane the node holds on the request's pool.
+    struct Held {
+        /// Whether it is the requester's own.
+        own: bool,
+        /// Whether it holds the capability the request presents.
+        same_capability: bool,
+        /// Whether it has an accepted voucher, its amount, and the chain it
+        /// opened.
+        voucher: Option<(u64, LaneChain)>,
+    }
+    let opened = LaneChain::opened(B256::repeat_byte(0x77), U256::from(5u64));
+    let revealed = LaneChain {
+        verified_index: 1,
+        ..opened
+    };
+    let held = |own, same_capability, voucher| {
+        Some(Held {
+            own,
+            same_capability,
+            voucher,
+        })
+    };
+    let cases = [
+        ("no lane", None, Other, Other),
+        ("no voucher", held(true, true, None), Other, Other),
+        (
+            "a voucher that opens a chain at zero",
+            held(true, true, Some((0, opened))),
+            Other,
+            Other,
+        ),
+        (
+            "another signer's paid lane",
+            held(false, true, Some((1, opened))),
+            Other,
+            Other,
+        ),
+        (
+            "a paid voucher",
+            held(true, true, Some((1, LaneChain::NONE))),
+            Paying,
+            Paying,
+        ),
+        (
+            "a paid chunk on a zero voucher",
+            held(true, true, Some((0, revealed))),
+            Paying,
+            Paying,
+        ),
+        (
+            "a paid lane and a new capability",
+            held(true, false, Some((1, opened))),
+            Paying,
+            Other,
+        ),
+    ];
+    for (name, held, lane_reads, issuer_read) in cases {
+        let metrics = Arc::new(Metrics::new());
+        let issuer = PrivateKeySigner::random();
+        let view = Arc::new(PriorityRecordingView {
+            owner: Address::repeat_byte(0x0A),
+            issuer: issuer.address(),
+            reads: std::sync::Mutex::default(),
+        });
+        let (handler, _dir) = handler_with_pool_view(&metrics, Arc::clone(&view) as _).await;
+        let pool_id = B256::repeat_byte(0x7d);
+        let signer = Address::repeat_byte(0x15);
+        let expiry = handler.coarse_clock.unix_seconds() + 86_400;
+        let grant = Capability {
+            signer,
+            spending_cap: 1_000_000,
+            pool_id,
+            expiry,
+        }
+        .sign(&issuer, &TEST_DEPLOYMENT.voucher_domain())
+        .expect("sign capability");
+        let owner_sig = grant.signature.as_bytes();
+        if let Some(held) = held {
+            let (amount, chain) = held.voucher.unwrap_or((0, LaneChain::NONE));
+            let mut lane = LaneState::hydrate(
+                pool_id,
+                if held.own {
+                    signer
+                } else {
+                    Address::repeat_byte(0x16)
+                },
+                handler.eth_signer.address(),
+                U256::from(1_000_000u64),
+                expiry,
+                U256::from(amount),
+                U256::ZERO,
+                held.voucher.map(|_| [9u8; 65]),
+                chain,
+            );
+            lane.owner_sig = Some(if held.same_capability {
+                owner_sig
+            } else {
+                [8u8; 65]
+            });
+            handler
+                .register_lane(TEST_DEPLOYMENT, lane)
+                .expect("register lane");
+        }
+        let capability = decdn_protocol::client::WireCapability {
+            spending_cap: 1_000_000,
+            expiry,
+            owner_signature: owner_sig.to_vec(),
+        };
+        let outcome = funding_gates_with_capability(&handler, pool_id, signer, capability).await;
+        assert!(outcome.is_ok(), "{name}: admitted, got {:?}", outcome.err());
+        assert_eq!(
+            *view.reads.lock().expect("reads"),
+            [
+                ("pool", lane_reads),
+                ("issuer", issuer_read),
+                ("signer", lane_reads)
+            ],
+            "{name}"
+        );
+    }
+}
+
 /// A [`FixedPoolView`] whose signers are all registered on fixed terms.
 #[derive(Debug)]
 struct RegisteredSignerView {
@@ -1358,14 +1669,21 @@ struct RegisteredSignerView {
 
 #[async_trait::async_trait]
 impl crate::pool_view::PoolView for RegisteredSignerView {
-    async fn status(&self, pool_id: B256) -> Option<crate::pool_view::PoolStatus> {
-        FixedPoolView { owner: self.owner }.status(pool_id).await
+    async fn status(
+        &self,
+        pool_id: B256,
+        _priority: crate::pool_view::ReadPriority,
+    ) -> Option<crate::pool_view::PoolStatus> {
+        FixedPoolView { owner: self.owner }
+            .status(pool_id, crate::pool_view::ReadPriority::Other)
+            .await
     }
 
     async fn signer_authorization(
         &self,
         _pool_id: B256,
         _signer: Address,
+        _priority: crate::pool_view::ReadPriority,
     ) -> Option<decdn_incentive::payment_pool::SignerAuthorization> {
         Some(
             decdn_incentive::payment_pool::SignerAuthorization::Registered {
@@ -1575,33 +1893,53 @@ async fn a_later_expiry_serves_a_lane_whose_capability_ran_out() {
     );
 }
 
-/// #2770: the lane GC drops a lane that never carried a voucher once it is
-/// old, whatever its capability expiry, from the live map and the pool store.
-/// It keeps a young lane, a lane that carried a voucher, and a lane a stream
-/// still holds.
+/// #2770, #3275: the lane GC drops a lane that has paid nothing once it is old,
+/// whatever its capability expiry, from the live map and the pool store. A
+/// voucher that only opens a chain at zero pays nothing. This pass keeps a young
+/// lane, a lane with a claim worth more than zero, redeemed or not, and a lane a
+/// stream still holds.
 #[tokio::test]
-async fn old_voucherless_lanes_are_dropped() {
+async fn old_unpaid_lanes_are_dropped() {
+    use decdn_incentive::LaneChain;
+
     let metrics = Arc::new(Metrics::new());
     let (handler, _dir) = handler_with_capability_intake(&metrics, Address::ZERO).await;
     let provider = handler.eth_signer.address();
     let pool_id = B256::repeat_byte(0x79);
-    let lane = |signer: u8, voucher: Option<[u8; 65]>| {
+    let lane = |signer: u8, voucher: Option<(u64, LaneChain)>| {
+        let (amount, chain) = voucher.unwrap_or((0, LaneChain::NONE));
         LaneState::hydrate(
             pool_id,
             Address::repeat_byte(signer),
             provider,
             U256::from(1_000_000u64),
             u64::MAX,
-            U256::from(u64::from(voucher.is_some())),
+            U256::from(amount),
             U256::ZERO,
-            voucher,
-            decdn_incentive::LaneChain::NONE,
+            voucher.map(|_| [9u8; 65]),
+            chain,
         )
     };
+    let opened = LaneChain::opened(B256::repeat_byte(0x77), U256::from(5u64));
+    let revealed = LaneChain {
+        verified_index: 1,
+        ..opened
+    };
     let unused = lane(1, None);
-    let paid = lane(2, Some([9u8; 65]));
+    let paid = lane(2, Some((1, LaneChain::NONE)));
     let held = lane(3, None);
-    for state in [&unused, &paid, &held] {
+    let opened_at_zero = lane(4, Some((0, opened)));
+    let paid_by_chunk = lane(5, Some((0, revealed)));
+    let mut redeemed = lane(6, Some((1, LaneChain::NONE)));
+    redeemed.paid_cumulative = redeemed.owed();
+    for state in [
+        &unused,
+        &paid,
+        &held,
+        &opened_at_zero,
+        &paid_by_chunk,
+        &redeemed,
+    ] {
         handler
             .register_lane(TEST_DEPLOYMENT, state.clone())
             .expect("register lane");
@@ -1614,38 +1952,181 @@ async fn old_voucherless_lanes_are_dropped() {
         .expect("held lane");
 
     let young = handler
-        .forget_voucherless_lanes(TEST_DEPLOYMENT, std::time::Duration::from_secs(3_600))
+        .forget_unpaid_lanes(TEST_DEPLOYMENT, std::time::Duration::from_secs(3_600))
         .await;
     assert_eq!(young, 0, "a lane younger than the age is kept");
 
     let dropped = handler
-        .forget_voucherless_lanes(TEST_DEPLOYMENT, std::time::Duration::ZERO)
+        .forget_unpaid_lanes(TEST_DEPLOYMENT, std::time::Duration::ZERO)
         .await;
-    assert_eq!(dropped, 1);
     assert!(!live(&unused), "the old unused lane is dropped");
-    assert!(live(&paid), "a lane with a voucher holds a claim");
+    assert!(
+        !live(&opened_at_zero),
+        "a voucher that opens a chain at zero holds no claim"
+    );
+    assert!(live(&paid), "a lane with a paid voucher holds a claim");
+    assert!(
+        live(&paid_by_chunk),
+        "a chunk proved on a zero voucher is a claim"
+    );
+    assert!(
+        live(&redeemed),
+        "a redeemed lane guards against a replay of its vouchers"
+    );
     assert!(live(&held), "a lane a stream holds is kept");
+    assert_eq!(dropped, 2);
     drop(stream_handle);
     let store = handler
         .pool_route(TEST_DEPLOYMENT)
         .map(|route| Arc::clone(&route.store))
         .expect("route");
-    let stored: Vec<Address> = store
+    let mut stored: Vec<Address> = store
         .load_all()
         .expect("load lanes")
         .iter()
         .map(|lane| lane.signer)
         .collect();
-    assert!(
-        !stored.contains(&unused.signer),
-        "the dropped lane leaves the pool store"
+    stored.sort_unstable();
+    assert_eq!(
+        stored,
+        [2u8, 3, 5, 6].map(Address::repeat_byte),
+        "the dropped lanes leave the pool store"
     );
-    assert_eq!(stored.len(), 2);
     let text = metrics.encode().expect("metrics encode");
     assert!(
-        text.contains("decdn_lanes_dropped_voucherless_total 1"),
-        "the drop is counted:\n{text}"
+        text.contains("decdn_lanes_dropped_unpaid_total 2"),
+        "the drops are counted:\n{text}"
     );
+    assert!(
+        text.contains("decdn_lanes_open 4"),
+        "the gauge counts the kept lanes:\n{text}"
+    );
+}
+
+/// An unpaid lane loaded from disk has no known age, so the lane GC drops it at
+/// any age limit: such lanes do not pile up across restarts.
+#[tokio::test]
+async fn an_unpaid_lane_loaded_from_disk_is_dropped_at_any_age_limit() {
+    let lane = LaneState::hydrate(
+        B256::repeat_byte(0x79),
+        Address::repeat_byte(1),
+        Address::repeat_byte(2),
+        U256::from(1_000_000u64),
+        u64::MAX,
+        U256::ZERO,
+        U256::ZERO,
+        Some([9u8; 65]),
+        decdn_incentive::LaneChain::opened(B256::repeat_byte(0x77), U256::from(5u64)),
+    );
+    let store = Arc::new(decdn_incentive::store::MemoryPoolStateStore::new());
+    store.record(&lane).expect("record the stored lane");
+    let (handler, _dir) = handler_over_store(&Arc::new(Metrics::new()), store).await;
+    assert!(handler.lanes.contains_key(&tid(lane.key())));
+
+    let dropped = handler
+        .forget_unpaid_lanes(TEST_DEPLOYMENT, std::time::Duration::from_secs(3_600))
+        .await;
+    assert_eq!(dropped, 1);
+}
+
+/// A lane on pool `0x79` whose chain has proved `chunks` chunks of five on a
+/// voucher of `amount`.
+fn chain_lane(amount: u64, chunks: u8) -> LaneState {
+    LaneState::hydrate(
+        B256::repeat_byte(0x79),
+        Address::repeat_byte(1),
+        Address::repeat_byte(2),
+        U256::from(1_000_000u64),
+        u64::MAX,
+        U256::from(amount),
+        U256::ZERO,
+        Some([9u8; 65]),
+        decdn_incentive::LaneChain {
+            verified_index: chunks,
+            ..decdn_incentive::LaneChain::opened(B256::repeat_byte(0x77), U256::from(5u64))
+        },
+    )
+}
+
+/// #3277: a dust lane goes from the live map and the pool store only while its
+/// whole claim, the chunks its chain has proved included, stands where the sweep
+/// found it, and while no stream holds it.
+#[tokio::test]
+async fn a_dust_lane_is_dropped_at_its_swept_claim_while_no_stream_holds_it() {
+    let lane = chain_lane(10, 2);
+    let id = tid(lane.key());
+    let store = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
+    store.record(&lane).expect("record the lane");
+    let metrics = Arc::new(Metrics::new());
+    let (handler, _dir) =
+        handler_over_store(&metrics, Arc::clone(&store) as Arc<dyn PoolStateStore>).await;
+    let drop_at = |owed: u64| handler.forget_dust_lane(id, U256::from(owed));
+
+    assert!(
+        !drop_at(10).await.expect("drop"),
+        "the voucher's amount alone is not the claim"
+    );
+    let stream_handle = handler.lanes.get(&id).map(|e| Arc::clone(e.value()));
+    assert!(!drop_at(20).await.expect("drop"), "a stream holds the lane");
+    drop(stream_handle);
+    assert!(store.get(lane.key()).expect("read the row").is_some());
+
+    assert!(drop_at(20).await.expect("drop"));
+    assert!(!handler.lanes.contains_key(&id));
+    assert!(store.get(lane.key()).expect("read the row").is_none());
+    assert!(!drop_at(20).await.expect("drop"), "the lane is gone");
+    let text = metrics.encode().expect("metrics encode");
+    assert!(text.contains("decdn_lanes_open 0"), "{text}");
+}
+
+/// A lane store whose `forget` always fails.
+struct FailingForgetStore {
+    inner: decdn_incentive::MemoryPoolStateStore,
+}
+
+impl PoolStateStore for FailingForgetStore {
+    fn load_all(&self) -> Result<Vec<LaneState>, StoreError> {
+        self.inner.load_all()
+    }
+
+    fn record(&self, state: &LaneState) -> Result<(), StoreError> {
+        self.inner.record(state)
+    }
+
+    fn forget(&self, _key: LaneKey) -> Result<(), StoreError> {
+        Err(StoreError::Backend("forget refused".into()))
+    }
+
+    fn get(&self, key: LaneKey) -> Result<Option<LaneState>, StoreError> {
+        self.inner.get(key)
+    }
+}
+
+/// A lane whose row the store refuses to drop stays live, and neither cleanup
+/// pass counts it as dropped.
+#[tokio::test]
+async fn a_lane_the_store_refuses_to_drop_is_kept() {
+    let unpaid = chain_lane(0, 0);
+    let store = Arc::new(FailingForgetStore {
+        inner: decdn_incentive::MemoryPoolStateStore::new(),
+    });
+    store.record(&unpaid).expect("record the lane");
+    let metrics = Arc::new(Metrics::new());
+    let (handler, _dir) = handler_over_store(&metrics, store as Arc<dyn PoolStateStore>).await;
+
+    let dropped = handler
+        .forget_unpaid_lanes(TEST_DEPLOYMENT, std::time::Duration::ZERO)
+        .await;
+    assert_eq!(dropped, 0);
+    let dust = handler
+        .forget_dust_lane(tid(unpaid.key()), U256::ZERO)
+        .await;
+    assert!(dust.is_err(), "the caller learns of the refusal");
+    assert!(handler.lanes.contains_key(&tid(unpaid.key())));
+    let text = metrics.encode().expect("metrics encode");
+    for line in ["decdn_lanes_dropped_unpaid_total 0", "decdn_lanes_open 1"] {
+        assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+    }
 }
 
 /// Every `reason` label of `decdn_capability_intake_dropped_total`.
@@ -2246,7 +2727,11 @@ struct LifecyclePoolView {
 
 #[async_trait::async_trait]
 impl crate::pool_view::PoolView for LifecyclePoolView {
-    async fn status(&self, _pool_id: B256) -> Option<crate::pool_view::PoolStatus> {
+    async fn status(
+        &self,
+        _pool_id: B256,
+        _priority: crate::pool_view::ReadPriority,
+    ) -> Option<crate::pool_view::PoolStatus> {
         Some(crate::pool_view::PoolStatus {
             owner: Address::repeat_byte(0x11),
             remaining: self.remaining,
@@ -2477,7 +2962,11 @@ async fn midstream_signer_recheck_trips_when_the_refresh_reads_a_drain() -> anyh
             ow.saturating_mul(8),
         )]),
     ));
-    anyhow::ensure!(view.signer_authorization(pool.1, signer).await.is_some());
+    anyhow::ensure!(
+        view.signer_authorization(pool.1, signer, crate::pool_view::ReadPriority::Other)
+            .await
+            .is_some()
+    );
     anyhow::ensure!(
         !handler
             .signer_cap_drained_midstream(pool, signer, U256::from(cap), TEST_RATE)
@@ -2960,5 +3449,94 @@ fn full_coverage_of_a_blob_past_the_wire_bound_decodes() -> anyhow::Result<()> {
         super::fill::full_coverage(1) == decdn_protocol::Coverage::full(1),
         "a small blob covers its one block"
     );
+    Ok(())
+}
+
+/// No kind of last `StreamError` can hold a stream open: a client that leaves no
+/// room for it gets a reset after [`FINAL_WRITE_TIMEOUT`].
+#[tokio::test(flavor = "multi_thread")]
+async fn a_last_message_with_no_room_resets_the_stream() -> anyhow::Result<()> {
+    use iroh::endpoint::{QuicTransportConfig, ReadError, presets};
+
+    const ALPN: &[u8] = b"decdn/test/last-message";
+    let bind = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0);
+    let server = iroh::Endpoint::builder(presets::Minimal)
+        .alpns(vec![ALPN.to_vec()])
+        .relay_mode(iroh::RelayMode::Disabled)
+        .bind_addr(bind)?
+        .bind()
+        .await?;
+    // One byte of room, which the client never adds to: it does not read.
+    let client = iroh::Endpoint::builder(presets::Minimal)
+        .relay_mode(iroh::RelayMode::Disabled)
+        .transport_config(
+            QuicTransportConfig::builder()
+                .stream_receive_window(VarInt::from_u32(1))
+                .build(),
+        )
+        .bind_addr(bind)?
+        .bind()
+        .await?;
+    let socket = server
+        .bound_sockets()
+        .into_iter()
+        .find(std::net::SocketAddr::is_ipv4)
+        .ok_or_else(|| anyhow::anyhow!("no IPv4 bound socket"))?;
+    let target = iroh::EndpointAddr::new(server.id()).with_ip_addr(socket);
+    let (handler, _dir) = handler_for_tests(&Arc::new(Metrics::new())).await;
+    let serve = {
+        let server = server.clone();
+        tokio::spawn(async move {
+            let incoming = server
+                .accept()
+                .await
+                .ok_or_else(|| anyhow::anyhow!("server closed"))?;
+            let conn = incoming.await?;
+            let (mut stalled, _r1) = conn.accept_bi().await?;
+            let (mut rejected, _r2) = conn.accept_bi().await?;
+            let (mut refused, _r3) = conn.accept_bi().await?;
+            let start = std::time::Instant::now();
+            let timed = |ended: anyhow::Result<()>| ended.map(|()| start.elapsed());
+            let (a, b, c) = tokio::join!(
+                async { timed(handler.write_stalled(&mut stalled).await) },
+                async {
+                    let reason = VoucherRejectReason::PoolExhausted;
+                    timed(handler.write_reject(&mut rejected, reason, None).await)
+                },
+                async {
+                    let reason = ServeRejectReason::InternalError;
+                    timed(handler.write_midstream_refusal(&mut refused, reason).await)
+                },
+            );
+            anyhow::Ok((conn, [a?, b?, c?]))
+        })
+    };
+    let conn = client.connect(target, ALPN).await?;
+    let mut streams = Vec::new();
+    for _ in 0..3 {
+        let (mut send, recv) = conn.open_bi().await?;
+        send.write_all(b"x").await?;
+        streams.push((send, recv));
+    }
+    let (_server_conn, took) = tokio::time::timeout(FINAL_WRITE_TIMEOUT * 4, serve)
+        .await
+        .map_err(|_| anyhow::anyhow!("the last message holds the stream open"))???;
+    anyhow::ensure!(
+        took.iter().all(|took| *took >= FINAL_WRITE_TIMEOUT),
+        "a write had room: {took:?}"
+    );
+    for (_send, mut recv) in streams {
+        let read = tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(1024)).await?;
+        anyhow::ensure!(
+            matches!(
+                &read,
+                Err(iroh::endpoint::ReadToEndError::Read(ReadError::Reset(code)))
+                    if *code == VarInt::from_u32(APP_ERR_RATE_LIMITED)
+            ),
+            "expected a RATE_LIMITED reset, got {read:?}"
+        );
+    }
+    client.close().await;
+    server.close().await;
     Ok(())
 }

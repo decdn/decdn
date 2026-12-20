@@ -12,7 +12,8 @@
 //! finishing with [`ClientMessage::StreamEnd`]. A delivery fault rides in the
 //! initial response (`ok: false` + [`StreamError`]); a mid-stream voucher
 //! rejection is sent as a [`ClientMessage::StreamError`] and the stream is
-//! closed **cleanly** (no QUIC reset) so the client can read the reason. An
+//! closed **cleanly** (no QUIC reset, unless the client leaves the message no
+//! room) so the client can read the reason. An
 //! open that does no fill work answers before funding admission, which runs at
 //! the payer's first proof. A refusal there, or of a fill that then cannot run,
 //! rides in a [`ClientMessage::StreamError`] before any `ChunkData` (see
@@ -125,6 +126,10 @@ const UNPAID_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 /// trip; this only bounds a client that completes delivery but never FINs from
 /// pinning the serve task.
 const POST_END_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the last `StreamError` of a stream may take to leave.
+/// A client that does not read can leave no room for it, and the stream keeps
+/// its load-shed slot and its pin until the write returns.
+const FINAL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Fallback overall deadline for opening a window-paced pull (#856) when no
 /// pull-through deadline is configured. In practice the runtime always sets
 /// one alongside the window provider, so this only guards a misconfiguration.
@@ -212,6 +217,36 @@ impl std::fmt::Debug for PoolRoute {
     }
 }
 
+/// The lanes one cleanup pass could not drop because the lane store refused,
+/// for one log line per pass.
+#[derive(Default)]
+pub(crate) struct RefusedDrops {
+    lanes: usize,
+    first: Option<StoreError>,
+}
+
+impl RefusedDrops {
+    /// Count one lane the store refused to drop.
+    pub(crate) fn add(&mut self, error: StoreError) {
+        self.lanes = self.lanes.saturating_add(1);
+        self.first.get_or_insert(error);
+    }
+
+    /// Log the refused drops of the `pass` over `deployment`, if it had any.
+    pub(crate) fn warn(&self, deployment: Deployment, pass: &str) {
+        if let Some(error) = &self.first {
+            tracing::warn!(
+                chain_id = deployment.chain_id,
+                payment_pool = %deployment.payment_pool,
+                pass,
+                lanes = self.lanes,
+                first_error = %error,
+                "the lane store refused to drop lanes; they stay until a later pass"
+            );
+        }
+    }
+}
+
 /// A seller lane on one pool: the pool's [`Deployment`] and the
 /// [`LaneKey`] within it. Pool ids repeat across deployments, so the handler
 /// keys its lane registry by this pair. Dereferences to the [`LaneKey`], so
@@ -275,8 +310,8 @@ struct LaneDeliveryState {
     last_voucher_at: AtomicU64,
     /// Unix seconds when this process registered the lane, or `0` for a lane
     /// it loaded from disk. In memory only.
-    /// [`ClientHandler::forget_voucherless_lanes`] drops a lane with no voucher
-    /// once it is old.
+    /// [`ClientHandler::forget_unpaid_lanes`] drops a lane that has paid
+    /// nothing once it is old.
     registered_at: u64,
 }
 
@@ -455,13 +490,7 @@ impl ClientHandler {
         let mut live: HashMap<B256, std::collections::HashSet<Address>> = HashMap::new();
         let since =
             unix_millis().saturating_sub(u64::try_from(window.as_millis()).unwrap_or(u64::MAX));
-        let handles: Vec<(LaneId, Arc<Mutex<LaneDeliveryState>>)> = self
-            .lanes
-            .iter()
-            .filter(|e| e.key().deployment == deployment)
-            .map(|e| (*e.key(), Arc::clone(e.value())))
-            .collect();
-        for (lane, state) in handles {
+        for (lane, state) in self.lane_handles(deployment) {
             let stamped = state.lock().await.last_voucher_at.load(Ordering::Relaxed);
             if stamped != 0 && stamped >= since {
                 live.entry(lane.key.pool_id)
@@ -542,14 +571,15 @@ enum ServeRejectReason {
     /// on a verified binding for a registered signer or a lane, so the
     /// requester is proven.
     CapabilityExpired,
-    /// A cache-HIT serve shed under node overload — egress saturation, or this
+    /// A serve in the hit tier (a cache hit, or an own-origin serve in a namespace
+    /// this node holds a seat in) shed under node overload — egress saturation, or this
     /// client's fair-share cap while the node is pressured. Distinct from
     /// [`Self::LoadShedMiss`] for the per-reason metric ONLY — both collapse to
     /// `NotFound` on the wire (see [`Self::wire_error`]) so a client cannot
     /// read node load, and both are reputation-benign (a client scores
     /// `NotFound` as no fault).
     LoadShedHit,
-    /// A cache-MISS serve shed under node overload — concurrency pressure,
+    /// A serve in the miss tier shed under node overload — concurrency pressure,
     /// per-client fairness, egress saturation, or, on an origin-only node, a
     /// spent presence-read budget. See [`Self::LoadShedHit`].
     LoadShedMiss,
@@ -1249,8 +1279,8 @@ impl ClientHandler {
                 );
             }
         }
-        // Seed the atomic lane counter once at hydrate; `register_lane` /
-        // `forget_lane` tune it from then on (#1789 item 3). The pool deposit
+        // Seed the atomic lane counter once at hydrate; `register_lane`,
+        // `forget_lane` and `forget_lane_if` tune it from then on (#1789 item 3). The pool deposit
         // behind these lanes is published separately, by the redeemer tick that
         // can actually see it (#2072).
         let open_lanes = map.len();
@@ -1622,6 +1652,7 @@ impl ClientHandler {
         signer: Address,
         pool_owner: Address,
         capability: &decdn_protocol::client::WireCapability,
+        priority: crate::pool_view::ReadPriority,
     ) -> Option<LaneState> {
         use crate::metrics::CapabilityIntakeDropReason;
         let route = self.pool_route(deployment)?;
@@ -1672,7 +1703,9 @@ impl ClientHandler {
         match recovered {
             CapabilityVerifyOutcome::Owner(owner) if owner == pool_owner => {}
             CapabilityVerifyOutcome::Owner(recovered)
-                if self.is_issuer(deployment, pool_id, recovered).await => {}
+                if self
+                    .is_issuer(deployment, &grant, recovered, priority)
+                    .await => {}
             CapabilityVerifyOutcome::Owner(recovered) => {
                 if let Some(suppressed) = self.wrong_owner_warn.admit() {
                     tracing::warn!(
@@ -1741,11 +1774,58 @@ impl ClientHandler {
     /// The deadline a revocation sets is for capabilities nodes took before
     /// it: a lane that already holds one still lands it with its next
     /// redemption.
-    async fn is_issuer(&self, deployment: Deployment, pool_id: B256, key: Address) -> bool {
+    ///
+    /// The requester picks the key that signs its capability, so the read keeps
+    /// the requester's `priority` only for the capability its lane already
+    /// holds. That is one key per lane. Any other capability reads as
+    /// [`ReadPriority::Other`](crate::pool_view::ReadPriority::Other), or one
+    /// paid lane could queue any number of keys ahead of everyone.
+    async fn is_issuer(
+        &self,
+        deployment: Deployment,
+        grant: &SignedCapability,
+        key: Address,
+        priority: crate::pool_view::ReadPriority,
+    ) -> bool {
         let Some(view) = self.pool_view(deployment) else {
             return false;
         };
-        view.issuer_valid_until(pool_id, key).await == Some(u64::MAX)
+        let pool_id = grant.capability.pool_id;
+        let priority = if self.lane_holds(deployment, grant).await {
+            priority
+        } else {
+            crate::pool_view::ReadPriority::Other
+        };
+        view.issuer_valid_until(pool_id, key, priority).await == Some(u64::MAX)
+    }
+
+    /// Whether the signer's lane on this node holds exactly `grant`: its cap,
+    /// expiry and signature.
+    async fn lane_holds(&self, deployment: Deployment, grant: &SignedCapability) -> bool {
+        let Capability {
+            signer,
+            spending_cap,
+            pool_id,
+            expiry,
+        } = grant.capability;
+        let key = LaneId {
+            deployment,
+            key: LaneKey {
+                pool_id,
+                signer,
+                provider: self.eth_signer.address(),
+            },
+        };
+        let Some(lane) = self.lanes.get(&key).map(|e| Arc::clone(e.value())) else {
+            return false;
+        };
+        let lane = lane.lock().await;
+        (lane.state.cap, lane.state.expiry, lane.state.owner_sig)
+            == (
+                U256::from(spending_cap),
+                expiry,
+                Some(grant.signature.as_bytes()),
+            )
     }
 
     /// Register the lane of a grant [`Self::verify_capability`] accepted, so the
@@ -1957,19 +2037,22 @@ impl ClientHandler {
             .map_err(|e| StoreError::Backend(format!("forget_lane join: {e}")))?
     }
 
-    /// Drop every lane of `deployment` that never carried a voucher and that
-    /// this process registered more than `older_than` ago, or loaded from
-    /// disk, from the live map and the lane store (#2770). Returns how many it
-    /// dropped.
+    /// Drop every lane of `deployment` that has paid nothing
+    /// ([`LaneState::owed`] is zero) and that this process registered at least
+    /// `older_than` ago, or loaded from disk, from the live map and the lane
+    /// store (#2770). Returns how many it dropped.
     ///
-    /// Capability intake registers a lane before its first voucher, and a pool
-    /// owner can sign a new signer for every request, so without this pass
-    /// such lanes grow without bound. A lane with no voucher holds no claim,
-    /// so dropping it loses nothing. A lane that a stream holds or locks is
+    /// Capability intake registers a lane before its first voucher, and that
+    /// voucher can open a chain at zero, so neither costs the payer anything. A
+    /// pool owner can sign a new signer for every request, so without this pass
+    /// such lanes grow without bound. A claim worth zero collects nothing, so
+    /// dropping the lane loses nothing. A lane that a stream holds or locks is
     /// kept: the map entry goes only while no other handle to it exists, so
     /// no stream can pay into a dropped lane. A later request that presents
-    /// its capability again registers the lane again.
-    pub async fn forget_voucherless_lanes(
+    /// its capability again registers the lane again. A stream names its chain in
+    /// a root voucher before its first reveal, so a payer whose chain is still
+    /// live continues it on the new lane.
+    pub async fn forget_unpaid_lanes(
         &self,
         deployment: Deployment,
         older_than: std::time::Duration,
@@ -1978,46 +2061,111 @@ impl ClientHandler {
             .coarse_clock
             .unix_seconds()
             .saturating_sub(older_than.as_secs());
-        let handles: Vec<(LaneId, Arc<Mutex<LaneDeliveryState>>)> = self
-            .lanes
+        let mut dropped = 0usize;
+        let mut refused = RefusedDrops::default();
+        for (lane, state) in self.lane_handles(deployment) {
+            let old_and_unpaid = |lane: &LaneDeliveryState| {
+                lane.state.owed().is_zero() && lane.registered_at <= cutoff
+            };
+            match self.forget_lane_if(lane, &state, old_and_unpaid).await {
+                Ok(true) => dropped = dropped.saturating_add(1),
+                Ok(false) => {}
+                Err(e) => refused.add(e),
+            }
+        }
+        refused.warn(deployment, "unpaid");
+        if dropped > 0 {
+            self.metrics
+                .lanes_dropped_unpaid_by(u64::try_from(dropped).unwrap_or(u64::MAX));
+            tracing::info!(
+                chain_id = deployment.chain_id,
+                payment_pool = %deployment.payment_pool,
+                dropped,
+                "dropped lanes that have paid nothing"
+            );
+        }
+        dropped
+    }
+
+    /// Drop `lane` from the live map and the lane store if its claim still stands
+    /// at `owed`, which gives that claim up. A lane that a stream holds or locks
+    /// is kept, as in [`Self::forget_unpaid_lanes`]. Returns whether it dropped
+    /// the lane.
+    ///
+    /// If a client replays the vouchers of the dropped lane, the node serves
+    /// their bytes again. A returning client registers the lane again, and its
+    /// next voucher, with the next preimage if its chain is live, restores its
+    /// whole claim. The node refuses that voucher if it has raised its rate since
+    /// the client paid (#3280).
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`StoreError`] of a store that refuses to drop the row. The
+    /// lane is kept.
+    pub async fn forget_dust_lane(&self, lane: LaneId, owed: U256) -> Result<bool, StoreError> {
+        let Some(state) = self.lanes.get(&lane).map(|entry| Arc::clone(entry.value())) else {
+            return Ok(false);
+        };
+        self.forget_lane_if(lane, &state, |lane| lane.state.owed() == owed)
+            .await
+    }
+
+    /// Every lane of `deployment` with a handle to its state.
+    fn lane_handles(&self, deployment: Deployment) -> Vec<(LaneId, Arc<Mutex<LaneDeliveryState>>)> {
+        self.lanes
             .iter()
             .filter(|e| e.key().deployment == deployment)
             .map(|e| (*e.key(), Arc::clone(e.value())))
-            .collect();
-        let mut dropped = 0usize;
-        for (lane, state) in handles {
-            let Ok(guard) = state.try_lock() else {
-                continue;
-            };
-            if guard.state.last_signature().is_some() || guard.registered_at > cutoff {
-                continue;
-            }
-            // The map and `handles` hold the only two handles.
-            if self
-                .lanes
-                .remove_if(&lane, |_, held| Arc::strong_count(held) == 2)
-                .is_none()
-            {
-                continue;
-            }
-            drop(guard);
-            self.tune_lane_gauge(-1);
-            match self.forget_lane(lane).await {
-                Ok(()) => dropped = dropped.saturating_add(1),
-                Err(e) => tracing::warn!(
-                    pool_id = %lane.key.pool_id,
-                    signer = %lane.key.signer,
-                    error = %e,
-                    "failed to drop a lane that carried no voucher"
-                ),
-            }
+            .collect()
+    }
+
+    /// Drop `lane` from the live map and the lane store if `condition` holds
+    /// under its lock and nothing but the map and the caller's `state` holds a
+    /// handle to it, so no stream can pay into a dropped lane. Returns whether
+    /// it dropped the lane.
+    ///
+    /// The store row goes while the map entry is locked, as
+    /// [`Self::register_lane`] records it. A client that returns during the drop
+    /// therefore registers after it, and keeps both its entry and its row.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`StoreError`] of a store that refuses to drop the row. The
+    /// lane is kept.
+    async fn forget_lane_if(
+        &self,
+        lane: LaneId,
+        state: &Arc<Mutex<LaneDeliveryState>>,
+        condition: impl FnOnce(&LaneDeliveryState) -> bool,
+    ) -> Result<bool, StoreError> {
+        // A pass can drop thousands of lanes, so it yields between them.
+        tokio::task::consume_budget().await;
+        let Some(route) = self.pool_route(lane.deployment) else {
+            return Ok(false);
+        };
+        let Ok(guard) = state.try_lock() else {
+            return Ok(false);
+        };
+        if !condition(&guard) {
+            return Ok(false);
         }
-        if dropped > 0 {
-            self.metrics
-                .lanes_dropped_voucherless_by(u64::try_from(dropped).unwrap_or(u64::MAX));
-            tracing::info!(dropped, "dropped lanes that carried no voucher");
+        let mut refused = None;
+        let removed = self.lanes.remove_if(&lane, |_, held| {
+            Arc::strong_count(held) == 2
+                && route
+                    .store
+                    .forget(lane.key)
+                    .map_err(|e| refused = Some(e))
+                    .is_ok()
+        });
+        if let Some(e) = refused {
+            return Err(e);
         }
-        dropped
+        if removed.is_none() {
+            return Ok(false);
+        }
+        self.tune_lane_gauge(-1);
+        Ok(true)
     }
 
     /// Minimum gap between insufficient-deposit `warn!` lines (#1520).
@@ -2182,12 +2330,10 @@ impl ClientHandler {
     /// Cut off an in-flight delivery whose hash or funder was taken down
     /// mid-stream, by resetting both directions.
     ///
-    /// A reset, not a `StreamError` frame: ADR 005's stream-error domain split
-    /// makes `VoucherRejected` the only code that travels mid-stream, and the
-    /// client's cue here is the absence of the `StreamEnd` sentinel — the same
-    /// convention every other mid-stream fault uses. The QUIC code is
-    /// [`APP_ERR_NO_ERROR`] because this is a compliance action, not a protocol
-    /// fault by either party, and ADR 005 § Application error codes reserves
+    /// A reset, not a `StreamError` frame: the client's cue is the absence of the
+    /// `StreamEnd` sentinel. The QUIC code is [`APP_ERR_NO_ERROR`] because this
+    /// is a compliance action, not a protocol fault by either party, and ADR 005
+    /// § Application error codes reserves
     /// `0x03` for peers that misbehaved; coding it as a fault would have the
     /// client penalise this node's reputation for discharging a takedown. A
     /// client that re-requests the hash gets the signed `Declined`
@@ -2207,10 +2353,9 @@ impl ClientHandler {
     /// rule).
     ///
     /// The same reset as [`Self::terminate_for_takedown`], for the same
-    /// reasons: no mid-stream `StreamError` fits, and [`APP_ERR_NO_ERROR`]
-    /// keeps the client from scoring the node as faulty for a lapse it did not
-    /// cause. A client that re-requests the hash gets the signed `Declined`
-    /// refusal from the open-time gate. The caller returns
+    /// reasons: [`APP_ERR_NO_ERROR`] keeps the client from scoring the node as
+    /// faulty for a lapse it did not cause. A client that re-requests the hash
+    /// gets the signed `Declined` refusal from the open-time gate. The caller returns
     /// `Stopped { Unattested }`, which the dispatch sink counts on
     /// `decdn_serve_stream_terminated_unattested_total`.
     pub(super) fn terminate_unattested(send: &mut SendStream, recv: &mut RecvStream, hash: Hash) {
@@ -2258,6 +2403,9 @@ enum VoucherStop {
     /// Rejected — the reject frame was written and the stream finishes cleanly;
     /// the loop returns `Ok(())`.
     Rejected,
+    /// No proof came, and the stream must end to make room for another: it has
+    /// stalled on a pressured node. Nothing was written.
+    Stalled,
 }
 
 /// Router-facing `ProtocolHandler` for `cdn/client/v1`.

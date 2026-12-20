@@ -3,11 +3,15 @@
 //! error codes).
 //!
 //! A node that refuses at the transport closes the connection (or resets the
-//! stream) with the code before it sends any application message, so nothing
-//! signed ever says "overloaded" or "clock skewed". The code (and, on a
-//! connection close, its reason label) is the only evidence the requester
-//! gets, and it arrives buried in a `ConnectionError`, a `ReadError`, or a
-//! `WriteError` nested inside whichever transport call failed first.
+//! stream) with the code, so nothing signed ever says "overloaded" or "clock
+//! skewed". A clock refusal comes before any application message. A shed can
+//! also come mid-stream: the node resets a stalled stream in a write, or closes
+//! a connection whose streams have all stalled (ADR 005 § Stalled streams).
+//!
+//! The code (and, on a connection close, its reason label) is the only evidence
+//! the requester gets, and it arrives buried in a `ConnectionError`, a
+//! `ReadError`, or a `WriteError` nested inside whichever transport call failed
+//! first.
 //! `rate_limit_shed` / `timestamp_rejected` dig that out, and
 //! [`UpstreamRateLimited`] / [`UpstreamTimestampRejected`] carry it as typed
 //! sentinels a consumer can `downcast_ref`, so a shed reads as a reachable
@@ -26,9 +30,9 @@ use iroh::endpoint::{ApplicationClose, ConnectionError, ReadError, VarInt, Write
 /// Proof the peer is reachable and answering — it chose to refuse work, it did
 /// not fail to receive it — so it is no evidence of degradation. A consumer
 /// treats it the way it treats a handler-level `StreamError::NotFound`:
-/// suppress the `(peer, hash)` pair briefly and record no reputation outcome.
-/// Backpressure is respected, never punished (ADR 005 says a peer receiving `0x10` MUST NOT treat it as a
-/// protocol error).
+/// suppress the `(peer, hash)` pair briefly, or wait and ask again, and record no
+/// reputation outcome. Backpressure is respected, never punished (ADR 005 says a
+/// peer receiving `0x10` MUST NOT treat it as a protocol error).
 ///
 /// Built only by `rate_limit_shed`; the fields are public so a consumer can
 /// log which layer shed and a test can assert on it.
@@ -80,7 +84,7 @@ pub struct UpstreamTimestampRejected {
 ///   the dispatch limiter sends, surfacing from `connect`,
 ///   `open_bi`, or as the `ConnectionLost` cause of a stream read/write.
 /// - `ReadError::Reset` / `WriteError::Stopped` with the rate-limit code — the
-///   per-connection stream-cap reset.
+///   shed of one stream: the stream cap, the request limiter, a stalled stream.
 /// - `std::io::Error` — what `read_frame` / `write_frame` see, since the QUIC
 ///   stream errors above are wrapped as the io error's *inner* error. That
 ///   inner error is reached through `get_ref()`, not `source()`: `io::Error`'s
@@ -132,10 +136,10 @@ fn app_code_refusal(err: &(dyn std::error::Error + 'static), code: u32) -> Optio
 /// reaches the requester in:
 ///
 /// - `ConnectionError::ApplicationClosed` with the code — the close the
-///   dispatch limiter sends, surfacing from `connect`, `open_bi`, or as the `ConnectionLost` cause of
-///   a stream read/write.
+///   dispatch limiter sends, surfacing from `connect`, `open_bi`, or as the
+///   `ConnectionLost` cause of a stream read/write.
 /// - `ReadError::Reset` / `WriteError::Stopped` with the code — the
-///   per-connection stream-cap reset and the stream skew gate's reset.
+///   shed of one stream and the stream skew gate's reset.
 /// - `std::io::Error` — what `read_frame` / `write_frame` see, since the QUIC
 ///   stream errors above are wrapped as the io error's *inner* error. That
 ///   inner error is reached through `get_ref()`, not `source()`: `io::Error`'s
@@ -175,6 +179,19 @@ fn closed_with_code(conn: &ConnectionError, code: u32) -> Option<RefusalLabel> {
             )))
         }
         _ => None,
+    }
+}
+
+/// [`transport_error`] for a call on a stream that is already open. Only a
+/// `0x10` shed is typed there: a node checks the clock at the open, so a later
+/// `0x04` is a node forging the code to dodge attribution.
+pub(crate) fn midstream_error<E>(stage: &'static str, err: E) -> anyhow::Error
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    match rate_limit_shed(&err) {
+        Some(shed) => anyhow::Error::new(shed).context(stage),
+        None => anyhow::anyhow!("{stage}: {err}"),
     }
 }
 

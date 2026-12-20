@@ -1,7 +1,8 @@
 //! `decdn node poke (ADDR... | --all)` — settle lapsed operators (ADR 042).
 //!
 //! A lapse is lazy: an operator whose deposit ran out stays in the network
-//! capacity sum, which quorum reads, until something settles it.
+//! capacity sum, which the quorum and the vote caps read, until something
+//! settles it.
 //! `poke(address[])` settles the operators it names. The command reads the
 //! named operators, or with `--all` every operator with a run, and sends
 //! `poke` for those whose run has lapsed but is not yet settled, in batches

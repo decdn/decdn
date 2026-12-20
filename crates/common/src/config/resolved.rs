@@ -683,9 +683,9 @@ pub struct ResolvedLoadShed {
     pub policy: LoadShedPolicyKind,
     /// Serving egress budget in Mbps. `0` disables the egress ceiling.
     pub egress_budget_mbps: u64,
-    /// Concurrency high-water mark: at or above it, the node starts shedding
-    /// misses. The resolver rejects a value below
-    /// [`Self::max_concurrent_serves_low`].
+    /// Concurrency high-water mark: at or above it, the node sheds
+    /// misses, or ends a stalled stream when another takes a slot. The resolver
+    /// rejects a value below [`Self::max_concurrent_serves_low`].
     pub max_concurrent_serves_high: u32,
     /// Concurrency low-water mark: at or below it, the node resumes admitting.
     /// The gap to the high mark is what stops the decision flapping.

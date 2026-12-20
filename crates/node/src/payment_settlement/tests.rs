@@ -285,6 +285,279 @@ fn mocked_getpool_view(
     (view, projection, asserter)
 }
 
+/// A client handler over `store` for the pool the redeemer tests settle, with
+/// the directory of its cache.
+async fn handler_over(
+    store: &Arc<dyn PoolStateStore>,
+    metrics: &Arc<Metrics>,
+) -> Result<(Arc<ClientHandler>, tempfile::TempDir)> {
+    let dir = tempfile::tempdir()?;
+    let domain = alloy::sol_types::eip712_domain! { name: "t", version: "1", };
+    let deps = crate::handlers::client::ClientHandlerDeps::new(
+        iroh::SecretKey::generate().public(),
+        Arc::clone(metrics),
+        Arc::new(crate::dispatch::ConnectionLimiter::new(
+            &decdn_common::config::ResolvedSecurity::default(),
+            Arc::clone(metrics),
+        )),
+        decdn_cache::CacheEngine::open(dir.path(), Vec::new(), 16).await?,
+        Arc::new(alloy::signers::local::PrivateKeySigner::random()),
+        domain.clone(),
+        domain,
+        crate::handlers::client::PoolRoute::new(test_deployment(), Arc::clone(store)),
+        1,
+        16,
+        U256::ZERO,
+        crate::load_shed::LoadShedController::from_config(
+            &decdn_common::config::ResolvedLoadShed {
+                policy: decdn_common::config::LoadShedPolicyKind::AlwaysAdmit,
+                ..Default::default()
+            },
+        ),
+    );
+    Ok((Arc::new(ClientHandler::new(deps)?), dir))
+}
+
+/// The first byte of each lane's signer in `store`, in order.
+fn stored_signers(store: &dyn PoolStateStore) -> Result<Vec<u8>> {
+    let mut signers: Vec<u8> = store
+        .load_all()?
+        .iter()
+        .filter_map(|lane| lane.signer.first().copied())
+        .collect();
+    signers.sort_unstable();
+    Ok(signers)
+}
+
+/// The dust lanes of a sweep are the idle lanes of this node that owe more than
+/// zero and less than the idle floor, with no recorded redemption.
+#[test]
+fn dust_lanes_are_idle_unredeemed_and_below_the_idle_floor() {
+    let floor = 100;
+    let active = owed_lane(5, 10);
+    let mut partly_redeemed = owed_lane(6, 10);
+    partly_redeemed.paid_cumulative = U256::from(3u64);
+    let mut of_another_node = owed_lane(7, 10);
+    of_another_node.provider = Address::repeat_byte(0x99);
+    let states = [
+        owed_lane(1, 0),
+        owed_lane(2, 1),
+        owed_lane(3, floor - 1),
+        owed_lane(4, floor),
+        active.clone(),
+        partly_redeemed,
+        of_another_node,
+    ];
+    let dust = dust_lanes(
+        &states,
+        &PaidWatermarks::default(),
+        Address::from([20u8; 20]),
+        U256::from(floor),
+        |key| *key != active.key(),
+    );
+    let found: Vec<Address> = dust.iter().map(|lane| lane.key.signer).collect();
+    assert_eq!(found, [2u8, 3].map(Address::repeat_byte));
+}
+
+/// The dust lane of `state` as a sweep loads it.
+fn swept(state: &LaneState) -> DustLane {
+    DustLane {
+        key: state.key(),
+        owed: state.owed(),
+        expiry: state.expiry,
+    }
+}
+
+/// Trim `dust` to `keep` lanes over an idle floor of 100, with pool 1 open and
+/// pool 2 drained.
+async fn trim_to(
+    keep: usize,
+    dust: Vec<DustLane>,
+    handler: &Arc<ClientHandler>,
+    store: &dyn PoolStateStore,
+    rejected: &RejectedClaims,
+    metrics: &Metrics,
+) {
+    let pools = open_pools();
+    pools.record_read(
+        PoolId::from([2u8; 32]),
+        PoolStatus {
+            owner: Address::from([1u8; 20]),
+            remaining: U256::ZERO,
+            lifecycle: Lifecycle::Open,
+        },
+    );
+    let cap = DustCap {
+        handler: Arc::downgrade(handler),
+        keep,
+    };
+    cap.trim(
+        test_deployment(),
+        dust,
+        U256::from(100u64),
+        store,
+        &PaidWatermarks::default(),
+        &pools,
+        rejected,
+        metrics,
+    )
+    .await;
+}
+
+/// #3277: the cap first drops the claims the node cannot collect, though they
+/// are the highest: one on an expired capability, one on a drained pool, and one
+/// the pool refused. It then drops the lowest claim. At the cap it drops
+/// nothing.
+#[tokio::test]
+async fn the_dust_cap_drops_uncollectable_claims_then_the_lowest() -> Result<()> {
+    let metrics = Arc::new(Metrics::new());
+    let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
+    let mut expired = owed_lane(4, 70);
+    expired.expiry = 1;
+    let mut drained = owed_lane(5, 80);
+    drained.pool_id = PoolId::from([2u8; 32]);
+    let refused = owed_lane(6, 90);
+    let lanes = [
+        owed_lane(1, 20),
+        owed_lane(2, 10),
+        owed_lane(3, 30),
+        expired,
+        drained,
+        refused.clone(),
+    ];
+    for lane in &lanes {
+        store.record(lane)?;
+    }
+    let (handler, _dir) = handler_over(&store, &metrics).await?;
+    let rejected = RejectedClaims::default();
+    rejected.hold(refused.key(), refused.owed());
+
+    let dust = || lanes.iter().map(swept).collect();
+    trim_to(6, dust(), &handler, store.as_ref(), &rejected, &metrics).await;
+    assert_eq!(stored_signers(store.as_ref())?, [1, 2, 3, 4, 5, 6]);
+
+    trim_to(3, dust(), &handler, store.as_ref(), &rejected, &metrics).await;
+    assert_eq!(stored_signers(store.as_ref())?, [1, 2, 3]);
+    assert!(
+        !rejected.holds(&refused.key(), refused.owed()),
+        "a dropped lane leaves no held claim behind"
+    );
+
+    trim_to(2, dust(), &handler, store.as_ref(), &rejected, &metrics).await;
+    assert_eq!(stored_signers(store.as_ref())?, [1, 3]);
+    ensure_metric_lines(
+        &metrics,
+        &["decdn_lanes_dropped_dust_total 4", "decdn_lanes_open 2"],
+    )
+}
+
+/// The cap does not count a lane the sweep redeemed, in part or in full. It
+/// keeps a lane whose claim grew since the sweep, and drops the next lowest in
+/// its place.
+#[tokio::test]
+async fn the_dust_cap_keeps_lanes_that_were_redeemed_or_paid_since_the_sweep() -> Result<()> {
+    let metrics = Arc::new(Metrics::new());
+    let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
+    let lanes = [
+        owed_lane(1, 10),
+        owed_lane(2, 20),
+        owed_lane(3, 30),
+        owed_lane(4, 40),
+    ];
+    for lane in &lanes {
+        store.record(lane)?;
+    }
+    let (handler, _dir) = handler_over(&store, &metrics).await?;
+    let [redeemed, grown, lower, higher] = lanes;
+    store.set_paid_cumulative(redeemed.key(), U256::from(3u64))?;
+    let mut grown = swept(&grown);
+    grown.owed = U256::from(15u64);
+    let dust = vec![swept(&redeemed), grown, swept(&lower), swept(&higher)];
+
+    let rejected = RejectedClaims::default();
+    trim_to(2, dust, &handler, store.as_ref(), &rejected, &metrics).await;
+    assert_eq!(stored_signers(store.as_ref())?, [1, 2, 4]);
+    Ok(())
+}
+
+/// A clean sweep trims the dust lanes it loaded to the cap. A lane that is still
+/// active is no dust, though it owes the least.
+#[tokio::test]
+async fn a_clean_sweep_trims_the_dust_lanes() -> Result<()> {
+    let metrics = Arc::new(Metrics::new());
+    let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
+    let active = owed_lane(1, 5);
+    for lane in [
+        &active,
+        &owed_lane(2, 10),
+        &owed_lane(3, 20),
+        &owed_lane(4, 30),
+    ] {
+        store.record(lane)?;
+    }
+    let (handler, _dir) = handler_over(&store, &metrics).await?;
+    let (contract, _asserter) = mocked_getwatermarks_pool(&[]);
+    let (tx, handle) = spawn_redeemer_capped(
+        contract,
+        Arc::clone(&store),
+        RedeemFloors::new(U256::from(1_000u64), U256::from(100u64)),
+        LaneActivity {
+            clock: LaneActivityClock::with_stamped_lanes(&[LaneId {
+                deployment: test_deployment(),
+                key: active.key(),
+            }]),
+            deployment: test_deployment(),
+            idle_secs: 3_600,
+        },
+        Duration::from_secs(1),
+        Arc::clone(&metrics),
+        DustCap {
+            handler: Arc::downgrade(&handler),
+            keep: 1,
+        },
+    );
+
+    await_metric_line(&metrics, "decdn_lanes_dropped_dust_total 2").await?;
+    drop(tx);
+    handle.await?;
+    assert_eq!(stored_signers(store.as_ref())?, [1, 4]);
+    Ok(())
+}
+
+/// A sweep that hits a chain fault drops no dust lane: a claim in a chunk that
+/// did not land may still redeem.
+#[tokio::test]
+async fn a_faulted_sweep_trims_no_dust_lane() -> Result<()> {
+    let metrics = Arc::new(Metrics::new());
+    let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
+    // Together the lanes clear the chunk floor, so each sweep reads the chain.
+    for lane in [owed_lane(1, 60), owed_lane(2, 70)] {
+        store.record(&lane)?;
+    }
+    let (handler, _dir) = handler_over(&store, &metrics).await?;
+    // Nothing queued: every read fails.
+    let (contract, _asserter) = mocked_getwatermarks_pool(&[]);
+    let (tx, handle) = spawn_redeemer_capped(
+        contract,
+        Arc::clone(&store),
+        RedeemFloors::new(U256::from(100u64), U256::from(100u64)),
+        no_activity(3_600),
+        Duration::from_secs(1),
+        Arc::clone(&metrics),
+        DustCap {
+            handler: Arc::downgrade(&handler),
+            keep: 0,
+        },
+    );
+
+    // The second failed read follows the end of the first sweep.
+    await_metric_line(&metrics, "decdn_redemption_reconcile_failures_total 2").await?;
+    drop(tx);
+    handle.await?;
+    assert_eq!(stored_signers(store.as_ref())?, [1, 2]);
+    ensure_metric_lines(&metrics, &["decdn_lanes_dropped_dust_total 0"])
+}
+
 /// Admit path (i): a pool the projection has not observed triggers ONE
 /// `getPool`; a solvent pool is folded into the projection and admitted. A
 /// second request is a projection hit and issues no further `getPool`.
@@ -298,7 +571,7 @@ async fn resolving_status_does_getpool_on_miss_and_admits_solvent_pool() -> Resu
     let pool_id = B256::repeat_byte(0x44);
 
     let status = view
-        .status(pool_id)
+        .status(pool_id, ReadPriority::Other)
         .await
         .ok_or_else(|| anyhow::anyhow!("a solvent unknown pool must admit via getPool"))?;
     assert_eq!(status.owner, owner);
@@ -318,7 +591,7 @@ async fn resolving_status_does_getpool_on_miss_and_admits_solvent_pool() -> Resu
     // The queue is empty, so any second eth_call would error and yield None;
     // a Some result therefore proves the projection served it.
     let again = view
-        .status(pool_id)
+        .status(pool_id, ReadPriority::Other)
         .await
         .ok_or_else(|| anyhow::anyhow!("a confirmed pool stays admitted from the projection"))?;
     assert_eq!(again.owner, owner);
@@ -340,7 +613,7 @@ async fn resolving_status_counts_onchain_redemptions() -> Result<()> {
     let pool_id = B256::repeat_byte(0x45);
 
     let status = view
-        .status(pool_id)
+        .status(pool_id, ReadPriority::Other)
         .await
         .ok_or_else(|| anyhow::anyhow!("a live pool resolves"))?;
     assert_eq!(status.remaining, U256::ZERO);
@@ -476,10 +749,10 @@ async fn admission_rereads_a_read_older_than_the_refresh_interval() -> Result<()
     let (view, _projection, asserter) =
         mocked_getpool_view(Some(pool(owner, PaymentPool::Status::Open, 0)));
     let pool_id = B256::repeat_byte(0x72);
-    view.status(pool_id)
+    view.status(pool_id, ReadPriority::Other)
         .await
         .ok_or_else(|| anyhow::anyhow!("first read admits"))?;
-    view.status(pool_id)
+    view.status(pool_id, ReadPriority::Other)
         .await
         .ok_or_else(|| anyhow::anyhow!("a fresh read answers"))?;
     tokio::time::advance(POOL_REFRESH_INTERVAL).await;
@@ -488,7 +761,7 @@ async fn admission_rereads_a_read_older_than_the_refresh_interval() -> Result<()
         ..pool(owner, PaymentPool::Status::Open, 0)
     }));
     let status = view
-        .status(pool_id)
+        .status(pool_id, ReadPriority::Other)
         .await
         .ok_or_else(|| anyhow::anyhow!("re-read admits"))?;
     assert_eq!(status.remaining, U256::ZERO, "the re-read sees the drain");
@@ -512,7 +785,10 @@ async fn resolving_status_refuses_absent_pool_and_caches_negative() -> Result<()
         let (view, projection, asserter) = mocked_getpool_view(Some(dead));
         let pool_id = B256::repeat_byte(0x55);
 
-        assert!(view.status(pool_id).await.is_none(), "{case}: refused");
+        assert!(
+            view.status(pool_id, ReadPriority::Other).await.is_none(),
+            "{case}: refused"
+        );
         assert!(
             projection.snapshot(pool_id).is_none(),
             "{case}: never folded into the projection"
@@ -533,7 +809,7 @@ async fn resolving_status_refuses_absent_pool_and_caches_negative() -> Result<()
             .insert(pool_id, (NegativeReason::Verdict, between_windows()));
         asserter.push_success(&pools_answer(pool(owner, PaymentPool::Status::Open, 0)));
         assert!(
-            view.status(pool_id).await.is_none(),
+            view.status(pool_id, ReadPriority::Other).await.is_none(),
             "{case}: still refused"
         );
         assert_eq!(asserter.read_q().len(), 1, "{case}: no second getPool");
@@ -553,7 +829,7 @@ async fn resolving_status_refuses_on_getpool_error_and_caches_negative() -> Resu
     let pool_id = B256::repeat_byte(0x66);
 
     assert!(
-        view.status(pool_id).await.is_none(),
+        view.status(pool_id, ReadPriority::Other).await.is_none(),
         "a getPool fault refuses the pool"
     );
     assert!(projection.snapshot(pool_id).is_none());
@@ -580,14 +856,20 @@ async fn resolving_status_admits_a_faulted_pool_after_the_rpc_recovers() -> Resu
     let (view, projection, asserter) = mocked_getpool_view(None);
     let pool_id = B256::repeat_byte(0x67);
     let owner = Address::from([9u8; 20]);
-    assert!(view.status(pool_id).await.is_none(), "the fault refuses");
+    assert!(
+        view.status(pool_id, ReadPriority::Other).await.is_none(),
+        "the fault refuses"
+    );
 
     view.negative
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(pool_id, (NegativeReason::Fault, between_windows()));
     asserter.push_success(&pools_answer(pool(owner, PaymentPool::Status::Open, 0)));
-    assert!(view.status(pool_id).await.is_some(), "the re-read admits");
+    assert!(
+        view.status(pool_id, ReadPriority::Other).await.is_some(),
+        "the re-read admits"
+    );
     assert_eq!(
         projection.snapshot(pool_id).map(|s| s.owner),
         Some(owner),
@@ -683,7 +965,11 @@ async fn registered_signer_reports_terms_and_spent() -> Result<()> {
 
     let (view, _asserter) = mocked_getauth_view(&[authz(1_000, 300)]);
     let auth = view
-        .signer_authorization(B256::repeat_byte(0x11), Address::from([2u8; 20]))
+        .signer_authorization(
+            B256::repeat_byte(0x11),
+            Address::from([2u8; 20]),
+            ReadPriority::Other,
+        )
         .await
         .ok_or_else(|| anyhow::anyhow!("a registered signer reports its authorization"))?;
     assert_eq!(auth, registered(1_000, 300));
@@ -703,7 +989,11 @@ async fn exhausted_signer_covers_no_floor() -> Result<()> {
 
     let (view, _asserter) = mocked_getauth_view(&[authz(1_000, 1_000)]);
     let auth = view
-        .signer_authorization(B256::repeat_byte(0x22), Address::from([3u8; 20]))
+        .signer_authorization(
+            B256::repeat_byte(0x22),
+            Address::from([3u8; 20]),
+            ReadPriority::Other,
+        )
         .await
         .ok_or_else(|| anyhow::anyhow!("an exhausted signer still reports a value"))?;
     assert_eq!(auth, registered(1_000, 1_000));
@@ -737,7 +1027,7 @@ async fn unregistered_signer_is_unconstrained_and_cached() -> Result<()> {
     let signer = Address::from([4u8; 20]);
 
     let first = view
-        .signer_authorization(pool_id, signer)
+        .signer_authorization(pool_id, signer, ReadPriority::Other)
         .await
         .ok_or_else(|| anyhow::anyhow!("an unregistered signer is unconstrained"))?;
     assert_eq!(first, SignerAuthorization::Unregistered);
@@ -749,7 +1039,7 @@ async fn unregistered_signer_is_unconstrained_and_cached() -> Result<()> {
     );
 
     let second = view
-        .signer_authorization(pool_id, signer)
+        .signer_authorization(pool_id, signer, ReadPriority::Other)
         .await
         .ok_or_else(|| anyhow::anyhow!("a fresh cache entry serves the second call"))?;
     assert_eq!(
@@ -780,7 +1070,11 @@ async fn registered_zero_cap_signer_is_refused_not_unconstrained() -> Result<()>
     };
     let (view, _asserter) = mocked_getauth_view(&[auth]);
     let auth = view
-        .signer_authorization(B256::repeat_byte(0x44), Address::from([5u8; 20]))
+        .signer_authorization(
+            B256::repeat_byte(0x44),
+            Address::from([5u8; 20]),
+            ReadPriority::Other,
+        )
         .await
         .ok_or_else(|| anyhow::anyhow!("a registered zero-cap signer reports a value"))?;
     assert_eq!(
@@ -801,9 +1095,13 @@ async fn getauthorization_fault_refuses_signer() -> Result<()> {
     // No response queued: the mocked eth_call errors.
     let (view, _asserter) = mocked_getauth_view(&[]);
     assert!(
-        view.signer_authorization(B256::repeat_byte(0x44), Address::from([5u8; 20]))
-            .await
-            .is_none(),
+        view.signer_authorization(
+            B256::repeat_byte(0x44),
+            Address::from([5u8; 20]),
+            ReadPriority::Other
+        )
+        .await
+        .is_none(),
         "a fault with no cached read refuses the signer"
     );
     Ok(())
@@ -820,17 +1118,20 @@ async fn a_registered_read_ages_out_after_the_refresh_interval() -> Result<()> {
     let (view, _asserter) =
         mocked_getauth_view(&[authz(1_000_000, 200_000), authz(1_000_000, 900_000)]);
     assert_eq!(
-        view.signer_authorization(pool_id, signer).await,
+        view.signer_authorization(pool_id, signer, ReadPriority::Other)
+            .await,
         Some(registered(1_000_000, 200_000))
     );
     assert_eq!(
-        view.signer_authorization(pool_id, signer).await,
+        view.signer_authorization(pool_id, signer, ReadPriority::Other)
+            .await,
         Some(registered(1_000_000, 200_000)),
         "a fresh read answers with no chain read"
     );
     age_auth_read(&view, pool_id, signer)?;
     assert_eq!(
-        view.signer_authorization(pool_id, signer).await,
+        view.signer_authorization(pool_id, signer, ReadPriority::Other)
+            .await,
         Some(registered(1_000_000, 900_000)),
         "an old read is read again"
     );
@@ -963,7 +1264,7 @@ async fn admit_getpool_hang_refuses_within_the_bound() -> Result<()> {
     let pool_id = B256::repeat_byte(0x51);
     let started = tokio::time::Instant::now();
     assert!(
-        bounded("admit getPool", view.status(pool_id))
+        bounded("admit getPool", view.status(pool_id, ReadPriority::Other))
             .await
             .is_none()
     );
@@ -984,7 +1285,7 @@ async fn admit_getpool_hang_refuses_within_the_bound() -> Result<()> {
         "the timed-out pool is negative-cached as a fault"
     );
     assert!(
-        bounded("admit getPool", view.status(pool_id))
+        bounded("admit getPool", view.status(pool_id, ReadPriority::Other))
             .await
             .is_none(),
         "the negative cache refuses the next request"
@@ -994,7 +1295,7 @@ async fn admit_getpool_hang_refuses_within_the_bound() -> Result<()> {
         DEFAULT_RPC_CALL_TIMEOUT,
         "the next request does not wait on the chain again"
     );
-    let warns = log.lines("admit pool read failed")?;
+    let warns = log.lines("admit reads failed")?;
     assert_eq!(warns.len(), 1, "only the first request reads: {warns:?}");
     let line = warns.first().map_or("", String::as_str);
     assert!(line.contains("WARN"), "{line}");
@@ -1003,7 +1304,7 @@ async fn admit_getpool_hang_refuses_within_the_bound() -> Result<()> {
         "the WARN keeps the failure class: {line}"
     );
     assert!(
-        line.contains("suppressed_for=5s"),
+        line.contains("pools=1 signers=0 issuers=0 pools_suppressed_for=5s"),
         "the WARN names the fault window: {line}"
     );
     Ok(())
@@ -1022,7 +1323,7 @@ async fn admit_getpool_coalesces_concurrent_reads() {
     let started = tokio::time::Instant::now();
     let answers = bounded(
         "admit getPool",
-        futures_util::future::join_all((0..8).map(|_| view.status(pool_id))),
+        futures_util::future::join_all((0..8).map(|_| view.status(pool_id, ReadPriority::Other))),
     )
     .await;
     assert!(
@@ -1046,6 +1347,11 @@ fn nth_pool(i: usize) -> B256 {
     B256::from(U256::from(i).to_be_bytes::<32>())
 }
 
+/// The address of flood request `i`.
+fn nth_address(i: usize) -> Address {
+    Address::from_word(nth_pool(i))
+}
+
 /// #2770: a flood of distinct unseen pool ids costs one call for every
 /// `WATERMARK_READ_BATCH_MAX` ids, not one call per id.
 #[tokio::test(start_paused = true)]
@@ -1055,7 +1361,7 @@ async fn a_flood_of_unseen_pools_shares_one_batch() {
 
     let (view, calls) = counting_hanging_view();
     let flood = futures_util::future::join_all(
-        (0..WATERMARK_READ_BATCH_MAX).map(|i| view.status(nth_pool(i))),
+        (0..WATERMARK_READ_BATCH_MAX).map(|i| view.status(nth_pool(i), ReadPriority::Other)),
     );
     tokio::pin!(flood);
     tokio::select! {
@@ -1065,35 +1371,343 @@ async fn a_flood_of_unseen_pools_shares_one_batch() {
     assert_eq!(calls.load(Ordering::Relaxed), 1, "one batch call");
 }
 
-/// The misses that arrive while a batch runs gather into the next batch,
+/// #3214: with several rounds of random pools, signers and issuers queued ahead
+/// of them, a paying client's pool, signer and issuer reads all go out in the
+/// next round. That round sends at most `ADMIT_ROUND_CALLS` calls of a kind, all
+/// at once.
+#[tokio::test(start_paused = true)]
+async fn a_paying_client_reads_in_the_next_round_of_a_flood() -> Result<()> {
+    use crate::pool_view::PoolView;
+
+    const CALL: Duration = Duration::from_secs(1);
+    let (provider, log) = crate::chain_events::test_support::slow_failing_provider(&[CALL]);
+    let view = ResolvingPoolView::new(
+        PaymentPool::new(Address::ZERO, provider),
+        PoolProjection::new(),
+        Arc::new(Metrics::new()),
+    );
+    let paying_pool = B256::repeat_byte(0xAB);
+    let signer = Address::repeat_byte(0xCD);
+    let issuer = Address::repeat_byte(0xEF);
+    let started = tokio::time::Instant::now();
+    let first = view.status(nth_pool(0), ReadPriority::Other);
+    let flood = async {
+        // The first read's round is in flight before the flood arrives.
+        tokio::time::sleep(CALL / 2).await;
+        let keys = 1..=3 * ADMIT_ROUND_KEYS;
+        tokio::join!(
+            join_all(
+                keys.clone()
+                    .map(|i| view.status(nth_pool(i), ReadPriority::Other))
+            ),
+            join_all(keys.clone().map(|i| view.signer_authorization(
+                nth_pool(0),
+                nth_address(i),
+                ReadPriority::Other
+            ))),
+            join_all(keys.map(|i| view.issuer_valid_until(
+                nth_pool(0),
+                nth_address(i),
+                ReadPriority::Other
+            ))),
+        )
+    };
+    let paying = async {
+        // The paying client asks last, behind the whole flood.
+        tokio::time::sleep(CALL * 3 / 4).await;
+        tokio::join!(
+            view.status(paying_pool, ReadPriority::Paying),
+            view.signer_authorization(paying_pool, signer, ReadPriority::Paying),
+            view.issuer_valid_until(paying_pool, issuer, ReadPriority::Paying),
+        )
+    };
+    crate::chain_events::test_support::bounded("admit rounds", async {
+        tokio::join!(first, flood, paying)
+    })
+    .await;
+
+    let log = log
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let hex = |bytes: &[u8]| alloy::primitives::hex::encode(bytes);
+    let (pool_hex, signer_hex, issuer_hex) =
+        (hex(&paying_pool[..]), hex(&signer[..]), hex(&issuer[..]));
+    let round_at = |n: u32| -> Vec<&String> {
+        log.iter()
+            .filter(|(at, _)| at.duration_since(started) == CALL * n)
+            .map(|(_, text)| text)
+            .collect()
+    };
+    let second = round_at(1);
+    let with = |needle: &str| second.iter().filter(|t| t.contains(needle)).count();
+    assert_eq!(
+        with(&pool_hex),
+        3,
+        "the paying pool, signer and issuer reads are in the second round"
+    );
+    assert_eq!(with(&signer_hex), 1);
+    assert_eq!(with(&issuer_hex), 1);
+    let full_round = 3 * ADMIT_ROUND_CALLS;
+    assert_eq!(
+        second.len(),
+        full_round,
+        "a full round of each kind, at once"
+    );
+    // The paying client displaced one flood key of each kind from the second
+    // round, so two full rounds and a round of one key per kind follow it.
+    assert_eq!(
+        (round_at(2).len(), round_at(3).len(), round_at(4).len()),
+        (full_round, full_round, 3)
+    );
+    Ok(())
+}
+
+/// A queued admit read of `key`, and the receivers its waiter would hold.
+fn queued_read(
+    key: B256,
+    priority: ReadPriority,
+) -> (
+    AdmitRequest<B256, u64>,
+    oneshot::Receiver<()>,
+    oneshot::Receiver<u64>,
+) {
+    let (started, taken) = oneshot::channel();
+    let (answer, read) = oneshot::channel();
+    let request = AdmitRequest {
+        key,
+        priority,
+        started,
+        answer,
+    };
+    (request, taken, read)
+}
+
+/// A round skips the requests whose waiter has gone, so they use none of its
+/// keys, and reads one key once for waiters of both priorities.
+#[test]
+fn a_round_skips_gone_waiters_and_reads_each_key_once() {
+    let mut queue = AdmitQueue::new();
+    for i in 0..ADMIT_ROUND_KEYS {
+        // The waiter's receivers drop here.
+        queue.push(queued_read(nth_pool(i), ReadPriority::Other).0);
+    }
+    let shared = B256::repeat_byte(0xAA);
+    let (other, _other_taken, mut other_read) = queued_read(shared, ReadPriority::Other);
+    let (paying, _paying_taken, mut paying_read) = queued_read(shared, ReadPriority::Paying);
+    queue.push(other);
+    queue.push(paying);
+
+    let mut round = queue.take_round();
+    assert!(queue.is_empty());
+    assert_eq!(round.len(), 1, "one call");
+    let chunk = round.pop().unwrap_or_default();
+    assert_eq!(chunk.len(), 1, "one live key");
+    assert!(settle_chunk("read", chunk, Ok(vec![7])).is_ok());
+    assert_eq!(other_read.try_recv(), Ok(7));
+    assert_eq!(paying_read.try_recv(), Ok(7));
+}
+
+/// A round that is full leaves the rest of its queue in order and untaken, so
+/// the next round starts with the oldest request.
+#[test]
+fn a_full_round_leaves_the_rest_in_order() {
+    let mut queue = AdmitQueue::new();
+    let mut waiters = Vec::new();
+    let mut push = |queue: &mut AdmitQueue<B256, u64>, i: usize| {
+        let (request, taken, read) = queued_read(nth_pool(i), ReadPriority::Other);
+        queue.push(request);
+        waiters.push((taken, read));
+    };
+    for i in 0..ADMIT_ROUND_KEYS + 3 {
+        push(&mut queue, i);
+    }
+    let keys = |round: Vec<AdmitChunk<B256, u64>>| -> Vec<B256> {
+        round.into_iter().flatten().map(|(key, _)| key).collect()
+    };
+
+    let first = queue.take_round();
+    assert_eq!(first.len(), ADMIT_ROUND_CALLS);
+    assert_eq!(
+        keys(first),
+        (0..ADMIT_ROUND_KEYS).map(nth_pool).collect::<Vec<_>>()
+    );
+    push(&mut queue, ADMIT_ROUND_KEYS + 3);
+    let taken = waiters
+        .iter_mut()
+        .filter_map(|(taken, _)| taken.try_recv().ok())
+        .count();
+    assert_eq!(taken, ADMIT_ROUND_KEYS, "the rest still wait for a round");
+    assert_eq!(
+        keys(queue.take_round()),
+        (ADMIT_ROUND_KEYS..ADMIT_ROUND_KEYS + 4)
+            .map(nth_pool)
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A view over mocked answers, popped in call order.
+fn mocked_admit_view(
+    asserter: alloy::providers::mock::Asserter,
+) -> ResolvingPoolView<impl Provider + Clone + 'static> {
+    ResolvingPoolView::new(
+        PaymentPool::new(
+            Address::ZERO,
+            alloy::providers::ProviderBuilder::new().connect_mocked_client(asserter),
+        ),
+        PoolProjection::new(),
+        Arc::new(Metrics::new()),
+    )
+}
+
+/// The `getPoolsByIds` answer for the pools `ids`, each owned by its own
+/// [`nth_address`].
+fn owned_pools_answer(ids: std::ops::Range<usize>) -> Bytes {
+    use alloy::sol_types::SolCall;
+
+    let pools: Vec<_> = ids
+        .map(|i| pool(nth_address(i), PaymentPool::Status::Open, 0))
+        .collect();
+    Bytes::from(PaymentPool::getPoolsByIdsCall::abi_encode_returns(&pools))
+}
+
+/// A fault on one call of a round refuses only that call's pools. Each pool of
+/// the other call takes its own answer.
+#[tokio::test]
+async fn a_fault_refuses_only_its_own_call() {
+    use crate::pool_view::PoolView;
+
+    const CALL: usize = WATERMARK_READ_BATCH_MAX;
+    let asserter = alloy::providers::mock::Asserter::new();
+    asserter.push_failure(alloy_json_rpc::ErrorPayload::internal_error());
+    asserter.push_success(&owned_pools_answer(CALL + 1..2 * CALL + 1));
+    let view = mocked_admit_view(asserter);
+    // Every request is queued before the worker first runs, so both calls are
+    // in one round, in queue order.
+    let owners: Vec<Option<Address>> =
+        join_all((1..=2 * CALL).map(|i| view.status(nth_pool(i), ReadPriority::Other)))
+            .await
+            .into_iter()
+            .map(|status| status.map(|status| status.owner))
+            .collect();
+    let expected: Vec<Option<Address>> = (1..=2 * CALL)
+        .map(|i| (i > CALL).then(|| nth_address(i)))
+        .collect();
+    assert_eq!(owners, expected);
+}
+
+/// An answer with more or fewer records than the call has keys refuses every
+/// pool of the call, and the WARN names the mismatch: such an answer may be
+/// offset, so no record can be matched to a pool.
+#[tokio::test(start_paused = true)]
+async fn an_answer_of_the_wrong_length_is_a_fault() -> Result<()> {
+    use crate::pool_view::PoolView;
+
+    for answered in [2, 4] {
+        let log = CapturedLog::default();
+        let _subscriber = log.install();
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_success(&owned_pools_answer(1..1 + answered));
+        let view = mocked_admit_view(asserter);
+        let statuses =
+            join_all((1..=3).map(|i| view.status(nth_pool(i), ReadPriority::Other))).await;
+        assert!(statuses.iter().all(Option::is_none), "{answered} answers");
+        let warns = log.lines("admit reads failed")?;
+        let line = warns.first().map_or("", String::as_str);
+        assert!(
+            line.contains(&format!(
+                "admit getPoolsByIds returned {answered} answers for 3 keys"
+            )),
+            "{line}"
+        );
+        assert!(
+            line.contains("failed_calls=1 calls=1 pools=3 signers=0 issuers=0"),
+            "{line}"
+        );
+    }
+    Ok(())
+}
+
+/// Each call of a round answers its waiters as it lands: one slow call holds
+/// only its own. The round logs one line for all its faults.
+#[tokio::test(start_paused = true)]
+async fn a_slow_call_holds_only_its_own_waiters() -> Result<()> {
+    use crate::pool_view::PoolView;
+
+    const SLOW: Duration = Duration::from_secs(8);
+    const FAST: Duration = Duration::from_secs(1);
+    const CALL: usize = WATERMARK_READ_BATCH_MAX;
+    let log = CapturedLog::default();
+    let _subscriber = log.install();
+    let (provider, _requests) =
+        crate::chain_events::test_support::slow_failing_provider(&[SLOW, FAST]);
+    let view = ResolvingPoolView::new(
+        PaymentPool::new(Address::ZERO, provider),
+        PoolProjection::new(),
+        Arc::new(Metrics::new()),
+    );
+    let started = tokio::time::Instant::now();
+    let (pools, signer) = tokio::join!(
+        join_all((0..2 * CALL).map(|i| {
+            let view = &view;
+            async move {
+                view.status(nth_pool(i), ReadPriority::Other).await;
+                started.elapsed()
+            }
+        })),
+        async {
+            view.signer_authorization(nth_pool(0), nth_address(1), ReadPriority::Other)
+                .await;
+            started.elapsed()
+        }
+    );
+    let expected: Vec<Duration> = (0..2 * CALL)
+        .map(|i| if i < CALL { SLOW } else { FAST })
+        .collect();
+    assert_eq!(pools, expected);
+    assert_eq!(signer, FAST);
+    let warns = log.lines("admit reads failed")?;
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    let line = warns.first().map_or("", String::as_str);
+    assert!(
+        line.contains("failed_calls=3 calls=3 pools=1024 signers=1 issuers=0"),
+        "{line}"
+    );
+    Ok(())
+}
+
+/// The misses that arrive while a round runs gather into the next round,
 /// which starts when the first one ends.
 #[tokio::test(start_paused = true)]
-async fn misses_that_arrive_during_a_batch_gather_into_the_next() {
+async fn misses_that_arrive_during_a_round_gather_into_the_next() {
     use crate::chain_events::DEFAULT_RPC_CALL_TIMEOUT;
     use crate::chain_events::test_support::bounded;
     use crate::pool_view::PoolView;
     use std::sync::atomic::Ordering;
 
     let (view, calls) = counting_hanging_view();
-    let first = view.status(nth_pool(0));
+    let first = view.status(nth_pool(0), ReadPriority::Other);
     let later = async {
-        // One second before the first batch's read times out: inside the slot
+        // One second before the first round's read times out: inside the slot
         // wait of its end.
         tokio::time::sleep(DEFAULT_RPC_CALL_TIMEOUT.saturating_sub(Duration::from_secs(1))).await;
-        assert_eq!(calls.load(Ordering::Relaxed), 1, "the first batch runs");
-        futures_util::future::join_all((1..4).map(|i| view.status(nth_pool(i)))).await
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "the first round runs");
+        futures_util::future::join_all(
+            (1..4).map(|i| view.status(nth_pool(i), ReadPriority::Other)),
+        )
+        .await
     };
-    let (first, later) = bounded("admit batches", async { tokio::join!(first, later) }).await;
+    let (first, later) = bounded("admit rounds", async { tokio::join!(first, later) }).await;
     assert!(first.is_none());
     assert!(later.iter().all(Option::is_none));
     assert_eq!(
         calls.load(Ordering::Relaxed),
         2,
-        "three later misses share the second batch"
+        "three later misses share the second round"
     );
 }
 
-/// A request that no batch takes within `ADMIT_CHAIN_READ_SLOT_WAIT` is refused
+/// A request that no round takes within `ADMIT_CHAIN_READ_SLOT_WAIT` is refused
 /// without a read. The refusal says the node is busy, not that the pool
 /// faulted, so it is not negative-cached and the pool's next request reads
 /// again.
@@ -1103,21 +1717,21 @@ async fn a_read_that_finds_no_slot_is_refused_uncached() {
     use std::sync::atomic::Ordering;
 
     let (view, calls) = counting_hanging_view();
-    let holder = view.status(nth_pool(0));
+    let holder = view.status(nth_pool(0), ReadPriority::Other);
     tokio::pin!(holder);
     let late = B256::repeat_byte(0xEE);
     let started = tokio::time::Instant::now();
-    // `biased`: the holder's batch starts before the late request asks.
+    // `biased`: the holder's round starts before the late request asks.
     let answer = tokio::select! {
         biased;
         _ = &mut holder => panic!("a hung read cannot answer before the slot wait ends"),
         answer = async {
             tokio::task::yield_now().await;
-            view.status(late).await
+            view.status(late, ReadPriority::Other).await
         } => answer,
     };
 
-    assert!(answer.is_none(), "a request no batch takes is refused");
+    assert!(answer.is_none(), "a request no round takes is refused");
     assert_eq!(started.elapsed(), ADMIT_CHAIN_READ_SLOT_WAIT);
     assert_eq!(
         calls.load(Ordering::Relaxed),
@@ -1134,8 +1748,8 @@ async fn a_read_that_finds_no_slot_is_refused_uncached() {
     );
 }
 
-/// #2706: signer reads share the admit batches with pool reads. While a
-/// batch runs, a signer confirm that no batch takes waits `ADMIT_CHAIN_READ_SLOT_WAIT`,
+/// #2706: signer reads share the admit rounds with pool reads. While a
+/// round runs, a signer confirm that no round takes waits `ADMIT_CHAIN_READ_SLOT_WAIT`,
 /// sends no read, caches nothing for the signer, and counts on the slot-timeout
 /// counter.
 #[tokio::test(start_paused = true)]
@@ -1144,24 +1758,24 @@ async fn a_signer_confirm_that_finds_no_slot_is_refused_uncached() {
     use std::sync::atomic::Ordering;
 
     let (view, calls) = counting_hanging_view();
-    let holder = view.status(nth_pool(0));
+    let holder = view.status(nth_pool(0), ReadPriority::Other);
     tokio::pin!(holder);
     let pool_id = B256::repeat_byte(0xEF);
     let signer = Address::from([0xEF; 20]);
     let started = tokio::time::Instant::now();
-    // `biased`: the holder's batch starts before the signer confirm asks.
+    // `biased`: the holder's round starts before the signer confirm asks.
     let answer = tokio::select! {
         biased;
         _ = &mut holder => panic!("a hung read cannot answer before the slot wait ends"),
         answer = async {
             tokio::task::yield_now().await;
-            view.signer_authorization(pool_id, signer).await
+            view.signer_authorization(pool_id, signer, ReadPriority::Other).await
         } => answer,
     };
 
     assert!(
         answer.is_none(),
-        "a signer confirm no batch takes is refused"
+        "a signer confirm no round takes is refused"
     );
     assert_eq!(started.elapsed(), ADMIT_CHAIN_READ_SLOT_WAIT);
     assert_eq!(
@@ -1208,7 +1822,7 @@ async fn admit_getpool_waiters_take_the_answer_when_the_cache_is_full() {
     let started = tokio::time::Instant::now();
     let answers = bounded(
         "admit getPool",
-        futures_util::future::join_all((0..8).map(|_| view.status(pool_id))),
+        futures_util::future::join_all((0..8).map(|_| view.status(pool_id, ReadPriority::Other))),
     )
     .await;
     assert!(
@@ -1249,8 +1863,8 @@ async fn a_cancelled_request_leaves_its_batch_running() {
     let started = tokio::time::Instant::now();
     let (reader, waiter) = bounded("admit getPool", async {
         tokio::join!(
-            tokio::time::timeout(cancel_after, view.status(pool_id)),
-            view.status(pool_id)
+            tokio::time::timeout(cancel_after, view.status(pool_id, ReadPriority::Other)),
+            view.status(pool_id, ReadPriority::Other)
         )
     })
     .await;
@@ -1286,7 +1900,7 @@ async fn admit_getpool_rereads_a_faulted_pool_after_the_fault_window() {
     backdate(NegativeReason::Fault);
     let started = tokio::time::Instant::now();
     assert!(
-        bounded("admit getPool", view.status(pool_id))
+        bounded("admit getPool", view.status(pool_id, ReadPriority::Other))
             .await
             .is_none()
     );
@@ -1299,7 +1913,7 @@ async fn admit_getpool_rereads_a_faulted_pool_after_the_fault_window() {
     backdate(NegativeReason::Verdict);
     let started = tokio::time::Instant::now();
     assert!(
-        bounded("admit getPool", view.status(pool_id))
+        bounded("admit getPool", view.status(pool_id, ReadPriority::Other))
             .await
             .is_none()
     );
@@ -1335,7 +1949,7 @@ async fn a_registered_read_answers_without_reaching_a_hung_rpc() -> Result<()> {
     assert_eq!(
         bounded(
             "admit getAuthorization",
-            view.signer_authorization(pool_id, signer)
+            view.signer_authorization(pool_id, signer, ReadPriority::Other)
         )
         .await,
         Some(registered(1_000_000, 200_000)),
@@ -1360,7 +1974,9 @@ async fn admit_getauthorization_coalesces_concurrent_reads() {
     let started = tokio::time::Instant::now();
     let answers = bounded(
         "admit getAuthorization",
-        futures_util::future::join_all((0..8).map(|_| view.signer_authorization(pool_id, signer))),
+        futures_util::future::join_all(
+            (0..8).map(|_| view.signer_authorization(pool_id, signer, ReadPriority::Other)),
+        ),
     )
     .await;
     assert!(
@@ -1395,7 +2011,7 @@ async fn admit_getauthorization_hang_with_no_cached_read_refuses() -> Result<()>
     assert_eq!(
         bounded(
             "admit getAuthorization",
-            view.signer_authorization(pool_id, signer)
+            view.signer_authorization(pool_id, signer, ReadPriority::Other)
         )
         .await,
         None
@@ -1409,7 +2025,7 @@ async fn admit_getauthorization_hang_with_no_cached_read_refuses() -> Result<()>
             .is_empty(),
         "a timed-out read leaves the signer cache empty"
     );
-    let warns = log.lines("refusing these signers")?;
+    let warns = log.lines("admit reads failed")?;
     let line = warns.first().map_or("", String::as_str);
     assert!(line.contains("WARN"), "{line}");
     assert!(
@@ -1431,7 +2047,8 @@ async fn the_midstream_read_answers_from_the_held_read() -> Result<()> {
     let (view, _asserter) = mocked_getauth_view(&[authz(1_000, 900)]);
     assert_eq!(view.signer_spent_cached(pool_id, signer).await, Some(0));
     assert_eq!(
-        view.signer_authorization(pool_id, signer).await,
+        view.signer_authorization(pool_id, signer, ReadPriority::Other)
+            .await,
         Some(registered(1_000, 900))
     );
     age_auth_read(&view, pool_id, signer)?;
@@ -1453,12 +2070,14 @@ async fn an_expired_unregistered_read_does_not_answer_a_fault() -> Result<()> {
     let signer = Address::from([7u8; 20]);
     let (view, _asserter) = mocked_getauth_view(&[authz(0, 0)]);
     assert_eq!(
-        view.signer_authorization(pool_id, signer).await,
+        view.signer_authorization(pool_id, signer, ReadPriority::Other)
+            .await,
         Some(SignerAuthorization::Unregistered)
     );
     age_auth_read(&view, pool_id, signer)?;
     assert_eq!(
-        view.signer_authorization(pool_id, signer).await,
+        view.signer_authorization(pool_id, signer, ReadPriority::Other)
+            .await,
         None,
         "an old Unregistered read is not trusted after a fault"
     );
@@ -1530,14 +2149,14 @@ async fn signer_authorization_second_call_hits_cache() -> Result<()> {
     let signer = Address::from([6u8; 20]);
 
     let first = view
-        .signer_authorization(pool_id, signer)
+        .signer_authorization(pool_id, signer, ReadPriority::Other)
         .await
         .ok_or_else(|| anyhow::anyhow!("the first call resolves on-chain"))?;
     assert_eq!(first, registered(1_000, 200));
     assert_eq!(asserter.read_q().len(), 0, "one getAuthorization consumed");
 
     let second = view
-        .signer_authorization(pool_id, signer)
+        .signer_authorization(pool_id, signer, ReadPriority::Other)
         .await
         .ok_or_else(|| anyhow::anyhow!("the second call is served from cache"))?;
     assert_eq!(
@@ -2802,6 +3421,14 @@ fn spawn_redeemer<P: Provider + Clone + 'static>(
     )
 }
 
+/// A dust cap with no handler, which drops nothing.
+fn no_dust_cap() -> DustCap {
+    DustCap {
+        handler: Weak::new(),
+        keep: MAX_DUST_LANES,
+    }
+}
+
 /// [`spawn_redeemer`] with explicit floors and activity clock.
 fn spawn_redeemer_with<P: Provider + Clone + 'static>(
     contract: PaymentPool::PaymentPoolInstance<P>,
@@ -2810,6 +3437,22 @@ fn spawn_redeemer_with<P: Provider + Clone + 'static>(
     activity: LaneActivity,
     interval: Duration,
     metrics: Arc<Metrics>,
+) -> (mpsc::Sender<LaneKey>, JoinHandle<()>) {
+    let dust_cap = no_dust_cap();
+    spawn_redeemer_capped(
+        contract, store, floors, activity, interval, metrics, dust_cap,
+    )
+}
+
+/// [`spawn_redeemer_with`] and an explicit dust cap.
+fn spawn_redeemer_capped<P: Provider + Clone + 'static>(
+    contract: PaymentPool::PaymentPoolInstance<P>,
+    store: Arc<dyn PoolStateStore>,
+    floors: RedeemFloors,
+    activity: LaneActivity,
+    interval: Duration,
+    metrics: Arc<Metrics>,
+    dust_cap: DustCap,
 ) -> (mpsc::Sender<LaneKey>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(8);
     let handle = tokio::spawn(redeemer_loop(
@@ -2827,6 +3470,7 @@ fn spawn_redeemer_with<P: Provider + Clone + 'static>(
         test_recorder(),
         RejectedClaims::default(),
         RedeemSchedule::default(),
+        dust_cap,
     ));
     (tx, handle)
 }
@@ -4935,6 +5579,7 @@ mod redeem_schedule {
             test_recorder(),
             RejectedClaims::default(),
             schedule.clone(),
+            no_dust_cap(),
         ));
         let published = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -4985,6 +5630,7 @@ mod redeem_schedule {
             test_recorder(),
             RejectedClaims::default(),
             schedule.clone(),
+            no_dust_cap(),
         ));
         let wait_for = |pred: Box<dyn Fn(Option<u64>) -> bool + Send>| {
             let schedule = schedule.clone();

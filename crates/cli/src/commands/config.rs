@@ -1025,7 +1025,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # rpc_url = ""                       # REQUIRED: payment-chain JSON-RPC URL
 # chain_id = 84532                   # REQUIRED: payment-chain EIP-155 id (voucher and capability domains)
 # payment_pools = [""]               # REQUIRED: one or more 0x-prefixed PaymentPool addresses
-# redeem_idle_floor_micro_usdc = 10000  # a lane with no voucher for half a redeem interval redeems at this µUSDC, below the threshold; size it above this chain's gas for one lane plus one tx; default 0.01 USDC, must be > 0
+# redeem_idle_floor_micro_usdc = 10000  # a lane with no voucher for half a redeem interval redeems at this µUSDC, below the threshold; size it above this chain's gas for one lane plus one tx; past a fixed count of idle lanes below it, the node gives up the lowest never-redeemed claims; default 0.01 USDC, must be > 0
 
 [cache]
 # cache_dir = "~/.decdn/cache"
@@ -1132,7 +1132,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 [load_shed]
 # policy = "resource-pressure"              # "resource-pressure" (default) or "always-admit"
 # egress_budget_mbps = 0                    # serving egress budget in Mbps; 0 disables the egress ceiling
-# max_concurrent_serves_high = 256          # concurrency high-water mark; start shedding misses at/above
+# max_concurrent_serves_high = 256          # concurrency high-water mark; at/above it, shed misses, or end a stalled stream to make room
 # max_concurrent_serves_low = 192           # concurrency low-water mark; resume at/below
 # per_client_serve_cap = 32                 # per-client concurrent-serve cap under pressure; 0 disables
 

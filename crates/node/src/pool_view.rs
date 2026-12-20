@@ -17,8 +17,9 @@
 //!
 //! - **Admission** ([`PoolView::status`]) MAY block. The production wrapper
 //!   ([`crate::payment_settlement::ResolvingPoolView`]) answers from a read
-//!   younger than [`POOL_REFRESH_INTERVAL`] and otherwise does ONE `getPool`
-//!   before a serve is admitted. An absent, closed, or errored pool yields
+//!   younger than [`POOL_REFRESH_INTERVAL`] and otherwise reads the pool once,
+//!   in a batched `getPoolsByIds` call, before a serve is admitted. An absent,
+//!   closed or errored pool, or a read that found no round in time, yields
 //!   `None` and the admit gate refuses — it does not fail open.
 //! - **Mid-stream** ([`PoolView::cached_status`]) MUST NOT block: it reads the
 //!   held read only, whatever its age. The settlement service re-reads every
@@ -92,6 +93,20 @@ pub struct PoolStatus {
     pub lifecycle: Lifecycle,
 }
 
+/// Which admission chain reads the node sends first when more wait than one
+/// round of calls holds (ADR 003 § Pool solvency and the refundable floor `M`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadPriority {
+    /// The requester's own lane has paid this node: its claim is worth more
+    /// than zero. These reads go out first, because a `NodeId`, a lane and a
+    /// voucher that opens a chain at zero are all free.
+    Paying,
+    /// Any other requester: a client new to this node, or one that names a
+    /// random pool. Nothing it can present tells the two apart before the pool
+    /// read.
+    Other,
+}
+
 /// A per-request source of [`PoolStatus`]. Trait so the handler holds it behind an
 /// `Arc<dyn PoolView>` and tests pass a fake (or `None`) without a chain.
 #[async_trait::async_trait]
@@ -102,8 +117,9 @@ pub trait PoolView: Send + Sync + std::fmt::Debug {
     /// memory and returns `None` for a pool it does not hold; the production
     /// wrapper ([`crate::payment_settlement::ResolvingPoolView`]) confirms such a
     /// pool with one batched pool read before returning, so the admit gate refuses a
-    /// pool it still cannot confirm rather than failing open.
-    async fn status(&self, pool_id: B256) -> Option<PoolStatus>;
+    /// pool it still cannot confirm rather than failing open. `priority` orders
+    /// that read among the others that wait.
+    async fn status(&self, pool_id: B256, priority: ReadPriority) -> Option<PoolStatus>;
 
     /// A read that MUST NOT block: it returns `None` rather than doing any slow or
     /// remote work. The mid-stream serve re-check calls it at a voucher boundary,
@@ -112,7 +128,7 @@ pub trait PoolView: Send + Sync + std::fmt::Debug {
     /// doubles; [`PoolProjection`] serves both from the same in-memory map, so
     /// neither ever touches the network.
     async fn cached_status(&self, pool_id: B256) -> Option<PoolStatus> {
-        self.status(pool_id).await
+        self.status(pool_id, ReadPriority::Other).await
     }
 
     /// The admit-path signer confirm: the request's voucher `signer` on-chain
@@ -125,8 +141,9 @@ pub trait PoolView: Send + Sync + std::fmt::Debug {
     ///   presented capability) or no chain wired.
     /// - `Some(SignerAuthorization::Registered { .. })` — the registered terms and
     ///   the signer's `spent` at the read.
-    /// - `None` — the on-chain read faulted and no usable read of this signer is
-    ///   held. The caller refuses it as unconfirmed rather than fail open.
+    /// - `None` — the on-chain read faulted or found no round in time, and no
+    ///   fresh read of this signer is held. The caller refuses it as unconfirmed
+    ///   rather than fail open.
     ///
     /// The default reports every signer unregistered: the bare [`PoolProjection`]
     /// and test doubles hold no chain. The production wrapper
@@ -137,8 +154,9 @@ pub trait PoolView: Send + Sync + std::fmt::Debug {
         &self,
         pool_id: B256,
         signer: Address,
+        priority: ReadPriority,
     ) -> Option<SignerAuthorization> {
-        let _ = (pool_id, signer);
+        let _ = (pool_id, signer, priority);
         Some(SignerAuthorization::Unregistered)
     }
 
@@ -173,15 +191,21 @@ pub trait PoolView: Send + Sync + std::fmt::Debug {
     /// - `Some(0)` — the key was never an issuer, or no chain is wired.
     /// - `Some(u64::MAX)` — an active issuer.
     /// - `Some(t)` — a revoked issuer, valid through `t`.
-    /// - `None` — the read faulted; intake drops the capability.
+    /// - `None` — the read faulted or found no round in time; intake drops the
+    ///   capability.
     ///
     /// The default answers `Some(0)`: the bare [`PoolProjection`] and test
     /// doubles hold no chain. The production wrapper
     /// ([`crate::payment_settlement::ResolvingPoolView`]) reads a
     /// `(pool, issuer)` once in a batched admit read and keeps the answer for
     /// [`POOL_REFRESH_INTERVAL`].
-    async fn issuer_valid_until(&self, pool_id: B256, issuer: Address) -> Option<u64> {
-        let _ = (pool_id, issuer);
+    async fn issuer_valid_until(
+        &self,
+        pool_id: B256,
+        issuer: Address,
+        priority: ReadPriority,
+    ) -> Option<u64> {
+        let _ = (pool_id, issuer, priority);
         Some(0)
     }
 }
@@ -324,7 +348,7 @@ impl PoolProjection {
 
 #[async_trait::async_trait]
 impl PoolView for PoolProjection {
-    async fn status(&self, pool_id: B256) -> Option<PoolStatus> {
+    async fn status(&self, pool_id: B256, _priority: ReadPriority) -> Option<PoolStatus> {
         self.snapshot(pool_id)
     }
 }

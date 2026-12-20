@@ -15,6 +15,7 @@
 //! asymmetry is the point of the hash chain — signatures become O(1) per
 //! transfer plus one per rollover, rather than one per metering interval.
 
+use super::credit::SendGuards;
 use super::proof_wait::ChunkProofs;
 use super::{
     Arc, B256, BufferedProofReader, CHUNK_BYTES, ClientHandler, Connection, LaneDeliveryState,
@@ -180,6 +181,7 @@ impl ClientHandler {
         lane: Option<&Arc<Mutex<LaneDeliveryState>>>,
         rate_per_mb: u64,
         proofs: &ChunkProofs,
+        guards: &mut SendGuards,
     ) -> anyhow::Result<VoucherStop> {
         // Unknown lane: admission refuses one before any frame, so this is a
         // defensive backstop matching the sole callers (which forward `Some`).
@@ -200,15 +202,42 @@ impl ClientHandler {
         // holding the per-lane lock — a network read must not block same-lane
         // streams. The reader is cancellation-safe. Boxed so this future does
         // not inline into every serve loop's future and trip `large_futures`.
-        let proof = Box::pin(super::proof_wait::await_proof(
-            reader.read(recv),
-            conn,
-            proofs,
-        ))
-        .await?;
+        // In this step a stalled stream can be told to end only during this read:
+        // once the node takes a proof, its commit runs to the end. A stream that
+        // was told to end takes no further proof, even one that is ready, because
+        // the node would not send what it pays for. A stream that is told to end
+        // during the commit keeps the proof, and ends at its next wait.
+        let wait = guards.wait_on_client();
+        let proof = Box::pin(async {
+            tokio::select! {
+                biased;
+                () = wait.ended() => Ok(None),
+                proof = super::proof_wait::await_proof(reader.read(recv), conn, proofs) => {
+                    proof.map(Some)
+                }
+            }
+        })
+        .await;
+        let proof = match proof {
+            Ok(Some(proof)) => proof,
+            Ok(None) => return Ok(VoucherStop::Stalled),
+            Err(e) => {
+                drop(wait);
+                if guards.explained_by_preemption(&e) {
+                    return Ok(VoucherStop::Stalled);
+                }
+                return Err(e);
+            }
+        };
 
-        self.commit_wire_proof(send, anchor, lane_key, lane, rate_per_mb, proof)
-            .await
+        // The wait lasts through the commit, because a proof that the node
+        // rejects ends in a message that the client may leave no room for. The
+        // commit itself takes no time that matters to the clock.
+        let committed = self
+            .commit_wire_proof(send, anchor, lane_key, lane, rate_per_mb, proof)
+            .await;
+        drop(wait);
+        committed
     }
 
     /// Verify one proof already read off the stream and commit it to the lane:

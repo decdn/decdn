@@ -103,6 +103,10 @@ pub fn cached_pool_token(
 pub struct RunFunding {
     spend: Mutex<RunSpend>,
     shortfall: Mutex<Option<String>>,
+    /// Each shortfall warning the run has cleared ([`Self::clear_shortfall`])
+    /// or carried from an earlier pass ([`Self::successor`]), once each, so the
+    /// run still reports it after it tries the next top-up.
+    reported: Mutex<Vec<String>>,
     pool_id: OnceLock<PoolId>,
     /// The tracked pool the run's first lane build gave up, until that build
     /// names the pool it pays from instead ([`Self::take_retired`]).
@@ -325,8 +329,9 @@ impl RunFunding {
         Err(anyhow::Error::new(RefusedAfterUntracked(held.join("; "))))
     }
 
-    /// The warning for a wallet seen to hold too little USDC for a top-up in
-    /// this run, if one was.
+    /// The shortfall warning that refuses the run's next top-up, if the run
+    /// holds one. [`Self::clear_shortfall`] drops it; [`Self::shortfalls`]
+    /// lists every warning the run has seen.
     pub fn shortfall(&self) -> Option<String> {
         self.shortfall
             .lock()
@@ -334,13 +339,47 @@ impl RunFunding {
             .clone()
     }
 
-    /// Forget the shortfall, so the run tries its next top-up: the wallet may
-    /// hold more by now.
+    /// Every shortfall warning the run has seen, in the order it saw them,
+    /// once each: those it cleared or carried from an earlier pass, then the
+    /// current one ([`Self::shortfall`]).
+    pub fn shortfalls(&self) -> Vec<String> {
+        let mut all = self
+            .reported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(current) = self.shortfall()
+            && !all.contains(&current)
+        {
+            all.push(current);
+        }
+        all
+    }
+
+    /// Stop the shortfall from refusing the run's next top-up, since the
+    /// wallet may hold more by now. The warning stays in [`Self::shortfalls`].
     pub(crate) fn clear_shortfall(&self) {
-        *self
+        let cleared = self
             .shortfall
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(cleared) = cleared {
+            let mut reported = self.reported.lock().unwrap_or_else(PoisonError::into_inner);
+            if !reported.contains(&cleared) {
+                reported.push(cleared);
+            }
+        }
+    }
+
+    /// A fresh run on the same escrow handle, for a pass against another
+    /// pool: it names no pool, holds no spend and no current shortfall, so its
+    /// first top-up is tried. It keeps every shortfall warning this run has
+    /// seen ([`Self::shortfalls`]).
+    pub(crate) fn successor(&self) -> Self {
+        let next = Self::reporting_escrows_to(self.escrows.clone());
+        *next.reported.lock().unwrap_or_else(PoisonError::into_inner) = self.shortfalls();
+        next
     }
 
     /// Diagnose a failed top-up leg (`err`) for `pool_id` by reading the
@@ -394,11 +433,7 @@ impl RunFunding {
             "wallet {owner} holds {balance} µUSDC, less than the {additional} µUSDC top-up \
              buyer pool {pool_id} needs; fund the wallet so the pool can be topped up"
         );
-        let mut shortfall = self
-            .shortfall
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if shortfall.is_none() {
+        if self.record_shortfall(&warning) {
             tracing::warn!(
                 %pool_id,
                 %additional,
@@ -406,9 +441,22 @@ impl RunFunding {
                 %error,
                 "the wallet holds too little USDC to top up the buyer pool"
             );
-            *shortfall = Some(warning.clone());
         }
         Some(warning)
+    }
+
+    /// Record `warning` as the run's shortfall, unless one is recorded
+    /// already. Returns whether it recorded `warning`.
+    pub(crate) fn record_shortfall(&self, warning: &str) -> bool {
+        let mut shortfall = self
+            .shortfall
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if shortfall.is_some() {
+            return false;
+        }
+        *shortfall = Some(warning.to_owned());
+        true
     }
 }
 

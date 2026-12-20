@@ -1027,6 +1027,11 @@ async fn a_later_lane_build_skips_the_refill_after_a_wallet_shortfall() {
     let (again, drained) = run_in(&store, &signer, ChainAdoption::Allowed, answers, &funding).await;
     again.expect("the pool can still pay");
     assert!(drained, "the refill fires again");
+    assert_eq!(
+        funding.shortfalls().len(),
+        1,
+        "the same wallet short twice is one warning"
+    );
 }
 
 /// A refill that fails while the wallet holds enough USDC is not a

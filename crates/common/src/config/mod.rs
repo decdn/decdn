@@ -220,7 +220,8 @@ pub const DEFAULT_DEPOSIT_WARN_EPOCHS: u64 = 4;
 const DEFAULT_MAX_CONCURRENT_HANDLERS: u32 = 256;
 /// Egress ceiling off unless the operator sets one.
 const DEFAULT_LOAD_SHED_EGRESS_BUDGET_MBPS: u64 = 0;
-/// Load-shed concurrency high-water mark (start shedding misses at/above).
+/// Load-shed concurrency high-water mark (at/above it, shed misses, or end a
+/// stalled stream to make room).
 const DEFAULT_LOAD_SHED_SERVES_HIGH: u32 = 256;
 /// Load-shed concurrency low-water mark (resume at/below).
 const DEFAULT_LOAD_SHED_SERVES_LOW: u32 = 192;

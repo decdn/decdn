@@ -27,14 +27,10 @@ use crate::lane::{LaneKey, LaneState, PoolId};
 /// prefixes every row key with the deployment, so a store opened for one
 /// deployment never reads or drops another's rows.
 ///
-/// The trait is intentionally synchronous. `record` and `forget` mutate a working
-/// set and MAY defer durability to [`flush`](PoolStateStore::flush); an
-/// implementation is equally free to commit inside `record` instead, so the cost
-/// of any one call is the implementation's to document. A caller on a Tokio
-/// runtime therefore decides per implementation what to run from
-/// `tokio::task::spawn_blocking`: against the runtime's redb store, `record` and
-/// `forget` are map writes cheap enough to call inline, and `flush` is the one
-/// that fsyncs.
+/// The trait is intentionally synchronous. `record` and `forget` change a working
+/// set and MUST NOT block, so a caller on a Tokio runtime runs them inline.
+/// [`flush`](PoolStateStore::flush) makes the changes durable and can fsync, so
+/// such a caller runs it from `tokio::task::spawn_blocking`.
 pub trait PoolStateStore: Send + Sync {
     /// Load every persisted lane. Called once during node bring-up so the
     /// runtime can hydrate its in-memory map before the voucher-accepting
@@ -69,12 +65,14 @@ pub trait PoolStateStore: Send + Sync {
     /// advance their in-memory state on failure.
     fn record(&self, state: &LaneState) -> Result<(), StoreError>;
 
-    /// Drop the persisted entry for a settled lane. A no-op if the lane has no
-    /// record.
+    /// Drop the persisted entry for a lane. A no-op if the lane has no record.
     ///
     /// A disk-backed store MAY buffer the removal and apply it on the next
     /// [`flush`](PoolStateStore::flush); it is not required to fsync before
     /// returning `Ok`.
+    ///
+    /// Implementations MUST NOT block, as for [`record`](PoolStateStore::record):
+    /// the node calls this inline while it holds a lock on its lane map.
     ///
     /// # Errors
     ///
@@ -96,8 +94,7 @@ pub trait PoolStateStore: Send + Sync {
     /// Force all buffered lane state durable (fsync, for disk-backed impls).
     ///
     /// The default is a no-op: a volatile store ([`MemoryPoolStateStore`]) holds
-    /// nothing to flush, and a store that commits inside `record` has nothing
-    /// buffered. A disk-backed implementation MAY override this to buffer
+    /// nothing to flush. A disk-backed implementation overrides this to buffer
     /// `record` and `forget` in memory and make them durable here in one fsynced
     /// transaction.
     ///

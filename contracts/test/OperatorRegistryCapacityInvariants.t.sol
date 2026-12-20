@@ -700,22 +700,27 @@ contract OperatorRegistryCapacityInvariantTest is Test {
 
     /// @dev ADR 036 § Formula, rebuilt from registry reads: for `e` the last
     ///      elapsed epoch, `capped = min(own, others × capBps / (10_000 −
-    ///      capBps))` in bit/s, and the weight is `min(capacity, capped)`
-    ///      summed over the seconds of the run in the last `ageRampMonths`,
-    ///      divided by the ramp length; 0 unless `op` participates in `e`.
+    ///      capBps))` in bit/s, and the weight is the smaller of `capped` and
+    ///      the same expression for each epoch, summed over the seconds of the
+    ///      run in the last `ageRampMonths`, divided by the ramp length; 0
+    ///      unless `op` participates in `e`.
     function _expectedVotes(address op) internal view returns (uint256) {
         uint64 last = _epoch() - 1;
         if (!registry.isParticipating(op, last)) return 0;
-        uint256 own = registry.declaredMbpsAtEpoch(op, last) * BITS_PER_MBIT;
-        uint256 total = registry.totalDeclaredMbpsAtEpoch(last) * BITS_PER_MBIT;
-        uint256 others = total > own ? total - own : 0;
-        uint256 capBps = governor.voteCapBps();
-        uint256 cap = others * capBps / (BPS - capBps);
-        uint256 capped = own < cap ? own : cap;
-        return _expectedRamped(op, capped);
+        return _expectedRamped(op, _expectedCapped(op, last));
     }
 
-    /// @dev `capped` ramped over the run of `op`, one epoch at a time from its
+    /// @dev `min(own, others × capBps / (10_000 − capBps))` in epoch `e`.
+    function _expectedCapped(address op, uint64 e) internal view returns (uint256) {
+        uint256 own = registry.declaredMbpsAtEpoch(op, e) * BITS_PER_MBIT;
+        uint256 total = registry.totalDeclaredMbpsAtEpoch(e) * BITS_PER_MBIT;
+        uint256 others = total > own ? total - own : 0;
+        uint256 capBps = governor.voteCapBps();
+        return Math.min(own, others * capBps / (BPS - capBps));
+    }
+
+    /// @dev The smaller of `capped` and each epoch's own capped capacity,
+    ///      ramped over the run of `op`, one epoch at a time from its
     ///      first.
     function _expectedRamped(address op, uint256 capped) internal view returns (uint256) {
         uint64 since = registry.participatingSince(op);
@@ -726,7 +731,7 @@ contract OperatorRegistryCapacityInvariantTest is Test {
         for (uint64 e = since; e <= _epoch(); e++) {
             uint256 lo = Math.max(uint256(e) * EPOCH, opens);
             uint256 hi = Math.min((uint256(e) + 1) * EPOCH, block.timestamp);
-            if (hi > lo) sum += (hi - lo) * Math.min(capped, registry.declaredMbpsAtEpoch(op, e) * BITS_PER_MBIT);
+            if (hi > lo) sum += (hi - lo) * Math.min(capped, _expectedCapped(op, e));
         }
         return sum / horizon;
     }

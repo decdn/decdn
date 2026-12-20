@@ -2867,7 +2867,11 @@ struct StatusMapPoolView {
 
 #[async_trait::async_trait]
 impl decdn_node::pool_view::PoolView for StatusMapPoolView {
-    async fn status(&self, pool_id: B256) -> Option<decdn_node::pool_view::PoolStatus> {
+    async fn status(
+        &self,
+        pool_id: B256,
+        _priority: decdn_node::pool_view::ReadPriority,
+    ) -> Option<decdn_node::pool_view::PoolStatus> {
         self.status.get(&pool_id).copied()
     }
 }

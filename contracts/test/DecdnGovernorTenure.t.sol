@@ -5,6 +5,7 @@ import { IGovernor } from "@openzeppelin/contracts/governance/IGovernor.sol";
 import { TimelockController } from "@openzeppelin/contracts/governance/TimelockController.sol";
 
 import { DeclaredMbpsHistoryLib } from "../src/DeclaredMbpsHistoryLib.sol";
+import { OperatorRegistry } from "../src/OperatorRegistry.sol";
 
 import { TestableDecdnGovernor } from "./DecdnGovernor.t.sol";
 import { OperatorRegistryFixture } from "./OperatorRegistry.t.sol";
@@ -18,6 +19,9 @@ contract DecdnGovernorTenureTest is OperatorRegistryFixture {
     uint8 internal constant FOR = 1;
     uint256 internal constant BITS_PER_MBIT = 1_000_000;
     uint256 internal constant DEPOSIT = 200_000e18;
+    /// @dev The share cap against the ten honest operators at 10%: a ninth of
+    ///      their 10,000 Mbps.
+    uint256 internal constant HONEST_CAP = uint256(10_000 * BITS_PER_MBIT) / 9;
 
     TestableDecdnGovernor internal gov;
     address[] internal honest;
@@ -163,6 +167,152 @@ contract DecdnGovernorTenureTest is OperatorRegistryFixture {
         vm.warp((uint256(_ep()) + 1) * EPOCH + 3 days);
         uint256 expected = (1000 * BITS_PER_MBIT * 177 days + 100 * BITS_PER_MBIT * 3 days) / 180 days;
         assertEq(gov.getVotes(op, block.timestamp), expected);
+    }
+
+    /// @notice An address cannot declare capacity its deposit does not cover,
+    ///         so it lifts another address's share cap by no more than the
+    ///         floor it pays for.
+    function test_unpaidSecondAddressDoesNotLiftTheCap() public {
+        address big = _onboard("big", 10_000, 1_000_000e18);
+        _warpEpochs(28);
+        uint256 before = gov.getVotes(big, block.timestamp - 1);
+        assertEq(before, HONEST_CAP, "setup: the share cap binds");
+
+        address second = _onboard("second", 0, 100e18);
+        vm.expectRevert(
+            abi.encodeWithSelector(OperatorRegistry.InsufficientDeposit.selector, 100_000 * _liveRate(), 100e18)
+        );
+        vm.prank(second);
+        registry.declareMbps(100_000);
+        _warpEpochs(2);
+        // The second address holds the 100 Mbps floor it pays for.
+        assertLe(gov.getVotes(big, block.timestamp - 1), before + 100 * BITS_PER_MBIT / 9);
+    }
+
+    /// @notice A second address that pays for one epoch lifts the share cap in
+    ///         the epochs that count its capacity, and in no other. With the
+    ///         other capacity constant, the lift is gone once the second
+    ///         address is out of the total.
+    function test_paidSecondAddressLiftsTheCapOnlyInItsEpochs() public {
+        address big = _onboard("big", 10_000, 1_000_000e18);
+        _warpEpochs(28);
+        assertEq(gov.getVotes(big, block.timestamp - 1), HONEST_CAP, "setup: the share cap binds");
+
+        address second = _onboard("second", 100_000, 100_000e18);
+        uint256 joined = uint256(_ep()) + 1;
+        _warpEpochs(2);
+        uint256 t = block.timestamp - 1;
+        uint256 lifted = t - joined * EPOCH;
+        assertEq(
+            gov.getVotes(big, t),
+            (HONEST_CAP * (180 days - lifted) + 10_000 * BITS_PER_MBIT * lifted) / 180 days,
+            "the lift covers only the epochs that count the second address"
+        );
+
+        // It lapsed in this epoch, so a poke takes it out of the total from
+        // the next one.
+        registry.poke(second);
+        _warpEpochs(2);
+        assertEq(gov.getVotes(big, block.timestamp - 1), HONEST_CAP, "the lift ends with the capacity");
+    }
+
+    /// @notice However large the second address is, the lift is at most the
+    ///         share of the ramp that its counted epochs cover.
+    function test_largerSecondAddressLiftsNoFurther() public {
+        address big = _onboard("big", 10_000, 1_000_000e18);
+        _warpEpochs(28);
+        uint256 snap = vm.snapshotState();
+        _onboard("second", 100_000, 100_000e18);
+        _warpEpochs(2);
+        uint256 lifted = gov.getVotes(big, block.timestamp - 1);
+        vm.revertToState(snap);
+        _onboard("second", 900_000, 900_000e18);
+        _warpEpochs(2);
+        assertEq(gov.getVotes(big, block.timestamp - 1), lifted);
+    }
+
+    /// @notice A lapsed address stays in the total, and lifts the share cap,
+    ///         in every epoch until someone pokes it.
+    function test_lapsedAddressLiftsTheCapUntilPoked() public {
+        address big = _onboard("big", 10_000, 1_000_000e18);
+        _warpEpochs(28);
+        address second = _onboard("second", 100_000, 100_000e18);
+        uint256 joined = uint256(_ep()) + 1;
+        _warpEpochs(2);
+        assertFalse(registry.isActive(second), "setup: the second address lapsed");
+        _warpEpochs(4);
+        uint256 t = block.timestamp - 1;
+        uint256 lifted = t - joined * EPOCH;
+        assertEq(
+            gov.getVotes(big, t),
+            (HONEST_CAP * (180 days - lifted) + 10_000 * BITS_PER_MBIT * lifted) / 180 days,
+            "an unpoked lapse lifts every epoch since the join"
+        );
+
+        registry.poke(second);
+        _warpEpochs(2);
+        assertEq(gov.getVotes(big, block.timestamp - 1), HONEST_CAP, "a poke ends the lift");
+    }
+
+    /// @notice A poke does not take lapsed capacity out of the epochs that
+    ///         already counted it. When the other capacity grows later, those
+    ///         epochs count up to the new share cap, not their own.
+    function test_pokeLeavesTheLiftInPastEpochsWhenTheNetworkGrows() public {
+        address big = _onboard("big", 10_000, 1_000_000e18);
+        _warpEpochs(28);
+        address second = _onboard("second", 100_000, 100_000e18);
+        uint256 joined = uint256(_ep()) + 1;
+        _warpEpochs(2);
+        registry.poke(second);
+        // The others hold 100,000 Mbps from the next epoch, the first without
+        // the second address: the cap is above the capacity of `big`.
+        _onboard("growth", 90_000, 900_000e18);
+        _warpEpochs(2);
+        uint256 t = block.timestamp - 1;
+        uint256 full = t - joined * EPOCH;
+        assertEq(
+            gov.getVotes(big, t),
+            (HONEST_CAP * (180 days - full) + 10_000 * BITS_PER_MBIT * full) / 180 days,
+            "the epochs that held the second address stay lifted"
+        );
+    }
+
+    /// @notice Capacity that has left the network does not hold a share cap
+    ///         up: the cap at the last elapsed epoch bounds every epoch.
+    function test_departedCapacityDoesNotHoldTheCapUp() public {
+        address big = _onboard("big", 10_000, 1_000_000e18);
+        _warpEpochs(28);
+        for (uint256 i = 1; i < honest.length; ++i) {
+            vm.prank(honest[i]);
+            registry.withdraw(type(uint256).max, honest[i]);
+        }
+        _warpEpochs(2);
+        // One honest operator is left: the cap is 1,000 / 9 Mbps.
+        assertEq(gov.getVotes(big, block.timestamp - 1), uint256(1000 * BITS_PER_MBIT) / 9);
+    }
+
+    /// @notice An operator that was alone for the whole ramp gets no head
+    ///         start over the nine that join later: the epochs in which no
+    ///         other capacity stood against it count for nothing.
+    function test_soleOperatorGetsNoHeadStart() public {
+        for (uint256 i = 1; i < honest.length; ++i) {
+            vm.prank(honest[i]);
+            registry.withdraw(type(uint256).max, honest[i]);
+        }
+        address old = honest[0];
+        _warpEpochs(28);
+        assertEq(gov.getVotes(old, block.timestamp - 1), 0, "alone, the share cap is 0");
+
+        address[9] memory fresh;
+        for (uint256 i = 0; i < fresh.length; ++i) {
+            fresh[i] = _onboard(string.concat("fresh", vm.toString(i)), 1000, DEPOSIT);
+        }
+        _warpEpochs(2);
+        uint256 t = block.timestamp - 1;
+        assertGt(gov.getVotes(old, t), 0, "setup: the operators have weight");
+        for (uint256 i = 0; i < fresh.length; ++i) {
+            assertEq(gov.getVotes(fresh[i], t), gov.getVotes(old, t), "equal capacity, equal weight");
+        }
     }
 
     /// @notice The gas of one weight read at the launch ramp, with a

@@ -2295,12 +2295,14 @@ const _: () = assert!(WEDGED_PROVIDER_SUPPRESSION_SECS > REFUSAL_SUPPRESSION_TTL
 /// handshake, or a pull lane — and return its cause, or `None` when `err` is
 /// not backpressure (#2178).
 ///
-/// Backpressure is a refusal to admit a stream that usually clears with time: a
-/// transport rate-limit ([`Cause::RateLimited`]), or a `NotFound` before
-/// any delivered byte. That `NotFound` is the signed answer to the stream open, or
-/// the frame that answers the stream's first proof: an upstream admits a stream
-/// it serves at once (a hit, a covering partial, its own origin) only at that
-/// proof, and its load shed and per-signer cap refuse there
+/// Backpressure is a refusal that usually clears with time: a transport
+/// rate-limit ([`Cause::RateLimited`]) or a `NotFound`, before or after delivered
+/// bytes.
+///
+/// A `NotFound` before any delivered byte is the signed answer to the stream
+/// open, or the frame that answers the stream's first proof: an upstream admits
+/// a stream it serves at once (a hit, a covering partial, its own origin) only
+/// at that proof, and its load shed and per-signer cap refuse there
 /// ([`UpstreamRefused::before_delivery`]). The leg goes only to a source whose
 /// discovery answer named the blob, so a `NotFound` from it is rarely an honest miss. It
 /// is one of the refusals the seller's `ServeRejectReason::wire_error` collapses
@@ -2310,9 +2312,14 @@ const _: () = assert!(WEDGED_PROVIDER_SUPPRESSION_SECS > REFUSAL_SUPPRESSION_TTL
 /// clear by waiting (an unconfirmed pool, a chain-stale seller); the pull's
 /// source cooldown bounds what those cost.
 ///
-/// Two refusals stay out. `Unfunded`: another provider may reserve a smaller
-/// floor and admit the pool, so the caller moves on. A `NotFound` after delivered
-/// bytes: the per-signer cap refuses only at admission.
+/// A `NotFound` after delivered bytes is backpressure too: a loaded upstream ends
+/// a stalled stream with it to make room for another (ADR 005 § Stalled
+/// streams). A leg that ends in a refusal does not restore the pull's wait
+/// budget, whatever it delivered, so a source that serves some bytes and then
+/// refuses each time still leaves the pull.
+///
+/// `Unfunded` stays out: another provider may reserve a smaller floor and admit
+/// the pool, so the caller moves on.
 ///
 /// On `Some`, this meters the refusal exactly as [`classify_pull_failure`] does but
 /// records no `(peer, hash)` suppression (see [`REFUSAL_SUPPRESSION_TTL`]). On
@@ -2364,10 +2371,10 @@ fn backpressure_cause(err: &anyhow::Error, cause: Cause) -> Option<Cause> {
     match cause {
         Cause::RateLimited => Some(cause),
         Cause::Refused(RefusalCause::Transient) => {
-            let at_admission = err.downcast_ref::<UpstreamRefused>().is_some_and(|r| {
-                r.before_delivery() && !matches!(r.error(), StreamError::Unfunded)
-            });
-            at_admission.then_some(cause)
+            let not_found = err
+                .downcast_ref::<UpstreamRefused>()
+                .is_some_and(|r| matches!(r.error(), StreamError::NotFound));
+            not_found.then_some(cause)
         }
         _ => None,
     }
