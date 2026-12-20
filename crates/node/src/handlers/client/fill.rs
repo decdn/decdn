@@ -58,6 +58,25 @@ impl ClientHandler {
         missing.is_empty().then_some(size)
     }
 
+    /// Whether the store alone can serve `[byte_offset, +byte_len)` of `hash`:
+    /// it holds the blob whole, or a partial that covers the span. A store
+    /// fault reads as no.
+    pub(super) async fn store_holds_span(
+        &self,
+        hash: Hash,
+        byte_offset: u64,
+        byte_len: u64,
+    ) -> bool {
+        self.cache
+            .serve_audit(hash)
+            .await
+            .is_ok_and(|audit| audit.is_serveable())
+            || self
+                .partial_hit_size(hash, byte_offset, byte_len)
+                .await
+                .is_some()
+    }
+
     /// The coverage a miss of `req` that asks for no pull-through refuses
     /// with: the discovery blocks the store holds whole, so a partial holder
     /// still reads as a holder of those blocks. The span the request asked

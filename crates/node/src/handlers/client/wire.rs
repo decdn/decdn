@@ -75,6 +75,9 @@ impl ClientHandler {
     /// take down, and when no attestation store is wired (tests without a
     /// DHT).
     ///
+    /// The request is unpaid, so the backend reads spend the roots'
+    /// presence-read budgets. Past them the live attestation stands.
+    ///
     /// Every caller holds the blob or proved its own backend does. A `false`
     /// therefore marks the hash wanted ([`crate::attestations::Attestations::want`]),
     /// so a blob whose attestation was lost serves again once the DHT yields
@@ -94,7 +97,7 @@ impl ClientHandler {
         {
             return true;
         }
-        let holding = self.cache.origin_namespaces_holding(hash).await;
+        let holding = self.cache.origin_namespaces_holding_for_request(hash).await;
         if !holding.is_empty() {
             if own && attestations.attest_own(bytes, &holding).is_some() {
                 return true;

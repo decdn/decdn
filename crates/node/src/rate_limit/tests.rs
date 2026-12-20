@@ -1,141 +1,75 @@
 use super::*;
 
-// Five sentinels, one per mapped field, so no two fields can be confused
-// for each other by a transposed assignment. Shared by the `From` tests:
-// the sentinel identifies the *slot*, and the `Resolved*` types are what
-// select the impl under test.
-//
-// Two properties make them work, and both are pinned rather than left to
-// chance: pairwise distinctness (the `const _` asserts just below, so a swap
-// always changes an asserted value) and no collision with any `Default`
-// impl (`sentinels_never_collide_with_defaults`, so a slot that silently
-// fell back to a default cannot pass for a correct map).
-const S_PER_PEER_RATE: f64 = 11.0;
-const S_PER_PEER_BURST: u32 = 22;
-const S_GLOBAL_RATE: f64 = 55.0;
-const S_GLOBAL_BURST: u32 = 66;
-const S_MAX_TRACKED_PER_PEER: usize = 88;
-
-// Cross-type swaps cannot compile (`f64`/`u32`/`usize` do not coerce in a
-// struct literal), so distinctness only has to hold *within* each type
-// group. A future edit that made two same-type sentinels equal would leave
-// the `*_mapping_is_not_transposed` tests passing while silently disarming
-// the guard for that pair — the compiler catches it here first.
-const _: () = assert!(
-    S_PER_PEER_RATE != S_GLOBAL_RATE,
-    "the f64 sentinels must stay pairwise distinct"
-);
-const _: () = assert!(
-    S_PER_PEER_BURST != S_GLOBAL_BURST,
-    "the u32 sentinels must stay pairwise distinct"
-);
-
-/// Assert the sentinels landed in their matching `RateLimitConfig` slots.
-///
-/// The destructure is exhaustive (no `..`) so this helper joins the arity
-/// guard rather than opting out of it. Without it the impl literals would
-/// force a new field to be *mapped* while leaving it unpinned — a slot
-/// that is mapped but unasserted, which is where #1457 started.
-///
-/// The enforcement is two links, not one: a new field hard-errors here
-/// (`E0027`, pattern does not mention field) until the pattern names it,
-/// and CI's `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets` then
-/// rejects the named-but-unread binding as `unused_variables`. Note that
-/// two of the fixes rustc suggests for `E0027` — `field: _` and `..` —
-/// silence both links with no diagnostic at all; adding an `assert_eq!` is
-/// the only response that keeps the guard.
-fn assert_sentinels_in_place(cfg: &RateLimitConfig) {
-    let RateLimitConfig {
+/// The resolved fields land in their own slots, and not a default. The
+/// exhaustive `Resolved*` literals and the exhaustive pattern make a field added
+/// on either side a compile error here until this test pins it.
+#[test]
+fn resolved_config_reaches_the_engine_config() {
+    let dht = RateLimitConfig::from(&decdn_common::config::ResolvedDht {
+        per_peer_rate_per_sec: 11.0,
+        per_peer_burst: 22,
+        max_tracked_per_peer: 88,
+    });
+    let serve = RateLimitConfig::from(&decdn_common::config::ResolvedServe {
+        per_peer_rate_per_sec: 11.0,
+        per_peer_burst: 22,
+        max_tracked_per_peer: 88,
+    });
+    for RateLimitConfig {
         per_peer_rate_per_sec,
         per_peer_burst,
-        global_rate_per_sec,
-        global_burst,
         max_tracked_per_peer,
-    } = cfg;
-    assert_eq!(
-        *per_peer_rate_per_sec, S_PER_PEER_RATE,
-        "per_peer_rate_per_sec"
-    );
-    assert_eq!(*per_peer_burst, S_PER_PEER_BURST, "per_peer_burst");
-    assert_eq!(*global_rate_per_sec, S_GLOBAL_RATE, "global_rate_per_sec");
-    assert_eq!(*global_burst, S_GLOBAL_BURST, "global_burst");
-    assert_eq!(
-        *max_tracked_per_peer, S_MAX_TRACKED_PER_PEER,
-        "max_tracked_per_peer"
-    );
+    } in [dht, serve]
+    {
+        assert_eq!(per_peer_rate_per_sec, 11.0);
+        assert_eq!(per_peer_burst, 22);
+        assert_eq!(max_tracked_per_peer, 88);
+    }
 }
 
-/// `From<&ResolvedDht>` must not transpose same-typed siblings. The
-/// compiler catches arity but not order: every field is `f64`/`u32`/`usize`,
-/// so any swap within a type group still compiles (#1457). The exhaustive
-/// `ResolvedDht` literal below is also what carries the source-side arity
-/// guard — see the impl comment.
-#[test]
-fn dht_mapping_is_not_transposed() {
-    let resolved = decdn_common::config::ResolvedDht {
-        per_peer_rate_per_sec: S_PER_PEER_RATE,
-        per_peer_burst: S_PER_PEER_BURST,
-        global_rate_per_sec: S_GLOBAL_RATE,
-        global_burst: S_GLOBAL_BURST,
-        max_tracked_per_peer: S_MAX_TRACKED_PER_PEER,
-    };
-    assert_sentinels_in_place(&RateLimitConfig::from(&resolved));
+/// Counts nothing.
+struct NoMetrics;
+
+impl RateLimitMetricsSink for NoMetrics {
+    fn rejected(&self) {}
+    fn prune_sweep_per_peer(&self) {}
+    fn set_tracked_per_peer(&self, _n: usize) {}
 }
 
-/// Sibling of `dht_mapping_is_not_transposed` for `From<&ResolvedServe>`.
-/// Load-bearing independently of the DHT test: the `Self { .. }` literals
-/// are byte-identical, so a transposition in one is invisible to review.
+/// A `NodeId` costs nothing, so no number of peers that flood may refuse
+/// another one. Under the default settings of both protocols, 60 peers each
+/// spend their whole bucket and are refused, and a new peer still gets every
+/// token of its own.
 #[test]
-fn serve_mapping_is_not_transposed() {
-    let resolved = decdn_common::config::ResolvedServe {
-        per_peer_rate_per_sec: S_PER_PEER_RATE,
-        per_peer_burst: S_PER_PEER_BURST,
-        global_rate_per_sec: S_GLOBAL_RATE,
-        global_burst: S_GLOBAL_BURST,
-        max_tracked_per_peer: S_MAX_TRACKED_PER_PEER,
-    };
-    assert_sentinels_in_place(&RateLimitConfig::from(&resolved));
-}
-
-/// No sentinel may equal a value any `Default` impl can supply.
-///
-/// Pairwise distinctness (the `const _` asserts above) makes a *swap*
-/// detectable; this makes a *fallback* detectable. If a mapping row were
-/// ever rewritten to reach for a default instead of the resolved field, the
-/// slot would hold a default value — which the sentinel assertions only
-/// catch because no sentinel can be mistaken for one.
-#[test]
-fn sentinels_never_collide_with_defaults() {
-    let sentinel_rates = [S_PER_PEER_RATE, S_GLOBAL_RATE];
-    let sentinel_bursts = [S_PER_PEER_BURST, S_GLOBAL_BURST];
-
-    // Every `Resolved*` default plus this engine's own, since a fallback
-    // could plausibly reach for any of them.
-    let dht = RateLimitConfig::from(&decdn_common::config::ResolvedDht::default());
-    let serve = RateLimitConfig::from(&decdn_common::config::ResolvedServe::default());
-    for cfg in [&RateLimitConfig::default(), &dht, &serve] {
-        for rate in [cfg.per_peer_rate_per_sec, cfg.global_rate_per_sec] {
+fn a_flood_of_peers_leaves_another_peer_its_whole_bucket() {
+    for cfg in [
+        RateLimitConfig::from(&decdn_common::config::ResolvedDht::default()),
+        RateLimitConfig::from(&decdn_common::config::ResolvedServe::default()),
+    ] {
+        let limiter = PeerRateLimiter::new(&cfg, Arc::new(NoMetrics));
+        // A bucket earns tokens while the test drains it, so drain it until it
+        // refuses.
+        for flooder in 1..=60u8 {
+            let peer = NodeId::from_bytes([flooder; 32]);
+            let admitted = (0..cfg.per_peer_burst.saturating_mul(10))
+                .take_while(|_| limiter.check(&peer).is_ok())
+                .count();
+            assert!(admitted >= usize::try_from(cfg.per_peer_burst).unwrap());
             assert!(
-                !sentinel_rates.contains(&rate),
-                "default rate {rate} collides with an f64 sentinel"
+                admitted < usize::try_from(cfg.per_peer_burst).unwrap() * 10,
+                "the flooder is refused in the end"
             );
         }
-        for burst in [cfg.per_peer_burst, cfg.global_burst] {
-            assert!(
-                !sentinel_bursts.contains(&burst),
-                "default burst {burst} collides with a u32 sentinel"
-            );
+        let honest = NodeId::from_bytes([0xFF; 32]);
+        for _ in 0..cfg.per_peer_burst {
+            assert_eq!(limiter.check(&honest), Ok(()));
         }
-        assert_ne!(
-            cfg.max_tracked_per_peer, S_MAX_TRACKED_PER_PEER,
-            "default cap collides with the usize sentinel"
-        );
     }
 }
 
 /// `RateLimitConfig::default()` must stay equal to the DHT resolved
 /// defaults, as this module's docs claim (the engine `Default` is
-/// documented as "the ADR 022 DHT-layer values").
+/// documented as "the ADR 022 DHT values").
 ///
 /// The two live in different crates with no shared constant, so nothing but
 /// this test ties them together. Drift would mean every fixture that builds
@@ -150,11 +84,6 @@ fn dht_default_matches_engine_default() {
         from_resolved.per_peer_rate_per_sec
     );
     assert_eq!(engine.per_peer_burst, from_resolved.per_peer_burst);
-    assert_eq!(
-        engine.global_rate_per_sec,
-        from_resolved.global_rate_per_sec
-    );
-    assert_eq!(engine.global_burst, from_resolved.global_burst);
     assert_eq!(
         engine.max_tracked_per_peer,
         from_resolved.max_tracked_per_peer
@@ -181,11 +110,4 @@ fn prune_guard_resets_flag_on_panic() {
         !flag.load(Ordering::Acquire),
         "PruneGuard::drop must release the flag during unwind"
     );
-}
-
-/// Layer label strings are pinned because operators alert on these values.
-#[test]
-fn layer_label_strings_are_stable() {
-    assert_eq!(RejectLayer::PerPeer.as_str(), "per_peer");
-    assert_eq!(RejectLayer::Global.as_str(), "global");
 }

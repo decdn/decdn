@@ -41,7 +41,7 @@ pub use origin::{EmptyOriginDirectory, OriginDirectory};
 pub use participating_set::ConfigParticipatingSet;
 pub use participating_set::ParticipatingSet;
 pub use publish::RepublishScheduler;
-pub use rate_limit::{DhtRateLimiter, DhtRejectLayer};
+pub use rate_limit::DhtRateLimiter;
 pub use records::{AttestedBy, InsertOutcome, RecordStore, RecordStoreConfig};
 pub use routing::{NODE_ID_LEN, NodeId, RoutingTable, xor_distance};
 pub use seated_origins::{SeatedOriginSet, SeatedOrigins};

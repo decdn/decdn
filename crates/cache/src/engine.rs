@@ -254,7 +254,7 @@ enum UnprovenVerdict {
     Read,
     /// The root's listing does not name the hash.
     Absent,
-    /// The budget is spent and nothing says the root holds the hash.
+    /// The budget for the read is spent, and the root may hold the hash.
     Refuse,
 }
 
@@ -2680,7 +2680,7 @@ impl CacheEngine {
                         // so the overrun is the budget's doing.
                         if waited {
                             over_budget = true;
-                            self.count_budget_refusal();
+                            self.count_unseen_budget_refusal();
                         }
                         any_transient = true;
                         if cause.is_none() {
@@ -2763,13 +2763,15 @@ impl CacheEngine {
         }
     }
 
-    /// Spend every root's presence-read budget for the next `hold`
-    /// ([`Self::origin_presence_for_request`]), so a test asserts on a spent
-    /// budget without racing its refill.
+    /// Spend both presence-read budgets of every root for the next `hold`
+    /// ([`Self::origin_presence_for_request`]), so a test asserts on spent
+    /// budgets without racing their refill.
     #[cfg(any(test, feature = "test-util"))]
-    pub fn spend_presence_budget(&self, hold: Duration) {
+    pub fn spend_presence_budgets(&self, hold: Duration) {
+        let until = tokio::time::Instant::now() + hold;
         for live in self.inner.origins.load().iter() {
-            live.budget.spend(tokio::time::Instant::now() + hold);
+            live.budget.spend_unseen(until);
+            live.budget.spend_known(until);
         }
     }
 
@@ -2783,12 +2785,21 @@ impl CacheEngine {
         until: tokio::time::Instant,
     ) -> UnprovenRead {
         let origin = &live.root.origin;
-        // Held content first, so that demand for it leaves the budget to
-        // hashes the node does not know.
-        if matches!(origin.kind(), OriginKind::Filesystem)
-            || self.holds_any(hash).await
-            || live.budget.try_take(tokio::time::Instant::now())
-        {
+        if matches!(origin.kind(), OriginKind::Filesystem) {
+            return UnprovenRead {
+                verdict: UnprovenVerdict::Read,
+                waited: false,
+            };
+        }
+        // Held content first, so that demand for it leaves the unseen budget
+        // to hashes the node does not know.
+        if self.holds_any(hash).await {
+            return UnprovenRead {
+                verdict: self.known_read(live),
+                waited: false,
+            };
+        }
+        if live.budget.take_unseen(tokio::time::Instant::now()) {
             return UnprovenRead {
                 verdict: UnprovenVerdict::Read,
                 waited: false,
@@ -2804,7 +2815,7 @@ impl CacheEngine {
             ),
         };
         let verdict = match listed {
-            Listed::Yes => UnprovenVerdict::Read,
+            Listed::Yes => self.known_read(live),
             Listed::No => {
                 if let Some(m) = &self.inner.metrics {
                     m.origin_presence_listed_absent.inc();
@@ -2812,16 +2823,30 @@ impl CacheEngine {
                 UnprovenVerdict::Absent
             }
             Listed::Unknown => {
-                self.count_budget_refusal();
+                self.count_unseen_budget_refusal();
                 UnprovenVerdict::Refuse
             }
         };
         UnprovenRead { verdict, waited }
     }
 
-    /// Count one root that a request's walk could not read for want of
-    /// presence-read budget.
-    fn count_budget_refusal(&self) {
+    /// Whether a request's walk may read the `.meta` of a hash that the node
+    /// holds or that the listing of `live` names. `Refuse` when the root's
+    /// budget for such reads is spent.
+    fn known_read(&self, live: &LiveRoot) -> UnprovenVerdict {
+        if live.budget.take_known(tokio::time::Instant::now()) {
+            UnprovenVerdict::Read
+        } else {
+            if let Some(m) = &self.inner.metrics {
+                m.origin_presence_known_budget_refusals.inc();
+            }
+            UnprovenVerdict::Refuse
+        }
+    }
+
+    /// Count one root that a request's walk could not read for want of budget
+    /// for unseen hashes.
+    fn count_unseen_budget_refusal(&self) {
         if let Some(m) = &self.inner.metrics {
             m.origin_presence_budget_refusals.inc();
         }
@@ -2923,10 +2948,24 @@ impl CacheEngine {
     /// Walks share the per-root header memo, so each root is read at most
     /// once.
     pub async fn origin_namespaces_holding(&self, hash: Hash) -> Vec<NamespaceId> {
+        self.namespaces_holding(hash, WalkFor::Node).await
+    }
+
+    /// [`Self::origin_namespaces_holding`] for a request from the network,
+    /// whose sender has not paid: each live read of a remote root spends that
+    /// root's presence-read budgets, as [`Self::origin_presence_for_request`]
+    /// does. A namespace whose roots the node may not read now is left out.
+    pub async fn origin_namespaces_holding_for_request(&self, hash: Hash) -> Vec<NamespaceId> {
+        self.namespaces_holding(hash, WalkFor::Request).await
+    }
+
+    /// Each namespace of [`Self::origin_namespaces`] in which a walk for
+    /// `walk` answers `Present` for `hash`, in order.
+    async fn namespaces_holding(&self, hash: Hash, walk: WalkFor) -> Vec<NamespaceId> {
         let mut out = Vec::new();
         for ns in self.origin_namespaces() {
             if matches!(
-                self.origin_presence(hash, ns).await,
+                self.origin_presence_with_proof(hash, ns, false, walk).await,
                 OriginPresence::Present(_)
             ) {
                 out.push(ns);
@@ -3001,13 +3040,14 @@ impl CacheEngine {
     /// budget, so a flood of unseen hashes cannot run up the backend's bill.
     ///
     /// Past the budget, the root's listing answers: a hash it does not name
-    /// is `Absent` with no read, and one it names is read as usual. A root
+    /// is `Absent` with no read, and one it names is worth a read. A root
     /// with no listing refuses: the answer is `OverBudget`, since the root may
     /// hold the blob, and it is not memoised, so a retry is read as soon as
     /// the budget allows. A hash this node already holds, in its store, its
-    /// pins or its origin-held index, is always worth the read, and the read
-    /// takes nothing from the budget. A filesystem root has no budget, because
-    /// its reads cost nothing.
+    /// pins or its origin-held index, is worth a read too. The reads of held
+    /// and listed hashes spend a second, larger budget of the root, and past
+    /// that one the answer is also `OverBudget`. A filesystem root has no
+    /// budget, because its reads cost nothing.
     pub async fn origin_presence_for_request(&self, hash: Hash, ns: NamespaceId) -> OriginPresence {
         self.origin_presence_with_proof(hash, ns, false, WalkFor::Request)
             .await
@@ -3066,13 +3106,13 @@ impl CacheEngine {
             }
             // It says nothing about the hash, so a retry must not meet it
             // again from the memo. A flood causes one for each of its hashes,
-            // so it logs at debug and `origin_presence_budget_refusals`
-            // carries the signal.
+            // so it logs at debug, and `origin_presence_budget_refusals` and
+            // `origin_presence_known_budget_refusals` carry the signal.
             OriginPresence::OverBudget => {
                 tracing::debug!(
                     %hash,
                     cause = probe.cause.as_deref().unwrap_or("none"),
-                    "origin presence read refused: the presence-read budget is spent"
+                    "origin presence read refused: a presence-read budget is spent"
                 );
                 return presence;
             }

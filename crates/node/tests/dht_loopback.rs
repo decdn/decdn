@@ -108,8 +108,6 @@ const fn permissive_dht_rate_config() -> DhtRateLimitConfig {
     DhtRateLimitConfig {
         per_peer_rate_per_sec: 1e6,
         per_peer_burst: u32::MAX,
-        global_rate_per_sec: 1e6,
-        global_burst: u32::MAX,
         max_tracked_per_peer: 4096,
     }
 }
@@ -843,14 +841,11 @@ mod error_codes {
         let server_id = server_sk.public();
         let metrics = Arc::new(Metrics::new());
         let limiter = permissive_limiter(&metrics);
-        // burst=1 on global so the second request on the same connection
-        // hits the cap; per-peer loose so we test the global
-        // path.
+        // One request, refilled far slower than the test runs, so the second
+        // request on the same connection is refused.
         let rate_cfg = DhtRateLimitConfig {
-            per_peer_rate_per_sec: 1e6,
-            per_peer_burst: u32::MAX,
-            global_rate_per_sec: 1.0,
-            global_burst: 1,
+            per_peer_rate_per_sec: 0.001,
+            per_peer_burst: 1,
             max_tracked_per_peer: 4096,
         };
         let rate_limiter = Arc::new(DhtRateLimiter::new(&rate_cfg, Arc::clone(&metrics)));
@@ -892,7 +887,7 @@ mod error_codes {
             .await
             .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
 
-        // First request consumes the global=1 bucket and must succeed.
+        // The first request takes the peer's one token and must succeed.
         let (mut s1, mut r1) = conn
             .open_bi()
             .await
@@ -1357,8 +1352,6 @@ mod batch_store_admission {
         DhtRateLimitConfig {
             per_peer_rate_per_sec: 1e6,
             per_peer_burst: u32::MAX,
-            global_rate_per_sec: 1e6,
-            global_burst: u32::MAX,
             max_tracked_per_peer: 4096,
         }
     }
@@ -1588,12 +1581,9 @@ mod batch_store_admission {
         let holder = NodeId::from_bytes(*client_sk.public().as_bytes());
         let hashes: Vec<[u8; 32]> = (1u8..=6).map(|i| [i; 32]).collect();
         let rate_cfg = DhtRateLimitConfig {
-            // per-peer is the binding layer: burst 4, slow refill so no
-            // tokens come back mid-test.
+            // Burst 4, slow refill so no tokens come back mid-test.
             per_peer_rate_per_sec: 1.0,
             per_peer_burst: 4,
-            global_rate_per_sec: 1e9,
-            global_burst: u32::MAX,
             max_tracked_per_peer: 4096,
         };
         let (ack, records, metrics) = run_batch_store(client_sk, hashes.clone(), rate_cfg).await?;

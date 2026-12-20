@@ -444,7 +444,6 @@ fn warn_if_pins_exceed_cache(cache: &decdn_cache::CacheEngine, cache_size_mb: u6
 fn log_keyspace_gc(kind: &'static str, sweep: Option<(usize, usize)>) {
     if let Some((before, after)) = sweep {
         tracing::debug!(
-            layer = "per_peer",
             before,
             after,
             dropped = before.saturating_sub(after),
