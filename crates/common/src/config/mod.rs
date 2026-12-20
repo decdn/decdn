@@ -3161,7 +3161,7 @@ pub fn resolve_load_shed_into(
 
 /// Resolve `cdn/dht/v1` rate-limit settings (ADR 022 §DHT Rate Limiting).
 ///
-/// A rate of `0.0` paired with a burst of `0` disables the limiter (operator
+/// A rate of `0.0` disables the limiter, whatever the burst (operator
 /// opt-out). Mixing `rate > 0` with `burst == 0` is rejected as a deny-all
 /// corner case, so a typo turns into a config error rather than a black-hole
 /// node.
@@ -3189,7 +3189,7 @@ pub fn resolve_dht_into(
     bag.check(
         per_peer_rate_per_sec == 0.0 || per_peer_burst > 0,
         "dht.rate_limit.per_peer_burst",
-        "dht.rate_limit.per_peer_burst must be > 0 when per_peer_rate_per_sec > 0 (set both to 0 to disable)",
+        "dht.rate_limit.per_peer_burst must be > 0 when per_peer_rate_per_sec > 0 (set the rate to 0 to disable the limiter)",
     );
 
     let max_tracked_per_peer = rate_limit
@@ -3243,7 +3243,7 @@ pub fn resolve_serve_into(
     bag.check(
         per_peer_rate_per_sec == 0.0 || per_peer_burst > 0,
         "serve.rate_limit.per_peer_burst",
-        "serve.rate_limit.per_peer_burst must be > 0 when per_peer_rate_per_sec > 0 (set both to 0 to disable)",
+        "serve.rate_limit.per_peer_burst must be > 0 when per_peer_rate_per_sec > 0 (set the rate to 0 to disable the limiter)",
     );
 
     let max_tracked_per_peer = rate_limit

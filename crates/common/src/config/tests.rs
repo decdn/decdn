@@ -6851,6 +6851,31 @@ fn resolve_dht_max_tracked_per_peer_default_when_field_absent() {
 }
 
 #[test]
+fn resolve_dht_rate_positive_with_zero_burst_rejects() {
+    let d = dht_rl_with(|r| {
+        r.per_peer_rate_per_sec = Some(5.0);
+        r.per_peer_burst = Some(0);
+    });
+    let err = resolve_dht(Some(&d)).expect_err("rate>0+burst=0 must reject");
+    assert!(format!("{err:#}").contains("dht.rate_limit.per_peer_burst"));
+}
+
+/// The rate alone turns a limiter off, so the burst may keep its default.
+#[test]
+fn a_zero_rate_needs_no_zero_burst() {
+    let dht = resolve_dht(Some(&dht_rl_with(|r| {
+        r.per_peer_rate_per_sec = Some(0.0);
+    })))
+    .expect("a zero DHT rate");
+    assert_eq!(dht.per_peer_burst, DEFAULT_DHT_PER_PEER_BURST);
+    let serve = resolve_serve(Some(&serve_rl_with(|r| {
+        r.per_peer_rate_per_sec = Some(0.0);
+    })))
+    .expect("a zero serve rate");
+    assert_eq!(serve.per_peer_burst, DEFAULT_SERVE_PER_PEER_BURST);
+}
+
+#[test]
 fn resolve_dht_accepts_zero_max_tracked_per_peer_as_unbounded() {
     let d = dht_rl_with(|r| r.max_tracked_per_peer = Some(0));
     let resolved = resolve_dht(Some(&d)).expect("0 makes the map unbounded");

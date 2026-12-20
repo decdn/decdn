@@ -828,27 +828,38 @@ rather than restarting.
 or content published in the last few minutes reads as not held, while content in
 the cache still serves.
 
-**Detect:** `decdn_cache_origin_presence_listed_absent_total` or
-`decdn_cache_origin_presence_budget_refusals_total` rising.
+**Detect:** one of these counters rises:
 
-**What it means:** requests for unseen hashes arrive faster than one origin root's
-budget, 20 a second for S3 and 200 for HTTP, usually a flood of random hashes. Each would cost a
-billed read of a `.decdn/{hh}/{H}.meta` object, so the node stops reading and
-answers from a listing of the `.decdn/{hh}/` prefix instead
-([ADR 005 § Request rate limiting](../adr/005-protocol.md#request-rate-limiting)).
+- `decdn_cache_origin_presence_listed_absent_total`
+- `decdn_cache_origin_presence_budget_refusals_total`
+- `decdn_cache_origin_presence_known_budget_refusals_total`
+
+**What it means:** unpaid requests ask for more than one origin root may read for
+them. Each read of a `.decdn/{hh}/{H}.meta` object is billed, so each root has two
+budgets ([ADR 005 § Request rate limiting](../adr/005-protocol.md#request-rate-limiting)):
+
+- For hashes the node has not seen: 20 reads a second for S3 and 200 for HTTP. A
+  flood of random hashes spends it. The node then answers from a listing of the
+  `.decdn/{hh}/` prefix instead of reading.
+- For hashes the node holds, pins or finds in a listing: 2000 reads a second. A
+  flood of published hashes spends it.
+
+What each counter says:
 
 - `listed_absent` is the protection at work. Published content still serves. A
   blob published after the listing appears when the listing expires: one minute
   for each 1000 blobs of its prefix. Until then an origin-only node answers
   `Declined` for it.
-- `budget_refusals` means the node refuses hashes the root may hold until the
-  flood passes. Usually no listing could answer. If `listed_absent` stays flat and
-  listings succeed, the flood names published hashes: those have a budget of their
-  own, 2000 a second for each root. Clients see `NotFound`, which they may
-  retry. On an origin-only node these refusals also count in
-  `decdn_serve_stream_rejected_load_shed_miss_total`.
+- `budget_refusals` means the first budget is spent and no listing could answer,
+  so the node refuses hashes the root may hold until the flood passes.
+- `known_budget_refusals` means the second budget is spent. The node serves what
+  its cache holds and refuses the rest of the root's content until the flood
+  passes.
 
-**Find why there is no listing:**
+Clients see a refusal as `NotFound`, which they may retry. On an origin-only node
+refusals also count in `decdn_serve_stream_rejected_load_shed_miss_total`.
+
+**Find why there is no listing,** when `budget_refusals` rises:
 
 - An HTTP origin has none.
 - `decdn_cache_origin_presence_listing_failures_total` rises: list requests fail.
@@ -864,10 +875,15 @@ answers from a listing of the `.decdn/{hh}/` prefix instead
   wait for it, then answers later ones. Raise that setting. At `DEBUG`, a `listed
   an origin .meta shard` line gives the time each listing took.
 
-**Act:** pin the hashes that must serve through a flood of random hashes
-(`cache.pinned_hashes`). The node reads pinned hashes from the larger budget. To
-slow each peer that floods, lower `per_peer_rate_per_sec` and `per_peer_burst`
-under `[serve.rate_limit]`. That does not stop a flood from many NodeIds.
+**Act:**
+
+- Against random hashes, pin the hashes that must serve (`cache.pinned_hashes`).
+  The node reads pinned hashes from the second budget.
+- Against published hashes a pin does not help by itself. Content in the cache
+  keeps serving, so give the cache room for the content that must serve.
+- To slow each peer that floods, lower `per_peer_rate_per_sec` and
+  `per_peer_burst` under `[serve.rate_limit]`. That does not stop a flood from
+  many NodeIds.
 
 ## Origin misses its own content
 

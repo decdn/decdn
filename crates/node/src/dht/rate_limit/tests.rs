@@ -62,6 +62,11 @@ fn a_disabled_limiter_admits_all() {
     for _ in 0..1000 {
         assert_eq!(lim.check(&peer(1)), Ok(()));
     }
+    assert_eq!(
+        lim.admit_batch_extra(&peer(1), 500),
+        500,
+        "a batch store keeps all its entries"
+    );
 }
 
 // ---- #648: two-stage batch token accounting (ADR 022 § DHT Rate

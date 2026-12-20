@@ -14952,7 +14952,7 @@ async fn a_spent_presence_budget_still_relays_from_a_holder() -> Result<()> {
     let unreachable = decdn_cache::parse_origin_url("http://127.0.0.1:1/")?;
     let root = decdn_cache::test_util::root(Arc::new(decdn_cache::HttpOrigin::new(unreachable)?));
     anyhow::ensure!(cache_s.set_origins(vec![root]).added == 1);
-    cache_s.spend_presence_budget(Duration::from_secs(3600));
+    cache_s.spend_presence_budgets(Duration::from_secs(3600));
     let task_s = spawn_server(ep_s.clone(), handler_s);
 
     let leaf_sk = fresh_key();

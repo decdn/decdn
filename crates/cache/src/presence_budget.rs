@@ -32,13 +32,13 @@ use crate::error::OriginPullError;
 use crate::metrics::CacheMetrics;
 use crate::origin::{MAX_META_SHARD_PAGES, Origin, OriginKind};
 
-/// Time between two unproven reads of a root that can list, once the burst is
-/// spent: 20 a second.
+/// Time between two reads of unseen hashes at a root that can list, once the
+/// burst is spent: 20 a second.
 const READ_INTERVAL: Duration = Duration::from_millis(50);
 /// The same for an HTTP root: 200 a second. It has no listing to fall back
 /// on, so past its budget it refuses content it may hold.
 const HTTP_READ_INTERVAL: Duration = Duration::from_millis(5);
-/// Unproven reads a root that has been idle takes at once.
+/// Reads of unseen hashes a root that has been idle takes at once.
 const READ_BURST: u32 = 200;
 /// Time between two reads of hashes the node holds or a listing names, once
 /// the burst is spent: 2000 a second.
@@ -153,7 +153,7 @@ impl ListingReport {
                 suppressed,
                 error = %format_args!("{err:#}"),
                 "origin `.meta` listing failed; until one succeeds, a request past the \
-                 presence-read budget is answered from the last listing, which hides newer \
+                 budget for unseen hashes is answered from the last listing, which hides newer \
                  content, or refused when there is none that is recent"
             );
         }
@@ -171,7 +171,7 @@ impl ListingReport {
                 shard = %format_args!("{shard:02x}"),
                 suppressed,
                 "an origin `.meta` shard is too long to list; a request for an unseen hash past \
-                 the presence-read budget is refused"
+                 the budget for them is refused"
             );
         }
     }
@@ -278,7 +278,7 @@ impl PresenceBudget {
     }
 
     /// Leave no read of a known hash to take before `until`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn spend_known(&self, until: Instant) {
         self.known.spend(until);
     }

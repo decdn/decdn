@@ -6,9 +6,9 @@
 //! operators can `aws s3 sync` between a filesystem origin and an S3 origin
 //! without rewriting object names.
 //!
-//! Past a root's presence-read budget the engine also lists `.decdn/{hh}/`
-//! prefixes, which needs permission to list the bucket (`s3:ListBucket` on
-//! AWS).
+//! Past a root's budget for unseen hashes the engine also lists
+//! `.decdn/{hh}/` prefixes, which needs permission to list the bucket
+//! (`s3:ListBucket` on AWS).
 //!
 //! Supports plain AWS S3, Cloudflare R2, Backblaze B2, `MinIO`, and any other
 //! S3-compatible service via the `endpoint_url` + `path_style` knobs on

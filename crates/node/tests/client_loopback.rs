@@ -10010,7 +10010,7 @@ async fn a_request_for_an_unseen_hash_spends_the_presence_budget() -> anyhow::Re
             Duration::ZERO,
         )
         .await?;
-        cache.spend_presence_budget(Duration::from_secs(3600));
+        cache.spend_presence_budgets(Duration::from_secs(3600));
 
         let (store, signer, deposit) = seeded_store()?;
         let (target, _server_eth_addr, server_ep, server_task, metrics) = if origin_only {
@@ -10056,6 +10056,121 @@ async fn a_request_for_an_unseen_hash_spends_the_presence_budget() -> anyhow::Re
             "origin_only={origin_only}: {} refusals",
             cache_metrics.origin_presence_budget_refusals.get()
         );
+        shutdown([server_task], [&client_ep, &server_ep]).await?;
+    }
+    Ok(())
+}
+
+/// With every presence-read budget spent, a node still serves what its store
+/// holds, whole or in part, on an origin-only node and on one that relays: a
+/// flood of published hashes must not refuse the node's cache. Its attestation
+/// is past its half-life, so the node would read the backend to sign a fresh
+/// one; that read spends the budget too, and the live attestation stands. A
+/// span the store lacks is refused "not now".
+#[tokio::test(flavor = "multi_thread")]
+async fn spent_presence_budgets_leave_the_store_servable() -> anyhow::Result<()> {
+    use decdn_node::dht::attestation::test_support;
+
+    let group = decdn_cache::CHUNK_GROUP_BYTES;
+    let total = 8 * group;
+    let (part, plaintext, outboard) = synth_blob(usize::try_from(total)?);
+    for origin_only in [true, false] {
+        let cache_dir = tempfile::tempdir()?;
+        let unreachable = decdn_cache::parse_origin_url("http://127.0.0.1:1/")?;
+        let origin = Arc::new(decdn_cache::HttpOrigin::new(unreachable)?);
+        let cache_metrics = Arc::new(CacheMetrics::default());
+        let cache = CacheEngine::open_full(
+            cache_dir.path(),
+            vec![decdn_cache::test_util::root(origin)],
+            16,
+            PinnedHashes::empty(),
+            RetryPolicy::default(),
+            CircuitBreakerPolicy::default(),
+            Some(Arc::clone(&cache_metrics)),
+            Duration::ZERO,
+        )
+        .await?;
+        let whole = *cache.insert_blob(vec![0x5Au8; 4096]).await?.as_bytes();
+        // The front half, and the last group so the store can prove the size.
+        let blob = (&part, plaintext.as_slice(), &outboard);
+        admit_span(&cache, blob, 0, 4 * group).await?;
+        admit_span(&cache, blob, total - group, group).await?;
+        cache.spend_presence_budgets(Duration::from_secs(3600));
+
+        let attestations = test_support::self_signing();
+        let lifetime_us = u64::from(decdn_protocol::DEFAULT_ATTESTATION_TTL_SEC) * 1_000_000;
+        let past_half_life = now_us() - lifetime_us * 3 / 4;
+        for hash in [whole, part] {
+            anyhow::ensure!(attestations.keep(hash, test_support::attest_at(hash, past_half_life)));
+        }
+
+        let server_sk = fresh_key();
+        let server_id = server_sk.public();
+        let metrics = Arc::new(Metrics::new());
+        let handler = build_handler_limited_configured(
+            server_id,
+            &operator_signer(),
+            &metrics,
+            permissive_limiter(&metrics),
+            cache,
+            Arc::new(MemoryPoolStateStore::new()),
+            RATE_PER_MB,
+            16,
+            |deps| {
+                deps.relay_foreign_namespaces = !origin_only;
+                deps.attestations = Some(attestations);
+            },
+        )?;
+        let (server_ep, server_addr) =
+            local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
+        let server_task = spawn_server(server_ep.clone(), handler);
+        let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
+
+        let client_sk = fresh_key();
+        let client_node_id = B256::from(*client_sk.public().as_bytes());
+        let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
+        let conn = client_ep
+            .connect(target, ALPN_CLIENT)
+            .await
+            .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
+        let ext = binding_ext(&PrivateKeySigner::random(), client_node_id)?;
+        let held_span = StreamRequest {
+            byte_len: 4 * group,
+            ..whole_blob_request(part)
+        };
+        for held in [whole_blob_request(whole), held_span] {
+            let (_s, _r, resp, resp_ext) = open_and_read_answer(&conn, &held, Some(&ext)).await?;
+            anyhow::ensure!(
+                resp.body.ok,
+                "origin_only={origin_only}: the store holds the span, got {:?}",
+                resp_ext.error()
+            );
+        }
+        let lacked = StreamRequest {
+            byte_offset: 5 * group,
+            byte_len: group,
+            ..whole_blob_request(part)
+        };
+        let (_s, _r, resp, resp_ext) = open_and_read_answer(&conn, &lacked, Some(&ext)).await?;
+        anyhow::ensure!(!resp.body.ok);
+        anyhow::ensure!(
+            resp_ext.error() == Some(&StreamError::NotFound),
+            "the shortage passes, so the refusal must not read as lasting: {:?}",
+            resp_ext.error()
+        );
+
+        // Each held answer asks for a fresh attestation, and the lacked span
+        // asks whether the backend holds the blob. The origin-only gate asks
+        // before each held answer too.
+        let refusals = cache_metrics.origin_presence_known_budget_refusals.get();
+        let expected = if origin_only { 5 } else { 3 };
+        anyhow::ensure!(
+            refusals == expected,
+            "origin_only={origin_only}: {refusals} refusals, {expected} expected"
+        );
+        anyhow::ensure!(cache_metrics.origin_presence_budget_refusals.get() == 0);
+
+        conn.close(0u32.into(), b"done");
         shutdown([server_task], [&client_ep, &server_ep]).await?;
     }
     Ok(())
@@ -12482,9 +12597,9 @@ async fn a_rate_limited_stream_is_reset_before_its_request_is_read() -> anyhow::
 }
 
 /// #3216: a `NodeId` costs nothing, so peers that flood refuse only their own
-/// streams. Each of 60 peers spends its whole bucket, a peer that floods is
-/// reset over the wire, and a peer with one request to spend still gets a
-/// served answer to its discovery open.
+/// streams. 20 peers each spend a whole default burst, 8000 requests in all,
+/// and are refused. One of them is then reset over the wire, and a new peer
+/// still gets a served answer to its discovery open.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_flood_of_peers_does_not_refuse_an_honest_open() -> anyhow::Result<()> {
     use decdn_node::dht::routing::NodeId;
@@ -12495,13 +12610,13 @@ async fn a_flood_of_peers_does_not_refuse_an_honest_open() -> anyhow::Result<()>
     let server_sk = fresh_key();
     let server_id = server_sk.public();
     let metrics = Arc::new(Metrics::new());
-    // One request per peer, refilled far slower than the test runs.
+    // The default burst, refilled far slower than the test runs.
+    let config = decdn_common::config::ResolvedServe {
+        per_peer_rate_per_sec: 0.001,
+        ..Default::default()
+    };
     let request_limiter = Arc::new(ServeRateLimiter::from_resolved(
-        &decdn_common::config::ResolvedServe {
-            per_peer_rate_per_sec: 0.001,
-            per_peer_burst: 1,
-            max_tracked_per_peer: 4096,
-        },
+        &config,
         Arc::clone(&metrics),
     ));
     let handler = build_handler_limited_configured(
@@ -12520,11 +12635,13 @@ async fn a_flood_of_peers_does_not_refuse_an_honest_open() -> anyhow::Result<()>
     let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
 
     let (flooder_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
-    let flooders = (1..60u8)
+    let flooders = (1..20u8)
         .map(|n| NodeId::from_bytes([n; 32]))
         .chain([NodeId::from_bytes(*flooder_ep.id().as_bytes())]);
     for flooder in flooders {
-        anyhow::ensure!(request_limiter.check(&flooder).is_ok());
+        for _ in 0..config.per_peer_burst {
+            anyhow::ensure!(request_limiter.check(&flooder).is_ok());
+        }
         anyhow::ensure!(request_limiter.check(&flooder).is_err());
     }
 

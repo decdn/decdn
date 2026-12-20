@@ -592,7 +592,7 @@ pub struct DecdnMetrics {
     /// `decdn_dht_rate_limit_rejected_per_peer_total`.
     pub dht_rate_limit_rejected_per_peer: Counter,
     /// `retain_recent` sweeps of the per-peer (`NodeId`) DHT keyed-limiter
-    /// map that actually ran (single-flight CAS won, layer enabled). Bumped
+    /// map that actually ran (single-flight CAS won, limiter enabled). Bumped
     /// from both the lazy-prune path in `DhtRateLimiter::check` and the
     /// periodic `gc_per_peer` GC task. Persistent growth without a matching
     /// drop in `decdn_dht_rate_limit_tracked_per_peer` means the limiter is
@@ -1992,8 +1992,9 @@ pub struct DecdnMetrics {
     /// `decdn_serve_stream_rejected_load_shed_miss_total`: cache-miss serves shed
     /// under node overload, for any of the three shed reasons (concurrency
     /// pressure, egress saturation, or per-client fairness), or on an
-    /// origin-only node whose presence-read budget is spent
-    /// (`decdn_cache_origin_presence_budget_refusals_total`). Sibling of
+    /// origin-only node whose presence-read budget for the hash is spent
+    /// (`decdn_cache_origin_presence_budget_refusals_total`,
+    /// `decdn_cache_origin_presence_known_budget_refusals_total`). Sibling of
     /// `serve_stream_rejected_load_shed_hit` on the cache-class axis.
     pub serve_stream_rejected_load_shed_miss: Counter,
     /// `decdn_serve_frame_accounting_fault_total`: a serve leg refused to cut or

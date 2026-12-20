@@ -309,12 +309,12 @@ Operators set the limit under `[serve.rate_limit]`. A rate of `0` turns it off. 
 **Presence-read budget.** A remote origin root (S3, R2, B2 or HTTP) bills each `.meta` read. A flood of random hashes never repeats a hash, so the memo does not bound it. The node therefore gives each remote root a budget for the reads of unseen hashes that unpaid requests cause. The budget is 20 reads/sec for a root that can list, and 200 reads/sec for an HTTP root. The burst is 200 reads. These values are constants.
 
 - While the budget lasts, an unseen hash costs one `.meta` read.
-- When the budget is spent, the node lists the `.decdn/{hh}/` prefix of the hash. A hash that the listing does not name is not held, and the node does not read it. A hash that the listing names gets its `.meta` read.
+- When the budget is spent, the node lists the `.decdn/{hh}/` prefix of the hash. A hash that the listing does not name is not held, and the node does not read it. The read of a hash that the listing names uses the known-hash read budget below.
 - A listing stands for 60 seconds for each page of 1000 keys. While listings complete, the rate of list requests thus does not grow with the root. Until a listing expires, content published after it reads as not held. An origin-only node answers `Declined` for such content.
 - A root can have no listing: an HTTP origin, a bucket that refuses list requests, or a prefix longer than 8 pages. When its budget is spent, the node does not look in that root for an unseen hash, and a request that nothing else can serve gets `NotFound` ([§ Error Handling and Retry Semantics](#error-handling-and-retry-semantics)). The node does not memoise this refusal, so a retry can succeed.
 - If a new listing fails, the node tries again after 60 seconds. Until then, the last listing stands if it is less than 15 minutes old. An older listing does not stand, and the root then has no listing.
 - If a listing does not complete before the origin walk reaches its time limit, the node refuses the hash in the same way. The listing continues, and later requests use it.
-- A hash that the node holds, pins or has indexed is always worth a read, and its read uses none of this budget. The reads that the node makes for itself use no budget, and neither does a filesystem root.
+- The read of a hash that the node holds, pins or has indexed uses the known-hash read budget, not this one. The reads that the node makes for itself use no budget, and neither does a filesystem root.
 
 An HTTP root has a larger budget because it has no listing. When its budget is spent, the node refuses content that the root can hold.
 
@@ -322,20 +322,24 @@ The node lists only after the budget is spent, because a store bills one list re
 
 Each root has two circuit breakers. One covers the reads of a fill. The other covers all presence reads: the reads for unpaid requests and the reads that the node makes for itself. Failed presence reads cannot stop the range reads of paid streams.
 
-**Known-hash read budget.** A requester that knows many published hashes can cause one read for each, at most once per memo TTL while the memo keeps the answer. The memo does not keep all hashes of a large root. Each remote root therefore has a second budget, for the reads of hashes that the node holds, pins or has indexed, or that a listing names. The budget is 2000 reads/sec with a burst of 5000. These values are constants. When the budget is spent, the node does not look in that root for such a hash, and the request ends as for an unseen hash without a listing. The node does not memoise this refusal. The two budgets are separate, so a flood of random hashes does not spend the budget of published content.
+**Known-hash read budget.** A requester that knows many published hashes can cause one read for each, at most once per memo TTL while the memo keeps the answer. The memo does not keep all hashes of a large root. Each remote root therefore has a second budget, for the reads of hashes that the node holds, pins or has indexed, or that a listing names. The budget is 2000 reads/sec with a burst of 5000. These values are constants. The two budgets are separate, so a flood of random hashes does not spend the budget of published content.
+
+When the known-hash budget is spent, the node does not look in that root for such a hash, and it does not memoise the refusal. The node still serves a span that its store holds, also when it is origin-only. Any other request ends as for an unseen hash without a listing. So a flood that names many published hashes can stop a node from serving the part of its origin that is not in its store, until the flood passes.
+
+A seated origin reads its backend again before it re-signs an attestation that is past its half-life ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)). When a request causes this read, the read uses the same budgets. When they are spent, the node serves with the live attestation that it holds.
 
 **Why these defaults.** One request is one stream, and an honest client opens one stream per pull leg, with up to 100 at once on one connection ([§ Concurrent stream limits](#concurrent-stream-limits)). A discovery open is one stream too, so a fetch spends one request on each candidate before it pays. A node pulling on a cache miss shares one `NodeId` across all its pulls. A requester reads a `RATE_LIMITED` reset as back-off, not as a fault.
 
 **Why NodeId, not signer or IP.** The limiter keys on the connection, not on the voucher signer. A signer key is free to rotate, and a node keeps no per-signer rate memory ([ADR 003](003-payments.md#adr-003-payment-model)). The node keys no limit and no connection count on the source IP. The relay does not show the client address to the node, so an attacker that dials through a relay skips such a limit at no cost. Honest peers behind one NAT share one address, so such a limit refuses them together ([#2505](https://github.com/decdn/decdn/issues/2505)).
 
-**Why no node-wide request limit.** A `NodeId` is free ([ADR 003 § Discovery-open load](003-payments.md#discovery-open-load)). A few peers can thus drain a bucket that all peers share, with streams that carry no request. The node then refuses every honest stream, and the attacker does less work than the node saves. The node instead bounds each scarce resource where a request uses it:
+**Why no node-wide request limit.** A `NodeId` is free ([ADR 003 § Discovery-open load](003-payments.md#discovery-open-load)). A few peers can thus drain a bucket that all peers share, with streams that carry no request. The node then refuses every honest stream, and the attacker does less work than the node saves. The node instead bounds these resources where a request uses them:
 
-- The presence-read budgets bound the origin requests.
+- The presence-read budgets bound the `.meta` reads at each remote origin root.
 - Admission batches the chain reads, and reads the pool of a paying client first ([ADR 003 § Pool solvency and the refundable floor `M`](003-payments.md#pool-solvency-and-the-refundable-floor-m)).
 - An unpaid stream holds no pin, no load-shed slot and no fill ([§ Unpaid streams](#unpaid-streams)).
 - The work pool bounds the connections in service, and each connection has the stream cap and the rate of its peer ([§ Connection lifetime](#connection-lifetime)). A peer that rotates its `NodeId` pays one handshake for each new burst.
 
-The other costs of an unpaid request are the CPU time for its checks and its signed answer, and the upstream work of a miss: a DHT lookup and unpaid opens ([§ Pull-through](#pull-through)). The node has no budget for this upstream work. Each upstream node limits it, because the pulling node is one peer there.
+The other costs of an unpaid request are the CPU time for its checks and its signed answer, and the upstream work of a miss: a DHT lookup and unpaid opens ([§ Pull-through](#pull-through)). The node has no budget for this upstream work. Each upstream node limits the pulling node as one peer. This limit protects the upstream node, not the pulling node: a flood of misses can spend the rate of the pulling node at its upstream nodes, and they then refuse its honest misses too.
 
 #### Payment lanes and concurrent streams
 

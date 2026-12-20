@@ -236,9 +236,9 @@ pub trait Origin: std::fmt::Debug + Send + Sync + 'static {
     /// [`MAX_META_SHARD_PAGES`] pages. It never means an empty shard.
     ///
     /// The engine asks only when a flood of unseen hashes has spent the
-    /// root's presence-read budget, to tell the published hashes from the
-    /// rest. Only S3 overrides it: a filesystem read is free, so that root
-    /// has no budget to spend.
+    /// root's budget for them, to tell the published hashes from the rest.
+    /// Only S3 overrides it: a filesystem read is free, so that root has no
+    /// budget to spend.
     fn list_meta_shard(
         &self,
         _shard: u8,

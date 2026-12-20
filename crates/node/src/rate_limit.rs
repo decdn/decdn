@@ -14,7 +14,9 @@
 //! Distinct from the connection-level [`crate::dispatch::ConnectionLimiter`]:
 //! that limiter caps how many connection handlers run at once; this one caps
 //! the per-request work done on each accepted connection (many requests per
-//! connection on both paths). Together they bound the requests a node admits.
+//! connection on both paths). Together they bound the connections in service
+//! and the rate of each peer, but not the total rate: a fresh `NodeId` brings a
+//! fresh burst.
 //!
 //! # One bucket per peer, and no shared one
 //!

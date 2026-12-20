@@ -571,7 +571,7 @@ pub struct ResolvedObservability {
 
 /// Resolved `cdn/dht/v1` settings (ADR 022).
 ///
-/// A rate of `0.0` with a burst of `0` disables the limiter. The resolver
+/// A rate of `0.0` disables the limiter, whatever the burst. The resolver
 /// guarantees that the rate is finite and `>= 0`, and that the burst is `> 0`
 /// whenever the rate is `> 0` (no deny-all).
 ///
@@ -585,9 +585,8 @@ pub struct ResolvedDht {
     /// Token refill rate for the per-peer (`NodeId`) limiter, in requests/second.
     pub per_peer_rate_per_sec: f64,
     /// Bucket capacity for the per-peer limiter: how many requests one
-    /// peer may send back to back before the refill rate binds. `0` alongside
-    /// a `0.0` rate disables the limiter; `0` against a nonzero rate is
-    /// rejected as a deny-all.
+    /// peer may send back to back before the refill rate binds. `0` against a
+    /// nonzero rate is rejected as a deny-all.
     pub per_peer_burst: u32,
     /// Hard cap on the per-peer (`NodeId`) keyed-limiter map (#645). `0`
     /// => unbounded.
@@ -617,9 +616,8 @@ pub struct ResolvedServe {
     /// requests/second.
     pub per_peer_rate_per_sec: f64,
     /// Bucket capacity for the per-peer limiter: how many requests one peer
-    /// may open back to back before the refill rate binds. `0` alongside a
-    /// `0.0` rate disables the limiter; `0` against a nonzero rate is rejected
-    /// as a deny-all.
+    /// may open back to back before the refill rate binds. `0` against a
+    /// nonzero rate is rejected as a deny-all.
     pub per_peer_burst: u32,
     /// Hard cap on the per-peer (`NodeId`) keyed-limiter map (#645). `0`
     /// => unbounded.

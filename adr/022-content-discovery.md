@@ -234,7 +234,7 @@ The receiving node MUST reject any record whose `holder` does not equal the auth
 
 #### DHT Rate Limiting
 
-`cdn/dht/v1` inbound requests pass one token bucket for each peer **before** any routing-table lookup, quota check or response serialization. The limiter follows the same model and rationale as the `cdn/client/v1` limiter ([ADR 005 § Request rate limiting](005-protocol.md#request-rate-limiting)): the key is the source iroh `NodeId` on the QUIC connection, and no bucket is shared between peers. The default refill is 20 requests/sec and the default burst is 40. When the bucket is empty, the node closes the stream with `RATE_LIMITED`.
+`cdn/dht/v1` inbound requests pass one token bucket for each peer **before** any routing-table lookup, quota check or response serialization. The limiter follows the same model as the `cdn/client/v1` limiter ([ADR 005 § Request rate limiting](005-protocol.md#request-rate-limiting)): the key is the source iroh `NodeId` on the QUIC connection. No bucket is shared between peers, because a `NodeId` is free and a few peers can drain a shared bucket. A peer that rotates its `NodeId` pays one handshake for each new burst. The default refill is 20 requests/sec and the default burst is 40. When the bucket is empty, the node closes the stream with `RATE_LIMITED`.
 
 Each admitted `FindValueRequest`, `FindNodeRequest` or `StoreRequest` costs one token, whatever its contents. Any QUIC client can open a `cdn/dht/v1` connection, and FIND_VALUE and FIND_NODE require no participation, so the limit fires before any work. A request is cheap (`FindValueRequest` is 65 bytes) and its response is expensive (a k-bucket walk and K closer-node entries), which makes unlimited DHT flooding economical.
 

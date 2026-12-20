@@ -887,7 +887,7 @@ mod error_codes {
             .await
             .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
 
-        // First request consumes the global=1 bucket and must succeed.
+        // The first request takes the peer's one token and must succeed.
         let (mut s1, mut r1) = conn
             .open_bi()
             .await

@@ -650,11 +650,12 @@ impl ClientHandler {
         // an unseen pool costs it a `getPool`: a stream of unbound requests for
         // fresh hashes or random `pool_id`s would otherwise spend one of each.
         // A bound request reads the chain once, at admission on its first
-        // voucher, before any fill work. The roots' presence-read budgets and the
-        // admit-read cap bound what bound requests can spend. With no pool-view
-        // wired (dev/test) the admission refuses it. The check reads the binding alone, so a request
-        // that names a pool this node does not accept takes the same path. A
-        // free peer pays on no lane, so it needs no binding.
+        // voucher, before any fill work. The roots' presence-read budgets and
+        // the admit-read cap bound what bound requests can spend. With no
+        // pool-view wired (dev/test) the admission refuses it. The check reads
+        // the binding alone, so a request that names a pool this node does not
+        // accept takes the same path. A free peer pays on no lane, so it needs
+        // no binding.
         if !free && self.wires_pool_views() && verified_client.is_none() {
             self.warn_unbound_request(&peer);
             return self
@@ -689,8 +690,10 @@ impl ClientHandler {
         // proof that does not verify) is NOT an absence, so it refuses for
         // `InternalError`, matching the store-fault handling on the `has()`
         // path below. Both sign `Declined`: this node will not serve the hash
-        // during this fetch. `OverBudget` is a shortage, not an answer, so it
-        // refuses for `LoadShedMiss`, which signs `NotFound`.
+        // during this fetch. `OverBudget` is a shortage, not an answer. It stops
+        // nothing the store can serve, or a flood of published hashes would
+        // refuse this node's whole cache. Any other request it refuses for
+        // `LoadShedMiss`, which signs `NotFound`.
         if !self.relay_foreign_namespaces {
             match self
                 .cache
@@ -711,6 +714,10 @@ impl ClientHandler {
                         .respond_error(&mut send, &req, reason, rate_per_mb)
                         .await;
                 }
+                decdn_cache::OriginPresence::OverBudget
+                    if self
+                        .store_holds_span(hash, req.byte_offset, req.byte_len)
+                        .await => {}
                 // "Not now", as any other shed of miss work: the shortage passes
                 // in a moment, and the client may retry or ask another node.
                 decdn_cache::OriginPresence::OverBudget => {

@@ -2680,7 +2680,7 @@ impl CacheEngine {
                         // so the overrun is the budget's doing.
                         if waited {
                             over_budget = true;
-                            self.count_budget_refusal();
+                            self.count_unseen_budget_refusal();
                         }
                         any_transient = true;
                         if cause.is_none() {
@@ -2763,13 +2763,15 @@ impl CacheEngine {
         }
     }
 
-    /// Spend every root's budget for reads of unseen hashes for the next
-    /// `hold` ([`Self::origin_presence_for_request`]), so a test asserts on a
-    /// spent budget without racing its refill.
+    /// Spend both presence-read budgets of every root for the next `hold`
+    /// ([`Self::origin_presence_for_request`]), so a test asserts on spent
+    /// budgets without racing their refill.
     #[cfg(any(test, feature = "test-util"))]
-    pub fn spend_presence_budget(&self, hold: Duration) {
+    pub fn spend_presence_budgets(&self, hold: Duration) {
+        let until = tokio::time::Instant::now() + hold;
         for live in self.inner.origins.load().iter() {
-            live.budget.spend_unseen(tokio::time::Instant::now() + hold);
+            live.budget.spend_unseen(until);
+            live.budget.spend_known(until);
         }
     }
 
@@ -2821,7 +2823,7 @@ impl CacheEngine {
                 UnprovenVerdict::Absent
             }
             Listed::Unknown => {
-                self.count_budget_refusal();
+                self.count_unseen_budget_refusal();
                 UnprovenVerdict::Refuse
             }
         };
@@ -2835,14 +2837,16 @@ impl CacheEngine {
         if live.budget.take_known(tokio::time::Instant::now()) {
             UnprovenVerdict::Read
         } else {
-            self.count_budget_refusal();
+            if let Some(m) = &self.inner.metrics {
+                m.origin_presence_known_budget_refusals.inc();
+            }
             UnprovenVerdict::Refuse
         }
     }
 
-    /// Count one root that a request's walk could not read for want of
-    /// presence-read budget.
-    fn count_budget_refusal(&self) {
+    /// Count one root that a request's walk could not read for want of budget
+    /// for unseen hashes.
+    fn count_unseen_budget_refusal(&self) {
         if let Some(m) = &self.inner.metrics {
             m.origin_presence_budget_refusals.inc();
         }
@@ -2944,10 +2948,24 @@ impl CacheEngine {
     /// Walks share the per-root header memo, so each root is read at most
     /// once.
     pub async fn origin_namespaces_holding(&self, hash: Hash) -> Vec<NamespaceId> {
+        self.namespaces_holding(hash, WalkFor::Node).await
+    }
+
+    /// [`Self::origin_namespaces_holding`] for a request from the network,
+    /// whose sender has not paid: each live read of a remote root spends that
+    /// root's presence-read budgets, as [`Self::origin_presence_for_request`]
+    /// does. A namespace whose roots the node may not read now is left out.
+    pub async fn origin_namespaces_holding_for_request(&self, hash: Hash) -> Vec<NamespaceId> {
+        self.namespaces_holding(hash, WalkFor::Request).await
+    }
+
+    /// Each namespace of [`Self::origin_namespaces`] in which a walk for
+    /// `walk` answers `Present` for `hash`, in order.
+    async fn namespaces_holding(&self, hash: Hash, walk: WalkFor) -> Vec<NamespaceId> {
         let mut out = Vec::new();
         for ns in self.origin_namespaces() {
             if matches!(
-                self.origin_presence(hash, ns).await,
+                self.origin_presence_with_proof(hash, ns, false, walk).await,
                 OriginPresence::Present(_)
             ) {
                 out.push(ns);
@@ -3088,13 +3106,13 @@ impl CacheEngine {
             }
             // It says nothing about the hash, so a retry must not meet it
             // again from the memo. A flood causes one for each of its hashes,
-            // so it logs at debug and `origin_presence_budget_refusals`
-            // carries the signal.
+            // so it logs at debug, and `origin_presence_budget_refusals` and
+            // `origin_presence_known_budget_refusals` carry the signal.
             OriginPresence::OverBudget => {
                 tracing::debug!(
                     %hash,
                     cause = probe.cause.as_deref().unwrap_or("none"),
-                    "origin presence read refused: the presence-read budget is spent"
+                    "origin presence read refused: a presence-read budget is spent"
                 );
                 return presence;
             }
