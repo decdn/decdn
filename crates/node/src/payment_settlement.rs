@@ -1719,15 +1719,15 @@ async fn read_pools<P: Provider + Clone>(
 
 /// How recently a lane must have accepted a voucher to count as live for the
 /// pool refresh: two refresh intervals, so a lane paying at the voucher cadence
-/// never drops out between two refreshes. Also how long a registered lane may
-/// wait for its first voucher before the refresh drops it.
+/// never drops out between two refreshes. Also the age, counted from
+/// registration, at which the refresh drops a lane that has never paid.
 const LIVE_LANE_WINDOW: Duration = Duration::from_secs(2 * POOL_REFRESH_INTERVAL.as_secs());
 
 /// Re-read every pool and signer with a live lane on `deployment` each
 /// [`POOL_REFRESH_INTERVAL`], forget the lanes of pools a read found
-/// `Closed`, and drop the lanes that carried no voucher within
-/// [`LIVE_LANE_WINDOW`] of their registration
-/// ([`ClientHandler::forget_voucherless_lanes`]). The loop exists because the
+/// `Closed`, and drop each lane that has never paid and was registered at
+/// least [`LIVE_LANE_WINDOW`] ago, or loaded from disk
+/// ([`ClientHandler::forget_unpaid_lanes`]). The loop exists because the
 /// serve path's mid-stream solvency and
 /// signer-cap re-checks read only held reads, so a live stream's reads must
 /// stay at most one interval old.
@@ -1746,7 +1746,7 @@ async fn pool_refresh_loop<P: Provider + Clone + 'static>(
         view.refresh_live(&live).await;
         closed.drain(view.projection()).await;
         handler
-            .forget_voucherless_lanes(deployment, LIVE_LANE_WINDOW)
+            .forget_unpaid_lanes(deployment, LIVE_LANE_WINDOW)
             .await;
     }
 }
