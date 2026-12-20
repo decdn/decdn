@@ -724,7 +724,13 @@ impl<P: Provider + Clone + 'static> PoolSettlementService<P> {
             deployment,
             idle_secs: idle_secs(redeem_interval.as_secs()),
         };
-        let refresher = tokio::spawn(pool_refresh_loop(view, handler, deployment, closed));
+        let refresher = tokio::spawn(pool_refresh_loop(
+            view,
+            handler,
+            deployment,
+            closed,
+            floors.idle,
+        ));
 
         let redeemer = tokio::spawn(redeemer_loop(
             contract.clone(),
@@ -1723,11 +1729,21 @@ async fn read_pools<P: Provider + Clone>(
 /// registration, at which the refresh drops a lane that has never paid.
 const LIVE_LANE_WINDOW: Duration = Duration::from_secs(2 * POOL_REFRESH_INTERVAL.as_secs());
 
+/// How many dust lanes the node keeps per payment pool contract: lanes that owe
+/// less than the idle floor and that no redemption has paid. The redeemer deals
+/// lanes over batches, and a claim below the idle floor redeems only with a
+/// batch that clears the chunk floor. At the default 300 lanes a batch this many
+/// dust lanes fill 55 batches, so 2.75 USDC of other claims at the default
+/// 0.05 USDC chunk floor still clears every batch.
+const MAX_DUST_LANES: usize = 16_384;
+
 /// Re-read every pool and signer with a live lane on `deployment` each
 /// [`POOL_REFRESH_INTERVAL`], forget the lanes of pools a read found
 /// `Closed`, and drop each lane that has never paid and was registered at
 /// least [`LIVE_LANE_WINDOW`] ago, or loaded from disk
-/// ([`ClientHandler::forget_unpaid_lanes`]). The loop exists because the
+/// ([`ClientHandler::forget_unpaid_lanes`]), and the dust lanes above
+/// [`MAX_DUST_LANES`], judged against `idle_floor`
+/// ([`ClientHandler::forget_dust_lanes`]). The loop exists because the
 /// serve path's mid-stream solvency and
 /// signer-cap re-checks read only held reads, so a live stream's reads must
 /// stay at most one interval old.
@@ -1736,6 +1752,7 @@ async fn pool_refresh_loop<P: Provider + Clone + 'static>(
     handler: Arc<ClientHandler>,
     deployment: Deployment,
     closed: ClosedPools,
+    idle_floor: U256,
 ) {
     let mut ticker = tokio::time::interval(POOL_REFRESH_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1747,6 +1764,9 @@ async fn pool_refresh_loop<P: Provider + Clone + 'static>(
         closed.drain(view.projection()).await;
         handler
             .forget_unpaid_lanes(deployment, LIVE_LANE_WINDOW)
+            .await;
+        handler
+            .forget_dust_lanes(deployment, idle_floor, MAX_DUST_LANES)
             .await;
     }
 }

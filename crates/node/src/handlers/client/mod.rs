@@ -455,13 +455,7 @@ impl ClientHandler {
         let mut live: HashMap<B256, std::collections::HashSet<Address>> = HashMap::new();
         let since =
             unix_millis().saturating_sub(u64::try_from(window.as_millis()).unwrap_or(u64::MAX));
-        let handles: Vec<(LaneId, Arc<Mutex<LaneDeliveryState>>)> = self
-            .lanes
-            .iter()
-            .filter(|e| e.key().deployment == deployment)
-            .map(|e| (*e.key(), Arc::clone(e.value())))
-            .collect();
-        for (lane, state) in handles {
+        for (lane, state) in self.lane_handles(deployment) {
             let stamped = state.lock().await.last_voucher_at.load(Ordering::Relaxed);
             if stamped != 0 && stamped >= since {
                 live.entry(lane.key.pool_id)
@@ -2031,38 +2025,13 @@ impl ClientHandler {
             .coarse_clock
             .unix_seconds()
             .saturating_sub(older_than.as_secs());
-        let handles: Vec<(LaneId, Arc<Mutex<LaneDeliveryState>>)> = self
-            .lanes
-            .iter()
-            .filter(|e| e.key().deployment == deployment)
-            .map(|e| (*e.key(), Arc::clone(e.value())))
-            .collect();
         let mut dropped = 0usize;
-        for (lane, state) in handles {
-            let Ok(guard) = state.try_lock() else {
-                continue;
+        for (lane, state) in self.lane_handles(deployment) {
+            let old_and_unpaid = |lane: &LaneDeliveryState| {
+                lane.state.owed().is_zero() && lane.registered_at <= cutoff
             };
-            if !guard.state.owed().is_zero() || guard.registered_at > cutoff {
-                continue;
-            }
-            // The map and `handles` hold the only two handles.
-            if self
-                .lanes
-                .remove_if(&lane, |_, held| Arc::strong_count(held) == 2)
-                .is_none()
-            {
-                continue;
-            }
-            drop(guard);
-            self.tune_lane_gauge(-1);
-            match self.forget_lane(lane).await {
-                Ok(()) => dropped = dropped.saturating_add(1),
-                Err(e) => tracing::warn!(
-                    pool_id = %lane.key.pool_id,
-                    signer = %lane.key.signer,
-                    error = %e,
-                    "failed to drop a lane that has paid nothing"
-                ),
+            if self.forget_lane_if(lane, &state, old_and_unpaid).await {
+                dropped = dropped.saturating_add(1);
             }
         }
         if dropped > 0 {
@@ -2071,6 +2040,123 @@ impl ClientHandler {
             tracing::info!(dropped, "dropped lanes that have paid nothing");
         }
         dropped
+    }
+
+    /// Drop the dust lanes of `deployment` beyond the `keep` with the highest
+    /// claims, from the live map and the lane store (#3277). Returns how many it
+    /// dropped. A dust lane owes more than zero and less than `floor`, and no
+    /// redemption has paid it.
+    ///
+    /// Such a claim does not redeem on its own, so it costs the payer nothing. A
+    /// pool owner can sign a new signer for every request, so without this pass
+    /// such lanes grow without bound, and they dilute the redemption batches the
+    /// small honest claims ride in. The lowest claims go first: to outrank an
+    /// honest lane a payer must owe more, and a batch that owes enough redeems.
+    ///
+    /// The node gives up the claims it drops, and serves the bytes of a replayed
+    /// voucher again, each for less than `floor`. A lane that a redemption has
+    /// paid is kept: the pool pays nothing for a replay of its vouchers. A lane
+    /// that a stream holds or locks is kept, as in [`Self::forget_unpaid_lanes`].
+    /// A returning client registers the lane again, and its next voucher states
+    /// all it has ever paid on the lane.
+    pub async fn forget_dust_lanes(
+        &self,
+        deployment: Deployment,
+        floor: U256,
+        keep: usize,
+    ) -> usize {
+        let Some(route) = self.pool_route(deployment) else {
+            return 0;
+        };
+        let mut dust: Vec<(U256, LaneId, Arc<Mutex<LaneDeliveryState>>)> = self
+            .lane_handles(deployment)
+            .into_iter()
+            .filter_map(|(lane, state)| {
+                let owed = state.try_lock().ok()?.state.owed();
+                (!owed.is_zero() && owed < floor).then_some((owed, lane, state))
+            })
+            .collect();
+        if dust.len() <= keep {
+            return 0;
+        }
+        // The redeemer records a payment on the store row alone. A row that does
+        // not read keeps its lane.
+        dust.retain(|(_, lane, _)| {
+            matches!(route.store.get(lane.key), Ok(Some(row)) if row.paid_cumulative.is_zero())
+        });
+        let excess = dust.len().saturating_sub(keep);
+        dust.sort_unstable_by_key(|(owed, _, _)| *owed);
+        let mut dropped = 0usize;
+        let mut forfeited = U256::ZERO;
+        for (owed, lane, state) in dust {
+            if dropped == excess {
+                break;
+            }
+            // A lane that was paid since the scan keeps its place.
+            let unchanged = |lane: &LaneDeliveryState| lane.state.owed() == owed;
+            if self.forget_lane_if(lane, &state, unchanged).await {
+                dropped = dropped.saturating_add(1);
+                forfeited = forfeited.saturating_add(owed);
+            }
+        }
+        if dropped > 0 {
+            self.metrics
+                .lanes_dropped_dust_by(u64::try_from(dropped).unwrap_or(u64::MAX));
+            tracing::info!(
+                dropped,
+                keep,
+                forfeited_micro_usdc = %forfeited,
+                "dropped the lowest dust lanes above the cap"
+            );
+        }
+        dropped
+    }
+
+    /// Every lane of `deployment` with a handle to its state.
+    fn lane_handles(&self, deployment: Deployment) -> Vec<(LaneId, Arc<Mutex<LaneDeliveryState>>)> {
+        self.lanes
+            .iter()
+            .filter(|e| e.key().deployment == deployment)
+            .map(|e| (*e.key(), Arc::clone(e.value())))
+            .collect()
+    }
+
+    /// Drop `lane` from the live map and the lane store if `condition` holds
+    /// under its lock and nothing but the map and the caller's `state` holds a
+    /// handle to it, so no stream can pay into a dropped lane. Returns whether
+    /// it dropped the lane.
+    async fn forget_lane_if(
+        &self,
+        lane: LaneId,
+        state: &Arc<Mutex<LaneDeliveryState>>,
+        condition: impl FnOnce(&LaneDeliveryState) -> bool,
+    ) -> bool {
+        {
+            let Ok(guard) = state.try_lock() else {
+                return false;
+            };
+            if !condition(&guard)
+                || self
+                    .lanes
+                    .remove_if(&lane, |_, held| Arc::strong_count(held) == 2)
+                    .is_none()
+            {
+                return false;
+            }
+        }
+        self.tune_lane_gauge(-1);
+        match self.forget_lane(lane).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(
+                    pool_id = %lane.key.pool_id,
+                    signer = %lane.key.signer,
+                    error = %e,
+                    "failed to drop a lane from the lane store"
+                );
+                false
+            }
+        }
     }
 
     /// Minimum gap between insufficient-deposit `warn!` lines (#1520).

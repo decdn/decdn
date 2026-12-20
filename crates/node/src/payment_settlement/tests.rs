@@ -285,6 +285,91 @@ fn mocked_getpool_view(
     (view, projection, asserter)
 }
 
+/// The refresh loop trims the dust lanes to [`MAX_DUST_LANES`] on its first pass
+/// (#3277), judged against the idle floor it is given: the one lane above the
+/// cap is the lowest claim below that floor.
+#[tokio::test]
+async fn the_refresh_loop_caps_the_dust_lanes() -> Result<()> {
+    let metrics = Arc::new(Metrics::new());
+    let deployment = Deployment {
+        chain_id: 1,
+        payment_pool: Address::ZERO,
+    };
+    let store: Arc<dyn PoolStateStore> =
+        Arc::new(decdn_incentive::store::MemoryPoolStateStore::new());
+    let dir = tempfile::tempdir()?;
+    let domain = alloy::sol_types::eip712_domain! { name: "t", version: "1", };
+    let deps = crate::handlers::client::ClientHandlerDeps::new(
+        iroh::SecretKey::generate().public(),
+        Arc::clone(&metrics),
+        Arc::new(crate::dispatch::ConnectionLimiter::new(
+            &decdn_common::config::ResolvedSecurity::default(),
+            Arc::clone(&metrics),
+        )),
+        decdn_cache::CacheEngine::open(dir.path(), Vec::new(), 16).await?,
+        Arc::new(alloy::signers::local::PrivateKeySigner::random()),
+        domain.clone(),
+        domain,
+        crate::handlers::client::PoolRoute::new(deployment, Arc::clone(&store)),
+        1,
+        16,
+        U256::ZERO,
+        crate::load_shed::LoadShedController::from_config(
+            &decdn_common::config::ResolvedLoadShed {
+                policy: decdn_common::config::LoadShedPolicyKind::AlwaysAdmit,
+                ..Default::default()
+            },
+        ),
+    );
+    let handler = Arc::new(ClientHandler::new(deps)?);
+    // One lane at the floor, which is no dust, and one dust lane above the cap.
+    // Each dust lane owes two or more, except the lowest.
+    let floor = U256::from(1_000u64);
+    let lanes = u64::try_from(MAX_DUST_LANES)? + 2;
+    let signer = |i: u64| Address::left_padding_from(&(i + 1).to_be_bytes());
+    for i in 0..lanes {
+        let owed = match i {
+            0 => floor,
+            1 => U256::ONE,
+            _ => U256::from(2 + i % 900),
+        };
+        handler.register_lane(
+            deployment,
+            LaneState::hydrate(
+                B256::repeat_byte(0x44),
+                signer(i),
+                SELLER,
+                U256::from(1_000_000u64),
+                u64::MAX,
+                owed,
+                U256::ZERO,
+                Some([9u8; 65]),
+                decdn_incentive::LaneChain::NONE,
+            ),
+        )?;
+    }
+
+    let (view, _projection, _asserter) = mocked_getpool_view(None);
+    let closed = ClosedPools {
+        deployment,
+        self_address: SELLER,
+        handler: Arc::clone(&handler),
+        store: Arc::clone(&store),
+        paid: PaidWatermarks::default(),
+        rejected: RejectedClaims::default(),
+    };
+    tokio::time::pause();
+    let refresh = pool_refresh_loop(Arc::new(view), handler, deployment, closed, floor);
+    // Long enough for one pass.
+    let _elapsed = tokio::time::timeout(POOL_REFRESH_INTERVAL * 3 / 2, refresh).await;
+
+    let kept: HashSet<Address> = store.load_all()?.iter().map(|lane| lane.signer).collect();
+    assert_eq!(kept.len(), MAX_DUST_LANES + 1);
+    assert!(kept.contains(&signer(0)), "a lane at the floor is no dust");
+    assert!(!kept.contains(&signer(1)), "the lowest claim goes");
+    ensure_metric_lines(&metrics, &["decdn_lanes_dropped_dust_total 1"])
+}
+
 /// Admit path (i): a pool the projection has not observed triggers ONE
 /// `getPool`; a solvent pool is folded into the projection and admitted. A
 /// second request is a projection hit and issues no further `getPool`.
