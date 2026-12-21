@@ -292,7 +292,8 @@ pub fn pool_flags(chain: &ChainFixture) -> Vec<String> {
 
 /// The flags every public `gateway` here takes: a region to follow, the
 /// anvil `ContentBlacklist` to read it from (which no built-in chain names),
-/// and `--no-challenge`, since the tests pull as clients outside a browser.
+/// and a challenge threshold no blob reaches, since the tests pull as
+/// clients outside a browser.
 #[must_use]
 pub fn public_gateway_flags(chain: &ChainFixture) -> Vec<String> {
     vec![
@@ -300,7 +301,8 @@ pub fn public_gateway_flags(chain: &ChainFixture) -> Vec<String> {
         "US".into(),
         "--content-blacklist-address".into(),
         chain.addrs().content_blacklist.to_string(),
-        "--no-challenge".into(),
+        "--challenge-above-mb".into(),
+        "1048576".into(),
     ]
 }
 

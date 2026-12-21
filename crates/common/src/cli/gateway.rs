@@ -84,12 +84,18 @@ pub struct PublicArgs {
     )]
     pub namespace: Option<u64>,
 
-    /// Start a pull for any client. Without it, a request the cache cannot
-    /// answer needs a clearance: a browser earns one by solving a proof of
-    /// work on an interstitial page, and any other client gets a 403 that
-    /// names the `decdn:` URI.
-    #[arg(long, requires = "public_url")]
-    pub no_challenge: bool,
+    /// MiB above which a cache miss needs a clearance, for a capability
+    /// registered with no `challenge_above_mb` of its own. A browser earns a
+    /// clearance by solving a proof of work on an interstitial page, and any
+    /// other client gets a 403 that names the `decdn:` URI. `0` makes every
+    /// cache miss need one.
+    #[arg(
+        long,
+        value_name = "MIB",
+        requires = "public_url",
+        default_value_t = DEFAULT_CHALLENGE_ABOVE_MB
+    )]
+    pub challenge_above_mb: u64,
 
     /// PBKDF2/SHA-256 iterations of one attempt at the proof of work. The
     /// expected attempts are 16 to the power of `--challenge-difficulty`.
@@ -97,7 +103,6 @@ pub struct PublicArgs {
         long,
         value_name = "ITERATIONS",
         requires = "public_url",
-        conflicts_with = "no_challenge",
         default_value_t = DEFAULT_CHALLENGE_COST,
         value_parser = clap::value_parser!(u32).range(1..=1_000_000)
     )]
@@ -109,12 +114,16 @@ pub struct PublicArgs {
         long,
         value_name = "DIGITS",
         requires = "public_url",
-        conflicts_with = "no_challenge",
         default_value_t = DEFAULT_CHALLENGE_DIFFICULTY,
         value_parser = clap::value_parser!(u8).range(1..=6)
     )]
     pub challenge_difficulty: u8,
 }
+
+/// The default `--challenge-above-mb`: a request with no clearance then
+/// costs a capability at most 1 MiB, so 100,000 requests for different
+/// hashes cost about 100 GB of transfer.
+pub const DEFAULT_CHALLENGE_ABOVE_MB: u64 = 1;
 
 /// The default `--challenge-cost`. With [`DEFAULT_CHALLENGE_DIFFICULTY`] a
 /// browser with eight workers on a recent laptop solves in about 0.35 s on

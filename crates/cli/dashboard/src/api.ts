@@ -40,6 +40,13 @@ export interface Capability {
   expiry: number;
   /** The namespaces a scoped capability pays for; absent when unscoped. */
   namespaces?: number[];
+  /** MiB of the largest object it pays for; absent when it sets none. */
+  max_blob_mb?: number;
+  /**
+   * MiB above which it pays only for a client with a clearance; absent
+   * when it takes the gateway's `--challenge-above-mb`.
+   */
+  challenge_above_mb?: number;
   pool: string;
   signer: string;
   spent: boolean;

@@ -37,7 +37,9 @@
   "capabilities": [
     {
       "cap": 20000000,
+      "challenge_above_mb": 0,
       "expiry": 1900000000,
+      "max_blob_mb": 512,
       "namespaces": [
         7
       ],
