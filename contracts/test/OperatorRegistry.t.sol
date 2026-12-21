@@ -356,6 +356,91 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         assertFalse(registry.isParticipating(origin, _ep()));
     }
 
+    /// An operator that lets its run lapse keeps the rest of the deposit: a
+    /// stranger cannot add the last bit of an epoch and burn that rest.
+    function test_fund_byOtherCallerShortOfOneEpochReverts() public {
+        address op = _onboard("op", 1000, 1999e18);
+        address stranger = _newOp("stranger");
+        _warpEpochs(1); // pays 1,000 TOKEN and leaves 999, short of the next epoch
+        _poke(op);
+        uint256 rest = _deposit(op);
+        uint256 minimum = 1000 * _liveRate();
+        assertLt(rest, minimum, "the rest is short of one epoch");
+        uint256 gap = minimum - rest;
+
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.TopUpBelowOneEpoch.selector, gap, minimum));
+        registry.fund(op, gap);
+
+        _warpEpochs(1);
+        registry.poke(op);
+        assertEq(registry.participatingSince(op), 0, "the run lapses");
+        assertEq(_deposit(op), rest, "the rest stays the operator's");
+    }
+
+    /// The minimum is one epoch exactly: one wei less reverts. A top-up of one
+    /// epoch pays for the epoch it adds, so the operator's rest does not burn.
+    function test_fund_byOtherCallerOfOneEpochPaysForItself() public {
+        address op = _onboard("op", 1000, 1999e18);
+        address patron = _newOp("patron");
+        _warpEpochs(1);
+        _poke(op);
+        uint256 rest = _deposit(op);
+        uint256 minimum = 1000 * _liveRate();
+
+        vm.prank(patron);
+        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.TopUpBelowOneEpoch.selector, minimum - 1, minimum));
+        registry.fund(op, minimum - 1);
+
+        vm.prank(patron);
+        registry.fund(op, minimum);
+        assertEq(_deposit(op), rest + minimum);
+
+        _warpEpochs(1);
+        assertTrue(registry.isActive(op), "the top-up pays one more epoch");
+        registry.poke(op);
+        assertEq(_deposit(op), rest, "the top-up paid the whole epoch");
+    }
+
+    /// A run that starts next epoch is a run: the minimum holds from the join.
+    function test_fund_byOtherCallerMinimumHoldsBeforeTheRunStarts() public {
+        address op = _onboard("op", 1000, 1999e18);
+        assertEq(registry.participatingSince(op), _ep() + 1);
+        address stranger = _newOp("stranger");
+        uint256 minimum = 1000 * _liveRate();
+
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.TopUpBelowOneEpoch.selector, 1e18, minimum));
+        registry.fund(op, 1e18);
+    }
+
+    /// The minimum follows what the operator pays, which is its floor when it
+    /// declares less, and the floor its run holds after governance moves it.
+    function test_fund_byOtherCallerMinimumUsesTheRunsFloor() public {
+        vm.prank(admin);
+        registry.setMinDeclaredMbps(500);
+        address op = _onboard("op", 0, 10_000e18);
+        vm.prank(admin);
+        registry.setMinDeclaredMbps(100);
+        address stranger = _newOp("stranger");
+        uint256 minimum = 500 * _liveRate();
+
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.TopUpBelowOneEpoch.selector, 100e18, minimum));
+        registry.fund(op, 100e18);
+
+        vm.prank(stranger);
+        registry.fund(op, minimum);
+        assertEq(_deposit(op), 10_000e18 + minimum);
+    }
+
+    /// The operator adds any amount to its own deposit during a run.
+    function test_fund_bySelfHasNoMinimum() public {
+        address op = _onboard("op", 1000, 1999e18);
+        _fund(op, 1);
+        assertEq(_deposit(op), 1999e18 + 1);
+    }
+
     function test_fund_revertsOnZeroOperatorOrAmount() public {
         address op = _newOp("op");
         vm.prank(op);
@@ -1560,10 +1645,9 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         registry.setMinDeclaredMbps(200);
 
         _warpEpochs(1);
-        vm.prank(admin);
-        registry.fund(op, 1); // settle without a declaration
-        assertEq(_deposit(op), 100_000e18 + 1 - 500e18, "the cut does not reach the run by itself");
-        assertEq(registry.participatingSince(op), e0 + 1, "a third-party top-up keeps the run");
+        registry.poke(op); // settle without a declaration
+        assertEq(_deposit(op), 100_000e18 - 500e18, "the cut does not reach the run by itself");
+        assertEq(registry.participatingSince(op), e0 + 1, "a poke keeps the run");
         assertEq(registry.floorMbps(op), 500);
 
         _declare(op, 0);
@@ -1574,7 +1658,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         _warpEpochs(1);
         uint256 r2 = _liveRate();
         _poke(op);
-        assertEq(_deposit(op), 100_000e18 + 1 - 500e18 - 200 * r2);
+        assertEq(_deposit(op), 100_000e18 - 500e18 - 200 * r2);
     }
 
     function test_floor_declareNeverRaisesTheFloor() public {
@@ -2081,6 +2165,9 @@ contract OperatorRegistryHandler is Test {
     uint256 public ghostHolderBurn;
     /// Set when a fund from a caller other than the operator starts a run.
     bool public ghostThirdPartyJoined;
+    /// Set when a fund from a caller other than the operator adds less than
+    /// one epoch's burn to a live run.
+    bool public ghostShortTopUpLanded;
 
     constructor(OperatorRegistry registry_, Token token_, address admin_) {
         registry = registry_;
@@ -2101,13 +2188,16 @@ contract OperatorRegistryHandler is Test {
     }
 
     /// A fund from the handler: never the operator, so it never starts a
-    /// run. It may settle a lapse, which ends one.
+    /// run, and it adds at least one epoch's burn to a live one. It may
+    /// settle a lapse, which ends one.
     function fund(uint256 seed, uint256 amount) external {
         address op = _actor(seed);
         amount = bound(amount, 1, 3000e18);
         uint64 before = registry.participatingSince(op);
+        uint256 oneEpoch = registry.effectiveMbps(op) * (registry.k() * token.totalSupply() / 1e18);
         try registry.fund(op, amount) {
             ghostFunded += amount;
+            if (before != 0 && amount < oneEpoch) ghostShortTopUpLanded = true;
             uint64 after_ = registry.participatingSince(op);
             if (after_ != 0 && after_ != before) ghostThirdPartyJoined = true;
         } catch { }
@@ -2244,6 +2334,10 @@ contract OperatorRegistryInvariantTest is Test {
 
     function invariant_thirdPartyFundNeverStartsRun() public view {
         assertFalse(handler.ghostThirdPartyJoined(), "a fund from another caller started a run");
+    }
+
+    function invariant_thirdPartyTopUpPaysAnEpoch() public view {
+        assertFalse(handler.ghostShortTopUpLanded(), "a short top-up from another caller landed on a run");
     }
 
     function invariant_kPositive() public view {

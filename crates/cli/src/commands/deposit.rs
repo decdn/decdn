@@ -9,7 +9,9 @@
 //!   cold wallet can top up a hot operator with `--for`. Only the operator's
 //!   own fund starts a run: a top-up from another wallet only adds to the
 //!   deposit, and a registered operator with no run then starts one with
-//!   `rejoin` from its own key. The default amount is
+//!   `rejoin` from its own key. A top-up of a live run from another wallet
+//!   must pay at least one epoch, or the registry reverts it, so the command
+//!   refuses a smaller one before any send. The default amount is
 //!   [`cli::DEFAULT_DEPOSIT_EPOCHS`] epochs of burn at the operator's
 //!   effective capacity and the live rate (`k × totalSupply / 1e18`), the
 //!   rate the next epoch and a join are priced at. After the send it reads
@@ -343,14 +345,14 @@ async fn run_fund(args: &cli::DepositFundArgs, global_config: Option<&Path>) -> 
 
     let json = args.chain.common.json;
     if args.chain.common.dry_run {
-        // The same balance check the live run makes, so a dry run that
-        // passes is one the live run does not refuse for funds.
-        let balance = check_balance(&session.provider, &plan).await;
+        // The same checks the live run makes, so a dry run that passes is one
+        // the live run does not refuse for the amount or for funds.
+        let checked = check_fund(&session.provider, &plan).await;
         let mut out = io::stdout().lock();
         write_fund_plan(&mut out, &plan, json, &FundOutcome::default(), true)
             .context("failed to write dry-run output")?;
         drop(out);
-        return balance;
+        return checked;
     }
 
     let mut outcome = FundOutcome::default();
@@ -423,6 +425,28 @@ pub(crate) fn no_join_note(plan: &FundPlan, outcome: &FundOutcome) -> Option<Str
     ))
 }
 
+/// Refuse a top-up of another operator's live run that pays less than one
+/// epoch, which the registry reverts with `TopUpBelowOneEpoch`.
+fn check_top_up_minimum(plan: &FundPlan) -> anyhow::Result<()> {
+    let minimum = plan.state.epoch_burn();
+    anyhow::ensure!(
+        plan.payer == plan.operator || plan.state.since == 0 || plan.amount >= minimum,
+        "{} base units is too small a top-up: {:#x} has a live run, and a fund from another \
+         wallet must pay at least one epoch of it, {minimum} base units at the live rate. Pass \
+         `--epochs 1` or more, or fund from the operator's own key, which has no minimum",
+        plan.amount,
+        plan.operator,
+    );
+    Ok(())
+}
+
+/// The checks a live run makes before any send, and a dry run makes too: the
+/// registry takes the amount, and the payer holds it.
+async fn check_fund<P: Provider>(provider: P, plan: &FundPlan) -> anyhow::Result<()> {
+    check_top_up_minimum(plan)?;
+    check_balance(provider, plan).await
+}
+
 /// Refuse a payer whose TOKEN balance is short of the amount.
 async fn check_balance<P: Provider>(provider: P, plan: &FundPlan) -> anyhow::Result<()> {
     let balance = Erc20::new(plan.state.token, provider)
@@ -450,8 +474,8 @@ pub(crate) async fn execute_fund<P: Provider + Clone>(
     plan: &FundPlan,
     outcome: &mut FundOutcome,
 ) -> anyhow::Result<()> {
-    // Balance check before any send so a doomed run fails clean.
-    check_balance(provider.clone(), plan).await?;
+    // Checked before any send so a doomed run fails clean.
+    check_fund(provider.clone(), plan).await?;
     let token = Erc20::new(plan.state.token, provider);
     let allowance = token
         .allowance(plan.payer, plan.registry)
@@ -470,7 +494,10 @@ pub(crate) async fn execute_fund<P: Provider + Clone>(
     chain_ctx::send(
         registry.fund(plan.operator, plan.amount),
         "fund",
-        Some("an address that migrated away takes no deposit"),
+        Some(
+            "an address that migrated away takes no deposit, and a top-up of a live run from \
+             another wallet must pay at least one epoch",
+        ),
         &mut outcome.fund,
     )
     .await?;

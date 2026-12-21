@@ -242,6 +242,9 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     error ParamOutOfBounds(uint256 value, uint256 floor, uint256 ceiling);
     error DeclaredMbpsTooHigh(uint256 mbps, uint256 ceiling);
     error InsufficientDeposit(uint256 requested, uint256 available);
+    /// @notice A caller other than the operator topped up a run with less than
+    ///         one epoch's burn.
+    error TopUpBelowOneEpoch(uint256 amount, uint256 minimum);
     error NodeAlreadyRegistered();
     error AddressAlreadyBound(bytes32 currentNodeId);
     error TermsHashMismatch(bytes32 provided, bytes32 expected);
@@ -315,13 +318,21 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     ///         joins from the next epoch if the new deposit covers one epoch
     ///         at the current rate. A fund from any other caller only adds to
     ///         the deposit and never starts a run: a run burns the deposit,
-    ///         so only the operator starts one. Never paused.
+    ///         so only the operator starts one. During a run, a fund from any
+    ///         other caller must pay at least one epoch at the current rate,
+    ///         else it reverts `TopUpBelowOneEpoch`: a smaller one could
+    ///         complete an epoch that the operator's own rest does not cover,
+    ///         and burn that rest. Never paused.
     function fund(address operator, uint256 amount) external nonReentrant burnsCharges {
         if (operator == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
         if (migratedTo[operator] != address(0)) revert AddressMigrated(operator);
         token.safeTransferFrom(msg.sender, address(this), amount);
         Account memory a = _settle(operator);
+        if (a.since != 0 && msg.sender != operator) {
+            uint256 minimum = _effectiveMbps(a.mbps, a.floor) * _rate();
+            if (amount < minimum) revert TopUpBelowOneEpoch(amount, minimum);
+        }
         a.deposit = (uint256(a.deposit) + amount).toUint128();
         // `since == 0` is the "no run" sentinel, never a compared amount.
         // slither-disable-next-line incorrect-equality

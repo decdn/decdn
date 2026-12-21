@@ -147,8 +147,9 @@ contract RegistryCapacityHandler is Test {
         vm.stopPrank();
     }
 
-    /// @notice A fund from a third party, which never starts a run. It may
-    ///         target a retired address, which reverts.
+    /// @notice A fund from a third party, which never starts a run. It
+    ///         reverts when it targets a retired address, or when it adds less
+    ///         than one epoch's burn to a live run.
     function fundOther(uint256 seed, uint256 amount) external observed {
         uint256 i = seed % _lineages.length;
         address[] storage l = _lineages[i];
@@ -157,9 +158,15 @@ contract RegistryCapacityHandler is Test {
         token.approve(address(registry), amount);
         bool retired = registry.migratedTo(op) != address(0);
         bool noRun = registry.floorMbps(op) == 0;
-        if (retired) vm.expectPartialRevert(OperatorRegistry.AddressMigrated.selector);
+        uint256 minimum = registry.effectiveMbps(op) * _nextRate();
+        bool short = registry.participatingSince(op) != 0 && amount < minimum;
+        if (retired) {
+            vm.expectPartialRevert(OperatorRegistry.AddressMigrated.selector);
+        } else if (short) {
+            vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.TopUpBelowOneEpoch.selector, amount, minimum));
+        }
         registry.fund(op, amount);
-        if (retired) return;
+        if (retired || short) return;
         ghostIn[i] += amount;
         if (noRun && (registry.floorMbps(op) != 0 || registry.participatingSince(op) != 0)) {
             ghostThirdPartyStartedRun = true;

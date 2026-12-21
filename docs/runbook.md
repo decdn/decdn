@@ -758,7 +758,8 @@ before the snapshot of the proposal.
    another operator from this wallet). A `fund` from the operator's own key
    for a registered operator with no run also starts a new run from the next
    epoch. A `--for` top-up from another wallet never starts a run, so follow
-   it with step 2.
+   it with step 2. While the operator still has a run, a `--for` top-up must
+   pay at least one epoch (`--epochs 1`).
 2. If the deposit already covers an epoch, start the run without new TOKEN
    with `decdn node deposit rejoin`.
 3. The node participates again from the next epoch. Tenure, and with it the

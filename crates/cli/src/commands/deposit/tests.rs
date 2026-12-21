@@ -428,6 +428,67 @@ fn a_top_up_from_another_wallet_points_at_rejoin() {
     assert!(no_join_note(&p, &joined).is_none());
 }
 
+/// The registry refuses a top-up of a live run from another wallet that pays
+/// less than one epoch, so the CLI refuses it before the `approve`.
+#[test]
+fn a_short_top_up_of_a_live_run_from_another_wallet_is_refused() {
+    let mut p = fund_plan(None);
+    p.state.since = 7;
+    p.amount = U256::from(99u64);
+    let err = check_top_up_minimum(&p).unwrap_err().to_string();
+    assert!(err.contains(&format!("{:#x}", p.operator)), "{err}");
+    assert!(
+        err.contains("100 base units"),
+        "names one epoch's burn: {err}"
+    );
+    assert!(err.contains("99"), "names the amount: {err}");
+    assert!(err.contains("--epochs 1"), "names a way out: {err}");
+
+    p.amount = U256::from(100u64);
+    check_top_up_minimum(&p).unwrap();
+}
+
+/// The minimum guards a live run only against other wallets: the operator
+/// adds any amount to its own deposit, and a deposit with no run burns
+/// nothing.
+#[test]
+fn a_short_fund_passes_from_the_operator_or_with_no_run() {
+    let mut own = fund_plan(None);
+    own.state.since = 7;
+    own.amount = U256::from(1u64);
+    own.payer = own.operator;
+    check_top_up_minimum(&own).unwrap();
+
+    let mut no_run = fund_plan(None);
+    no_run.amount = U256::from(1u64);
+    assert_eq!(no_run.state.since, 0);
+    check_top_up_minimum(&no_run).unwrap();
+}
+
+/// The refusal comes before any send, so no `approve` is left behind.
+#[tokio::test]
+async fn a_refused_top_up_sends_nothing() {
+    use alloy::sol_types::SolValue;
+    use decdn_incentive::test_rpc::{ScriptedRpc, mined_receipt};
+
+    let mut p = fund_plan(None);
+    p.state.since = 7;
+    p.amount = U256::from(99u64);
+    // The balance and the allowance both cover the amount, so only the
+    // minimum can stop the `fund`.
+    let rpc = ScriptedRpc::mined(mined_receipt(p.registry, Vec::new()))
+        .answering_calls([U256::MAX.abi_encode().into(), U256::MAX.abi_encode().into()]);
+    let provider = rpc.clone().provider();
+    let registry = OperatorRegistry::new(p.registry, provider.clone());
+    let mut outcome = FundOutcome::default();
+    let err = execute_fund(&registry, provider, &p, &mut outcome)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("too small a top-up"), "{err:#}");
+    assert!(rpc.sent_inputs().is_empty());
+    assert!(!outcome.submitted());
+}
+
 /// A registered operator with no run, 100 Mbps at 1 TOKEN per Mbps, on a
 /// deposit of 250 TOKEN: two and a half epochs.
 fn lapsed_seat() -> Seat {
