@@ -594,10 +594,10 @@ impl PoolContext {
         Ok(self.with_client_binding(binding))
     }
 
-    /// Attach a pool owner capability so this context's `cdn/client/v1`
-    /// requests carry it to the serving node on every request, letting the
-    /// node register `client_signer` on that signer's first on-chain
-    /// redemption (ADR 003 §Capability delegation). Pass the
+    /// Attach a pool owner capability, which every `cdn/client/v1` request of
+    /// this context carries. A node opens a lane for `client_signer` only from
+    /// a capability presented to it, and attaches the capability to its first
+    /// redemption for the signer (ADR 003 §Capability delegation). Pass the
     /// `SignedCapability` produced by `buyer_pool::self_owned_lane_ctx` /
     /// `issue_self_capability`; a capability whose `signer` doesn't match
     /// `client_signer` or that fails owner-signature recovery only ever hurts
