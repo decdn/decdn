@@ -1851,19 +1851,26 @@ impl ClientHandler {
         };
         let tracked = self.lanes.get(&id).map(|e| Arc::clone(e.value()));
         let registered = match tracked {
-            Some(lane) => {
-                let mut lane = lane.lock().await;
-                let mut next = lane.state.clone();
-                if !next.adopt_capability(&grant) {
-                    return;
+            Some(handle) => {
+                let mut lane = handle.lock().await;
+                if self.lane_is_live(id, &handle) {
+                    let mut next = lane.state.clone();
+                    if !next.adopt_capability(&grant) {
+                        return;
+                    }
+                    // Recorded under the lane's lock, as a voucher is, and before
+                    // the live lane changes: it never holds terms the store refused.
+                    let recorded = self.record_lane(deployment, &next);
+                    if recorded.is_ok() {
+                        lane.state = next;
+                    }
+                    recorded
+                } else {
+                    // The lane was dropped after the lookup: the capability
+                    // registers a fresh lane.
+                    drop(lane);
+                    self.register_lane(deployment, grant)
                 }
-                // Recorded under the lane's lock, as a voucher is, and before
-                // the live lane changes: it never holds terms the store refused.
-                let recorded = self.record_lane(deployment, &next);
-                if recorded.is_ok() {
-                    lane.state = next;
-                }
-                recorded
             }
             None => self.register_lane(deployment, grant),
         };
@@ -2024,6 +2031,17 @@ impl ClientHandler {
         // #1733): the timestamp lives on the lane's delivery state, so its
         // lifecycle follows the lane automatically — no separate activity-map
         // eviction. Only a real removal tunes the lane gauge down.
+        //
+        // The drop holds the lane's lock from the removal to the tombstone. A
+        // proof commits under the same lock and records only while its lane is
+        // live (`lane_is_live`), so no stream writes the row back (#3291). The
+        // handle held here keeps the slot occupied: no other pass removes it
+        // and no registration replaces it before the removal below.
+        let held = self.lanes.get(&lane).map(|e| Arc::clone(e.value()));
+        let _committing = match &held {
+            Some(state) => Some(state.lock().await),
+            None => None,
+        };
         if self.lanes.remove(&lane).is_some() {
             self.tune_lane_gauge(-1);
         }
@@ -2035,6 +2053,16 @@ impl ClientHandler {
         tokio::task::spawn_blocking(move || store.forget(key))
             .await
             .map_err(|e| StoreError::Backend(format!("forget_lane join: {e}")))?
+    }
+
+    /// Whether `state` is still the live map's entry for `lane`. A caller asks
+    /// while it holds `state`'s lock, and records the lane only on `true`:
+    /// [`Self::forget_lane`] drops a lane under that lock, so a stream that
+    /// still holds a dropped lane never writes its row back.
+    fn lane_is_live(&self, lane: LaneId, state: &Arc<Mutex<LaneDeliveryState>>) -> bool {
+        self.lanes
+            .get(&lane)
+            .is_some_and(|entry| Arc::ptr_eq(entry.value(), state))
     }
 
     /// Drop every lane of `deployment` that has paid nothing

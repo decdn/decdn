@@ -325,6 +325,22 @@ impl ClientHandler {
         // streams reading the same watermark and both advancing would lose one.
         let mut guard = lane.lock().await;
 
+        // A lane the node dropped while this stream held it records nothing:
+        // a record would write its row back (#3291). The stream stops as its
+        // next pool check would stop it.
+        if !self.lane_is_live(lane_key, lane) {
+            drop(guard);
+            return self
+                .reject_proof(
+                    send,
+                    "voucher",
+                    &lane_key,
+                    VoucherRejectReason::SignerCapExhausted,
+                    None,
+                )
+                .await;
+        }
+
         // Capability-expiry gate (ADR 003 §Revocation). The node stops accepting
         // vouchers a margin BEFORE the expiry: one redeem interval plus the
         // redeemer's landing slack. The preimage path applies the same gate, so
@@ -531,6 +547,21 @@ impl ClientHandler {
         };
 
         let mut guard = lane.lock().await;
+        // A lane the node dropped while this stream held it records nothing:
+        // a record would write its row back (#3291). The stream stops as its
+        // next pool check would stop it.
+        if !self.lane_is_live(lane_key, lane) {
+            drop(guard);
+            return self
+                .reject_proof(
+                    send,
+                    "reveal",
+                    &lane_key,
+                    VoucherRejectReason::SignerCapExhausted,
+                    None,
+                )
+                .await;
+        }
         // The voucher path's capability-expiry gate. Without it a stream
         // anchored before the margin could keep extending the claim after the
         // redeemer's idle sweep has read it.

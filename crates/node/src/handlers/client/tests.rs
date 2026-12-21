@@ -3540,3 +3540,49 @@ async fn a_last_message_with_no_room_resets_the_stream() -> anyhow::Result<()> {
     server.close().await;
     Ok(())
 }
+
+/// #3291: dropping a lane waits for the lane's lock. A proof that commits under
+/// the lock finds the lane live and records before the drop. A proof that takes
+/// the lock after the drop finds the lane gone, so it records nothing and the
+/// lane's row stays gone.
+#[tokio::test]
+async fn forget_lane_waits_for_a_committing_proof_and_leaves_the_lane_dropped() {
+    let lane = chain_lane(10, 2);
+    let id = tid(lane.key());
+    let store = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
+    store.record(&lane).expect("record the lane");
+    let metrics = Arc::new(Metrics::new());
+    let (handler, _dir) =
+        handler_over_store(&metrics, Arc::clone(&store) as Arc<dyn PoolStateStore>).await;
+    let stream_handle = handler
+        .lanes
+        .get(&id)
+        .map(|e| Arc::clone(e.value()))
+        .expect("the handler loads the lane");
+
+    let committing = stream_handle.lock().await;
+    assert!(handler.lane_is_live(id, &stream_handle));
+    let forget = tokio::spawn({
+        let handler = Arc::clone(&handler);
+        async move { handler.forget_lane(id).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !forget.is_finished(),
+        "the drop waits for the commit's lock"
+    );
+    assert!(handler.lanes.contains_key(&id));
+    drop(committing);
+    forget
+        .await
+        .expect("join the drop")
+        .expect("forget the lane");
+
+    let after_drop = stream_handle.lock().await;
+    assert!(
+        !handler.lane_is_live(id, &stream_handle),
+        "a proof that locks after the drop finds its lane gone"
+    );
+    drop(after_drop);
+    assert!(store.get(lane.key()).expect("read the row").is_none());
+}
