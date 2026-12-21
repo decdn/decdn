@@ -123,6 +123,8 @@ const CAPABILITY: Keys<Capability> = {
   cap: true,
   expiry: true,
   namespaces: true,
+  max_blob_mb: true,
+  challenge_above_mb: true,
   pool: true,
   signer: true,
   spent: true,
@@ -408,14 +410,19 @@ function expectStatus(raw: unknown) {
     expectShape(p, PULL, "active_pulls[]");
     expectShape(p.payer, PAYER, "payer");
   }
-  // `namespaces` appears on a scoped capability alone.
-  const unscoped = Object.fromEntries(
-    Object.entries(CAPABILITY).filter(([key]) => key !== "namespaces"),
-  );
+  // `namespaces` appears on a scoped capability alone, and each size limit
+  // on a capability that sets it.
   s.capabilities.forEach((c) =>
     expectShape(
       c,
-      c.namespaces === undefined ? unscoped : CAPABILITY,
+      Object.fromEntries(
+        Object.entries(CAPABILITY).filter(
+          ([key]) =>
+            !["namespaces", "max_blob_mb", "challenge_above_mb"].includes(
+              key,
+            ) || c[key as keyof Capability] !== undefined,
+        ),
+      ),
       "capabilities[]",
     ),
   );
