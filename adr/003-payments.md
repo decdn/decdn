@@ -58,7 +58,7 @@ Every owner action (`openPool`, `setIssuer`, `revokeIssuer`, `closePool`) checks
 
 A capability is a spending authorization, and the signer chooses the payee. A signer can pay an address it controls, so an owner grants only a cap it accepts being spent at any payee. The cap is the complete bound. A rule that the payee differ from the signer binds nothing, because a signer meets it with one new address.
 
-A `decdn gateway` holds capabilities for keys that it keeps, and pays for the requests of other clients with them. There, the owner also states which content a capability pays for: any content, or only the content of namespaces that the owner signs into a scope. The gateway applies the scope before it pays. Nodes and the contract never see the scope ([Public HTTP Gateway § Scope](appendix-gateway.md#scope)).
+A `decdn gateway` holds capabilities for keys that it keeps, and pays for the requests of other clients with them. There, the owner also states which requests a capability pays for: any request, or only the requests on hosts that the owner signs into a scope. The gateway applies the scope before it pays. Nodes and the contract never see the scope ([Public HTTP Gateway § Scope](appendix-gateway.md#scope)).
 
 **Registration keeps the larger value of each field** for each `(poolId, signer)`. Every capability that lands on-chain for a signer sets `cap` to the larger of the registered and the landed `cap`, and `expiry` to the later of the two. A capability that raises no field is a no-op. The owner is bound by the most generous terms it signed for a signer. An owner that wants separate budgets uses separate signers.
 

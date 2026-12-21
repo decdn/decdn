@@ -16,6 +16,8 @@ Terms used across multiple ADRs. Each entry links to the section that defines it
 | **Discovery open** | A `cdn/client/v1` stream with no voucher that returns a node's signed quote, proven size and coverage ([ADR 005 § Discovery opens](005-protocol.md#discovery-opens)). |
 | **Origin-backed node** | A node configured with an object store, NFS mount or local disk as its origin backend ([ADR 011 § Origin Assignment Authority](011-content-takedown.md#origin-assignment-authority)). |
 | **Origin attestation** | A seated origin's signed, expiring statement that it serves a hash in a namespace ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)). |
+| **Route** | A 32-byte object that maps one URL path of a custom host to one BLAKE3 hash ([Public HTTP Gateway § Routes](appendix-gateway.md#routes)). |
+| **Routes root** | The bucket of a custom host's routes, apart from the origin root, that the host's DNS record names ([Public HTTP Gateway § Routes root](appendix-gateway.md#routes-root)). |
 | **ALPN** | Application-Layer Protocol Negotiation, which names the protocol of a QUIC connection ([ADR 005](005-protocol.md#adr-005-wire-protocol)). |
 
 ## Payments
