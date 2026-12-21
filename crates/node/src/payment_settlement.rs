@@ -716,6 +716,7 @@ impl<P: Provider + Clone + 'static> PoolSettlementService<P> {
             store: Arc::clone(&store),
             paid: paid.clone(),
             rejected: rejected.clone(),
+            metrics: Arc::clone(&metrics),
         };
         if let Some(states) = load_lanes(store.as_ref()) {
             let pools: Vec<PoolId> = states
@@ -926,9 +927,10 @@ const POOL_READ_CONCURRENCY: usize = 8;
 /// one wave of reads, whose first fault stops the batch.
 const POOL_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The lanes of a pool a read found `Closed` (the owner reclaimed it), and the
-/// handler state that tracks them. Forgetting them keeps the lane store from
-/// growing with every pool this node ever served.
+/// The lanes of a pool a read found `Closed` (the owner reclaimed it), the dead
+/// lanes ([`RejectedClaims`]), and the handler state that tracks them.
+/// Forgetting them keeps the lane store from growing with every pool this node
+/// ever served.
 struct ClosedPools {
     deployment: Deployment,
     self_address: Address,
@@ -936,6 +938,7 @@ struct ClosedPools {
     store: Arc<dyn PoolStateStore>,
     paid: PaidWatermarks,
     rejected: RejectedClaims,
+    metrics: Arc<Metrics>,
 }
 
 impl ClosedPools {
@@ -954,22 +957,24 @@ impl ClosedPools {
             if st.pool_id != pool_id || st.provider != self.self_address {
                 continue;
             }
-            self.forget_lane(st.key()).await;
+            self.forget_lane(st.key(), "pool closed").await;
         }
     }
 
-    /// Forget the lane `key`: no further voucher on it can be redeemed.
-    async fn forget_lane(&self, key: LaneKey) {
+    /// Forget the lane `key`: no further voucher on it can be redeemed, for the
+    /// reason `cause` names in the log. Returns whether the lane is gone.
+    async fn forget_lane(&self, key: LaneKey, cause: &'static str) -> bool {
         let lane = LaneId {
             deployment: self.deployment,
             key,
         };
         if let Err(err) = self.handler.forget_lane(lane).await {
-            warn!(error = %err, pool_id = %key.pool_id, signer = %key.signer, "failed to forget an unredeemable lane");
-        } else {
-            self.paid.forget(&key);
-            info!(pool_id = %key.pool_id, signer = %key.signer, "lane unredeemable (pool closed or capability not registrable); dropped tracked lane");
+            warn!(error = %err, pool_id = %key.pool_id, signer = %key.signer, cause, "failed to forget an unredeemable lane");
+            return false;
         }
+        self.paid.forget(&key);
+        info!(pool_id = %key.pool_id, signer = %key.signer, cause, "lane unredeemable; dropped tracked lane");
+        true
     }
 
     /// Forget the lanes of every pool a read found `Closed` since the last
@@ -980,7 +985,9 @@ impl ClosedPools {
             self.forget(pool_id).await;
         }
         for key in self.rejected.take_dead() {
-            self.forget_lane(key).await;
+            if self.forget_lane(key, "capability not registrable").await {
+                self.metrics.lane_dropped_dead();
+            }
         }
     }
 }
@@ -1744,8 +1751,9 @@ const LIVE_LANE_WINDOW: Duration = Duration::from_secs(2 * POOL_REFRESH_INTERVAL
 
 /// Re-read every pool and signer with a live lane on `deployment` each
 /// [`POOL_REFRESH_INTERVAL`], forget the lanes of pools a read found
-/// `Closed`, and drop each lane that has never paid and was registered at
-/// least [`LIVE_LANE_WINDOW`] ago, or loaded from disk
+/// `Closed` and the dead lanes ([`ClosedPools::drain`]), and drop each lane
+/// that has never paid and was registered at least [`LIVE_LANE_WINDOW`] ago, or
+/// loaded from disk
 /// ([`ClientHandler::forget_unpaid_lanes`]). The loop exists because the
 /// serve path's mid-stream solvency and
 /// signer-cap re-checks read only held reads, so a live stream's reads must
@@ -3105,7 +3113,7 @@ fn hold_unpayable(
     let key = lane.key;
     match SignerAuthorization::from_onchain(auth) {
         SignerAuthorization::Unregistered => {
-            warn!(pool_id = %key.pool_id, signer = %key.signer, "redeemMany landed and the pool registered no capability for the lane's signer; forgetting the lane");
+            warn!(pool_id = %key.pool_id, signer = %key.signer, owed = %lane.owed, "redeemMany landed and the pool registered no capability for the lane's signer; forgetting the lane and giving up its claim");
             rejected.hold(key, U256::MAX);
         }
         SignerAuthorization::Registered { cap, expiry, spent }

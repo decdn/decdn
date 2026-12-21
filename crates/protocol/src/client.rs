@@ -1357,7 +1357,7 @@ impl StreamError {
 /// capability has passed its expiry; [`Self::PoolExhausted`] fires when the
 /// pool's remaining deposit can no longer fund further credit;
 /// [`Self::SignerCapExhausted`] fires when the signer's shared cap headroom can
-/// no longer cover a serve floor; the three remaining hash-chain reasons
+/// no longer cover a serve floor, or when the node has dropped the lane; the three remaining hash-chain reasons
 /// ([`Self::ChainIndexZero`], [`Self::UnanchoredPreimage`],
 /// [`Self::ChunkPriceMismatch`]) are raised where the handler holds the
 /// per-stream chain anchor or quoted rate a validation enum cannot see; and
@@ -1424,6 +1424,11 @@ pub enum VoucherRejectReason {
     /// condition is post-auth and leaks nothing an open-time refusal must hide (the
     /// admit-time equivalent is [`StreamError::Unfunded`], spoken only to a proven
     /// requester). Not watermark-gated.
+    ///
+    /// The node also sends it when it has dropped the stream's lane because the
+    /// pool will not register the lane's capability (ADR 003 §Off-chain voucher
+    /// state persistence). A higher cap from the same issuer does not help then:
+    /// the recovery capability comes from the owner or an active issuer.
     SignerCapExhausted,
     /// A released [`ChunkPreimage`] does not hash to the stream's deepest
     /// verified preimage in `index − verified` steps (ADR 003 §Concurrent
@@ -1529,11 +1534,12 @@ impl VoucherRejectReason {
     /// proof was not taken, so the payer rewinds it.
     ///
     /// [`Self::PoolExhausted`] and [`Self::SignerCapExhausted`] are the two
-    /// exceptions. The node writes them from its mid-stream solvency re-checks,
-    /// which run only after it has accepted at least one of the stream's proofs.
-    /// They stop delivery and are no verdict on any proof: the last proof is
-    /// either accepted or still unread, and an unread proof pays for bytes the
-    /// payer received, which a later proof on the lane covers. So the payer
+    /// exceptions. The node writes them when the pool, the lane or the signer's
+    /// cap can no longer pay it, from its mid-stream re-checks or in answer to a
+    /// proof on a lane it has dropped. They stop delivery and are no verdict on
+    /// any proof: the last proof is accepted, still unread, or read and not
+    /// taken, and the payer cannot tell which. An unread proof pays for bytes
+    /// the payer received, which a later proof on the lane covers. So the payer
     /// keeps it. Rewinding an accepted proof would put the payer one proof
     /// behind the node.
     #[must_use]

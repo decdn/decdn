@@ -103,6 +103,7 @@ pub const INBOUND_FAILURE_REASONS: &[&str] = &[
     "decdn_serve_stream_midstream_pool_exhausted_total",
     "decdn_serve_stream_midstream_pool_closed_total",
     "decdn_serve_stream_midstream_signer_cap_exhausted_total",
+    "decdn_serve_stream_midstream_lane_dropped_total",
     "decdn_serve_stream_midstream_blob_too_large_total",
     "decdn_serve_stream_midstream_stalled_total",
     "decdn_serve_stream_terminated_takedown_total",
@@ -888,6 +889,13 @@ pub struct DecdnMetrics {
     /// publisher with small clients.
     /// Operator-visible name: `decdn_lanes_dropped_dust_total`.
     pub lanes_dropped_dust: Counter,
+    /// Lanes dropped because the pool will not register their capability: a
+    /// `redeemMany` that carried it landed, and the pool still holds no
+    /// registration for the signer. The usual cause is an issuer past its
+    /// revocation deadline. The node gives up the whole claim, whatever its
+    /// size; a `warn!` names each lane and what it owed.
+    /// Operator-visible name: `decdn_lanes_dropped_dead_total`.
+    pub lanes_dropped_dead: Counter,
     /// Lanes with value owed that the redeemer skipped because the signer's
     /// capability has expired, or expires within the redeemer's landing slack
     /// (ADR 003 §Revocation). The contract pays 0 for an expired capability, so
@@ -1825,6 +1833,16 @@ pub struct DecdnMetrics {
     /// owner raises the signer's cap or delegates a fresh capability. Visible name:
     /// `decdn_serve_stream_midstream_signer_cap_exhausted_total`.
     pub serve_stream_midstream_signer_cap_exhausted: Counter,
+    /// `decdn_serve_stream_midstream_lane_dropped_total`: paying streams this
+    /// node stopped mid-delivery because it had dropped their lane, on which no
+    /// voucher can redeem: the pool will not register the lane's capability
+    /// (ADR 003 § Off-chain voucher state persistence). The wire reason is
+    /// `SignerCapExhausted`; this counter separates the dropped lane from a
+    /// spent cap (`serve_stream_midstream_signer_cap_exhausted`). A stream whose
+    /// pool closed counts on `serve_stream_midstream_pool_closed` instead. The
+    /// client needs a capability from the pool's owner or an active issuer. A
+    /// `warn!` names each stopped stream.
+    pub serve_stream_midstream_lane_dropped: Counter,
     /// A pull-through serve stopped MID-STREAM because its fill ended at this
     /// node's cap on bytes held for one blob (`max_blob_size`, ADR 005
     /// § Error Handling and Retry Semantics): the node served the bytes that landed and
@@ -2948,6 +2966,9 @@ recorders! {
     /// keeps.
     lanes_dropped_dust_by(n: u64) => lanes_dropped_dust.inc_by(n);
 
+    /// A lane was dropped because the pool will not register its capability.
+    lane_dropped_dead => lanes_dropped_dead.inc();
+
     /// `n` lanes were dropped from a redeem batch by the pre-submit on-chain
     /// watermark reconciliation because the chain already shows them settled to
     /// their claim value (the `redeemMany` no-op guard, avoided before it costs
@@ -3137,6 +3158,9 @@ recorders! {
     /// its shared on-chain `cap` at other nodes after admission, so the headroom the
     /// node holds on the lane no longer covers a serve floor.
     serve_stream_midstream_signer_cap_exhausted => serve_stream_midstream_signer_cap_exhausted.inc();
+
+    /// A live serve stopped mid-stream because the node dropped its lane.
+    serve_stream_midstream_lane_dropped => serve_stream_midstream_lane_dropped.inc();
 
     /// Record a pull-through serve stopped mid-stream with `Declined` because its
     /// fill ended at this node's cap on bytes held for the blob.

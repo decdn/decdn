@@ -451,6 +451,42 @@ async fn the_dust_cap_drops_uncollectable_claims_then_the_lowest() -> Result<()>
     )
 }
 
+/// The refresh drops a dead lane whatever it owes, and counts it as dead. A lane
+/// of a closed pool goes too, and is not counted as dead.
+#[tokio::test]
+async fn a_drain_drops_and_counts_a_dead_lane() -> Result<()> {
+    let metrics = Arc::new(Metrics::new());
+    let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
+    let dead = owed_lane(1, 1_000_000);
+    let mut on_closed_pool = owed_lane(2, 20);
+    on_closed_pool.pool_id = PoolId::from([2u8; 32]);
+    let live = owed_lane(3, 30);
+    for lane in [&dead, &on_closed_pool, &live] {
+        store.record(lane)?;
+    }
+    let (handler, _dir) = handler_over(&store, &metrics).await?;
+    let rejected = RejectedClaims::default();
+    rejected.hold(dead.key(), U256::MAX);
+    let closed = ClosedPools {
+        deployment: test_deployment(),
+        self_address: dead.provider,
+        handler,
+        store: Arc::clone(&store),
+        paid: PaidWatermarks::default(),
+        rejected,
+        metrics: Arc::clone(&metrics),
+    };
+
+    closed.forget(on_closed_pool.pool_id).await;
+    closed.drain(&PoolProjection::new()).await;
+
+    assert_eq!(stored_signers(store.as_ref())?, [3]);
+    ensure_metric_lines(
+        &metrics,
+        &["decdn_lanes_dropped_dead_total 1", "decdn_lanes_open 1"],
+    )
+}
+
 /// The cap does not count a lane the sweep redeemed, in part or in full. It
 /// keeps a lane whose claim grew since the sweep, and drops the next lowest in
 /// its place.

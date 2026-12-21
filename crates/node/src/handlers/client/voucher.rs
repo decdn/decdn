@@ -241,8 +241,9 @@ impl ClientHandler {
     }
 
     /// Verify one proof already read off the stream and commit it to the lane:
-    /// the price check, the signature recovery, the watermark-gated re-checks
-    /// and the advance under the per-lane lock, then the record.
+    /// the price check, the signature recovery, then, under the per-lane lock,
+    /// the live-lane check, the watermark-gated re-checks, the advance and the
+    /// record.
     /// [`Self::commit_one_proof`] calls this for the proof it waits for.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(super) async fn commit_wire_proof(
@@ -326,19 +327,9 @@ impl ClientHandler {
         let mut guard = lane.lock().await;
 
         // A lane the node dropped while this stream held it records nothing:
-        // a record would write its row back (#3291). The stream stops as its
-        // next pool check would stop it.
+        // a record would write its row back (#3291).
         if !self.lane_is_live(lane_key, lane) {
-            drop(guard);
-            return self
-                .reject_proof(
-                    send,
-                    "voucher",
-                    &lane_key,
-                    VoucherRejectReason::SignerCapExhausted,
-                    None,
-                )
-                .await;
+            return Ok(VoucherStop::LaneDropped);
         }
 
         // Capability-expiry gate (ADR 003 §Revocation). The node stops accepting
@@ -548,19 +539,9 @@ impl ClientHandler {
 
         let mut guard = lane.lock().await;
         // A lane the node dropped while this stream held it records nothing:
-        // a record would write its row back (#3291). The stream stops as its
-        // next pool check would stop it.
+        // a record would write its row back (#3291).
         if !self.lane_is_live(lane_key, lane) {
-            drop(guard);
-            return self
-                .reject_proof(
-                    send,
-                    "reveal",
-                    &lane_key,
-                    VoucherRejectReason::SignerCapExhausted,
-                    None,
-                )
-                .await;
+            return Ok(VoucherStop::LaneDropped);
         }
         // The voucher path's capability-expiry gate. Without it a stream
         // anchored before the margin could keep extending the claim after the

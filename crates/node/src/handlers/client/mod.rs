@@ -2017,42 +2017,51 @@ impl ClientHandler {
         }
     }
 
-    /// Drop a settled lane from the live map and the lane store, where the removal
-    /// is a buffered tombstone that the next flush applies to disk. Idempotent —
+    /// Drop a lane no voucher can redeem on from the live map and the lane store,
+    /// where the removal is a buffered tombstone that the next flush applies to
+    /// disk. Waits for the lane's lock, but not for a stream that holds the lane:
+    /// such a stream stops at its next proof or mid-stream re-check. Idempotent —
     /// forgetting an unknown lane is a no-op.
     ///
     /// # Errors
     ///
-    /// Propagates a [`StoreError`] if the store cannot take the tombstone (its
-    /// buffer mutex is poisoned), or if the blocking store task fails to join —
-    /// a panic inside the store, or the runtime shutting down mid-call.
+    /// Returns the [`StoreError`] of a store that refuses to drop the row. The
+    /// lane is kept.
     pub async fn forget_lane(&self, lane: LaneId) -> Result<(), StoreError> {
         // Removing the lane row drops its `last_voucher_at` stamp with it (issue
         // #1733): the timestamp lives on the lane's delivery state, so its
         // lifecycle follows the lane automatically — no separate activity-map
         // eviction. Only a real removal tunes the lane gauge down.
         //
-        // The drop holds the lane's lock from the removal to the tombstone. A
-        // proof commits under the same lock and records only while its lane is
-        // live (`lane_is_live`), so no stream writes the row back (#3291). The
-        // handle held here keeps the slot occupied: no other pass removes it
-        // and no registration replaces it before the removal below.
-        let held = self.lanes.get(&lane).map(|e| Arc::clone(e.value()));
-        let _committing = match &held {
-            Some(state) => Some(state.lock().await),
-            None => None,
-        };
-        if self.lanes.remove(&lane).is_some() {
-            self.tune_lane_gauge(-1);
-        }
+        // The drop holds the lane's lock. A proof commits under the same lock and
+        // records only while its lane is live (`lane_is_live`), so no stream
+        // writes the row back (#3291). The store row goes while the map entry is
+        // locked, as `register_lane` records it, so a client that returns during
+        // the drop registers after it and keeps both its entry and its row.
         let Some(route) = self.pool_route(lane.deployment) else {
             return Ok(());
         };
-        let store = Arc::clone(&route.store);
-        let key = lane.key;
-        tokio::task::spawn_blocking(move || store.forget(key))
-            .await
-            .map_err(|e| StoreError::Backend(format!("forget_lane join: {e}")))?
+        loop {
+            let held = self.lanes.get(&lane).map(|e| Arc::clone(e.value()));
+            let _committing = match &held {
+                Some(state) => Some(state.lock().await),
+                None => None,
+            };
+            match self.lanes.entry(lane) {
+                dashmap::mapref::entry::Entry::Occupied(entry) => {
+                    // A lane registered after the lookup is not the one locked
+                    // here: look it up again.
+                    if !held.as_ref().is_some_and(|h| Arc::ptr_eq(h, entry.get())) {
+                        continue;
+                    }
+                    route.store.forget(lane.key)?;
+                    entry.remove();
+                    self.tune_lane_gauge(-1);
+                }
+                dashmap::mapref::entry::Entry::Vacant(_slot) => route.store.forget(lane.key)?,
+            }
+            return Ok(());
+        }
     }
 
     /// Whether `state` is still the live map's entry for `lane`. A caller asks
@@ -2431,6 +2440,9 @@ enum VoucherStop {
     /// Rejected — the reject frame was written and the stream finishes cleanly;
     /// the loop returns `Ok(())`.
     Rejected,
+    /// The node dropped the stream's lane, so it took no proof. Nothing was
+    /// written.
+    LaneDropped,
     /// No proof came, and the stream must end to make room for another: it has
     /// stalled on a pressured node. Nothing was written.
     Stalled,

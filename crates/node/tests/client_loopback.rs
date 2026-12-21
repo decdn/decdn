@@ -6000,6 +6000,32 @@ async fn spawn_handler_server_with_pool_view(
     tokio::task::JoinHandle<()>,
     Arc<Metrics>,
 )> {
+    let (target, server_ep, server_task, metrics, _handler) = spawn_pool_view_server_with_handler(
+        cache,
+        store,
+        view,
+        recheck_interval,
+        pool_min_remaining_deposit,
+    )
+    .await?;
+    Ok((target, server_ep, server_task, metrics))
+}
+
+/// [`spawn_handler_server_with_pool_view`], also returning the serving
+/// `ClientHandler`.
+async fn spawn_pool_view_server_with_handler(
+    cache: CacheEngine,
+    store: Arc<dyn PoolStateStore>,
+    view: Arc<dyn decdn_node::pool_view::PoolView>,
+    recheck_interval: Duration,
+    pool_min_remaining_deposit: U256,
+) -> anyhow::Result<(
+    EndpointAddr,
+    Endpoint,
+    tokio::task::JoinHandle<()>,
+    Arc<Metrics>,
+    Arc<ClientHandler>,
+)> {
     let server_sk = fresh_key();
     let server_id = server_sk.public();
     let server_eth = operator_signer();
@@ -6020,9 +6046,9 @@ async fn spawn_handler_server_with_pool_view(
         },
     )?;
     let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
-    let server_task = spawn_server(server_ep.clone(), handler);
+    let server_task = spawn_server(server_ep.clone(), Arc::clone(&handler));
     let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
-    Ok((target, server_ep, server_task, metrics))
+    Ok((target, server_ep, server_task, metrics, handler))
 }
 
 /// Mid-stream `PoolExhausted` (ADR 003 §Pool solvency): the `remaining > M` bound
@@ -11760,6 +11786,7 @@ struct MidStreamAfterAccept {
     signer: Arc<PrivateKeySigner>,
     store: Arc<dyn PoolStateStore>,
     metrics: Arc<Metrics>,
+    handler: Arc<ClientHandler>,
     conn: Connection,
     client_ep: Endpoint,
     server_ep: Endpoint,
@@ -11774,8 +11801,8 @@ async fn drive_to_second_interval_awaiting_voucher() -> anyhow::Result<MidStream
     std::mem::forget(cache_tmp); // keep the cache dir for the connection's life
     let (store, signer, _deposit) = seeded_store()?;
 
-    let (target, _server_eth, server_ep, server_task, metrics) =
-        spawn_pipelined_server_with_metrics(cache, Arc::clone(&store)).await?;
+    let (target, _server_eth, server_ep, server_task, metrics, handler) =
+        spawn_fault_server_with_handler(cache, Arc::clone(&store), FaultTiers::None).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
     let conn = client_ep
@@ -11799,11 +11826,228 @@ async fn drive_to_second_interval_awaiting_voucher() -> anyhow::Result<MidStream
         signer,
         store,
         metrics,
+        handler,
         conn,
         client_ep,
         server_ep,
         server_task,
     })
+}
+
+/// Assert the one stream of `metrics` stopped because the node dropped its lane:
+/// the stop counts on its own reason and never as the payer's fault.
+async fn assert_stopped_on_a_dropped_lane(metrics: &Metrics) -> anyhow::Result<()> {
+    support::assert_inbound_failures_attributed(metrics, 1).await?;
+    for (name, want) in [
+        ("decdn_serve_stream_midstream_lane_dropped_total", 1),
+        ("decdn_serve_stream_midstream_signer_cap_exhausted_total", 0),
+        ("decdn_serve_stream_voucher_rejected_total", 0),
+    ] {
+        let got = counter(metrics, name)?;
+        anyhow::ensure!(got == want, "{name}: expected {want}, got {got}");
+    }
+    Ok(())
+}
+
+/// #3291: a voucher that arrives after the node dropped the stream's lane is not
+/// taken, and does not write the lane's row back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_voucher_on_a_dropped_lane_stops_the_stream_and_leaves_no_row() -> anyhow::Result<()> {
+    let mut fx = drive_to_second_interval_awaiting_voucher().await?;
+    let signer = fx.signer.address();
+    fx.handler.forget_lane(lane_id(signer)).await?;
+
+    pay_cumulative(&mut fx.send, &fx.signer, 2 * HARNESS_INTERVAL_BYTES).await?;
+    expect_reject(&mut fx.recv, VoucherRejectReason::SignerCapExhausted).await?;
+    assert_stream_finished(&mut fx.recv).await?;
+
+    anyhow::ensure!(
+        fx.store.get(lane_key(signer))?.is_none(),
+        "the dropped lane's row stays gone"
+    );
+    assert_stopped_on_a_dropped_lane(&fx.metrics).await?;
+    anyhow::ensure!(
+        counter(&fx.metrics, "decdn_vouchers_received_total")? == 1,
+        "only the voucher before the drop was taken"
+    );
+
+    fx.conn.close(0u32.into(), b"done");
+    shutdown([fx.server_task], [&fx.client_ep, &fx.server_ep]).await?;
+    Ok(())
+}
+
+/// #3291: a stream that holds a dropped lane does not pay into the lane that a
+/// new capability registered in its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_voucher_for_a_dropped_lane_leaves_its_replacement_alone() -> anyhow::Result<()> {
+    let mut fx = drive_to_second_interval_awaiting_voucher().await?;
+    let signer = fx.signer.address();
+    fx.handler.forget_lane(lane_id(signer)).await?;
+    fx.handler.register_lane(
+        loopback_deployment(),
+        fresh_lane(signer, U256::from(10_000_000u64)),
+    )?;
+
+    pay_cumulative(&mut fx.send, &fx.signer, 2 * HARNESS_INTERVAL_BYTES).await?;
+    expect_reject(&mut fx.recv, VoucherRejectReason::SignerCapExhausted).await?;
+
+    let row = fx
+        .store
+        .get(lane_key(signer))?
+        .ok_or_else(|| anyhow::anyhow!("the new lane keeps its row"))?;
+    anyhow::ensure!(
+        row.last_amount() == U256::ZERO,
+        "the old stream paid {} into the new lane",
+        row.last_amount()
+    );
+    assert_stopped_on_a_dropped_lane(&fx.metrics).await?;
+
+    fx.conn.close(0u32.into(), b"done");
+    shutdown([fx.server_task], [&fx.client_ep, &fx.server_ep]).await?;
+    Ok(())
+}
+
+/// #3291: the reveal path refuses a dropped lane as the voucher path does. The
+/// first reveal buys a chunk, so the stream is anchored when the lane goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reveal_on_a_dropped_lane_stops_the_stream_and_leaves_no_row() -> anyhow::Result<()> {
+    let payload = vec![0x4Eu8; 8 * 1024 * 1024];
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    let (store, signer, _deposit) = seeded_store()?;
+    let (target, _server_eth, server_ep, server_task, metrics, handler) =
+        spawn_fault_server_with_handler(cache, Arc::clone(&store), FaultTiers::None).await?;
+    let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
+    let conn = client_ep
+        .connect(target, ALPN_CLIENT)
+        .await
+        .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
+    let ext = binding_ext(&signer, B256::from(*client_ep.id().as_bytes()))?;
+    let (mut send, mut recv) = open_paid_stream(&conn, *hash.as_bytes(), Some(&ext)).await?;
+    open_chain(&mut send, &signer, chain_root(), RATE_PER_MB, U256::ZERO, 0).await?;
+    release(&mut send, 1).await?;
+    read_exact_chunks(&mut recv, HARNESS_INTERVAL_BYTES).await?;
+
+    handler.forget_lane(lane_id(signer.address())).await?;
+    release(&mut send, 2).await?;
+    expect_reject(&mut recv, VoucherRejectReason::SignerCapExhausted).await?;
+    assert_stream_finished(&mut recv).await?;
+
+    anyhow::ensure!(
+        store.get(lane_key(signer.address()))?.is_none(),
+        "the dropped lane's row stays gone"
+    );
+    assert_stopped_on_a_dropped_lane(&metrics).await?;
+    anyhow::ensure!(
+        counter(&metrics, "decdn_preimage_reveals_received_total")? == 1,
+        "only the reveal before the drop was taken"
+    );
+
+    conn.close(0u32.into(), b"done");
+    shutdown([server_task], [&client_ep, &server_ep]).await?;
+    Ok(())
+}
+
+/// A stream with credit left sends no proof after its lane goes, so the lane
+/// re-check stops it. The check looks for the stream's own lane: a new lane under
+/// the same key does not keep the old stream alive.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_recheck_stops_a_paid_ahead_stream_on_a_dropped_lane() -> anyhow::Result<()> {
+    let payload = vec![0x4Fu8; 16 * 1024 * 1024];
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    let signer = Arc::new(PrivateKeySigner::random());
+    let view = Arc::new(FixedRemainingPoolView {
+        owner: operator_addr(),
+        remaining: closing_pool_remaining(),
+    });
+    let store = closing_pool_store(&signer)?;
+    let (target, server_ep, server_task, metrics, handler) = spawn_pool_view_server_with_handler(
+        cache,
+        store,
+        view,
+        Duration::ZERO,
+        U256::from(HARNESS_CHUNK_COST),
+    )
+    .await?;
+    // The client's receive window is far under the credit it buys, so the node
+    // cannot send that credit before the lane goes.
+    let client_ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .relay_mode(iroh::RelayMode::Disabled)
+        .transport_config(
+            iroh::endpoint::QuicTransportConfig::builder()
+                .stream_receive_window(VarInt::from_u32(256 * 1024))
+                .build(),
+        )
+        .bind()
+        .await?;
+    let conn = client_ep
+        .connect(target, ALPN_CLIENT)
+        .await
+        .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
+    let ext = binding_ext(&signer, B256::from(*client_ep.id().as_bytes()))?;
+    let (mut send, mut recv) = open_paid_stream(&conn, *hash.as_bytes(), Some(&ext)).await?;
+    pay_cumulative(&mut send, &signer, 8 * HARNESS_INTERVAL_BYTES).await?;
+    let first = tokio::time::timeout(Duration::from_secs(10), read_client_msg(&mut recv)).await??;
+    anyhow::ensure!(
+        matches!(first, ClientMessage::ChunkData(_)),
+        "expected ChunkData, got {first:?}"
+    );
+
+    let id = lane_id(signer.address());
+    handler.forget_lane(id).await?;
+    handler.register_lane(
+        loopback_deployment(),
+        fresh_lane(signer.address(), U256::from(10_000_000u64)),
+    )?;
+    expect_reject(&mut recv, VoucherRejectReason::SignerCapExhausted).await?;
+    assert_stopped_on_a_dropped_lane(&metrics).await?;
+
+    conn.close(0u32.into(), b"done");
+    shutdown([server_task], [&client_ep, &server_ep]).await?;
+    Ok(())
+}
+
+/// The node drops the lanes of a closed pool too. A proof that then arrives
+/// stops the stream as a pool close, with the reason the pool re-check gives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_on_a_closed_pools_dropped_lane_stops_as_a_pool_close() -> anyhow::Result<()> {
+    let payload = vec![0x50u8; 16 * 1024 * 1024];
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    let signer = Arc::new(PrivateKeySigner::random());
+    let (view, closing) = closing_pool_view();
+    let store = closing_pool_store(&signer)?;
+    // The re-check interval outlasts the test, so only the proof meets the
+    // dropped lane.
+    let (target, server_ep, server_task, metrics, handler) = spawn_pool_view_server_with_handler(
+        cache,
+        store,
+        view,
+        Duration::from_secs(3_600),
+        U256::from(HARNESS_CHUNK_COST),
+    )
+    .await?;
+    let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
+    let conn = client_ep
+        .connect(target, ALPN_CLIENT)
+        .await
+        .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
+    let ext = binding_ext(&signer, B256::from(*client_ep.id().as_bytes()))?;
+    let (mut send, mut recv) = open_paid_stream(&conn, *hash.as_bytes(), Some(&ext)).await?;
+    pay_cumulative(&mut send, &signer, HARNESS_INTERVAL_BYTES).await?;
+    read_exact_chunks(&mut recv, HARNESS_INTERVAL_BYTES).await?;
+
+    closing.store(true, std::sync::atomic::Ordering::Relaxed);
+    handler.forget_lane(lane_id(signer.address())).await?;
+    pay_cumulative(&mut send, &signer, 2 * HARNESS_INTERVAL_BYTES).await?;
+    expect_reject(&mut recv, VoucherRejectReason::PoolExhausted).await?;
+    support::assert_inbound_failures_attributed(&metrics, 1).await?;
+    anyhow::ensure!(
+        counter(&metrics, "decdn_serve_stream_midstream_pool_closed_total")? == 1,
+        "the stop must count as a pool close"
+    );
+
+    conn.close(0u32.into(), b"done");
+    shutdown([server_task], [&client_ep, &server_ep]).await?;
+    Ok(())
 }
 
 /// A `BadSignature` proof arriving *after* an accepted voucher is rejected in
