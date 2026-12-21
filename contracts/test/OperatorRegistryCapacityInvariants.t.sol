@@ -149,7 +149,8 @@ contract RegistryCapacityHandler is Test {
 
     /// @notice A fund from a third party, which never starts a run. It
     ///         reverts when it targets a retired address, or when it adds less
-    ///         than one epoch's burn to a live run.
+    ///         than one epoch's burn. The fund settles first, so an operator
+    ///         whose run lapsed is priced as one with no run.
     function fundOther(uint256 seed, uint256 amount) external observed {
         uint256 i = seed % _lineages.length;
         address[] storage l = _lineages[i];
@@ -158,8 +159,9 @@ contract RegistryCapacityHandler is Test {
         token.approve(address(registry), amount);
         bool retired = registry.migratedTo(op) != address(0);
         bool noRun = registry.floorMbps(op) == 0;
-        uint256 minimum = registry.effectiveMbps(op) * _nextRate();
-        bool short = registry.participatingSince(op) != 0 && amount < minimum;
+        uint256 minimum =
+            registry.participatingSince(op) == 0 ? _joinCost(op) : registry.effectiveMbps(op) * _nextRate();
+        bool short = amount < minimum;
         if (retired) {
             vm.expectPartialRevert(OperatorRegistry.AddressMigrated.selector);
         } else if (short) {
@@ -276,15 +278,16 @@ contract RegistryCapacityHandler is Test {
 
     /// @notice Move a lineage's registration to a fresh address that signs
     ///         the acceptance. One time in two a third party funds the target
-    ///         of a live move first, so the move merges a deposit the target
-    ///         already holds.
+    ///         of a live move first, with one epoch's burn or more, so the
+    ///         move merges a deposit the target already holds.
     function migrate(uint256 seed, uint256 preFund) external observed {
         (uint256 i, address from) = _head(seed);
         uint256 pk = _nextPk++;
         address to = vm.addr(pk);
         bool active = registry.isRegistered(from);
         if (active && uint256(keccak256(abi.encode(preFund))) % 2 == 0) {
-            preFund = bound(preFund, 1, 3000e18);
+            uint256 minimum = _joinCost(to);
+            preFund = bound(preFund, minimum, minimum + 3000e18);
             ghostIn[i] += preFund;
             token.approve(address(registry), preFund);
             registry.fund(to, preFund);

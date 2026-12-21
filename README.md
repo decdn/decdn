@@ -269,7 +269,7 @@ and prints a go/no-go summary ([ADR 019](adr/019-node-onboarding.md)).
   [§ The floor](adr/042-participation-and-capacity-burn.md#the-floor)). The node joins the
   DHT from the epoch after its deposit covers one epoch. `decdn node deposit fund
   [--epochs N | --amount X] [--for <addr>]` tops it up (26 epochs by default, from any wallet;
-  a top-up from another wallet never starts a run),
+  a top-up from another wallet pays at least one epoch and never starts a run),
   `decdn node deposit withdraw [--amount X] [--to <addr>]` takes back what is not yet burned,
   and `decdn node declare --mbps <n>` changes the declared capacity from the next epoch.
   `--dry-run` prints the live amounts (it unlocks the keystore first). A deposit that runs out

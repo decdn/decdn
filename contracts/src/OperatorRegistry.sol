@@ -242,8 +242,8 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     error ParamOutOfBounds(uint256 value, uint256 floor, uint256 ceiling);
     error DeclaredMbpsTooHigh(uint256 mbps, uint256 ceiling);
     error InsufficientDeposit(uint256 requested, uint256 available);
-    /// @notice A caller other than the operator topped up a run with less than
-    ///         one epoch's burn.
+    /// @notice A caller other than the operator topped up a deposit with less
+    ///         than one epoch's burn.
     error TopUpBelowOneEpoch(uint256 amount, uint256 minimum);
     error NodeAlreadyRegistered();
     error AddressAlreadyBound(bytes32 currentNodeId);
@@ -318,19 +318,23 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     ///         joins from the next epoch if the new deposit covers one epoch
     ///         at the current rate. A fund from any other caller only adds to
     ///         the deposit and never starts a run: a run burns the deposit,
-    ///         so only the operator starts one. During a run, a fund from any
-    ///         other caller must pay at least one epoch at the current rate,
-    ///         else it reverts `TopUpBelowOneEpoch`: a smaller one could
-    ///         complete an epoch that the operator's own rest does not cover,
-    ///         and burn that rest. Never paused.
+    ///         so only the operator starts one. A fund from any other caller,
+    ///         with or without a run, must pay at least one epoch at
+    ///         `effectiveMbps(operator)` and the current rate, else it reverts
+    ///         `TopUpBelowOneEpoch`: a smaller one could complete an epoch that
+    ///         the operator's own rest does not cover, in this run or the next,
+    ///         and burn more of that rest than the caller paid. The minimum is
+    ///         priced at the time of the call: a later raise of `k` or of the
+    ///         declared capacity can still make an epoch cost more. Never
+    ///         paused.
     function fund(address operator, uint256 amount) external nonReentrant burnsCharges {
         if (operator == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
         if (migratedTo[operator] != address(0)) revert AddressMigrated(operator);
         token.safeTransferFrom(msg.sender, address(this), amount);
         Account memory a = _settle(operator);
-        if (a.since != 0 && msg.sender != operator) {
-            uint256 minimum = _effectiveMbps(a.mbps, a.floor) * _rate();
+        if (msg.sender != operator) {
+            uint256 minimum = _payableMbps(a) * _rate();
             if (amount < minimum) revert TopUpBelowOneEpoch(amount, minimum);
         }
         a.deposit = (uint256(a.deposit) + amount).toUint128();
@@ -785,9 +789,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     ///         minDeclaredMbps)` while no run, which is what a join would
     ///         take.
     function effectiveMbps(address operator) external view returns (uint256) {
-        Account memory a = _accounts[operator];
-        // slither-disable-next-line incorrect-equality
-        return _effectiveMbps(a.mbps, a.since == 0 ? minDeclaredMbps : a.floor);
+        return _payableMbps(_accounts[operator]);
     }
 
     /// @notice The operator's settled deposit and the epoch it is settled
@@ -897,6 +899,14 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
 
     function _effectiveMbps(uint256 mbps, uint256 floor) internal pure returns (uint256) {
         return mbps > floor ? mbps : floor;
+    }
+
+    /// @dev The capacity `a` pays for in each epoch of its run, or would pay
+    ///      for after a join when it holds no run.
+    function _payableMbps(Account memory a) internal view returns (uint256) {
+        // `since == 0` is the "no run" sentinel, never a compared amount.
+        // slither-disable-next-line incorrect-equality
+        return _effectiveMbps(a.mbps, a.since == 0 ? minDeclaredMbps : a.floor);
     }
 
     /// @dev First epoch in `(paidThrough, until]` whose cumulative charge

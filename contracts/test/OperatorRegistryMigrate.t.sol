@@ -277,10 +277,10 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
     /// funding the target cannot block a migration.
     function test_migrate_targetDepositJoinsMovedDeposit() public {
         vm.prank(admin);
-        registry.fund(to, 7);
+        registry.fund(to, 100e18); // one epoch at the floor
         _migrate();
         (uint256 dep,) = registry.depositOf(to);
-        assertEq(dep, 1000e18 + 7);
+        assertEq(dep, 1000e18 + 100e18);
     }
 
     function test_migrate_migratedAddressIsNoTarget() public {
