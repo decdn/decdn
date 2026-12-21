@@ -435,7 +435,7 @@ The other `StreamError` variants are the open-time refusal classes. They ride in
 | 6 | `SpendingCapExhausted` | The voucher exceeds the signer's remaining spending cap | Yes |
 | 7 | `CapabilityExpired` | The signer's capability has passed its expiry by the node's local clock plus its expiry margin. The node checks on every voucher and preimage; settlement gates on `block.timestamp` | No |
 | 8 | `PoolExhausted` | The pool's remaining deposit, minus the refundable floor `M`, can no longer fund the next chunk; or the pool is `Closing` or closed. Sent only after capability ownership is proven | No |
-| 9 | `SignerCapExhausted` | The signer's shared on-chain cap minus spent headroom, across every provider, can no longer cover a serve floor. Sent only after capability ownership is proven ([ADR 003 § Pool solvency](003-payments.md#pool-solvency-and-the-refundable-floor-m)) | No |
+| 9 | `SignerCapExhausted` | The signer's shared on-chain cap minus spent headroom, across every provider, can no longer cover a serve floor, or the node has dropped the stream's lane. Sent only after capability ownership is proven ([ADR 003 § Pool solvency](003-payments.md#pool-solvency-and-the-refundable-floor-m)) | No |
 | 10 | `BadPreimage` | The released value does not hash to the stream's deepest verified preimage in `index − verified` steps | No |
 | 11 | `ChainIndexZero` | `index == 0` | No |
 | 12 | `UnanchoredPreimage` | A preimage arrived on a stream that holds no anchor | No |

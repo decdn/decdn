@@ -248,6 +248,7 @@ The floor `t` is a **gas knob**: a larger `t` means fewer, fatter redemptions. *
 - **Pool solvency.** It stops the stream with `PoolExhausted` when the remaining balance less `M` cannot fund the next chunk. Per-stream throughput is bounded, so `T` bounds over-delivery on a drained pool.
 - **Pool close.** It stops the stream with `PoolExhausted` when the pool is `Closing` or has closed, so the node keeps the whole dispute window to redeem. An owner who rotates a pool stops funding new capabilities on it and calls `closePool` after its streams end.
 - **Signer cap.** It stops the stream with `SignerCapExhausted` when `held_cap − spent` cannot cover a serve floor. `spent` comes from the same folded on-chain redemptions, so the check adds no chain call. An unfolded pre-admission spend over-states headroom, which fails toward serving, and the admission check already refuses a spent signer.
+- **Lane.** It stops the stream with `SignerCapExhausted` when the node has dropped the stream's lane ([Off-chain voucher state persistence](#off-chain-voucher-state-persistence)). The node redeems no voucher on a dropped lane.
 
 The on-chain `min(desired, capRoom, remaining)` stays the backstop for each.
 
@@ -457,7 +458,16 @@ EIP-712 typed data over `{poolId, signer, provider, amount, bytesDelivered, chai
 
 The on-chain protections bound only what the contract accepts. A node that held voucher state only in memory would, after a restart, re-accept an earlier voucher and serve the bytes again.
 
-A node holds each lane's watermark `(last_amount, last_bytes_delivered, chain_root, verified_index, tip)` per `(poolId, signer, provider)`. Storing `tip`, the preimage bytes, makes the chain frontier redeemable after a restart. Per-stream anchors are in memory only. The node MUST advance a lane's watermark as soon as it accepts a voucher or a preimage, before it delivers further bytes. A lane loaded from disk starts with every paid byte claimed. An absent entry equals a never-seen lane. A record exists once the node registers the lane from a verified capability. The node drops an entry after it redeems the lane's full cumulative and sees the redemption on-chain, when the pool is `Closed`, or when a lane that has paid nothing passes a fixed age (otherwise one signer per request grows the store without bound). Such a lane holds no voucher, or only vouchers that open a chain at zero. Its age counts from registration, and a lane loaded from disk has already passed it. The node keeps such an entry while a stream uses it. The node also drops a lane whose capability the pool will not register. After a `redeemMany` that carried the lane's capability lands, the node reads the signer's authorization. If the pool holds no registration for the signer, no voucher on the lane can redeem. The cause is an issuer past its revocation deadline or an expired capability. This drop gives up a claim of any size. The node drops a lane of a `Closed` pool, and such a dead lane, even while a stream uses it. A stream on the lane stops at its next pool check.
+A node holds each lane's watermark `(last_amount, last_bytes_delivered, chain_root, verified_index, tip)` per `(poolId, signer, provider)`. Storing `tip`, the preimage bytes, makes the chain frontier redeemable after a restart. Per-stream anchors are in memory only. The node MUST advance a lane's watermark as soon as it accepts a voucher or a preimage, before it delivers further bytes. A lane loaded from disk starts with every paid byte claimed. An absent entry equals a never-seen lane. A record exists once the node registers the lane from a verified capability.
+
+The node drops a lane's entry in these cases:
+
+- The node redeems the lane's full cumulative and sees the redemption on-chain.
+- The pool is `Closed`.
+- The lane is dead: the pool will not register its capability. After a `redeemMany` that carried the lane's capability lands, the node reads the signer's authorization. If the pool holds no registration for the signer, the lane's capability cannot pay any voucher. The usual cause is an issuer past its revocation deadline. A capability that expires before the redemption lands is the other cause. This drop gives up a claim of any size.
+- The lane has paid nothing and passes a fixed age. Such a lane holds no voucher, or only vouchers that open a chain at zero. Its age counts from registration, and a lane loaded from disk has already passed it. Without this drop, one signer per request grows the store without bound. The node keeps such a lane while a stream uses it.
+
+The node drops a lane of a `Closed` pool and a dead lane even while a stream uses it. A stream on the lane stops at its next mid-stream re-check ([Pool solvency and the refundable floor `M`](#pool-solvency-and-the-refundable-floor-m)).
 
 The node also caps its dust lanes at 16,384 for each `PaymentPool` contract. A dust lane owes more than zero and less than the idle floor, it is idle, and it has no recorded redemption. The node applies the cap after a redemption sweep that finishes without a chain fault, so each dropped claim had a chance to redeem.
 

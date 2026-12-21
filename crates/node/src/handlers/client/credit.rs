@@ -251,8 +251,9 @@ impl ClientHandler {
             return Ok(None);
         }
         guards.last_pool_check = Instant::now();
-        // The settlement service forgets a lane whose capability the pool
-        // will not register: no voucher on it redeems, so the stream stops.
+        // The settlement service forgets a lane of a `Closed` pool and a lane
+        // whose capability the pool will not register: no voucher on it
+        // redeems, so the stream stops.
         if self.pool_view(lane_key.deployment).is_some() && !self.lanes.contains_key(lane_key) {
             let _wait = guards.wait_on_client();
             self.write_reject(send, VoucherRejectReason::SignerCapExhausted, None)
