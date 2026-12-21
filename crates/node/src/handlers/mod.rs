@@ -1,5 +1,5 @@
 //! ALPN protocol handlers. Each handler impls `iroh::protocol::ProtocolHandler`
-//! and is registered on the iroh `Router` by `crate::runtime`.
+//! and is registered on the node's `Router` by `crate::runtime`.
 
 pub mod client;
 pub mod dht;

@@ -492,7 +492,7 @@ grep -rn 'function\|contract\|modifier' adr/  # find Solidity interface referenc
 
 ## Adding a New ALPN Protocol Handler
 
-Each ALPN listed in [ADR 005](adr/005-protocol.md) (`cdn/client/v1`, `cdn/dht/v1`) is served by a struct that implements `iroh::protocol::ProtocolHandler` and is registered on the iroh `Router` at runtime startup. [`crates/node/src/handlers/dht.rs`](crates/node/src/handlers/dht.rs) is the canonical reference for a request–response handler — copy its shape when adding a new handler.
+Each ALPN listed in [ADR 005](adr/005-protocol.md) (`cdn/client/v1`, `cdn/dht/v1`) is served by a struct that implements `iroh::protocol::ProtocolHandler` and is registered on the node's `Router` (`crates/node/src/router.rs`) at runtime startup. [`crates/node/src/handlers/dht.rs`](crates/node/src/handlers/dht.rs) is the canonical reference for a request–response handler — copy its shape when adding a new handler.
 
 The pieces live in two crates, in this order:
 
@@ -593,17 +593,24 @@ pub mod foo;
 
 #### 5. Wire it onto the `Router` in `crates/node/src/runtime/mod.rs`
 
-Construct the handler after `ConnectionLimiter` and `Metrics` exist, then chain it onto the `Router::builder` next to `DhtHandler`:
+Construct the handler after `ConnectionLimiter` and `Metrics` exist, then add it to the handlers of `Router::spawn` next to `DhtHandler`:
 
 ```rust
 let foo_handler = Arc::new(FooHandler::new(/* deps */));
 
-Router::builder(ep.clone())
-    .accept(ClientProtocol::ALPN, ClientProtocol::new(client_handler))
-    .accept(DhtHandler::ALPN, dht_handler)
-    .accept(FooHandler::ALPN, foo_handler)
-    .spawn()
+Router::spawn(
+    ep,
+    vec![
+        (ClientProtocol::ALPN, Box::new(ClientProtocol::new(client_handler))),
+        (DhtHandler::ALPN, Box::new(dht_handler)),
+        (FooHandler::ALPN, Box::new(foo_handler)),
+    ],
+    HandshakeLimits::default(),
+    metrics,
+)
 ```
+
+The node's `Router` calls only `ProtocolHandler::accept`. It never calls `on_accepting` or `shutdown`, and at shutdown it drops the `accept` future.
 
 If your handler holds reloadable state (rates, pinned hashes, security limits), follow the existing pattern in `RuntimeReloadState`: store the value behind `Arc<AtomicU64>` / `Arc<RwLock<…>>` and call `reload_state.attach_*` immediately after construction so a SIGHUP delivered during the rest of startup still finds a target.
 
