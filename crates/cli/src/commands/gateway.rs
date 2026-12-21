@@ -1811,6 +1811,7 @@ impl Gateway {
                     "the host's routes root could not be read\n",
                 ));
             }
+            routes::Found::Busy(retry) => return Some(route_reads_spent(retry)),
         };
         let uri = DecdnUri::new(hash, UriTarget::Blob, Some(namespace));
         Some(
@@ -4356,10 +4357,21 @@ fn cannot_pay(uri: &DecdnUri) -> Response<Body> {
 /// The 429 for a custom host the cache does not answer once the minute's
 /// DNS lookups are spent, with `Retry-After: retry`.
 fn host_lookups_spent(retry: u64) -> Response<Body> {
-    let mut response = text(
-        StatusCode::TOO_MANY_REQUESTS,
+    too_many(
         "the gateway's custom host lookups for this minute are spent\n",
-    );
+        retry,
+    )
+}
+
+/// The answer to a route that is not held when the host's route reads for
+/// this minute are spent: 429, retry once the minute turns.
+fn route_reads_spent(retry: u64) -> Response<Body> {
+    too_many("this host's route reads for this minute are spent\n", retry)
+}
+
+/// 429 with `why`, and `Retry-After` of `retry` seconds.
+fn too_many(why: &str, retry: u64) -> Response<Body> {
+    let mut response = text(StatusCode::TOO_MANY_REQUESTS, why);
     if let Ok(retry) = header::HeaderValue::from_str(&retry.to_string()) {
         response.headers_mut().insert(header::RETRY_AFTER, retry);
     }

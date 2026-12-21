@@ -256,8 +256,9 @@ pub(super) fn named(records: &[String]) -> Option<HostRecord> {
 
 /// `raw` as a routes root: an `https` URL whose host is a DNS name, on the
 /// default port, with no user, query or fragment, without its trailing `/`.
-/// `None` for anything else, so a record cannot point the gateway at an
-/// address or a port of its own network.
+/// `None` for anything else, so a record names no address or port. The
+/// routes reader connects only to a global address of the name
+/// ([`super::routes::is_global`]).
 pub(super) fn routes_root(raw: &str) -> Option<Arc<str>> {
     let url = url::Url::parse(raw).ok()?;
     let host_is_name = matches!(url.host(), Some(url::Host::Domain(host)) if dns_name(host).as_deref() == Some(host));

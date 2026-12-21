@@ -26,7 +26,7 @@ use decdn_bao_range::SourcePath;
 use decdn_common::cli::OriginRoutesArgs;
 use futures_util::StreamExt as _;
 
-use super::index::{scan_meta, uri};
+use super::index::{scan_headers, uri};
 use super::store::{OriginStore, S3Opts};
 
 /// The length of a route object: one BLAKE3 hash.
@@ -132,9 +132,12 @@ pub(crate) async fn run_sync(
 ) -> anyhow::Result<RoutesReport> {
     let (listing, indexed, held) = tokio::try_join!(
         origin.list_objects(),
-        scan_meta(origin),
+        scan_headers(origin),
         routes.list_objects()
     )?;
+    // A scoped index leaves a changed file listed under its old hash too, so
+    // the hash whose fingerprint matches the file is the current one.
+    let indexed = indexed.sources();
     if let Some(places) = listing.error_summary(None) {
         bail!("the origin root has places it cannot read, so no route is deleted: {places}");
     }
@@ -150,18 +153,20 @@ pub(crate) async fn run_sync(
     let mut wanted: BTreeMap<SourcePath, [u8; 32]> = BTreeMap::new();
     let mut kept: BTreeSet<SourcePath> = BTreeSet::new();
     for object in listing.objects {
-        match indexed.get(&object.path) {
-            Some((hash, fingerprint)) if *fingerprint == object.fingerprint => {
-                wanted.insert(object.path, *hash);
-            }
-            _ => {
-                report.warnings.push(format!(
-                    "{} is not indexed at its current version: run `decdn origin index` \
-                     on the origin root, then this again",
-                    object.path.as_str()
-                ));
-                kept.insert(object.path);
-            }
+        let current = indexed.get(&object.path).and_then(|listed| {
+            listed
+                .iter()
+                .find(|(_, fingerprint)| *fingerprint == object.fingerprint)
+        });
+        if let Some((hash, _)) = current {
+            wanted.insert(object.path, *hash);
+        } else {
+            report.warnings.push(format!(
+                "{} is not indexed at its current version: run `decdn origin index` \
+                 on the origin root, then this again",
+                object.path.as_str()
+            ));
+            kept.insert(object.path);
         }
     }
     let mut deleted = Vec::new();

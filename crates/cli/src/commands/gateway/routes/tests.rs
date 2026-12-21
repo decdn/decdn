@@ -170,6 +170,124 @@ fn a_request_path_becomes_a_route_path() {
 fn a_route_path_encodes_each_segment() {
     assert_eq!(encode_path("media/a b.png"), "media/a%20b.png");
     assert_eq!(encode_path("café.txt"), "caf%C3%A9.txt");
-    assert_eq!(encode_path("a/b@c:d"), "a/b@c:d");
+    assert_eq!(encode_path("a-b_c.d~e/f"), "a-b_c.d~e/f");
+    assert_eq!(
+        encode_path("photo+1.jpg"),
+        "photo%2B1.jpg",
+        "S3 reads + as a space"
+    );
+    assert_eq!(encode_path("a/b@c:d=e"), "a/b%40c%3Ad%3De");
     assert_eq!(encode_path("q?#%"), "q%3F%23%25");
+}
+
+#[tokio::test]
+async fn missing_paths_never_push_a_route_out() {
+    let table = Arc::new(Table::default());
+    let routes = Routes::with_caps(Arc::new(Arc::clone(&table)), 2, 2);
+    table.set(&format!("{ROOT}/a"), Read::Hash([1; 32]));
+    routes.lookup(ROOT, HOST, &path("a"), NOW).await;
+    for i in 0..10 {
+        let found = routes
+            .lookup(ROOT, HOST, &path(&format!("made-up-{i}")), NOW)
+            .await;
+        assert_eq!(found, Found::Missing);
+    }
+    let reads = table.reads();
+    assert_eq!(
+        routes.lookup(ROOT, HOST, &path("a"), NOW + 1).await,
+        Found::Hash([1; 32])
+    );
+    assert_eq!(table.reads(), reads, "the route is still held");
+}
+
+#[tokio::test]
+async fn a_full_route_cache_drops_its_oldest_route() {
+    let table = Arc::new(Table::default());
+    let routes = Routes::with_caps(Arc::new(Arc::clone(&table)), 2, 2);
+    for name in ["a", "b", "c"] {
+        table.set(&format!("{ROOT}/{name}"), Read::Hash([1; 32]));
+        routes.lookup(ROOT, HOST, &path(name), NOW).await;
+    }
+    let reads = table.reads();
+    routes.lookup(ROOT, HOST, &path("c"), NOW).await;
+    assert_eq!(table.reads(), reads, "the newest is held");
+    routes.lookup(ROOT, HOST, &path("a"), NOW).await;
+    assert_eq!(table.reads(), reads + 1, "the oldest was dropped");
+}
+
+#[tokio::test]
+async fn each_host_reads_within_its_own_budget() {
+    let (table, routes) = routes();
+    let minute = NOW - NOW % 60;
+    table.set(&format!("{ROOT}/held"), Read::Hash([1; 32]));
+    routes
+        .lookup(ROOT, HOST, &path("held"), minute - RECHECK_SECS)
+        .await;
+    for i in 0..READS_PER_HOST_PER_MINUTE {
+        routes
+            .lookup(ROOT, HOST, &path(&format!("p{i}")), minute)
+            .await;
+    }
+    assert_eq!(
+        routes
+            .lookup(ROOT, HOST, &path("one-more"), minute + 20)
+            .await,
+        Found::Busy(40)
+    );
+    // A held route due a recheck is served as it stands.
+    let reads = table.reads();
+    assert_eq!(
+        routes.lookup(ROOT, HOST, &path("held"), minute + 20).await,
+        Found::Hash([1; 32])
+    );
+    assert_eq!(table.reads(), reads);
+    assert_eq!(
+        routes
+            .lookup(ROOT, "other.example.com", &path("x"), minute + 20)
+            .await,
+        Found::Missing,
+        "another host keeps its budget"
+    );
+    assert_eq!(
+        routes
+            .lookup(ROOT, HOST, &path("one-more"), minute + 60)
+            .await,
+        Found::Missing,
+        "a new minute brings a new budget"
+    );
+}
+
+#[test]
+fn only_global_addresses_are_reached() {
+    for local in [
+        "0.0.0.0",
+        "127.0.0.1",
+        "10.1.2.3",
+        "172.16.0.1",
+        "192.168.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "192.0.0.8",
+        "198.18.0.1",
+        "203.0.113.5",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::",
+        "::1",
+        "fc00::1",
+        "fe80::1",
+        "ff02::1",
+        "2001:db8::1",
+        "::ffff:127.0.0.1",
+    ] {
+        assert!(!is_global(local.parse().unwrap()), "{local}");
+    }
+    for global in [
+        "1.1.1.1",
+        "93.184.216.34",
+        "2606:4700::1111",
+        "::ffff:1.1.1.1",
+    ] {
+        assert!(is_global(global.parse().unwrap()), "{global}");
+    }
 }

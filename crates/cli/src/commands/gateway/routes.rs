@@ -11,11 +11,22 @@
 //! [`RECHECK_SECS`] old, and a missing path when it is [`MISSING_SECS`] old,
 //! so a change or a removal reaches every gateway within that time. A read
 //! that fails keeps a held route and retries after [`RETRY_SECS`]. At most
-//! [`MAX_ROUTES`] answers are kept, the oldest dropped first.
+//! [`MAX_ROUTES`] routes and [`MAX_MISSING`] missing paths are kept, each
+//! dropped oldest first, so made-up paths never push a route out.
+//!
+//! Each host spends at most [`READS_PER_HOST_PER_MINUTE`] reads a minute. A
+//! request past the budget gets a held route as it stands, or else waits for
+//! the next minute, so a flood of made-up paths on one host sends its routes
+//! root a bounded load and leaves every other host's budget whole.
+//!
+//! The reads resolve the routes root's host themselves and connect only to
+//! a global address: never a loopback, private, link-local or other
+//! special-purpose one.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -30,8 +41,12 @@ pub(super) const MISSING_SECS: u64 = 60;
 /// The seconds a held route is served after a failed read, before the next
 /// read.
 pub(super) const RETRY_SECS: u64 = 60;
-/// The most answers kept.
+/// The most routes kept.
 const MAX_ROUTES: usize = 100_000;
+/// The most missing paths kept.
+pub(super) const MAX_MISSING: usize = 4096;
+/// The reads of a host's routes root that one minute allows.
+pub(super) const READS_PER_HOST_PER_MINUTE: u32 = 600;
 /// How long one read may take.
 const READ_TIMEOUT: Duration = Duration::from_secs(3);
 /// The length of a route object: one BLAKE3 hash.
@@ -72,8 +87,68 @@ impl Http {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(READ_TIMEOUT)
             .https_only(true)
+            .no_proxy()
+            .dns_resolver(GlobalOnly)
             .build()?;
         Ok(Self(client))
+    }
+}
+
+/// A resolver that answers only with global addresses, so a routes root
+/// whose name resolves into the gateway's own network is never reached.
+#[derive(Debug, Clone, Copy)]
+struct GlobalOnly;
+
+impl reqwest::dns::Resolve for GlobalOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let found: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|addr| is_global(addr.ip()))
+                .collect();
+            if found.is_empty() {
+                return Err(format!("{host} resolves to no global address").into());
+            }
+            let addrs: reqwest::dns::Addrs = Box::new(found.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+/// Whether `ip` is a global unicast address: not unspecified, loopback,
+/// private, shared (100.64/10), link-local, unique-local, multicast,
+/// broadcast, documentation or benchmarking space. An IPv4-mapped IPv6
+/// address counts as its IPv4 address.
+pub(super) fn is_global(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || a == 0
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (b == 18 || b == 19))
+                || a >= 240)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_global(IpAddr::V4(v4));
+            }
+            let first = v6.segments().first().copied().unwrap_or(0);
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+                || first == 0x2001 && v6.segments().get(1) == Some(&0x0db8))
+        }
     }
 }
 
@@ -127,46 +202,122 @@ pub(super) enum Found {
     Missing,
     /// The routes root could not be read, and no route is held.
     Fault,
+    /// The host's reads for this minute are spent, and no route is held:
+    /// the seconds until the minute turns.
+    Busy(u64),
 }
 
-/// One held answer.
+/// One held route.
 #[derive(Debug, Clone, Copy)]
 struct Held {
-    /// The hash, or `None` for a path with no route.
-    hash: Option<[u8; 32]>,
+    hash: [u8; 32],
     /// When the routes root last answered for the path.
     read_at: u64,
-    /// Until when a failed read keeps the held route without a new read.
+    /// Until when a failed read keeps the route without a new read.
     retry_at: u64,
 }
 
 impl Held {
-    /// Whether the answer is served at `now` without a read.
+    /// Whether the route is served at `now` without a read.
     const fn fresh(&self, now: u64) -> bool {
-        let lasts = if self.hash.is_some() {
-            RECHECK_SECS
-        } else {
-            MISSING_SECS
-        };
-        now < self.read_at.saturating_add(lasts) || now < self.retry_at
-    }
-
-    const fn found(&self) -> Found {
-        match self.hash {
-            Some(hash) => Found::Hash(hash),
-            None => Found::Missing,
-        }
+        now < self.read_at.saturating_add(RECHECK_SECS) || now < self.retry_at
     }
 }
 
 /// The key of a held answer: the host and the path.
 type Key = (String, String);
 
-#[derive(Default)]
+/// Answers by key, at most `cap` of them, the oldest dropped first.
+#[derive(Debug)]
+struct Fifo<V> {
+    /// Each answer, with the number of the insert that made its key held.
+    map: HashMap<Key, (V, u64)>,
+    /// The keys in the order they were inserted, with that number: an entry
+    /// whose number no longer matches the map's is stale.
+    order: VecDeque<(Key, u64)>,
+    inserts: u64,
+    cap: usize,
+}
+
+impl<V: Copy> Fifo<V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            inserts: 0,
+            cap,
+        }
+    }
+
+    fn get(&self, key: &Key) -> Option<V> {
+        self.map.get(key).map(|&(value, _)| value)
+    }
+
+    fn remove(&mut self, key: &Key) {
+        self.map.remove(key);
+    }
+
+    /// Hold `value` under `key`. A full cache drops its oldest key first.
+    fn put(&mut self, key: Key, value: V) {
+        if let Some((slot, _)) = self.map.get_mut(&key) {
+            *slot = value;
+            return;
+        }
+        while self.map.len() >= self.cap {
+            let Some((oldest, insert)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .map
+                .get(&oldest)
+                .is_some_and(|&(_, held)| held == insert)
+            {
+                self.map.remove(&oldest);
+            }
+        }
+        // Stale entries from removed keys would grow the queue for good.
+        if self.order.len() >= self.cap.saturating_mul(2) {
+            let map = &self.map;
+            self.order
+                .retain(|(key, insert)| map.get(key).is_some_and(|&(_, held)| held == *insert));
+        }
+        self.inserts = self.inserts.saturating_add(1);
+        self.order.push_back((key.clone(), self.inserts));
+        self.map.insert(key, (value, self.inserts));
+    }
+}
+
+/// Each host's reads in one minute.
+#[derive(Debug, Default)]
+struct Budget {
+    minute: u64,
+    reads: HashMap<String, u32>,
+}
+
+impl Budget {
+    /// Take one read for `host` in the minute of `now`, or the seconds until
+    /// the minute turns.
+    fn take(&mut self, host: &str, now: u64) -> Result<(), u64> {
+        let minute = now / 60;
+        if self.minute != minute {
+            self.minute = minute;
+            self.reads.clear();
+        }
+        let reads = self.reads.entry(host.to_owned()).or_default();
+        if *reads >= READS_PER_HOST_PER_MINUTE {
+            return Err(60 - now % 60);
+        }
+        *reads += 1;
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
 struct Inner {
-    held: HashMap<Key, Held>,
-    /// The keys in the order they were first held, oldest first.
-    order: VecDeque<Key>,
+    routes: Fifo<Held>,
+    /// When the routes root answered 404 for each path.
+    missing: Fifo<u64>,
+    budget: Budget,
 }
 
 /// The routes a public gateway has read.
@@ -185,14 +336,28 @@ impl fmt::Debug for Routes {
 
 impl Routes {
     pub(super) fn new(fetch: Arc<dyn Fetch>) -> Self {
+        Self::with_caps(fetch, MAX_ROUTES, MAX_MISSING)
+    }
+
+    /// [`Self::new`] holding at most `routes` routes and `missing` missing
+    /// paths.
+    fn with_caps(fetch: Arc<dyn Fetch>, routes: usize, missing: usize) -> Self {
         Self {
             fetch,
-            inner: Mutex::new(Inner::default()),
+            inner: Mutex::new(Inner {
+                routes: Fifo::new(routes),
+                missing: Fifo::new(missing),
+                budget: Budget::default(),
+            }),
         }
     }
 
+    fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The route of `path` on `host`, whose routes root is `routes`, at
-    /// `now` (unix seconds): held, else read.
+    /// `now` (unix seconds): held, else read within the host's budget.
     pub(super) async fn lookup(
         &self,
         routes: &str,
@@ -201,55 +366,56 @@ impl Routes {
         now: u64,
     ) -> Found {
         let key = (host.to_owned(), path.as_str().to_owned());
-        let held = self.held(&key);
-        if let Some(held) = held.filter(|h| h.fresh(now)) {
-            return held.found();
-        }
+        let held = {
+            let mut inner = self.inner();
+            let held = inner.routes.get(&key);
+            if let Some(held) = held.filter(|h| h.fresh(now)) {
+                return Found::Hash(held.hash);
+            }
+            if held.is_none()
+                && inner
+                    .missing
+                    .get(&key)
+                    .is_some_and(|at| now < at.saturating_add(MISSING_SECS))
+            {
+                return Found::Missing;
+            }
+            if let Err(retry) = inner.budget.take(host, now) {
+                return held.map_or(Found::Busy(retry), |held| Found::Hash(held.hash));
+            }
+            held
+        };
         let url = format!("{routes}/{}", encode_path(path.as_str()));
         let read = self.fetch.get(url).await;
-        let kept = match read {
-            Read::Hash(hash) => Held {
-                hash: Some(hash),
-                read_at: now,
-                retry_at: 0,
-            },
-            Read::Missing => Held {
-                hash: None,
-                read_at: now,
-                retry_at: 0,
-            },
+        let mut inner = self.inner();
+        match read {
+            Read::Hash(hash) => {
+                inner.missing.remove(&key);
+                let held = Held {
+                    hash,
+                    read_at: now,
+                    retry_at: 0,
+                };
+                inner.routes.put(key, held);
+                Found::Hash(hash)
+            }
+            Read::Missing => {
+                inner.routes.remove(&key);
+                inner.missing.put(key, now);
+                Found::Missing
+            }
             Read::Fault => match held {
-                Some(held @ Held { hash: Some(_), .. }) => Held {
-                    retry_at: now.saturating_add(RETRY_SECS),
-                    ..held
-                },
-                _ => return Found::Fault,
+                Some(held) => {
+                    let retry = Held {
+                        retry_at: now.saturating_add(RETRY_SECS),
+                        ..held
+                    };
+                    inner.routes.put(key, retry);
+                    Found::Hash(held.hash)
+                }
+                None => Found::Fault,
             },
-        };
-        self.keep(key, kept);
-        kept.found()
-    }
-
-    fn held(&self, key: &Key) -> Option<Held> {
-        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.held.get(key).copied()
-    }
-
-    /// Hold `held` under `key`. A full cache drops its oldest answer first.
-    fn keep(&self, key: Key, held: Held) {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(slot) = inner.held.get_mut(&key) {
-            *slot = held;
-            return;
         }
-        while inner.held.len() >= MAX_ROUTES {
-            let Some(oldest) = inner.order.pop_front() else {
-                break;
-            };
-            inner.held.remove(&oldest);
-        }
-        inner.order.push_back(key.clone());
-        inner.held.insert(key, held);
     }
 }
 
@@ -266,32 +432,14 @@ pub(super) fn route_path(raw: &str) -> Option<SourcePath> {
     SourcePath::new(&path).ok()
 }
 
-/// `path` with each segment percent-encoded as an RFC 3986 `pchar`.
+/// `path` with every byte but the `/` separators and the RFC 3986
+/// unreserved characters percent-encoded. S3 reads a bare `+` in an object
+/// path as a space, so no sub-delimiter is left as it is.
 pub(crate) fn encode_path(path: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(path.len());
     for b in path.bytes() {
-        let plain = b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'/' | b'-'
-                    | b'.'
-                    | b'_'
-                    | b'~'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b','
-                    | b';'
-                    | b'='
-                    | b':'
-                    | b'@'
-            );
+        let plain = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~');
         if plain {
             out.push(char::from(b));
         } else {

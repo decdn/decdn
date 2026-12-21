@@ -489,8 +489,9 @@ names no namespace, so the host serves nothing. The object at
 `path` is the URL path with no leading `/`, percent-decoded, as UTF-8. It
 obeys the rules of an origin index source path: at most 1024 bytes, no
 empty, `.` or `..` segment, no backslash or NUL, no colon in the first
-segment, and nothing under `.decdn/`. In the read URL, each segment is
-percent-encoded as an RFC 3986 `pchar`.
+segment, and nothing under `.decdn/`. In the read URL, every byte of a
+segment except the RFC 3986 unreserved characters is percent-encoded, so a
+`+` reaches an object store as `%2B`, never as a space.
 
 A read is `GET` of one object, with no redirect. The answer is 200 with 32
 bytes, or 404 when the path has no route. Any other answer is a read fault.
@@ -542,9 +543,9 @@ routes.
 
 ### Route cache
 
-The gateway holds at most 100,000 answers in memory, routes and missing
-paths together, by host and path. It drops the oldest first. A restart
-drops them.
+The gateway holds at most 100,000 routes and 4,096 missing paths in memory,
+by host and path. Each list drops its oldest entry first, so made-up paths
+never push a route out. A restart drops them.
 
 - **Recheck.** On a request, the gateway reads a held route again when it is
   5 minutes old, before it serves. A new hash replaces the held one.
@@ -552,6 +553,13 @@ drops them.
 - **Read fault.** A read fault keeps the held route, and the next request
   after 1 minute tries again. With no held route, the path answers 502.
 - **Missing.** The gateway keeps a 404 for 1 minute.
+- **Budget.** The gateway reads each host's routes root at most 600 times a
+  minute. Past the budget, a held route is served as it stands, and any
+  other path gets 429 with `Retry-After`. Thus a flood of made-up paths
+  sends a routes root a bounded load, and other hosts keep their reads.
+- **Addresses.** The gateway connects only to a global address of the
+  routes root: never a loopback, private, link-local or other
+  special-purpose address.
 
 Thus a change or a removal in the routes root reaches every gateway within
 5 minutes. The publisher takes a path down by deleting its route. The

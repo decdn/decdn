@@ -98,6 +98,32 @@ async fn a_sync_follows_changes_and_deletions_once_indexed() {
 }
 
 #[tokio::test]
+async fn a_scoped_index_moves_the_route_whatever_the_old_hash() {
+    let (origin, routes) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let old = b"one".to_vec();
+    write(origin.path(), "a.txt", &old);
+    run_index(&fs_store(origin.path()), false).await.unwrap();
+    run_sync(&fs_store(origin.path()), &fs_store(routes.path()), false)
+        .await
+        .unwrap();
+
+    // The old `.meta` still lists a.txt, and its hash sorts first.
+    let new = (0..1000)
+        .map(|i| format!("changed, version {i}").into_bytes())
+        .find(|new| hash(new) > hash(&old))
+        .unwrap();
+    write(origin.path(), "a.txt", &new);
+    super::super::index::run_scoped(&fs_store(origin.path()), &[path("a.txt")], false)
+        .await
+        .unwrap();
+    let report = run_sync(&fs_store(origin.path()), &fs_store(routes.path()), false)
+        .await
+        .unwrap();
+    assert_eq!(report.written, [(path("a.txt"), hash(&new))], "{report:?}");
+    assert_eq!(route(routes.path(), "a.txt"), Some(hash(&new).to_vec()));
+}
+
+#[tokio::test]
 async fn a_dry_run_changes_nothing() {
     let (origin, routes) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     write(origin.path(), "a.txt", b"one");
