@@ -222,7 +222,7 @@ mod site;
 mod status;
 mod worker;
 
-use delegates::{Capability, Delegates};
+use delegates::{Capability, Delegates, Limits};
 use metrics::Metrics;
 use pointer::{Pointers, SetError, SignedPointer, pointer_domain};
 use rewrite::Rewrite;
@@ -624,13 +624,11 @@ fn mode(
         chain_id,
     )?;
     let pointers = Pointers::load(&root.join("pointers"), chain_id, registry)?;
-    let challenge = (!args.public.no_challenge).then(|| {
-        challenge::Gate::new(
-            args.public.challenge_cost,
-            args.public.challenge_difficulty,
-            origin.scheme() == "https",
-        )
-    });
+    let challenge = challenge::Gate::new(
+        args.public.challenge_cost,
+        args.public.challenge_difficulty,
+        origin.scheme() == "https",
+    );
     Ok((
         SiteDomain::Public { origin },
         Some(Public {
@@ -640,6 +638,7 @@ fn mode(
             lookups: std::sync::Mutex::new(Budgets::default()),
             pointer_writes: Mutex::new(()),
             challenge,
+            challenge_above_mb: args.public.challenge_above_mb,
             custom_hosts: custom_host::CustomHosts::new(Arc::new(custom_host::Dns(
                 iroh::dns::DnsResolver::new(),
             ))),
@@ -947,6 +946,35 @@ struct RegisterRequest {
     /// What the capability pays for: `"any"`, or the pool owner's signed
     /// namespace scope.
     scope: Scope,
+    /// The MiB of the largest object the capability pays for; 1 or more.
+    #[serde(default)]
+    max_blob_mb: Option<u64>,
+    /// The MiB above which the capability pays only for a client with a
+    /// clearance; absent to take `--challenge-above-mb`.
+    #[serde(default)]
+    challenge_above_mb: Option<u64>,
+}
+
+/// The body of a `201` to `PUT /_capability`, in sorted key order. A scope's
+/// namespaces and each size limit appear only when the request set them.
+#[derive(serde::Serialize)]
+struct Registration {
+    /// The MiB above which the capability pays only for a client with a
+    /// clearance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    challenge_above_mb: Option<u64>,
+    /// The capability's expiry, Unix seconds.
+    expiry: u64,
+    /// The MiB of the largest object the capability pays for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_blob_mb: Option<u64>,
+    /// The namespaces a scoped capability pays for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    namespaces: Option<Vec<u64>>,
+    /// The pool it spends, `0x` hex.
+    pool: String,
+    /// The delegate key, EIP-55 hex.
+    signer: String,
 }
 
 struct Gateway {
@@ -1016,9 +1044,11 @@ struct Public {
     /// for one namespace resolve in the order their owners were read, and a
     /// read from before a transfer cannot overtake one from after it.
     pointer_writes: Mutex<()>,
-    /// The proof of work a request that would start a pull needs, unless
-    /// `--no-challenge` turned it off ([`challenge`]).
-    challenge: Option<challenge::Gate>,
+    /// The proof of work that earns a clearance ([`challenge`]).
+    challenge: challenge::Gate,
+    /// The MiB above which a capability with no `challenge_above_mb` pays
+    /// only for a client with a clearance (`--challenge-above-mb`).
+    challenge_above_mb: u64,
     /// The hostnames outside its own domain that name a namespace in DNS
     /// ([`custom_host`]).
     custom_hosts: custom_host::CustomHosts,
@@ -1307,7 +1337,74 @@ enum PullError {
     /// refused with a signed `NotFound` ([`decdn_client::NoSourceHasBlob`]),
     /// now or within [`MISSING_FOR`] ([`Missing`]).
     Missing(anyhow::Error),
+    /// The paying capability's size limits refuse the object: the next
+    /// capability can take it ([`Allowance`]).
+    Withheld(Withheld),
     Other(anyhow::Error),
+}
+
+/// Why a capability's size limits refuse an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Withheld {
+    /// The object passes the capability's `max_blob_mb`: no clearance helps.
+    TooLarge,
+    /// The object passes the capability's challenge threshold, and the
+    /// client has no clearance. A clearance lets the capability pay, so it
+    /// outranks [`Self::TooLarge`] in the answer.
+    Uncleared,
+}
+
+/// What the capability paying a request lets it pull, in bytes of the whole
+/// object: the capability's `max_blob_mb`, and for a client with no
+/// clearance its challenge threshold. `None` bounds nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Allowance {
+    /// The largest object the capability pays for.
+    most: Option<u64>,
+    /// The largest object it pays for this client, which has no clearance;
+    /// `None` for a client with one.
+    uncleared: Option<u64>,
+}
+
+impl Allowance {
+    /// The smallest bound, or `None` when nothing bounds.
+    fn least(self) -> Option<u64> {
+        match (self.most, self.uncleared) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Whether an object of `size` passes. A size not known passes only
+    /// when nothing bounds it.
+    fn admits(self, size: Option<u64>) -> Result<(), Withheld> {
+        let over = |bound: Option<u64>| bound.is_some_and(|b| size.is_none_or(|s| s > b));
+        if over(self.most) {
+            return Err(Withheld::TooLarge);
+        }
+        if over(self.uncleared) {
+            return Err(Withheld::Uncleared);
+        }
+        Ok(())
+    }
+}
+
+/// The capability that pays a request's pulls, and the objects it lets the
+/// request pull.
+#[derive(Clone, Copy)]
+struct Pays<'a> {
+    paying: &'a Credential,
+    allowance: Allowance,
+}
+
+/// `mb` MiB in bytes.
+const fn mib(mb: u64) -> u64 {
+    mb.saturating_mul(1024 * 1024)
+}
+
+/// The `(contract, pool, signer)` that names the capability `paying`.
+fn delegate_key(paying: &Credential) -> DelegateKey {
+    (paying.pool, paying.grant.pool_id, paying.signer.address())
 }
 
 impl From<Refused> for PullError {
@@ -1402,7 +1499,7 @@ impl Gateway {
         }
         // The challenge answers on every host, so a site solves on its own
         // origin, before a namespace's bundle takes the bare host's paths.
-        let gate = self.public.as_ref().and_then(|p| p.challenge.as_ref());
+        let gate = self.public.as_ref().map(|p| &p.challenge);
         let path = req.uri().path();
         if let Some(gate) = gate
             && (path == challenge::PATH || path.starts_with(challenge::ASSETS))
@@ -1855,10 +1952,23 @@ impl Gateway {
             Err(e) => {
                 return text(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    &format!("expected {{\"capability\", \"scope\"}}: {e}\n"),
+                    &format!(
+                        "expected {{\"capability\", \"scope\"}}, with optional \"max_blob_mb\" \
+                         and \"challenge_above_mb\": {e}\n"
+                    ),
                 );
             }
         };
+        let limits = Limits {
+            max_blob_mb: request.max_blob_mb,
+            challenge_above_mb: request.challenge_above_mb,
+        };
+        if limits.max_blob_mb == Some(0) {
+            return text(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "max_blob_mb is 1 or more\n",
+            );
+        }
         let signed_scope = match request.scope {
             Scope::Any => None,
             Scope::Namespaces(scope) => Some(scope),
@@ -1905,16 +2015,16 @@ impl Gateway {
             Err((status, e)) => return text(status, &e),
         };
         let namespaces = signed_scope.map(|scope| scope.namespaces);
-        let mut response = serde_json::json!({
-            "expiry": grant.expiry,
-            "pool": grant.pool_id.to_string(),
-            "signer": grant.signer.to_string(),
-        });
-        if let (Some(namespaces), Some(fields)) = (&namespaces, response.as_object_mut()) {
-            fields.insert("namespaces".into(), serde_json::json!(namespaces));
-        }
+        let response = Registration {
+            challenge_above_mb: limits.challenge_above_mb,
+            expiry: grant.expiry,
+            max_blob_mb: limits.max_blob_mb,
+            namespaces: namespaces.clone(),
+            pool: grant.pool_id.to_string(),
+            signer: grant.signer.to_string(),
+        };
         let (signer, pool_id) = (grant.signer, grant.pool_id);
-        if let Err(refusal) = self.delegates().register(grant, pool, namespaces) {
+        if let Err(refusal) = self.delegates().register(grant, pool, namespaces, limits) {
             return text(StatusCode::CONFLICT, refusal.text());
         }
         tracing::info!(
@@ -2037,9 +2147,32 @@ impl Gateway {
     /// The capability the next pull pays with, for a request of `namespace`
     /// (as [`Self::paid`] selects it) or, with `None`, for any other
     /// request: the first one the gateway holds that this request has not
-    /// `tried` ([`Delegates::paying`]), or `None`.
-    fn paying(&self, namespace: Option<u64>, tried: &[DelegateKey]) -> Option<Credential> {
-        self.delegates().paying(namespace, tried)
+    /// `tried` ([`Delegates::paying`]), with what it lets a request from
+    /// `visitor` pull ([`Self::allowance`]), or `None`.
+    fn paying(
+        &self,
+        namespace: Option<u64>,
+        tried: &[DelegateKey],
+        visitor: challenge::Visitor,
+    ) -> Option<(Credential, Allowance)> {
+        let (paying, limits) = self.delegates().paying(namespace, tried)?;
+        Some((paying, self.allowance(limits, visitor)))
+    }
+
+    /// What a capability with `limits` lets a request from `visitor` pull:
+    /// its `max_blob_mb`, and for a visitor with no clearance its challenge
+    /// threshold, else `--challenge-above-mb`. A loopback gateway's visitor
+    /// always has a clearance. A bound that no size can pass (`u64::MAX`
+    /// bytes) bounds nothing, so it costs no size lookup.
+    fn allowance(&self, limits: Limits, visitor: challenge::Visitor) -> Allowance {
+        let threshold = self.public.as_ref().map_or(0, |p| p.challenge_above_mb);
+        let bound = |mb: u64| Some(mib(mb)).filter(|&bytes| bytes < u64::MAX);
+        Allowance {
+            most: limits.max_blob_mb.and_then(bound),
+            uncleared: (visitor != challenge::Visitor::Cleared)
+                .then(|| bound(limits.challenge_above_mb.unwrap_or(threshold)))
+                .flatten(),
+        }
     }
 
     /// Whether the next capability takes over a pull that failed on
@@ -2058,7 +2191,7 @@ impl Gateway {
         funding: bool,
         tried: &mut Vec<DelegateKey>,
     ) -> bool {
-        let key = (paying.pool, paying.grant.pool_id, paying.signer.address());
+        let key = delegate_key(paying);
         if self.exhausted(paying, &key).await {
             tracing::info!(
                 signer = %paying.signer.address(),
@@ -2133,8 +2266,11 @@ impl Gateway {
     /// the pointer of namespace `pointer` serves (`None` for any other
     /// request). A loopback gateway answers only the user's own clients, so
     /// there the namespace `uri` names (`?ns=`, or a site's label) selects
-    /// it. A `visitor` with no clearance gets what the cache holds, and
-    /// otherwise the [challenge](challenge::challenged), never a pull.
+    /// it. Each capability pays only for the objects its size limits let a
+    /// request from `visitor` pull ([`Allowance`]). When the limits of every
+    /// capability refuse the request, `visitor` gets what the cache holds,
+    /// and otherwise the [challenge](challenge::challenged) when a clearance
+    /// lets a capability pay, else 413.
     async fn paid(
         self: &Arc<Self>,
         pointer: Option<u64>,
@@ -2167,21 +2303,33 @@ impl Gateway {
         if self.listed.names(&uri.hash) {
             return asked(listed(uri.hash), None);
         }
-        if visitor != challenge::Visitor::Cleared {
-            if let Some(response) = self.cached_only(uri, present, ask).await {
-                return asked(response, None);
-            }
-            return asked(challenge::challenged(visitor, uri), None);
-        }
+        // The strongest refusal a capability's limits gave, for the answer
+        // when nothing pays.
+        let mut withheld = None;
         loop {
-            let Some(paying) = self.paying(namespace, &tried) else {
+            let Some((paying, allowance)) = self.paying(namespace, &tried, visitor) else {
                 if let Some(response) = self.cached_only(uri, present, ask).await {
                     return asked(response, None);
                 }
-                return self.nothing_pays(uri);
+                return match withheld {
+                    Some(Withheld::Uncleared) => asked(challenge::challenged(visitor, uri), None),
+                    Some(Withheld::TooLarge) => asked(too_large(uri), None),
+                    None => self.nothing_pays(uri),
+                };
             };
-            match self.serve(uri, &paying, present, ask).await {
+            // A capability that pays for no miss of this visitor refuses at
+            // once, with no size lookup.
+            if allowance.uncleared == Some(0) {
+                tried.push(delegate_key(&paying));
+                withheld = withheld.max(Some(Withheld::Uncleared));
+                continue;
+            }
+            match self.serve(uri, &paying, allowance, present, ask).await {
                 Ok(response) => return asked(response, Some(&paying)),
+                Err(PullError::Withheld(why)) => {
+                    tried.push(delegate_key(&paying));
+                    withheld = withheld.max(Some(why));
+                }
                 Err(e @ (PullError::Funding(_) | PullError::Other(_)))
                     if self
                         .next_pays(&paying, matches!(e, PullError::Funding(_)), &mut tried)
@@ -2247,13 +2395,14 @@ impl Gateway {
         self.from_cache(engine, hash, path, &extent, present).ok()
     }
 
-    /// Serve what `uri` names, as `present` says, paid by `paying`, to
-    /// `ask`: a `GET` and its `Range` header, honoured on a blob or entry of
-    /// known size, or a blob's `HEAD`.
+    /// Serve what `uri` names, as `present` says, paid by `paying` for the
+    /// objects `allowance` lets it pull, to `ask`: a `GET` and its `Range`
+    /// header, honoured on a blob or entry of known size, or a blob's `HEAD`.
     async fn serve(
         self: &Arc<Self>,
         uri: &DecdnUri,
         paying: &Credential,
+        allowance: Allowance,
         present: Present,
         ask: Ask<'_>,
     ) -> Result<Response<Body>, PullError> {
@@ -2261,14 +2410,15 @@ impl Gateway {
             Ask::Get { range, .. } => range,
             Ask::Head => None,
         };
+        let pays = Pays { paying, allowance };
         match &uri.target {
-            UriTarget::Blob => self.blob(uri, paying, present, ask).await,
+            UriTarget::Blob => self.blob(uri, pays, present, ask).await,
             UriTarget::BundleEntry(path) => {
-                self.entry(uri.hash, uri.namespace, path, paying, present, ask)
+                self.entry(uri.hash, uri.namespace, path, pays, present, ask)
                     .await
             }
             UriTarget::Bundle => {
-                self.index(uri.hash, uri.namespace, paying, present, range)
+                self.index(uri.hash, uri.namespace, pays, present, range)
                     .await
             }
             _ => Ok(text(StatusCode::BAD_REQUEST, "unsupported URI target\n")),
@@ -2280,20 +2430,22 @@ impl Gateway {
     /// lets one `Range` through, as an entry's declared size does. A response
     /// whose pull
     /// (the whole blob, or the span of its `Range`) passes `--max-blob-mb`
-    /// answers 413 before any pull. A blob the gateway
-    /// rewrites streams whole, with no length. A `HEAD` answers with the
-    /// headers once the size is known.
+    /// answers 413 before any pull, and a blob the allowance refuses ends in
+    /// [`PullError::Withheld`]. A blob the gateway rewrites streams whole,
+    /// with no length; its size is learned only for an allowance that bounds
+    /// it. A `HEAD` answers with the headers once the size is known.
     async fn blob(
         self: &Arc<Self>,
         uri: &DecdnUri,
-        paying: &Credential,
+        pays: Pays<'_>,
         present: Present,
         ask: Ask<'_>,
     ) -> Result<Response<Body>, PullError> {
+        let Pays { paying, allowance } = pays;
         let name = alloy::hex::encode(uri.hash);
         let rewritten = rewrites(present, &name);
         let mut size = self.blob_size(uri.hash).await;
-        if size.is_none() && !rewritten {
+        if size.is_none() && (!rewritten || allowance.least().is_some()) {
             size = self.learn_size(uri, paying).await?;
         }
         let range = match ask {
@@ -2319,11 +2471,63 @@ impl Gateway {
         if let Some(refused) = self.over_blob_cap(extent.billable()) {
             return Ok(refused);
         }
+        allowance.admits(size).map_err(PullError::Withheld)?;
         if size == Some(0) {
             return Ok(empty_entry(&name, uri.hash, present));
         }
         self.stream(uri.hash, uri.namespace, paying, None, extent, present)
             .await
+    }
+
+    /// A bundle's `entry`, presented as `present` says: from the cache when
+    /// it holds the bytes, else pulled by `pays`. An entry whose pull, by its
+    /// declared size, passes `--max-blob-mb` answers 413 before any pull, as
+    /// a raw blob does ([`Self::over_blob_cap`]), and one the allowance
+    /// refuses ends in [`PullError::Withheld`]. An entry whose manifest
+    /// declares no size has its proven size learned first, as a raw blob
+    /// does, when the allowance bounds it.
+    async fn sized_entry(
+        self: &Arc<Self>,
+        entry: &decdn_client::bundle::ManifestEntry,
+        namespace: Option<u64>,
+        pays: Pays<'_>,
+        present: Present,
+        range: Option<&str>,
+    ) -> Result<Response<Body>, PullError> {
+        let path = entry.path.as_str();
+        let extent = match Extent::of(entry.size, range, rewrites(present, path)) {
+            Ok(extent) => extent,
+            Err(size) => return Ok(not_satisfiable(size)),
+        };
+        if entry.size != Some(0)
+            && let Some(engine) = self.cache_hit(entry.hash, &extent).await
+        {
+            return self.from_cache(engine, entry.hash, Some(path), &extent, present);
+        }
+        if let Some(refused) = self.over_blob_cap(extent.billable()) {
+            return Ok(refused);
+        }
+        let mut size = entry.size;
+        if size.is_none() && pays.allowance.least().is_some() {
+            size = self.blob_size(entry.hash).await;
+            if size.is_none() {
+                let blob = DecdnUri::new(entry.hash, UriTarget::Blob, namespace);
+                size = self.learn_size(&blob, pays.paying).await?;
+            }
+        }
+        pays.allowance.admits(size).map_err(PullError::Withheld)?;
+        if entry.size == Some(0) {
+            return Ok(empty_entry(path, entry.hash, present));
+        }
+        self.stream(
+            entry.hash,
+            namespace,
+            pays.paying,
+            Some(path),
+            extent,
+            present,
+        )
+        .await
     }
 
     /// The verified size of the blob `hash` that a fetch here learned
@@ -2412,15 +2616,14 @@ impl Gateway {
     /// lacks answers 404, and so does a blob that is not a manifest or a
     /// malformed one ([`Self::manifest`]). On a site, a path that names a
     /// directory with an `index.html` redirects to the directory, with the
-    /// request's query kept ([`to_directory`]). An entry
-    /// whose pull, by its declared size, passes `--max-blob-mb` answers 413
-    /// before any pull, as a raw blob does ([`Self::over_blob_cap`]).
+    /// request's query kept ([`to_directory`]). The entry is served as
+    /// [`Self::sized_entry`] serves it.
     async fn entry(
         self: &Arc<Self>,
         manifest_hash: [u8; 32],
         namespace: Option<u64>,
         path: &str,
-        paying: &Credential,
+        pays: Pays<'_>,
         present: Present,
         ask: Ask<'_>,
     ) -> Result<Response<Body>, PullError> {
@@ -2428,25 +2631,10 @@ impl Gateway {
             Ask::Get { range, query } => (range, query),
             Ask::Head => (None, None),
         };
-        let manifest = self.manifest(manifest_hash, namespace, paying).await?;
+        let manifest = self.manifest(manifest_hash, namespace, pays).await?;
         if let Some(entry) = manifest.entries.iter().find(|e| e.path == path) {
-            let extent = match Extent::of(entry.size, range, rewrites(present, path)) {
-                Ok(extent) => extent,
-                Err(size) => return Ok(not_satisfiable(size)),
-            };
-            if entry.size != Some(0)
-                && let Some(engine) = self.cache_hit(entry.hash, &extent).await
-            {
-                return self.from_cache(engine, entry.hash, Some(path), &extent, present);
-            }
-            if let Some(refused) = self.over_blob_cap(extent.billable()) {
-                return Ok(refused);
-            }
-            if entry.size == Some(0) {
-                return Ok(empty_entry(path, entry.hash, present));
-            }
             return self
-                .stream(entry.hash, namespace, paying, Some(path), extent, present)
+                .sized_entry(entry, namespace, pays, present, range)
                 .await;
         }
         let index = format!("{path}/index.html");
@@ -2465,38 +2653,16 @@ impl Gateway {
         self: &Arc<Self>,
         manifest_hash: [u8; 32],
         namespace: Option<u64>,
-        paying: &Credential,
+        pays: Pays<'_>,
         present: Present,
         range: Option<&str>,
     ) -> Result<Response<Body>, PullError> {
-        let manifest = self.manifest(manifest_hash, namespace, paying).await?;
+        let manifest = self.manifest(manifest_hash, namespace, pays).await?;
         if present == Present::Site
             && let Some(entry) = manifest.entries.iter().find(|e| e.path == "index.html")
         {
-            let extent = match Extent::of(entry.size, range, rewrites(present, &entry.path)) {
-                Ok(extent) => extent,
-                Err(size) => return Ok(not_satisfiable(size)),
-            };
-            if entry.size != Some(0)
-                && let Some(engine) = self.cache_hit(entry.hash, &extent).await
-            {
-                return self.from_cache(engine, entry.hash, Some(&entry.path), &extent, present);
-            }
-            if let Some(refused) = self.over_blob_cap(extent.billable()) {
-                return Ok(refused);
-            }
-            if entry.size == Some(0) {
-                return Ok(empty_entry(&entry.path, entry.hash, present));
-            }
             return self
-                .stream(
-                    entry.hash,
-                    namespace,
-                    paying,
-                    Some(&entry.path),
-                    extent,
-                    present,
-                )
+                .sized_entry(entry, namespace, pays, present, range)
                 .await;
         }
         let uri = DecdnUri::new(manifest_hash, UriTarget::Bundle, namespace);
@@ -2587,12 +2753,17 @@ impl Gateway {
     /// is not, and a later request pulls again. On a public gateway, the
     /// requests that waited on a fill which failed upstream share its failure
     /// ([`Flight`]).
+    ///
+    /// A pull of a manifest that the allowance may refuse learns the
+    /// manifest's size first ([`Self::learn_size`]), and one that the
+    /// allowance refuses ends in [`PullError::Withheld`] with no pull.
     async fn manifest(
         self: &Arc<Self>,
         hash: [u8; 32],
         namespace: Option<u64>,
-        paying: &Credential,
+        pays: Pays<'_>,
     ) -> Result<Arc<BundleManifest>, PullError> {
+        let Pays { paying, allowance } = pays;
         let blob_cap_mb = self.common.max_blob_mb();
         let cap_mb = manifest_cap_mb(blob_cap_mb);
         let raw = raw_blob_hint(hash, namespace);
@@ -2604,6 +2775,16 @@ impl Gateway {
         };
         if let Some(known) = self.known_manifest(hash, cap_mb).await {
             return known.map_err(|verdict| not_manifest(&verdict));
+        }
+        // The manifest cap bounds the pull, so only a tighter allowance needs
+        // the size.
+        if allowance.least().is_some_and(|least| least < mib(cap_mb)) {
+            let mut size = self.blob_size(hash).await;
+            if size.is_none() {
+                let uri = DecdnUri::new(hash, UriTarget::Blob, namespace);
+                size = self.learn_size(&uri, paying).await?;
+            }
+            allowance.admits(size).map_err(PullError::Withheld)?;
         }
         let flight = self.manifest_flight((hash, namespace));
         let seen = flight.ended.load(Ordering::Relaxed);
@@ -2902,24 +3083,33 @@ impl Gateway {
         // `paid`: a capability that cannot pay hands the pull to the next.
         let cap_mb = manifest_cap_mb(self.common.max_blob_mb());
         let mut tried = Vec::new();
-        let cleared = visitor == challenge::Visitor::Cleared;
+        let mut withheld = None;
         let manifest = loop {
-            let paying = if cleared {
-                self.paying(pointer, &tried)
-            } else {
-                None
-            };
-            let Some(paying) = paying else {
+            let Some((paying, allowance)) = self.paying(pointer, &tried, visitor) else {
                 if let Some(Ok(manifest)) = self.known_manifest(site.hash, cap_mb).await {
                     break manifest;
                 }
-                if !cleared {
-                    return challenge::challenged(visitor, &uri);
-                }
-                return self.nothing_pays(&uri);
+                return match withheld {
+                    Some(Withheld::Uncleared) => challenge::challenged(visitor, &uri),
+                    Some(Withheld::TooLarge) => too_large(&uri),
+                    None => self.nothing_pays(&uri),
+                };
             };
-            match self.manifest(site.hash, site.namespace, &paying).await {
+            if allowance.uncleared == Some(0) {
+                tried.push(delegate_key(&paying));
+                withheld = withheld.max(Some(Withheld::Uncleared));
+                continue;
+            }
+            let pays = Pays {
+                paying: &paying,
+                allowance,
+            };
+            match self.manifest(site.hash, site.namespace, pays).await {
                 Ok(manifest) => break manifest,
+                Err(PullError::Withheld(why)) => {
+                    tried.push(delegate_key(&paying));
+                    withheld = withheld.max(Some(why));
+                }
                 Err(e @ (PullError::Funding(_) | PullError::Other(_)))
                     if self
                         .next_pays(&paying, matches!(e, PullError::Funding(_)), &mut tried)
@@ -3570,7 +3760,17 @@ fn pull_error_text(e: &PullError) -> String {
         | PullError::Missing(e)
         | PullError::Other(e) => sanitize_err_chain(e),
         PullError::Busy => BUSY.trim_end().to_owned(),
+        PullError::Withheld(why) => format!("a capability's size limits refuse it: {why:?}"),
     }
+}
+
+/// The answer for `uri` when the `max_blob_mb` of every capability that
+/// could pay refuses the object.
+fn too_large(uri: &DecdnUri) -> Response<Body> {
+    text(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        &format!("{uri} is larger than any capability of this gateway pays for\n"),
+    )
 }
 
 /// The response headers a page on another origin may read from a public
@@ -3910,6 +4110,11 @@ fn pull_failed(e: PullError, uri: &DecdnUri, public: bool) -> Response<Body> {
             cannot_pay(uri)
         }
         PullError::Busy => busy(),
+        PullError::Withheld(Withheld::TooLarge) => too_large(uri),
+        PullError::Withheld(Withheld::Uncleared) => text(
+            StatusCode::FORBIDDEN,
+            "the object is past what the gateway pays for with no clearance\n",
+        ),
         PullError::Other(e) if public => {
             tracing::warn!(error = %sanitize_err_chain(&e), %uri, "an upstream pull failed");
             text(StatusCode::BAD_GATEWAY, "the upstream pull failed\n")
@@ -4161,7 +4366,8 @@ impl<W: std::fmt::Write> std::fmt::Write for Skipping<'_, W> {
 
 /// Writes the HTML listing of a bundle's entries into `out` — the bundle URI,
 /// then one row per entry linking to its URL — which [`Gateway::index`]
-/// answers when it does not serve the bundle's `index.html`.
+/// answers when it does not serve the bundle's `index.html`. The listing
+/// asks crawlers not to follow its links: each one leads to a paid pull.
 fn write_listing(
     out: &mut impl std::fmt::Write,
     manifest: &BundleManifest,
@@ -4174,7 +4380,7 @@ fn write_listing(
     write!(Escaping(&mut *out), "{uri}")?;
     out.write_str("</code></p><table>")?;
     for entry in &manifest.entries {
-        out.write_str("<tr><td><a href=\"")?;
+        out.write_str("<tr><td><a rel=\"nofollow\" href=\"")?;
         write_link(
             &mut Escaping(&mut *out),
             manifest_hash,

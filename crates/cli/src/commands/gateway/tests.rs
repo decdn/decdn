@@ -112,10 +112,15 @@ fn grant(signer: Address, pool: u8, expiry: u64) -> CapabilityGrant {
 /// Register a capability from pool `pool` to the gateway's pending key, as a
 /// `PUT /_capability` the chain accepts does, and return the key.
 fn hold_capability(gateway: &Gateway, pool: u8) -> Address {
+    hold_limited(gateway, pool, Limits::default())
+}
+
+/// [`hold_capability`] with the size limits `limits`.
+fn hold_limited(gateway: &Gateway, pool: u8, limits: Limits) -> Address {
     let mut delegates = gateway.delegates();
     let signer = delegates.pending();
     delegates
-        .register(grant(signer, pool, u64::MAX), TEST_POOL, None)
+        .register(grant(signer, pool, u64::MAX), TEST_POOL, None, limits)
         .unwrap();
     signer
 }
@@ -190,7 +195,9 @@ fn public_with(pointers_dir: &Path) -> Public {
         namespace: None,
         lookups: std::sync::Mutex::new(Budgets::default()),
         pointer_writes: Mutex::new(()),
-        challenge: None,
+        challenge: challenge::Gate::new(1, 1, true),
+        // Every capability pays for any client, as most tests pull with none.
+        challenge_above_mb: u64::MAX,
         custom_hosts: custom_host::CustomHosts::new(Names::of(&[])),
     }
 }
@@ -376,7 +383,12 @@ async fn the_pending_key_answers_anyone_until_a_capability_claims_it() {
     assert_eq!(pending_address(&gateway).await, pending, "one pending key");
     gateway
         .delegates()
-        .register(grant(pending, 1, u64::MAX), TEST_POOL, None)
+        .register(
+            grant(pending, 1, u64::MAX),
+            TEST_POOL,
+            None,
+            Limits::default(),
+        )
         .unwrap();
     let next = pending_address(&gateway).await;
     assert_ne!(next, pending, "a claimed key is no longer pending");
@@ -411,6 +423,18 @@ async fn a_capability_that_cannot_register_is_refused_before_the_chain_is_read()
         (
             serde_json::json!({ "capability": token, "scope": "all" }),
             "a scope is \"any\"",
+        ),
+        (
+            serde_json::json!({ "capability": token, "scope": "any", "max_blob_mb": 0 }),
+            "max_blob_mb is 1 or more",
+        ),
+        (
+            serde_json::json!({ "capability": token, "scope": "any", "max_blob_mb": -1 }),
+            "\"max_blob_mb\"",
+        ),
+        (
+            serde_json::json!({ "capability": token, "scope": "any", "max_mb": 1 }),
+            "unknown field `max_mb`",
         ),
     ] {
         let (status, _, answer) = exchange(
@@ -1725,8 +1749,8 @@ fn a_listing_renders_its_rows_and_an_empty_size_cell() {
         page,
         format!(
             "<h1>Bundle</h1><p><code>{uri}</code></p><table>\
-             <tr><td><a href=\"{a}\">a.txt</a></td><td>3 B</td></tr>\
-             <tr><td><a href=\"{c}\">c.bin</a></td><td></td></tr></table>"
+             <tr><td><a rel=\"nofollow\" href=\"{a}\">a.txt</a></td><td>3 B</td></tr>\
+             <tr><td><a rel=\"nofollow\" href=\"{c}\">c.bin</a></td><td></td></tr></table>"
         )
     );
 }
@@ -1779,6 +1803,12 @@ const BIG: [u8; 32] = [0xe6; 32];
 
 /// A blob whose pull writes a few bytes and then ends at its cap.
 const PARTIAL: [u8; 32] = [0xe7; 32];
+
+/// A blob of [`HUGE_LEN`] bytes on the public gateway: past 2 MiB.
+const HUGE: [u8; 32] = [0xf3; 32];
+
+/// The length of [`HUGE`].
+const HUGE_LEN: usize = (2 << 20) + 1;
 
 /// A bundle with no `index.html`, whose one entry has a space in its name.
 const NOINDEX: [u8; 32] = [0xe9; 32];
@@ -1878,7 +1908,7 @@ async fn public_gateway_challenging() -> (Arc<Gateway>, Logs, String) {
     let (gateway, logs, host) =
         public_gateway_tuned(HashMap::new(), HashMap::new(), flags(&[]), |public| {
             Public {
-                challenge: Some(challenge::Gate::new(1, 1, true)),
+                challenge_above_mb: 0,
                 ..public
             }
         })
@@ -1913,6 +1943,7 @@ async fn public_gateway_tuned(
         (OTHER, Reply::Bytes(b"other bytes".to_vec())),
         (UNFUNDED, Reply::Funding),
         (BIG, Reply::Bytes(vec![0x42; BIG_LEN])),
+        (HUGE, Reply::Bytes(vec![0x42; HUGE_LEN])),
         (PARTIAL, Reply::BytesThenTooLarge(b"partial".to_vec())),
         (NOINDEX, Reply::Bytes(noindex_manifest())),
         (HELD, Reply::Hold),
@@ -3544,7 +3575,21 @@ async fn the_capability_list_keeps_its_shape() {
         let signer = delegates.pending();
         let mut held = grant(signer, 0x01, 1_900_000_000);
         held.spending_cap = 5_000;
-        delegates.register(held, TEST_POOL, None).unwrap();
+        delegates
+            .register(held, TEST_POOL, None, Limits::default())
+            .unwrap();
+        signer
+    };
+    let limited = {
+        let mut delegates = gateway.delegates();
+        let signer = delegates.pending();
+        let mut held = grant(signer, 0x02, 1_900_000_000);
+        held.spending_cap = 5_000;
+        let limits = Limits {
+            max_blob_mb: Some(512),
+            challenge_above_mb: Some(0),
+        };
+        delegates.register(held, TEST_POOL, None, limits).unwrap();
         signer
     };
     let answer = send(&gateway, Method::GET, "127.0.0.1:8484", "/_capability", &[]).await;
@@ -3553,8 +3598,11 @@ async fn the_capability_list_keeps_its_shape() {
         answer.body,
         format!(
             "[{{\"cap\":5000,\"expiry\":1900000000,\"pool\":\"0x{}\",\"signer\":\"{signer}\",\
-             \"spent\":false}}]",
+             \"spent\":false}},\
+             {{\"cap\":5000,\"challenge_above_mb\":0,\"expiry\":1900000000,\
+             \"max_blob_mb\":512,\"pool\":\"0x{}\",\"signer\":\"{limited}\",\"spent\":false}}]",
             "01".repeat(32),
+            "02".repeat(32),
         )
     );
 }
@@ -4511,7 +4559,12 @@ async fn a_scoped_capability_pays_only_on_its_namespace_host() {
         let mut delegates = gateway.delegates();
         let signer = delegates.pending();
         delegates
-            .register(grant(signer, 1, u64::MAX), TEST_POOL, Some(vec![7]))
+            .register(
+                grant(signer, 1, u64::MAX),
+                TEST_POOL,
+                Some(vec![7]),
+                Limits::default(),
+            )
             .unwrap();
     }
     let served = request(&gateway, "7.decdn.test", "/a.txt", &[]).await;
@@ -4550,7 +4603,12 @@ async fn a_custom_host_serves_the_namespace_its_dns_names() {
         let mut delegates = gateway.delegates();
         let signer = delegates.pending();
         delegates
-            .register(grant(signer, 1, u64::MAX), TEST_POOL, Some(vec![7]))
+            .register(
+                grant(signer, 1, u64::MAX),
+                TEST_POOL,
+                Some(vec![7]),
+                Limits::default(),
+            )
             .unwrap();
     }
     for host in ["www.example.com", "WWW.example.com:443"] {
@@ -4649,7 +4707,12 @@ async fn a_bare_host_namespace_serves_its_pointer_on_the_bare_host() {
         let mut delegates = gateway.delegates();
         let signer = delegates.pending();
         delegates
-            .register(grant(signer, 1, u64::MAX), TEST_POOL, Some(vec![7]))
+            .register(
+                grant(signer, 1, u64::MAX),
+                TEST_POOL,
+                Some(vec![7]),
+                Limits::default(),
+            )
             .unwrap();
     }
     let entry = request(&gateway, "decdn.test", "/a.txt", &[]).await;
@@ -4743,7 +4806,12 @@ async fn a_loopback_scoped_capability_pays_for_the_namespace_its_uri_names() {
         }
         let signer = delegates.pending();
         delegates
-            .register(grant(signer, 1, u64::MAX), TEST_POOL, Some(vec![7]))
+            .register(
+                grant(signer, 1, u64::MAX),
+                TEST_POOL,
+                Some(vec![7]),
+                Limits::default(),
+            )
             .unwrap();
     }
     let other = alloy::hex::encode(OTHER);
@@ -4771,7 +4839,12 @@ async fn a_loopback_scoped_capability_pays_for_the_namespace_its_site_label_name
         }
         let signer = delegates.pending();
         delegates
-            .register(grant(signer, 1, u64::MAX), TEST_POOL, Some(vec![7]))
+            .register(
+                grant(signer, 1, u64::MAX),
+                TEST_POOL,
+                Some(vec![7]),
+                Limits::default(),
+            )
             .unwrap();
     }
     let served = request(&gateway, &format!("7-{host}"), "/css/site.css", SAME_ORIGIN).await;
@@ -5035,10 +5108,138 @@ async fn the_challenge_routes_answer_on_every_host() {
         let other = request(&gateway, on, "/_challenge/other", &[]).await;
         assert_eq!(other.status, StatusCode::NOT_FOUND);
     }
-    // A gateway with the challenge off has no such routes.
-    let (open, _logs, host) = public_gateway().await;
-    let none = request(&open, &host, "/_challenge", &[]).await;
-    assert_ne!(none.status, StatusCode::OK);
+}
+
+/// [`public_gateway_unpaid`] with `--challenge-above-mb 1`, whose earlier
+/// pulls verified the sizes of [`HUGE`], [`OTHER`] and the bundle manifest
+/// [`BLOB`], which a client with no clearance pulls only once its size is
+/// known.
+async fn public_gateway_limited() -> (Arc<Gateway>, Logs, String) {
+    let manifest = u64::try_from(public_manifest().len()).unwrap();
+    let found = HashMap::from([
+        (HUGE, u64::try_from(HUGE_LEN).unwrap()),
+        (OTHER, 11),
+        (BLOB, manifest),
+    ]);
+    public_gateway_tuned(found, HashMap::new(), flags(&[]), |public| Public {
+        challenge_above_mb: 1,
+        ..public
+    })
+    .await
+}
+
+/// The path of [`HUGE`] on the bare host.
+fn huge_path() -> String {
+    format!("/{}", alloy::hex::encode(HUGE))
+}
+
+/// Under the threshold, a client with no clearance makes the capability pay:
+/// a blob, and a site's entry.
+#[tokio::test]
+async fn a_small_miss_needs_no_clearance() {
+    let (gateway, _logs, host) = public_gateway_limited().await;
+    hold_capability(&gateway, 0);
+    let other = format!("/{}", alloy::hex::encode(OTHER));
+    let blob = request(&gateway, "decdn.test", &other, &[]).await;
+    assert_eq!(
+        (blob.status, blob.body.as_str()),
+        (StatusCode::OK, "other bytes")
+    );
+    let entry = request(&gateway, &host, "/a.txt", SAME_ORIGIN).await;
+    assert_eq!((entry.status, entry.body.as_str()), (StatusCode::OK, "abc"));
+}
+
+/// Above the threshold, a client with no clearance gets the challenge, and
+/// a `Range` that asks for a few bytes does not change the size that counts.
+/// No pull starts.
+#[tokio::test]
+async fn a_large_miss_needs_a_clearance_whatever_its_range() {
+    let (gateway, logs, _host) = public_gateway_limited().await;
+    hold_capability(&gateway, 0);
+    for headers in [&[][..], &[("range", "bytes=0-9")][..], TYPED] {
+        let answer = request(&gateway, "decdn.test", &huge_path(), headers).await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{headers:?}");
+    }
+    assert!(logs.caps.lock().unwrap().is_empty(), "no pull starts");
+}
+
+/// A capability's own threshold overrides `--challenge-above-mb`.
+#[tokio::test]
+async fn a_capability_with_a_higher_threshold_pays_a_large_miss() {
+    let (gateway, _logs, _host) = public_gateway_limited().await;
+    let limits = Limits {
+        max_blob_mb: None,
+        challenge_above_mb: Some(4),
+    };
+    hold_limited(&gateway, 0, limits);
+    let answer = request(&gateway, "decdn.test", &huge_path(), &[]).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(answer.body.len(), HUGE_LEN);
+}
+
+/// A capability pays for no object past its `max_blob_mb`: the next
+/// capability takes the request, and with none left it is 413.
+#[tokio::test]
+async fn max_blob_mb_hands_a_large_object_to_the_next_capability() {
+    let (gateway, _logs, _host) = public_gateway_limited().await;
+    let capped = Limits {
+        max_blob_mb: Some(1),
+        challenge_above_mb: Some(64),
+    };
+    hold_limited(&gateway, 0, capped);
+    let refused = request(&gateway, "decdn.test", &huge_path(), &[]).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        refused.body
+    );
+    let open = Limits {
+        max_blob_mb: None,
+        challenge_above_mb: Some(64),
+    };
+    hold_limited(&gateway, 1, open);
+    let paid = request(&gateway, "decdn.test", &huge_path(), &[]).await;
+    assert_eq!(paid.status, StatusCode::OK);
+    assert_eq!(paid.body.len(), HUGE_LEN);
+}
+
+/// When one capability's `max_blob_mb` refuses and another's threshold
+/// does, the client gets the challenge: a clearance lets that one pay.
+#[tokio::test]
+async fn a_clearance_that_would_help_outranks_413() {
+    let (gateway, _logs, _host) = public_gateway_limited().await;
+    let capped = Limits {
+        max_blob_mb: Some(1),
+        challenge_above_mb: Some(64),
+    };
+    hold_limited(&gateway, 0, capped);
+    hold_capability(&gateway, 1);
+    let answer = request(&gateway, "decdn.test", &huge_path(), &[]).await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+}
+
+/// A capability bounds the whole object: absent bounds admit any size, a
+/// known size passes at its bound, and an unknown size passes no bound.
+#[test]
+fn an_allowance_bounds_the_whole_object() {
+    let open = Allowance {
+        most: None,
+        uncleared: None,
+    };
+    assert_eq!(open.least(), None);
+    assert_eq!(open.admits(None), Ok(()));
+    assert_eq!(open.admits(Some(u64::MAX)), Ok(()));
+    let bounded = Allowance {
+        most: Some(10),
+        uncleared: Some(4),
+    };
+    assert_eq!(bounded.least(), Some(4));
+    assert_eq!(bounded.admits(Some(4)), Ok(()));
+    assert_eq!(bounded.admits(Some(5)), Err(Withheld::Uncleared));
+    assert_eq!(bounded.admits(Some(11)), Err(Withheld::TooLarge));
+    assert_eq!(bounded.admits(None), Err(Withheld::TooLarge));
+    assert!(Withheld::Uncleared > Withheld::TooLarge);
 }
 
 /// What the cache holds whole needs no clearance.
@@ -5052,7 +5253,7 @@ async fn a_cache_hit_needs_no_clearance() {
         origin: "https://decdn.test".parse().unwrap(),
     };
     let public = Public {
-        challenge: Some(challenge::Gate::new(1, 1, true)),
+        challenge_above_mb: 0,
         ..public_with(dir.path())
     };
     let gateway = test_gateway_cached(
@@ -5064,6 +5265,7 @@ async fn a_cache_hit_needs_no_clearance() {
         Some(cache),
     )
     .await;
+    hold_capability(&gateway, 0);
 
     let held = request(
         &gateway,

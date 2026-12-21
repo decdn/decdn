@@ -49,7 +49,12 @@ fn claim_scoped(
 ) -> Address {
     let signer = delegates.pending();
     delegates
-        .register(grant(signer, pool, expiry), HERE, namespaces)
+        .register(
+            grant(signer, pool, expiry),
+            HERE,
+            namespaces,
+            Limits::default(),
+        )
         .unwrap();
     signer
 }
@@ -57,7 +62,9 @@ fn claim_scoped(
 /// The key the next pull pays with at `now`, for a request on `namespace`.
 fn payer(delegates: &mut Delegates, now: u64, namespace: Option<u64>) -> Option<Address> {
     delegates.prune(now, MARGIN);
-    delegates.paying(namespace, &[]).map(|c| c.signer.address())
+    delegates
+        .paying(namespace, &[])
+        .map(|(c, _)| c.signer.address())
 }
 
 #[test]
@@ -66,7 +73,7 @@ fn the_pending_key_is_one_until_a_capability_claims_it() {
     let pending = delegates.pending();
     assert_eq!(delegates.pending(), pending);
     delegates
-        .register(grant(pending, 1, u64::MAX), HERE, None)
+        .register(grant(pending, 1, u64::MAX), HERE, None, Limits::default())
         .unwrap();
     let next = delegates.pending();
     assert_ne!(next, pending);
@@ -78,17 +85,17 @@ fn a_key_holds_one_capability_per_pool() {
     let mut delegates = Delegates::default();
     let held = claim(&mut delegates, 1, u64::MAX);
     assert_eq!(
-        delegates.register(grant(held, 1, u64::MAX), HERE, None),
+        delegates.register(grant(held, 1, u64::MAX), HERE, None, Limits::default()),
         Err(Refusal::PoolTaken)
     );
     delegates
-        .register(grant(held, 2, u64::MAX), HERE, None)
+        .register(grant(held, 2, u64::MAX), HERE, None, Limits::default())
         .unwrap();
     assert_eq!(delegates.list().len(), 2);
     // Registering a held key leaves the pending key pending.
     let pending = delegates.pending();
     delegates
-        .register(grant(held, 3, u64::MAX), HERE, None)
+        .register(grant(held, 3, u64::MAX), HERE, None, Limits::default())
         .unwrap();
     assert_eq!(delegates.pending(), pending);
 }
@@ -104,14 +111,14 @@ fn one_pool_id_on_two_contracts_is_two_pools() {
         Ok(())
     );
     delegates
-        .register(grant(held, 1, u64::MAX), THERE, None)
+        .register(grant(held, 1, u64::MAX), THERE, None, Limits::default())
         .unwrap();
     assert_eq!(
         delegates.admits(&grant(held, 1, u64::MAX), &[HERE, THERE]),
         Err(Refusal::PoolTaken)
     );
     assert_eq!(
-        delegates.register(grant(held, 1, u64::MAX), THERE, None),
+        delegates.register(grant(held, 1, u64::MAX), THERE, None, Limits::default()),
         Err(Refusal::PoolTaken)
     );
     let lanes = delegates.lanes();
@@ -121,7 +128,7 @@ fn one_pool_id_on_two_contracts_is_two_pools() {
     // Retiring the capability on one contract drops that one alone, and
     // each pays through its own contract.
     delegates.retire(&(HERE, B256::repeat_byte(1), held));
-    let paying = delegates.paying(None, &[]).unwrap();
+    let (paying, _) = delegates.paying(None, &[]).unwrap();
     assert_eq!(paying.pool, THERE);
     assert_eq!(delegates.lanes(), [(THERE, B256::repeat_byte(1), held)]);
 }
@@ -135,7 +142,7 @@ fn a_key_the_gateway_does_not_hold_is_refused() {
         Err(Refusal::UnknownKey)
     );
     assert_eq!(
-        delegates.register(grant(stranger, 1, u64::MAX), HERE, None),
+        delegates.register(grant(stranger, 1, u64::MAX), HERE, None, Limits::default()),
         Err(Refusal::UnknownKey)
     );
     assert!(delegates.list().is_empty());
@@ -149,12 +156,12 @@ fn the_earliest_registered_capability_pays_first() {
     assert_eq!(payer(&mut delegates, 0, None), Some(first));
     // A request that tried it pays with the next, and it stays held.
     let tried = [(HERE, B256::repeat_byte(1), first)];
-    let paying = delegates.paying(None, &tried).unwrap();
+    let (paying, _) = delegates.paying(None, &tried).unwrap();
     assert_eq!(paying.signer.address(), second);
     assert_eq!(delegates.list().len(), 2);
     // One that cannot pay is dropped, and the next one pays.
     delegates.retire(&tried[0]);
-    let paying = delegates.paying(None, &[]).unwrap();
+    let (paying, _) = delegates.paying(None, &[]).unwrap();
     assert_eq!(paying.signer.address(), second);
     assert_eq!(paying.grant.pool_id, B256::repeat_byte(2));
     delegates.retire(&(HERE, B256::repeat_byte(2), second));
@@ -227,7 +234,9 @@ fn the_list_names_a_scoped_capabilitys_namespaces() {
 fn prune_drops_expired_capabilities_and_keys_left_with_none() {
     let mut delegates = Delegates::default();
     let key = claim(&mut delegates, 1, 100);
-    delegates.register(grant(key, 2, 200), HERE, None).unwrap();
+    delegates
+        .register(grant(key, 2, 200), HERE, None, Limits::default())
+        .unwrap();
     let pending = delegates.pending();
     delegates.prune(150, 0);
     assert_eq!(delegates.list().len(), 1);
@@ -247,7 +256,7 @@ fn the_list_and_the_lanes_follow_registration_order() {
     let a = claim(&mut delegates, 1, u64::MAX);
     let b = claim(&mut delegates, 2, u64::MAX);
     delegates
-        .register(grant(a, 3, u64::MAX), HERE, None)
+        .register(grant(a, 3, u64::MAX), HERE, None, Limits::default())
         .unwrap();
     let listed: Vec<_> = delegates
         .list()

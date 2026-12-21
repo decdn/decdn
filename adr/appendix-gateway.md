@@ -33,7 +33,9 @@ capability claims the key. The next call then makes a new pending key.
 `PUT /_capability` takes `{"capability": "dcap1:…", "scope": …}`. The
 `scope` is required. It is `"any"` for a capability that pays for any
 content, or a signed [host scope](#scope). Thus a capability pays for
-any content only when its registrant says so. The capability names a key
+any content only when its registrant says so. The body can also carry
+`max_blob_mb` and `challenge_above_mb`, the capability's
+[size limits](#size-limits). The capability names a key
 that the gateway holds. Its owner signature must recover the on-chain owner
 of its pool on one of the configured `PaymentPool` contracts. The gateway
 tries each configured contract in order, under the capability domain of that
@@ -44,9 +46,9 @@ holds at most one capability per pool. The gateway answers:
 
 | Status | When |
 |--------|------|
-| 201 | The capability is registered. The body names `expiry`, `pool` and `signer`, and `hosts` for a scoped capability. |
+| 201 | The capability is registered. The body names `expiry`, `pool` and `signer`, `hosts` for a scoped capability, and each size limit that the request sets. |
 | 409 | The gateway does not hold the key, or the key holds a capability from this pool. |
-| 422 | The body is not `{"capability", "scope"}`, the scope is not `"any"` or a host scope, the scope names no host or a host that is not a lowercase DNS name, the cap is zero, the expiry is inside the expiry margin, or a signature does not recover the pool's owner. |
+| 422 | The body is not `{"capability", "scope"}` with optional size limits, the scope is not `"any"` or a host scope, the scope names no host or a host that is not a lowercase DNS name, the cap is zero, `max_blob_mb` is zero, the expiry is inside the expiry margin, or a signature does not recover the pool's owner. |
 | 502 | No configured contract matches, and the pool could not be read on-chain on one of them. |
 
 The gateway makes all checks that need no chain read before it reads the
@@ -55,10 +57,12 @@ nothing.
 
 `GET /_capability` lists the capabilities in the order of registration. Each
 entry has `cap`, `expiry`, `pool`, `signer` and `spent`. A scoped entry also
-has `hosts`. The gateway pays each pull with the first capability in
-that order that can pay, after the [scope](#scope) rule. A capability can
-pay when no funding stop retired it and when it is outside the expiry
-margin of the nodes ([ADR 003 § Revocation](003-payments.md#revocation)). A
+has `hosts`, and an entry with a size limit has that limit. The gateway
+pays each pull with the first capability in that order that can pay, after
+the [scope](#scope) rule. A capability can pay when no funding stop retired
+it, when it is outside the expiry margin of the nodes
+([ADR 003 § Revocation](003-payments.md#revocation)), and when its
+[size limits](#size-limits) let it pay for the request. A
 capability whose pull stops for funding before its first byte is retired,
 and the next one takes the request. A retired capability stays in the list,
 with `spent` true, until it expires. Thus an operator registers the next
@@ -122,6 +126,48 @@ nothing.
 The scope controls which hosts a capability pays for. It does not control
 which website asks. An `Origin` header proves nothing outside a browser, so
 a public gateway stays readable by every origin.
+
+### Size limits
+
+The pool owner pays for what a capability pulls, so the capability's
+registrant sets what sizes it pays for. Two optional fields of
+`PUT /_capability` set the limits, in MiB:
+
+- **`max_blob_mb`.** The capability pays for no object larger than this.
+  The value is 1 or more.
+- **`challenge_above_mb`.** The capability pays for an object larger than
+  this only for a client with a [clearance](#challenge). The value 0 makes
+  every cache miss need a clearance. Without the field, the capability
+  takes the gateway's `--challenge-above-mb`, which is 1 by default.
+
+The size is the size of the whole object: the size that the manifest
+declares for an entry, and the proven size for a raw blob, a manifest, or an
+entry whose manifest declares none. A `Range` does not change it. Thus a
+client cannot pull a large object in small ranges with no clearance. A size
+that is not known yet costs one size lookup, which pays for one chunk group
+at most ([Payment](#payment)). The gateway learns a size only when a limit
+applies to the request.
+
+The fields need no signature. A registrant can already make a capability pay
+for any content with `"any"`, so a limit only narrows what the capability
+pays for. A loopback gateway has no challenge, so there only `max_blob_mb`
+applies.
+
+The gateway tries the capabilities in their order, as for a funding stop.
+When a capability's limits refuse a request, the next capability takes it.
+When no capability can pay because of a limit, the request gets the
+challenge if a clearance lets a capability pay, and 413 if not. A request
+that the cache answers spends no capability, so no limit applies to it.
+
+With the default threshold, each request with no clearance costs at most
+1 MiB. Thus 100,000 requests for different hashes cost about 100 GB of
+transfer.
+
+A capability's cap bounds its spend. When the cap is spent, every request
+that the capability pays for fails until the publisher registers a new one.
+A publisher therefore puts large files in a namespace of their own, funded
+by a capability of their own. A crawl that spends the large-file capability
+then leaves the site's pages and small files served.
 
 ## Hosts
 
@@ -233,7 +279,9 @@ little paid and not delivered.
 `--max-blob-mb` bounds the size of a blob that one pull fetches. A public
 gateway sets it to 10 when the flag is absent: an anonymous client asks, and
 the gateway's capabilities pay. A loopback gateway and `decdn get` set it to
-1048576 (1 TiB). An operator sets the flag to serve larger blobs.
+1048576 (1 TiB). An operator sets the flag to serve larger blobs. The flag
+bounds every pull of the gateway. A capability's
+[`max_blob_mb`](#size-limits) bounds only the objects that it pays for.
 
 An entry's pull is capped at the size its manifest declares. A manifest
 cannot make the gateway pay for more than it says. An entry whose pull, by
@@ -279,8 +327,9 @@ The answers:
 
 | Status | When | Carries |
 |--------|------|---------|
-| 403 | A public gateway's request with no [clearance](#challenge) would start a pull. | For a browser's navigation, the interstitial page. Otherwise `Link: <decdn:…>; rel="alternate"` and JSON `{"error", "uri"}`. Both carry `Cache-Control: no-store`. |
+| 403 | On a public gateway, only a client with a [clearance](#challenge) can make a capability pay for the request. | For a browser's navigation, the interstitial page. Otherwise `Link: <decdn:…>; rel="alternate"` and JSON `{"error", "uri"}`. Both carry `Cache-Control: no-store`. |
 | 404 | No node holds the blob. | A text body. |
+| 413 | The pull passes `--max-blob-mb`, or the object passes the `max_blob_mb` of each capability that could pay. | A text body. |
 | 451 | A regional notice list that the gateway follows names the blob (see [Notice lists](#notice-lists)). | A text body. |
 | 503 | No capability that the gateway holds can pay, and the cache does not hold the response. | `Retry-After: 60`, `Link: <decdn:…>; rel="alternate"`, JSON `{"error", "uri", "retry_after_secs"}` |
 | 502 | The upstream pull failed. | A bare body. The detail is in the log. |
@@ -292,10 +341,16 @@ gateway answers 402 with a text body when no capability can pay.
 ## Challenge
 
 A cache miss on a public gateway takes a pull slot, a network search and
-the money of a capability. A public gateway therefore starts a pull only for
-a client with a clearance. A request that the cache answers needs no
-clearance. `--no-challenge` turns the challenge off, and a loopback gateway
-has none.
+the money of a capability. A public gateway therefore pulls a large object
+only for a client with a clearance. Each capability sets the size above
+which a pull needs a clearance ([Size limits](#size-limits)).
+`--challenge-above-mb` sets it for a capability that does not, and is 1 by
+default. A request that the cache answers needs no clearance. A loopback
+gateway has no challenge.
+
+Thus a page or an image that is under the threshold loads with no
+clearance. A page on another site embeds it, a search engine indexes
+it, and a browser with JavaScript off shows it.
 
 - **Browser.** A navigation with no clearance gets an interstitial page. The
   page runs the [ALTCHA](https://altcha.org) widget, which solves a
@@ -315,8 +370,7 @@ own origin:
 | `POST /_challenge` | The body is the widget's base64 payload. 204 with the cookie, 400 for a body that is not a payload, 403 for an expired, foreign, wrong or reused solution, 503 with `Retry-After` when the store of solved challenges is full. |
 | `GET /_challenge/altcha.js` | The widget (`altcha` 3.9.0), from the binary. |
 
-A bundle entry at one of these paths is not served on a gateway with the
-challenge on.
+A bundle entry at one of these paths is not served on a public gateway.
 
 - **Work.** Each attempt is `--challenge-cost` PBKDF2 iterations (1000 by
   default). A solution needs `--challenge-difficulty` leading hex zeros in
@@ -335,11 +389,16 @@ challenge on.
 - **Widget.** The page loads nothing from another origin. The widget's
   behavioural signal collector is off.
 
-The challenge prices a cache miss. It does not tell a person from a program:
-a headless browser solves it as a visitor does, and the cache makes that
-traffic cheap. A browser with JavaScript off, a crawler on a cold site, and
-a page on another origin that reads content the cache does not hold all get
-the 403.
+The challenge prices a large cache miss. It does not tell a person from a
+program: a headless browser solves it as a visitor does, and the cache makes
+that traffic cheap. Above the threshold, a browser with JavaScript off, a
+crawler, and a page on another site get the 403 for content that the cache
+does not hold. The clearance cookie is `SameSite=Lax`, so a page on another
+site cannot embed a large object that the cache does not hold.
+
+A listing that the gateway writes for a bundle with no `index.html` marks
+each link `rel="nofollow"`. Thus a crawler that obeys it does not follow the
+listing to the bundle's files.
 
 ## Namespace pointer
 
