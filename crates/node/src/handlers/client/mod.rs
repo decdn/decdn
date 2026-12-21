@@ -1696,10 +1696,12 @@ impl ClientHandler {
         // #1789 item 2: the ecrecover is cached keyed by the full signed
         // material, so a client that re-sends the same capability on every
         // request (the documented recovery path for a lost lane) skips it. The
-        // two drop reasons stay distinct in the log: a malformed signature is a
-        // client-side signing bug, while a well-formed signature recovering to
-        // the wrong address is operator-actionable — usually a client still
-        // signing against an owner the pool has since transferred away.
+        // drop reasons stay distinct in the log. A signature that recovers to
+        // no address is a client-side signing bug. A key the chain confirms is
+        // neither the owner nor an active issuer is operator-actionable at
+        // `warn` — usually a client still signing against an owner the pool
+        // has since transferred away. An issuer read that faults or finds no
+        // round in time logs at `debug` and counts on `issuer_unconfirmed`.
         let recovered = self.recover_capability_owner(&grant, route.voucher_domain());
         match recovered {
             CapabilityVerifyOutcome::Owner(owner) if owner == pool_owner => {}

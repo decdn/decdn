@@ -178,7 +178,9 @@ pub enum CapabilityIntakeDropReason {
     /// The signature recovers to a key other than the pool owner, and the
     /// issuer read for that key faulted or found no read round in time, so the
     /// node cannot confirm the key as an issuer. A rising value points at the
-    /// chain endpoint, not the client.
+    /// chain endpoint or at admission-read load (see
+    /// `decdn_serve_admit_read_slot_timeouts_total`), not at a client signing
+    /// bug.
     IssuerUnconfirmed,
     /// The owner signature recovers to no address, for example a high-`s`
     /// signature outside the contract's verifiable set.
