@@ -15,7 +15,10 @@
 //!   rejoin` brings it back when the deposit left over still covers an epoch
 //!   (here, after the operator lowers its declaration), and `decdn node
 //!   deposit fund` brings it back when it does not. Each return starts a run
-//!   in the next epoch, so `participatingSince` names that epoch.
+//!   in the next epoch, so `participatingSince` names that epoch. A top-up
+//!   from another wallet (`--for`) pays at least one epoch: the CLI refuses a
+//!   smaller one, with and without a run, and one that lands keeps the run as
+//!   it is.
 //!
 //! The peer's set is read from its `decdn_participating_set_count` gauge;
 //! the driven node's own view from `admin_v1_health.registry_active` and
@@ -42,7 +45,7 @@
 use std::process::Output;
 use std::time::Duration;
 
-use alloy::primitives::U256;
+use alloy::primitives::{Address, U256};
 use anyhow::Context;
 use decdn_common::admin::AdminRpcClient;
 use decdn_e2e::chain::ChainFixture;
@@ -245,6 +248,7 @@ async fn lapse_and_return() -> anyhow::Result<()> {
     assert!(!chain.is_active(operator).await?);
     assert_eq!(chain.participating_since(operator).await?, 0);
     wait_for_set(&peer, &node, baseline, false, "the second lapse epoch").await?;
+    refuses_short_top_up(&peer, operator).await?;
 
     // ---- 5. `decdn node deposit fund`: a deposit that covers an epoch joins
     // the registered operator from the next epoch, with no separate rejoin.
@@ -268,7 +272,57 @@ async fn lapse_and_return() -> anyhow::Result<()> {
     chain.warp_to_next_epoch().await?;
     assert!(chain.is_active(operator).await?);
     assert_eq!(chain.participating_since(operator).await?, lapsed + 1);
-    wait_for_set(&peer, &node, baseline + 1, true, "the epoch after the fund").await
+    wait_for_set(&peer, &node, baseline + 1, true, "the epoch after the fund").await?;
+
+    // ---- 6. A top-up from another wallet, here the peer's operator, during
+    // the run: one of 1 TOKEN is refused, and one of a whole epoch adds to the
+    // deposit and leaves the run as it is.
+    refuses_short_top_up(&peer, operator).await?;
+    let since = chain.participating_since(operator).await?;
+    let before = chain.projected_deposit(operator).await?;
+    let one_epoch = chain.deposit_for_epochs(operator, 1).await?;
+    chain
+        .transfer_token(peer.operator_addr(), one_epoch)
+        .await?;
+    let target = format!("{operator:#x}");
+    let out = run_node_cli(
+        &peer,
+        &[
+            "deposit", "fund", "--for", &target, "--epochs", "1", "--json",
+        ],
+    )
+    .await?;
+    let receipt = last_json_line(&out)?;
+    assert_eq!(json_bool(&receipt, "submitted"), Some(true), "{receipt}");
+    let paid: U256 = json_str(&receipt, "amount_base")
+        .context("the receipt names the amount")?
+        .parse()?;
+    assert_eq!(chain.projected_deposit(operator).await?, before + paid);
+    assert_eq!(chain.participating_since(operator).await?, since);
+    Ok(())
+}
+
+/// A dry run of `decdn node deposit fund --for <operator>` from `payer`'s
+/// wallet refuses 1 TOKEN, which is short of one epoch.
+async fn refuses_short_top_up(payer: &NodeFixture, operator: Address) -> anyhow::Result<()> {
+    let target = format!("{operator:#x}");
+    let args = [
+        "deposit",
+        "fund",
+        "--for",
+        &target,
+        "--amount",
+        "1",
+        "--dry-run",
+    ];
+    let out = node_cli(payer, &args).await?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a short top-up passed: {stderr}");
+    assert!(
+        stderr.contains("1 TOKEN is too small a top-up"),
+        "the refusal names the minimum: {stderr}"
+    );
+    Ok(())
 }
 
 /// The multiaddr the fixture registers for `node`: its loopback QUIC port.
@@ -309,10 +363,9 @@ async fn wait_for_set(
     })
 }
 
-/// Run `decdn node <args…>` against `node`'s config and keystore, asserting a
-/// clean exit.
-async fn run_node_cli(node: &NodeFixture, args: &[&str]) -> anyhow::Result<Output> {
-    let out = Command::from(decdn_command(node.data_dir(), KEYSTORE_PASSWORD)?)
+/// Run `decdn node <args…>` against `node`'s config and keystore.
+async fn node_cli(node: &NodeFixture, args: &[&str]) -> anyhow::Result<Output> {
+    Command::from(decdn_command(node.data_dir(), KEYSTORE_PASSWORD)?)
         .arg("node")
         .args(args)
         .arg("--config")
@@ -320,7 +373,12 @@ async fn run_node_cli(node: &NodeFixture, args: &[&str]) -> anyhow::Result<Outpu
         .kill_on_drop(true)
         .output()
         .await
-        .context("spawn decdn node")?;
+        .context("spawn decdn node")
+}
+
+/// [`node_cli`], asserting a clean exit.
+async fn run_node_cli(node: &NodeFixture, args: &[&str]) -> anyhow::Result<Output> {
+    let out = node_cli(node, args).await?;
     anyhow::ensure!(
         out.status.success(),
         "`decdn node {}` exited non-zero: {}\nstdout: {}\nstderr: {}",

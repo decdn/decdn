@@ -29,12 +29,30 @@ The registry's first charged epoch is `startEpoch`, the epoch after its deployme
 
 Each operator has one TOKEN deposit in `OperatorRegistry`. The deposit pays the burn and nothing else. It earns nothing. It gives no vote and no traffic. Governance cannot move it. Only the burn takes from it, and only the operator withdraws it.
 
-- **`fund(operator, amount)`.** Any caller adds `amount` TOKEN from its own balance to `operator`'s deposit. The call settles the operator first ([§ The rate index and the lazy charge](#the-rate-index-and-the-lazy-charge)). An operator can top up from any wallet, so the node's keys stay on the node. A `fund` from the operator itself can join the operator. The operator joins from the next epoch when it is registered and has no run, and the new deposit covers one epoch at the current rate. A `fund` from another caller only adds to the deposit. It never starts a run. A run burns the deposit, and only the operator agrees to that burn. A `fund` for an address that migrated away reverts `AddressMigrated`. The call emits `Funded(operator, from, amount, newDeposit)`.
+- **`fund(operator, amount)`.** Any caller adds `amount` TOKEN from its own balance to `operator`'s deposit. The call settles the operator first ([§ The rate index and the lazy charge](#the-rate-index-and-the-lazy-charge)). An operator can top up from any wallet, so the node's keys stay on the node. A `fund` from the operator itself can join the operator. The operator joins from the next epoch when it is registered and has no run, and the new deposit covers one epoch at the current rate. A `fund` from another caller only adds to the deposit. It never starts a run. A run burns the deposit, so only the operator starts one. A `fund` from another caller must pay at least one epoch, with or without a run. Otherwise the call reverts `TopUpBelowOneEpoch(amount, minimum)` ([§ Top-ups from another caller](#top-ups-from-another-caller)). A `fund` for an address that migrated away reverts `AddressMigrated`. The call emits `Funded(operator, from, amount, newDeposit)`.
 - **`withdraw(amount, to)`.** The operator sends `amount` of its deposit to `to`. The call settles first. `type(uint256).max` withdraws the whole settled deposit. The current epoch is already paid, so a withdrawal never escapes a charge. A withdrawal that leaves the deposit of a run short of one epoch at the current rate ends the run in the same call, and the capacity leaves the total from the next epoch. A run that has not started has paid nothing. Its end is an early end, and the registry emits `Left`. Without the early end, one deposit could start a run for each of many addresses and burn nothing. A started run lapses in the call. The registry emits `Lapsed(operator, epoch + 1)`, and the run's weight ends at once ([§ Lapse](#lapse)). The withdrawal never reverts because the deposit left is short of an epoch. Each withdrawal emits `Withdrawn(operator, to, amount, newDeposit)`.
 - **`rejoin()`.** A registered operator with no run starts a new run from the next epoch. The deposit must cover one epoch at the current rate, or the call reverts `InsufficientDeposit`. A participating operator gets `AlreadyParticipating`.
 - **Views.** `depositOf(op)` returns the settled deposit and the epoch it is settled through. `projectedDeposit(op)` returns the deposit after the charges due through the current epoch.
 
 A pause never blocks `fund`, `withdraw`, `rejoin`, `deregisterNode` or a capacity cut ([§ Pause](#pause)).
+
+#### Top-ups from another caller
+
+A deposit usually has a rest that is short of one epoch. No epoch burns that rest, and the operator can withdraw it. A small top-up can complete the epoch, and the registry then burns the rest. For example, one epoch costs 1,000 TOKEN and the rest is 999 TOKEN. Without a minimum, a top-up of 1 TOKEN burns 999 TOKEN of the operator. A top-up that lands with no run has the same effect, because the next run burns the whole deposit.
+
+A `fund` from a caller other than the operator therefore pays at least one epoch, with or without a run. The minimum is `effectiveMbps(operator) × k × totalSupply / 1e18`, read after the call settles the operator. With no run, this is the deposit that a join needs. The operator's own `fund` has no minimum.
+
+While the rate and the operator's capacity stay the same, the caller pays for the epoch that it adds:
+
+- A top-up of exactly one epoch adds one epoch and leaves the operator's rest as it was.
+- A larger top-up can still complete an epoch with the operator's rest. The operator loses less than one epoch, and the caller pays more than the operator loses.
+
+The operator can lose more than the caller paid when an epoch costs more after the top-up:
+
+- **A raise.** The operator raises its declared capacity, or governance raises `k`. An operator that has declared nothing has a minimum of one epoch at the floor. It declares its capacity before it funds its deposit, as `decdn setup` does.
+- **A move.** `migrate` adds the deposit that the target already holds to the moved deposit ([§ Migrate](#migrate)). The minimum for the target follows the target's own declaration, not the declaration that moves to it. `migrate` checks no minimum, because any caller could then block the move.
+
+An operator that wants no more epochs withdraws the whole deposit before the next epoch starts. `deregisterNode` also ends the run, and nothing burns the deposit until the operator registers again. Each of the two calls also ends participation in the current epoch ([§ Participation](#participation)).
 
 ### Participation
 
@@ -107,7 +125,7 @@ An operator lapses at the first epoch its deposit cannot pay. The settlement tha
 - The rest of the deposit stays the operator's to withdraw.
 - A lapse is sticky. The operator stays out, also when the rate later falls far enough for its deposit to cover an epoch.
 - `rejoin()`, or a `fund` that the operator sends from its own address, brings the operator back from the next epoch. The deposit must cover one epoch at the current rate. The new run restarts tenure.
-- A `fund` from another caller only adds to the deposit. It does not bring the operator back.
+- A `fund` from another caller only adds to the deposit. It does not bring the operator back. Before the lapse, it can extend the run. It pays at least one epoch ([§ Top-ups from another caller](#top-ups-from-another-caller)).
 - A lapse ends the operator's floor. The next join takes the live `minDeclaredMbps`.
 
 The CLI warns when the deposit covers fewer than 4 epochs, and `decdn node deposit fund` funds 26 epochs by default ([ADR 019 § Phase 2](019-node-onboarding.md#phase-2--on-chain-setup)).
@@ -151,7 +169,7 @@ An origin registers and claims its NodeId with `registerNode`, like any operator
 - `getParticipatingNodes` does not list an origin, because registration is free. Nodes read the row of each seated origin by its address ([ADR 019 § Chain state reads](019-node-onboarding.md#chain-state-reads)).
 - An origin holds no routing-table slot, is not a STORE holder and holds no vote weight.
 - An origin that does not participate sends no DHT upkeep traffic: no self-lookup, no `Store` and no bucket refresh. It still looks up content on a cache miss. It starts the upkeep traffic when it participates, and stops it when it leaves the set ([ADR 022 § Bootstrap](022-content-discovery.md#bootstrap)).
-- One node can have both roles. An origin that funds its own deposit participates like any operator and keeps its seats. A `fund` from another caller never makes an origin participate.
+- One node can have both roles. An origin that funds its own deposit participates like any operator and keeps its seats. A `fund` from another caller never makes a registered origin participate. A deposit that covers one epoch when the origin registers starts a run, whoever funded it. The origin ends that run when it withdraws the deposit.
 
 ### What participation gates
 
@@ -210,6 +228,7 @@ Governance cannot move a contract bound.
 | `minDeclaredMbps` | `OperatorRegistry` | 100 Mbps | [100, 1000] Mbps. A raise reaches new runs only. |
 | `MAX_DECLARED_MBPS` | `OperatorRegistry` | 1,000,000 Mbps | Constant |
 | Join threshold | `OperatorRegistry` | One epoch at the current rate | Constant |
+| Smallest top-up from another caller | `OperatorRegistry` | One epoch at the current rate | Constant |
 | `operatorBps` | `PaymentPool` | 9000 | Immutable per pool ([ADR 026 § Fee split](026-tokenomics.md#fee-split)) |
 
 [ADR 016 § Tunable Economics](016-contract-interactions.md#tunable-economics) lists every tunable parameter of the contract set.

@@ -172,9 +172,11 @@ mod sol_types {
             // -----------------------------------------------------------------
 
             /// Add `amount` TOKEN from the caller to `operator`'s deposit.
-            /// Permissionless. Requires a prior ERC-20 `approve`. A registered
-            /// operator with no run joins from the next epoch when the deposit
-            /// covers one epoch.
+            /// Permissionless. Requires a prior ERC-20 `approve`. When the
+            /// caller is the operator, a registered operator with no run joins
+            /// from the next epoch if the deposit covers one epoch. Any other
+            /// caller never starts a run and pays at least one epoch's burn,
+            /// else the call reverts `TopUpBelowOneEpoch`.
             function fund(address operator, uint256 amount) external;
 
             /// Settle, then send `amount` of the caller's deposit to `to`.

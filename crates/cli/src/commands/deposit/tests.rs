@@ -428,6 +428,86 @@ fn a_top_up_from_another_wallet_points_at_rejoin() {
     assert!(no_join_note(&p, &joined).is_none());
 }
 
+/// A `--for` fund of `amount` TOKEN for an operator that burns 100 TOKEN per
+/// epoch.
+fn top_up(amount: U256) -> FundPlan {
+    let mut p = fund_plan(None);
+    assert_ne!(p.payer, p.operator);
+    p.state.rate = base(TOKEN);
+    p.amount = amount;
+    p
+}
+
+/// The registry refuses a top-up from another wallet that pays less than one
+/// epoch, with a run and without one, so the CLI refuses it before the
+/// `approve`. The refusal states amounts as `--amount` takes them.
+#[test]
+fn a_short_top_up_from_another_wallet_is_refused() {
+    for since in [0, 7] {
+        let mut p = top_up(base(99 * TOKEN + TOKEN / 2));
+        p.state.since = since;
+        let err = check_top_up_minimum(&p).unwrap_err().to_string();
+        assert!(err.contains(&format!("{:#x}", p.operator)), "{err}");
+        assert!(err.contains("99.5 TOKEN is too small"), "{err}");
+        assert!(err.contains("--epochs 1"), "names a way out: {err}");
+        assert!(err.contains("--amount 100`"), "names the minimum: {err}");
+        assert!(!err.contains("base units"), "{err}");
+
+        p.amount = base(100 * TOKEN);
+        check_top_up_minimum(&p).unwrap();
+    }
+}
+
+/// The minimum guards a deposit only against other wallets: the operator adds
+/// any amount to its own.
+#[test]
+fn a_short_fund_from_the_operator_passes() {
+    for since in [0, 7] {
+        let mut own = top_up(U256::from(1u64));
+        own.state.since = since;
+        own.payer = own.operator;
+        check_top_up_minimum(&own).unwrap();
+    }
+}
+
+/// The refusal comes before any send, so no `approve` is left behind.
+#[tokio::test]
+async fn a_refused_top_up_sends_nothing() {
+    use alloy::sol_types::SolValue;
+    use decdn_incentive::test_rpc::{ScriptedRpc, mined_receipt};
+
+    let p = top_up(base(99 * TOKEN));
+    // The balance covers the amount and the allowance is empty, so a run that
+    // checks the minimum too late sends an `approve` first.
+    let rpc = ScriptedRpc::mined(mined_receipt(p.registry, Vec::new())).answering_calls([
+        U256::MAX.abi_encode().into(),
+        U256::ZERO.abi_encode().into(),
+    ]);
+    let provider = rpc.clone().provider();
+    let registry = OperatorRegistry::new(p.registry, provider.clone());
+    let mut outcome = FundOutcome::default();
+    let err = execute_fund(&registry, provider, &p, &mut outcome)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("too small a top-up"), "{err:#}");
+    assert!(rpc.sent_inputs().is_empty());
+    assert!(!outcome.submitted());
+}
+
+/// A reverted `fund` names the minimum only to a wallet that has one.
+#[test]
+fn the_fund_revert_hint_names_the_minimum_to_another_wallet() {
+    let mut p = top_up(base(100 * TOKEN));
+    let hint = fund_revert_hint(&p);
+    assert!(hint.contains("migrated away"), "{hint}");
+    assert!(hint.contains("TopUpBelowOneEpoch"), "{hint}");
+
+    p.payer = p.operator;
+    let hint = fund_revert_hint(&p);
+    assert!(hint.contains("migrated away"), "{hint}");
+    assert!(!hint.contains("another wallet"), "{hint}");
+}
+
 /// A registered operator with no run, 100 Mbps at 1 TOKEN per Mbps, on a
 /// deposit of 250 TOKEN: two and a half epochs.
 fn lapsed_seat() -> Seat {

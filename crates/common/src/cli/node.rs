@@ -855,7 +855,8 @@ pub struct DepositFundArgs {
     /// Fund this operator's deposit instead of the signer's own. The signer
     /// pays; anyone may fund any operator. A top-up for another address
     /// never starts a run: a registered operator with no run starts one with
-    /// `decdn node deposit rejoin` from its own key.
+    /// `decdn node deposit rejoin` from its own key. The top-up must pay at
+    /// least one epoch of that operator's burn.
     #[arg(long = "for", value_name = "ADDR")]
     pub for_operator: Option<String>,
 
