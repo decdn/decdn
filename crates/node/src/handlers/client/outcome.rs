@@ -117,6 +117,9 @@ pub(super) enum ServeStop {
     PoolClosed,
     /// The signer's shared cap drained at other nodes (`SignerCapExhausted`).
     SignerCapExhausted,
+    /// The node dropped the stream's lane, because no voucher on it can redeem.
+    /// The wire reason is `SignerCapExhausted`.
+    LaneDropped,
     /// A blacklist takedown landed for the hash.
     Takedown,
     /// The node no longer holds a live origin attestation for the hash.
@@ -140,6 +143,7 @@ impl ServeStop {
             Self::PoolExhausted => "pool_exhausted",
             Self::PoolClosed => "pool_closed",
             Self::SignerCapExhausted => "signer_cap_exhausted",
+            Self::LaneDropped => "lane_dropped",
             Self::Takedown => "takedown",
             Self::Unattested => "unattested",
             Self::ProofBudgetExhausted => "proof_budget_exhausted",
@@ -174,6 +178,7 @@ impl ServeEnd {
                 ServeStop::SignerCapExhausted => {
                     metrics.serve_stream_midstream_signer_cap_exhausted();
                 }
+                ServeStop::LaneDropped => metrics.serve_stream_midstream_lane_dropped(),
                 ServeStop::Takedown => metrics.serve_stream_terminated_takedown(),
                 ServeStop::Unattested => metrics.serve_stream_terminated_unattested(),
                 ServeStop::ProofBudgetExhausted => metrics.serve_stream_proof_budget_exhausted(),

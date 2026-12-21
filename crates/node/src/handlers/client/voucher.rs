@@ -241,8 +241,9 @@ impl ClientHandler {
     }
 
     /// Verify one proof already read off the stream and commit it to the lane:
-    /// the price check, the signature recovery, the watermark-gated re-checks
-    /// and the advance under the per-lane lock, then the record.
+    /// the price check, the signature recovery, then, under the per-lane lock,
+    /// the live-lane check, the watermark-gated re-checks, the advance and the
+    /// record.
     /// [`Self::commit_one_proof`] calls this for the proof it waits for.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(super) async fn commit_wire_proof(
@@ -324,6 +325,12 @@ impl ClientHandler {
         // watermark and the advance need the lock, and they must stay atomic — two
         // streams reading the same watermark and both advancing would lose one.
         let mut guard = lane.lock().await;
+
+        // A lane the node dropped while this stream held it records nothing:
+        // a record would write its row back (#3291).
+        if !self.lane_is_live(lane_key, lane) {
+            return Ok(VoucherStop::LaneDropped);
+        }
 
         // Capability-expiry gate (ADR 003 §Revocation). The node stops accepting
         // vouchers a margin BEFORE the expiry: one redeem interval plus the
@@ -531,6 +538,11 @@ impl ClientHandler {
         };
 
         let mut guard = lane.lock().await;
+        // A lane the node dropped while this stream held it records nothing:
+        // a record would write its row back (#3291).
+        if !self.lane_is_live(lane_key, lane) {
+            return Ok(VoucherStop::LaneDropped);
+        }
         // The voucher path's capability-expiry gate. Without it a stream
         // anchored before the margin could keep extending the claim after the
         // redeemer's idle sweep has read it.

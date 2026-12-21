@@ -6,7 +6,7 @@
 //! between streams. Both serve loops call [`ClientHandler::acquire_credit`]
 //! before each send. It reads the payer's proofs while the stream's credit
 //! falls short of the frame. It also runs the checks that must hold before each
-//! send: the takedown check and the pool and signer re-checks.
+//! send: the takedown check and the pool, lane and signer re-checks.
 //!
 //! The loops also time every wait on the client here
 //! ([`SendGuards::wait_on_client`]): a proof read, a write, the last message of
@@ -31,9 +31,9 @@ use crate::dispatch::{Earned, EarnedWait};
 use crate::load_shed::SlotWait;
 
 /// What a stream holds for the checks that run before each send: the request's
-/// namespace for the attestation check, the signer's held cap for the signer
-/// re-check, the clock of the wall-clock re-checks, and the stream's
-/// [`ServeHold`].
+/// namespace for the attestation check, the lane for the lane re-check, the
+/// signer's held cap for the signer re-check, the clock of the wall-clock
+/// re-checks, and the stream's [`ServeHold`].
 #[derive(Debug)]
 pub(super) struct SendGuards {
     /// The namespace the stream's request names, which the attestation check
@@ -41,7 +41,10 @@ pub(super) struct SendGuards {
     namespace: [u8; 32],
     /// The cap the lane held at admission, or `None` when no re-check applies.
     held_signer_cap: Option<U256>,
-    /// When the pool and signer re-checks last ran.
+    /// The lane the stream pays on, which the lane re-check looks for in the
+    /// live map. `None` for a free stream.
+    lane: Option<Arc<Mutex<LaneDeliveryState>>>,
+    /// When the pool, lane and signer re-checks last ran.
     last_pool_check: Instant,
     /// How often they run.
     interval: Duration,
@@ -163,6 +166,7 @@ impl SendGuards {
         Self {
             namespace,
             held_signer_cap: None,
+            lane: None,
             last_pool_check: Instant::now(),
             interval: Duration::MAX,
             proof_accepted,
@@ -196,6 +200,7 @@ impl ClientHandler {
         SendGuards {
             namespace,
             held_signer_cap: Some(lane.lock().await.state.cap),
+            lane: Some(Arc::clone(lane)),
             last_pool_check: Instant::now(),
             interval: self.pool_recheck_interval(),
             proof_accepted,
@@ -217,11 +222,11 @@ impl ClientHandler {
     ///   attestation expires with no fresher one kept, or its signer loses its
     ///   seat or lands on the origin deny-set. It resets the stream the same
     ///   way.
-    /// - The pool re-check and the signer re-check run on a wall-clock cadence,
-    ///   not on every frame. The pool view refreshes only as the node folds
-    ///   on-chain redemptions, so reading it faster returns the same value. Each
-    ///   stop is in-band, with a clean `PoolExhausted` or `SignerCapExhausted`, so
-    ///   the owner learns to fund a pool or raise a cap.
+    /// - The pool, lane and signer re-checks run on a wall-clock cadence, not on
+    ///   every frame. The pool view refreshes only as the node folds on-chain
+    ///   redemptions, so reading it faster returns the same value. Each stop is
+    ///   in-band, with a clean `PoolExhausted` or `SignerCapExhausted`, so the
+    ///   owner learns to fund a pool, raise a cap or issue a fresh capability.
     ///
     /// A free stream (`lane_key` `None`) runs the takedown and attestation
     /// checks alone.
@@ -251,19 +256,19 @@ impl ClientHandler {
             return Ok(None);
         }
         guards.last_pool_check = Instant::now();
-        // The settlement service forgets a lane whose capability the pool
-        // will not register: no voucher on it redeems, so the stream stops.
-        if self.pool_view(lane_key.deployment).is_some() && !self.lanes.contains_key(lane_key) {
-            let _wait = guards.wait_on_client();
-            self.write_reject(send, VoucherRejectReason::SignerCapExhausted, None)
-                .await?;
-            return Ok(Some(ServeStop::SignerCapExhausted));
-        }
-        if let Some(stop) = self.pool_recheck_stop(lane_key, &hash).await {
-            let _wait = guards.wait_on_client();
-            self.write_reject(send, VoucherRejectReason::PoolExhausted, None)
-                .await?;
+        // The pool check runs before the lane check: the settlement service
+        // forgets the lanes of a `Closed` pool too, and such a stream stops as
+        // a pool close.
+        if let Some(stop) = self.stop_on_pool(send, lane_key, hash, guards).await? {
             return Ok(Some(stop));
+        }
+        if let Some(lane) = &guards.lane
+            && !self.lane_is_live(*lane_key, lane)
+        {
+            return self
+                .stop_on_dropped_lane(send, lane_key, hash, guards)
+                .await
+                .map(Some);
         }
         if let Some(held) = guards.held_signer_cap
             && self
@@ -280,6 +285,44 @@ impl ClientHandler {
             return Ok(Some(ServeStop::SignerCapExhausted));
         }
         Ok(None)
+    }
+
+    /// Stop the stream with `PoolExhausted` when its pool re-check fails
+    /// ([`Self::pool_recheck_stop`]). Returns the stop, or `None` when the pool
+    /// still funds the stream.
+    async fn stop_on_pool(
+        &self,
+        send: &mut SendStream,
+        lane_key: &LaneId,
+        hash: Hash,
+        guards: &mut SendGuards,
+    ) -> anyhow::Result<Option<ServeStop>> {
+        let Some(stop) = self.pool_recheck_stop(lane_key, &hash).await else {
+            return Ok(None);
+        };
+        let _wait = guards.wait_on_client();
+        self.write_reject(send, VoucherRejectReason::PoolExhausted, None)
+            .await?;
+        Ok(Some(stop))
+    }
+
+    /// Stop the stream with `SignerCapExhausted`, because the node dropped its
+    /// lane ([`ClientHandler::forget_lane`]): no voucher on it redeems.
+    async fn stop_on_dropped_lane(
+        &self,
+        send: &mut SendStream,
+        lane_key: &LaneId,
+        hash: Hash,
+        guards: &mut SendGuards,
+    ) -> anyhow::Result<ServeStop> {
+        tracing::warn!(
+            pool_id = %lane_key.pool_id, stopped_signer = %lane_key.signer, %hash,
+            "mid-stream lane dropped: the node dropped this stream's lane, because no voucher on it can redeem, so it stops serving it. The client needs a capability that the pool registers, signed by the owner or an active issuer"
+        );
+        let _wait = guards.wait_on_client();
+        self.write_reject(send, VoucherRejectReason::SignerCapExhausted, None)
+            .await?;
+        Ok(ServeStop::LaneDropped)
     }
 
     /// Wait until the stream's credit covers a `len`-byte frame, reading the
@@ -402,6 +445,16 @@ impl ClientHandler {
                 }
                 VoucherStop::Rejected => {
                     return Ok(Acquired::Stopped(ServeStop::VoucherRejected));
+                }
+                VoucherStop::LaneDropped => {
+                    let stop = match self.stop_on_pool(send, &lane_key, hash, guards).await? {
+                        Some(stop) => stop,
+                        None => {
+                            self.stop_on_dropped_lane(send, &lane_key, hash, guards)
+                                .await?
+                        }
+                    };
+                    return Ok(Acquired::Stopped(stop));
                 }
                 VoucherStop::Stalled => {
                     let preempted = guards.is_preempted();

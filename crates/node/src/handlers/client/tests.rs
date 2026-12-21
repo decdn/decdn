@@ -764,6 +764,55 @@ async fn a_lane_registered_during_its_drop_keeps_its_store_row() {
     assert_eq!(handler.lane_count.load(Ordering::Relaxed), 1);
 }
 
+/// [`ClientHandler::forget_lane`] drops the map entry and the store row as one
+/// step too: a client that returns with a new capability during the drop keeps
+/// the row of its new lane.
+#[tokio::test]
+async fn a_lane_registered_while_forget_lane_drops_it_keeps_its_store_row() {
+    let lane = LaneState::hydrate(
+        B256::repeat_byte(0xA3),
+        Address::repeat_byte(0x12),
+        Address::repeat_byte(0x23),
+        U256::from(10u64),
+        u64::MAX,
+        U256::ZERO,
+        U256::ZERO,
+        None,
+        decdn_incentive::LaneChain::NONE,
+    );
+    let store = Arc::new(ReturningClientStore {
+        inner: decdn_incentive::MemoryPoolStateStore::new(),
+        handler: std::sync::OnceLock::new(),
+        returning: std::sync::Mutex::new(Some(lane.clone())),
+        registration: std::sync::Mutex::new(None),
+    });
+    store.record(&lane).expect("record the old lane");
+    let metrics = Arc::new(Metrics::new());
+    let (handler, _dir) =
+        handler_over_store(&metrics, Arc::clone(&store) as Arc<dyn PoolStateStore>).await;
+    store
+        .handler
+        .set(Arc::downgrade(&handler))
+        .expect("handler set once");
+
+    handler.forget_lane(tid(lane.key())).await.expect("forget");
+    let registration = store.registration.lock().expect("registration").take();
+    registration
+        .expect("the client returned during the drop")
+        .join()
+        .expect("registration");
+
+    assert!(
+        handler.lanes.contains_key(&tid(lane.key())),
+        "the returning client's lane is live"
+    );
+    assert!(
+        store.get(lane.key()).expect("read the row").is_some(),
+        "the returning client's lane keeps its store row"
+    );
+    assert_eq!(handler.lane_count.load(Ordering::Relaxed), 1);
+}
+
 /// #2701: only the stream that wins the lane's vacant slot records the fresh
 /// zero lane. A racing first stream that recorded too would overwrite a voucher
 /// the winner's lane recorded in between, and roll the stored frontier back.
@@ -3539,4 +3588,126 @@ async fn a_last_message_with_no_room_resets_the_stream() -> anyhow::Result<()> {
     client.close().await;
     server.close().await;
     Ok(())
+}
+
+/// #3291: `forget_lane` waits for the lane's lock. A holder of the lock finds
+/// the lane live before the drop and gone after it, and the drop takes the
+/// lane's row.
+#[tokio::test]
+async fn forget_lane_waits_for_a_committing_proof_and_leaves_the_lane_dropped() {
+    let lane = chain_lane(10, 2);
+    let id = tid(lane.key());
+    let store = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
+    store.record(&lane).expect("record the lane");
+    let metrics = Arc::new(Metrics::new());
+    let (handler, _dir) =
+        handler_over_store(&metrics, Arc::clone(&store) as Arc<dyn PoolStateStore>).await;
+    let stream_handle = handler
+        .lanes
+        .get(&id)
+        .map(|e| Arc::clone(e.value()))
+        .expect("the handler loads the lane");
+
+    let committing = stream_handle.lock().await;
+    assert!(handler.lane_is_live(id, &stream_handle));
+    let forget = tokio::spawn({
+        let handler = Arc::clone(&handler);
+        async move { handler.forget_lane(id).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !forget.is_finished(),
+        "the drop waits for the commit's lock"
+    );
+    assert!(handler.lanes.contains_key(&id));
+    drop(committing);
+    forget
+        .await
+        .expect("join the drop")
+        .expect("forget the lane");
+
+    let after_drop = stream_handle.lock().await;
+    assert!(
+        !handler.lane_is_live(id, &stream_handle),
+        "a proof that locks after the drop finds its lane gone"
+    );
+    drop(after_drop);
+    assert!(store.get(lane.key()).expect("read the row").is_none());
+}
+
+/// #3291: a capability that waits on the lock of a lane under its drop registers
+/// a fresh lane. It never writes the dropped lane's state back.
+#[tokio::test]
+async fn a_capability_that_waits_out_a_drop_registers_a_fresh_lane() {
+    /// Let the other tasks run until `handles` tasks and holders share `state`.
+    /// A task that waits for the lock holds a handle, and the lock is fair, so
+    /// the handles count the queue in order.
+    async fn until_shared_by(state: &Arc<Mutex<LaneDeliveryState>>, handles: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while Arc::strong_count(state) < handles {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the task waits for the lane's lock");
+    }
+
+    let lane = chain_lane(10, 2);
+    let id = tid(lane.key());
+    let store = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
+    store.record(&lane).expect("record the lane");
+    let metrics = Arc::new(Metrics::new());
+    let (handler, _dir) =
+        handler_over_store(&metrics, Arc::clone(&store) as Arc<dyn PoolStateStore>).await;
+    let dropped = handler
+        .lanes
+        .get(&id)
+        .map(|e| Arc::clone(e.value()))
+        .expect("the handler loads the lane");
+    let grant = LaneState::hydrate(
+        lane.pool_id,
+        lane.signer,
+        lane.provider,
+        lane.cap + U256::from(1u64),
+        u64::MAX,
+        U256::ZERO,
+        U256::ZERO,
+        None,
+        decdn_incentive::LaneChain::NONE,
+    );
+
+    // The map and this test hold the lane. The drop queues first, then the
+    // capability.
+    let committing = dropped.lock().await;
+    let forget = tokio::spawn({
+        let handler = Arc::clone(&handler);
+        async move { handler.forget_lane(id).await }
+    });
+    until_shared_by(&dropped, 3).await;
+    let intake = tokio::spawn({
+        let handler = Arc::clone(&handler);
+        let grant = grant.clone();
+        async move { handler.register_grant(TEST_DEPLOYMENT, grant).await }
+    });
+    until_shared_by(&dropped, 4).await;
+    drop(committing);
+    forget.await.expect("join the drop").expect("forget");
+    intake.await.expect("join the intake");
+
+    assert!(
+        !handler.lane_is_live(id, &dropped),
+        "the dropped lane stays dropped"
+    );
+    assert!(handler.lanes.contains_key(&id), "a fresh lane is live");
+    let row = store
+        .get(lane.key())
+        .expect("read the row")
+        .expect("the fresh lane has its row");
+    assert_eq!(row.cap, grant.cap);
+    assert_eq!(
+        row.last_amount(),
+        U256::ZERO,
+        "the fresh lane starts with no voucher of the dropped one"
+    );
+    assert_eq!(handler.lane_count.load(Ordering::Relaxed), 1);
 }
