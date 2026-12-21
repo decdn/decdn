@@ -199,6 +199,7 @@ fn public_with(pointers_dir: &Path) -> Public {
         // Every capability pays for any client, as most tests pull with none.
         challenge_above_mb: u64::MAX,
         custom_hosts: custom_host::CustomHosts::new(Names::of(&[])),
+        routes: routes::Routes::new(RouteTable::of(&[])),
     }
 }
 
@@ -207,16 +208,25 @@ fn public_with(pointers_dir: &Path) -> Public {
 /// fails, as a lookup of a name with no record does.
 #[derive(Debug)]
 struct Names {
-    records: HashMap<String, u64>,
+    records: HashMap<String, String>,
     lookups: std::sync::atomic::AtomicUsize,
 }
 
 impl Names {
     fn of(entries: &[(&str, u64)]) -> Arc<Self> {
+        let records: Vec<(&str, String)> = entries
+            .iter()
+            .map(|&(host, ns)| (host, format!("ns={ns}")))
+            .collect();
+        Self::records(&records)
+    }
+
+    /// The `record` at `_decdn.<host>` for each `(host, record)`.
+    fn records(entries: &[(&str, String)]) -> Arc<Self> {
         Arc::new(Self {
             records: entries
                 .iter()
-                .map(|&(host, ns)| (format!("_decdn.{host}"), ns))
+                .map(|(host, record)| (format!("_decdn.{host}"), record.clone()))
                 .collect(),
             lookups: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -227,8 +237,31 @@ impl custom_host::Lookup for Names {
     fn txt(&self, name: String) -> custom_host::TxtFuture {
         self.lookups
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let found = self.records.get(&name).map(|ns| vec![format!("ns={ns}")]);
+        let found = self.records.get(&name).map(|record| vec![record.clone()]);
         Box::pin(async move { found.ok_or_else(|| anyhow::anyhow!("no record at {name}")) })
+    }
+}
+
+/// [`routes::Fetch`] over fixed route objects, by URL. A URL it does not
+/// hold answers 404.
+#[derive(Debug)]
+struct RouteTable(HashMap<String, routes::Read>);
+
+impl RouteTable {
+    fn of(entries: &[(&str, routes::Read)]) -> Arc<Self> {
+        Arc::new(Self(
+            entries
+                .iter()
+                .map(|&(url, read)| (url.to_owned(), read))
+                .collect(),
+        ))
+    }
+}
+
+impl routes::Fetch for RouteTable {
+    fn get(&self, url: String) -> routes::ReadFuture {
+        let read = self.0.get(&url).copied().unwrap_or(routes::Read::Missing);
+        Box::pin(async move { read })
     }
 }
 
@@ -4542,12 +4575,16 @@ async fn a_gateway_with_no_capability_serves_a_cached_blob() {
     assert!(body.contains("no capability that can pay"), "{body}");
 }
 
-/// A capability scoped to a namespace pays for the requests that
-/// namespace's pointer serves, on its host, and for nothing else: not the
-/// same bundle on its own site host, not other content on the namespace's
-/// host, not a blob on the bare host.
+/// The hosts of a scope, as owned strings.
+fn hosts(names: &[&str]) -> Option<Vec<String>> {
+    (!names.is_empty()).then(|| names.iter().map(|&name| name.to_owned()).collect())
+}
+
+/// A capability scoped to a host pays for the requests that the pointer
+/// serves there, and for nothing else: not the same bundle on its own site
+/// host, not other content on the scoped host, not a blob on the bare host.
 #[tokio::test]
-async fn a_scoped_capability_pays_only_on_its_namespace_host() {
+async fn a_scoped_capability_pays_only_on_its_host() {
     let (gateway, _logs, site_host) =
         public_gateway_unpaid(HashMap::new(), HashMap::new(), flags(&[])).await;
     hold(
@@ -4562,7 +4599,7 @@ async fn a_scoped_capability_pays_only_on_its_namespace_host() {
             .register(
                 grant(signer, 1, u64::MAX),
                 TEST_POOL,
-                Some(vec![7]),
+                hosts(&["7.decdn.test"]),
                 Limits::default(),
             )
             .unwrap();
@@ -4587,9 +4624,9 @@ async fn a_scoped_capability_pays_only_on_its_namespace_host() {
 }
 
 /// A custom host whose DNS record names namespace 7 serves 7's bundle as
-/// `7.<host>` does, as a site, and a capability scoped to 7 pays for it.
-/// The API stays on the bare host: on a custom host its paths are paths in
-/// the bundle.
+/// `7.<host>` does, as a site, and a capability scoped to the custom host
+/// pays for it. The API stays on the bare host: on a custom host its paths
+/// are paths in the bundle.
 #[tokio::test]
 async fn a_custom_host_serves_the_namespace_its_dns_names() {
     let names = Names::of(&[("www.example.com", 7)]);
@@ -4606,7 +4643,7 @@ async fn a_custom_host_serves_the_namespace_its_dns_names() {
             .register(
                 grant(signer, 1, u64::MAX),
                 TEST_POOL,
-                Some(vec![7]),
+                hosts(&["www.example.com"]),
                 Limits::default(),
             )
             .unwrap();
@@ -4690,8 +4727,8 @@ async fn the_host_check_answers_for_custom_hosts_only() {
 }
 
 /// With `--namespace 7`, the bare host serves namespace 7's bundle as
-/// `7.<host>` does, as a site, and a capability scoped to 7 pays
-/// for it. A raw `/<hash>` there is a path inside the bundle, so it pulls no
+/// `7.<host>` does, as a site, and a capability scoped to both hosts pays
+/// for it on each. A raw `/<hash>` there is a path inside the bundle, so it pulls no
 /// other blob. The API keeps its `/_` paths, and the other hosts are
 /// unchanged.
 #[tokio::test]
@@ -4710,7 +4747,7 @@ async fn a_bare_host_namespace_serves_its_pointer_on_the_bare_host() {
             .register(
                 grant(signer, 1, u64::MAX),
                 TEST_POOL,
-                Some(vec![7]),
+                hosts(&["decdn.test", "7.decdn.test"]),
                 Limits::default(),
             )
             .unwrap();
@@ -4755,7 +4792,120 @@ async fn a_bare_host_namespace_serves_its_pointer_on_the_bare_host() {
     assert_eq!(
         on_site_host.status,
         StatusCode::SERVICE_UNAVAILABLE,
-        "the scope pays on the pointer's hosts only"
+        "the scope pays on its hosts only"
+    );
+}
+
+/// A routed custom host answers a path from its route: the routed blob,
+/// typed by the path and paid by the capability scoped to the host. A path
+/// with no route falls through to the pointer's bundle, and a routes root
+/// that cannot be read answers 502.
+#[tokio::test]
+async fn a_routed_custom_host_serves_a_path_by_its_route() {
+    let names = Names::records(&[(
+        "www.example.com",
+        "ns=7 routes=https://routes.example.net/www/".to_owned(),
+    )]);
+    let table = RouteTable::of(&[
+        (
+            "https://routes.example.net/www/media/note%201.txt",
+            routes::Read::Hash(OTHER),
+        ),
+        (
+            "https://routes.example.net/www/broken.txt",
+            routes::Read::Fault,
+        ),
+    ]);
+    let (gateway, _logs, _) =
+        public_gateway_tuned(HashMap::new(), HashMap::new(), flags(&[]), |public| {
+            Public {
+                custom_hosts: custom_host::CustomHosts::new(names),
+                routes: routes::Routes::new(table),
+                ..public
+            }
+        })
+        .await;
+    hold(
+        &gateway,
+        unsigned_pointer(7, BLOB, 1),
+        Address::repeat_byte(7),
+    );
+    {
+        let mut delegates = gateway.delegates();
+        let signer = delegates.pending();
+        delegates
+            .register(
+                grant(signer, 1, u64::MAX),
+                TEST_POOL,
+                hosts(&["www.example.com"]),
+                Limits::default(),
+            )
+            .unwrap();
+    }
+    let routed = request(&gateway, "www.example.com", "/media/note%201.txt", &[]).await;
+    assert_eq!(routed.status, StatusCode::OK, "{}", routed.body);
+    assert_eq!(routed.body, "other bytes");
+    assert!(
+        routed
+            .header(header::CONTENT_TYPE)
+            .is_some_and(|t| t.starts_with("text/plain")),
+        "{:?}",
+        routed.header(header::CONTENT_TYPE)
+    );
+    let head = send(
+        &gateway,
+        Method::HEAD,
+        "www.example.com",
+        "/media/note%201.txt",
+        &[],
+    )
+    .await;
+    assert_eq!(head.status, StatusCode::OK);
+    let unrouted = request(&gateway, "www.example.com", "/a.txt", &[]).await;
+    assert_eq!(unrouted.body, "abc", "a path with no route is the bundle's");
+    let broken = request(&gateway, "www.example.com", "/broken.txt", &[]).await;
+    assert_eq!(broken.status, StatusCode::BAD_GATEWAY, "{}", broken.body);
+}
+
+/// A route pays only with a capability scoped to its host or unscoped: one
+/// scoped to another host does not pay for it.
+#[tokio::test]
+async fn a_route_is_not_paid_by_another_hosts_scope() {
+    let names = Names::records(&[(
+        "www.example.com",
+        "ns=7 routes=https://routes.example.net/www".to_owned(),
+    )]);
+    let table = RouteTable::of(&[(
+        "https://routes.example.net/www/x.txt",
+        routes::Read::Hash(OTHER),
+    )]);
+    let (gateway, _logs, _) =
+        public_gateway_tuned(HashMap::new(), HashMap::new(), flags(&[]), |public| {
+            Public {
+                custom_hosts: custom_host::CustomHosts::new(names),
+                routes: routes::Routes::new(table),
+                ..public
+            }
+        })
+        .await;
+    {
+        let mut delegates = gateway.delegates();
+        let signer = delegates.pending();
+        delegates
+            .register(
+                grant(signer, 1, u64::MAX),
+                TEST_POOL,
+                hosts(&["other.example.com"]),
+                Limits::default(),
+            )
+            .unwrap();
+    }
+    let refused = request(&gateway, "www.example.com", "/x.txt", &[]).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        refused.body
     );
 }
 
@@ -4793,44 +4943,11 @@ async fn a_pointer_url_names_the_bare_origin_for_the_bare_host_namespace() {
     assert_eq!(gateway.namespace_url(public, 8), "https://8.decdn.test/");
 }
 
-/// On a loopback gateway, the namespace a request's `decdn:` URI names
-/// selects a capability scoped to it: `?ns=` on the bare host. A request that
-/// names another namespace, or none, finds nothing that can pay.
+/// A loopback gateway answers only its user's own clients, who hold its
+/// capabilities, so it ignores scopes: a capability scoped to any host pays
+/// for a raw blob, with or without `?ns=`, and for a site's entries.
 #[tokio::test]
-async fn a_loopback_scoped_capability_pays_for_the_namespace_its_uri_names() {
-    let (gateway, _) = site_gateway().await;
-    {
-        let mut delegates = gateway.delegates();
-        for key in delegates.lanes() {
-            delegates.retire(&key);
-        }
-        let signer = delegates.pending();
-        delegates
-            .register(
-                grant(signer, 1, u64::MAX),
-                TEST_POOL,
-                Some(vec![7]),
-                Limits::default(),
-            )
-            .unwrap();
-    }
-    let other = alloy::hex::encode(OTHER);
-    let served = request(&gateway, "127.0.0.1:8484", &format!("/{other}?ns=7"), &[]).await;
-    assert_eq!(
-        (served.status, served.body.as_str()),
-        (StatusCode::OK, "other bytes")
-    );
-    for path in [format!("/{other}?ns=8"), format!("/{other}")] {
-        let refused = request(&gateway, "127.0.0.1:8484", &path, &[]).await;
-        assert_eq!(refused.status, StatusCode::PAYMENT_REQUIRED, "{path}");
-    }
-}
-
-/// On a loopback gateway, a site label's namespace hint selects a capability
-/// scoped to it: `<ns>-<hash32>.localhost:<port>`, the host the SDKs build.
-/// Another hint, or none, finds nothing that can pay.
-#[tokio::test]
-async fn a_loopback_scoped_capability_pays_for_the_namespace_its_site_label_names() {
+async fn a_loopback_gateway_pays_with_a_scoped_capability_for_anything() {
     let (gateway, host) = site_gateway().await;
     {
         let mut delegates = gateway.delegates();
@@ -4842,16 +4959,23 @@ async fn a_loopback_scoped_capability_pays_for_the_namespace_its_site_label_name
             .register(
                 grant(signer, 1, u64::MAX),
                 TEST_POOL,
-                Some(vec![7]),
+                hosts(&["www.example.com"]),
                 Limits::default(),
             )
             .unwrap();
     }
-    let served = request(&gateway, &format!("7-{host}"), "/css/site.css", SAME_ORIGIN).await;
-    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
-    for other in [format!("8-{host}"), host.clone()] {
-        let refused = request(&gateway, &other, "/css/site.css", SAME_ORIGIN).await;
-        assert_eq!(refused.status, StatusCode::PAYMENT_REQUIRED, "{other}");
+    let other = alloy::hex::encode(OTHER);
+    for path in [format!("/{other}?ns=7"), format!("/{other}")] {
+        let served = request(&gateway, "127.0.0.1:8484", &path, &[]).await;
+        assert_eq!(
+            (served.status, served.body.as_str()),
+            (StatusCode::OK, "other bytes"),
+            "{path}"
+        );
+    }
+    for site in [format!("7-{host}"), host.clone()] {
+        let served = request(&gateway, &site, "/css/site.css", SAME_ORIGIN).await;
+        assert_eq!(served.status, StatusCode::OK, "{site}: {}", served.body);
     }
 }
 
@@ -4904,24 +5028,33 @@ async fn put_scoped(
     (status, body)
 }
 
-/// A scope must name a namespace and be signed by the capability's own pool
-/// owner; both are checked before the chain is read. A scope that passes
-/// them reaches the chain read, which this gateway cannot make.
+/// A scope must name at least one host, each a lowercase DNS name, and be
+/// signed by the capability's own pool owner; all are checked before the
+/// chain is read. A scope that passes them reaches the chain read, which
+/// this gateway cannot make.
 #[tokio::test]
 async fn a_scope_is_checked_before_the_chain_is_read() {
     let gateway = test_gateway().await;
     let owner = PrivateKeySigner::random();
     let grant = signed_grant(&gateway, &owner).await;
     let domain = scope::scope_domain(TEST_POOL.chain_id, TEST_POOL.payment_pool);
+    let www = || vec!["www.example.com".to_owned()];
 
-    let empty = serde_json::json!({ "namespaces": [], "signature": "0x00" });
+    let empty = serde_json::json!({ "hosts": [], "signature": "0x00" });
     let (status, body) = put_scoped(&gateway, &grant, empty).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert!(body.contains("at least one namespace"), "{body}");
+    assert!(body.contains("at least one host"), "{body}");
+
+    for bad in ["WWW.example.com", "www.example.com:443", "10.0.0.1"] {
+        let scope = serde_json::json!({ "hosts": [bad], "signature": "0x00" });
+        let (status, body) = put_scoped(&gateway, &grant, scope).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {body}");
+        assert!(body.contains("lowercase DNS name"), "{body}");
+    }
 
     let stranger = PrivateKeySigner::random();
     let foreign =
-        SignedScope::sign(&stranger, grant.signer, grant.pool_id, vec![7], &domain).unwrap();
+        SignedScope::sign(&stranger, grant.signer, grant.pool_id, www(), &domain).unwrap();
     let (status, body) = put_scoped(&gateway, &grant, serde_json::json!(foreign)).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(
@@ -4929,7 +5062,7 @@ async fn a_scope_is_checked_before_the_chain_is_read() {
         "{body}"
     );
 
-    let own = SignedScope::sign(&owner, grant.signer, grant.pool_id, vec![7], &domain).unwrap();
+    let own = SignedScope::sign(&owner, grant.signer, grant.pool_id, www(), &domain).unwrap();
     let (status, body) = put_scoped(&gateway, &grant, serde_json::json!(own)).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
 }

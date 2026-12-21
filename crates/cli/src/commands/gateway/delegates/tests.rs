@@ -39,31 +39,27 @@ fn claim(delegates: &mut Delegates, pool: u8, expiry: u64) -> Address {
     claim_scoped(delegates, pool, expiry, None)
 }
 
-/// Register a capability from `pool` to the pending key, scoped to
-/// `namespaces`, and return the key.
+/// Register a capability from `pool` to the pending key, scoped to `hosts`,
+/// and return the key.
 fn claim_scoped(
     delegates: &mut Delegates,
     pool: u8,
     expiry: u64,
-    namespaces: Option<Vec<u64>>,
+    hosts: Option<&[&str]>,
 ) -> Address {
     let signer = delegates.pending();
+    let hosts = hosts.map(|hosts| hosts.iter().map(|&h| h.to_owned()).collect());
     delegates
-        .register(
-            grant(signer, pool, expiry),
-            HERE,
-            namespaces,
-            Limits::default(),
-        )
+        .register(grant(signer, pool, expiry), HERE, hosts, Limits::default())
         .unwrap();
     signer
 }
 
-/// The key the next pull pays with at `now`, for a request on `namespace`.
-fn payer(delegates: &mut Delegates, now: u64, namespace: Option<u64>) -> Option<Address> {
+/// The key the next pull pays with at `now`, among those `select` lets pay.
+fn payer(delegates: &mut Delegates, now: u64, select: Select<'_>) -> Option<Address> {
     delegates.prune(now, MARGIN);
     delegates
-        .paying(namespace, &[])
+        .paying(select, &[])
         .map(|(c, _)| c.signer.address())
 }
 
@@ -128,7 +124,7 @@ fn one_pool_id_on_two_contracts_is_two_pools() {
     // Retiring the capability on one contract drops that one alone, and
     // each pays through its own contract.
     delegates.retire(&(HERE, B256::repeat_byte(1), held));
-    let (paying, _) = delegates.paying(None, &[]).unwrap();
+    let (paying, _) = delegates.paying(Select::Unscoped, &[]).unwrap();
     assert_eq!(paying.pool, THERE);
     assert_eq!(delegates.lanes(), [(THERE, B256::repeat_byte(1), held)]);
 }
@@ -153,19 +149,19 @@ fn the_earliest_registered_capability_pays_first() {
     let mut delegates = Delegates::default();
     let first = claim(&mut delegates, 1, u64::MAX);
     let second = claim(&mut delegates, 2, u64::MAX);
-    assert_eq!(payer(&mut delegates, 0, None), Some(first));
+    assert_eq!(payer(&mut delegates, 0, Select::Unscoped), Some(first));
     // A request that tried it pays with the next, and it stays held.
     let tried = [(HERE, B256::repeat_byte(1), first)];
-    let (paying, _) = delegates.paying(None, &tried).unwrap();
+    let (paying, _) = delegates.paying(Select::Unscoped, &tried).unwrap();
     assert_eq!(paying.signer.address(), second);
     assert_eq!(delegates.list().len(), 2);
     // One that cannot pay is dropped, and the next one pays.
     delegates.retire(&tried[0]);
-    let (paying, _) = delegates.paying(None, &[]).unwrap();
+    let (paying, _) = delegates.paying(Select::Unscoped, &[]).unwrap();
     assert_eq!(paying.signer.address(), second);
     assert_eq!(paying.grant.pool_id, B256::repeat_byte(2));
     delegates.retire(&(HERE, B256::repeat_byte(2), second));
-    assert!(delegates.paying(None, &[]).is_none());
+    assert!(delegates.paying(Select::Unscoped, &[]).is_none());
     assert!(delegates.list().is_empty(), "neither stays held");
     assert_eq!(
         delegates.admits(&grant(first, 3, u64::MAX), &[HERE]),
@@ -192,42 +188,82 @@ fn a_capability_inside_the_expiry_margin_pays_no_more() {
     let mut delegates = Delegates::default();
     let soon = claim(&mut delegates, 1, 1_000);
     let later = claim(&mut delegates, 2, 10_000);
-    assert_eq!(payer(&mut delegates, 1_000 - MARGIN - 1, None), Some(soon));
-    assert_eq!(payer(&mut delegates, 1_000 - MARGIN, None), Some(later));
-    assert_eq!(payer(&mut delegates, 10_000 - MARGIN, None), None);
+    let any = Select::Unscoped;
+    assert_eq!(payer(&mut delegates, 1_000 - MARGIN - 1, any), Some(soon));
+    assert_eq!(payer(&mut delegates, 1_000 - MARGIN, any), Some(later));
+    assert_eq!(payer(&mut delegates, 10_000 - MARGIN, any), None);
     assert!(delegates.list().is_empty());
 }
 
 #[test]
-fn a_scoped_capability_pays_only_for_its_namespaces() {
+fn a_scoped_capability_pays_only_for_its_hosts() {
     let mut delegates = Delegates::default();
-    let scoped = claim_scoped(&mut delegates, 1, u64::MAX, Some(vec![7, 9]));
-    assert_eq!(payer(&mut delegates, 0, Some(7)), Some(scoped));
-    assert_eq!(payer(&mut delegates, 0, Some(9)), Some(scoped));
-    assert_eq!(payer(&mut delegates, 0, Some(8)), None, "another namespace");
-    assert_eq!(payer(&mut delegates, 0, None), None, "no pointer at all");
+    let scoped = claim_scoped(
+        &mut delegates,
+        1,
+        u64::MAX,
+        Some(&["a.example", "7.decdn.link"]),
+    );
+    assert_eq!(
+        payer(&mut delegates, 0, Select::Host("a.example")),
+        Some(scoped)
+    );
+    assert_eq!(
+        payer(&mut delegates, 0, Select::Host("7.decdn.link")),
+        Some(scoped)
+    );
+    assert_eq!(
+        payer(&mut delegates, 0, Select::Host("b.example")),
+        None,
+        "another host"
+    );
+    assert_eq!(
+        payer(&mut delegates, 0, Select::Unscoped),
+        None,
+        "no chosen content"
+    );
 }
 
 #[test]
 fn a_matching_scoped_capability_pays_before_an_unscoped_one() {
     let mut delegates = Delegates::default();
     let unscoped = claim(&mut delegates, 1, u64::MAX);
-    let scoped = claim_scoped(&mut delegates, 2, u64::MAX, Some(vec![7]));
-    assert_eq!(payer(&mut delegates, 0, Some(7)), Some(scoped));
-    assert_eq!(payer(&mut delegates, 0, Some(8)), Some(unscoped));
-    assert_eq!(payer(&mut delegates, 0, None), Some(unscoped));
-    // Once the scoped one is dropped, the unscoped one pays for its namespace.
+    let scoped = claim_scoped(&mut delegates, 2, u64::MAX, Some(&["a.example"]));
+    assert_eq!(
+        payer(&mut delegates, 0, Select::Host("a.example")),
+        Some(scoped)
+    );
+    assert_eq!(
+        payer(&mut delegates, 0, Select::Host("b.example")),
+        Some(unscoped)
+    );
+    assert_eq!(payer(&mut delegates, 0, Select::Unscoped), Some(unscoped));
+    // Once the scoped one is dropped, the unscoped one pays for its host.
     delegates.retire(&(HERE, B256::repeat_byte(2), scoped));
-    assert_eq!(payer(&mut delegates, 0, Some(7)), Some(unscoped));
+    assert_eq!(
+        payer(&mut delegates, 0, Select::Host("a.example")),
+        Some(unscoped)
+    );
 }
 
 #[test]
-fn the_list_names_a_scoped_capabilitys_namespaces() {
+fn a_loopback_request_pays_with_every_capability_in_order() {
+    let mut delegates = Delegates::default();
+    let scoped = claim_scoped(&mut delegates, 1, u64::MAX, Some(&["a.example"]));
+    let unscoped = claim(&mut delegates, 2, u64::MAX);
+    assert_eq!(payer(&mut delegates, 0, Select::Every), Some(scoped));
+    let tried = [(HERE, B256::repeat_byte(1), scoped)];
+    let (paying, _) = delegates.paying(Select::Every, &tried).unwrap();
+    assert_eq!(paying.signer.address(), unscoped);
+}
+
+#[test]
+fn the_list_names_a_scoped_capabilitys_hosts() {
     let mut delegates = Delegates::default();
     claim(&mut delegates, 1, u64::MAX);
-    claim_scoped(&mut delegates, 2, u64::MAX, Some(vec![7]));
-    let listed: Vec<_> = delegates.list().into_iter().map(|c| c.namespaces).collect();
-    assert_eq!(listed, [None, Some(vec![7])]);
+    claim_scoped(&mut delegates, 2, u64::MAX, Some(&["a.example"]));
+    let listed: Vec<_> = delegates.list().into_iter().map(|c| c.hosts).collect();
+    assert_eq!(listed, [None, Some(vec!["a.example".to_owned()])]);
 }
 
 #[test]

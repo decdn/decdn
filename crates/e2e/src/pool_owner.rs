@@ -108,8 +108,8 @@ impl PoolOwner {
     }
 
     /// The `PUT /_capability` body that registers a capability this owner
-    /// issues `signer`, as `decdn pool assign` prints it: scoped to
-    /// `namespaces`, or for any content when `namespaces` is empty.
+    /// issues `signer`, as `decdn pool assign` prints it: scoped to `hosts`,
+    /// or for any content when `hosts` is empty.
     ///
     /// # Errors
     ///
@@ -118,14 +118,14 @@ impl PoolOwner {
         &self,
         chain: &ChainFixture,
         signer: &str,
-        namespaces: &[u64],
+        hosts: &[&str],
     ) -> anyhow::Result<String> {
-        let scope = if namespaces.is_empty() {
-            vec!["--any-namespace".to_owned()]
+        let scope = if hosts.is_empty() {
+            vec!["--any-host".to_owned()]
         } else {
-            namespaces
+            hosts
                 .iter()
-                .flat_map(|ns| ["--namespace".to_owned(), ns.to_string()])
+                .flat_map(|&host| ["--host".to_owned(), host.to_owned()])
                 .collect()
         };
         let assigned = self
@@ -217,8 +217,8 @@ impl PoolOwner {
 /// Register a capability from `owner`'s pool on the gateway at `base`, as an
 /// operator's controller does: read the pending key from `GET /_delegate`
 /// once the gateway answers, have `owner` issue it a capability, and
-/// `PUT /_capability`. The capability pays for the content of `namespaces`,
-/// or for any content when `namespaces` is empty. Every request carries
+/// `PUT /_capability`. The capability pays for requests on `hosts`, or for
+/// any content when `hosts` is empty. Every request carries
 /// `host` as its `Host`. Returns the key the capability claimed.
 ///
 /// # Errors
@@ -231,7 +231,7 @@ pub async fn register_capability(
     host: &str,
     chain: &ChainFixture,
     owner: &PoolOwner,
-    namespaces: &[u64],
+    hosts: &[&str],
 ) -> anyhow::Result<String> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let pending = loop {
@@ -256,7 +256,7 @@ pub async fn register_capability(
         .and_then(serde_json::Value::as_str)
         .context("the pending key's address")?
         .to_owned();
-    let body = owner.registration(chain, &delegate, namespaces).await?;
+    let body = owner.registration(chain, &delegate, hosts).await?;
     let registered = http
         .put(format!("{base}/_capability"))
         .header("host", host)

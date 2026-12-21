@@ -1,15 +1,17 @@
 //! Custom hosts: a hostname outside a public gateway's own domain that names
-//! its namespace in DNS.
+//! its namespace, and optionally its routes root, in DNS.
 //!
 //! ```text
 //! www.example.com         CNAME  gateway.example.net
-//! _decdn.www.example.com  TXT    "ns=54"
+//! _decdn.www.example.com  TXT    "ns=54 routes=https://routes.example.net/www"
 //! ```
 //!
 //! The gateway serves namespace 54 on `www.example.com` as it serves it on
-//! `54.<host>`: the bundle its pointer names, at the root. The domain's owner
-//! states the namespace, in DNS; the namespace's owner states the bundle,
-//! with the pointer. Neither needs the operator.
+//! `54.<host>`: the bundle its pointer names, at the root. A record that
+//! names a routes root makes the host a routed host: a path's route answers
+//! it first ([`super::routes`]). The domain's owner states the namespace and
+//! the routes root, in DNS; the namespace's owner states the bundle, with the
+//! pointer. Neither needs the operator.
 //!
 //! Each answer is kept for [`NAMED_SECS`] when the record names a namespace
 //! and [`UNNAMED_SECS`] when it does not or the lookup fails, so a changed or
@@ -30,6 +32,8 @@ use super::Lookups;
 const RECORD_LABEL: &str = "_decdn";
 /// The key of the namespace in the record: `ns=<id>`.
 const NAMESPACE_KEY: &str = "ns=";
+/// The key of the routes root in the record: `routes=<https URL>`.
+const ROUTES_KEY: &str = "routes=";
 /// The seconds an answer that names a namespace is kept.
 pub(super) const NAMED_SECS: u64 = 300;
 /// The seconds an answer that names no namespace, or a failed lookup, is
@@ -73,11 +77,20 @@ impl Lookup for Dns {
     }
 }
 
+/// What a custom host's record names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct HostRecord {
+    /// The namespace it serves.
+    pub(super) namespace: u64,
+    /// Its routes root, `https://…` with no trailing `/`, when it names one.
+    pub(super) routes: Option<Arc<str>>,
+}
+
 /// What a custom host resolves to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Resolved {
-    /// Its record names this namespace.
-    Named(u64),
+    /// Its record names a namespace, and the host is this DNS name.
+    Named(String, HostRecord),
     /// It is not a DNS name, it has no record, its record names no single
     /// namespace, or the lookup failed.
     Unnamed,
@@ -87,9 +100,9 @@ pub(super) enum Resolved {
 }
 
 /// One cached answer.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Known {
-    namespace: Option<u64>,
+    record: Option<HostRecord>,
     until: u64,
 }
 
@@ -117,14 +130,16 @@ impl CustomHosts {
         }
     }
 
-    /// The namespace `host` (a `Host` header) names in DNS at `now` (unix
-    /// seconds): from the cache, else from one lookup of `_decdn.<host>`.
+    /// What `host` (a `Host` header) names in DNS at `now` (unix seconds):
+    /// from the cache, else from one lookup of `_decdn.<host>`.
     pub(super) async fn resolve(&self, host: &str, now: u64) -> Resolved {
         let Some(name) = dns_name(host) else {
             return Resolved::Unnamed;
         };
         if let Some(known) = self.cached(&name, now) {
-            return known.namespace.map_or(Resolved::Unnamed, Resolved::Named);
+            return known
+                .record
+                .map_or(Resolved::Unnamed, |record| Resolved::Named(name, record));
         }
         if let Err(retry) = self
             .budget
@@ -134,27 +149,27 @@ impl CustomHosts {
         {
             return Resolved::Busy(retry);
         }
-        let namespace = match self.lookup.txt(format!("{RECORD_LABEL}.{name}")).await {
+        let record = match self.lookup.txt(format!("{RECORD_LABEL}.{name}")).await {
             Ok(records) => named(&records),
             Err(e) => {
                 tracing::debug!(host = %name, error = %e, "custom host lookup failed");
                 None
             }
         };
-        self.remember(name, namespace, now);
-        namespace.map_or(Resolved::Unnamed, Resolved::Named)
+        self.remember(name.clone(), record.clone(), now);
+        record.map_or(Resolved::Unnamed, |record| Resolved::Named(name, record))
     }
 
     /// The cached answer for `name` at `now`, while it lasts.
     fn cached(&self, name: &str, now: u64) -> Option<Known> {
         let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-        known.get(name).filter(|k| now < k.until).copied()
+        known.get(name).filter(|k| now < k.until).cloned()
     }
 
     /// Keep the answer for `name` from `now`. A full cache drops its expired
     /// answers first, and keeps nothing new when none expired.
-    fn remember(&self, name: String, namespace: Option<u64>, now: u64) {
-        let lasts = if namespace.is_some() {
+    fn remember(&self, name: String, record: Option<HostRecord>, now: u64) {
+        let lasts = if record.is_some() {
             NAMED_SECS
         } else {
             UNNAMED_SECS
@@ -169,7 +184,7 @@ impl CustomHosts {
         known.insert(
             name,
             Known {
-                namespace,
+                record,
                 until: now.saturating_add(lasts),
             },
         );
@@ -207,21 +222,53 @@ pub(super) fn dns_name(host: &str) -> Option<String> {
     (labels.len() >= 2 && well_formed && !numeric_top).then_some(name)
 }
 
-/// The one namespace `records` name: every `ns=<id>` record names the same
-/// canonical decimal id, and at least one does. Other records are ignored.
-pub(super) fn named(records: &[String]) -> Option<u64> {
-    let mut found = None;
+/// The one host record `records` name. A record that starts with
+/// `ns=<id>` counts; after the id it can name `routes=<https URL>`, and its
+/// other fields are ignored. Every counted record must name the same
+/// canonical decimal id and the same routes root, and at least one must
+/// count. A counted record with a malformed id or routes root names none.
+/// Other records are ignored.
+pub(super) fn named(records: &[String]) -> Option<HostRecord> {
+    let mut found: Option<HostRecord> = None;
     for record in records {
-        let Some(id) = record.trim().strip_prefix(NAMESPACE_KEY) else {
+        let mut fields = record.split_whitespace();
+        let Some(id) = fields.next().and_then(|f| f.strip_prefix(NAMESPACE_KEY)) else {
             continue;
         };
-        let id = super::site::parse_namespace(id.trim())?;
-        if found.is_some_and(|seen| seen != id) {
+        let namespace = super::site::parse_namespace(id)?;
+        let mut routes = None;
+        for field in fields {
+            if let Some(url) = field.strip_prefix(ROUTES_KEY) {
+                if routes.is_some() {
+                    return None;
+                }
+                routes = Some(routes_root(url)?);
+            }
+        }
+        let this = HostRecord { namespace, routes };
+        if found.as_ref().is_some_and(|seen| *seen != this) {
             return None;
         }
-        found = Some(id);
+        found = Some(this);
     }
     found
+}
+
+/// `raw` as a routes root: an `https` URL whose host is a DNS name, on the
+/// default port, with no user, query or fragment, without its trailing `/`.
+/// `None` for anything else, so a record cannot point the gateway at an
+/// address or a port of its own network.
+pub(super) fn routes_root(raw: &str) -> Option<Arc<str>> {
+    let url = url::Url::parse(raw).ok()?;
+    let host_is_name = matches!(url.host(), Some(url::Host::Domain(host)) if dns_name(host).as_deref() == Some(host));
+    let plain = url.scheme() == "https"
+        && host_is_name
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    plain.then(|| Arc::from(url.as_str().trim_end_matches('/')))
 }
 
 #[cfg(test)]

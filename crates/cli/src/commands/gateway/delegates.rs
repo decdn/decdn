@@ -6,17 +6,18 @@
 //! capability claimed holds at most one capability per pool. A pool is a pool
 //! id on one configured `PaymentPool` contract: an owner's pool ids repeat
 //! across contracts, so the contract is part of its name. A capability is
-//! scoped to a list of namespaces, or unscoped. The gateway pays with the
+//! scoped to a list of hosts, or unscoped. The gateway pays with the
 //! capabilities in the order they were registered ([`Delegates::paying`]):
-//! for a request of a namespace, the capabilities scoped to that namespace
+//! for a request on a scoped host, the capabilities scoped to that host
 //! first, then the unscoped ones; for any other request, the unscoped ones
-//! alone. The gateway decides which namespace a request is of. It holds a
-//! capability until the capability cannot pay ([`Delegates::retire`]) or
-//! enters the expiry margin nodes apply ([`Delegates::prune`]).
+//! alone; on a loopback gateway, every capability ([`Select`]). The gateway
+//! decides which host a request is on. It holds a capability until the
+//! capability cannot pay ([`Delegates::retire`]) or enters the expiry margin
+//! nodes apply ([`Delegates::prune`]).
 //!
 //! Every lookup is by index: a key's capability from a pool, the earliest
-//! capability that pays for a namespace, and the next capability to expire.
-//! No request walks the capabilities; only the listings do.
+//! capability that pays for a host, and the next capability to expire. No
+//! request walks the capabilities; only the listings do.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -70,7 +71,7 @@ pub(super) struct Limits {
 /// One registered capability as `GET /_capability` and `/_status` list it.
 /// The fields are declared in sorted key order, which is the body's key
 /// order: the SDKs read this body, and its shape is a contract
-/// (`the_capability_list_keeps_its_shape`). `namespaces` appears on a scoped
+/// (`the_capability_list_keeps_its_shape`). `hosts` appears on a scoped
 /// capability alone, and each size limit on a capability that sets it.
 #[derive(Debug, serde::Serialize)]
 pub(super) struct Capability {
@@ -82,12 +83,12 @@ pub(super) struct Capability {
     pub(super) challenge_above_mb: Option<u64>,
     /// The capability's expiry, Unix seconds.
     pub(super) expiry: u64,
+    /// The hosts it pays for; absent when it pays for any request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) hosts: Option<Vec<String>>,
     /// The MiB of the largest object it pays for; absent when it sets none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) max_blob_mb: Option<u64>,
-    /// The namespaces it pays for; absent when it pays for any request.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) namespaces: Option<Vec<u64>>,
     /// The pool it spends, `0x` hex.
     pub(super) pool: String,
     /// The delegate key, EIP-55 hex.
@@ -104,8 +105,8 @@ struct Registered {
     /// The configured `PaymentPool` contract the capability's pool lives in:
     /// every pull it pays for pays through it.
     pool: Deployment,
-    /// The namespaces it pays for, or `None` for any request.
-    namespaces: Option<Vec<u64>>,
+    /// The hosts it pays for, or `None` for any request.
+    hosts: Option<Vec<String>>,
     /// The sizes it pays for.
     limits: Limits,
     /// When the chain was last read for whether it can pay.
@@ -118,14 +119,26 @@ impl Registered {
         (self.pool, self.grant.pool_id, self.grant.signer)
     }
 
-    /// What a request selects this capability by: each namespace it is
-    /// scoped to, or `None` for one that pays for any request.
-    fn scopes(&self) -> Vec<Option<u64>> {
-        match &self.namespaces {
+    /// What a request selects this capability by: each host it is scoped
+    /// to, or `None` for one that pays for any request.
+    fn scopes(&self) -> Vec<Option<String>> {
+        match &self.hosts {
             None => vec![None],
-            Some(namespaces) => namespaces.iter().copied().map(Some).collect(),
+            Some(hosts) => hosts.iter().cloned().map(Some).collect(),
         }
     }
+}
+
+/// Which capabilities may pay for a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Select<'a> {
+    /// A request on this host, whose content one party chose: the
+    /// capabilities scoped to the host, then the unscoped ones.
+    Host(&'a str),
+    /// Any other request on a public gateway: the unscoped capabilities.
+    Unscoped,
+    /// A request on a loopback gateway: every capability.
+    Every,
 }
 
 /// The delegate keys a gateway holds.
@@ -139,9 +152,9 @@ pub(super) struct Delegates {
     held: HashMap<Address, (Arc<PrivateKeySigner>, usize)>,
     /// A key's capability from a pool: at most one.
     by_pool: HashMap<DelegateKey, u64>,
-    /// The capabilities that pay for a namespace, and under `None` for any
+    /// The capabilities that pay for a host, and under `None` for any
     /// request, in registration order.
-    by_scope: HashMap<Option<u64>, BTreeSet<u64>>,
+    by_scope: HashMap<Option<String>, BTreeSet<u64>>,
     /// Every capability by expiry.
     by_expiry: BTreeSet<(u64, u64)>,
     /// The order the next registration takes.
@@ -188,7 +201,7 @@ impl Delegates {
     }
 
     /// Register `grant`, whose pool is on contract `pool`, to its key, scoped
-    /// to `namespaces` or, with `None`, to any request, and paying for the
+    /// to `hosts` or, with `None`, to any request, and paying for the
     /// sizes `limits` names. A pending key becomes held, and the next
     /// [`Self::pending`] creates a fresh one.
     ///
@@ -201,7 +214,7 @@ impl Delegates {
         &mut self,
         grant: CapabilityGrant,
         pool: Deployment,
-        namespaces: Option<Vec<u64>>,
+        hosts: Option<Vec<String>>,
         limits: Limits,
     ) -> Result<(), Refusal> {
         self.admits(&grant, &[pool])?;
@@ -220,7 +233,7 @@ impl Delegates {
             signer,
             grant,
             pool,
-            namespaces,
+            hosts,
             limits,
             checked: None,
         };
@@ -269,21 +282,28 @@ impl Delegates {
         }
     }
 
-    /// The capability the next pull pays with, for a request the pointer of
-    /// `namespace` serves, or for any other request with `None`: the earliest
-    /// registered scoped to `namespace`, else the earliest registered
-    /// unscoped one, with its size limits. `skip` names the capabilities a
-    /// request already tried.
+    /// The capability the next pull pays with, among those `select` lets
+    /// pay, with its size limits: the earliest registered scoped to the
+    /// request's host, else the earliest registered unscoped one, or on a
+    /// loopback gateway the earliest registered of all. `skip` names the
+    /// capabilities a request already tried.
     pub(super) fn paying(
         &self,
-        namespace: Option<u64>,
+        select: Select<'_>,
         skip: &[DelegateKey],
     ) -> Option<(Credential, Limits)> {
-        let scoped = namespace.and_then(|ns| self.by_scope.get(&Some(ns)));
-        scoped
-            .into_iter()
-            .chain(self.by_scope.get(&None))
-            .flatten()
+        let orders: Box<dyn Iterator<Item = &u64> + '_> = match select {
+            Select::Every => Box::new(self.capabilities.keys()),
+            Select::Host(host) => Box::new(
+                self.by_scope
+                    .get(&Some(host.to_owned()))
+                    .into_iter()
+                    .chain(self.by_scope.get(&None))
+                    .flatten(),
+            ),
+            Select::Unscoped => Box::new(self.by_scope.get(&None).into_iter().flatten()),
+        };
+        orders
             .filter_map(|order| self.capabilities.get(order))
             .find(|r| !skip.contains(&r.key()))
             .map(|r| {
@@ -332,8 +352,8 @@ impl Delegates {
                 cap: r.grant.spending_cap,
                 challenge_above_mb: r.limits.challenge_above_mb,
                 expiry: r.grant.expiry,
+                hosts: r.hosts.clone(),
                 max_blob_mb: r.limits.max_blob_mb,
-                namespaces: r.namespaces.clone(),
                 pool: r.grant.pool_id.to_string(),
                 signer: r.grant.signer.to_string(),
                 spent: false,

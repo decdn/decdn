@@ -33,6 +33,12 @@ pub enum OriginCommand {
     /// `<folder>/.decdn-bundle` and print its `decdn:<hex>` URI, so one URI
     /// addresses every file in the folder.
     Bundle(OriginBundleArgs),
+    /// Write the routes of a custom host to its routes root: one 32-byte
+    /// object per URL path, holding the hash of the file at that path, which
+    /// a public `decdn gateway` reads to answer the path. `--from` keeps the
+    /// routes root in step with an indexed origin root, which it only reads;
+    /// `PATH=HASH` pairs write those routes alone.
+    Routes(OriginRoutesArgs),
 }
 
 /// `decdn origin index`: write the `.decdn/` index of a directory or S3 bucket.
@@ -91,6 +97,48 @@ pub struct OriginBundleArgs {
     /// `{"folder":"<folder>","uri":"decdn:<hex>","entries":<n>}`.
     #[arg(long)]
     pub json: bool,
+
+    /// Address an S3 bucket in the URL path instead of the host name, as
+    /// most self-hosted S3 servers need.
+    #[arg(long)]
+    pub s3_path_style: bool,
+}
+
+/// `decdn origin routes`: write a custom host's routes to its routes root.
+#[derive(Args, Debug)]
+pub struct OriginRoutesArgs {
+    /// The routes root: a local directory or `s3://bucket[/prefix]`, apart
+    /// from the origin root. The command writes and deletes objects here.
+    /// S3 credentials come from the environment, as for `decdn origin index`.
+    #[arg(value_name = "ROUTES_ROOT")]
+    pub routes: String,
+
+    /// Routes to write, each `PATH=HASH`: the path relative to the host's
+    /// root, and the hash as 64 hex digits or `decdn:<hex>`. Each overwrites
+    /// the route at its path; no other route is read or changed.
+    #[arg(
+        value_name = "PATH=HASH",
+        conflicts_with = "from",
+        required_unless_present = "from"
+    )]
+    pub pairs: Vec<String>,
+
+    /// An origin root that `decdn origin index` indexed, read only. The
+    /// routes root then gets one route per indexed file at its current
+    /// version, loses the route of each path the origin no longer holds,
+    /// and keeps the route of a file changed since the index ran, with a
+    /// warning to index it again.
+    #[arg(long, value_name = "ORIGIN_ROOT")]
+    pub from: Option<String>,
+
+    /// Print one JSON object instead of the human report. Shape:
+    /// `{"routes":"<root>","written":[{"path":"<p>","uri":"decdn:<hex>"}],"deleted":["<p>"],"unchanged":<n>,"warnings":["<text>"]}`.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Report what would change, but write and delete nothing.
+    #[arg(long)]
+    pub dry_run: bool,
 
     /// Address an S3 bucket in the URL path instead of the host name, as
     /// most self-hosted S3 servers need.

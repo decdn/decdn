@@ -165,8 +165,8 @@ transfer.
 
 A capability's cap bounds its spend. When the cap is spent, every request
 that the capability pays for fails until the publisher registers a new one.
-A publisher therefore puts large files in a namespace of their own, funded
-by a capability of their own. A crawl that spends the large-file capability
+A publisher therefore puts large files on a host of their own, funded by a
+capability scoped to that host. A crawl that spends the large-file capability
 then leaves the site's pages and small files served.
 
 ## Hosts
@@ -482,33 +482,41 @@ holds by host and path, not by the routes root's URL.
 
 ### Routes root
 
-The routes root is an `https` URL. The object at `<routes>/<path>` holds the
-32-byte BLAKE3 hash of the file at `path`. `path` is the URL path with no
-leading `/`, as UTF-8. It obeys the
-[bundle path-safety rules](appendix-bundles.md#path-safety-rules-creation-time-invariants)
-2, 3, 4 and 8, and holds at most 1024 bytes. Each segment is
+The routes root is an `https` URL whose host is a DNS name, on the default
+port, with no user, query or fragment. A record that names any other URL
+names no namespace, so the host serves nothing. The object at
+`<routes>/<path>` holds the 32-byte BLAKE3 hash of the file at `path`.
+`path` is the URL path with no leading `/`, percent-decoded, as UTF-8. It
+obeys the rules of an origin index source path: at most 1024 bytes, no
+empty, `.` or `..` segment, no backslash or NUL, no colon in the first
+segment, and nothing under `.decdn/`. In the read URL, each segment is
 percent-encoded as an RFC 3986 `pchar`.
 
-A read is `GET` of one object. The answer is 200 with 32 bytes, or 404 when
-the path has no route. Any other length is a read fault. A plain object
-store answers it: an S3, R2 or B2 bucket, or a CDN in front of one. Its host
-turns listing off, so a path that nothing links to stays unknown.
+A read is `GET` of one object, with no redirect. The answer is 200 with 32
+bytes, or 404 when the path has no route. Any other answer is a read fault.
+A plain object store answers it: an S3, R2 or B2 bucket, or a CDN in front
+of one. Its host turns listing off, so a path that nothing links to stays
+unknown.
 
 ### Route indexing
 
-`decdn origin index <root> --routes <routes root>` writes the routes of the
-origin root's files to the routes root. It needs write access to both roots.
+`decdn origin routes <routes root>` writes routes. It writes only to the
+routes root, so whoever writes the routes needs no write access to the
+origin root.
 
-- **New or changed file.** The run writes the route of each file whose
-  route is missing or names another hash.
-- **Removed file.** A route whose file is gone is deleted. A scoped run
-  deletes only the routes under its paths.
+- **`--from <origin root>`** reads the origin root's listing and its `.meta`
+  index ([ADR 038 § Size proof](038-bao-verified-range-streaming.md#size-proof)),
+  and writes nothing there. Each file that the index lists at its current
+  version gets the route of its hash. A route is written only when it is
+  missing or names another hash. A route whose file is gone is deleted. A
+  file changed since the index ran keeps its route, with a warning, until
+  `decdn origin index` runs again.
+- **`PATH=HASH` pairs** write those routes and read nothing. An uploader
+  runs it for each new file, so a file has a route a few seconds after its
+  upload, at a cost that does not grow with the host.
 
-The run never writes a route for a path under `.decdn/`. A scoped run,
-`decdn origin index <root> <path>… --routes …`, indexes only the named
-paths. The indexer runs it from its upload hook for each new file, so a
-file has a route a few seconds after its upload. An indexer can also write
-routes from its own pipeline.
+An indexer can also write routes from its own pipeline: a route is a plain
+32-byte object.
 
 ### Routed hosts
 
@@ -526,24 +534,24 @@ up as a route first. The gateway:
    The proven size is the object size for the gateway's size limits and
    its challenge, and `HEAD` answers from it.
 
-A path with no route falls through to the namespace's pointer, as on any
-custom host. The gateway's own host forms serve no routes. An answer from a
-route carries `ETag: "<hash>"`, so a client can check the body against it.
+The entry is named by its path, so its type comes from the path's
+extension. The root, a directory path that ends in `/`, a path under
+`/_decdn/`, and a path with no route fall through to the namespace's
+pointer, as on any custom host. The gateway's own host forms serve no
+routes.
 
 ### Route cache
 
-The gateway holds at most 100,000 routes in memory, and drops the least
-recently used first. A restart drops them.
+The gateway holds at most 100,000 answers in memory, routes and missing
+paths together, by host and path. It drops the oldest first. A restart
+drops them.
 
 - **Recheck.** On a request, the gateway reads a held route again when it is
-  older than 5 minutes, before it serves. A conditional `GET` with the held
-  `ETag` keeps the answer small. A new hash replaces the held one.
-- **Removed.** A 404 removes the held route, and the path answers 404.
-- **Read fault.** A read that does not answer 200, 304 or 404 keeps the held
-  route, and the next request after 1 minute tries again. With no held
-  route, the path answers 502.
-- **Missing.** The gateway keeps a 404 for a path that it held no route for
-  1 minute, up to 4096 paths, oldest first out.
+  5 minutes old, before it serves. A new hash replaces the held one.
+- **Removed.** A 404 replaces the held route, and the path falls through.
+- **Read fault.** A read fault keeps the held route, and the next request
+  after 1 minute tries again. With no held route, the path answers 502.
+- **Missing.** The gateway keeps a 404 for 1 minute.
 
 Thus a change or a removal in the routes root reaches every gateway within
 5 minutes. The publisher takes a path down by deleting its route. The

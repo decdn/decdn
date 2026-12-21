@@ -133,18 +133,19 @@ pub struct PoolAssignArgs {
     #[arg(long, value_name = "UNIX_TS", conflicts_with = "expiry_secs")]
     pub expiry_at: Option<u64>,
 
-    /// Limit the capability, on a `decdn gateway`, to this namespace's
-    /// content (repeatable). The command then also signs a scope with the
-    /// same keystore and prints the `PUT /_capability` body that
-    /// registers the capability with it.
-    #[arg(long = "namespace", value_name = "ID", value_parser = clap::value_parser!(u64).range(1..))]
-    pub namespaces: Vec<u64>,
+    /// Limit the capability, on a public `decdn gateway`, to requests on
+    /// this host (repeatable): a custom host, or `<ns>.<gateway host>`, as a
+    /// lowercase DNS name. The command then also signs a scope with the same
+    /// keystore and prints the `PUT /_capability` body that registers the
+    /// capability with it.
+    #[arg(long = "host", value_name = "NAME")]
+    pub hosts: Vec<String>,
 
     /// Let the capability, on a `decdn gateway`, pay for any content, and
     /// print the `PUT /_capability` body that registers it so. Anyone who
     /// reaches the gateway can then spend its cap on any content.
-    #[arg(long, conflicts_with = "namespaces")]
-    pub any_namespace: bool,
+    #[arg(long, conflicts_with = "hosts")]
+    pub any_host: bool,
 
     /// Sign without reading the chain: no check that the keystore owns the
     /// pool or is an active issuer of it, and the local clock for `now`. The
