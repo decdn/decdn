@@ -102,7 +102,9 @@ fn a_public_status_keeps_its_shape() {
         }],
         capabilities: vec![Capability {
             cap: 20_000_000,
+            challenge_above_mb: Some(0),
             expiry: 1_900_000_000,
+            max_blob_mb: Some(512),
             namespaces: Some(vec![7]),
             pool: pool.to_string(),
             signer: DELEGATE.to_string(),
@@ -144,7 +146,9 @@ fn a_loopback_status_keeps_its_shape() {
         }],
         capabilities: vec![Capability {
             cap: 4_000_000,
+            challenge_above_mb: None,
             expiry: 1_900_000_000,
+            max_blob_mb: None,
             namespaces: None,
             pool: pool.to_string(),
             signer: DELEGATE.to_string(),

@@ -85,11 +85,13 @@ client. A bundle entry with a size in its manifest takes one `Range` (`curl -r`,
 download, a BEP 19 webseed `url-list`): the response is `206` over exactly that window,
 paid for by the chunk-group-aligned span around it.
 
-A request the cache cannot answer starts a pull only for a client with a clearance. A
-browser earns one by solving a short proof of work on an interstitial page, which sets a
-24-hour cookie for that site. Any other client gets `403` with the `decdn:` URI.
-`--challenge-cost` and `--challenge-difficulty` set the work, and `--no-challenge` turns
-it off. See
+A request the cache cannot answer pulls an object above 1 MiB only for a client with a
+clearance, so pages, images and other small files load for anyone, embeds and crawlers
+included. A browser earns a clearance by solving a short proof of work on an interstitial
+page, which sets a 24-hour cookie for that site. Any other client gets `403` with the
+`decdn:` URI. `--challenge-above-mb` sets the threshold, and each capability can set its
+own (`challenge_above_mb` in `PUT /_capability`), with `max_blob_mb` for the largest
+object it pays for. `--challenge-cost` and `--challenge-difficulty` set the work. See
 [`adr/appendix-gateway.md`](https://github.com/decdn/decdn/blob/main/adr/appendix-gateway.md#challenge).
 
 Every answer is readable from any origin (`Access-Control-Allow-Origin: *`), so a web page

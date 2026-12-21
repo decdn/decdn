@@ -55,17 +55,36 @@ impl Refusal {
     }
 }
 
+/// The size limits a capability's registrant set, in MiB: the largest
+/// object it pays for, and the largest it pays for a client with no
+/// clearance. `None` takes the gateway's own bound.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Limits {
+    /// The largest object the capability pays for.
+    pub(super) max_blob_mb: Option<u64>,
+    /// The largest object the capability pays for a client with no
+    /// clearance; `None` takes `--challenge-above-mb`.
+    pub(super) challenge_above_mb: Option<u64>,
+}
+
 /// One registered capability as `GET /_capability` and `/_status` list it.
 /// The fields are declared in sorted key order, which is the body's key
 /// order: the SDKs read this body, and its shape is a contract
 /// (`the_capability_list_keeps_its_shape`). `namespaces` appears on a scoped
-/// capability alone.
+/// capability alone, and each size limit on a capability that sets it.
 #[derive(Debug, serde::Serialize)]
 pub(super) struct Capability {
     /// The spending cap, in micro-USDC.
     pub(super) cap: u64,
+    /// The MiB above which it pays only for a client with a clearance;
+    /// absent when it takes the gateway's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) challenge_above_mb: Option<u64>,
     /// The capability's expiry, Unix seconds.
     pub(super) expiry: u64,
+    /// The MiB of the largest object it pays for; absent when it sets none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) max_blob_mb: Option<u64>,
     /// The namespaces it pays for; absent when it pays for any request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) namespaces: Option<Vec<u64>>,
@@ -87,6 +106,8 @@ struct Registered {
     pool: Deployment,
     /// The namespaces it pays for, or `None` for any request.
     namespaces: Option<Vec<u64>>,
+    /// The sizes it pays for.
+    limits: Limits,
     /// When the chain was last read for whether it can pay.
     checked: Option<Instant>,
 }
@@ -167,8 +188,9 @@ impl Delegates {
     }
 
     /// Register `grant`, whose pool is on contract `pool`, to its key, scoped
-    /// to `namespaces` or, with `None`, to any request. A pending key becomes
-    /// held, and the next [`Self::pending`] creates a fresh one.
+    /// to `namespaces` or, with `None`, to any request, and paying for the
+    /// sizes `limits` names. A pending key becomes held, and the next
+    /// [`Self::pending`] creates a fresh one.
     ///
     /// # Errors
     ///
@@ -180,6 +202,7 @@ impl Delegates {
         grant: CapabilityGrant,
         pool: Deployment,
         namespaces: Option<Vec<u64>>,
+        limits: Limits,
     ) -> Result<(), Refusal> {
         self.admits(&grant, &[pool])?;
         let address = grant.signer;
@@ -198,6 +221,7 @@ impl Delegates {
             grant,
             pool,
             namespaces,
+            limits,
             checked: None,
         };
         self.by_pool.insert(registered.key(), order);
@@ -248,12 +272,13 @@ impl Delegates {
     /// The capability the next pull pays with, for a request the pointer of
     /// `namespace` serves, or for any other request with `None`: the earliest
     /// registered scoped to `namespace`, else the earliest registered
-    /// unscoped one. `skip` names the capabilities a request already tried.
+    /// unscoped one, with its size limits. `skip` names the capabilities a
+    /// request already tried.
     pub(super) fn paying(
         &self,
         namespace: Option<u64>,
         skip: &[DelegateKey],
-    ) -> Option<Credential> {
+    ) -> Option<(Credential, Limits)> {
         let scoped = namespace.and_then(|ns| self.by_scope.get(&Some(ns)));
         scoped
             .into_iter()
@@ -261,10 +286,13 @@ impl Delegates {
             .flatten()
             .filter_map(|order| self.capabilities.get(order))
             .find(|r| !skip.contains(&r.key()))
-            .map(|r| Credential {
-                signer: Arc::clone(&r.signer),
-                grant: r.grant.clone(),
-                pool: r.pool,
+            .map(|r| {
+                let credential = Credential {
+                    signer: Arc::clone(&r.signer),
+                    grant: r.grant.clone(),
+                    pool: r.pool,
+                };
+                (credential, r.limits)
             })
     }
 
@@ -302,7 +330,9 @@ impl Delegates {
             .values()
             .map(|r| Capability {
                 cap: r.grant.spending_cap,
+                challenge_above_mb: r.limits.challenge_above_mb,
                 expiry: r.grant.expiry,
+                max_blob_mb: r.limits.max_blob_mb,
                 namespaces: r.namespaces.clone(),
                 pool: r.grant.pool_id.to_string(),
                 signer: r.grant.signer.to_string(),

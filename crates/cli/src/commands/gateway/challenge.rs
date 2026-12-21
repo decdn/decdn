@@ -1,8 +1,11 @@
-//! The proof of work a public gateway asks of a client before a cache miss.
+//! The proof of work a public gateway asks of a client before a large cache
+//! miss.
 //!
 //! A cache miss is the one request that costs the gateway: a pull slot, a
-//! network search and a capability's money. A request that would start one
-//! needs a clearance: a cookie the gateway signed for that host. A browser
+//! network search and a capability's money. A miss of an object above the
+//! paying capability's threshold (`challenge_above_mb`, else
+//! `--challenge-above-mb`) needs a clearance: a cookie the gateway signed for
+//! that host. A browser
 //! earns one by solving an [ALTCHA](https://altcha.org) challenge
 //! (PBKDF2/SHA-256) on an interstitial page. Any other client gets a 403 that
 //! names the `decdn:` URI, so a paying client continues on its own. A request
