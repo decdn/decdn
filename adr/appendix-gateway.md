@@ -593,7 +593,7 @@ never push a route out. A restart drops them.
   after 1 minute tries again. With no held route, the path answers 502.
 - **Missing.** The gateway keeps a 404 for 1 minute.
 - **Budgets.** Each host has two budgets, and neither can spend the other.
-  In one minute, the gateway makes at most 600 reads of paths with no held
+  In one minute, the gateway makes at most 6,000 reads of paths with no held
   route, and at most 6,000 rechecks of held routes. Past the first budget, a
   path gets 429 with `Retry-After`. Past the second, the gateway serves the
   held route without a recheck. Thus a flood of made-up paths sends a routes
