@@ -216,7 +216,7 @@ Two things shape how a defense reads in its home ADR. First: most defenses are *
 
 | Attack | Bounded by | Home |
 |---|---|---|
-| Governance capture | Hardcoded safety bounds on every governable parameter; sensitive proposals for the fee recipient and role changes; the canceller multisig (protocol) | [ADR 009 § Governable Parameters with Safety Bounds](009-governance.md#governable-parameters-with-safety-bounds), [§ Sensitive proposals](009-governance.md#sensitive-proposals) |
+| Governance capture | Hardcoded safety bounds on every governable parameter; a higher quorum and majority for the fee recipient and role changes (protocol); 30-day notice of a sensitive proposal, which the canceller multisig enforces | [ADR 009 § Governable Parameters with Safety Bounds](009-governance.md#governable-parameters-with-safety-bounds), [§ Sensitive proposals](009-governance.md#sensitive-proposals) |
 
 **Privacy adversary**: wants to deanonymize clients or nodes, or link their activity.
 

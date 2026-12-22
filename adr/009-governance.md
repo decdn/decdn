@@ -97,17 +97,16 @@ After the transition, the canceller multisig holds the Timelock's `CANCELLER_ROL
 On-chain, the role can cancel any queued operation. The legal entity that holds the canceller multisig binds, in its articles, the grounds on which it may cancel:
 
 - a proposal that would break applicable law or the articles;
-- a proposal that comes from a demonstrable takeover;
 - a sensitive proposal that was not announced: published with its full calls at least 30 days before its vote opens and, for a fee-recipient change, naming a successor that has signed a service agreement for the fee recipient's duties;
 - an operation whose execution reverts, for example a `k` step that exceeds its epoch's step limit or whose epoch has passed ([ADR 042 § k](042-participation-and-capacity-burn.md#k)).
 
-It may not cancel an announced sensitive proposal, an ordinary parameter proposal, or a proposal that replaces its own multisig on any other ground. Every cancellation is visible on-chain. The notice rule protects the fee-recipient choice: the payment pointers are immutable, so an announced change gives operators 30 days to see it and vote.
+It may not cancel an announced sensitive proposal, an ordinary parameter proposal, or a proposal that replaces its own multisig on any other ground. The source of a voter's weight is not a ground: weight is bought with burned TOKEN by design ([ADR 036 § Buying weight](036-capacity-voting-weight.md#buying-weight)). Every cancellation is visible on-chain. The notice rule protects the fee-recipient choice: the payment pointers are immutable, so an announced change gives operators 30 days to see it and vote.
 
 ### Governance permanence
 
 The bootstrap → operator-DAO handoff is irreversible ([§ Bootstrap-multisig phase](#bootstrap-multisig-phase)). Once `PROPOSER_ROLE` moves to `DecdnGovernor`, only an operator vote schedules a change. No party can propose, reverse or pre-empt an operator vote. The canceller multisig can only stop a queued operation on the grounds in [§ Canceller](#canceller).
 
-The *Howey* "efforts of others" prong and the "sufficient decentralization" argument for secondary trading depend on no party holding ongoing managerial control over the protocol ([ADR 026 § Governance](026-tokenomics.md#governance), and the entity design in `internal/Legal/entity-structure-design.md` § Pattern A). The canceller cannot direct the protocol. It can only hold back a change that breaks law, comes from a takeover, skips the notice period or would revert.
+The *Howey* "efforts of others" prong and the "sufficient decentralization" argument for secondary trading depend on no party holding ongoing managerial control over the protocol ([ADR 026 § Governance](026-tokenomics.md#governance), and the entity design in `internal/Legal/entity-structure-design.md` § Pattern A). The canceller cannot direct the protocol. It can only hold back a change that breaks the law or the articles, skips the notice period or would revert.
 
 What a vote decides is bounded. Governance sets the protocol's parameters inside the safety bounds and chooses the fee recipient from then on. Governance holds no funds. The fee recipient's board implements governance decisions about the protocol's parameters and service provider, and spends its own funds within its own purpose; a vote cannot direct those funds.
 
