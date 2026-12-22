@@ -655,12 +655,12 @@ async fn dry_run_fails_on_a_cached_manifest_with_a_malformed_hash() {
 }
 
 /// The `--json` plan writes each entry hash in the manifest's `b3:<hex>`
-/// form, whatever spelling the manifest used.
+/// form.
 #[test]
 fn json_plan_writes_hashes_in_the_b3_form() {
     let json = format!(
-        r#"{{"version":1,"entries":[{{"path":"a.bin","hash":"0x{}","size":3}}]}}"#,
-        "AB".repeat(32)
+        r#"{{"version":1,"entries":[{{"path":"a.bin","hash":"b3:{}","size":3}}]}}"#,
+        "ab".repeat(32)
     );
     let manifest = BundleManifest::parse(json.as_bytes()).unwrap();
     let plan = json_plan("out", &manifest.entries);

@@ -176,7 +176,7 @@ async fn launch() -> anyhow::Result<Journey> {
     let blob_hash = Hash::new(&blob);
     let small_hash = Hash::new(&small);
     let manifest = format!(
-        r#"{{"version":1,"entries":[{{"path":"big.bin","hash":"{}","size":{}}},{{"path":"small.bin","hash":"{}","size":{}}}]}}"#,
+        r#"{{"version":1,"entries":[{{"path":"big.bin","hash":"b3:{}","size":{}}},{{"path":"small.bin","hash":"b3:{}","size":{}}}]}}"#,
         blob_hash.to_hex(),
         blob.len(),
         small_hash.to_hex(),

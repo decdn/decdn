@@ -1841,23 +1841,39 @@ fn parse_manifest_keeps_the_blob_hash() {
     assert_eq!(m.hash(), *blake3::hash(json).as_bytes());
 }
 
-/// A parser takes every spelling `parse_hash` takes: `b3:`, `0x` or no
-/// prefix, with upper- or lowercase hex digits.
+/// A parser takes one spelling of an entry hash, the one a generator writes:
+/// `b3:` and 64 lowercase hex characters. A `0x` prefix, no prefix and
+/// uppercase digits each make the manifest [`MalformedManifest`], with an
+/// error that names the entry.
 #[test]
-fn parse_manifest_accepts_every_hash_spelling() {
+fn parse_manifest_accepts_one_hash_spelling() {
     let hex = blake3::Hash::from_bytes([0xab; 32]).to_hex().to_string();
     let upper = hex.to_uppercase();
+    let m = parse_json(&serde_json::json!({"version": 1, "entries": [
+        {"path": "a", "hash": format!("b3:{hex}")},
+    ]}))
+    .expect("the generator's form");
+    assert_eq!(m.entries[0].hash, [0xab; 32]);
     for spelling in [
-        format!("b3:{hex}"),
         format!("0x{hex}"),
         hex.clone(),
         format!("b3:{upper}"),
+        format!("0x{upper}"),
+        upper.clone(),
+        format!("b3:0x{hex}"),
+        format!(" b3:{hex}"),
+        format!("b3:+{}", &hex[1..]),
     ] {
-        let m = parse_json(&serde_json::json!({"version": 1, "entries": [
-            {"path": "a", "hash": spelling},
+        let err = parse_json(&serde_json::json!({"version": 1, "entries": [
+            {"path": "ok", "hash": format!("b3:{hex}")},
+            {"path": "odd", "hash": spelling},
         ]}))
-        .expect(&spelling);
-        assert_eq!(m.entries[0].hash, [0xab; 32], "{spelling}");
+        .unwrap_err();
+        assert!(err.is::<MalformedManifest>(), "{spelling}: {err:#}");
+        assert!(
+            format!("{err:#}").contains(r#"bundle entry "odd" has a malformed hash"#),
+            "{spelling}: {err:#}"
+        );
     }
 }
 
@@ -2051,14 +2067,14 @@ fn parse_manifest_checks_the_version_before_the_hashes() {
     );
 }
 
-/// Two entries that spell one blob's hash two ways are one group, so the
+/// Two entries of a parsed manifest that name one blob are one group, so the
 /// blob is fetched once.
 #[test]
-fn group_by_hash_groups_one_blob_across_hash_spellings() {
+fn group_by_hash_groups_the_entries_of_one_blob() {
     let hex = blake3::Hash::from_bytes([0xab; 32]).to_hex().to_string();
     let m = parse_json(&serde_json::json!({"version": 1, "entries": [
         {"path": "a", "hash": format!("b3:{hex}")},
-        {"path": "b", "hash": format!("0x{}", hex.to_uppercase())},
+        {"path": "b", "hash": format!("b3:{hex}")},
     ]}))
     .unwrap();
     let refs: Vec<&ManifestEntry> = m.entries.iter().collect();

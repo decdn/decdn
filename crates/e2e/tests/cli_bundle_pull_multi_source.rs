@@ -145,7 +145,7 @@ async fn run() -> anyhow::Result<()> {
     let small_b_hash = Hash::new(&small_b);
     // The v1 manifest naming all three blobs, served by holder A alone.
     let manifest = format!(
-        r#"{{"version":1,"entries":[{{"path":"large.bin","hash":"{}"}},{{"path":"small-a.bin","hash":"{}"}},{{"path":"small-b.bin","hash":"{}"}}]}}"#,
+        r#"{{"version":1,"entries":[{{"path":"large.bin","hash":"b3:{}"}},{{"path":"small-a.bin","hash":"b3:{}"}},{{"path":"small-b.bin","hash":"b3:{}"}}]}}"#,
         large_hash.to_hex(),
         small_a_hash.to_hex(),
         small_b_hash.to_hex(),

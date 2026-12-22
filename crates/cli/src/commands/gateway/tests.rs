@@ -3,6 +3,7 @@ use crate::commands::fetch::{MALFORMED_MANIFEST, MAX_MANIFEST_MB};
 use alloy::signers::local::PrivateKeySigner;
 use base64::Engine as _;
 use decdn_cache::flights::PRUNE_FLOOR;
+use decdn_client::bundle::format_hash;
 use http_body_util::Full;
 
 fn manifest() -> Arc<BundleManifest> {
@@ -896,7 +897,7 @@ async fn a_bundle_serves_its_index_and_entries() {
     let entry = [0xe0; 32];
     let manifest = format!(
         r#"{{"version": 1, "entries": [{{"path": "a.bin", "hash": "{}", "size": 3}}]}}"#,
-        alloy::hex::encode(entry)
+        format_hash(entry)
     );
     let replies = HashMap::from([
         (BLOB, Reply::Bytes(manifest.into_bytes())),
@@ -922,7 +923,7 @@ async fn a_bundle_serves_its_index_and_entries() {
 #[tokio::test]
 async fn a_malformed_entry_hash_makes_the_bundle_not_found() {
     let manifest = serde_json::json!({"version": 1, "entries": [
-        {"path": "ok.bin", "hash": alloy::hex::encode([0xe0; 32]), "size": 3},
+        {"path": "ok.bin", "hash": format_hash([0xe0; 32]), "size": 3},
         {"path": "a.bin", "hash": "zz", "size": 3},
     ]});
     let (gateway, caps) =
@@ -1072,11 +1073,11 @@ async fn site_gateway() -> (Arc<Gateway>, String) {
 async fn site_gateway_logged() -> (Arc<Gateway>, String, Arc<std::sync::Mutex<Vec<u64>>>) {
     let other = alloy::hex::encode(OTHER);
     let manifest = serde_json::json!({"version": 1, "entries": [
-        {"path": "index.html", "hash": alloy::hex::encode(PAGE)},
-        {"path": "css/site.css", "hash": alloy::hex::encode(STYLE)},
-        {"path": "docs/index.html", "hash": alloy::hex::encode(DOCS)},
-        {"path": "feed.rss", "hash": alloy::hex::encode(FEED)},
-        {"path": "empty.rss", "hash": alloy::hex::encode(EMPTY_FEED), "size": 0},
+        {"path": "index.html", "hash": format_hash(PAGE)},
+        {"path": "css/site.css", "hash": format_hash(STYLE)},
+        {"path": "docs/index.html", "hash": format_hash(DOCS)},
+        {"path": "feed.rss", "hash": format_hash(FEED)},
+        {"path": "empty.rss", "hash": format_hash(EMPTY_FEED), "size": 0},
     ]});
     let page = format!(
         "<!doctype html><link rel=stylesheet href=\"css/site.css\">\
@@ -1449,7 +1450,7 @@ async fn a_site_answers_no_gateway_api_and_a_bad_site_host_is_refused() {
 #[tokio::test]
 async fn a_site_without_an_index_lists_its_entries_relatively() {
     let manifest = serde_json::json!({"version": 1, "entries": [
-        {"path": "a b.txt", "hash": alloy::hex::encode([0xe0; 32])},
+        {"path": "a b.txt", "hash": format_hash([0xe0; 32])},
     ]});
     let (gateway, _) =
         recording_gateway(Reply::Bytes(manifest.to_string().into_bytes()), &[]).await;
@@ -1855,7 +1856,7 @@ const HELD_PROOF: [u8; 32] = [0xeb; 32];
 /// The [`NOINDEX`] bundle's manifest.
 fn noindex_manifest() -> Vec<u8> {
     serde_json::json!({"version": 1, "entries": [
-        {"path": "a b.txt", "hash": alloy::hex::encode(ENTRY), "size": 3},
+        {"path": "a b.txt", "hash": format_hash(ENTRY), "size": 3},
     ]})
     .to_string()
     .into_bytes()
@@ -1870,10 +1871,10 @@ const EMPTY: [u8; 32] = [0xe8; 32];
 /// The public gateway's bundle manifest.
 fn public_manifest() -> Vec<u8> {
     serde_json::json!({"version": 1, "entries": [
-        {"path": "a.txt", "hash": alloy::hex::encode(ENTRY), "size": 3},
-        {"path": "index.html", "hash": alloy::hex::encode(PAGE)},
-        {"path": "empty.txt", "hash": alloy::hex::encode(EMPTY), "size": 0},
-        {"path": "big.bin", "hash": alloy::hex::encode(BIG), "size": BIG_LEN},
+        {"path": "a.txt", "hash": format_hash(ENTRY), "size": 3},
+        {"path": "index.html", "hash": format_hash(PAGE)},
+        {"path": "empty.txt", "hash": format_hash(EMPTY), "size": 0},
+        {"path": "big.bin", "hash": format_hash(BIG), "size": BIG_LEN},
     ]})
     .to_string()
     .into_bytes()
@@ -1982,6 +1983,19 @@ async fn public_gateway_tuned(
         (HELD, Reply::Hold),
         (HELD_PROOF, Reply::HoldProof),
     ]);
+    public_gateway_answering(replies, found, proves, common, tune).await
+}
+
+/// A gateway on [`Recording`] serving the public origin `https://decdn.test`
+/// and holding no capability, whose pulls answer with `replies`, with its
+/// [`Public`] changed by `tune`, plus the site host of the bundle [`BLOB`].
+async fn public_gateway_answering(
+    replies: HashMap<[u8; 32], Reply>,
+    found: HashMap<[u8; 32], u64>,
+    proves: HashMap<[u8; 32], u64>,
+    common: cli::ClientFetchArgs,
+    tune: impl FnOnce(Public) -> Public,
+) -> (Arc<Gateway>, Logs, String) {
     let logs = Logs {
         caps: Arc::default(),
         size_caps: Arc::default(),
@@ -2957,7 +2971,7 @@ async fn a_raw_blob_past_the_blob_cap_answers_413_with_no_pull() {
 #[tokio::test]
 async fn an_entry_past_the_blob_cap_answers_413_with_no_entry_pull() {
     let manifest = serde_json::json!({"version": 1, "entries": [
-        {"path": "huge.bin", "hash": alloy::hex::encode(ENTRY), "size": 3 << 20},
+        {"path": "huge.bin", "hash": format_hash(ENTRY), "size": 3 << 20},
     ]})
     .to_string()
     .into_bytes();
@@ -4530,8 +4544,8 @@ async fn a_public_gateway_with_no_capability_serves_a_cached_site() {
     let text_hash = admit(&engine, text.as_bytes(), (0, text.len() as u64)).await;
     let page_hash = admit(&engine, &page, (0, page.len() as u64)).await;
     let manifest = serde_json::json!({"version": 1, "entries": [
-        {"path": "a.txt", "hash": alloy::hex::encode(text_hash), "size": text.len()},
-        {"path": "index.html", "hash": alloy::hex::encode(page_hash), "size": page.len()},
+        {"path": "a.txt", "hash": format_hash(text_hash), "size": text.len()},
+        {"path": "index.html", "hash": format_hash(page_hash), "size": page.len()},
     ]})
     .to_string()
     .into_bytes();
@@ -5414,4 +5428,399 @@ async fn a_cache_hit_needs_no_clearance() {
     let missed = format!("/{}", alloy::hex::encode(OTHER));
     let answer = request(&gateway, "decdn.test", &missed, &[]).await;
     assert_eq!(answer.status, StatusCode::FORBIDDEN);
+}
+
+/// The flat page `about.html` of a pages bundle.
+const ABOUT: [u8; 32] = [0xa1; 32];
+
+/// The page `about/index.html` of a pages bundle.
+const ABOUT_INDEX: [u8; 32] = [0xa2; 32];
+
+/// The root `404.html` of a pages bundle.
+const NOT_FOUND: [u8; 32] = [0xa3; 32];
+
+/// A page in a folder of a pages bundle.
+const NESTED: [u8; 32] = [0xa4; 32];
+
+/// The page `a.b.html` of a pages bundle.
+const DOTTED: [u8; 32] = [0xa5; 32];
+
+/// The bytes of the page at `path` in a pages bundle.
+fn page_of(path: &str) -> String {
+    format!("<p>{path}</p>")
+}
+
+/// The manifest of a pages bundle, and the reply of each of its blobs: every
+/// `(path, hash)` of `pages` is the entry `path`, whose bytes are
+/// [`page_of`] it, declared `declared` bytes long, or as long as it is.
+fn pages_replies(pages: &[(&str, [u8; 32])], declared: Option<u64>) -> HashMap<[u8; 32], Reply> {
+    let entries: Vec<serde_json::Value> = pages
+        .iter()
+        .map(|(path, hash)| {
+            let size = declared.unwrap_or(page_of(path).len() as u64);
+            serde_json::json!({"path": path, "hash": format_hash(*hash), "size": size})
+        })
+        .collect();
+    let manifest = serde_json::json!({"version": 1, "entries": entries});
+    let mut replies = HashMap::from([(BLOB, Reply::Bytes(manifest.to_string().into_bytes()))]);
+    for (path, hash) in pages {
+        replies.insert(*hash, Reply::Bytes(page_of(path).into_bytes()));
+    }
+    replies
+}
+
+/// A public gateway that holds one capability and serves [`BLOB`] as the
+/// pages bundle of `pages` ([`pages_replies`]), plus the bundle's site host.
+async fn pages_gateway(pages: &[(&str, [u8; 32])]) -> (Arc<Gateway>, Logs, String) {
+    let (gateway, logs, host) = public_gateway_answering(
+        pages_replies(pages, None),
+        HashMap::new(),
+        HashMap::new(),
+        flags(&[]),
+        |public| public,
+    )
+    .await;
+    hold_capability(&gateway, 0);
+    (gateway, logs, host)
+}
+
+/// The entity tag a response carries for the blob `hash`.
+fn etag_of(hash: [u8; 32]) -> String {
+    format!("\"{}\"", alloy::hex::encode(hash))
+}
+
+/// A site serves `<path>.html` at `/<path>` with status 200 and no redirect,
+/// in a folder too, and `HEAD` answers for the same entry. A path whose last
+/// segment has a `.`, and a path that ends in `/`, read no such page.
+#[tokio::test]
+async fn a_site_serves_a_flat_page_at_its_bare_path() {
+    let (gateway, _logs, host) = pages_gateway(&[
+        ("about.html", ABOUT),
+        ("docs/guide.html", NESTED),
+        ("a.b.html", DOTTED),
+    ])
+    .await;
+    for path in ["/about", "/about.html", "/about?tab=2"] {
+        let page = request(&gateway, &host, path, &[]).await;
+        assert_eq!(
+            (page.status, page.body.as_str()),
+            (StatusCode::OK, "<p>about.html</p>"),
+            "{path}"
+        );
+        assert_eq!(
+            page.header(header::CONTENT_TYPE),
+            Some("text/html; charset=utf-8"),
+            "{path}"
+        );
+        assert_eq!(page.header(header::LOCATION), None, "{path}");
+    }
+    let bare = send(&gateway, Method::HEAD, &host, "/about", &[]).await;
+    let literal = send(&gateway, Method::HEAD, &host, "/about.html", &[]).await;
+    assert_eq!(bare.status, StatusCode::OK);
+    assert_eq!(bare.header(header::ETAG), Some(etag_of(ABOUT).as_str()));
+    assert_eq!(bare.header(header::ETAG), literal.header(header::ETAG));
+    assert_eq!(
+        bare.header(header::CONTENT_TYPE),
+        literal.header(header::CONTENT_TYPE)
+    );
+
+    let nested = request(&gateway, &host, "/docs/guide", &[]).await;
+    assert_eq!(
+        (nested.status, nested.body.as_str()),
+        (StatusCode::OK, "<p>docs/guide.html</p>")
+    );
+
+    // `/a.b` names a file by its extension: `a.b.html` is not read for it.
+    let dotted = request(&gateway, &host, "/a.b", &[]).await;
+    assert_eq!(
+        (dotted.status, dotted.body.as_str()),
+        (StatusCode::NOT_FOUND, "the bundle has no entry \"a.b\"\n")
+    );
+    let dotted_head = send(&gateway, Method::HEAD, &host, "/a.b", &[]).await;
+    assert_eq!(dotted_head.status, StatusCode::NOT_FOUND);
+    assert_eq!(dotted_head.header(header::ETAG), None);
+    // A directory path names its `index.html` alone.
+    let directory = request(&gateway, &host, "/about/", &[]).await;
+    assert_eq!(
+        directory.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        directory.body
+    );
+}
+
+/// A bundle with `about/index.html` and `about.html` answers `/about` with
+/// the redirect to the directory, on `GET` and `HEAD`: the directory rule
+/// runs first.
+#[tokio::test]
+async fn a_directory_wins_over_a_flat_page() {
+    let (gateway, _logs, host) =
+        pages_gateway(&[("about.html", ABOUT), ("about/index.html", ABOUT_INDEX)]).await;
+    for method in [Method::GET, Method::HEAD] {
+        let answer = send(&gateway, method.clone(), &host, "/about", &[]).await;
+        assert_eq!(answer.status, StatusCode::FOUND, "{method}");
+        assert_eq!(answer.header(header::LOCATION), Some("about/"), "{method}");
+    }
+    let directory = request(&gateway, &host, "/about/", &[]).await;
+    assert_eq!(
+        (directory.status, directory.body.as_str()),
+        (StatusCode::OK, "<p>about/index.html</p>")
+    );
+    let flat = request(&gateway, &host, "/about.html", &[]).await;
+    assert_eq!(
+        (flat.status, flat.body.as_str()),
+        (StatusCode::OK, "<p>about.html</p>")
+    );
+}
+
+/// A bundle with a root `404.html` answers a path that names nothing with
+/// status 404 and that page, as HTML, whole whatever `Range` the request
+/// has; `HEAD` answers 404 with the page's headers. Only the root page is
+/// read: `docs/404.html` is an ordinary page.
+#[tokio::test]
+async fn a_site_answers_a_missing_path_with_its_404_page() {
+    let (gateway, _logs, host) = pages_gateway(&[
+        ("index.html", PAGE),
+        ("404.html", NOT_FOUND),
+        ("docs/404.html", NESTED),
+    ])
+    .await;
+    for (path, headers) in [
+        ("/nope", &[][..]),
+        ("/nope.txt", &[]),
+        ("/docs/nope", &[]),
+        ("/nope/", &[]),
+        ("/nope", &[("range", "bytes=0-3")]),
+    ] {
+        let missing = request(&gateway, &host, path, headers).await;
+        assert_eq!(
+            (missing.status, missing.body.as_str()),
+            (StatusCode::NOT_FOUND, "<p>404.html</p>"),
+            "{path}"
+        );
+        assert_eq!(
+            missing.header(header::CONTENT_TYPE),
+            Some("text/html; charset=utf-8"),
+            "{path}"
+        );
+        assert_eq!(missing.header(header::CONTENT_RANGE), None, "{path}");
+    }
+    let head = send(&gateway, Method::HEAD, &host, "/nope", &[]).await;
+    assert_eq!(head.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        head.header(header::CONTENT_TYPE),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(head.header(header::ETAG), Some(etag_of(NOT_FOUND).as_str()));
+    assert!(head.body.is_empty());
+
+    // The page itself, and a nested page of the same name, are entries.
+    let own = request(&gateway, &host, "/404.html", &[]).await;
+    assert_eq!(
+        (own.status, own.body.as_str()),
+        (StatusCode::OK, "<p>404.html</p>")
+    );
+    let nested = request(&gateway, &host, "/docs/404.html", &[]).await;
+    assert_eq!(
+        (nested.status, nested.body.as_str()),
+        (StatusCode::OK, "<p>docs/404.html</p>")
+    );
+}
+
+/// A bundle without a root `404.html` answers a path that names nothing with
+/// the line of text, on `GET` and `HEAD`: a nested `404.html` is not read.
+#[tokio::test]
+async fn a_site_without_a_404_page_answers_a_missing_path_as_text() {
+    let (gateway, _logs, host) =
+        pages_gateway(&[("index.html", PAGE), ("docs/404.html", NESTED)]).await;
+    for path in ["/nope", "/docs/nope"] {
+        let missing = request(&gateway, &host, path, &[]).await;
+        assert_eq!(missing.status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(
+            missing.body,
+            format!("the bundle has no entry {:?}\n", &path[1..]),
+            "{path}"
+        );
+        assert_eq!(
+            missing.header(header::CONTENT_TYPE),
+            Some("text/plain; charset=utf-8"),
+            "{path}"
+        );
+        let head = send(&gateway, Method::HEAD, &host, path, &[]).await;
+        assert_eq!(head.status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(head.header(header::ETAG), None, "{path}");
+    }
+}
+
+/// The site rules are website behavior: a raw entry request on the bare host
+/// reads the literal path alone, whatever pages the bundle has. A loopback
+/// gateway answers it there, and a public one redirects it to the site.
+#[tokio::test]
+async fn the_bare_host_reads_a_literal_entry_path() {
+    let pages = [("about.html", ABOUT), ("404.html", NOT_FOUND)];
+    let blob = alloy::hex::encode(BLOB);
+    let (loopback, _) = recording_gateway_of(pages_replies(&pages, None), &[]).await;
+    let (status, body) = get(&loopback, &format!("/{blob}/about")).await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::NOT_FOUND, "the bundle has no entry \"about\"\n")
+    );
+    let (status, body) = get(&loopback, &format!("/{blob}/about.html")).await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::OK, "<p>about.html</p>")
+    );
+
+    let (public, _logs, host) = pages_gateway(&pages).await;
+    let redirected = request(&public, "decdn.test", &format!("/{blob}/about"), &[]).await;
+    assert_eq!(redirected.status, StatusCode::FOUND);
+    assert_eq!(
+        redirected.header(header::LOCATION),
+        Some(format!("https://{host}/about").as_str())
+    );
+}
+
+/// A page's own request under `/_decdn/` reads a bundle as its site does.
+#[tokio::test]
+async fn a_request_under_decdn_resolves_as_the_site_does() {
+    let (gateway, _logs, host) =
+        pages_gateway(&[("about.html", ABOUT), ("404.html", NOT_FOUND)]).await;
+    let blob = alloy::hex::encode(BLOB);
+    let page = request(
+        &gateway,
+        &host,
+        &format!("/_decdn/{blob}/about"),
+        SAME_ORIGIN,
+    )
+    .await;
+    assert_eq!(
+        (page.status, page.body.as_str()),
+        (StatusCode::OK, "<p>about.html</p>")
+    );
+    let missing = request(
+        &gateway,
+        &host,
+        &format!("/_decdn/{blob}/nope"),
+        SAME_ORIGIN,
+    )
+    .await;
+    assert_eq!(
+        (missing.status, missing.body.as_str()),
+        (StatusCode::NOT_FOUND, "<p>404.html</p>")
+    );
+}
+
+/// The blob cap applies to the entry a site rule resolves to: a flat page and
+/// a `404.html` whose declared size passes `--max-blob-mb` answer 413, and
+/// only the manifest pulls.
+#[tokio::test]
+async fn the_blob_cap_applies_to_the_entry_a_site_rule_resolves_to() {
+    let pages = [("about.html", ABOUT), ("404.html", NOT_FOUND)];
+    let (gateway, logs, host) = public_gateway_answering(
+        pages_replies(&pages, Some(3 << 20)),
+        HashMap::new(),
+        HashMap::new(),
+        flags(&["--max-blob-mb", "2"]),
+        |public| public,
+    )
+    .await;
+    hold_capability(&gateway, 0);
+    for path in ["/about", "/nope"] {
+        let answer = request(&gateway, &host, path, &[]).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "{path}: {}",
+            answer.body
+        );
+    }
+    assert_eq!(
+        logs.caps.lock().unwrap().len(),
+        1,
+        "only the manifest pulls"
+    );
+}
+
+/// The challenge applies to the entry a site rule resolves to: with no
+/// clearance a flat page and a `404.html` the cache lacks start no pull, and
+/// a clearance serves both.
+#[tokio::test]
+async fn the_challenge_applies_to_the_entry_a_site_rule_resolves_to() {
+    let pages = [("about.html", ABOUT), ("404.html", NOT_FOUND)];
+    let (gateway, logs, host) = public_gateway_answering(
+        pages_replies(&pages, None),
+        HashMap::new(),
+        HashMap::new(),
+        flags(&[]),
+        |public| Public {
+            challenge_above_mb: 0,
+            ..public
+        },
+    )
+    .await;
+    hold_capability(&gateway, 0);
+    for path in ["/about", "/nope"] {
+        let answer = request(&gateway, &host, path, SAME_ORIGIN).await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    assert!(logs.caps.lock().unwrap().is_empty(), "no pull");
+
+    let cookie = clearance_of(&solve_on(&gateway, &host).await);
+    let page = request(&gateway, &host, "/about", &[("cookie", &cookie)]).await;
+    assert_eq!(
+        (page.status, page.body.as_str()),
+        (StatusCode::OK, "<p>about.html</p>")
+    );
+    let missing = request(&gateway, &host, "/nope", &[("cookie", &cookie)]).await;
+    assert_eq!(
+        (missing.status, missing.body.as_str()),
+        (StatusCode::NOT_FOUND, "<p>404.html</p>")
+    );
+}
+
+/// The entries a site rule resolves to come out of the gateway cache as any
+/// entry does: with no capability that can pay, a flat page and the
+/// `404.html` of a missing path are served from it, and nothing pulls.
+#[tokio::test]
+async fn a_flat_page_and_a_404_page_are_served_from_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = CacheEngine::open(&dir.path().join("cache"), Vec::new(), 0)
+        .await
+        .unwrap();
+    let about = page_of("about.html").into_bytes();
+    let not_found = page_of("404.html").into_bytes();
+    let about_hash = admit(&engine, &about, (0, about.len() as u64)).await;
+    let not_found_hash = admit(&engine, &not_found, (0, not_found.len() as u64)).await;
+    let manifest = serde_json::json!({"version": 1, "entries": [
+        {"path": "about.html", "hash": format_hash(about_hash), "size": about.len()},
+        {"path": "404.html", "hash": format_hash(not_found_hash), "size": not_found.len()},
+    ]})
+    .to_string()
+    .into_bytes();
+    let bundle = admit(&engine, &manifest, (0, manifest.len() as u64)).await;
+    let gateway = cached_public_gateway(engine, dir.path()).await;
+    let host = gateway.sites.site_host(&Site {
+        hash: bundle,
+        namespace: None,
+    });
+
+    let page = request(&gateway, &host, "/about", &[]).await;
+    assert_eq!(
+        (page.status, page.body.as_bytes()),
+        (StatusCode::OK, about.as_slice())
+    );
+    for _ in 0..2 {
+        let missing = request(&gateway, &host, "/nope", &[("range", "bytes=0-3")]).await;
+        assert_eq!(
+            (missing.status, missing.body.as_bytes()),
+            (StatusCode::NOT_FOUND, not_found.as_slice())
+        );
+    }
+    assert_eq!(gateway.metrics.snapshot().cache_hits, 3);
+    let head = send(&gateway, Method::HEAD, &host, "/nope", &[]).await;
+    assert_eq!(head.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        head.header(header::ETAG),
+        Some(etag_of(not_found_hash).as_str())
+    );
 }

@@ -369,6 +369,80 @@ fn the_browser_gate_passes_own_origins_and_clients_outside_a_browser() {
     }
 }
 
+/// A manifest whose entries are `paths`, each with its own hash.
+fn bundle(paths: &[&str]) -> BundleManifest {
+    let entries = paths
+        .iter()
+        .zip(1u8..)
+        .map(|(path, n)| ManifestEntry::new(*path, [n; 32], None))
+        .collect();
+    BundleManifest::new([0; 32], entries)
+}
+
+/// What [`lookup`] answers for `path`, as a status and the entry served:
+/// `200 <entry>`, `302`, `404 <page>` or `404`.
+fn answer(manifest: &BundleManifest, path: &str) -> String {
+    match lookup(manifest, path) {
+        Lookup::Entry(entry) => format!("200 {}", entry.path),
+        Lookup::Directory => "302".to_owned(),
+        Lookup::NotFound(Some(page)) => format!("404 {}", page.path),
+        Lookup::NotFound(None) => "404".to_owned(),
+    }
+}
+
+#[test]
+fn lookup_follows_the_fixed_order() {
+    let manifest = bundle(&[
+        "about",
+        "about.html",
+        "about/index.html",
+        "team.html",
+        "team/index.html",
+        "blog.html",
+        "docs/guide.html",
+    ]);
+    // The entry at the path, before every other rule.
+    assert_eq!(answer(&manifest, "about"), "200 about");
+    assert_eq!(answer(&manifest, "about.html"), "200 about.html");
+    // The directory, before the page of the same name.
+    assert_eq!(answer(&manifest, "team"), "302");
+    // The page `<path>.html`, in a folder too.
+    assert_eq!(answer(&manifest, "blog"), "200 blog.html");
+    assert_eq!(answer(&manifest, "docs/guide"), "200 docs/guide.html");
+    // Nothing, with no page to show for it.
+    assert_eq!(answer(&manifest, "nope"), "404");
+}
+
+#[test]
+fn lookup_reads_a_page_only_for_a_last_segment_with_no_dot() {
+    let manifest = bundle(&["a.b.html", "v1.2/notes.html", "x.html.html", ".html"]);
+    assert_eq!(answer(&manifest, "a.b"), "404");
+    assert_eq!(answer(&manifest, "x.html"), "404");
+    // Only the last segment counts.
+    assert_eq!(answer(&manifest, "v1.2/notes"), "200 v1.2/notes.html");
+    // A path that ends in `/` names no page.
+    assert_eq!(answer(&manifest, "v1.2/"), "404");
+    assert_eq!(answer(&manifest, ""), "404");
+}
+
+#[test]
+fn lookup_gives_a_missing_path_the_root_404_page_alone() {
+    let with_page = bundle(&["index.html", "404.html", "docs/404.html"]);
+    for path in ["nope", "docs/nope", "a.b", "docs/index.html/x"] {
+        assert_eq!(answer(&with_page, path), "404 404.html", "{path}");
+    }
+    // The page is an entry at its own path, and so is a nested one.
+    assert_eq!(answer(&with_page, "404.html"), "200 404.html");
+    assert_eq!(answer(&with_page, "404"), "200 404.html");
+    assert_eq!(answer(&with_page, "docs/404"), "200 docs/404.html");
+    let nested_only = bundle(&["index.html", "docs/404.html"]);
+    assert_eq!(answer(&nested_only, "docs/nope"), "404");
+    // No other spelling is read.
+    let other = bundle(&["404.htm", "index.htm", "about.htm", "200.html"]);
+    assert_eq!(answer(&other, "nope"), "404");
+    assert_eq!(answer(&other, "about"), "404");
+}
+
 #[test]
 fn a_site_serves_markup_and_scripts_as_themselves() {
     assert_eq!(content_type("index.html"), "text/html; charset=utf-8");

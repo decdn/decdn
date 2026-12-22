@@ -93,7 +93,7 @@ async fn run() -> anyhow::Result<()> {
     let b = make_blob(0xB2);
     let (a_hash, b_hash) = (Hash::new(&a), Hash::new(&b));
     let manifest = format!(
-        r#"{{"version":1,"entries":[{{"path":"a.bin","hash":"{}"}},{{"path":"b.bin","hash":"{}"}}]}}"#,
+        r#"{{"version":1,"entries":[{{"path":"a.bin","hash":"b3:{}"}},{{"path":"b.bin","hash":"b3:{}"}}]}}"#,
         a_hash.to_hex(),
         b_hash.to_hex(),
     )

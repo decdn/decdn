@@ -7,7 +7,6 @@
 > mechanisms (tarballs and the like) remain valid for their own use
 > cases.
 
-**Date:** 2026-05-07
 **Status:** Accepted
 
 ## Context
@@ -37,7 +36,11 @@ always writes `size`. A reader treats `size` as optional. A reader ignores
 any key it does not know.
 
 - `path`: relative POSIX path (`/` separator on every platform), UTF-8.
-  See [Path-safety rules](#path-safety-rules-creation-time-invariants).
+  The generator stores a `path` exactly as the origin lists the file, byte
+  for byte. It applies no Unicode normalization. Thus a `path` always
+  equals the key of its file on the origin, and a composed `é` and a
+  decomposed `é` are different paths. See
+  [Path-safety rules](#path-safety-rules-creation-time-invariants).
 - `hash`: `b3:` followed by the 64-character lowercase hex of the
   file's BLAKE3. See [Hash format](#hash-format).
 - `size`: file size in bytes, unsigned 64-bit integer. On the read side it
@@ -56,11 +59,12 @@ Bundle entries use a `b3:<64-hex>` prefix on every hash. The prefix
 makes the hash function explicit. This is a bundle-format convention. Wire
 fields carry bare hex.
 
-A reader also accepts a `0x` prefix, no prefix, and uppercase hex
-digits. A reader checks `version` first. Then it rejects a manifest
-when an entry hash is not 64 hex characters after an optional `b3:` or
-`0x` prefix. One bad hash makes the whole manifest invalid. A reader also
-rejects a manifest that breaks path rule 7 or 8.
+A reader accepts one form only, the form that the generator writes: `b3:`
+followed by 64 lowercase hex characters. A reader checks `version` first.
+Then it rejects a manifest when an entry hash has any other form. A `0x`
+prefix, no prefix and an uppercase hex digit are each such a form. One bad
+hash makes the whole manifest invalid, and the error names the entry. A
+reader also rejects a manifest that breaks path rule 7 or 8.
 
 ## Path-safety rules (creation-time invariants)
 
@@ -108,9 +112,27 @@ bundle from the same source tree get the same hash. The rules:
 - **Key order.** The top-level keys are `version`, then `entries`. The
   entry keys are `path`, then `hash`, then `size`.
 - **Encoding.** UTF-8, no BOM.
+- **No escape sequences.** A `path` is written as its raw UTF-8
+  characters. The manifest contains no `\` escape sequence: a non-ASCII
+  character is not written as `\uXXXX`, and `/` is not written as `\/`.
+  Path rule 8 refuses each character that JSON can write only as an escape
+  sequence (`"`, `\` and the control characters).
+- **Stored paths.** A `path` has the bytes that the origin lists for the
+  file. No normalization changes them.
 - **Single-line compact.** No whitespace between tokens, no indentation,
   no internal newlines.
 - **No trailing newline.** The last byte is the closing `}`.
+
+Test vector: a folder that holds one file, `café/日本語.txt`, with the 5
+bytes `hello`. The `é` is the one code point U+00E9. The manifest is these
+bytes, with no trailing newline:
+
+```json
+{"version":1,"entries":[{"path":"café/日本語.txt","hash":"b3:ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f","size":5}]}
+```
+
+The BLAKE3 hash of the manifest is
+`a611a0a5d15266038b6e5f9c26bc051c879a0c5eecd1c73c868dae7cb48eaabf`.
 
 ## Bundle as blob
 

@@ -177,7 +177,7 @@ terminates TLS. A request names what it wants by its `Host`:
 | Host | Serves |
 |------|--------|
 | `<host>` | `GET /<hash>[/<path>][?ns=<id>]`: a blob streams; a bundle or an entry redirects to its site. |
-| `<hash32>.<host>` | The bundle whose manifest hash is `<hash32>` (lowercase unpadded base32), as a website: `/` is its `index.html` or a listing, `/<path>` an entry. |
+| `<hash32>.<host>` | The bundle whose manifest hash is `<hash32>` (lowercase unpadded base32), as a website: `/` is its `index.html` or a listing, `/<path>` an entry ([Site paths](#site-paths)). |
 | `<ns>-<hash32>.<host>` | The same site, with the namespace routing hint `<ns>`. The hint has at most 10 digits, so the label fits the 63-character DNS limit. |
 | `<ns>.<host>` | The bundle the namespace's [pointer](#namespace-pointer) names, as a website. Without a pointer the answer is 404. |
 | A [custom host](#custom-hosts) | The namespace that its DNS record names, as `<ns>.<host>` serves it. A custom host whose record names a routes root serves the namespace's [routes](#routed-hosts) first. |
@@ -209,6 +209,45 @@ inside the bundle. On every other host it answers 404. The
 [challenge](#challenge) routes answer on every host. The browser's
 `Sec-Fetch-*` headers decide nothing: the gateway pays. A `/_decdn/` request
 with no `Sec-Fetch-Mode` is a navigation.
+
+### Site paths
+
+A site host, a namespace host and a custom host serve a bundle as a website.
+For `GET` and `HEAD` of `/<path>`, the gateway reads the bundle's entries in
+this order and gives the first answer that applies:
+
+1. **Entry.** The entry `<path>` is served.
+2. **Directory.** When `<path>/index.html` is an entry, the answer is a
+   redirect to `<path>/`, with the query kept. A path that ends in `/`
+   serves the entry `<path>index.html`.
+3. **Page.** The entry `<path>.html` is served with status 200 at the
+   requested URL, with no redirect. This rule applies only when `<path>`
+   does not end in `/` and its last segment contains no `.`.
+4. **Not-found page.** The root entry `404.html` is served with status 404
+   and `Content-Type: text/html`. A `Range` header does not apply.
+5. **Not found.** The answer is 404 with a text body.
+
+The order is fixed. Thus every gateway gives the same answer for the same
+bundle. `/` is the bundle's `index.html`, or a listing when the bundle has
+none.
+
+- A bundle that holds `about.html` serves it at `/about` and at
+  `/about.html`.
+- A bundle that holds `about/index.html` and `about.html` redirects `/about`
+  to `/about/`.
+- `/a.b` does not read `a.b.html`.
+- Only the root `404.html` is read. A nested `docs/404.html` is an ordinary
+  page.
+- The gateway reads no other spelling: not `.htm`, not `index.htm`, not a
+  page for a single-page app, not a redirect file and not a header file.
+- [Size limits](#size-limits), the [challenge](#challenge) and the cache
+  apply to the entry that a rule resolves to, as they do for rule 1.
+- `HEAD` resolves a path as `GET` does. Thus `HEAD /about` and
+  `HEAD /about.html` give the same `ETag`.
+- A page's own request under `/_decdn/<hash>/<path>` resolves `<path>` in
+  the same order.
+- The bare host reads `/<hash>/<path>` as the literal entry `<path>`. These
+  rules are website behavior.
 
 ### Custom hosts
 
