@@ -4970,8 +4970,8 @@ async fn a_routed_path_returns_its_routes_cache_control() {
     assert_eq!(cache_control_of(&gone), None);
 }
 
-/// A raw blob on every host, and a path on a public site host, are fixed by
-/// their hash. A pointer path is not, nor is a bundle entry under a hash
+/// A raw blob on every host, and a file that a public site host serves as it
+/// is, are fixed by their hash. A pointer path is not, nor is a bundle entry under a hash
 /// path, whose answer depends on who asks. No error answer is.
 #[tokio::test]
 async fn an_answer_that_a_hash_fixes_is_immutable() {
@@ -4992,7 +4992,6 @@ async fn an_answer_that_a_hash_fixes_is_immutable() {
         (&site_host, &inner),
         ("7.decdn.test", &inner),
         (&site_host, "/a.txt"),
-        (&site_host, "/"),
         (&site_host, "/empty.txt"),
     ] {
         let get = request(&gateway, host, path, &[]).await;
@@ -5024,15 +5023,62 @@ async fn an_answer_that_a_hash_fixes_is_immutable() {
     }
 }
 
+/// The gateway writes part of a site's HTML and CSS, and all of a listing. The
+/// hash in the host does not fix that output, so none of it is immutable.
+#[tokio::test]
+async fn site_content_the_gateway_writes_is_not_immutable() {
+    let manifest = serde_json::json!({"version": 1, "entries": [
+        {"path": "index.html", "hash": format_hash(PAGE)},
+        {"path": "site.css", "hash": format_hash(STYLE)},
+        {"path": "a.txt", "hash": format_hash(ENTRY), "size": 3},
+    ]});
+    let replies = HashMap::from([
+        (BLOB, Reply::Bytes(manifest.to_string().into_bytes())),
+        (PAGE, Reply::Bytes(b"<p>hi</p>".to_vec())),
+        (STYLE, Reply::Bytes(b"p { color: red }".to_vec())),
+        (ENTRY, Reply::Bytes(b"abc".to_vec())),
+        (NOINDEX, Reply::Bytes(noindex_manifest())),
+    ]);
+    let (gateway, _logs, site_host) = public_gateway_answering(
+        replies,
+        HashMap::new(),
+        HashMap::new(),
+        flags(&[]),
+        |public| public,
+    )
+    .await;
+    hold_capability(&gateway, 0);
+    let listed = gateway.sites.site_host(&Site {
+        hash: NOINDEX,
+        namespace: None,
+    });
+    for (host, path, kept) in [
+        (&site_host, "/", None),
+        (&site_host, "/index.html", None),
+        (&site_host, "/site.css", None),
+        (&listed, "/", None),
+        (&site_host, "/a.txt", FOR_GOOD),
+        (&listed, "/a%20b.txt", FOR_GOOD),
+    ] {
+        for method in [Method::GET, Method::HEAD] {
+            let answer = send(&gateway, method.clone(), host, path, &[]).await;
+            assert_eq!(answer.status, StatusCode::OK, "{method} {host}{path}");
+            assert_eq!(cache_control_of(&answer), kept, "{method} {host}{path}");
+        }
+    }
+}
+
 /// A loopback site host asks before a page on another site opens it, so its
-/// answers depend on who asks: a browser that kept a page would open it
+/// answers depend on who asks: a browser that kept a file would open it
 /// without the question. A raw blob there runs nothing, and is kept.
 #[tokio::test]
 async fn a_loopback_site_page_is_not_immutable() {
     let (gateway, host) = site_gateway().await;
-    let page = request(&gateway, &host, "/", TYPED).await;
-    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
-    assert_eq!(cache_control_of(&page), None);
+    for path in ["/", "/feed.rss"] {
+        let page = request(&gateway, &host, path, TYPED).await;
+        assert_eq!(page.status, StatusCode::OK, "{path}: {}", page.body);
+        assert_eq!(cache_control_of(&page), None, "{path}");
+    }
     let inner = format!("/_decdn/{}", alloy::hex::encode(OTHER));
     let blob = request(&gateway, &host, &inner, SAME_ORIGIN).await;
     assert_eq!(blob.status, StatusCode::OK, "{}", blob.body);

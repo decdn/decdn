@@ -23,11 +23,19 @@ pub(crate) fn accept(raw: &[u8]) -> Option<HeaderValue> {
         .filter(|value| value.to_str().is_ok())
 }
 
-/// The seconds a shared cache may keep an answer with `value`: its
-/// `s-maxage`, else its `max-age`. A directive whose argument is not a number
-/// counts as absent, and a number past `u64` as the largest one.
+/// The seconds a shared cache may serve an answer with `value` before it asks
+/// again: 0 with a `no-cache` or `no-store`, else its `s-maxage`, else its
+/// `max-age`. An age whose argument is not a number counts as absent, and a
+/// number past `u64` as the largest one.
 pub(crate) fn shared_max_age(value: &HeaderValue) -> Option<u64> {
     let value = value.to_str().ok()?;
+    let asks_each_time = value.split(',').any(|directive| {
+        let name = directive.split('=').next().unwrap_or_default().trim();
+        name.eq_ignore_ascii_case("no-cache") || name.eq_ignore_ascii_case("no-store")
+    });
+    if asks_each_time {
+        return Some(0);
+    }
     let seconds = |wanted: &str| {
         value.split(',').find_map(|directive| {
             let (name, argument) = directive.split_once('=')?;

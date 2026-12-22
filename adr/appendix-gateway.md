@@ -620,7 +620,9 @@ never push a route out. A restart drops them.
   the held ones. The recheck time is the `s-maxage` of the route's
   `Cache-Control`, else its `max-age`. It is never less than 30 seconds or
   more than 5 minutes, so a long lifetime for browsers does not delay a
-  removal. With no header, or a header with neither value, it is 5 minutes.
+  removal. A `no-cache` or a `no-store` counts as a lifetime of 0, also next
+  to an age, so the recheck time is 30 seconds. With no header, or a header
+  with none of these values, it is 5 minutes.
 - **Removed.** A 404 replaces the held route, and the path falls through.
 - **Read fault.** A read fault keeps the held route, and the next request
   after 1 minute tries again. With no held route, the path answers 502.
@@ -680,7 +682,8 @@ the `Cache-Control` of its URL form:
 | URL form | `Cache-Control` |
 |----------|-----------------|
 | A raw blob: `/<hash>` on the bare host, `/_decdn/<hash>` on every other host | `public, max-age=31536000, immutable` |
-| A path of a [site host](#hosts) on a public gateway, where the host names the bundle's hash | `public, max-age=31536000, immutable` |
+| A file that a [site host](#hosts) on a public gateway serves as it is, where the host names the bundle's hash | `public, max-age=31536000, immutable` |
+| HTML and CSS on a site host, and the list of a bundle with no `index.html` | None |
 | A path of a [routed host](#routed-hosts) that has a route | The route object's own header, unchanged. None when it has none. |
 | A path that a namespace's [pointer](#namespace-pointer) serves | None |
 | A bundle or an entry at `/<hash>/<path>` or `/_decdn/<hash>/<path>` | None |
@@ -689,6 +692,10 @@ the `Cache-Control` of its URL form:
 The hash in the URL fixes the content of the first two forms, so the
 publisher sets nothing. A browser that holds such an answer keeps it after a
 takedown.
+
+The gateway rewrites the `decdn:` URIs in the HTML and CSS of a site, and it
+writes the list of a bundle itself. The hash fixes the source bytes, but not
+this output. A browser that kept the output would not get a correction to it.
 
 The last two forms name a hash, but their answer also depends on who asks. A
 page's own request for `/_decdn/<hash>/<path>` gets the bytes, and a

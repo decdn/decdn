@@ -69,7 +69,9 @@ fn path(raw: &str) -> SourcePath {
 async fn the_header_sets_the_recheck_between_its_bounds() {
     for (value, recheck) in [
         (None, 300),
-        (Some("no-store"), 300),
+        (Some("public"), 300),
+        (Some("no-cache"), 30),
+        (Some("no-store, max-age=86400"), 30),
         (Some("max-age=soon"), 300),
         (Some("max-age=120"), 120),
         (Some("max-age=86400, s-maxage=60"), 60),

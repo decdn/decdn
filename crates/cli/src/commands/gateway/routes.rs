@@ -14,9 +14,10 @@
 //! shared-cache lifetime its `Cache-Control` states, held between
 //! [`MIN_RECHECK_SECS`] and [`RECHECK_SECS`], and after [`RECHECK_SECS`] when
 //! it states none. So a long lifetime for browsers delays no removal. A
-//! missing path is read again when it is [`MISSING_SECS`] old. A read that fails keeps a held route and retries after [`RETRY_SECS`]. At
-//! most [`MAX_ROUTES`] routes and [`MAX_MISSING`] missing paths are kept,
-//! each dropped oldest first, so made-up paths never push a route out.
+//! missing path is read again when it is [`MISSING_SECS`] old. A read that
+//! fails keeps a held route and retries after [`RETRY_SECS`]. At most
+//! [`MAX_ROUTES`] routes and [`MAX_MISSING`] missing paths are kept, each
+//! dropped oldest first, so made-up paths never push a route out.
 //!
 //! Each host has two budgets a minute: [`READS_PER_HOST_PER_MINUTE`] reads
 //! of paths with no held route, and [`RECHECKS_PER_HOST_PER_MINUTE`]

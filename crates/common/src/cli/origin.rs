@@ -138,7 +138,8 @@ pub struct OriginRoutesArgs {
 
     /// The `Cache-Control` to set on each route object, which gateways return
     /// with the file. A gateway reads the route again after its `s-maxage`,
-    /// else its `max-age`, held between 30 seconds and 5 minutes. A CDN in
+    /// else its `max-age`, held between 30 seconds and 5 minutes, and after
+    /// 30 seconds with a `no-cache` or `no-store`. A CDN in
     /// front of the routes root obeys the header too, so pair a long
     /// `max-age` with a short `s-maxage`. At most 256 bytes of ASCII; an
     /// empty value removes the header. With `--from`, a route that has

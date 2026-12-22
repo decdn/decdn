@@ -1640,10 +1640,11 @@ impl Gateway {
     }
 
     /// A request on the host that names `site` by its hash. The hash fixes
-    /// each path of the site, so a public gateway marks the content
-    /// [`IMMUTABLE`]; [`fixed_by_hash`] decides for a `/_decdn/` path. A
-    /// loopback site first asks a visitor from another site ([`consent`]),
-    /// and a page that the browser kept would open without the question.
+    /// the bytes of each file of the site, so a public gateway marks a file
+    /// it serves as it is ([`served_as_is`]) [`IMMUTABLE`]; [`fixed_by_hash`]
+    /// decides for a `/_decdn/` path. A loopback site first asks a visitor
+    /// from another site ([`consent`]), and a file that the browser kept
+    /// would open without the question.
     async fn site_host<B>(
         self: Arc<Self>,
         req: Request<B>,
@@ -1652,7 +1653,7 @@ impl Gateway {
     ) -> Response<Body> {
         let fixed = self.public() && !req.uri().path().starts_with("/_decdn/");
         let answer = self.site(req, site, None, visitor).await;
-        if fixed {
+        if fixed && served_as_is(&answer) {
             with_cache_control(answer, IMMUTABLE)
         } else {
             answer
@@ -4496,6 +4497,19 @@ fn with_cache_control(mut response: Response<Body>, value: header::HeaderValue) 
             .or_insert(value);
     }
     response
+}
+
+/// Whether `response`, content of a site, is a file's own bytes. HTML and CSS
+/// pass through a [`Rewrite`], and a bundle's listing is HTML: the gateway's
+/// code decides part of that output, and a hash does not fix it.
+fn served_as_is(response: &Response<Body>) -> bool {
+    let essence = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .unwrap_or_default();
+    Rewrite::for_type(essence).is_none()
 }
 
 /// `response` to a URL whose hash names `target`, marked [`IMMUTABLE`] when

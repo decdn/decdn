@@ -20,7 +20,7 @@ fn a_value_is_kept_as_it_is_and_an_unusable_one_is_dropped() {
 }
 
 #[test]
-fn the_shared_lifetime_is_s_maxage_else_max_age() {
+fn the_shared_lifetime_is_0_or_s_maxage_or_max_age() {
     for (raw, seconds) in [
         ("max-age=60", Some(60)),
         ("max-age=86400, s-maxage=60", Some(60)),
@@ -33,7 +33,14 @@ fn the_shared_lifetime_is_s_maxage_else_max_age() {
         ("max-age=", None),
         ("max-age", None),
         ("x-max-age=60", None),
-        ("no-store", None),
+        ("public", None),
+        ("no-store", Some(0)),
+        ("no-cache", Some(0)),
+        ("No-Cache , must-revalidate", Some(0)),
+        ("max-age=86400, no-cache", Some(0)),
+        ("no-store, s-maxage=60, max-age=86400", Some(0)),
+        ("no-cache=\"set-cookie\", max-age=60", Some(0)),
+        ("x-no-cache, max-age=60", Some(60)),
     ] {
         let value = HeaderValue::from_str(raw).unwrap();
         assert_eq!(shared_max_age(&value), seconds, "{raw}");
