@@ -106,6 +106,11 @@ pub struct OriginBundleArgs {
 
 /// `decdn origin routes`: write a custom host's routes to its routes root.
 #[derive(Args, Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent CLI flags (--copy-cache-control/--json/--dry-run/--s3-path-style), not \
+              a state machine"
+)]
 pub struct OriginRoutesArgs {
     /// The routes root: a local directory or `s3://bucket[/prefix]`, apart
     /// from the origin root. The command writes and deletes objects here.
@@ -130,6 +135,26 @@ pub struct OriginRoutesArgs {
     /// warning to index it again.
     #[arg(long, value_name = "ORIGIN_ROOT")]
     pub from: Option<String>,
+
+    /// The `Cache-Control` to set on each route object, which gateways return
+    /// with the file. A gateway reads the route again after its `s-maxage`,
+    /// else its `max-age`, held between 30 seconds and 5 minutes, and after
+    /// 30 seconds with a `no-cache` or `no-store`. A CDN in
+    /// front of the routes root obeys the header too, so pair a long
+    /// `max-age` with a short `s-maxage`. At most 256 bytes of ASCII; an
+    /// empty value removes the header. With `--from`, a route that has
+    /// another header is written again, at no extra read. Without this flag,
+    /// `--from` keeps the header of each route, and `PATH=HASH` writes routes
+    /// with none. The routes root must be an S3 bucket.
+    #[arg(long, value_name = "VALUE")]
+    pub cache_control: Option<String>,
+
+    /// Give each route the `Cache-Control` of its file in the origin root,
+    /// and none when the file has none. This sends one `HEAD` request for
+    /// each indexed file on every run, because a bucket listing does not
+    /// include the header. Both roots must be S3 buckets.
+    #[arg(long, requires = "from", conflicts_with_all = ["pairs", "cache_control"])]
+    pub copy_cache_control: bool,
 
     /// Print one JSON object instead of the human report. Shape:
     /// `{"routes":"<root>","written":[{"path":"<p>","uri":"decdn:<hex>"}],"deleted":["<p>"],"unchanged":<n>,"warnings":["<text>"]}`.
