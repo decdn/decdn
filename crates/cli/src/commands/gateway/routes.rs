@@ -2,22 +2,29 @@
 //! root that the host's DNS record names ([`super::custom_host`]).
 //!
 //! The object at `<routes>/<path>` holds the 32-byte BLAKE3 hash of the file
-//! at `path`. A read is one `GET` by key: 200 with 32 bytes, or 404 when the
-//! path has no route. The domain's owner controls the routes root, and the
-//! capabilities scoped to the host pay for the hashes its routes name.
+//! at `path`. A read is one `GET` by key: 200 with 32 bytes, or 404 or 403
+//! when the path has no route. The domain's owner controls the routes root,
+//! and the capabilities scoped to the host pay for the hashes its routes
+//! name.
 //!
 //! The gateway keeps each answer by host and path, so a routes root that
 //! moves to another URL costs nothing. A route is read again when it is
-//! [`RECHECK_SECS`] old, and a missing path when it is [`MISSING_SECS`] old,
-//! so a change or a removal reaches every gateway within that time. A read
-//! that fails keeps a held route and retries after [`RETRY_SECS`]. At most
-//! [`MAX_ROUTES`] routes and [`MAX_MISSING`] missing paths are kept, each
-//! dropped oldest first, so made-up paths never push a route out.
+//! [`RECHECK_SECS`] old, and a missing path when it is [`MISSING_SECS`] old.
+//! A read that fails keeps a held route and retries after [`RETRY_SECS`]. At
+//! most [`MAX_ROUTES`] routes and [`MAX_MISSING`] missing paths are kept,
+//! each dropped oldest first, so made-up paths never push a route out.
 //!
-//! Each host spends at most [`READS_PER_HOST_PER_MINUTE`] reads a minute. A
-//! request past the budget gets a held route as it stands, or else waits for
-//! the next minute, so a flood of made-up paths on one host sends its routes
-//! root a bounded load and leaves every other host's budget whole.
+//! Each host has two budgets a minute: [`READS_PER_HOST_PER_MINUTE`] reads
+//! of paths with no held route, and [`RECHECKS_PER_HOST_PER_MINUTE`]
+//! rechecks of held routes. So a flood of made-up paths on one host sends
+//! its routes root a bounded load, and delays neither the host's rechecks
+//! nor another host's reads.
+//!
+//! A held route whose recheck is past the budget or fails is served until it
+//! is [`MAX_AGE_SECS`] old, counted from the last answer of the routes root.
+//! Then the lookup answers [`Found::Busy`] or [`Found::Fault`] until a read
+//! succeeds. So a change or a removal takes effect at the recheck, and
+//! within [`MAX_AGE_SECS`] at the latest.
 //!
 //! The reads resolve the routes root's host themselves and connect only to
 //! a global address: never a loopback, private, link-local or other
@@ -34,7 +41,7 @@ use std::time::Duration;
 use decdn_bao_range::SourcePath;
 use decdn_client::uri::{DecdnUri, UriTarget};
 
-/// The seconds a route is served before it is read again.
+/// The seconds a route is served before a request reads it again.
 pub(super) const RECHECK_SECS: u64 = 300;
 /// The seconds a path with no route answers 404 before it is read again.
 pub(super) const MISSING_SECS: u64 = 60;
@@ -45,8 +52,14 @@ pub(super) const RETRY_SECS: u64 = 60;
 const MAX_ROUTES: usize = 100_000;
 /// The most missing paths kept.
 pub(super) const MAX_MISSING: usize = 4096;
-/// The reads of a host's routes root that one minute allows.
-pub(super) const READS_PER_HOST_PER_MINUTE: u32 = 600;
+/// The seconds a held route is served for after the routes root last answered
+/// for its path.
+const MAX_AGE_SECS: u64 = 3600;
+/// The reads of paths with no held route that one minute allows a host. A
+/// restart drops every held route, so a busy host's paths all spend it then.
+const READS_PER_HOST_PER_MINUTE: u32 = 6000;
+/// The rechecks of held routes that one minute allows a host.
+const RECHECKS_PER_HOST_PER_MINUTE: u32 = 6000;
 /// How long one read may take.
 const READ_TIMEOUT: Duration = Duration::from_secs(3);
 /// The length of a route object: one BLAKE3 hash.
@@ -57,7 +70,8 @@ pub(super) const ROUTE_BYTES: usize = 32;
 pub(super) enum Read {
     /// 200 with a 32-byte hash.
     Hash([u8; 32]),
-    /// 404: the path has no route.
+    /// 404 or 403: the path has no route. S3 answers 403 for a missing
+    /// object when the reader may not list the bucket.
     Missing,
     /// Any other answer, a body of another length, or no answer.
     Fault,
@@ -165,9 +179,17 @@ impl Fetch for Http {
             };
             match response.status() {
                 reqwest::StatusCode::NOT_FOUND => Read::Missing,
+                reqwest::StatusCode::FORBIDDEN => {
+                    tracing::debug!(
+                        %url,
+                        "route read answered 403; reading it as no route. If the route exists, \
+                         check the bucket's permissions"
+                    );
+                    Read::Missing
+                }
                 reqwest::StatusCode::OK => read_hash(response).await,
                 status => {
-                    tracing::debug!(%url, %status, "route read answered neither 200 nor 404");
+                    tracing::debug!(%url, %status, "route read answered none of 200, 403 and 404");
                     Read::Fault
                 }
             }
@@ -200,10 +222,11 @@ pub(super) enum Found {
     Hash([u8; 32]),
     /// The path has no route.
     Missing,
-    /// The routes root could not be read, and no route is held.
+    /// The routes root could not be read, and no route younger than
+    /// [`MAX_AGE_SECS`] is held.
     Fault,
-    /// The host's reads for this minute are spent, and no route is held:
-    /// the seconds until the minute turns.
+    /// The host's budget for this read is spent, and no route younger than
+    /// [`MAX_AGE_SECS`] is held: the seconds until the minute turns.
     Busy(u64),
 }
 
@@ -213,14 +236,21 @@ struct Held {
     hash: [u8; 32],
     /// When the routes root last answered for the path.
     read_at: u64,
-    /// Until when a failed read keeps the route without a new read.
+    /// Until when a failed read keeps the route without a new read, while
+    /// the route is [`Self::servable`].
     retry_at: u64,
 }
 
 impl Held {
+    /// Whether the route is under its maximum age at `now`.
+    const fn servable(&self, now: u64) -> bool {
+        now < self.read_at.saturating_add(MAX_AGE_SECS)
+    }
+
     /// Whether the route is served at `now` without a read.
     const fn fresh(&self, now: u64) -> bool {
-        now < self.read_at.saturating_add(RECHECK_SECS) || now < self.retry_at
+        now < self.read_at.saturating_add(RECHECK_SECS)
+            || (now < self.retry_at && self.servable(now))
     }
 }
 
@@ -287,14 +317,23 @@ impl<V: Copy> Fifo<V> {
     }
 }
 
-/// Each host's reads in one minute.
-#[derive(Debug, Default)]
+/// Each host's reads in one minute, at most `limit` of them.
+#[derive(Debug)]
 struct Budget {
+    limit: u32,
     minute: u64,
     reads: HashMap<String, u32>,
 }
 
 impl Budget {
+    fn new(limit: u32) -> Self {
+        Self {
+            limit,
+            minute: 0,
+            reads: HashMap::new(),
+        }
+    }
+
     /// Take one read for `host` in the minute of `now`, or the seconds until
     /// the minute turns.
     fn take(&mut self, host: &str, now: u64) -> Result<(), u64> {
@@ -304,7 +343,7 @@ impl Budget {
             self.reads.clear();
         }
         let reads = self.reads.entry(host.to_owned()).or_default();
-        if *reads >= READS_PER_HOST_PER_MINUTE {
+        if *reads >= self.limit {
             return Err(60 - now % 60);
         }
         *reads += 1;
@@ -315,9 +354,12 @@ impl Budget {
 #[derive(Debug)]
 struct Inner {
     routes: Fifo<Held>,
-    /// When the routes root answered 404 for each path.
+    /// When the routes root answered that each path has no route.
     missing: Fifo<u64>,
-    budget: Budget,
+    /// The reads of paths with no held route.
+    reads: Budget,
+    /// The rechecks of held routes.
+    rechecks: Budget,
 }
 
 /// The routes a public gateway has read.
@@ -347,7 +389,8 @@ impl Routes {
             inner: Mutex::new(Inner {
                 routes: Fifo::new(routes),
                 missing: Fifo::new(missing),
-                budget: Budget::default(),
+                reads: Budget::new(READS_PER_HOST_PER_MINUTE),
+                rechecks: Budget::new(RECHECKS_PER_HOST_PER_MINUTE),
             }),
         }
     }
@@ -357,7 +400,7 @@ impl Routes {
     }
 
     /// The route of `path` on `host`, whose routes root is `routes`, at
-    /// `now` (unix seconds): held, else read within the host's budget.
+    /// `now` (unix seconds): held, else read within the host's budgets.
     pub(super) async fn lookup(
         &self,
         routes: &str,
@@ -366,7 +409,7 @@ impl Routes {
         now: u64,
     ) -> Found {
         let key = (host.to_owned(), path.as_str().to_owned());
-        let held = {
+        {
             let mut inner = self.inner();
             let held = inner.routes.get(&key);
             if let Some(held) = held.filter(|h| h.fresh(now)) {
@@ -380,11 +423,17 @@ impl Routes {
             {
                 return Found::Missing;
             }
-            if let Err(retry) = inner.budget.take(host, now) {
-                return held.map_or(Found::Busy(retry), |held| Found::Hash(held.hash));
+            let budget = if held.is_some() {
+                &mut inner.rechecks
+            } else {
+                &mut inner.reads
+            };
+            if let Err(retry) = budget.take(host, now) {
+                return held
+                    .filter(|h| h.servable(now))
+                    .map_or(Found::Busy(retry), |held| Found::Hash(held.hash));
             }
-            held
-        };
+        }
         let url = format!("{routes}/{}", encode_path(path.as_str()));
         let read = self.fetch.get(url).await;
         let mut inner = self.inner();
@@ -404,7 +453,9 @@ impl Routes {
                 inner.missing.put(key, now);
                 Found::Missing
             }
-            Read::Fault => match held {
+            // The route as another request's read left it, so a failed read
+            // neither brings back a removed route nor ages a newer one.
+            Read::Fault => match inner.routes.get(&key).filter(|h| h.servable(now)) {
                 Some(held) => {
                     let retry = Held {
                         retry_at: now.saturating_add(RETRY_SECS),
