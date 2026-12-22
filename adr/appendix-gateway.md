@@ -32,7 +32,7 @@ capability claims the key. The next call then makes a new pending key.
 
 `PUT /_capability` takes `{"capability": "dcap1:…", "scope": …}`. The
 `scope` is required. It is `"any"` for a capability that pays for any
-content, or a signed [namespace scope](#scope). Thus a capability pays for
+content, or a signed [host scope](#scope). Thus a capability pays for
 any content only when its registrant says so. The body can also carry
 `max_blob_mb` and `challenge_above_mb`, the capability's
 [size limits](#size-limits). The capability names a key
@@ -46,9 +46,9 @@ holds at most one capability per pool. The gateway answers:
 
 | Status | When |
 |--------|------|
-| 201 | The capability is registered. The body names `expiry`, `pool` and `signer`, `namespaces` for a scoped capability, and each size limit that the request sets. |
+| 201 | The capability is registered. The body names `expiry`, `pool` and `signer`, `hosts` for a scoped capability, and each size limit that the request sets. |
 | 409 | The gateway does not hold the key, or the key holds a capability from this pool. |
-| 422 | The body is not `{"capability", "scope"}` with optional size limits, the scope is not `"any"` or a namespace scope, the scope names no namespace, the cap is zero, `max_blob_mb` is zero, the expiry is inside the expiry margin, or a signature does not recover the pool's owner. |
+| 422 | The body is not `{"capability", "scope"}` with optional size limits, the scope is not `"any"` or a host scope, the scope names no host or a host that is not a lowercase DNS name, the cap is zero, `max_blob_mb` is zero, the expiry is inside the expiry margin, or a signature does not recover the pool's owner. |
 | 502 | No configured contract matches, and the pool could not be read on-chain on one of them. |
 
 The gateway makes all checks that need no chain read before it reads the
@@ -57,7 +57,7 @@ nothing.
 
 `GET /_capability` lists the capabilities in the order of registration. Each
 entry has `cap`, `expiry`, `pool`, `signer` and `spent`. A scoped entry also
-has `namespaces`, and an entry with a size limit has that limit. The gateway
+has `hosts`, and an entry with a size limit has that limit. The gateway
 pays each pull with the first capability in that order that can pay, after
 the [scope](#scope) rule. A capability can pay when no funding stop retired
 it, when it is outside the expiry margin of the nodes
@@ -79,40 +79,51 @@ new capabilities.
 
 ### Scope
 
-A publisher can fund a shared public gateway for its own content only. The
+A publisher can fund a shared public gateway for its own hosts only. The
 pool owner signs a scope. The scope limits one capability to a list of
-namespaces. It is an EIP-712 record:
+hosts. It is an EIP-712 record:
 
 ```text
-CapabilityScope(address signer,bytes32 poolId,uint256[] namespaces)
+CapabilityScope(address signer,bytes32 poolId,string[] hosts)
 ```
+
+Each host is a lowercase DNS name, with no port and no wildcard: a
+[custom host](#custom-hosts) such as `www.example.com`, or a namespace host
+such as `54.decdn.link`.
 
 The domain is `decdn-capability-scope`, version `1`, with the payment chain
 id and the `PaymentPool` address of the capability's pool as
 `verifyingContract`. `signer` and `poolId` name the capability, so a scope
 does not move to another capability. The scope signature must recover the
 pool's on-chain owner. `PUT /_capability` carries it as
-`"scope": {"namespaces": [7, 9], "signature": "0x…"}`.
+`"scope": {"hosts": ["www.example.com"], "signature": "0x…"}`.
 
-On a public gateway, a scoped capability pays only for a request that a
-namespace pointer serves: a request on `<ns>.<host>`, or on the bare host of a
-gateway that serves `<ns>` there ([Hosts](#hosts)), for the bundle that the
-pointer names, with `ns` in the scope. The namespace's owner signs the
-pointer. Thus another client can make the capability pay only for content
-that the owner chose to serve. A `?ns=` query and a `<ns>-<hash32>` site
-label also name a namespace. Anyone can write these, so on a public gateway
-they select no scoped capability.
+On a public gateway, a scoped capability pays only for a request on a host
+in its scope, and only on a host whose content one party chose:
 
-A loopback gateway holds no pointers. Only the clients of the user and the
-pages that the [browser check](#cross-origin-reads) lets through reach it.
-There, the namespace that a request's `decdn:` URI names (`?ns=`, or the
-site label) selects a scoped capability.
+- A custom host serves what its domain's owner names in DNS: a namespace,
+  and a [routes root](#routes).
+- `<ns>.<host>`, and the bare host of a gateway that serves `<ns>` there
+  ([Hosts](#hosts)), serve the bundle that the namespace's
+  [pointer](#namespace-pointer) names. The namespace's owner signs the
+  pointer.
 
-For a request of a namespace, the gateway pays with a capability scoped to
-that namespace first, and then with an `"any"` capability. For every other
-request, it pays with an `"any"` capability.
+Thus another client can make the capability pay only for what that party
+chose to serve on that host. The bare host's `/<hash>` and the site hosts
+serve any hash that a request names, so a scoped capability never pays
+there. A `Host` header that a client forges changes nothing: the gateway
+serves the host's chosen content whoever asks.
 
-The scope controls which content a capability pays for. It does not control
+For a request on a host, the gateway pays with a capability scoped to that
+host first, and then with an `"any"` capability. For every other request, it
+pays with an `"any"` capability.
+
+A loopback gateway ignores the scope and pays with every capability in the
+order of registration. The user who reaches a loopback gateway holds its
+capabilities and can spend them through any client, so a scope there limits
+nothing.
+
+The scope controls which hosts a capability pays for. It does not control
 which website asks. An `Origin` header proves nothing outside a browser, so
 a public gateway stays readable by every origin.
 
@@ -154,8 +165,8 @@ transfer.
 
 A capability's cap bounds its spend. When the cap is spent, every request
 that the capability pays for fails until the publisher registers a new one.
-A publisher therefore puts large files in a namespace of their own, funded
-by a capability of their own. A crawl that spends the large-file capability
+A publisher therefore puts large files on a host of their own, funded by a
+capability scoped to that host. A crawl that spends the large-file capability
 then leaves the site's pages and small files served.
 
 ## Hosts
@@ -169,7 +180,7 @@ terminates TLS. A request names what it wants by its `Host`:
 | `<hash32>.<host>` | The bundle whose manifest hash is `<hash32>` (lowercase unpadded base32), as a website: `/` is its `index.html` or a listing, `/<path>` an entry. |
 | `<ns>-<hash32>.<host>` | The same site, with the namespace routing hint `<ns>`. The hint has at most 10 digits, so the label fits the 63-character DNS limit. |
 | `<ns>.<host>` | The bundle the namespace's [pointer](#namespace-pointer) names, as a website. Without a pointer the answer is 404. |
-| A [custom host](#custom-hosts) | The namespace that its DNS record names, as `<ns>.<host>` serves it. |
+| A [custom host](#custom-hosts) | The namespace that its DNS record names, as `<ns>.<host>` serves it. A custom host whose record names a routes root serves the namespace's [routes](#routed-hosts) first. |
 
 Every other `Host` is refused. The gateway's own listen address reaches the
 bare host, for a health check. Each site host and each namespace host is one
@@ -219,14 +230,20 @@ serves it: the bundle its pointer names, at the root. The [challenge](#challenge
 and the clearance cookie apply per host, as on every host. Otherwise the
 request gets 403, as an unknown `Host`.
 
-Each party proves what it controls. The domain's owner states the namespace,
-in DNS. The namespace's owner states the bundle, with the pointer. A new
-domain or a new release needs no operator action and no restart. A pointer
+Each party proves what it controls. The domain's owner states the namespace
+and the routes root, in DNS. The namespace's owner states the bundle, with
+the pointer. The pool owner states the hosts that its capability pays for,
+in its [scope](#scope). A new domain or a new release needs no operator
+action and no restart. A pointer
 cannot name a hostname, because any namespace owner could then claim a
 hostname that resolves to the gateway.
 
 - **Record.** Each `ns=<id>` record names a canonical decimal id. Records
   that name two different ids name none. The gateway ignores other records.
+  A record can also name `routes=<https URL>`, after the id. The host is
+  then a [routed host](#routed-hosts) for a live bucket: a path's
+  route answers it, and the namespace's pointer answers a path that has no
+  route.
 - **Cache.** The gateway keeps an answer that names a namespace for 5
   minutes. It keeps an answer that names none, or a failed lookup, for 1
   minute. A changed or removed record takes effect within that time. The
@@ -235,9 +252,13 @@ hostname that resolves to the gateway.
   its cache does not answer. A request past the budget gets 429 with
   `Retry-After`. Thus a flood of made-up `Host` values gives the resolver a
   bounded load.
-- **Payment.** A capability pays for a custom host as it pays on
-  `<ns>.<host>`. A capability scoped to the namespace pays, because the
-  namespace's pointer serves the request.
+- **Payment.** A capability scoped to the host pays for every request on
+  it: a path's [route](#routes), or the bundle that the namespace's pointer
+  names. The namespace is a routing hint for the pull. It authorizes
+  nothing, so a domain can name any namespace, and the capabilities scoped
+  to that domain pay for what it serves. Thus several domains can serve one
+  namespace, each on its own gateways and funded by its own capabilities:
+  one domain for each region, or a mirror that another party runs.
 - **Certificates.** The proxy terminates TLS for a custom host, with a
   certificate that it requests on demand. Before it requests one, it asks the
   gateway `GET /_host?domain=<name>` on the bare host. The answer is 200 with
@@ -426,6 +447,127 @@ the former owner's bundle until the new owner points the namespace, on each
 gateway separately. The new owner's first pointer replaces the held one
 whatever the held `seq`. Pointers survive a restart.
 
+## Routes
+
+A bundle manifest holds at most 64 MiB, about 55,000 to 370,000 entries,
+and the publisher signs a new one for each change. A live bucket does not
+fit it. A live bucket grows all the time and holds millions of small files.
+User-uploaded media is the usual case: an application writes each upload to
+its bucket, and pages link to the file's URL for years.
+
+A **route** maps one URL path of a custom host to one BLAKE3 hash. The
+routes of a host are in a **routes root**: a bucket apart from the origin
+root, with one 32-byte object for each path, at the same key as the file.
+The routes root holds no file bytes, so the origin root stays private
+([ADR 005 § Namespace routing](005-protocol.md#namespace-routing)). The
+custom host's DNS record names the routes root:
+
+```text
+_decdn.blob.example.com  TXT  "ns=54 routes=https://routes.example.net/blob"
+```
+
+The gateway reads the route of a path there and serves the hash that it
+names. A lookup is one read by key, and costs the same for one file or for
+200 million. Routes, like pointers, are gateway-local: nodes, the wire and
+the contracts never see them.
+
+The domain's owner controls the routes root, as it controls the rest of its
+DNS. The capabilities [scoped](#scope) to the host pay for the hashes that
+its routes name. Thus write access to the routes root spends those
+capabilities, up to their caps, on that host. Any party that the domain's
+owner trusts can host the routes root: the domain's owner, or a service
+that indexes and hosts it for the owner. Its host can change: the owner
+copies the objects and changes the DNS record. The gateway keys what it
+holds by host and path, not by the routes root's URL.
+
+### Routes root
+
+The routes root is an `https` URL whose host is a DNS name, on the default
+port, with no user, query or fragment. A record that names any other URL
+names no namespace, so the host serves nothing. The object at
+`<routes>/<path>` holds the 32-byte BLAKE3 hash of the file at `path`.
+`path` is the URL path with no leading `/`, percent-decoded, as UTF-8. It
+obeys the rules of an origin index source path: at most 1024 bytes, no
+empty, `.` or `..` segment, no backslash or NUL, no colon in the first
+segment, and nothing under `.decdn/`. In the read URL, every byte of a
+segment except the RFC 3986 unreserved characters is percent-encoded, so a
+`+` reaches an object store as `%2B`, never as a space.
+
+A read is `GET` of one object, with no redirect. The answer is 200 with 32
+bytes, or 404 when the path has no route. Any other answer is a read fault.
+A plain object store answers it: an S3, R2 or B2 bucket, or a CDN in front
+of one. Its host turns listing off, so a path that nothing links to stays
+unknown.
+
+### Route indexing
+
+`decdn origin routes <routes root>` writes routes. It writes only to the
+routes root, so whoever writes the routes needs no write access to the
+origin root.
+
+- **`--from <origin root>`** reads the origin root's listing and its `.meta`
+  index ([ADR 038 § Size proof](038-bao-verified-range-streaming.md#size-proof)),
+  and writes nothing there. Each file that the index lists at its current
+  version gets the route of its hash. A route is written only when it is
+  missing or names another hash. A route whose file is gone is deleted. A
+  file changed since the index ran keeps its route, with a warning, until
+  `decdn origin index` runs again.
+- **`PATH=HASH` pairs** write those routes and read nothing. An uploader
+  runs it for each new file, so a file has a route a few seconds after its
+  upload, at a cost that does not grow with the host.
+
+An indexer can also write routes from its own pipeline: a route is a plain
+32-byte object.
+
+### Routed hosts
+
+A custom host whose DNS record names a routes root is a routed host. On a
+routed host, every path except the [challenge](#challenge) routes is looked
+up as a route first. The gateway:
+
+1. Finds the route of the path in its route cache, or reads it from the
+   routes root.
+2. Checks the hash against its [notice lists](#notice-lists), and answers
+   451 for a listed hash.
+3. Serves the hash as it serves a raw blob: from its cache, or by a pull in
+   the host's namespace, capped at the blob's proven size
+   ([ADR 005 § Bounded byte ranges](005-protocol.md#bounded-byte-ranges)).
+   The proven size is the object size for the gateway's size limits and
+   its challenge, and `HEAD` answers from it.
+
+The entry is named by its path, so its type comes from the path's
+extension. The root, a directory path that ends in `/`, a path under
+`/_decdn/`, and a path with no route fall through to the namespace's
+pointer, as on any custom host. The gateway's own host forms serve no
+routes.
+
+### Route cache
+
+The gateway holds at most 100,000 routes and 4,096 missing paths in memory,
+by host and path. Each list drops its oldest entry first, so made-up paths
+never push a route out. A restart drops them.
+
+- **Recheck.** On a request, the gateway reads a held route again when it is
+  5 minutes old, before it serves. A new hash replaces the held one.
+- **Removed.** A 404 replaces the held route, and the path falls through.
+- **Read fault.** A read fault keeps the held route, and the next request
+  after 1 minute tries again. With no held route, the path answers 502.
+- **Missing.** The gateway keeps a 404 for 1 minute.
+- **Budget.** The gateway reads each host's routes root at most 600 times a
+  minute. Past the budget, a held route is served as it stands, and any
+  other path gets 429 with `Retry-After`. Thus a flood of made-up paths
+  sends a routes root a bounded load, and other hosts keep their reads.
+- **Addresses.** The gateway connects only to a global address of the
+  routes root: never a loopback, private, link-local or other
+  special-purpose address.
+
+Thus a change or a removal in the routes root reaches every gateway within
+5 minutes. The publisher takes a path down by deleting its route. The
+network stops serving the hash within the attestation TTL of the
+namespace's origins
+([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)),
+once the file is gone from the origin root.
+
 ## Ranges
 
 A sized answer takes one `Range`: an entry whose manifest declares its size,
@@ -585,6 +727,8 @@ answers 403. A public gateway's `/_status` is readable by every origin.
   protocol ([ADR 002](002-content-addressing.md#adr-002-content-addressing)).
   Two gateways may hold different pointers for one namespace; the publisher
   points each.
+- A route on chain, a listing of a bucket's paths, and routes on the
+  gateway's own host forms.
 - A token on a gateway. Browser headers keep pages from spending on a
   loopback gateway, and a public gateway serves anyone.
 - A keystore, a pool or a daily allowance on the gateway. An operator funds

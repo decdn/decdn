@@ -40,8 +40,8 @@
 //! signature must recover the on-chain owner of its pool on one of the
 //! configured `PaymentPool` contracts, which every pull it pays for then
 //! pays through (`capability_pool`). It also takes the capability's scope,
-//! always stated: `"any"` pays for any request, and a namespace scope its
-//! pool owner signs pays only for those namespaces' content (`scope`). A key
+//! always stated: `"any"` pays for any request, and a host scope its pool
+//! owner signs pays only for those hosts' chosen content (`scope`). A key
 //! holds at most one capability per pool, a pool id on one contract: a key
 //! the gateway does not hold, or a second capability from one pool, answers
 //! 409.
@@ -216,13 +216,14 @@ mod delegates;
 mod metrics;
 pub(crate) mod pointer;
 mod rewrite;
+mod routes;
 pub(crate) mod scope;
 mod served;
 mod site;
 mod status;
 mod worker;
 
-use delegates::{Capability, Delegates, Limits};
+use delegates::{Capability, Delegates, Limits, Select};
 use metrics::Metrics;
 use pointer::{Pointers, SetError, SignedPointer, pointer_domain};
 use rewrite::Rewrite;
@@ -642,6 +643,9 @@ fn mode(
             custom_hosts: custom_host::CustomHosts::new(Arc::new(custom_host::Dns(
                 iroh::dns::DnsResolver::new(),
             ))),
+            routes: routes::Routes::new(Arc::new(
+                routes::Http::new().context("build the routes client")?,
+            )),
         }),
     ))
 }
@@ -944,7 +948,7 @@ struct RegisterRequest {
     /// The `dcap1:` capability.
     capability: String,
     /// What the capability pays for: `"any"`, or the pool owner's signed
-    /// namespace scope.
+    /// host scope.
     scope: Scope,
     /// The MiB of the largest object the capability pays for; 1 or more.
     #[serde(default)]
@@ -956,7 +960,7 @@ struct RegisterRequest {
 }
 
 /// The body of a `201` to `PUT /_capability`, in sorted key order. A scope's
-/// namespaces and each size limit appear only when the request set them.
+/// hosts and each size limit appear only when the request set them.
 #[derive(serde::Serialize)]
 struct Registration {
     /// The MiB above which the capability pays only for a client with a
@@ -965,12 +969,12 @@ struct Registration {
     challenge_above_mb: Option<u64>,
     /// The capability's expiry, Unix seconds.
     expiry: u64,
+    /// The hosts a scoped capability pays for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hosts: Option<Vec<String>>,
     /// The MiB of the largest object the capability pays for.
     #[serde(skip_serializing_if = "Option::is_none")]
     max_blob_mb: Option<u64>,
-    /// The namespaces a scoped capability pays for.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    namespaces: Option<Vec<u64>>,
     /// The pool it spends, `0x` hex.
     pool: String,
     /// The delegate key, EIP-55 hex.
@@ -1052,6 +1056,8 @@ struct Public {
     /// The hostnames outside its own domain that name a namespace in DNS
     /// ([`custom_host`]).
     custom_hosts: custom_host::CustomHosts,
+    /// The routes it has read for routed custom hosts ([`routes`]).
+    routes: routes::Routes,
 }
 
 /// The on-chain owner lookups `PUT /_pointer` made in one minute.
@@ -1483,6 +1489,8 @@ impl Gateway {
     {
         let host = host_header(req.headers());
         let mut route = self.sites.route(host);
+        // A routed custom host's routes root.
+        let mut routes_root = None;
         if route.is_none() && !self.hosts.iter().any(|allowed| allowed == host) {
             // A public gateway serves a custom host as the namespace its DNS
             // record names.
@@ -1490,7 +1498,10 @@ impl Gateway {
                 return text(StatusCode::FORBIDDEN, "unknown Host\n");
             };
             match public.custom_hosts.resolve(host, now_secs()).await {
-                custom_host::Resolved::Named(ns) => route = Some(Route::Namespace(ns)),
+                custom_host::Resolved::Named(_, record) => {
+                    route = Some(Route::Namespace(record.namespace));
+                    routes_root = record.routes;
+                }
                 custom_host::Resolved::Unnamed => {
                     return text(StatusCode::FORBIDDEN, "unknown Host\n");
                 }
@@ -1534,17 +1545,9 @@ impl Gateway {
         match route {
             Some(Route::Site(site)) => return self.site(req, site, None, visitor).await,
             Some(Route::Namespace(ns)) => {
-                let Some(root) = self.public.as_ref().and_then(|p| p.pointers.root(ns)) else {
-                    return text(
-                        StatusCode::NOT_FOUND,
-                        &format!("namespace {ns} has no pointer on this gateway\n"),
-                    );
-                };
-                let site = Site {
-                    hash: root,
-                    namespace: Some(ns),
-                };
-                return self.site(req, site, Some(ns), visitor).await;
+                return self
+                    .namespace(req, ns, routes_root.as_deref(), visitor)
+                    .await;
             }
             Some(Route::Bare) | None => {}
         }
@@ -1633,16 +1636,15 @@ impl Gateway {
     }
 
     /// A request on a site origin: the site's own entries, and `/_decdn/` for
-    /// any `decdn:` content, the site's own bundle included. `pointer` is the
-    /// namespace whose pointer
-    /// named the site, when one did: a capability scoped to it pays for the
-    /// site's own bundle, and for no other content on its host. `visitor`
-    /// says whether the request may start a pull.
+    /// any `decdn:` content, the site's own bundle included. `scope` is the
+    /// host, when a namespace's pointer named the site: a capability scoped
+    /// to that host pays for the site's own bundle, and for no other content
+    /// on it. `visitor` says whether the request may start a pull.
     async fn site<B>(
         self: Arc<Self>,
         req: Request<B>,
         site: Site,
-        pointer: Option<u64>,
+        scope: Option<&str>,
         visitor: challenge::Visitor,
     ) -> Response<Body> {
         let path = req.uri().path();
@@ -1670,8 +1672,9 @@ impl Gateway {
             }
         }
         let target = req.uri().path_and_query().map_or(path, |pq| pq.as_str());
-        // The pointer's own bundle, which a capability scoped to it pays for.
-        let scoped_bundle = pointer.map(|ns| (ns, site.hash));
+        // The pointer's own bundle, which a capability scoped to the host
+        // pays for.
+        let scoped_bundle = scope.map(|host| (host, site.hash));
         let decdn = target.strip_prefix("/_decdn/").map(directory_index);
         let query = req.uri().query();
         if head {
@@ -1680,7 +1683,7 @@ impl Gateway {
                     self.head_blob(&rest, Present::Site, scoped_bundle, named, visitor)
                         .await
                 }
-                None => self.head_site(&site, path, query, pointer, visitor).await,
+                None => self.head_site(&site, path, query, scope, visitor).await,
             };
         }
         let range = range_header(headers);
@@ -1689,15 +1692,17 @@ impl Gateway {
                 Ok(uri) => uri,
                 Err(e) => return text(StatusCode::BAD_REQUEST, &format!("{e}\n")),
             };
-            let pointer = pointer.filter(|_| uri.hash == site.hash);
+            let scope = scope.filter(|_| uri.hash == site.hash);
             let get = Ask::Get { range, query };
             if !site::is_navigation(headers) {
-                return self.paid(pointer, &uri, Present::Site, get, visitor).await;
+                return self
+                    .paid(scope, &uri, Present::Site, get, visitor, None)
+                    .await;
             }
             // Another bundle's pages run on their own origin; a blob has none.
             return match uri.target {
                 UriTarget::Blob => {
-                    self.paid(pointer, &uri, Present::Download, get, visitor)
+                    self.paid(scope, &uri, Present::Download, get, visitor, None)
                         .await
                 }
                 _ => self.to_site(&uri, named),
@@ -1717,13 +1722,109 @@ impl Gateway {
             Err(e) => return text(StatusCode::NOT_FOUND, &format!("{e}\n")),
         };
         self.paid(
-            pointer,
+            scope,
             &uri,
             Present::Site,
             Ask::Get { range, query },
             visitor,
+            None,
         )
         .await
+    }
+
+    /// A request on a host that serves namespace `ns`: a custom host, or a
+    /// gateway host its pointer serves. Its content is chosen by one party,
+    /// so the host's DNS name selects the capabilities scoped to it. A routed
+    /// host answers from its routes root first ([`Self::routed`]); the
+    /// namespace's pointer answers the rest.
+    async fn namespace<B>(
+        self: Arc<Self>,
+        req: Request<B>,
+        ns: u64,
+        routes_root: Option<&str>,
+        visitor: challenge::Visitor,
+    ) -> Response<Body>
+    where
+        B: HttpBody<Data = Bytes>,
+        B::Error: std::error::Error + Send + Sync + 'static,
+    {
+        let scope = custom_host::dns_name(host_header(req.headers()));
+        if let Some(routes_root) = routes_root
+            && let Some(answer) = self
+                .routed(&req, routes_root, scope.as_deref(), ns, visitor)
+                .await
+        {
+            return answer;
+        }
+        let Some(root) = self.public.as_ref().and_then(|p| p.pointers.root(ns)) else {
+            return text(
+                StatusCode::NOT_FOUND,
+                &format!("namespace {ns} has no pointer on this gateway\n"),
+            );
+        };
+        let site = Site {
+            hash: root,
+            namespace: Some(ns),
+        };
+        self.site(req, site, scope.as_deref(), visitor).await
+    }
+
+    /// A request on a routed custom host, answered from the route of its
+    /// path ([`routes`]): the blob of the route's hash, served as a site
+    /// entry named by the path, in `namespace`, paid for by the capabilities
+    /// scoped to `scope` first. `None` when the request is not for a route,
+    /// or its path has no route, so the namespace's pointer answers it. A
+    /// routes root that cannot be read, with no route held, answers 502.
+    async fn routed<B>(
+        self: &Arc<Self>,
+        req: &Request<B>,
+        routes_root: &str,
+        scope: Option<&str>,
+        namespace: u64,
+        visitor: challenge::Visitor,
+    ) -> Option<Response<Body>> {
+        let public = self.public.as_ref()?;
+        let ask = match *req.method() {
+            Method::GET => Ask::Get {
+                range: range_header(req.headers()),
+                query: None,
+            },
+            Method::HEAD => Ask::Head,
+            _ => return None,
+        };
+        let raw = req.uri().path();
+        if raw.starts_with("/_decdn/") {
+            return None;
+        }
+        let path = routes::route_path(raw)?;
+        let host = scope?;
+        let hash = match public
+            .routes
+            .lookup(routes_root, host, &path, now_secs())
+            .await
+        {
+            routes::Found::Hash(hash) => hash,
+            routes::Found::Missing => return None,
+            routes::Found::Fault => {
+                return Some(text(
+                    StatusCode::BAD_GATEWAY,
+                    "the host's routes root could not be read\n",
+                ));
+            }
+            routes::Found::Busy(retry) => return Some(route_reads_spent(retry)),
+        };
+        let uri = DecdnUri::new(hash, UriTarget::Blob, Some(namespace));
+        Some(
+            self.paid(
+                Some(host),
+                &uri,
+                Present::Site,
+                ask,
+                visitor,
+                Some(path.as_str()),
+            )
+            .await,
+        )
     }
 
     /// `PUT /_pointer`: store a namespace pointer signed by the namespace's
@@ -1906,11 +2007,11 @@ impl Gateway {
             );
         }
         match public.custom_hosts.resolve(&domain, now_secs()).await {
-            custom_host::Resolved::Named(namespace) => json(
+            custom_host::Resolved::Named(host, record) => json(
                 StatusCode::OK,
                 &serde_json::json!({
-                    "host": custom_host::dns_name(&domain),
-                    "namespace": namespace,
+                    "host": host,
+                    "namespace": record.namespace,
                 }),
             ),
             custom_host::Resolved::Unnamed => {
@@ -1971,16 +2072,10 @@ impl Gateway {
         }
         let signed_scope = match request.scope {
             Scope::Any => None,
-            Scope::Namespaces(scope) => Some(scope),
+            Scope::Hosts(scope) => Some(scope),
         };
-        if signed_scope
-            .as_ref()
-            .is_some_and(|scope| scope.namespaces.is_empty())
-        {
-            return text(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "a scope names at least one namespace\n",
-            );
+        if let Some(Err(e)) = signed_scope.as_ref().map(|s| scope::check_hosts(&s.hosts)) {
+            return text(StatusCode::UNPROCESSABLE_ENTITY, &format!("{e}\n"));
         }
         let grant = match CapabilityGrant::from_token(request.capability.trim()) {
             Ok(grant) => grant,
@@ -2014,17 +2109,17 @@ impl Gateway {
             Ok(pool) => pool,
             Err((status, e)) => return text(status, &e),
         };
-        let namespaces = signed_scope.map(|scope| scope.namespaces);
+        let hosts = signed_scope.map(|scope| scope.hosts);
         let response = Registration {
             challenge_above_mb: limits.challenge_above_mb,
             expiry: grant.expiry,
+            hosts: hosts.clone(),
             max_blob_mb: limits.max_blob_mb,
-            namespaces: namespaces.clone(),
             pool: grant.pool_id.to_string(),
             signer: grant.signer.to_string(),
         };
         let (signer, pool_id) = (grant.signer, grant.pool_id);
-        if let Err(refusal) = self.delegates().register(grant, pool, namespaces, limits) {
+        if let Err(refusal) = self.delegates().register(grant, pool, hosts, limits) {
             return text(StatusCode::CONFLICT, refusal.text());
         }
         tracing::info!(
@@ -2144,18 +2239,24 @@ impl Gateway {
         Ok(owner)
     }
 
-    /// The capability the next pull pays with, for a request of `namespace`
-    /// (as [`Self::paid`] selects it) or, with `None`, for any other
-    /// request: the first one the gateway holds that this request has not
-    /// `tried` ([`Delegates::paying`]), with what it lets a request from
-    /// `visitor` pull ([`Self::allowance`]), or `None`.
+    /// The capability the next pull pays with, for a request on the scoped
+    /// host `scope` or, with `None`, for any other request: the first one the
+    /// gateway holds that this request has not `tried`
+    /// ([`Delegates::paying`]), with what it lets a request from `visitor`
+    /// pull ([`Self::allowance`]), or `None`. A loopback gateway ignores
+    /// scopes and pays with every capability: its user holds them.
     fn paying(
         &self,
-        namespace: Option<u64>,
+        scope: Option<&str>,
         tried: &[DelegateKey],
         visitor: challenge::Visitor,
     ) -> Option<(Credential, Allowance)> {
-        let (paying, limits) = self.delegates().paying(namespace, tried)?;
+        let select = match scope {
+            _ if !self.public() => Select::Every,
+            Some(host) => Select::Host(host),
+            None => Select::Unscoped,
+        };
+        let (paying, limits) = self.delegates().paying(select, tried)?;
         Some((paying, self.allowance(limits, visitor)))
     }
 
@@ -2258,32 +2359,29 @@ impl Gateway {
             range: range_header(headers),
             query: None,
         };
-        self.paid(None, &uri, Present::Bare, get, visitor).await
+        self.paid(None, &uri, Present::Bare, get, visitor, None)
+            .await
     }
 
     /// Serve `uri` as `present` says, paid by [`Self::paying`]. On a public
-    /// gateway, a capability scoped to a namespace pays only for a request
-    /// the pointer of namespace `pointer` serves (`None` for any other
-    /// request). A loopback gateway answers only the user's own clients, so
-    /// there the namespace `uri` names (`?ns=`, or a site's label) selects
-    /// it. Each capability pays only for the objects its size limits let a
-    /// request from `visitor` pull ([`Allowance`]). When the limits of every
-    /// capability refuse the request, `visitor` gets what the cache holds,
-    /// and otherwise the [challenge](challenge::challenged) when a clearance
-    /// lets a capability pay, else 413.
+    /// gateway, a capability scoped to a host pays only for a request on
+    /// `scope`, a host whose content one party chose (`None` for any other
+    /// request). `name` names a blob for its type, as a route's path does;
+    /// without it the blob is named by its hash. Each capability pays only
+    /// for the objects its size limits let a request from `visitor` pull
+    /// ([`Allowance`]). When the limits of every capability refuse the
+    /// request, `visitor` gets what the cache holds, and otherwise the
+    /// [challenge](challenge::challenged) when a clearance lets a capability
+    /// pay, else 413.
     async fn paid(
         self: &Arc<Self>,
-        pointer: Option<u64>,
+        scope: Option<&str>,
         uri: &DecdnUri,
         present: Present,
         ask: Ask<'_>,
         visitor: challenge::Visitor,
+        name: Option<&str>,
     ) -> Response<Body> {
-        let namespace = if self.public() {
-            pointer
-        } else {
-            uri.namespace
-        };
         // A capability that cannot pay hands the request to the next one
         // ([`Self::next_pays`]), so it costs a retry, never a failed load.
         // Each pass drops one or adds one to `tried`, so the loop ends. With
@@ -2307,8 +2405,8 @@ impl Gateway {
         // when nothing pays.
         let mut withheld = None;
         loop {
-            let Some((paying, allowance)) = self.paying(namespace, &tried, visitor) else {
-                if let Some(response) = self.cached_only(uri, present, ask).await {
+            let Some((paying, allowance)) = self.paying(scope, &tried, visitor) else {
+                if let Some(response) = self.cached_only(uri, present, ask, name).await {
                     return asked(response, None);
                 }
                 return match withheld {
@@ -2324,7 +2422,10 @@ impl Gateway {
                 withheld = withheld.max(Some(Withheld::Uncleared));
                 continue;
             }
-            match self.serve(uri, &paying, allowance, present, ask).await {
+            match self
+                .serve(uri, &paying, allowance, present, ask, name)
+                .await
+            {
                 Ok(response) => return asked(response, Some(&paying)),
                 Err(PullError::Withheld(why)) => {
                     tried.push(delegate_key(&paying));
@@ -2359,19 +2460,21 @@ impl Gateway {
     /// manifest comes from what the gateway already holds
     /// ([`Self::known_manifest`]). An empty blob and an unsatisfiable range
     /// are answered too, as they cost nothing. `None` for anything else: a
-    /// `HEAD`, a listing, a manifest or a byte the cache lacks.
+    /// `HEAD`, a listing, a manifest or a byte the cache lacks. `name` names
+    /// a blob for its type, as in [`Self::blob`].
     async fn cached_only(
         self: &Arc<Self>,
         uri: &DecdnUri,
         present: Present,
         ask: Ask<'_>,
+        name: Option<&str>,
     ) -> Option<Response<Body>> {
         let Ask::Get { range, .. } = ask else {
             return None;
         };
         let manifest;
         let (hash, path, size) = if matches!(uri.target, UriTarget::Blob) {
-            (uri.hash, None, Some(self.blob_size(uri.hash).await?))
+            (uri.hash, name, Some(self.blob_size(uri.hash).await?))
         } else {
             let wanted = match &uri.target {
                 UriTarget::BundleEntry(path) => path.as_str(),
@@ -2398,6 +2501,7 @@ impl Gateway {
     /// Serve what `uri` names, as `present` says, paid by `paying` for the
     /// objects `allowance` lets it pull, to `ask`: a `GET` and its `Range`
     /// header, honoured on a blob or entry of known size, or a blob's `HEAD`.
+    /// `name` names a blob for its type ([`Self::blob`]).
     async fn serve(
         self: &Arc<Self>,
         uri: &DecdnUri,
@@ -2405,6 +2509,7 @@ impl Gateway {
         allowance: Allowance,
         present: Present,
         ask: Ask<'_>,
+        name: Option<&str>,
     ) -> Result<Response<Body>, PullError> {
         let range = match ask {
             Ask::Get { range, .. } => range,
@@ -2412,7 +2517,7 @@ impl Gateway {
         };
         let pays = Pays { paying, allowance };
         match &uri.target {
-            UriTarget::Blob => self.blob(uri, pays, present, ask).await,
+            UriTarget::Blob => self.blob(uri, pays, present, ask, name).await,
             UriTarget::BundleEntry(path) => {
                 self.entry(uri.hash, uri.namespace, path, pays, present, ask)
                     .await
@@ -2433,16 +2538,19 @@ impl Gateway {
     /// answers 413 before any pull, and a blob the allowance refuses ends in
     /// [`PullError::Withheld`]. A blob the gateway rewrites streams whole,
     /// with no length; its size is learned only for an allowance that bounds
-    /// it. A `HEAD` answers with the headers once the size is known.
+    /// it. A `HEAD` answers with the headers once the size is known. `name`
+    /// gives the blob its type, as a route's path does; without it the blob
+    /// is named by its hash.
     async fn blob(
         self: &Arc<Self>,
         uri: &DecdnUri,
         pays: Pays<'_>,
         present: Present,
         ask: Ask<'_>,
+        path: Option<&str>,
     ) -> Result<Response<Body>, PullError> {
         let Pays { paying, allowance } = pays;
-        let name = alloy::hex::encode(uri.hash);
+        let name = path.map_or_else(|| alloy::hex::encode(uri.hash), str::to_owned);
         let rewritten = rewrites(present, &name);
         let mut size = self.blob_size(uri.hash).await;
         if size.is_none() && (!rewritten || allowance.least().is_some()) {
@@ -2466,7 +2574,7 @@ impl Gateway {
         if size != Some(0)
             && let Some(engine) = self.cache_hit(uri.hash, &extent).await
         {
-            return self.from_cache(engine, uri.hash, None, &extent, present);
+            return self.from_cache(engine, uri.hash, path, &extent, present);
         }
         if let Some(refused) = self.over_blob_cap(extent.billable()) {
             return Ok(refused);
@@ -2475,7 +2583,7 @@ impl Gateway {
         if size == Some(0) {
             return Ok(empty_entry(&name, uri.hash, present));
         }
-        self.stream(uri.hash, uri.namespace, paying, None, extent, present)
+        self.stream(uri.hash, uri.namespace, paying, path, extent, present)
             .await
     }
 
@@ -3017,14 +3125,14 @@ impl Gateway {
     /// request that `named` a directory (`rest` names its `index.html`)
     /// redirects to the directory on the site.
     ///
-    /// `scoped_bundle` is a pointer's namespace and the bundle it names, on
-    /// that namespace's host: a capability scoped to the namespace pays for
-    /// the size lookup of that bundle's own hash.
+    /// `scoped_bundle` is a host a pointer serves and the bundle the pointer
+    /// names: a capability scoped to the host pays for the size lookup of
+    /// that bundle's own hash.
     async fn head_blob(
         self: &Arc<Self>,
         rest: &str,
         present: Present,
-        scoped_bundle: Option<(u64, [u8; 32])>,
+        scoped_bundle: Option<(&str, [u8; 32])>,
         named: Named,
         visitor: challenge::Visitor,
     ) -> Response<Body> {
@@ -3032,9 +3140,9 @@ impl Gateway {
             Ok(uri) => uri,
             Err(e) => return text(StatusCode::BAD_REQUEST, &format!("{e}\n")),
         };
-        let namespace = scoped_bundle
+        let scope = scoped_bundle
             .filter(|(_, bundle)| *bundle == uri.hash)
-            .map(|(ns, _)| ns);
+            .map(|(host, _)| host);
         match uri.target {
             UriTarget::Blob => match self.blob_size(uri.hash).await {
                 Some(size) => {
@@ -3042,7 +3150,7 @@ impl Gateway {
                     head_response(&blob_type(present, &name), Some(size), uri.hash, present)
                 }
                 None => {
-                    self.paid(namespace, &uri, present, Ask::Head, visitor)
+                    self.paid(scope, &uri, present, Ask::Head, visitor, None)
                         .await
                 }
             },
@@ -3056,15 +3164,15 @@ impl Gateway {
     /// of the entry. A directory answers for its `index.html`, and the root
     /// for the bundle's; a response the gateway would rewrite has no length.
     /// A path that names a directory redirects to it with `query` kept, as
-    /// `GET` does. `pointer` is the namespace whose pointer named the site,
-    /// if any. A `visitor` with no clearance gets only a manifest the
-    /// gateway holds.
+    /// `GET` does. `scope` is the host, when a namespace's pointer named the
+    /// site. A `visitor` with no clearance gets only a manifest the gateway
+    /// holds.
     async fn head_site(
         self: &Arc<Self>,
         site: &Site,
         path: &str,
         query: Option<&str>,
-        pointer: Option<u64>,
+        scope: Option<&str>,
         visitor: challenge::Visitor,
     ) -> Response<Body> {
         // The same resolution as `GET`: a directory is its `index.html`, and
@@ -3085,7 +3193,7 @@ impl Gateway {
         let mut tried = Vec::new();
         let mut withheld = None;
         let manifest = loop {
-            let Some((paying, allowance)) = self.paying(pointer, &tried, visitor) else {
+            let Some((paying, allowance)) = self.paying(scope, &tried, visitor) else {
                 if let Some(Ok(manifest)) = self.known_manifest(site.hash, cap_mb).await {
                     break manifest;
                 }
@@ -4249,10 +4357,21 @@ fn cannot_pay(uri: &DecdnUri) -> Response<Body> {
 /// The 429 for a custom host the cache does not answer once the minute's
 /// DNS lookups are spent, with `Retry-After: retry`.
 fn host_lookups_spent(retry: u64) -> Response<Body> {
-    let mut response = text(
-        StatusCode::TOO_MANY_REQUESTS,
+    too_many(
         "the gateway's custom host lookups for this minute are spent\n",
-    );
+        retry,
+    )
+}
+
+/// The answer to a route that is not held when the host's route reads for
+/// this minute are spent: 429, retry once the minute turns.
+fn route_reads_spent(retry: u64) -> Response<Body> {
+    too_many("this host's route reads for this minute are spent\n", retry)
+}
+
+/// 429 with `why`, and `Retry-After` of `retry` seconds.
+fn too_many(why: &str, retry: u64) -> Response<Body> {
+    let mut response = text(StatusCode::TOO_MANY_REQUESTS, why);
     if let Ok(retry) = header::HeaderValue::from_str(&retry.to_string()) {
         response.headers_mut().insert(header::RETRY_AFTER, retry);
     }

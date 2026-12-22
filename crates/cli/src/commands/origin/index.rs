@@ -92,16 +92,26 @@ impl IndexedHeaders {
     /// Each source path with the hash whose header lists it and its fingerprint.
     /// A path two headers list maps to the lower hash.
     pub(crate) fn paths(&self) -> HashMap<SourcePath, ([u8; 32], Fingerprint)> {
+        self.sources()
+            .into_iter()
+            .filter_map(|(path, listed)| listed.into_iter().next().map(|first| (path, first)))
+            .collect()
+    }
+
+    /// Each source path with every hash whose header lists it, and the
+    /// fingerprint each lists, lowest hash first.
+    pub(crate) fn sources(&self) -> HashMap<SourcePath, Vec<([u8; 32], Fingerprint)>> {
         let mut hashes: Vec<&[u8; 32]> = self.0.keys().collect();
         hashes.sort_unstable();
-        let mut out = HashMap::new();
+        let mut out: HashMap<SourcePath, Vec<([u8; 32], Fingerprint)>> = HashMap::new();
         for hash in hashes {
             let Some(header) = self.0.get(hash) else {
                 continue;
             };
             for source in &header.sources {
                 out.entry(source.path.clone())
-                    .or_insert_with(|| (*hash, source.fingerprint.clone()));
+                    .or_default()
+                    .push((*hash, source.fingerprint.clone()));
             }
         }
         out
@@ -128,11 +138,21 @@ struct Scan {
 pub(crate) async fn scan_meta(
     store: &OriginStore,
 ) -> anyhow::Result<HashMap<SourcePath, ([u8; 32], Fingerprint)>> {
+    Ok(scan_headers(store).await?.paths())
+}
+
+/// Every `.meta` header under `store`, by hash. An unparseable header is
+/// skipped with a warning on stderr.
+///
+/// # Errors
+///
+/// The listing or a header read fails.
+pub(crate) async fn scan_headers(store: &OriginStore) -> anyhow::Result<IndexedHeaders> {
     let scan = read_headers(store, store.list_meta().await?).await?;
     for warning in &scan.warnings {
         eprintln!("warning: {warning}");
     }
-    Ok(scan.headers.paths())
+    Ok(scan.headers)
 }
 
 /// Reads the header of each `.meta` in `metas`, [`HEADER_READS_IN_FLIGHT`] at a

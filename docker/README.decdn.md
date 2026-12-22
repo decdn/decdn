@@ -52,20 +52,21 @@ does not start without one. A listed blob answers `451` and leaves the cache. Se
 [`adr/appendix-gateway.md`](https://github.com/decdn/decdn/blob/main/adr/appendix-gateway.md#notice-lists).
 
 Fund it from the pool owner's machine: read the gateway's pending key, issue it a
-capability scoped to your namespaces, and register that. `--namespace` (repeatable) signs
-the scope with the pool owner's key and prints the whole request body:
+capability scoped to your hosts, and register that. `--host` (repeatable) signs the scope
+with the pool owner's key and prints the whole request body:
 
 ```bash
 KEY=$(curl -s https://decdn.link/_delegate | jq -r .address)
 BODY=$(decdn pool assign --pool <pool-id> --signer "$KEY" --cap-micro-usdc 5000000 \
-  --expiry-secs 86400 --namespace 7 | grep '^{')
+  --expiry-secs 86400 --host 7.decdn.link | grep '^{')
 curl -X PUT https://decdn.link/_capability -H 'content-type: application/json' -d "$BODY"
 ```
 
-A scoped capability pays only for requests on `<namespace>.decdn.link` for the bundle that
-your signed pointer names. The gateway cache serves repeated requests with no new spend.
-Every registration states its scope. To fund any content anyone asks this gateway for, use
-`--any-namespace` instead, which registers the capability with `"scope": "any"`.
+A scoped capability pays only for requests on its hosts: on `7.decdn.link`, for the bundle
+that your signed pointer names, and on a custom host, for what its DNS record and routes
+name. The gateway cache serves repeated requests with no new spend. Every registration
+states its scope. To fund any content anyone asks this gateway for, use `--any-host`
+instead, which registers the capability with `"scope": "any"`.
 
 `GET /_capability` and `GET /_status` show each capability's cap, expiry and spend.
 Register the next capability before the current one runs low or nears its expiry: the
@@ -116,8 +117,8 @@ The bare host then serves namespace 7's pointed bundle, so
 `https://downloads.example.com/<path>` is `<path>` inside the bundle. Bundle the folder
 that was your old URL root, and every old link keeps working. The gateway API keeps its
 `/_` paths there, so `decdn publish point 7 … --gateway https://downloads.example.com` and
-`PUT /_capability` work as before. A capability scoped to namespace 7 pays for these
-requests. The bare host answers no raw `/<hash>`; use `/_status` as the health check.
+`PUT /_capability` work as before. A capability scoped to `downloads.example.com` pays for
+these requests. The bare host answers no raw `/<hash>`; use `/_status` as the health check.
 
 A shared gateway also serves other domains, with no restart. The domain's owner points it
 at the gateway and names the namespace in DNS:
@@ -127,8 +128,11 @@ www.example.com         CNAME  decdn.link
 _decdn.www.example.com  TXT    "ns=7"
 ```
 
-`https://www.example.com/` then serves namespace 7 as `https://7.decdn.link/` does. The
-gateway caches each answer for up to 5 minutes. For the certificate, let the proxy ask
+`https://www.example.com/` then serves namespace 7 as `https://7.decdn.link/` does, paid by
+a capability scoped to `www.example.com`. The gateway caches each answer for up to 5
+minutes. To keep a growing bucket's own paths, the record can also name a routes root,
+`"ns=7 routes=https://routes.example.net/www"`, that `decdn origin routes` keeps in step
+with the indexed bucket; a path's route then answers before the pointer's bundle. For the certificate, let the proxy ask
 `GET /_host?domain=<name>` on the bare host before it requests one on demand (Caddy's
 `on_demand_tls { ask … }`): it answers 200 only for a domain that names a namespace. See
 [`adr/appendix-gateway.md`](https://github.com/decdn/decdn/blob/main/adr/appendix-gateway.md#custom-hosts).

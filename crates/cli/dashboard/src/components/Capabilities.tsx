@@ -24,9 +24,7 @@ export function Capabilities(props: { rows: CapabilityRow[] }) {
                 {shortHex(c.pool)}
               </Cell>
               <Cell>
-                {c.namespaces === null
-                  ? "any request"
-                  : `namespace ${c.namespaces.join(", ")}`}
+                {c.hosts === null ? "any request" : c.hosts.join(", ")}
               </Cell>
               <td className="border-b border-line py-2 pr-4">
                 {c.used === null || c.spentMicro === null ? (

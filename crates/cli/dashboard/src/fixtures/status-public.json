@@ -39,10 +39,10 @@
       "cap": 20000000,
       "challenge_above_mb": 0,
       "expiry": 1900000000,
-      "max_blob_mb": 512,
-      "namespaces": [
-        7
+      "hosts": [
+        "www.example.com"
       ],
+      "max_blob_mb": 512,
       "pool": "0x0101010101010101010101010101010101010101010101010101010101010101",
       "signer": "0xCdCDCdCdcdcdcdCdcDcDCdcDcDCdCdcdCdcDCDcD",
       "spent": false

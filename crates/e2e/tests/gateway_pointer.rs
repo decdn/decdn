@@ -3,8 +3,8 @@
 //! Shape: a node serves a 2 MiB blob and a bundle manifest naming it, a
 //! publisher creates a namespace on-chain, and a public gateway pinned to the
 //! node runs as a subprocess, paying with a capability a pool owner
-//! registers to its pending key, scoped to the namespace
-//! (`decdn pool assign --namespace`).
+//! registers to its pending key, scoped to the namespace's host
+//! (`decdn pool assign --host <ns>.decdn.test`).
 //!
 //!   0. Before a pointer, the scoped capability pays for nothing.
 //!   1. `decdn publish point <ns> decdn:<manifest>/ --gateway …` signs a
@@ -194,8 +194,9 @@ async fn run() -> anyhow::Result<()> {
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     wait_for_gateway(&http, &base).await?;
-    // The pool owner funds this namespace's content only.
-    register_capability(&http, &base, DOMAIN, &chain, &owner, &[namespace]).await?;
+    // The pool owner funds the namespace's host only.
+    let ns_host = format!("{namespace}.{DOMAIN}");
+    register_capability(&http, &base, DOMAIN, &chain, &owner, &[&ns_host]).await?;
     let get = |host: &str, path: &str| {
         let request = http.get(format!("{base}{path}")).header("host", host);
         async move {
@@ -206,7 +207,6 @@ async fn run() -> anyhow::Result<()> {
             anyhow::Ok((status, headers, body))
         }
     };
-    let ns_host = format!("{namespace}.{DOMAIN}");
 
     // ---- (0) Before the pointer, the namespace host is not found, and the
     // scoped capability pays for nothing on the bare host ----

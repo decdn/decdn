@@ -1699,6 +1699,9 @@ async fn assign(args: &cli::PoolAssignArgs, config_path: Option<&Path>) -> anyho
     let chain = resolve_chain(&args.chain, &file)?;
     let pool_id = parse_pool_id(&args.pool_id)?;
     let signer_addr = super::chain_ctx::parse_nonzero_address(&args.signer, "--signer")?;
+    if !args.hosts.is_empty() {
+        super::gateway::scope::check_hosts(&args.hosts).map_err(anyhow::Error::msg)?;
+    }
 
     let now = if args.offline {
         unix_now()?
@@ -1780,21 +1783,21 @@ async fn assign(args: &cli::PoolAssignArgs, config_path: Option<&Path>) -> anyho
     println!("signed by:    {recovered} (recovered from the signature)");
     println!("Token (give this to the delegated client):");
     println!("{token}");
-    let scope = if args.any_namespace {
+    let scope = if args.any_host {
         println!("Gateway registration, paying for any content (PUT this to /_capability):");
         Some(Scope::Any)
-    } else if args.namespaces.is_empty() {
+    } else if args.hosts.is_empty() {
         None
     } else {
         println!(
-            "Gateway registration, scoped to namespaces {:?} (PUT this to /_capability):",
-            args.namespaces
+            "Gateway registration, scoped to hosts {:?} (PUT this to /_capability):",
+            args.hosts
         );
-        Some(Scope::Namespaces(SignedScope::sign(
+        Some(Scope::Hosts(SignedScope::sign(
             &owner_signer,
             signer_addr,
             pool_id,
-            args.namespaces.clone(),
+            args.hosts.clone(),
             &scope_domain(chain.chain_id, chain.payment_pool),
         )?))
     };

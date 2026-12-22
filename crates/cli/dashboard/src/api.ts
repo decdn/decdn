@@ -38,8 +38,8 @@ export interface ActivePull {
 export interface Capability {
   cap: number;
   expiry: number;
-  /** The namespaces a scoped capability pays for; absent when unscoped. */
-  namespaces?: number[];
+  /** The hosts a scoped capability pays for; absent when unscoped. */
+  hosts?: string[];
   /** MiB of the largest object it pays for; absent when it sets none. */
   max_blob_mb?: number;
   /**
