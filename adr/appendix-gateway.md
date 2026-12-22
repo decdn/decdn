@@ -557,8 +557,8 @@ The object at `<routes>/.decdn/purge` is the **purge object**. No route path
 is under `.decdn/`, so the key is no URL of the host. The publisher writes a
 new value there, after its route changes, to make gateways recheck every
 route of the root ([Route cache](#route-cache)). The value is any 0 to 256
-bytes, such as the time or a release name. The object is optional, and a 404
-is a valid answer. Any object store tool writes it:
+bytes, such as the time or a release name. The object is optional. Any object
+store tool writes it:
 
 ```bash
 date +%s | aws s3 cp - s3://example-routes/blob/.decdn/purge
@@ -660,13 +660,19 @@ never push a route out. A restart drops them.
 - **Purge.** A request for a routed host starts a read of the
   [purge object](#routes-root) when the last one started 30 or more seconds
   ago. The read runs in the background, one at a time for each host, and no
-  request waits for it. The first answer for a host is the baseline. A later
-  answer that differs from the last one is a purge, and so is a change
-  between a value and a 404. A read fault, which includes a value longer than
+  request waits for it. An answer is a value, or no object. A 404 and a 403
+  both mean no object, [as for a route](#routes-root). The first answer for a
+  host is a purge, and so is each answer that differs from the last one. Thus
+  the first value that a publisher writes is never lost, also after read
+  faults. The first answer costs one recheck of the few routes that the
+  gateway read before it. A read fault, which includes a value longer than
   256 bytes, keeps the last answer.
   - A purge makes every route that the gateway holds for the host due for a
     recheck. A route read that started before the gateway saw the purge is
     due too. A path held as missing keeps its 1 minute.
+  - When a bucket's permissions break, its purge object changes from a value
+    to a 403. That is a purge, so the held routes are due at once, and each
+    path has no route from its recheck.
   - A purge drops no route and no cached file. Its rechecks stay inside the
     recheck budget. Until its recheck, a route stays in use, and its maximum
     age still counts from its last read.

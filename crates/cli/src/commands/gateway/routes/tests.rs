@@ -552,14 +552,17 @@ async fn a_failed_read_does_not_bring_back_a_route_removed_meanwhile() {
     );
 }
 
-/// A gateway that holds the route `[1; 32]` of `a` on [`HOST`], read at
-/// [`NOW`], and has seen `purge` as the first answer for the purge object.
-/// The route's object then changes to `[2; 32]`.
+/// A gateway that has read `purge` as the first purge read for [`HOST`], and
+/// then holds the route `[1; 32]` of `a`, read at [`NOW`]. The route's object
+/// then changes to `[2; 32]`.
 async fn held_under(purge: Option<Purge>) -> (Arc<Table>, Routes) {
     let (table, routes) = routes();
     table.set_purge(ROOT, purge);
     table.set(&format!("{ROOT}/a"), read([1; 32]));
-    assert_eq!(ask(&routes, NOW).await, found([1; 32]));
+    // The first answer for the purge object makes the first read due.
+    for _ in 0..2 {
+        assert_eq!(ask(&routes, NOW).await, found([1; 32]));
+    }
     table.set(&format!("{ROOT}/a"), read([2; 32]));
     (table, routes)
 }
@@ -587,26 +590,67 @@ async fn a_changed_purge_value_makes_a_held_route_recheck() {
 }
 
 #[tokio::test]
+async fn a_purge_takes_down_a_path_whose_route_is_gone() {
+    let (table, routes) = held_under(value("1")).await;
+    table.set(&format!("{ROOT}/a"), Read::Missing);
+    table.set_purge(ROOT, value("2"));
+    let seen = NOW + PURGE_SECS;
+    assert_eq!(ask(&routes, seen).await, found([1; 32]), "not seen yet");
+    for at in [0, 1] {
+        assert_eq!(ask(&routes, seen + at).await, Found::Missing);
+    }
+}
+
+#[tokio::test]
 async fn an_unchanged_purge_value_leaves_a_held_route() {
     let (table, routes) = held_under(value("1")).await;
+    let reads = table.reads();
     for at in 1..10 {
         assert_eq!(
             ask(&routes, NOW + at * PURGE_SECS - 1).await,
             found([1; 32])
         );
     }
-    assert_eq!(table.reads(), 1);
+    assert_eq!(table.reads(), reads);
     assert!(table.purge_reads() > 1);
 }
 
 #[tokio::test]
-async fn the_first_purge_value_is_only_the_baseline() {
-    let (table, routes) = held_under(None).await;
-    table.set_purge(ROOT, value("1"));
-    for at in [PURGE_SECS, PURGE_SECS, PURGE_SECS + 1] {
-        assert_eq!(ask(&routes, NOW + at).await, found([1; 32]));
+async fn the_first_purge_answer_makes_earlier_routes_due_once() {
+    for first in [Some(Purge::Absent), value("1")] {
+        let (table, routes) = routes();
+        table.set_purge(ROOT, first.clone());
+        table.set(&format!("{ROOT}/a"), read([1; 32]));
+        for reads in [1, 2, 2] {
+            ask(&routes, NOW).await;
+            assert_eq!(table.reads(), reads, "{first:?}");
+        }
     }
-    assert_eq!((table.reads(), table.purge_reads()), (1, 2));
+}
+
+#[tokio::test]
+async fn a_first_purge_value_after_faults_makes_held_routes_due() {
+    let (table, routes) = held_under(None).await;
+    assert_eq!(ask(&routes, NOW + PURGE_SECS).await, found([1; 32]));
+    assert_eq!(table.reads(), 1, "a fault makes nothing due");
+    table.set_purge(ROOT, value("1"));
+    let seen = NOW + 2 * PURGE_SECS;
+    assert_eq!(ask(&routes, seen).await, found([1; 32]), "not seen yet");
+    assert_eq!(ask(&routes, seen).await, found([2; 32]));
+}
+
+/// A bucket that lists nothing to its readers answers 403 for an object that
+/// is not there, so the publisher's first purge follows 403s.
+#[tokio::test]
+async fn a_value_after_a_403_is_a_purge() {
+    let (table, routes) = held_under(purge_of(403, 243).await).await;
+    let reads = table.reads();
+    assert_eq!(ask(&routes, NOW + PURGE_SECS).await, found([1; 32]));
+    assert_eq!(table.reads(), reads, "repeated 403s make nothing due");
+    table.set_purge(ROOT, value("1"));
+    let seen = NOW + 2 * PURGE_SECS;
+    ask(&routes, seen).await;
+    assert_eq!(ask(&routes, seen).await, found([2; 32]));
 }
 
 #[tokio::test]
@@ -658,16 +702,19 @@ async fn purge_of(status: u16, len: usize) -> Option<Purge> {
 }
 
 #[tokio::test]
-async fn a_purge_read_takes_any_short_body_and_a_404() {
+async fn a_purge_read_takes_any_short_body_a_404_and_a_403() {
     for len in [0, 1, MAX_PURGE_BYTES] {
         assert_eq!(
             purge_of(200, len).await,
             Some(Purge::Value(vec![b'x'; len]))
         );
     }
-    assert_eq!(purge_of(404, 10).await, Some(Purge::Absent));
+    for status in [403, 404] {
+        let long = MAX_PURGE_BYTES + 1;
+        assert_eq!(purge_of(status, long).await, Some(Purge::Absent));
+    }
     assert_eq!(purge_of(200, MAX_PURGE_BYTES + 1).await, None, "oversized");
-    for status in [204, 302, 403, 500] {
+    for status in [204, 302, 401, 500] {
         assert_eq!(purge_of(status, 0).await, None, "{status}");
     }
 }
@@ -682,11 +729,12 @@ async fn a_purge_covers_every_host_of_its_routes_root_and_no_other() {
         (ROOT, "alias.example.com"),
         (OTHER_ROOT, "other.example.com"),
     ];
-    for (root, host) in hosts {
+    // Twice, so each route is read after the first answer for its host.
+    for (root, host) in hosts.into_iter().chain(hosts) {
         table.set(&format!("{root}/a"), read([1; 32]));
         routes.lookup(root, host, &p, NOW).await;
+        settle().await;
     }
-    settle().await;
     table.set_purge(ROOT, value("1"));
     for (root, host) in hosts {
         table.set(&format!("{root}/a"), read([2; 32]));
@@ -762,12 +810,13 @@ async fn a_purged_route_whose_recheck_fails_is_served_and_retried_later() {
     let url = format!("{ROOT}/a");
     table.set(&url, Read::Fault);
     table.set_purge(ROOT, value("2"));
+    let reads = table.reads();
     let seen = NOW + PURGE_SECS;
     ask(&routes, seen).await;
     for at in [0, 0, RETRY_SECS - 1] {
         assert_eq!(ask(&routes, seen + at).await, found([1; 32]));
     }
-    assert_eq!(table.reads(), 2, "one recheck until the retry");
+    assert_eq!(table.reads(), reads + 1, "one recheck until the retry");
     table.set(&url, read([2; 32]));
     assert_eq!(ask(&routes, seen + RETRY_SECS).await, found([2; 32]));
 }
@@ -799,12 +848,14 @@ async fn a_slow_purge_read_delays_no_request_and_is_the_only_one() {
     }
     assert_eq!(manual.purges_waiting(), 1);
     manual.answer_purge(value("1")).await;
-    ask(&routes, NOW + 5 * PURGE_SECS).await;
+    tokio::join!(biased; ask(&routes, NOW + 5 * PURGE_SECS), async {
+        manual.answer(read([1; 32]));
+    });
     assert_eq!(manual.purges_waiting(), 1, "the next read starts");
 }
 
-/// A gateway that has seen the baseline `1` for [`HOST`] at [`NOW`], through
-/// a request for another path than `a`.
+/// A gateway that has seen the purge value `1` for [`HOST`] at [`NOW`],
+/// through a request for another path than `a`.
 async fn watched() -> (Arc<Manual>, Routes) {
     let manual = Arc::new(Manual::default());
     let routes = Routes::new(Arc::new(Arc::clone(&manual)));
@@ -869,7 +920,10 @@ async fn a_host_dropped_from_the_watch_list_loses_no_purge() {
     let routes = Routes::with_caps(Arc::new(Arc::clone(&table)), 10, 10, 2);
     table.set_purge(ROOT, value("1"));
     table.set(&format!("{ROOT}/a"), read([1; 32]));
-    assert_eq!(ask(&routes, NOW).await, found([1; 32]));
+    // Twice, so the route is read after the first answer for the host.
+    for _ in 0..2 {
+        assert_eq!(ask(&routes, NOW).await, found([1; 32]));
+    }
     for host in ["b.example.com", "c.example.com"] {
         routes.lookup(ROOT, host, &path("x"), NOW + 1).await;
     }

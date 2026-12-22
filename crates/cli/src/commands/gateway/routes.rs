@@ -23,11 +23,11 @@
 //! The object at `<routes>/.decdn/purge` ([`Purge`]) lets the publisher make
 //! every held route of the host due at once. While the host gets requests,
 //! the gateway reads it every [`PURGE_SECS`], in the background, so no
-//! request waits for it. An answer that differs from the last one is a
-//! purge. It starts a new epoch of the host, and a route read under a lower
-//! epoch is due. A purge drops nothing, so the budgets and the maximum age
-//! below hold for a purged route too. At most [`MAX_WATCHED`] hosts are
-//! watched.
+//! request waits for it. The first answer, and each one that differs from the
+//! last, is a purge. It starts a new epoch of the host, and a route read
+//! under a lower epoch is due. A purge drops nothing, so the budgets and the
+//! maximum age below hold for a purged route too. At most [`MAX_WATCHED`]
+//! hosts are watched.
 //!
 //! Each host has two budgets a minute: [`READS_PER_HOST_PER_MINUTE`] reads
 //! of paths with no held route, and [`RECHECKS_PER_HOST_PER_MINUTE`]
@@ -139,7 +139,7 @@ pub(super) type ReadFuture = Pin<Box<dyn Future<Output = Read> + Send>>;
 pub(super) enum Purge {
     /// 200: the object's body, at most [`MAX_PURGE_BYTES`] long.
     Value(Vec<u8>),
-    /// 404: the routes root has no purge object.
+    /// 404 or 403: the routes root has no purge object.
     Absent,
 }
 
@@ -277,17 +277,18 @@ impl Fetch for Http {
                 }
             };
             if purge.is_none() {
-                tracing::debug!(%url, "purge read answered neither a short 200 nor 404");
+                tracing::debug!(%url, "purge read answered neither a short 200, 403 nor 404");
             }
             purge
         })
     }
 }
 
-/// The purge object in `response`, or `None` on a read fault.
+/// The purge object in `response`, or `None` on a read fault. A 403 is an
+/// absent object, as it is an absent route ([`Read::Missing`]).
 async fn read_purge(response: reqwest::Response) -> Option<Purge> {
     match response.status() {
-        reqwest::StatusCode::NOT_FOUND => Some(Purge::Absent),
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::FORBIDDEN => Some(Purge::Absent),
         reqwest::StatusCode::OK => read_body(response, MAX_PURGE_BYTES).await.map(Purge::Value),
         _ => None,
     }
@@ -504,15 +505,17 @@ impl Inner {
     }
 
     /// Take `purge` as the last answer for the purge object of `host`. An
-    /// answer that differs from the one before starts a new epoch.
+    /// answer that differs from the one before starts a new epoch. So does
+    /// the first one: the value can be newer than the routes read before it.
     fn saw_purge(&mut self, host: String, purge: Purge) {
         let Some(mut watch) = self.watches.get(&host) else {
             return;
         };
-        if watch.seen.as_ref().is_some_and(|seen| *seen != purge) {
-            watch.epoch = self.next_epoch();
-            tracing::debug!(%host, "purge seen: every held route of the host is due");
+        if watch.seen.as_ref() == Some(&purge) {
+            return;
         }
+        tracing::debug!(%host, "new purge answer: every held route of the host is due");
+        watch.epoch = self.next_epoch();
         watch.seen = Some(purge);
         self.watches.put(host, watch);
     }
