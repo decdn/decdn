@@ -213,7 +213,7 @@ impl PeerRateLimiter {
     /// tokens of the peer's bucket, each identical to what one separate
     /// `StoreRequest` admission would charge — so the per-second work ceiling
     /// is the same whether the publisher sends `n` separate `Store`s or one
-    /// `BatchStore` of size `n` (ADR 022 AC 17).
+    /// `BatchStore` of size `n`.
     ///
     /// Returns the number of extra tokens granted; the first `1 + returned`
     /// hashes of the batch pass through per-hash processing, the remainder are

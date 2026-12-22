@@ -1027,12 +1027,11 @@ async fn read_dht_request(
             // request set. Response variants on a server-accepted stream
             // close with `APP_ERR_UNSUPPORTED_MESSAGE`: the handler is a
             // request-only endpoint; responses belong on the client side.
-            // `BatchStore` is a request the handler now implements (#648)
-            // — it routes through `handle_batch_store`. Note an oversize
+            // `BatchStore` routes through `handle_batch_store` (#648). An oversize
             // `BatchStore` (> `MAX_BATCH_STORE_HASHES`) never reaches this
             // match: `deserialize_batch_entries` rejects it at the
             // `decode_message` step above, which maps to
-            // `APP_ERR_MALFORMED_MESSAGE` (AC 19).
+            // `APP_ERR_MALFORMED_MESSAGE` (ADR 022 § STORE Flow).
             match msg {
                 wire::DhtMessage::FindNode(req) => Ok(DhtServerRequest::FindNode(req)),
                 wire::DhtMessage::FindValue(req) => Ok(DhtServerRequest::FindValue(req)),

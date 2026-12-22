@@ -794,7 +794,7 @@ mod error_codes {
 
     /// A `BatchStore` carrying more than `MAX_BATCH_STORE_HASHES` (192)
     /// hashes → `APP_ERR_MALFORMED_MESSAGE` (0x03), stream-close-without-
-    /// ack (ADR 022 §STORE Flow / AC 19). The oversize `entries` vec is
+    /// ack (ADR 022 § STORE Flow). The oversize `entries` vec is
     /// rejected at the wire-decode boundary
     /// (`deserialize_batch_entries`), which `frame_err_code` maps to
     /// `MALFORMED_MESSAGE`. The publisher is expected to split the set,
@@ -812,7 +812,7 @@ mod error_codes {
             .open_bi()
             .await
             .map_err(|e| anyhow::anyhow!("open_bi: {e}"))?;
-        // 257 hashes > the 256 wire cap.
+        // One entry past the wire cap.
         let req = wire::DhtMessage::BatchStore(wire::BatchStoreRequest {
             entries: vec![entry([0x07u8; 32]); decdn_protocol::dht::MAX_BATCH_STORE_HASHES + 1],
             holder: NodeId::from_bytes(*client_ep.id().as_bytes()),
@@ -1356,7 +1356,7 @@ mod batch_store_admission {
         }
     }
 
-    /// AC 17: a `BatchStore` of `n` hashes from a participating publisher gets a
+    /// A `BatchStore` of `n` hashes from a participating publisher gets a
     /// `BatchStoreAck` with one `true` per hash, in request order, and
     /// every hash lands in the record store (a subsequent `FindValue`
     /// would find the holder).
@@ -1385,7 +1385,7 @@ mod batch_store_admission {
         Ok(())
     }
 
-    /// AC 17/18 boundary: a 1-hash batch (`extra = n - 1 = 0`, no stage-2
+    /// Boundary: a 1-hash batch (`extra = n - 1 = 0`, no stage-2
     /// tokens) admits exactly the single hash — the `n == 1` edge of the
     /// `k = 1 + min(b, n-1)` arithmetic.
     #[tokio::test(flavor = "multi_thread")]
@@ -1486,7 +1486,7 @@ mod batch_store_admission {
         Ok(())
     }
 
-    /// AC 17: per-hash admission matches a single `Store` — a non-participating
+    /// Per-hash admission matches a single `Store` — a non-participating
     /// publisher's whole batch is acked `false` (the participating-set filter
     /// is applied per-hash; the batch-level holder is valid here).
     #[tokio::test(flavor = "multi_thread")]
@@ -1570,7 +1570,7 @@ mod batch_store_admission {
         Ok(())
     }
 
-    /// AC 18: a `BatchStore` whose size exceeds the remaining per-peer
+    /// A `BatchStore` whose size exceeds the remaining per-peer
     /// rate-limit budget is partially admitted — the first `k` hashes are
     /// `true`, the over-budget tail is `false` (and not inserted). With
     /// per-peer burst 4: stage 1 charges 1 (3 left), stage 2 charges 3
@@ -1718,7 +1718,7 @@ mod batch_store_client {
         Ok((server_ep, target, server_id, metrics, accept_task))
     }
 
-    /// AC 17 over the real outbound primitive: `client::batch_store`
+    /// Batch admission over the real outbound primitive: `client::batch_store`
     /// against a handler that supports batching returns one `accepted`
     /// per hash, all `true` for a participating publisher.
     #[tokio::test(flavor = "multi_thread")]

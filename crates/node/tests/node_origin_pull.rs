@@ -288,12 +288,11 @@ struct FailingRecordOpener {
 /// makes it reach `record_pool_open_failure`'s pending arm and its counter
 /// instead of the generic pool-open-failure arm.
 ///
-/// The singleflight ITSELF — the caller's bound, and the open slot surviving a
-/// caller that walks away — is guarded where the mechanism lives: in the unit
-/// tests of `crates/node/src/buyer_pool.rs`, such as
-/// `an_unconfirmed_open_holds_the_open_slot_and_misses_fail_fast`, plus section
-/// A0 of the anvil e2e. Neither
-/// `StubOpener` nor `FailingRecordOpener` models any of this.
+/// The open slot that stays held after its caller returns is covered in
+/// `crates/node/src/buyer_pool/tests.rs`
+/// (`an_unconfirmed_open_holds_the_open_slot_and_misses_fail_fast`). No test there
+/// covers the budget expiry that yields [`PoolOpenPending`]. Neither `StubOpener`
+/// nor `FailingRecordOpener` models any of this.
 #[derive(Debug)]
 struct WedgedOpener {
     /// Every provider whose pool open wedges. A set, not a single address, so a
@@ -727,7 +726,7 @@ async fn build_origin_with_negative_cache(
 /// TTL independently.
 ///
 /// The positive cache anchors expiry on `Instant` like its negative twin, so `tokio::time`
-/// cannot fast-forward it and 15s per assertion is not a test suite. Injecting the two
+/// cannot fast-forward it and 30s per assertion is not a test suite. Injecting the two
 /// separately is also what makes their INTERACTION observable: a positive entry that
 /// outlives a negative one is how a peer becomes selectable again without a re-open.
 #[allow(clippy::too_many_arguments, clippy::expect_used)]
@@ -2789,8 +2788,7 @@ async fn an_origin_directory_entry_for_this_node_is_not_a_candidate() -> Result<
 }
 
 /// A discovered provider that can't be opened (unreachable) is scored
-/// `Unreachable`, the fetch is a clean `NotFound`,
-/// and the unreachable counter moves.
+/// `Unreachable`, the fetch is a clean `NotFound`, and the unreachable counter moves.
 #[tokio::test(flavor = "multi_thread")]
 async fn node_origin_open_unreachable_is_scored() -> Result<()> {
     let hash = support::register_payload(b"present-at-a-dead-peer");
@@ -2829,9 +2827,9 @@ async fn node_origin_open_unreachable_is_scored() -> Result<()> {
 }
 
 /// A dishonest upstream (valid response, wrong bytes) is detected by the
-/// verifying decoder at the first chunk group and scored `Corruption`,
-/// the local score drops, the corruption counter moves,
-/// no bytes surface, and the upstream keeps no more than the buyer's prepayment.
+/// verifying decoder at the first chunk group and scored `Corruption`, the
+/// local score drops, the corruption counter moves, no bytes surface, and the
+/// upstream keeps no more than the buyer's prepayment.
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)]
 async fn node_origin_corruption_is_classified_and_scored() -> Result<()> {
@@ -3390,9 +3388,9 @@ fn honest_bao_wire(payload: &[u8]) -> Result<Vec<u8>> {
 ///
 /// It cannot be built through the type: `ChunkData`'s field is private and both
 /// `ChunkData::new` and its `#[serde(try_from)]` decode gate reject an empty payload. So
-/// this helper exists rather than a struct literal: a
-/// hostile peer is not a Rust caller and is not bound by our constructors. It writes
-/// whatever it likes on the wire, so the adversary has to be modelled there.
+/// this helper exists rather than a struct literal: a hostile peer is not a Rust caller and
+/// is not bound by our constructors. It writes whatever it likes on the wire, so the
+/// adversary has to be modelled there.
 ///
 /// Postcard encodes the payload as a length-prefixed byte slice, so a valid single-byte
 /// frame is `<variant><len=1><byte>` and the empty one we want is `<variant><len=0>`.
@@ -3418,21 +3416,22 @@ fn encode_empty_chunk_frame() -> Result<Vec<u8>> {
 ///
 /// - the `cumulative <= expected_wire_bytes` overrun guard never trips, because
 ///   an empty frame advances `cumulative` by zero,
-/// - the voucher cadence never fires, because no byte falls due, so there is no
-///   round trip that could fail,
-/// - and the window path's INACTIVITY deadline is re-armed per read (#1134), so
-///   a frame arriving every few microseconds refreshes it forever.
+/// - payment stops after the opening prepayment: an empty frame spends no
+///   credit, so no further proof falls due and no rejection can end the stream,
+/// - and the throughput floor counts raw stream bytes, so at the
+///   `min_throughput_bps` of 0 these tests set, each empty frame's own framing
+///   bytes clear it.
 ///
-/// `ChunkData::validate()` is therefore the ONLY thing standing between this
-/// stream and an infinite spin. Frames flow until the buyer drops the connection
-/// (which is what the fix makes it do, on the very first one); the write error
+/// The non-empty check in `ChunkData`'s decode is therefore the ONLY thing
+/// standing between this stream and an infinite spin. Frames flow until the buyer
+/// drops the connection, which it does on the very first one; the write error
 /// that follows ends the loop.
 ///
 /// [`EMPTY_CHUNK_GAP`] between frames is a HARNESS concern, not a softening of
 /// the attack. Written back-to-back, the frames keep the buyer's next read
 /// permanently Ready, so its receive loop never yields — and a task that never
-/// yields cannot be preempted by ANY timeout, including the test's own. The
-/// unfixed loop then wedges the whole test binary (verified: >360 s, no result)
+/// yields cannot be preempted by ANY timeout, including the test's own. A
+/// loop without the check then wedges the whole test binary (>360 s, no result)
 /// instead of failing it. Pacing the frames makes each read genuinely pend, so
 /// the spin stays a spin but the test can observe it and fail. An empty frame
 /// every millisecond is exactly as unbounded, and advances exactly as little.
@@ -4148,10 +4147,8 @@ fn spawn_a_slow_but_healthy_server(
 const EMPTY_CHUNK_GAP: Duration = Duration::from_millis(1);
 /// A long INACTIVITY budget for the two #1088 tests. It must be long enough that
 /// it cannot rescue the loop within the assertion window below: if the stall
-/// bound were what ended an empty-frame stream, these tests would pass with
-/// `ChunkData::validate` reverted out of the receive loops and prove nothing.
-/// (On the window path it could never rescue it at all — that deadline re-arms on
-/// every read.)
+/// bound were what ended an empty-frame stream, these tests would pass without the
+/// non-empty check in `ChunkData`'s decode and prove nothing.
 const EMPTY_CHUNK_STALL_BUDGET: Duration = Duration::from_secs(30);
 /// How long we allow either receive loop to make no progress before declaring the
 /// spin. Comfortably under `EMPTY_CHUNK_STALL_BUDGET`, so a pass cannot be an
@@ -4163,11 +4160,10 @@ const EMPTY_CHUNK_ASSERT_WINDOW: Duration = Duration::from_secs(10);
 /// an upstream that streams empty `ChunkData` frames forever must be rejected AT
 /// ONCE, on the frame itself.
 ///
-/// `ChunkData::validate` has a unit test; this is the one that proves the receive
-/// loop CALLS it. Drop the non-empty check and an empty frame passes every
-/// other guard in the loop (see [`serve_empty_chunks`]) and the fetch spins until
-/// the 30 s inactivity deadline — so the timeout below, not the `NotFound`, is
-/// the assertion.
+/// `ChunkData`'s decode has a unit test; this is the one that proves the receive
+/// loop fails on the frame it refuses. Drop the non-empty check and an empty frame
+/// passes every other guard in the loop (see [`serve_empty_chunks`]) and the fetch
+/// spins — so the timeout below, not the `NotFound`, is the assertion.
 #[tokio::test(flavor = "multi_thread")]
 async fn node_origin_empty_chunk_stream_is_rejected_not_spun_on() -> Result<()> {
     let payload = vec![0x5Eu8; 4096];
@@ -4464,16 +4460,15 @@ async fn node_origin_a_silent_first_byte_is_our_deadline_not_the_peers_fault() -
 /// exactly as one that arrives at the open is (#1144).
 ///
 /// A mid-stream receive site that does `bail!("stream failed: {e:?}")` throws the typed
-/// code away. The resulting error matches no sentinel in `classify_pull_failure` and
+/// code away. The resulting error matches no sentinel in the client's `verdict` and
 /// lands in the catch-all, scoring the peer `Unreachable` — so a node that honestly
 /// reports `NotFound` after an eviction race mid-delivery is punished exactly as hard as
-/// a dead one. It is the same failure #1144 fixed at the open stage, one stage further
-/// downstream.
+/// a dead one. #1144 is the same failure at the open stage.
 ///
 /// Driven through the REAL receive loop against a real upstream that opens honestly and
 /// then errors, so the assertion is on what the loop actually raises. Asserting on
-/// `classify_pull_failure`'s ladder alone would pass with the `bail!`s restored — the
-/// classifier is not the thing that was broken.
+/// `verdict`'s ladder alone would pass with a `bail!` at the receive site — the
+/// classifier is not where that fault lies.
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)] // multi-node fixture setup, like its siblings above
 async fn node_origin_mid_stream_refusal_is_metered_not_scored() -> Result<()> {
@@ -4565,14 +4560,13 @@ async fn node_origin_mid_stream_refusal_is_metered_not_scored() -> Result<()> {
 
 /// #1145 — a non-`VoucherRejected` `StreamError` arriving in reply to the CLOSING VOUCHER
 /// lands in the client's `voucher_rejection`, which must keep the typed wire code:
-/// stringifying it lets an honest `NotFound` load shed fall through
-/// every downcast to the `Unreachable` catch-all — scoring a reachable, honestly-answering
-/// peer as a dead node.
+/// stringifying it lets an honest `NotFound` load shed fall through every downcast to the
+/// `Unreachable` catch-all — scoring a reachable, honestly-answering peer as a dead node.
 ///
 /// Driven through the REAL path (the server delivers the whole payload, reads the closing
 /// voucher, then replies `NotFound`), because, as the mid-stream sibling spells out, an
-/// assertion against `classify_pull_failure`'s ladder would pass with the `bail!("{e:?}")`
-/// restored: the classifier is not where the fault lies. `node_pull_refused_total` is
+/// assertion against `verdict`'s ladder would pass with a `bail!("{e:?}")` at the
+/// receive site: the classifier is not where the fault lies. `node_pull_refused_total` is
 /// reachable only if the receive loop kept the wire code as `UpstreamRefused`.
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)] // multi-node fixture setup, like its siblings above
@@ -4637,13 +4631,13 @@ async fn node_origin_an_ack_wait_refusal_is_metered_not_scored() -> Result<()> {
     // may fill; the guarantee here is the peer's score and the metering.
     let _ = got;
 
-    // Metered as a REFUSAL — only possible if the voucher-slot handler kept the wire code
+    // Metered as a REFUSAL — only possible if the client kept the wire code
     // as `UpstreamRefused`.
     anyhow::ensure!(
         counter_value(&b_metrics, "node_pull_refused_total")? >= 1,
         "the ack-wait refusal must be metered as a refusal"
     );
-    // …and NOT as an unreachable peer. This is the assertion the 4th-site bug fails.
+    // …and NOT as an unreachable peer. This is the assertion a stringified code fails.
     assert_counter(&b_metrics, "node_pull_unreachable_total", 0)?;
     assert_counter(&b_metrics, "node_pull_stalled_total", 0)?;
     // The peer answered honestly, so its local score is untouched.
@@ -4765,8 +4759,8 @@ async fn node_origin_a_wedged_provider_is_skipped_for_other_hashes() -> Result<(
 /// default `RUST_LOG=info`.
 ///
 /// Driven through the REAL receive loop, for the reason the sibling test above spells out: an
-/// assertion against `classify_pull_failure`'s ladder alone would pass with the bug restored,
-/// because the classifier was never the thing that was broken. The counter that proves the
+/// assertion against `verdict`'s ladder alone would pass with a stringified code,
+/// because the classifier is not where the fault would lie. The counter that proves the
 /// remedy ran is `node_pull_pool_wedged_total` — reachable only if the code survived the
 /// receive loop AND the client's verdict unwrapped it back out of the refusal.
 #[tokio::test(flavor = "multi_thread")]
@@ -4780,7 +4774,7 @@ async fn node_origin_a_mid_stream_voucher_rejection_still_reaches_the_lane_remed
     let a_id = a_sk.public();
     let a_eth = Arc::new(PrivateKeySigner::random());
     let (ep_a, addr_a) = local_endpoint(a_sk, vec![ALPN_CLIENT.to_vec()]).await?;
-    // `Unfunded` OUTSIDE a voucher round trip: the same code the drained-pool
+    // A `VoucherRejected` OUTSIDE a voucher round trip: the same code the drained-pool
     // test drives through the ack wait, arriving on the other road.
     let task_a = spawn_a_mid_stream_error_server(
         ep_a.clone(),
@@ -8821,15 +8815,14 @@ async fn spawn_paced_lying_node_a(
 #[tokio::test(flavor = "multi_thread")]
 async fn window_pull_through_lying_upstream_is_not_cached() -> Result<()> {
     // #856/#915: a bait-and-switch upstream serves a wire-COMPLETE stream whose
-    // bytes fail bao verification against the requested root. `pull.finish(..)`
-    // is Ok (the promised wire byte count arrived) — the corruption is caught by
-    // the TEE's bao decoder and surfaces at `tee.finish()`. B must NOT promote
-    // the corrupt blob, the leaf's own bao decoder rejects the forward, the
-    // `node_pull_through_upstream_verify_failed` counter fires (and the local-fault counters do
-    // NOT — the arms are mutually exclusive), and A is scored `Corruption` (not
-    // `Delivered`) in B's local reputation. A small (single-interval,
-    // single-leaf: wire == content for ≤16 KiB) blob keeps the buyer↔upstream
-    // voucher exchange to one closing voucher.
+    // bytes fail bao verification against the requested root. The pull leg's
+    // verifying decoder rejects the first chunk group, and the client's verdict is
+    // `Cause::Corruption`. B must NOT promote the corrupt blob, the leaf's read
+    // fails, the `node_pull_through_upstream_verify_failed` counter fires (and the
+    // local-fault counters do NOT — the arms are mutually exclusive), and A is
+    // scored `Corruption` (not `Delivered`) in B's local reputation. A small
+    // (single-interval, single-leaf: wire == content for ≤16 KiB) blob keeps the
+    // buyer↔upstream voucher exchange to one closing voucher.
     let honest = vec![0x77u8; 4096];
     let hash = support::register_payload(&honest);
     let served_wrong = vec![0x88u8; 4096];
@@ -8918,8 +8911,7 @@ async fn window_pull_through_mid_stream_corruption_scores_upstream_not_local() -
     // the end. This is the dominant real-world corruption shape. It must be
     // classified as an UPSTREAM fault, not a local store fault: abandon the pull
     // early (bounded spend), not promote, fire
-    // `node_pull_through_upstream_verify_failed`, and score
-    // A `Corruption`.
+    // `node_pull_through_upstream_verify_failed`, and score A `Corruption`.
     //
     // Construction: the HONEST whole-blob bao wire for a payload 1.5x one voucher
     // accounting interval (so one voucher exchange completes before the
@@ -11223,7 +11215,7 @@ async fn a_second_fetch_inside_the_ttl_skips_discovery_entirely() -> Result<()> 
 
 /// The TTL is not decorative. Past it the entry is gone and the fetch pays for a fresh
 /// lookup + open — which is what bounds how stale a served candidate can be. Uses an
-/// injected 300ms TTL via `build_origin_with_discovery_caches`: the real 15s is anchored on
+/// injected 300ms TTL via `build_origin_with_discovery_caches`: the real 30s is anchored on
 /// `Instant`, so `tokio::time` cannot skip it.
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::expect_used, clippy::too_many_lines)] // test setup; failures should panic loudly
@@ -11292,7 +11284,7 @@ async fn a_fetch_past_the_ttl_opens_again() -> Result<()> {
         recorded: Arc::new(Mutex::new(Vec::new())),
     }) as Arc<dyn PoolOpener>;
     // A 300ms positive-cache TTL: short enough that a real sleep past it is not a
-    // test-suite hazard, unlike the production 15s (anchored on `Instant`, so
+    // test-suite hazard, unlike the production 30s (anchored on `Instant`, so
     // `tokio::time::pause` cannot fast-forward it).
     let (origin, engine, _engine_tmp) = build_origin_with_discovery_caches(
         &ep_b,
@@ -11552,7 +11544,7 @@ async fn a_partial_cached_budget_falls_through_to_the_cold_path_and_meters_once(
     Ok(())
 }
 
-/// A cached entry can go stale INSIDE its own 15s. A pull-time refusal recorded a negative
+/// A cached entry can go stale INSIDE its own 30s. A pull-time refusal recorded a negative
 /// for this (peer, hash) seconds ago, and the hit path must honour it — otherwise the
 /// positive cache resurrects exactly the peers the last fetch just learned not to ask,
 /// which is a positive cache that undoes the negative one.
@@ -11860,7 +11852,7 @@ async fn an_entry_whose_every_provider_is_suppressed_is_a_miss_not_a_hit() -> Re
 /// (peer, hash) for 30s, so for the hash that wedged the lane the negative branch
 /// short-circuits and the wedged branch is dead code to it. The hole needs a hash the
 /// provider was cached for BEFORE its lane wedged on a different one — exactly what a
-/// popular blob inside its 15s TTL looks like when some other pull discovers the dead
+/// popular blob inside its 30s TTL looks like when some other pull discovers the dead
 /// lane.
 ///
 /// Provider A is cached for hash2 (fetch #1, where healthy H outranks it and delivers),
@@ -12154,7 +12146,7 @@ impl OriginDirectory for MutableOriginDirectory {
     }
 }
 
-/// A cached entry can be disowned INSIDE its own 15s: a node that leaves the active
+/// A cached entry can be disowned INSIDE its own 30s: a node that leaves the active
 /// set (its deposit lapses) while its candidate-cache entry is still live. The
 /// cold path denies it via `filter_participating`; the hit path bypasses
 /// `find_providers`, so it must re-apply `participating_set.is_active` itself (#1223). This
@@ -12250,7 +12242,7 @@ async fn a_candidate_cache_hit_drops_a_provider_no_longer_admitted() -> Result<(
     }) as Arc<dyn PoolOpener>;
 
     // Provisioned inline (the shared builders hardcode `ConfigParticipatingSet` /
-    // `StaticOriginDirectory`, which cannot be mutated mid-test). A default 15s
+    // `StaticOriginDirectory`, which cannot be mutated mid-test). A default 30s
     // positive-cache TTL keeps the fetch #1 entry live through the ejection and
     // fetch #2, so only the `is_active` re-check can drop it.
     let (engine, _engine_tmp) = throwaway_engine().await?;
@@ -13165,11 +13157,10 @@ async fn a_pull_larger_than_the_working_deposit_tops_up_once_and_completes() -> 
 ///   recommends — well above the throttled rate so the log gap is legible), that is
 ///   `speed = ln(1,048,836) / ln(1,073,741,825) ≈ 13.86319 / 20.79442 ≈ 0.66668`, so
 ///   `score ≈ 0.4·0.66668 + 0.6 ≈ 0.86667` — comfortably under the bound below.
-/// - BUGGED: the ~3 s transfer is left out, so `elapsed ≈ the
-///   pre-top-up leg` (sub-second, no throttle). Even a lenient 0.1 s bug-elapsed
-///   already yields `bytes_per_sec ≈ 31,465,050`, `speed ≈ 0.83`, `score ≈ 0.932`; a
-///   realistic sub-10ms elapsed pins `speed` near 1 and `score` near `1.0`. Either
-///   way the bugged score clears the bound below by a wide margin.
+/// - BUGGED: the ~3 s transfer is left out, so `elapsed` is sub-second. Even a
+///   lenient 0.1 s bug-elapsed already yields `bytes_per_sec ≈ 31,465,050`,
+///   `speed ≈ 0.83`, `score ≈ 0.932`; a realistic sub-10ms elapsed pins `speed`
+///   near 1 and `score` near `1.0`. Either way the bugged score clears the bound below by a wide margin.
 ///
 /// `> 0.5` — what the other top-up tests assert — passes both, so it cannot catch this.
 #[tokio::test(flavor = "multi_thread")]
@@ -13618,13 +13609,12 @@ async fn a_zero_working_deposit_never_funds_a_pull() -> Result<()> {
 /// resume frontier must never overshoot the bytes that pull actually decoded
 /// (#1600 review).
 ///
-/// The payment watermark belongs to the LANE, and the
-/// ledger is shared with every concurrent pull on the lane (`BuyerLedgers`), so the
-/// other pull's vouchers move the lane's paid watermark past what this pull decoded.
-/// `decdn_client::driver::drive` therefore resumes at `delivered_frontier`, the
-/// contiguous verified bytes this pull's store holds, and never at the lane's
-/// watermark. A resume from the watermark would splice the resumed leg at the wrong
-/// position and leave a hole.
+/// The payment watermark belongs to the LANE, and the ledger is shared with every
+/// concurrent pull on the lane (`BuyerLedgers`), so the other pull's vouchers move the
+/// lane's paid watermark past what this pull decoded. `decdn_client::driver::drive`
+/// therefore resumes at `delivered_frontier`, the contiguous verified bytes this pull's
+/// store holds, and never at the lane's watermark. A resume from the watermark would
+/// splice the resumed leg at the wrong position and leave a hole.
 ///
 /// Concurrency makes the interleaving nondeterministic, so this cannot pin WHICH
 /// pull exhausts first; both orderings must assemble both blobs exactly.
@@ -14228,7 +14218,7 @@ async fn attack_b_attempt(
     // flood attempt can go on to actually serve downstream when admitted.
     // Whether a refusal was specifically the ADR 041 gate (`BelowMargin`, wire-
     // identical to a clean miss) is read back from `serve_economics_refused`,
-    // since the pull's result does not tell the two apart.
+    // since `pull` maps both to `Pulled::Missed`.
     let bought = tokio::time::timeout(Duration::from_secs(20), pull(&origin, hash))
         .await
         .map_err(|_| anyhow::anyhow!("origin fetch never returned"))?

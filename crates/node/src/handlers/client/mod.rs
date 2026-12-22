@@ -2640,10 +2640,9 @@ async fn read_first_message(recv: &mut RecvStream) -> Result<FirstMessage, Strea
 /// stream has not carried it yet, and a rollover voucher when the chain is
 /// spent. A metering voucher never credits a whole chunk, even when its
 /// rollover advances the lane's watermark, so the outstanding chunk stays
-/// outstanding until its reveal lands. Three
-/// messages is the real worst case for a well-behaved payer: two zero-credit
-/// vouchers (re-anchor, roll) and then the reveal. The rest of the budget of 8
-/// is slack.
+/// outstanding until its reveal lands. Three messages is the real worst case for
+/// a well-behaved payer: two zero-credit vouchers (re-anchor, roll) and then the
+/// reveal. The rest of the budget of 8 is slack.
 ///
 /// The bound matters because without it a payer could hold a stream open
 /// indefinitely with a run of zero-credit vouchers, each one refreshing the

@@ -30,8 +30,8 @@
 //!   * both hops price at the same rate, because the ADR 041 buy-margin gate
 //!     (`serve_economics.policy = "margin"`, the default) caps the SERVER's
 //!     upstream buy at its own sell rate — a higher provider rate is refused as
-//!     below-margin, so the CLI test's high node rate does not transfer to the
-//!     node-to-node leg. The blob is made expensive by size, not by an
+//!     below-margin, so raising only the provider's rate cannot force the
+//!     exhaustion. The blob is made expensive by size, not by an
 //!     asymmetric rate.
 //!
 //! Gated behind `anvil-e2e` (off by default). Requires `anvil` + `forge` on

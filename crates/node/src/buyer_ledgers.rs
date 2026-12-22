@@ -33,7 +33,7 @@ use decdn_incentive::LaneKey;
 /// rotated pool's ledger is dropped by [`Self::get_or_seed`] the moment no pull still holds
 /// it (`Arc::strong_count == 1`), so at most one live lane per provider lingers, plus any
 /// whose pulls are still in flight. That is the buyer store's bound, made safe against a
-/// stale key (#1145 review): the earlier provider-only key evicted the live ledger on ANY
+/// stale key (#1145 review): a provider-only key would evict the live ledger on ANY
 /// pool-id mismatch, which is exactly the collision this type exists to prevent.
 #[derive(Debug, Default)]
 pub struct BuyerLedgers {

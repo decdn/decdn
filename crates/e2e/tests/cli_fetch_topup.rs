@@ -486,15 +486,13 @@ async fn run_multi_interval_topup() -> anyhow::Result<()> {
         .await
         .context("mint buyer USDC")?;
 
-    // Pre-open the pool ourselves and wait for the node to observe it, rather
-    // than letting the CLI's own `open_or_reuse_pool` race the node's chain watcher.
-    // A blind retry loop that re-invokes the WHOLE `decdn get` process on ANY
-    // failure — including ones unrelated to the race — would let a second
-    // invocation resume from the bytes the first one kept beside its
-    // destination, which would corrupt the very cost measurement this test
-    // exists to take. Pre-clearing the race keeps this
-    // test to exactly ONE `decdn get` invocation, so the recovery top-up
-    // branch is the only thing that can move the byte offset.
+    // Pre-open the pool ourselves, so the open is mined before `decdn get` runs and
+    // the test needs no retry loop. A loop that re-invokes the WHOLE `decdn get`
+    // process on ANY failure would let a second invocation resume from the bytes
+    // the first one kept beside its destination, which would corrupt the very cost
+    // measurement this test exists to take. The pre-opened pool keeps this test to
+    // exactly ONE `decdn get` invocation, so the recovery top-up branch is the only
+    // thing that can move the byte offset.
     let deployment = Deployment {
         chain_id: chain.chain_id(),
         payment_pool: chain.addrs().payment_pool,

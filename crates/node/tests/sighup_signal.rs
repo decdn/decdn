@@ -2,11 +2,10 @@
 //!
 //! The unit tests in `runtime::reload::tests` stub out signal delivery
 //! and call `RuntimeReloadState::reload` directly. That covers the reload
-//! semantics, but it can't catch a lost signal:
-//! re-creating the `tokio::signal::unix::Signal`
-//! every iteration of the runtime select loop drops signals delivered
-//! while a reload is in flight. These tests raise real signals at the
-//! installed `HupStream` / `ShutdownStreams` and assert the persistent
+//! semantics, but it can't catch a lost signal: re-creating the
+//! `tokio::signal::unix::Signal` every iteration of the runtime select
+//! loop drops signals delivered while a reload is in flight. These tests
+//! raise real signals at the installed `HupStream` / `ShutdownStreams` and assert the persistent
 //! stream observes them — a regression that re-installs per-iteration
 //! would either drop the second signal or hot-spin.
 //!

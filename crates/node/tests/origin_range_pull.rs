@@ -3716,10 +3716,10 @@ async fn concurrent_whole_blob_own_origin_misses_coalesce_to_one_pull() -> anyho
 /// Two distinct hashes keep the two fills independent at the registry layer;
 /// disjoint RANGES of one hash each own their pull too, which
 /// `claim_disjoint_halves_both_own` in the cache crate's fill-registry tests
-/// covers. The proof here: the origin serves EACH hash's
-/// ranged span exactly once (TWO fetches, one per hash — not one shared, not
-/// double), both clients receive their whole blob byte-exact, and the whole race
-/// completes inside a hard timeout (no wedge / no deadlock).
+/// covers. The proof here: the origin serves EACH hash's ranged span exactly once
+/// (TWO fetches, one per hash — not one shared, not double), both clients receive
+/// their whole blob byte-exact, and the whole race completes inside a hard timeout
+/// (no wedge / no deadlock).
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)]
 async fn two_concurrent_disjoint_own_origin_misses_two_fetches_no_wedge() -> anyhow::Result<()> {

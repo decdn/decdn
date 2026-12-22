@@ -340,11 +340,10 @@ fn classify_pool_open_arm(err: &anyhow::Error) -> PoolOpenArm {
 /// of a fault in THIS node is not answered to the client as an absent blob. That matters
 /// for more than a broken buyer key: the loudest node-wide buyer faults in this crate all
 /// land here, each of which would otherwise sign every client a clean `NotFound` — an
-/// unreadable buyer pool store ("can neither open nor reuse a pool until the store
-/// recovers"), a store WRITE
-/// that leaves a deposit untracked, an open task that does not run to completion, a lane
-/// whose already-paid watermark cannot be established, and a wallet that cannot fund a
-/// deposit.
+/// unreadable buyer pool store (the node can neither open nor reuse a pool until the
+/// store recovers), a store WRITE that leaves a deposit untracked, an open task that does
+/// not run to completion, a lane whose already-paid watermark cannot be established, and a
+/// wallet that cannot fund a deposit.
 ///
 /// **Attribution is decided at the raising site, not here.** Every one of those legs is
 /// typed [`LocalPullFault`] where it is raised, and this function only reads the marker.
@@ -392,8 +391,8 @@ fn record_pool_open_failure(
     // Ahead of `OpenReported`, deliberately, and this ordering is load-bearing (#1560). The
     // node-wide buyer faults are reported by the open path AND typed `LocalPullFault` there,
     // so they carry BOTH markers; `OpenReported` alone would end the walk one arm below with
-    // a `debug!` and a clean miss, which is how a node that "must be restarted" kept telling
-    // clients the content does not exist. `local_fault_outranks_open_reported` pins the
+    // a `debug!` and a clean miss, so a node that can pay nobody would tell clients the
+    // content does not exist. `local_fault_outranks_open_reported` pins the
     // ordering so swapping these two arms fails.
     //
     // Metered here rather than at the raising site's counter alone, so the same emergency

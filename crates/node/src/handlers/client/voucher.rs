@@ -652,9 +652,9 @@ impl ClientHandler {
         wire: &decdn_protocol::client::Voucher,
         rate_per_mb: u64,
     ) -> Result<VerifiedVoucher, VerifyStop> {
-        // Self-describing: the voucher's cumulative bytes come from the WIRE (ADR
-        // 003 § EIP-712 Voucher Signature), so verification does not depend on the order
-        // same-lane streams settle in.
+        // Self-describing: the voucher's cumulative bytes come from the WIRE
+        // (`decdn_protocol::client::Voucher::bytes_delivered`), so verification does
+        // not depend on the order same-lane streams settle in.
         let new_bytes = U256::from(wire.bytes_delivered);
 
         // `signed` is the reconstruction of `wire` (the caller builds it via

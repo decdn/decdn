@@ -360,11 +360,10 @@ async fn node_to_node_pull_through_two_hops() -> anyhow::Result<()> {
 // Sad paths (#746)
 //
 // The happy path above proves the multi-hop flow works when every party is
-// honest and reachable. The triage for #746 also called out three failure
-// modes the revenue/correctness path must survive cleanly. Each is a *node-to-
-// node* fault: the downstream node is the `cdn/client/v1` requester
-// (`stream_fetch`) pulling from an upstream that is unreachable, abandoned
-// mid-stream by its own client, or dishonest about the bytes it serves.
+// honest and reachable. The tests below cover two failure modes the
+// revenue/correctness path must survive cleanly: an upstream that hangs up before
+// it answers, and a client that disconnects mid-stream. `client_loopback.rs` covers an upstream
+// that is dishonest about the bytes it serves (`serve_lying_stream`).
 //
 // The raw framed-message primitives these tests hand-roll (`read_client_msg`,
 // `write_client_msg`, `accept_one`) live in `support` so the other client

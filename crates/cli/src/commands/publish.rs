@@ -264,8 +264,8 @@ pub(crate) fn write_namespace_outcome(
         writeln!(w, "operator={op:#x}")?;
     }
     writeln!(w, "publisher_registry={:#x}", o.registry)?;
-    // Its own line: the id is absent whenever it could not be
-    // decoded, and `status` + `tx` still have to print without it.
+    // Its own line: the id is absent whenever it could not be decoded, and
+    // `status` + `tx` still have to print without it.
     if let Some(id) = namespace_id {
         writeln!(w, "namespace_id={id}")?;
     }
@@ -489,9 +489,9 @@ fn propagate(
 /// The receipt facts for a command that submits exactly ONE transaction, in the
 /// shape [`propagate`] needs them: what landed, and the hash that is its handle.
 ///
-/// `decoded` is the command's own decoded value (`namespace_id=9`), already
-/// rendered, or `None` when there was nothing to decode or the decode is what
-/// failed.
+/// `decoded` is the command's own decoded value (`namespace_id=9`,
+/// `unseated_operator=0x…`), already rendered, or `None` when there was nothing
+/// to decode or the decode is what failed.
 fn single_tx_receipt(decoded: Option<String>, tx: Option<B256>) -> String {
     match (decoded, tx) {
         (Some(d), Some(h)) => format!("{d} tx={h:#x}"),

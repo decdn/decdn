@@ -9,7 +9,7 @@
 //! Two scenarios:
 //! 1. A request entirely within an already-cached chunk group, with NO origin
 //!    and NO pull-through configured (nothing else *could* fill it), succeeds
-//!    and is paid — proving the new branch serves straight from cache.
+//!    and is paid — proving the gate serves straight from cache.
 //! 2. A request that spans a cached range AND a missing range does not
 //!    short-circuit: it takes the own-origin two-leg spine, whose pull leg
 //!    fetches only the missing group (asserted via the mock origin actually

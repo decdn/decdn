@@ -1862,7 +1862,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     // Walk the on-disk store (NOT `access_times_snapshot`, which is
     // eviction-recency state rather than the on-disk set) so every held (complete or
     // partial), non-evicted blob gets a `uniform(0, 40 min)` republish entry
-    // per ADR 022 §Bootstrap AC 15. On a transient list-error we degrade: the
+    // per ADR 022 § Bootstrap. On a transient list-error we degrade: the
     // steady-state `subscribe_inserts` path catches only blobs newly fetched
     // or blocks newly completed post-boot — blobs already on disk that get
     // cache-HIT requests are NOT re-scheduled until the next lag sweep or
@@ -1885,7 +1885,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     // Same counters and lines as the lag sweep's degradation: both are this one
     // derivation coming up short, and the boot case is the worse of the two —
     // it lasts the whole process lifetime rather than until the next lag
-    // (ADR 022 §Bootstrap AC 15 degraded).
+    // (ADR 022 § Bootstrap).
     snapshot.report_degradation(&infra.node_metrics, "cold start");
     let cold_start_count = republish_scheduler.seed_cold_start(
         snapshot

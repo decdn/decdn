@@ -205,10 +205,10 @@ const MAX_REDEEM_INTERVAL_SECS: u64 = 6 * 60 * 60;
 /// single source of truth with the config resolver rather than duplicating it.
 pub const DEFAULT_BUYER_WORKING_DEPOSIT_MICRO_USDC: u64 = 10_000_000;
 /// Default refundable floor `M`: 1 USDC (`1_000_000` `µUSDC`). ADR 003 §
-/// Pool solvency and the refundable floor `M` defines `M = k·ρ·B·Δ` (redeem
-/// cadence × rate × credit window × round-trip slack); this is a conservative
-/// static value at the redeem-threshold scale, picked so the node keeps enough headroom to cover
-/// one in-flight credit window even against a buyer that stops topping up.
+/// Pool solvency and the refundable floor `M` defines `M = k·ρ·B·Δ` (safety
+/// factor × price per bandwidth-time × aggregate bandwidth × detection delay);
+/// this is a conservative static value, picked so the node keeps enough headroom
+/// to cover one in-flight credit window even against a buyer that stops topping up.
 /// Precise sizing per ADR 003 is governance/ops policy, not a build-time
 /// constant.
 pub const DEFAULT_POOL_MIN_REMAINING_DEPOSIT_MICRO_USDC: u64 = 1_000_000;
@@ -1542,10 +1542,9 @@ fn resolve_blockchain_into(
     let redeem_threshold_micro_usdc = file
         .and_then(|b| b.redeem_threshold_micro_usdc)
         .unwrap_or(DEFAULT_REDEEM_THRESHOLD_MICRO_USDC);
-    // A `0` threshold would redeem on every accepted voucher, and burn gas on
-    // a redemption that pays nothing for any zero-delta re-hint. Reject it;
-    // operators wanting aggressive redemption set a small positive value
-    // (base units, µUSDC).
+    // A `0` threshold would send one `redeemMany` for every accepted voucher or
+    // reveal, and spend gas on each. Reject it; operators wanting aggressive
+    // redemption set a small positive value (base units, µUSDC).
     bag.check_with(
         redeem_threshold_micro_usdc > 0,
         "blockchain.redeem_threshold_micro_usdc",

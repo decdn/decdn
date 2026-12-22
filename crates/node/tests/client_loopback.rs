@@ -2239,10 +2239,11 @@ async fn idle_fixture_with_cache(
     })
 }
 
-/// A raw `cdn/client/v1` delivery parked at its closing-voucher exchange: every
-/// chunk has been read, and the server is blocked in the proof wait, awaiting
-/// payment — so its `serve_stream` future is genuinely held in the serve loop's
-/// `inflight` set, for as long as the test declines to pay.
+/// A raw `cdn/client/v1` delivery parked before its one voucher: the signed
+/// response has been read, no chunk has been sent, and the server is blocked in
+/// the first-proof wait. So its `serve_stream` future is genuinely held in the
+/// serve loop's `inflight` set, until the test pays or the 2 s first-proof
+/// deadline ends it.
 struct StalledDelivery {
     send: SendStream,
     recv: RecvStream,
@@ -2462,11 +2463,11 @@ fn ensure_graceful_idle_close(err: &ConnectionError) -> anyhow::Result<()> {
 /// ADR 005 §Connection lifetime (#1261): a stalled paid delivery survives the
 /// idle window and then settles at the exact byte count. The sibling test above
 /// already pins the `inflight.is_empty()` gate itself (it kills the same
-/// delete/invert mutations); what is new here is the PARK POINT and the
-/// settlement assertions — the server sits past the whole blob in
-/// the proof wait, with every byte on the wire and payment pending, so this
-/// is the test that fails if the deferral is ever narrowed to the request-read
-/// phase alone (e.g. by moving the reaper inside `serve_stream`).
+/// delete/invert mutations); what this test adds is the PARK POINT and the
+/// settlement assertions — the server has answered and waits for the stream's
+/// first proof, with no chunk sent, so this is the test that fails if the
+/// deferral is ever narrowed to the request-read phase alone (e.g. by moving
+/// the reaper inside `serve_stream`).
 #[tokio::test(flavor = "multi_thread")]
 async fn active_delivery_stream_defers_idle_close() -> anyhow::Result<()> {
     // 64 KiB: far under the fixed voucher accounting interval, so the delivery
@@ -2492,8 +2493,8 @@ async fn active_delivery_stream_defers_idle_close() -> anyhow::Result<()> {
     .await?;
 
     // The reaper is disabled while the stream is in flight: no close, however many
-    // idle windows pass. `idle * 5` is well past the window yet far short of the
-    // 10s no-progress proof wait, so a pass is the gate holding, not the park
+    // idle windows pass. `idle * 5` is well past the window yet short of the
+    // 2 s first-proof wait, so a pass is the gate holding, not the park
     // expiring.
     let premature = tokio::time::timeout(idle * 5, conn.closed()).await;
     anyhow::ensure!(
@@ -2501,9 +2502,9 @@ async fn active_delivery_stream_defers_idle_close() -> anyhow::Result<()> {
         "connection was idle-closed while a paid delivery was in flight: {premature:?}"
     );
 
-    // Delivery completes on resume, and the lane advanced by exactly the bytes
-    // that were already on the wire during the stall — proof the stall did not
-    // corrupt or truncate the delivery it was holding open.
+    // Delivery completes once the test pays, and the lane advanced by exactly
+    // the delivery's wire bytes — proof the stall did not corrupt or truncate
+    // the delivery it was holding open.
     let (_completed_at, _totals) = stalled
         .pay_and_finish(&fx.client_signer, VoucherTotals::default())
         .await?;
@@ -4985,18 +4986,17 @@ async fn client_spent_down_pool_is_refused_pre_serve() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The resume arm of the #1516 gate's span (`byte_offset > 0`, `byte_len == 0`),
-/// which is the shape `decdn get -o` sends when continuing a partial
-/// download. The gate must price only the remaining tail, not the whole blob.
+/// The to-the-end arm of the #1516 gate's span (`byte_offset > 0`,
+/// `byte_len == 0`): the node answers it `ok: true` on a pool that can pay for
+/// the remaining tail but not for the whole blob.
 ///
-/// This is the arm with teeth. A gate that priced a resume as the whole blob
-/// would refuse a pool that can pay for the tail, so an interrupted large fetch
-/// could not finish on the deposit it has left.
+/// The deposit gate runs at the stream's first proof, after the answer, and this
+/// test sends no proof. So it pins the answer, not the price the gate puts on
+/// the span.
 ///
-/// Sized so the two readings diverge: a 1.4 MiB blob resumed at 1 MiB leaves a
+/// The sizes tell the two prices apart: a 1.4 MiB blob resumed at 1 MiB leaves a
 /// ~0.4 MiB tail costing 4, while the whole blob would cost 14 and one window
-/// 10. A deposit of 5 covers only the tail, so pricing anything but the tail
-/// refuses.
+/// 10. A deposit of 5 covers only the tail.
 #[tokio::test(flavor = "multi_thread")]
 async fn client_resumed_range_is_priced_on_the_tail_not_the_whole_blob() -> anyhow::Result<()> {
     const TAIL_OFFSET: u64 = 1_048_576;
@@ -12979,8 +12979,7 @@ async fn an_oversized_request_frame_is_refused_on_its_prefix() -> anyhow::Result
     Ok(())
 }
 
-/// Most payload bytes in one `ChunkData` message a [`serve_lying_stream`]
-/// upstream sends.
+/// Payload bytes per `ChunkData` message when a hostile upstream frames bao wire.
 const LYING_FRAME: usize = 64 * 1024;
 
 /// Bao interleaved WIRE bytes for the whole of `payload` (content plus proof, ADR
