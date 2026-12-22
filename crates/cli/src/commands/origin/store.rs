@@ -24,7 +24,8 @@ use decdn_bao_range::{
 };
 use futures_util::TryStreamExt as _;
 use reqwest::StatusCode;
-use rusty_s3::actions::{DeleteObject, GetObject, ListObjectsV2, PutObject};
+use reqwest::header::{CACHE_CONTROL, HeaderValue};
+use rusty_s3::actions::{DeleteObject, GetObject, HeadObject, ListObjectsV2, PutObject};
 use rusty_s3::{Bucket, Credentials, S3Action as _, UrlStyle};
 use tokio_util::io::{StreamReader, SyncIoBridge};
 use url::Url;
@@ -222,12 +223,41 @@ impl OriginStore {
     ///
     /// `max` is zero, the key leaves the root, or the read fails.
     pub(crate) async fn read_prefix(&self, key: &str, max: u64) -> anyhow::Result<Option<Bytes>> {
+        let read = self.read_prefix_with_cache_control(key, max).await?;
+        Ok(read.map(|(bytes, _)| bytes))
+    }
+
+    /// [`Self::read_prefix`], with the raw `Cache-Control` of the object from
+    /// the same request. A file has none.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read_prefix`].
+    pub(crate) async fn read_prefix_with_cache_control(
+        &self,
+        key: &str,
+        max: u64,
+    ) -> anyhow::Result<Option<(Bytes, Option<HeaderValue>)>> {
         if max == 0 {
             bail!("read_prefix needs a positive length");
         }
         match self {
-            Self::Fs(s) => s.read_prefix(key, max).await,
+            Self::Fs(s) => Ok(s.read_prefix(key, max).await?.map(|bytes| (bytes, None))),
             Self::S3(s) => s.read_prefix(key, max).await,
+        }
+    }
+
+    /// The raw `Cache-Control` of the object at `key`, from one `HEAD`
+    /// request. `None` when the object has none or does not exist, and for a
+    /// file.
+    ///
+    /// # Errors
+    ///
+    /// The request fails.
+    pub(crate) async fn cache_control(&self, key: &str) -> anyhow::Result<Option<HeaderValue>> {
+        match self {
+            Self::Fs(_) => Ok(None),
+            Self::S3(s) => s.cache_control(key).await,
         }
     }
 
@@ -264,9 +294,27 @@ impl OriginStore {
     ///
     /// The key leaves the root or the write fails.
     pub(crate) async fn put(&self, key: &str, bytes: Vec<u8>) -> anyhow::Result<()> {
+        self.put_with_cache_control(key, bytes, None).await
+    }
+
+    /// [`Self::put`], with `cache_control` as the object's `Cache-Control`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::put`], and for a header on a directory root: a file holds
+    /// no headers.
+    pub(crate) async fn put_with_cache_control(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        cache_control: Option<&HeaderValue>,
+    ) -> anyhow::Result<()> {
         match self {
+            Self::Fs(_) if cache_control.is_some() => {
+                bail!("a file in a directory root holds no Cache-Control")
+            }
             Self::Fs(s) => s.put(key, bytes).await,
-            Self::S3(s) => s.put(key, bytes).await,
+            Self::S3(s) => s.put(key, bytes, cache_control).await,
         }
     }
 
@@ -749,14 +797,21 @@ impl S3Store {
         }
     }
 
-    async fn read_prefix(&self, key: &str, max: u64) -> anyhow::Result<Option<Bytes>> {
+    /// The first `max` bytes of `key` and its `Cache-Control`. The `416` that
+    /// answers for an empty object carries no object header.
+    async fn read_prefix(
+        &self,
+        key: &str,
+        max: u64,
+    ) -> anyhow::Result<Option<(Bytes, Option<HeaderValue>)>> {
         let range = format!("bytes=0-{}", max.saturating_sub(1));
         let Some(mut resp) = self.get_range(key, range).await? else {
             return Ok(None);
         };
         if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
-            return Ok(Some(Bytes::new()));
+            return Ok(Some((Bytes::new(), None)));
         }
+        let cache_control = resp.headers().get(CACHE_CONTROL).cloned();
         let cap = usize::try_from(max).unwrap_or(usize::MAX);
         let mut out = BytesMut::new();
         while out.len() < cap {
@@ -767,7 +822,18 @@ impl S3Store {
             out.extend_from_slice(&chunk);
         }
         out.truncate(cap);
-        Ok(Some(out.freeze()))
+        Ok(Some((out.freeze(), cache_control)))
+    }
+
+    async fn cache_control(&self, key: &str) -> anyhow::Result<Option<HeaderValue>> {
+        let full = self.full_key(key);
+        let url = HeadObject::new(&self.bucket, Some(&self.creds), &full).sign(PRESIGN_TTL);
+        let resp = Self::send("head", self.client.head(url)).await?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let resp = checked(resp, "head").await?;
+        Ok(resp.headers().get(CACHE_CONTROL).cloned())
     }
 
     async fn read_from(&self, key: &str, start: u64) -> anyhow::Result<Bytes> {
@@ -801,10 +867,24 @@ impl S3Store {
         Ok(Box::new(SyncIoBridge::new(StreamReader::new(stream))))
     }
 
-    async fn put(&self, key: &str, bytes: Vec<u8>) -> anyhow::Result<()> {
+    async fn put(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        cache_control: Option<&HeaderValue>,
+    ) -> anyhow::Result<()> {
         let full = self.full_key(key);
-        let url = PutObject::new(&self.bucket, Some(&self.creds), &full).sign(PRESIGN_TTL);
-        let resp = Self::send("put", self.client.put(url).body(bytes)).await?;
+        let mut action = PutObject::new(&self.bucket, Some(&self.creds), &full);
+        if let Some(value) = cache_control {
+            let value = value.to_str().context("the Cache-Control is not ASCII")?;
+            action.headers_mut().insert(CACHE_CONTROL.as_str(), value);
+        }
+        let url = action.sign(PRESIGN_TTL);
+        let mut request = self.client.put(url).body(bytes);
+        if let Some(value) = cache_control {
+            request = request.header(CACHE_CONTROL, value);
+        }
+        let resp = Self::send("put", request).await?;
         checked(resp, "put").await?;
         Ok(())
     }

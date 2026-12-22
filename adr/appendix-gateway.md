@@ -538,6 +538,18 @@ A plain object store answers it: an S3, R2 or B2 bucket, or a CDN in front
 of one. Its host turns listing off, so a path that nothing links to stays
 unknown.
 
+The route object can carry a `Cache-Control` header, as object metadata. It
+is the publisher's cache setting for the file at the path. The gateway
+returns it with the file and rechecks the route by it
+([Cache-Control](#cache-control), [Route cache](#route-cache)). The gateway
+holds a value of at most 256 bytes of ASCII. It ignores a longer value or
+one with other bytes, and serves the route as one with no header.
+
+A CDN in front of the routes root obeys the same header, and can hold an old
+route for its full lifetime. A publisher with such a CDN sets a short
+`s-maxage` next to a long `max-age`. The CDN and the gateway then follow the
+`s-maxage`, and browsers follow the `max-age`.
+
 ### Route indexing
 
 `decdn origin routes <routes root>` writes routes. It writes only to the
@@ -548,12 +560,29 @@ origin root.
   index ([ADR 038 § Size proof](038-bao-verified-range-streaming.md#size-proof)),
   and writes nothing there. Each file that the index lists at its current
   version gets the route of its hash. A route is written only when it is
-  missing or names another hash. A route whose file is gone is deleted. A
-  file changed since the index ran keeps its route, with a warning, until
-  `decdn origin index` runs again.
+  missing, names another hash or has another `Cache-Control` than the run
+  sets. A route whose file is gone is deleted. A file changed since the
+  index ran keeps its route, with a warning, until `decdn origin index` runs
+  again.
 - **`PATH=HASH` pairs** write those routes and read nothing. An uploader
   runs it for each new file, so a file has a route a few seconds after its
   upload, at a cost that does not grow with the host.
+
+Two flags set the `Cache-Control` of the routes that a run writes. They need
+a routes root in a bucket, because a file in a directory holds no header.
+
+- **`--cache-control <value>`** sets one value on every route of the run. An
+  empty value removes the header.
+- **`--copy-cache-control`** gives each route the header of its file in the
+  origin root. It works only with `--from`, and the origin root is a bucket.
+  It sends one `HEAD` for each indexed file on every run, because a bucket
+  listing does not include the header.
+
+With neither flag, `--from` keeps the header that a route has, and a pair
+writes its route with none. The `ETag` of an object does not change with its
+header, so a listing does not show a header that differs. A `--from` run
+reads each existing route once to compare its hash. The same answer carries
+the header, so the comparison adds no read.
 
 An indexer can also write routes from its own pipeline: a route is a plain
 32-byte object.
@@ -586,8 +615,12 @@ The gateway holds at most 100,000 routes and 4,096 missing paths in memory,
 by host and path. Each list drops its oldest entry first, so made-up paths
 never push a route out. A restart drops them.
 
-- **Recheck.** On a request, the gateway reads a held route again when it is
-  5 minutes old, before it serves. A new hash replaces the held one.
+- **Recheck.** On a request, the gateway reads a held route again when its
+  recheck time has passed, before it serves. The new hash and header replace
+  the held ones. The recheck time is the `s-maxage` of the route's
+  `Cache-Control`, else its `max-age`. It is never less than 30 seconds or
+  more than 5 minutes, so a long lifetime for browsers does not delay a
+  removal. With no header, or a header with neither value, it is 5 minutes.
 - **Removed.** A 404 replaces the held route, and the path falls through.
 - **Read fault.** A read fault keeps the held route, and the next request
   after 1 minute tries again. With no held route, the path answers 502.
@@ -610,8 +643,11 @@ never push a route out. A restart drops them.
 Thus a change or a removal in the routes root reaches a gateway within
 5 minutes, while the gateway can read the routes root and the host is inside
 its recheck budget. The budget covers about 30,000 busy paths of a host on
-one gateway. In every other case, the gateway stops serving the old route
-within 1 hour. The publisher takes a path down by deleting its route. The
+one gateway at a recheck time of 5 minutes, and about 3,000 at 30 seconds.
+In every other case, the gateway stops serving the old route within 1 hour.
+A CDN in front of the routes root adds the time for which it holds a route.
+The publisher takes a path down by deleting its route. A browser that holds
+the file keeps it for the lifetime that its `Cache-Control` states. The
 network stops serving the hash within the attestation TTL of the
 namespace's origins
 ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)),
@@ -636,6 +672,34 @@ raw blob of unknown size learns its size first, as its `GET` does, and a
 fault ends it with the status that it gives a `GET`. `HEAD` of a bundle or
 an entry under a site's `/_decdn/` redirects to the site of that bundle.
 
+## Cache-Control
+
+An answer with content (200 or 206, for `GET`, `HEAD` and a range) carries
+the `Cache-Control` of its URL form:
+
+| URL form | `Cache-Control` |
+|----------|-----------------|
+| A raw blob: `/<hash>` on the bare host, `/_decdn/<hash>` on every other host | `public, max-age=31536000, immutable` |
+| A path of a [site host](#hosts) on a public gateway, where the host names the bundle's hash | `public, max-age=31536000, immutable` |
+| A path of a [routed host](#routed-hosts) that has a route | The route object's own header, unchanged. None when it has none. |
+| A path that a namespace's [pointer](#namespace-pointer) serves | None |
+| A bundle or an entry at `/<hash>/<path>` or `/_decdn/<hash>/<path>` | None |
+| A path of a site host on a loopback gateway | None |
+
+The hash in the URL fixes the content of the first two forms, so the
+publisher sets nothing. A browser that holds such an answer keeps it after a
+takedown.
+
+The last two forms name a hash, but their answer also depends on who asks. A
+page's own request for `/_decdn/<hash>/<path>` gets the bytes, and a
+navigation gets a redirect to the bundle's own site. A browser that kept the
+bytes would open that page on the origin of the site that loaded it. A
+loopback gateway asks before a page on another site opens a site. A browser
+that kept the page would open it without the question.
+
+An error answer, a redirect and a `404.html` page carry none of these
+values. A [challenge](#challenge) answer carries `no-store`.
+
 ## Cross-origin reads
 
 A public gateway asks for no credentials. It holds no token. Thus every
@@ -645,8 +709,9 @@ entry from a site host, and reads the answer.
 Every answer carries `Access-Control-Allow-Origin: *`.
 `Access-Control-Expose-Headers` names `Content-Length`, `Content-Encoding`,
 `Content-Range`, `Accept-Ranges`, `Content-Type`, `Content-Disposition`,
-`ETag`, `Retry-After` and `Link`. The gateway does not encode a body. A proxy
-in front of it can. `Content-Encoding` then tells a page that
+`ETag`, `Retry-After` and `Link`. A page can read `Cache-Control` with no
+such entry, because the Fetch standard safelists it. The gateway does not
+encode a body. A proxy in front of it can. `Content-Encoding` then tells a page that
 `Content-Length` counts the encoded bytes. A page can also read a refusal. A
 503 answer names the `decdn:` URI to fetch elsewhere, in its body and in
 `Link`.

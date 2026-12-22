@@ -32,10 +32,28 @@ impl Fetch for Arc<Table> {
             .lock()
             .unwrap()
             .get(&url)
-            .copied()
+            .cloned()
             .unwrap_or(Read::Missing);
         Box::pin(async move { read })
     }
+}
+
+/// The route of `hash` with the `Cache-Control` `value`.
+fn route(hash: [u8; 32], value: Option<&str>) -> Route {
+    Route {
+        hash,
+        cache_control: value.map(|v| v.parse().unwrap()),
+    }
+}
+
+/// A read that found `hash`, with no `Cache-Control`.
+fn read(hash: [u8; 32]) -> Read {
+    Read::Route(route(hash, None))
+}
+
+/// A lookup that answers `hash`, with no `Cache-Control`.
+fn found(hash: [u8; 32]) -> Found {
+    Found::Route(route(hash, None))
 }
 
 fn routes() -> (Arc<Table>, Routes) {
@@ -48,24 +66,101 @@ fn path(raw: &str) -> SourcePath {
 }
 
 #[tokio::test]
+async fn the_header_sets_the_recheck_between_its_bounds() {
+    for (value, recheck) in [
+        (None, 300),
+        (Some("no-store"), 300),
+        (Some("max-age=soon"), 300),
+        (Some("max-age=120"), 120),
+        (Some("max-age=86400, s-maxage=60"), 60),
+        (Some("s-maxage=86400, max-age=60"), 300),
+        (Some("max-age=0"), 30),
+        (Some("max-age=31536000, immutable"), 300),
+    ] {
+        let (table, routes) = routes();
+        let p = path("a");
+        let answer = route([1; 32], value);
+        table.set(&format!("{ROOT}/a"), Read::Route(answer.clone()));
+        for (at, reads) in [(0, 1), (recheck - 1, 1), (recheck, 2)] {
+            assert_eq!(
+                routes.lookup(ROOT, HOST, &p, NOW + at).await,
+                Found::Route(answer.clone()),
+                "{value:?} at {at}"
+            );
+            assert_eq!(table.reads(), reads, "{value:?} at {at}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_recheck_replaces_the_held_header() {
+    let (table, routes) = routes();
+    let url = format!("{ROOT}/a");
+    let p = path("a");
+    table.set(&url, Read::Route(route([1; 32], Some("max-age=60"))));
+    routes.lookup(ROOT, HOST, &p, NOW).await;
+    let changed = route([1; 32], Some("no-cache"));
+    table.set(&url, Read::Route(changed.clone()));
+    assert_eq!(
+        routes.lookup(ROOT, HOST, &p, NOW + 60).await,
+        Found::Route(changed)
+    );
+    table.set(&url, read([1; 32]));
+    assert_eq!(
+        routes.lookup(ROOT, HOST, &p, NOW + 360).await,
+        found([1; 32])
+    );
+}
+
+/// The read of a 200 answer with `headers` and a 32-byte body.
+async fn read_of(headers: &[(&str, &[u8])]) -> Read {
+    let mut answer = hyper::Response::builder();
+    for (name, value) in headers {
+        answer = answer.header(*name, *value);
+    }
+    let answer = answer.body(vec![7u8; 32]).unwrap();
+    read_route(reqwest::Response::from(answer)).await
+}
+
+#[tokio::test]
+async fn a_read_holds_a_usable_header_and_drops_any_other() {
+    let long = "x".repeat(257);
+    for (value, held) in [
+        ("public, max-age=60".as_bytes(), Some("public, max-age=60")),
+        (b"max-age=nonsense", Some("max-age=nonsense")),
+        (long.as_bytes(), None),
+        ("max-age=60, caf\u{e9}".as_bytes(), None),
+    ] {
+        assert_eq!(
+            read_of(&[("cache-control", value)]).await,
+            Read::Route(route([7; 32], held)),
+            "the route is served whatever its header"
+        );
+    }
+    assert_eq!(read_of(&[]).await, read([7; 32]));
+    assert_eq!(
+        read_of(&[("cache-control", b"public"), ("cache-control", b"no-cache")]).await,
+        Read::Route(route([7; 32], Some("public, no-cache"))),
+        "two fields are one list"
+    );
+}
+
+#[tokio::test]
 async fn a_route_is_read_once_until_its_recheck() {
     let (table, routes) = routes();
-    table.set(&format!("{ROOT}/media/a.png"), Read::Hash([1; 32]));
+    table.set(&format!("{ROOT}/media/a.png"), read([1; 32]));
     let p = path("media/a.png");
-    assert_eq!(
-        routes.lookup(ROOT, HOST, &p, NOW).await,
-        Found::Hash([1; 32])
-    );
+    assert_eq!(routes.lookup(ROOT, HOST, &p, NOW).await, found([1; 32]));
     assert_eq!(
         routes.lookup(ROOT, HOST, &p, NOW + RECHECK_SECS - 1).await,
-        Found::Hash([1; 32])
+        found([1; 32])
     );
     assert_eq!(table.reads(), 1);
     // A changed route takes effect at the recheck.
-    table.set(&format!("{ROOT}/media/a.png"), Read::Hash([2; 32]));
+    table.set(&format!("{ROOT}/media/a.png"), read([2; 32]));
     assert_eq!(
         routes.lookup(ROOT, HOST, &p, NOW + RECHECK_SECS).await,
-        Found::Hash([2; 32])
+        found([2; 32])
     );
     assert_eq!(table.reads(), 2);
 }
@@ -74,7 +169,7 @@ async fn a_route_is_read_once_until_its_recheck() {
 async fn a_removed_route_answers_missing_at_its_recheck() {
     let (table, routes) = routes();
     let url = format!("{ROOT}/a");
-    table.set(&url, Read::Hash([1; 32]));
+    table.set(&url, read([1; 32]));
     let p = path("a");
     routes.lookup(ROOT, HOST, &p, NOW).await;
     table.set(&url, Read::Missing);
@@ -95,18 +190,15 @@ async fn a_removed_route_answers_missing_at_its_recheck() {
 async fn a_failed_read_keeps_a_held_route_and_retries_later() {
     let (table, routes) = routes();
     let url = format!("{ROOT}/a");
-    table.set(&url, Read::Hash([1; 32]));
+    table.set(&url, read([1; 32]));
     let p = path("a");
     routes.lookup(ROOT, HOST, &p, NOW).await;
     table.set(&url, Read::Fault);
     let later = NOW + RECHECK_SECS;
-    assert_eq!(
-        routes.lookup(ROOT, HOST, &p, later).await,
-        Found::Hash([1; 32])
-    );
+    assert_eq!(routes.lookup(ROOT, HOST, &p, later).await, found([1; 32]));
     assert_eq!(
         routes.lookup(ROOT, HOST, &p, later + RETRY_SECS - 1).await,
-        Found::Hash([1; 32])
+        found([1; 32])
     );
     assert_eq!(table.reads(), 2, "no read until the retry");
     routes.lookup(ROOT, HOST, &p, later + RETRY_SECS).await;
@@ -126,7 +218,7 @@ async fn a_failed_read_with_no_held_route_is_a_fault() {
 #[tokio::test]
 async fn routes_are_held_by_host_and_path_not_by_url() {
     let (table, routes) = routes();
-    table.set(&format!("{ROOT}/a"), Read::Hash([1; 32]));
+    table.set(&format!("{ROOT}/a"), read([1; 32]));
     let p = path("a");
     routes.lookup(ROOT, HOST, &p, NOW).await;
     // The routes root moved: the held route serves until its recheck.
@@ -134,13 +226,13 @@ async fn routes_are_held_by_host_and_path_not_by_url() {
         routes
             .lookup("https://moved.example.net", HOST, &p, NOW + 1)
             .await,
-        Found::Hash([1; 32])
+        found([1; 32])
     );
     assert_eq!(table.reads(), 1);
     // Another host reads its own.
     assert_eq!(
         routes.lookup(ROOT, "other.example.com", &p, NOW).await,
-        Found::Hash([1; 32])
+        found([1; 32])
     );
     assert_eq!(table.reads(), 2);
 }
@@ -184,7 +276,7 @@ fn a_route_path_encodes_each_segment() {
 async fn missing_paths_never_push_a_route_out() {
     let table = Arc::new(Table::default());
     let routes = Routes::with_caps(Arc::new(Arc::clone(&table)), 2, 2);
-    table.set(&format!("{ROOT}/a"), Read::Hash([1; 32]));
+    table.set(&format!("{ROOT}/a"), read([1; 32]));
     routes.lookup(ROOT, HOST, &path("a"), NOW).await;
     for i in 0..10 {
         let found = routes
@@ -195,7 +287,7 @@ async fn missing_paths_never_push_a_route_out() {
     let reads = table.reads();
     assert_eq!(
         routes.lookup(ROOT, HOST, &path("a"), NOW + 1).await,
-        Found::Hash([1; 32])
+        found([1; 32])
     );
     assert_eq!(table.reads(), reads, "the route is still held");
 }
@@ -205,7 +297,7 @@ async fn a_full_route_cache_drops_its_oldest_route() {
     let table = Arc::new(Table::default());
     let routes = Routes::with_caps(Arc::new(Arc::clone(&table)), 2, 2);
     for name in ["a", "b", "c"] {
-        table.set(&format!("{ROOT}/{name}"), Read::Hash([1; 32]));
+        table.set(&format!("{ROOT}/{name}"), read([1; 32]));
         routes.lookup(ROOT, HOST, &path(name), NOW).await;
     }
     let reads = table.reads();
@@ -223,7 +315,7 @@ const MINUTE: u64 = NOW - NOW % 60;
 async fn spend_rechecks(table: &Table, routes: &Routes, host: &str) {
     let url = format!("{ROOT}/spender");
     let p = path("spender");
-    table.set(&url, Read::Hash([9; 32]));
+    table.set(&url, read([9; 32]));
     routes.lookup(ROOT, host, &p, MINUTE - MAX_AGE_SECS).await;
     table.set(&url, Read::Fault);
     let before = table.reads();
@@ -239,7 +331,7 @@ async fn made_up_paths_do_not_delay_a_removal() {
     let (table, routes) = routes();
     let url = format!("{ROOT}/held");
     let held = path("held");
-    table.set(&url, Read::Hash([1; 32]));
+    table.set(&url, read([1; 32]));
     routes
         .lookup(ROOT, HOST, &held, MINUTE - RECHECK_SECS)
         .await;
@@ -274,8 +366,8 @@ async fn rechecks_leave_the_first_reads_whole() {
 async fn a_spent_recheck_budget_serves_a_held_route_up_to_its_maximum_age() {
     let (table, routes) = routes();
     let (young, old) = (path("young"), path("old"));
-    table.set(&format!("{ROOT}/young"), Read::Hash([1; 32]));
-    table.set(&format!("{ROOT}/old"), Read::Hash([2; 32]));
+    table.set(&format!("{ROOT}/young"), read([1; 32]));
+    table.set(&format!("{ROOT}/old"), read([2; 32]));
     routes
         .lookup(ROOT, HOST, &young, MINUTE + 21 - MAX_AGE_SECS)
         .await;
@@ -286,7 +378,7 @@ async fn a_spent_recheck_budget_serves_a_held_route_up_to_its_maximum_age() {
     let reads = table.reads();
     assert_eq!(
         routes.lookup(ROOT, HOST, &young, MINUTE + 20).await,
-        Found::Hash([1; 32])
+        found([1; 32])
     );
     assert_eq!(
         routes.lookup(ROOT, HOST, &old, MINUTE + 20).await,
@@ -295,7 +387,7 @@ async fn a_spent_recheck_budget_serves_a_held_route_up_to_its_maximum_age() {
     assert_eq!(table.reads(), reads, "neither is read");
     assert_eq!(
         routes.lookup(ROOT, HOST, &old, MINUTE + 60).await,
-        Found::Hash([2; 32]),
+        found([2; 32]),
         "a new minute reads it again"
     );
 }
@@ -305,23 +397,23 @@ async fn a_failing_routes_root_serves_a_held_route_up_to_its_maximum_age() {
     let (table, routes) = routes();
     let url = format!("{ROOT}/a");
     let p = path("a");
-    table.set(&url, Read::Hash([1; 32]));
+    table.set(&url, read([1; 32]));
     routes.lookup(ROOT, HOST, &p, NOW).await;
     table.set(&url, Read::Fault);
     // This failed read's retry window runs past the maximum age.
     assert_eq!(
         routes.lookup(ROOT, HOST, &p, NOW + MAX_AGE_SECS - 1).await,
-        Found::Hash([1; 32])
+        found([1; 32])
     );
     assert_eq!(
         routes.lookup(ROOT, HOST, &p, NOW + MAX_AGE_SECS).await,
         Found::Fault
     );
     // The routes root answers again.
-    table.set(&url, Read::Hash([2; 32]));
+    table.set(&url, read([2; 32]));
     assert_eq!(
         routes.lookup(ROOT, HOST, &p, NOW + MAX_AGE_SECS + 1).await,
-        Found::Hash([2; 32])
+        found([2; 32])
     );
 }
 
@@ -331,7 +423,7 @@ async fn one_hosts_rechecks_leave_another_hosts_whole() {
     let other = "other.example.com";
     let url = format!("{ROOT}/held");
     let held = path("held");
-    table.set(&url, Read::Hash([1; 32]));
+    table.set(&url, read([1; 32]));
     routes
         .lookup(ROOT, other, &held, MINUTE - RECHECK_SECS)
         .await;
@@ -369,10 +461,10 @@ async fn a_failed_read_does_not_bring_back_a_route_removed_meanwhile() {
     let manual = Arc::new(Manual::default());
     let routes = Routes::new(Arc::new(Arc::clone(&manual)));
     let p = path("a");
-    let (found, ()) = tokio::join!(routes.lookup(ROOT, HOST, &p, NOW), async {
-        manual.answer(Read::Hash([1; 32]));
+    let (answer, ()) = tokio::join!(routes.lookup(ROOT, HOST, &p, NOW), async {
+        manual.answer(read([1; 32]));
     });
-    assert_eq!(found, Found::Hash([1; 32]));
+    assert_eq!(answer, found([1; 32]));
     // Two rechecks overlap: one finds the route gone, then the other fails.
     let due = NOW + RECHECK_SECS;
     let (removed, failed, ()) = tokio::join!(

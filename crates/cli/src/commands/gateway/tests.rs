@@ -253,15 +253,23 @@ impl RouteTable {
         Arc::new(Self(
             entries
                 .iter()
-                .map(|&(url, read)| (url.to_owned(), read))
+                .map(|(url, read)| ((*url).to_owned(), read.clone()))
                 .collect(),
         ))
     }
 }
 
+/// A route object that names `hash`, with the `Cache-Control` `value`.
+fn route_to(hash: [u8; 32], value: Option<&str>) -> routes::Read {
+    routes::Read::Route(routes::Route {
+        hash,
+        cache_control: value.map(|v| v.parse().unwrap()),
+    })
+}
+
 impl routes::Fetch for RouteTable {
     fn get(&self, url: String) -> routes::ReadFuture {
-        let read = self.0.get(&url).copied().unwrap_or(routes::Read::Missing);
+        let read = self.0.get(&url).cloned().unwrap_or(routes::Read::Missing);
         Box::pin(async move { read })
     }
 }
@@ -4823,7 +4831,7 @@ async fn a_routed_custom_host_serves_a_path_by_its_route() {
     let table = RouteTable::of(&[
         (
             "https://routes.example.net/www/media/note%201.txt",
-            routes::Read::Hash(OTHER),
+            route_to(OTHER, None),
         ),
         (
             "https://routes.example.net/www/broken.txt",
@@ -4881,6 +4889,156 @@ async fn a_routed_custom_host_serves_a_path_by_its_route() {
     assert_eq!(broken.status, StatusCode::BAD_GATEWAY, "{}", broken.body);
 }
 
+/// The `Cache-Control` of an answer.
+fn cache_control_of(answer: &Answer) -> Option<&str> {
+    answer.header(header::CACHE_CONTROL)
+}
+
+/// The header of a hash that fixes the answer.
+const FOR_GOOD: Option<&str> = Some("public, max-age=31536000, immutable");
+
+/// A routed path returns its route's `Cache-Control` unchanged for `GET`,
+/// `HEAD` and a range, and none when the route has none. An error answer and
+/// a path that the pointer serves carry none.
+#[tokio::test]
+async fn a_routed_path_returns_its_routes_cache_control() {
+    const VALUE: &str = "public,  max-age=86400, s-maxage=60, x=\"y\"";
+    let host = "www.example.com";
+    let names = Names::records(&[(
+        host,
+        "ns=7 routes=https://routes.example.net/www".to_owned(),
+    )]);
+    let url = |path: &str| format!("https://routes.example.net/www/{path}");
+    let (set, plain, gone, broken) = (
+        url("set.txt"),
+        url("plain.txt"),
+        url("gone.txt"),
+        url("broken.txt"),
+    );
+    let table = RouteTable::of(&[
+        (&set, route_to(OTHER, Some(VALUE))),
+        (&plain, route_to(OTHER, None)),
+        (&gone, route_to([0x77; 32], Some(VALUE))),
+        (&broken, routes::Read::Fault),
+    ]);
+    let sizes = HashMap::from([(OTHER, 11)]);
+    let (gateway, _logs, _) =
+        public_gateway_tuned(sizes, HashMap::new(), flags(&[]), |public| Public {
+            custom_hosts: custom_host::CustomHosts::new(names),
+            routes: routes::Routes::new(table),
+            ..public
+        })
+        .await;
+    hold(
+        &gateway,
+        unsigned_pointer(7, BLOB, 1),
+        Address::repeat_byte(7),
+    );
+    hold_capability(&gateway, 0);
+
+    let get = request(&gateway, host, "/set.txt", &[]).await;
+    assert_eq!(
+        (get.status, get.body.as_str()),
+        (StatusCode::OK, "other bytes")
+    );
+    assert_eq!(cache_control_of(&get), Some(VALUE));
+    let head = send(&gateway, Method::HEAD, host, "/set.txt", &[]).await;
+    assert_eq!(head.status, StatusCode::OK);
+    assert_eq!(cache_control_of(&head), Some(VALUE));
+    let ranged = request(&gateway, host, "/set.txt", &[("range", "bytes=1-3")]).await;
+    assert_eq!(
+        ranged.status,
+        StatusCode::PARTIAL_CONTENT,
+        "{}",
+        ranged.body
+    );
+    assert_eq!(cache_control_of(&ranged), Some(VALUE));
+
+    for (path, range, status) in [
+        ("/plain.txt", "", StatusCode::OK),
+        ("/a.txt", "", StatusCode::OK),
+        ("/set.txt", "bytes=99-", StatusCode::RANGE_NOT_SATISFIABLE),
+        ("/broken.txt", "", StatusCode::BAD_GATEWAY),
+        ("/none.txt", "", StatusCode::NOT_FOUND),
+    ] {
+        let answer = request(&gateway, host, path, &[("range", range)]).await;
+        assert_eq!(answer.status, status, "{path}: {}", answer.body);
+        assert_eq!(cache_control_of(&answer), None, "{path}");
+    }
+    let gone = request(&gateway, host, "/gone.txt", &[]).await;
+    assert!(!gone.status.is_success(), "{}", gone.status);
+    assert_eq!(cache_control_of(&gone), None);
+}
+
+/// A raw blob on every host, and a path on a public site host, are fixed by
+/// their hash. A pointer path is not, nor is a bundle entry under a hash
+/// path, whose answer depends on who asks. No error answer is.
+#[tokio::test]
+async fn an_answer_that_a_hash_fixes_is_immutable() {
+    let sizes = HashMap::from([(OTHER, 11)]);
+    let (gateway, _logs, site_host) = public_gateway_sized(sizes).await;
+    hold(
+        &gateway,
+        unsigned_pointer(7, BLOB, 1),
+        Address::repeat_byte(7),
+    );
+    let (blob, bundle) = (alloy::hex::encode(OTHER), alloy::hex::encode(BLOB));
+    let raw = format!("/{blob}");
+    let inner = format!("/_decdn/{blob}");
+    let hinted = format!("/{blob}?ns=7");
+    for (host, path) in [
+        ("decdn.test", raw.as_str()),
+        ("decdn.test", &hinted),
+        (&site_host, &inner),
+        ("7.decdn.test", &inner),
+        (&site_host, "/a.txt"),
+        (&site_host, "/"),
+        (&site_host, "/empty.txt"),
+    ] {
+        let get = request(&gateway, host, path, &[]).await;
+        assert_eq!(get.status, StatusCode::OK, "{host}{path}: {}", get.body);
+        assert_eq!(cache_control_of(&get), FOR_GOOD, "{host}{path}");
+        let head = send(&gateway, Method::HEAD, host, path, &[]).await;
+        assert_eq!(head.status, StatusCode::OK, "HEAD {host}{path}");
+        assert_eq!(cache_control_of(&head), FOR_GOOD, "HEAD {host}{path}");
+    }
+    let ranged = request(&gateway, "decdn.test", &raw, &[("range", "bytes=1-3")]).await;
+    assert_eq!(ranged.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(cache_control_of(&ranged), FOR_GOOD);
+
+    let absent = format!("/{}", alloy::hex::encode([0x77; 32]));
+    let entry = format!("/_decdn/{bundle}/a.txt");
+    for (host, path, headers) in [
+        ("7.decdn.test", "/a.txt", &[][..]),
+        ("7.decdn.test", "/", &[]),
+        (&site_host, "/none.txt", &[]),
+        (&site_host, "/a.txt", &[("range", "bytes=99-")]),
+        (&site_host, &entry, SAME_ORIGIN),
+        (&site_host, &entry, CLICK),
+        ("decdn.test", &absent, &[]),
+        ("decdn.test", "/nonsense", &[]),
+        ("decdn.test", "/", &[]),
+    ] {
+        let answer = request(&gateway, host, path, headers).await;
+        assert_eq!(cache_control_of(&answer), None, "{host}{path}");
+    }
+}
+
+/// A loopback site host asks before a page on another site opens it, so its
+/// answers depend on who asks: a browser that kept a page would open it
+/// without the question. A raw blob there runs nothing, and is kept.
+#[tokio::test]
+async fn a_loopback_site_page_is_not_immutable() {
+    let (gateway, host) = site_gateway().await;
+    let page = request(&gateway, &host, "/", TYPED).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert_eq!(cache_control_of(&page), None);
+    let inner = format!("/_decdn/{}", alloy::hex::encode(OTHER));
+    let blob = request(&gateway, &host, &inner, SAME_ORIGIN).await;
+    assert_eq!(blob.status, StatusCode::OK, "{}", blob.body);
+    assert_eq!(cache_control_of(&blob), FOR_GOOD);
+}
+
 /// A route pays only with a capability scoped to its host or unscoped: one
 /// scoped to another host does not pay for it.
 #[tokio::test]
@@ -4891,7 +5049,7 @@ async fn a_route_is_not_paid_by_another_hosts_scope() {
     )]);
     let table = RouteTable::of(&[(
         "https://routes.example.net/www/x.txt",
-        routes::Read::Hash(OTHER),
+        route_to(OTHER, None),
     )]);
     let (gateway, _logs, _) =
         public_gateway_tuned(HashMap::new(), HashMap::new(), flags(&[]), |public| {

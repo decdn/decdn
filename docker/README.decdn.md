@@ -132,7 +132,9 @@ _decdn.www.example.com  TXT    "ns=7"
 a capability scoped to `www.example.com`. The gateway caches each answer for up to 5
 minutes. To keep a growing bucket's own paths, the record can also name a routes root,
 `"ns=7 routes=https://routes.example.net/www"`, that `decdn origin routes` keeps in step
-with the indexed bucket; a path's route then answers before the pointer's bundle. For the certificate, let the proxy ask
+with the indexed bucket; a path's route then answers before the pointer's bundle. Its
+`--cache-control` and `--copy-cache-control` flags set the `Cache-Control` that the gateway
+returns with each file. For the certificate, let the proxy ask
 `GET /_host?domain=<name>` on the bare host before it requests one on demand (Caddy's
 `on_demand_tls { ask … }`): it answers 200 only for a domain that names a namespace. See
 [`adr/appendix-gateway.md`](https://github.com/decdn/decdn/blob/main/adr/appendix-gateway.md#custom-hosts).

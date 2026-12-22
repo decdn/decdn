@@ -18,6 +18,12 @@
 //! With `PATH=HASH` pairs, the command writes those routes and reads nothing,
 //! so an upload can add its routes at a cost that does not grow with the
 //! host.
+//!
+//! A route object in a bucket can carry a `Cache-Control`, which gateways
+//! return with the file ([`CacheControl`] says where a sync takes it from).
+//! An object's `ETag` does not cover its headers, so only a read of the
+//! object shows the one it has. The read that compares the hash returns the
+//! header too, so comparing both costs no further read.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,9 +31,11 @@ use anyhow::{Context as _, bail};
 use decdn_bao_range::SourcePath;
 use decdn_common::cli::OriginRoutesArgs;
 use futures_util::StreamExt as _;
+use reqwest::header::HeaderValue;
 
 use super::index::{scan_headers, uri};
 use super::store::{OriginStore, S3Opts};
+use crate::commands::cache_control;
 
 /// The length of a route object: one BLAKE3 hash.
 const ROUTE_BYTES: u64 = 32;
@@ -48,28 +56,87 @@ pub(crate) struct RoutesReport {
     pub warnings: Vec<String>,
 }
 
+/// Where a sync takes the `Cache-Control` of the routes it writes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CacheControl {
+    /// Each route keeps the header it has, and a new route gets none.
+    Keep,
+    /// Every route gets this header, or none.
+    Set(Option<HeaderValue>),
+    /// Each route gets the header of its file in the origin root, read with
+    /// one `HEAD` per file.
+    Copy,
+}
+
+impl CacheControl {
+    /// What the flags of `args` ask for.
+    ///
+    /// # Errors
+    ///
+    /// The value of `--cache-control` is one no gateway holds.
+    fn from_args(args: &OriginRoutesArgs) -> anyhow::Result<Self> {
+        if args.copy_cache_control {
+            return Ok(Self::Copy);
+        }
+        let Some(raw) = &args.cache_control else {
+            return Ok(Self::Keep);
+        };
+        let value = cache_control::accept(raw.as_bytes());
+        if value.is_none() && !raw.trim().is_empty() {
+            bail!(
+                "--cache-control takes at most {} bytes of visible ASCII",
+                cache_control::MAX_BYTES
+            );
+        }
+        Ok(Self::Set(value))
+    }
+}
+
+/// One route to write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Route {
+    hash: [u8; 32],
+    cache_control: Option<HeaderValue>,
+}
+
 /// `decdn origin routes`.
 ///
 /// # Errors
 ///
-/// A root cannot be opened or listed, a pair does not parse, or a route
-/// cannot be read, written or deleted.
+/// A root cannot be opened or listed, a pair or the `Cache-Control` does not
+/// parse, a directory root would have to hold a header, or a route cannot be
+/// read, written or deleted.
 pub(crate) async fn origin_routes(args: &OriginRoutesArgs) -> anyhow::Result<()> {
     let opts = S3Opts::from_env(args.s3_path_style)?;
+    let cache_control = CacheControl::from_args(args)?;
+    let holds_headers = |store: &OriginStore, root: &str| {
+        if cache_control != CacheControl::Keep && matches!(store, OriginStore::Fs(_)) {
+            bail!("{root} is a directory, whose files hold no Cache-Control: use an S3 bucket");
+        }
+        Ok(())
+    };
     let routes = OriginStore::open(&args.routes, &opts).await?;
+    holds_headers(&routes, &args.routes)?;
     let report = if let Some(from) = &args.from {
         if from.trim_end_matches('/') == args.routes.trim_end_matches('/') {
             bail!("the routes root must be apart from the origin root {from}");
         }
         let origin = OriginStore::open(from, &opts).await?;
-        run_sync(&origin, &routes, args.dry_run).await?
+        if cache_control == CacheControl::Copy {
+            holds_headers(&origin, from)?;
+        }
+        run_sync(&origin, &routes, &cache_control, args.dry_run).await?
     } else {
         let pairs = args
             .pairs
             .iter()
             .map(|pair| parse_pair(pair))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        run_pairs(&routes, pairs, args.dry_run).await?
+        let header = match &cache_control {
+            CacheControl::Set(value) => value.as_ref(),
+            CacheControl::Keep | CacheControl::Copy => None,
+        };
+        run_pairs(&routes, pairs, header, args.dry_run).await?
     };
     if args.json {
         println!("{}", render_json(&args.routes, &report));
@@ -99,7 +166,7 @@ pub(crate) fn parse_pair(pair: &str) -> anyhow::Result<(SourcePath, [u8; 32])> {
     Ok((path, *hash.as_bytes()))
 }
 
-/// Write each of `pairs` to `routes`, reading nothing.
+/// Write each of `pairs` to `routes` with `cache_control`, reading nothing.
 ///
 /// # Errors
 ///
@@ -107,19 +174,42 @@ pub(crate) fn parse_pair(pair: &str) -> anyhow::Result<(SourcePath, [u8; 32])> {
 pub(crate) async fn run_pairs(
     routes: &OriginStore,
     pairs: Vec<(SourcePath, [u8; 32])>,
+    cache_control: Option<&HeaderValue>,
     dry_run: bool,
 ) -> anyhow::Result<RoutesReport> {
-    let written: BTreeMap<SourcePath, [u8; 32]> = pairs.into_iter().collect();
+    let written: BTreeMap<SourcePath, Route> = pairs
+        .into_iter()
+        .map(|(path, hash)| {
+            let cache_control = cache_control.cloned();
+            (
+                path,
+                Route {
+                    hash,
+                    cache_control,
+                },
+            )
+        })
+        .collect();
     if !dry_run {
         write_all(routes, &written).await?;
     }
     Ok(RoutesReport {
-        written: written.into_iter().collect(),
+        written: hashes(written),
         ..RoutesReport::default()
     })
 }
 
-/// Bring `routes` in step with the index of `origin`, which it only reads.
+/// The path and hash of each of `routes`, for the report.
+fn hashes(routes: BTreeMap<SourcePath, Route>) -> Vec<(SourcePath, [u8; 32])> {
+    routes
+        .into_iter()
+        .map(|(path, route)| (path, route.hash))
+        .collect()
+}
+
+/// Bring `routes` in step with the index of `origin`, which it only reads. A
+/// route is written when it is missing, names another hash, or has another
+/// `Cache-Control` than `cache_control` gives it.
 ///
 /// # Errors
 ///
@@ -128,6 +218,7 @@ pub(crate) async fn run_pairs(
 pub(crate) async fn run_sync(
     origin: &OriginStore,
     routes: &OriginStore,
+    cache_control: &CacheControl,
     dry_run: bool,
 ) -> anyhow::Result<RoutesReport> {
     let (listing, indexed, held) = tokio::try_join!(
@@ -148,9 +239,13 @@ pub(crate) async fn run_sync(
     for (name, reason) in listing.skipped.iter().chain(&held.skipped) {
         report.warnings.push(format!("skipped {name}: {reason}"));
     }
-    // The hash of each file at its current version, and the paths whose file
+    let set = match cache_control {
+        CacheControl::Set(value) => value.clone(),
+        CacheControl::Keep | CacheControl::Copy => None,
+    };
+    // The route of each file at its current version, and the paths whose file
     // changed since the index ran: their routes stay as they are.
-    let mut wanted: BTreeMap<SourcePath, [u8; 32]> = BTreeMap::new();
+    let mut wanted: BTreeMap<SourcePath, Route> = BTreeMap::new();
     let mut kept: BTreeSet<SourcePath> = BTreeSet::new();
     for object in listing.objects {
         let current = indexed.get(&object.path).and_then(|listed| {
@@ -159,7 +254,11 @@ pub(crate) async fn run_sync(
                 .find(|(_, fingerprint)| *fingerprint == object.fingerprint)
         });
         if let Some((hash, _)) = current {
-            wanted.insert(object.path, *hash);
+            let route = Route {
+                hash: *hash,
+                cache_control: set.clone(),
+            };
+            wanted.insert(object.path, route);
         } else {
             report.warnings.push(format!(
                 "{} is not indexed at its current version: run `decdn origin index` \
@@ -168,6 +267,9 @@ pub(crate) async fn run_sync(
             ));
             kept.insert(object.path);
         }
+    }
+    if *cache_control == CacheControl::Copy {
+        copy_headers(origin, &mut wanted, &mut report.warnings).await?;
     }
     let mut deleted = Vec::new();
     let mut to_read = Vec::new();
@@ -182,57 +284,104 @@ pub(crate) async fn run_sync(
     }
     let mut reads = futures_util::stream::iter(to_read)
         .map(|route| async move {
-            let body = if route.fingerprint.size == ROUTE_BYTES {
-                routes
-                    .read_prefix(route.path.as_str(), ROUTE_BYTES + 1)
-                    .await
-                    .with_context(|| format!("read the route of {}", route.path.as_str()))?
-            } else {
-                None
-            };
-            anyhow::Ok((route.path, body))
+            let read = routes
+                .read_prefix_with_cache_control(route.path.as_str(), ROUTE_BYTES + 1)
+                .await
+                .with_context(|| format!("read the route of {}", route.path.as_str()))?;
+            anyhow::Ok((route.path, read))
         })
         .buffer_unordered(IN_FLIGHT);
     while let Some(read) = reads.next().await {
-        let (path, body) = read?;
-        let same = body
-            .as_deref()
-            .zip(wanted.get(&path))
-            .is_some_and(|(body, hash)| body == hash.as_slice());
-        if same {
+        let (path, read) = read?;
+        let (Some((body, header)), Some(route)) = (read, wanted.get_mut(&path)) else {
+            continue;
+        };
+        let same_header = if *cache_control == CacheControl::Keep {
+            route.cache_control = header.and_then(|raw| cache_control::accept(raw.as_bytes()));
+            true
+        } else {
+            header == route.cache_control
+        };
+        if body == route.hash.as_slice() && same_header {
             wanted.remove(&path);
             report.unchanged += 1;
         }
     }
     if !dry_run {
         write_all(routes, &wanted).await?;
-        let mut removals = futures_util::stream::iter(&deleted)
-            .map(|path| async move {
-                routes
-                    .delete(path.as_str())
-                    .await
-                    .with_context(|| format!("delete the route of {}", path.as_str()))
-            })
-            .buffer_unordered(IN_FLIGHT);
-        while let Some(done) = removals.next().await {
-            done?;
-        }
+        delete_all(routes, &deleted).await?;
     }
-    report.written = wanted.into_iter().collect();
+    report.written = hashes(wanted);
     deleted.sort();
     report.deleted = deleted;
     Ok(report)
 }
 
+/// Give each of `wanted` the `Cache-Control` of its file in `origin`, with
+/// one `HEAD` per file. A header that no gateway holds
+/// ([`cache_control::accept`]) is left out, with a warning.
+async fn copy_headers(
+    origin: &OriginStore,
+    wanted: &mut BTreeMap<SourcePath, Route>,
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<()> {
+    // `buffered` keeps the order of the map, and so of the warnings.
+    let mut reads = futures_util::stream::iter(wanted)
+        .map(|(path, route)| async move {
+            let raw = origin
+                .cache_control(path.as_str())
+                .await
+                .with_context(|| format!("read the headers of {}", path.as_str()))?;
+            anyhow::Ok((path, route, raw))
+        })
+        .buffered(IN_FLIGHT);
+    while let Some(read) = reads.next().await {
+        let (path, route, raw) = read?;
+        let Some(raw) = raw.filter(|raw| !raw.as_bytes().trim_ascii().is_empty()) else {
+            continue;
+        };
+        route.cache_control = cache_control::accept(raw.as_bytes());
+        if route.cache_control.is_none() {
+            warnings.push(format!(
+                "the Cache-Control of {} is not copied: a route takes at most {} bytes of \
+                 visible ASCII",
+                path.as_str(),
+                cache_control::MAX_BYTES
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Delete the route of each of `paths`.
+async fn delete_all(routes: &OriginStore, paths: &[SourcePath]) -> anyhow::Result<()> {
+    let mut removals = futures_util::stream::iter(paths)
+        .map(|path| async move {
+            routes
+                .delete(path.as_str())
+                .await
+                .with_context(|| format!("delete the route of {}", path.as_str()))
+        })
+        .buffer_unordered(IN_FLIGHT);
+    while let Some(done) = removals.next().await {
+        done?;
+    }
+    Ok(())
+}
+
 /// Write the route of each path in `routes_to_write`.
 async fn write_all(
     routes: &OriginStore,
-    routes_to_write: &BTreeMap<SourcePath, [u8; 32]>,
+    routes_to_write: &BTreeMap<SourcePath, Route>,
 ) -> anyhow::Result<()> {
     let mut writes = futures_util::stream::iter(routes_to_write)
-        .map(|(path, hash)| async move {
+        .map(|(path, route)| async move {
             routes
-                .put(path.as_str(), hash.to_vec())
+                .put_with_cache_control(
+                    path.as_str(),
+                    route.hash.to_vec(),
+                    route.cache_control.as_ref(),
+                )
                 .await
                 .with_context(|| format!("write the route of {}", path.as_str()))
         })

@@ -1547,7 +1547,7 @@ impl Gateway {
             );
         }
         match route {
-            Some(Route::Site(site)) => return self.site(req, site, None, visitor).await,
+            Some(Route::Site(site)) => return self.site_host(req, site, visitor).await,
             Some(Route::Namespace(ns)) => {
                 return self
                     .namespace(req, ns, routes_root.as_deref(), visitor)
@@ -1639,6 +1639,26 @@ impl Gateway {
             && path == "/_status"
     }
 
+    /// A request on the host that names `site` by its hash. The hash fixes
+    /// each path of the site, so a public gateway marks the content
+    /// [`IMMUTABLE`]; [`fixed_by_hash`] decides for a `/_decdn/` path. A
+    /// loopback site first asks a visitor from another site ([`consent`]),
+    /// and a page that the browser kept would open without the question.
+    async fn site_host<B>(
+        self: Arc<Self>,
+        req: Request<B>,
+        site: Site,
+        visitor: challenge::Visitor,
+    ) -> Response<Body> {
+        let fixed = self.public() && !req.uri().path().starts_with("/_decdn/");
+        let answer = self.site(req, site, None, visitor).await;
+        if fixed {
+            with_cache_control(answer, IMMUTABLE)
+        } else {
+            answer
+        }
+    }
+
     /// A request on a site origin: the site's own entries, and `/_decdn/` for
     /// any `decdn:` content, the site's own bundle included. `scope` is the
     /// host, when a namespace's pointer named the site: a capability scoped
@@ -1699,15 +1719,18 @@ impl Gateway {
             let scope = scope.filter(|_| uri.hash == site.hash);
             let get = Ask::Get { range, query };
             if !site::is_navigation(headers) {
-                return self
+                let answer = self
                     .paid(scope, &uri, Present::Site, get, visitor, None)
                     .await;
+                return fixed_by_hash(&uri.target, answer);
             }
             // Another bundle's pages run on their own origin; a blob has none.
             return match uri.target {
                 UriTarget::Blob => {
-                    self.paid(scope, &uri, Present::Download, get, visitor, None)
-                        .await
+                    let answer = self
+                        .paid(scope, &uri, Present::Download, get, visitor, None)
+                        .await;
+                    fixed_by_hash(&uri.target, answer)
                 }
                 _ => self.to_site(&uri, named),
             };
@@ -1779,7 +1802,9 @@ impl Gateway {
     /// scoped to `scope` first. `None` when the request is not for a route,
     /// or its path has no route, so the namespace's pointer answers it. A
     /// routes root that cannot be read answers 502, and a spent read budget
-    /// 429, when no route under its maximum age is held.
+    /// 429, when no route under its maximum age is held. The file carries the
+    /// route's `Cache-Control`, and an error answer does not
+    /// ([`with_cache_control`]).
     async fn routed<B>(
         self: &Arc<Self>,
         req: &Request<B>,
@@ -1803,12 +1828,12 @@ impl Gateway {
         }
         let path = routes::route_path(raw)?;
         let host = scope?;
-        let hash = match public
+        let route = match public
             .routes
             .lookup(routes_root, host, &path, now_secs())
             .await
         {
-            routes::Found::Hash(hash) => hash,
+            routes::Found::Route(route) => route,
             routes::Found::Missing => return None,
             routes::Found::Fault => {
                 return Some(text(
@@ -1818,18 +1843,15 @@ impl Gateway {
             }
             routes::Found::Busy(retry) => return Some(route_reads_spent(retry)),
         };
-        let uri = DecdnUri::new(hash, UriTarget::Blob, Some(namespace));
-        Some(
-            self.paid(
-                Some(host),
-                &uri,
-                Present::Site,
-                ask,
-                visitor,
-                Some(path.as_str()),
-            )
-            .await,
-        )
+        let uri = DecdnUri::new(route.hash, UriTarget::Blob, Some(namespace));
+        let name = Some(path.as_str());
+        let answer = self
+            .paid(Some(host), &uri, Present::Site, ask, visitor, name)
+            .await;
+        Some(match route.cache_control {
+            Some(value) => with_cache_control(answer, value),
+            None => answer,
+        })
     }
 
     /// `PUT /_pointer`: store a namespace pointer signed by the namespace's
@@ -2364,8 +2386,10 @@ impl Gateway {
             range: range_header(headers),
             query: None,
         };
-        self.paid(None, &uri, Present::Bare, get, visitor, None)
-            .await
+        let answer = self
+            .paid(None, &uri, Present::Bare, get, visitor, None)
+            .await;
+        fixed_by_hash(&uri.target, answer)
     }
 
     /// Serve `uri` as `present` says, paid by [`Self::paying`]. On a public
@@ -3185,16 +3209,19 @@ impl Gateway {
             .filter(|(_, bundle)| *bundle == uri.hash)
             .map(|(host, _)| host);
         match uri.target {
-            UriTarget::Blob => match self.blob_size(uri.hash).await {
-                Some(size) => {
-                    let name = alloy::hex::encode(uri.hash);
-                    head_response(&blob_type(present, &name), Some(size), uri.hash, present)
-                }
-                None => {
-                    self.paid(scope, &uri, present, Ask::Head, visitor, None)
-                        .await
-                }
-            },
+            UriTarget::Blob => {
+                let answer = match self.blob_size(uri.hash).await {
+                    Some(size) => {
+                        let name = alloy::hex::encode(uri.hash);
+                        head_response(&blob_type(present, &name), Some(size), uri.hash, present)
+                    }
+                    None => {
+                        self.paid(scope, &uri, present, Ask::Head, visitor, None)
+                            .await
+                    }
+                };
+                fixed_by_hash(&uri.target, answer)
+            }
             UriTarget::Bundle | UriTarget::BundleEntry(_) => self.to_site(&uri, named),
             _ => text(StatusCode::BAD_REQUEST, "unsupported URI target\n"),
         }
@@ -4450,6 +4477,38 @@ fn redirect(location: &str) -> Response<Body> {
         response.headers_mut().insert(header::LOCATION, location);
     }
     response
+}
+
+/// The `Cache-Control` of an answer that a hash in its URL fixes.
+const IMMUTABLE: header::HeaderValue =
+    header::HeaderValue::from_static("public, max-age=31536000, immutable");
+
+/// `response` with the `Cache-Control` `value` when it delivers content (200
+/// or 206); any other answer as it is. A header the answer already has stays.
+fn with_cache_control(mut response: Response<Body>, value: header::HeaderValue) -> Response<Body> {
+    if matches!(
+        response.status(),
+        StatusCode::OK | StatusCode::PARTIAL_CONTENT
+    ) {
+        response
+            .headers_mut()
+            .entry(header::CACHE_CONTROL)
+            .or_insert(value);
+    }
+    response
+}
+
+/// `response` to a URL whose hash names `target`, marked [`IMMUTABLE`] when
+/// that is a raw blob. A URL that names a bundle or an entry by a hash path
+/// answers a page's own request with the bytes and a navigation with a
+/// redirect to the bundle's site. A browser that kept the bytes would open
+/// them in place of the redirect, on the origin of the page that loaded
+/// them.
+fn fixed_by_hash(target: &UriTarget, response: Response<Body>) -> Response<Body> {
+    match target {
+        UriTarget::Blob => with_cache_control(response, IMMUTABLE),
+        _ => response,
+    }
 }
 
 fn html(status: StatusCode, body: &str) -> Response<Body> {

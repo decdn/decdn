@@ -6,10 +6,15 @@
 //! path has no route. The domain's owner controls the routes root, and the
 //! capabilities scoped to the host pay for the hashes its routes name.
 //!
+//! The route object's own `Cache-Control` is the publisher's setting for the
+//! file. It is held with the route and returned with the file, unchanged.
+//!
 //! The gateway keeps each answer by host and path, so a routes root that
-//! moves to another URL costs nothing. A route is read again when it is
-//! [`RECHECK_SECS`] old, and a missing path when it is [`MISSING_SECS`] old.
-//! A read that fails keeps a held route and retries after [`RETRY_SECS`]. At
+//! moves to another URL costs nothing. A route is read again after the
+//! shared-cache lifetime its `Cache-Control` states, held between
+//! [`MIN_RECHECK_SECS`] and [`RECHECK_SECS`], and after [`RECHECK_SECS`] when
+//! it states none. So a long lifetime for browsers delays no removal. A
+//! missing path is read again when it is [`MISSING_SECS`] old. A read that fails keeps a held route and retries after [`RETRY_SECS`]. At
 //! most [`MAX_ROUTES`] routes and [`MAX_MISSING`] missing paths are kept,
 //! each dropped oldest first, so made-up paths never push a route out.
 //!
@@ -39,9 +44,15 @@ use std::time::Duration;
 
 use decdn_bao_range::SourcePath;
 use decdn_client::uri::{DecdnUri, UriTarget};
+use hyper::header::{CACHE_CONTROL, HeaderValue};
 
-/// The seconds a route is served before a request reads it again.
+use crate::commands::cache_control;
+
+/// The most seconds a route is served before a request reads it again, and
+/// the seconds for a route whose `Cache-Control` states no lifetime.
 pub(super) const RECHECK_SECS: u64 = 300;
+/// The fewest seconds a route is served before a request reads it again.
+const MIN_RECHECK_SECS: u64 = 30;
 /// The seconds a path with no route answers 404 before it is read again.
 pub(super) const MISSING_SECS: u64 = 60;
 /// The seconds a held route is served after a failed read, before the next
@@ -63,11 +74,33 @@ const READ_TIMEOUT: Duration = Duration::from_secs(3);
 /// The length of a route object: one BLAKE3 hash.
 pub(super) const ROUTE_BYTES: usize = 32;
 
+/// What a route object says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Route {
+    /// The hash of the file at the route's path: the object's body.
+    pub(super) hash: [u8; 32],
+    /// The object's `Cache-Control`, when it has one the gateway holds
+    /// ([`cache_control::accept`]).
+    pub(super) cache_control: Option<HeaderValue>,
+}
+
+impl Route {
+    /// The seconds the route is served before a request reads it again.
+    fn recheck_secs(&self) -> u64 {
+        self.cache_control
+            .as_ref()
+            .and_then(cache_control::shared_max_age)
+            .map_or(RECHECK_SECS, |secs| {
+                secs.clamp(MIN_RECHECK_SECS, RECHECK_SECS)
+            })
+    }
+}
+
 /// What one read of a route object found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Read {
     /// 200 with a 32-byte hash.
-    Hash([u8; 32]),
+    Route(Route),
     /// 404: the path has no route.
     Missing,
     /// Any other answer, a body of another length, or no answer.
@@ -176,7 +209,7 @@ impl Fetch for Http {
             };
             match response.status() {
                 reqwest::StatusCode::NOT_FOUND => Read::Missing,
-                reqwest::StatusCode::OK => read_hash(response).await,
+                reqwest::StatusCode::OK => read_route(response).await,
                 status => {
                     tracing::debug!(%url, %status, "route read answered neither 200 nor 404");
                     Read::Fault
@@ -186,8 +219,17 @@ impl Fetch for Http {
     }
 }
 
-/// The 32-byte body of `response`, reading no more than one byte past it.
-async fn read_hash(mut response: reqwest::Response) -> Read {
+/// The route in `response`: its 32-byte body, reading no more than one byte
+/// past it, and its `Cache-Control`. Several fields are one list, as HTTP
+/// joins them.
+async fn read_route(mut response: reqwest::Response) -> Read {
+    let fields: Vec<&[u8]> = response
+        .headers()
+        .get_all(CACHE_CONTROL)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    let cache_control = cache_control::accept(&fields.join(&b", "[..]));
     let mut body = Vec::with_capacity(ROUTE_BYTES);
     loop {
         match response.chunk().await {
@@ -201,14 +243,19 @@ async fn read_hash(mut response: reqwest::Response) -> Read {
             Err(_) => return Read::Fault,
         }
     }
-    <[u8; 32]>::try_from(body.as_slice()).map_or(Read::Fault, Read::Hash)
+    <[u8; 32]>::try_from(body.as_slice()).map_or(Read::Fault, |hash| {
+        Read::Route(Route {
+            hash,
+            cache_control,
+        })
+    })
 }
 
 /// What a lookup answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Found {
-    /// The path routes to this hash.
-    Hash([u8; 32]),
+    /// The route of the path.
+    Route(Route),
     /// The path has no route.
     Missing,
     /// The routes root could not be read, and no route younger than
@@ -220,9 +267,11 @@ pub(super) enum Found {
 }
 
 /// One held route.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Held {
-    hash: [u8; 32],
+    route: Route,
+    /// The route's [`Route::recheck_secs`].
+    recheck_secs: u64,
     /// When the routes root last answered for the path.
     read_at: u64,
     /// Until when a failed read keeps the route without a new read, while
@@ -238,7 +287,7 @@ impl Held {
 
     /// Whether the route is served at `now` without a read.
     const fn fresh(&self, now: u64) -> bool {
-        now < self.read_at.saturating_add(RECHECK_SECS)
+        now < self.read_at.saturating_add(self.recheck_secs)
             || (now < self.retry_at && self.servable(now))
     }
 }
@@ -258,7 +307,7 @@ struct Fifo<V> {
     cap: usize,
 }
 
-impl<V: Copy> Fifo<V> {
+impl<V: Clone> Fifo<V> {
     fn new(cap: usize) -> Self {
         Self {
             map: HashMap::new(),
@@ -269,7 +318,7 @@ impl<V: Copy> Fifo<V> {
     }
 
     fn get(&self, key: &Key) -> Option<V> {
-        self.map.get(key).map(|&(value, _)| value)
+        self.map.get(key).map(|(value, _)| value.clone())
     }
 
     fn remove(&mut self, key: &Key) {
@@ -401,8 +450,8 @@ impl Routes {
         {
             let mut inner = self.inner();
             let held = inner.routes.get(&key);
-            if let Some(held) = held.filter(|h| h.fresh(now)) {
-                return Found::Hash(held.hash);
+            if let Some(held) = held.as_ref().filter(|h| h.fresh(now)) {
+                return Found::Route(held.route.clone());
             }
             if held.is_none()
                 && inner
@@ -420,22 +469,23 @@ impl Routes {
             if let Err(retry) = budget.take(host, now) {
                 return held
                     .filter(|h| h.servable(now))
-                    .map_or(Found::Busy(retry), |held| Found::Hash(held.hash));
+                    .map_or(Found::Busy(retry), |held| Found::Route(held.route));
             }
         }
         let url = format!("{routes}/{}", encode_path(path.as_str()));
         let read = self.fetch.get(url).await;
         let mut inner = self.inner();
         match read {
-            Read::Hash(hash) => {
+            Read::Route(route) => {
                 inner.missing.remove(&key);
                 let held = Held {
-                    hash,
+                    recheck_secs: route.recheck_secs(),
+                    route: route.clone(),
                     read_at: now,
                     retry_at: 0,
                 };
                 inner.routes.put(key, held);
-                Found::Hash(hash)
+                Found::Route(route)
             }
             Read::Missing => {
                 inner.routes.remove(&key);
@@ -446,12 +496,13 @@ impl Routes {
             // neither brings back a removed route nor ages a newer one.
             Read::Fault => match inner.routes.get(&key).filter(|h| h.servable(now)) {
                 Some(held) => {
+                    let route = held.route.clone();
                     let retry = Held {
                         retry_at: now.saturating_add(RETRY_SECS),
                         ..held
                     };
                     inner.routes.put(key, retry);
-                    Found::Hash(held.hash)
+                    Found::Route(route)
                 }
                 None => Found::Fault,
             },

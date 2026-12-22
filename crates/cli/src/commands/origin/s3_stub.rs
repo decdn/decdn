@@ -23,6 +23,7 @@ pub(crate) struct Seen {
     pub path: String,
     pub query: String,
     pub range: Option<String>,
+    pub cache_control: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -51,15 +52,19 @@ pub(crate) async fn serve(handler: Handler) -> (url::Url, Arc<Mutex<Vec<Seen>>>)
                             .collect()
                             .await
                             .map_or_default(http_body_util::Collected::to_bytes);
+                        let header = |name: &str| {
+                            parts
+                                .headers
+                                .get(name)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned)
+                        };
                         let seen = Seen {
                             method: parts.method.to_string(),
                             path: parts.uri.path().to_owned(),
                             query: parts.uri.query().unwrap_or_default().to_owned(),
-                            range: parts
-                                .headers
-                                .get("range")
-                                .and_then(|v| v.to_str().ok())
-                                .map(str::to_owned),
+                            range: header("range"),
+                            cache_control: header("cache-control"),
                             body: body.to_vec(),
                         };
                         let response = handler(&seen);
@@ -143,6 +148,42 @@ pub(crate) fn percent_decode(s: &str) -> String {
 
 /// The objects of an in-memory bucket: key (without the bucket) to `(etag, bytes)`.
 pub(crate) type Objects = Arc<Mutex<BTreeMap<String, (String, Vec<u8>)>>>;
+
+/// The `Cache-Control` of each object that has one, by its key.
+pub(crate) type CacheControls = Arc<Mutex<BTreeMap<String, String>>>;
+
+/// [`bucket_handler`] that also keeps each object's `Cache-Control` in
+/// `cache_controls`, and returns it with the object. A put with no header
+/// leaves the object with none, as S3 does.
+pub(crate) fn metadata_handler(objects: Objects, cache_controls: CacheControls) -> Handler {
+    let bucket = bucket_handler(objects);
+    Arc::new(move |seen| {
+        let mut response = bucket(seen);
+        let key = percent_decode(seen.path.strip_prefix("/bkt/").unwrap_or_default());
+        let mut held = cache_controls.lock().unwrap();
+        match seen.method.as_str() {
+            "PUT" => {
+                held.remove(&key);
+                if let Some(value) = &seen.cache_control {
+                    held.insert(key, value.clone());
+                }
+            }
+            "DELETE" => {
+                held.remove(&key);
+            }
+            _ => {
+                if response.status().is_success()
+                    && let Some(value) = held.get(&key)
+                {
+                    response
+                        .headers_mut()
+                        .insert("cache-control", value.parse().unwrap());
+                }
+            }
+        }
+        response
+    })
+}
 
 /// A handler that keeps bucket `bkt` in `objects`. Each put sets a fresh `ETag`.
 pub(crate) fn bucket_handler(objects: Objects) -> Handler {
