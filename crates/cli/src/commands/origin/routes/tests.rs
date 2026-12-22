@@ -298,6 +298,46 @@ async fn a_sync_writes_one_route_per_indexed_file() {
     assert_eq!(again.unchanged, 2);
 }
 
+/// A sync writes and deletes routes and leaves the purge object of the routes
+/// root as the publisher wrote it, in a directory and in a bucket.
+#[tokio::test]
+async fn a_sync_leaves_the_purge_object_alone() {
+    const PURGE: &str = ".decdn/purge";
+    let (origin, routes) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write(origin.path(), "a.txt", b"one");
+    run_index(&fs_store(origin.path()), false).await.unwrap();
+    write(routes.path(), PURGE, b"v1");
+    write(routes.path(), "gone.txt", &hash(b"gone"));
+    let report = run_sync(
+        &fs_store(origin.path()),
+        &fs_store(routes.path()),
+        &KEEP,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.deleted, [path("gone.txt")]);
+    assert_eq!(report.warnings, Vec::<String>::new());
+    assert_eq!(route(routes.path(), PURGE), Some(b"v1".to_vec()));
+
+    let bucket = Bucket::of(&[("a.txt", b"one", None)]).await;
+    for (key, data) in [(PURGE, b"v1".to_vec()), ("gone.txt", vec![7; 32])] {
+        let object = ("etag".to_owned(), data);
+        let key = format!("routes/{key}");
+        bucket.objects.lock().unwrap().insert(key, object);
+    }
+    let report = bucket.sync(&set("max-age=60")).await;
+    assert_eq!(report.deleted, [path("gone.txt")]);
+    assert_eq!(report.warnings, Vec::<String>::new());
+    assert_eq!(bucket.route(PURGE), (b"v1".to_vec(), None));
+    let log = bucket.log.lock().unwrap();
+    assert!(
+        log.iter()
+            .all(|seen| seen.method == "GET" || !seen.path.contains(PURGE)),
+        "{log:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_sync_follows_changes_and_deletions_once_indexed() {
     let (origin, routes) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

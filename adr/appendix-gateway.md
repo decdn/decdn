@@ -553,6 +553,21 @@ route for its full lifetime. A publisher with such a CDN sets a short
 `s-maxage` next to a long `max-age`. The CDN and the gateway then follow the
 `s-maxage`, and browsers follow the `max-age`.
 
+The object at `<routes>/.decdn/purge` is the **purge object**. No route path
+is under `.decdn/`, so the key is no URL of the host. The publisher writes a
+new value there, after its route changes, to make gateways recheck every
+route of the root ([Route cache](#route-cache)). The value is any 0 to 256
+bytes, such as the time or a release name. The object is optional, and a 404
+is a valid answer. Any object store tool writes it:
+
+```bash
+date +%s | aws s3 cp - s3://example-routes/blob/.decdn/purge
+```
+
+The purge object needs no signature. A false purge causes only rechecks, and
+the recheck budget bounds them. `decdn origin routes` never writes or deletes
+an object under `.decdn/` in the routes root.
+
 ### Route indexing
 
 `decdn origin routes <routes root>` writes routes. It writes only to the
@@ -642,6 +657,22 @@ never push a route out. A restart drops them.
   the routes root last answered for its path. After that, each request tries
   the read again. The path answers 429 with `Retry-After` when the recheck
   budget is spent, and 502 on a read fault.
+- **Purge.** A request for a routed host starts a read of the
+  [purge object](#routes-root) when the last one started 30 or more seconds
+  ago. The read runs in the background, one at a time for each host, and no
+  request waits for it. The first answer for a host is the baseline. A later
+  answer that differs from the last one is a purge, and so is a change
+  between a value and a 404. A read fault, which includes a value longer than
+  256 bytes, keeps the last answer.
+  - A purge makes every route that the gateway holds for the host due for a
+    recheck. A route read that started before the gateway saw the purge is
+    due too. A path held as missing keeps its 1 minute.
+  - A purge drops no route and no cached file. Its rechecks stay inside the
+    recheck budget. Until its recheck, a route stays in use, and its maximum
+    age still counts from its last read.
+  - The gateway watches the purge objects of at most 4,096 hosts. A full
+    list drops the host whose last purge read is the oldest. When that host
+    comes back, all its held routes are due, so no purge is lost.
 - **Addresses.** The gateway connects only to a global address of the
   routes root: never a loopback, private, link-local or other
   special-purpose address.
@@ -652,6 +683,22 @@ its recheck budget. The budget covers about 30,000 busy paths of a host on
 one gateway at a recheck time of 5 minutes, and about 3,000 at 30 seconds.
 In every other case, the gateway stops serving the old route within 1 hour.
 A CDN in front of the routes root adds the time for which it holds a route.
+
+A gateway sees a purge within about 30 seconds while the host gets requests:
+30 seconds between reads, and at most 3 seconds for the read. On a host with
+no requests, the first request starts the read, and the requests after the
+read see the purge. Four limits apply:
+
+- A purge covers every host that shares the routes root. It does not cover
+  the paths that the namespace's pointer serves.
+- A purge of a host with many busy paths is gradual. At 6,000 rechecks a
+  minute, 30,000 busy paths take about 5 minutes.
+- A CDN in front of the routes root can delay a purge. It can hold the old
+  purge object, and it can answer the rechecks with old routes. The publisher
+  sets `Cache-Control: no-store` on the purge object, and purges the routes
+  at the CDN before it writes the purge object.
+- A purge does not reach a file that a browser holds.
+
 The publisher takes a path down by deleting its route. A browser that holds
 the file keeps it for the lifetime that its `Cache-Control` states. The
 network stops serving the hash within the attestation TTL of the
