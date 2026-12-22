@@ -429,10 +429,6 @@ async fn earlier_mined(
 
 /// Settle a held top-up the RPC node shows no transaction of, by where its
 /// nonce stands against the treasury's; returns whether the hold stays.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "one branch per nonce state, each with its own log event; the tracing macros' expansion is most of the score"
-)]
 async fn settle_unseen(
     pool: &dyn PoolChain,
     pool_id: B256,
