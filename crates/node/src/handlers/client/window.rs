@@ -228,7 +228,7 @@ impl ClientHandler {
         //
         // They cover the request, not the stream: a takedown landing after this
         // point is caught before each frame inside the serve leg (`serve_leg`, ADR
-        // 011 §On Blacklist Event, in-flight termination), which matters most here
+        // 011 § Enforcement, in-flight termination), which matters most here
         // because this path is simultaneously *acquiring* the blob upstream.
 
         // Held-bytes gate (ADR 005 § Error Handling and Retry Semantics). The cap bounds

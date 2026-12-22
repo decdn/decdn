@@ -29,7 +29,7 @@ const MAX_ADDRESS_LEN: usize = 128;
 pub const MAX_POOL_ACCOUNT_LEN: usize = MAX_CHAIN_ID_LEN + 1 + MAX_ADDRESS_LEN;
 
 /// Most payment pools a receiver keeps from a `payment_pools` list (ADR 005 §
-/// Accepted payment pools). The decoder drops every entry past this one.
+/// Payment pool routing). The decoder drops every entry past this one.
 pub const MAX_PAYMENT_POOLS: usize = 8;
 
 /// Length of an EVM address in bytes.

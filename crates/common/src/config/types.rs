@@ -253,8 +253,8 @@ pub struct BlockchainConfig {
     /// [`super::DEFAULT_GET_LOGS_MAX_BLOCK_SPAN`] (10 000). Must not be `0`.
     /// The node reads no event log and ignores it.
     pub get_logs_max_block_span: Option<u64>,
-    /// Per-chunk redemption floor (base units, `µUSDC`, ADR 003 § Operator
-    /// early withdrawal). The node submits an on-chain redemption
+    /// Per-chunk redemption floor (base units, `µUSDC`, ADR 003 § Redemption
+    /// and Close). The node submits an on-chain redemption
     /// transaction for a chunk of lanes only once the aggregate un-redeemed
     /// value across that chunk's lanes reaches this floor; every lane in a
     /// submitted chunk settles, so a small (dust) lane rides alongside the

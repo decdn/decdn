@@ -653,7 +653,7 @@ impl ClientHandler {
         rate_per_mb: u64,
     ) -> Result<VerifiedVoucher, VerifyStop> {
         // Self-describing: the voucher's cumulative bytes come from the WIRE (ADR
-        // 005 §Voucher wire format), so verification does not depend on the order
+        // 003 § EIP-712 Voucher Signature), so verification does not depend on the order
         // same-lane streams settle in.
         let new_bytes = U256::from(wire.bytes_delivered);
 

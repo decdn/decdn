@@ -25,7 +25,7 @@ body:
     id: adrs
     attributes:
       label: ADRs and sections affected
-      placeholder: "ADR 003 § Revocation, ADR 026 § FeeRouter split"
+      placeholder: "ADR 003 § Revocation, ADR 026 § Fee split"
     validations:
       required: true
   - type: textarea

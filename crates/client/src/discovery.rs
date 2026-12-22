@@ -536,7 +536,7 @@ pub async fn bootstrap_nodes(
     // The deadline bounds the REGISTRY READ ONLY, not the whole bootstrap
     // (#1349). Wrapping `bootstrap_nodes` from outside would drop
     // `resolve_bootstrap`'s result along with it, and that is where the ADR
-    // 012 § Bootstrap step 4 peer-store fallback lives — so a client with a
+    // 012 § Bootstrap Procedure step 4 peer-store fallback lives — so a client with a
     // perfectly good peer store and a flaky RPC would get a hard failure
     // instead of a degraded-but-working fetch. Timing out is just another way
     // for the registry read to fail, so it is fed in as one and the existing

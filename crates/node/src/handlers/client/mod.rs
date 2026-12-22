@@ -280,8 +280,7 @@ impl LaneId {
 pub type PoolKey = (Deployment, B256);
 
 /// Per-lane delivery state: the validated voucher watermark, the lane-wide
-/// cumulative byte counter that feeds voucher reconstruction (ADR 003 §Voucher
-/// wire format — `bytes_delivered` is not on the wire), and the bytes of that
+/// cumulative bytes its claim covers, and the bytes of that
 /// payment the lane's streams have claimed (ADR 003 § Credit Window).
 ///
 /// Credit belongs to a stream. Each proof claims a share of the lane's payment

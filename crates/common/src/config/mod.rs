@@ -205,9 +205,9 @@ const MAX_REDEEM_INTERVAL_SECS: u64 = 6 * 60 * 60;
 /// single source of truth with the config resolver rather than duplicating it.
 pub const DEFAULT_BUYER_WORKING_DEPOSIT_MICRO_USDC: u64 = 10_000_000;
 /// Default refundable floor `M`: 1 USDC (`1_000_000` `µUSDC`). ADR 003 §
-/// Sizing defines `M = k·ρ·B·Δ` (redeem cadence × rate × credit window ×
-/// round-trip slack); this is a conservative static value at the
-/// redeem-threshold scale, picked so the node keeps enough headroom to cover
+/// Pool solvency and the refundable floor `M` defines `M = k·ρ·B·Δ` (redeem
+/// cadence × rate × credit window × round-trip slack); this is a conservative
+/// static value at the redeem-threshold scale, picked so the node keeps enough headroom to cover
 /// one in-flight credit window even against a buyer that stops topping up.
 /// Precise sizing per ADR 003 is governance/ops policy, not a build-time
 /// constant.
