@@ -425,6 +425,33 @@ async fn each_host_reads_within_its_own_budget() {
     );
 }
 
+#[tokio::test]
+async fn a_status_reads_as_a_route_a_missing_path_or_a_fault() {
+    decdn_common::tls::install_crypto_provider();
+    let server = wiremock::MockServer::start().await;
+    // [`Http::new`] reaches only HTTPS on a global address, so the test
+    // reads the loopback server through a plain client.
+    let http = Http(reqwest::Client::builder().no_proxy().build().unwrap());
+    for (status, want) in [
+        (200, Read::Hash([7; 32])),
+        (403, Read::Missing),
+        (404, Read::Missing),
+        (400, Read::Fault),
+        (401, Read::Fault),
+        (410, Read::Fault),
+        (429, Read::Fault),
+        (500, Read::Fault),
+        (503, Read::Fault),
+    ] {
+        wiremock::Mock::given(wiremock::matchers::path(format!("/{status}")))
+            .respond_with(wiremock::ResponseTemplate::new(status).set_body_bytes([7; 32]))
+            .mount(&server)
+            .await;
+        let read = http.get(format!("{}/{status}", server.uri())).await;
+        assert_eq!(read, want, "{status}");
+    }
+}
+
 #[test]
 fn only_global_addresses_are_reached() {
     for local in [
