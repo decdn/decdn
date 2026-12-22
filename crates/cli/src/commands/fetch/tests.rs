@@ -756,10 +756,7 @@ fn manifest_json(entries: &[(&str, &str)]) -> Vec<u8> {
 
 #[test]
 fn entry_hash_picks_the_named_entry() {
-    let bytes = manifest_json(&[
-        ("a/first.bin", &format!("b3:{ENTRY_A}")),
-        ("b/second.bin", &format!("b3:{ENTRY_B}")),
-    ]);
+    let bytes = manifest_json(&[("a/first.bin", ENTRY_A), ("b/second.bin", ENTRY_B)]);
     assert_eq!(
         entry_hash(&bytes, "b/second.bin").unwrap(),
         parse_hash(ENTRY_B).unwrap()
@@ -772,7 +769,7 @@ fn entry_hash_picks_the_named_entry() {
 
 #[test]
 fn entry_hash_names_a_missing_entry() {
-    let bytes = manifest_json(&[("a/first.bin", &format!("b3:{ENTRY_A}"))]);
+    let bytes = manifest_json(&[("a/first.bin", ENTRY_A)]);
     let err = format!("{:#}", entry_hash(&bytes, "first.bin").unwrap_err());
     assert!(err.contains("no entry \"first.bin\""), "{err}");
 }
@@ -793,7 +790,7 @@ fn entry_hash_rejects_a_blob_that_is_not_a_manifest() {
 /// and gives no raw-blob hint.
 #[test]
 fn entry_hash_names_the_entry_of_a_malformed_hash() {
-    let bytes = manifest_json(&[("a.bin", "not-hex"), ("b.bin", &format!("b3:{ENTRY_B}"))]);
+    let bytes = manifest_json(&[("a.bin", "not-hex"), ("b.bin", ENTRY_B)]);
     for path in ["a.bin", "b.bin"] {
         let err = format!("{:#}", entry_hash(&bytes, path).unwrap_err());
         assert!(err.contains(MALFORMED_MANIFEST), "{err}");

@@ -1472,7 +1472,7 @@ async fn an_interrupted_drive_still_flushes_the_settled_entries() {
     let fire = cancel.clone();
     let drive = async move {
         tx.send(FlushBatch {
-            updates: one_update("done.bin", "b3:done", 1),
+            updates: one_update("done.bin", "done", 1),
             fetched_bytes: 1,
         })
         .expect("send");
@@ -1484,7 +1484,7 @@ async fn an_interrupted_drive_still_flushes_the_settled_entries() {
 
     assert!(drive_until_interrupted(drive, flush, &cancel).await);
     let saved = skip_cache::load(tmp.path());
-    assert_eq!(saved.get("done.bin").expect("done").hash, "b3:done");
+    assert_eq!(saved.get("done.bin").expect("done").hash, "done");
 }
 
 #[tokio::test]
@@ -1504,12 +1504,12 @@ async fn flush_task_final_write_persists_all_batches() {
     let tmp = tempfile::tempdir().expect("tmp");
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tx.send(FlushBatch {
-        updates: one_update("a.bin", "b3:a", 1),
+        updates: one_update("a.bin", "a", 1),
         fetched_bytes: 1,
     })
     .expect("send a");
     tx.send(FlushBatch {
-        updates: one_update("b.bin", "b3:b", 1),
+        updates: one_update("b.bin", "b", 1),
         fetched_bytes: 1,
     })
     .expect("send b");
@@ -1517,8 +1517,8 @@ async fn flush_task_final_write_persists_all_batches() {
     flush_task(tmp.path(), SavedManifest::default(), rx).await;
 
     let saved = skip_cache::load(tmp.path());
-    assert_eq!(saved.get("a.bin").expect("a").hash, "b3:a");
-    assert_eq!(saved.get("b.bin").expect("b").hash, "b3:b");
+    assert_eq!(saved.get("a.bin").expect("a").hash, "a");
+    assert_eq!(saved.get("b.bin").expect("b").hash, "b");
 }
 
 // The flush folds onto the prior skip-cache: entries a prior run recorded but
@@ -1527,11 +1527,11 @@ async fn flush_task_final_write_persists_all_batches() {
 async fn flush_task_keeps_prior_untouched_entries() {
     let tmp = tempfile::tempdir().expect("tmp");
     let mut prior = SavedManifest::default();
-    skip_cache::merge(&mut prior, one_update("old.bin", "b3:old", 9));
+    skip_cache::merge(&mut prior, one_update("old.bin", "old", 9));
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tx.send(FlushBatch {
-        updates: one_update("new.bin", "b3:new", 2),
+        updates: one_update("new.bin", "new", 2),
         fetched_bytes: 2,
     })
     .expect("send");
@@ -1539,8 +1539,8 @@ async fn flush_task_keeps_prior_untouched_entries() {
     flush_task(tmp.path(), prior, rx).await;
 
     let saved = skip_cache::load(tmp.path());
-    assert_eq!(saved.get("old.bin").expect("old kept").hash, "b3:old");
-    assert_eq!(saved.get("new.bin").expect("new recorded").hash, "b3:new");
+    assert_eq!(saved.get("old.bin").expect("old kept").hash, "old");
+    assert_eq!(saved.get("new.bin").expect("new recorded").hash, "new");
 }
 
 // A byte-cadence flush mid-stream must persist before the channel closes: a
@@ -1555,7 +1555,7 @@ async fn flush_task_byte_cadence_writes_mid_stream() {
         async move { flush_task(&root, SavedManifest::default(), rx).await }
     });
     tx.send(FlushBatch {
-        updates: one_update("big.bin", "b3:big", FLUSH_BYTES),
+        updates: one_update("big.bin", "big", FLUSH_BYTES),
         fetched_bytes: FLUSH_BYTES,
     })
     .expect("send");
@@ -1842,30 +1842,29 @@ fn parse_manifest_keeps_the_blob_hash() {
 }
 
 /// A parser takes one spelling of an entry hash, the one a generator writes:
-/// `b3:` and 64 lowercase hex characters. A `0x` prefix, no prefix and
-/// uppercase digits each make the manifest [`MalformedManifest`], with an
-/// error that names the entry.
+/// 64 lowercase hex characters. A prefix (`0x`, `b3:`) and uppercase digits
+/// each make the manifest [`MalformedManifest`], with an error that names
+/// the entry.
 #[test]
 fn parse_manifest_accepts_one_hash_spelling() {
     let hex = blake3::Hash::from_bytes([0xab; 32]).to_hex().to_string();
     let upper = hex.to_uppercase();
     let m = parse_json(&serde_json::json!({"version": 1, "entries": [
-        {"path": "a", "hash": format!("b3:{hex}")},
+        {"path": "a", "hash": hex},
     ]}))
     .expect("the generator's form");
     assert_eq!(m.entries[0].hash, [0xab; 32]);
     for spelling in [
         format!("0x{hex}"),
-        hex.clone(),
-        format!("b3:{upper}"),
-        format!("0x{upper}"),
+        format!("b3:{hex}"),
         upper.clone(),
-        format!("b3:0x{hex}"),
-        format!(" b3:{hex}"),
-        format!("b3:+{}", &hex[1..]),
+        format!("0x{upper}"),
+        format!(" {hex}"),
+        format!("{hex} "),
+        format!("+{}", &hex[1..]),
     ] {
         let err = parse_json(&serde_json::json!({"version": 1, "entries": [
-            {"path": "ok", "hash": format!("b3:{hex}")},
+            {"path": "ok", "hash": hex},
             {"path": "odd", "hash": spelling},
         ]}))
         .unwrap_err();
@@ -1891,9 +1890,9 @@ fn parse_manifest_rejects_a_malformed_entry_hash() {
     for bad in [
         "zz".to_owned(),
         String::new(),
-        format!("b3:{}", &hex[..62]),
-        format!("b3:{hex}ab"),
-        format!("B3:{hex}"),
+        hex[..62].to_owned(),
+        format!("{hex}ab"),
+        format!("b3:{hex}"),
     ] {
         assert_malformed(
             serde_json::json!({"version": 1, "entries": [
@@ -2073,8 +2072,8 @@ fn parse_manifest_checks_the_version_before_the_hashes() {
 fn group_by_hash_groups_the_entries_of_one_blob() {
     let hex = blake3::Hash::from_bytes([0xab; 32]).to_hex().to_string();
     let m = parse_json(&serde_json::json!({"version": 1, "entries": [
-        {"path": "a", "hash": format!("b3:{hex}")},
-        {"path": "b", "hash": format!("b3:{hex}")},
+        {"path": "a", "hash": hex},
+        {"path": "b", "hash": hex},
     ]}))
     .unwrap();
     let refs: Vec<&ManifestEntry> = m.entries.iter().collect();
@@ -3189,12 +3188,12 @@ async fn materialize_from_donor_preserves_failed_slot() {
 }
 
 /// Cache `manifest` under `out` as a bundle `decdn get` caches it, and return
-/// the bundle's `b3:` hash.
+/// the bundle's hash in hex.
 fn cache_manifest(out: &Path, manifest: &serde_json::Value) -> String {
     let bytes = serde_json::to_vec(manifest).unwrap();
     let hash = *blake3::hash(&bytes).as_bytes();
     manifest_cache::store(out, hash, &bytes);
-    format!("b3:{}", blake3::Hash::from_bytes(hash).to_hex())
+    format_hash(hash)
 }
 
 /// A real pull reads a cached manifest instead of fetching it, and an

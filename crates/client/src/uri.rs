@@ -12,7 +12,7 @@
 //! | `decdn:<hash>/a/b.txt` | one entry of that bundle |
 //! | any of the above with `?ns=42` | the same, with the namespace routing hint |
 //!
-//! - `<hash>` is 64 hex characters, bare: no `b3:` or `0x` prefix. Parsing
+//! - `<hash>` is 64 hex characters, with no prefix. Parsing
 //!   accepts uppercase and [`DecdnUri`]'s `Display` writes lowercase.
 //! - The URI has no `//` authority part, like `magnet:` and `urn:`.
 //! - A trailing `/` marks a bundle. The URI author knows whether they published
@@ -70,10 +70,7 @@ pub enum UriError {
     #[error("a decdn URI has no `//`: write `decdn:<hash>`, not `decdn://<hash>`")]
     Authority,
     /// The hash is not 64 bare hex characters.
-    #[error(
-        "invalid hash in decdn URI ({0}): expected 64 hex characters with no `b3:` or `0x` \
-         prefix"
-    )]
+    #[error("invalid hash in decdn URI ({0}): expected 64 hex characters with no prefix")]
     Hash(String),
     /// The bundle entry path is malformed or unsafe.
     #[error("invalid bundle entry path in decdn URI: {0}")]

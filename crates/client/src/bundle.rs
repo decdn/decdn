@@ -86,44 +86,39 @@ pub const MAX_MANIFEST_BYTES: usize = 64 << 20;
 /// [`MAX_MANIFEST_BYTES`] in MiB.
 pub const MAX_MANIFEST_MB: u64 = 64;
 
-/// Parse a BLAKE3 hash as a user names it: 64 hex characters, with an
-/// optional `0x` or `b3:` prefix. A manifest entry takes one form only
+/// Parse a BLAKE3 hash as a user names it: 64 hex characters in either case,
+/// with an optional `0x` prefix. A manifest entry takes one form only
 /// ([`BundleManifest::parse`]).
 ///
 /// # Errors
 ///
 /// When `s` is not a 64-character hex digest.
 pub fn parse_hash(s: &str) -> anyhow::Result<[u8; 32]> {
-    let hex = s
-        .strip_prefix("0x")
-        .or_else(|| s.strip_prefix("b3:"))
-        .unwrap_or(s);
+    let hex = s.strip_prefix("0x").unwrap_or(s);
     let h = blake3::Hash::from_hex(hex).map_err(|e| {
         anyhow::anyhow!(
-            "invalid hash {s:?}: expected 64 hex chars (BLAKE3 digest), optional `0x`/`b3:` \
-             prefix: {e}"
+            "invalid hash {s:?}: expected 64 hex chars (BLAKE3 digest), optional `0x` prefix: {e}"
         )
     })?;
     Ok(*h.as_bytes())
 }
 
-/// A BLAKE3 hash in the form a bundle manifest writes it: `b3:` and 64
-/// lowercase hex characters.
+/// A BLAKE3 hash in the form a bundle manifest writes it: 64 lowercase hex
+/// characters.
 #[must_use]
 pub fn format_hash(hash: [u8; 32]) -> String {
-    format!("b3:{}", blake3::Hash::from_bytes(hash).to_hex())
+    blake3::Hash::from_bytes(hash).to_hex().to_string()
 }
 
 /// The hash of a manifest entry, from the one form a manifest writes
-/// ([`format_hash`]): `b3:` and 64 lowercase hex characters. `None` for every
-/// other spelling, so one bundle has one byte form
+/// ([`format_hash`]): 64 lowercase hex characters. `None` for every other
+/// spelling, so one bundle has one byte form
 /// (`appendix-bundles.md` § Hash format).
 fn parse_entry_hash(s: &str) -> Option<[u8; 32]> {
-    let hex = s.strip_prefix("b3:")?;
-    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if s.len() != 64 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
-    blake3::Hash::from_hex(hex).ok().map(|h| *h.as_bytes())
+    blake3::Hash::from_hex(s).ok().map(|h| *h.as_bytes())
 }
 
 /// A bundle manifest: the files a bundle publishes (`adr/appendix-bundles.md`).
@@ -173,7 +168,7 @@ impl BundleManifest {
     ///
     /// [`NotAManifest`] when the bytes are not a manifest or name a version
     /// other than 1. [`MalformedManifest`] when a v1 manifest holds an entry
-    /// hash that is not `b3:` and 64 lowercase hex characters, an entry path
+    /// hash that is not 64 lowercase hex characters, an entry path
     /// with a segment that is
     /// not a portable file name ([`path_segment_problem`]), or two entries
     /// whose paths name one file on a case- or normalization-insensitive file
@@ -474,8 +469,8 @@ impl WireEntry {
         }
         let Some(hash) = parse_entry_hash(&hash) else {
             return Err(MalformedManifest(format!(
-                "bundle entry {path:?} has a malformed hash {hash:?}: expected `b3:` and 64 \
-                 lowercase hex characters"
+                "bundle entry {path:?} has a malformed hash {hash:?}: expected 64 lowercase hex \
+                 characters"
             )));
         };
         Ok(ManifestEntry {

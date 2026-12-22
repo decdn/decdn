@@ -2,7 +2,7 @@
 //! under an origin root (issue #3038).
 //!
 //! The manifest lists every file under `<folder>/`, with its path relative to
-//! the folder, its `b3:` content address and its size. It is stored at
+//! the folder, its BLAKE3 content address and its size. It is stored at
 //! `<folder>/.decdn-bundle`, an ordinary file under the root, so `decdn origin
 //! index` indexes it like any other and `decdn get decdn:<hex>` pulls the whole
 //! folder by the manifest's hash.

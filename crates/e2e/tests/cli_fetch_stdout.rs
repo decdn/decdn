@@ -127,7 +127,7 @@ async fn run(target: Target) -> anyhow::Result<()> {
     let blob = make_blob();
     let blob_hash = Hash::new(&blob);
     let manifest = format!(
-        r#"{{"version":1,"entries":[{{"path":"{DECOY_PATH}","hash":"b3:{}"}},{{"path":"{ENTRY_PATH}","hash":"b3:{}"}}]}}"#,
+        r#"{{"version":1,"entries":[{{"path":"{DECOY_PATH}","hash":"{}"}},{{"path":"{ENTRY_PATH}","hash":"{}"}}]}}"#,
         Hash::new(b"decoy").to_hex(),
         blob_hash.to_hex(),
     )

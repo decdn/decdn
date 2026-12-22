@@ -1462,7 +1462,7 @@ fn chain_has<E: std::error::Error + 'static>(err: &anyhow::Error) -> bool {
 }
 
 /// The `--json` dry-run plan of `entries` into `out`: each entry's path, its
-/// hash in the manifest's `b3:<hex>` form and its size.
+/// hash in the manifest's form ([`format_hash`]) and its size.
 fn json_plan(out: &str, entries: &[ManifestEntry]) -> serde_json::Value {
     serde_json::json!({
         "output": out,

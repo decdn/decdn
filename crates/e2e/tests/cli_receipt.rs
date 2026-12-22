@@ -80,7 +80,7 @@ async fn run() -> anyhow::Result<()> {
     let entry_b = vec![0x42u8; 512 * 1024];
     let (hash, hash_a, hash_b) = (Hash::new(&blob), Hash::new(&entry_a), Hash::new(&entry_b));
     let manifest = format!(
-        r#"{{"version":1,"entries":[{{"path":"a.bin","hash":"b3:{}"}},{{"path":"b.bin","hash":"b3:{}"}}]}}"#,
+        r#"{{"version":1,"entries":[{{"path":"a.bin","hash":"{}"}},{{"path":"b.bin","hash":"{}"}}]}}"#,
         hash_a.to_hex(),
         hash_b.to_hex(),
     )

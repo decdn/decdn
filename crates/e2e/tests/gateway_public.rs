@@ -125,7 +125,7 @@ async fn run() -> anyhow::Result<()> {
     let hash_a_hex = blake3::hash(&a).to_hex().to_string();
     let manifest = serde_json::json!({
         "version": 1,
-        "entries": [{ "path": "a.bin", "hash": format!("b3:{hash_a_hex}"), "size": a.len() }],
+        "entries": [{ "path": "a.bin", "hash": hash_a_hex, "size": a.len() }],
     })
     .to_string()
     .into_bytes();

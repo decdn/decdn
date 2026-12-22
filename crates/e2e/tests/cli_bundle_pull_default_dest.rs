@@ -79,7 +79,7 @@ async fn run() -> anyhow::Result<()> {
     let hash_model = Hash::new(&model);
     let hash_config = Hash::new(&git_config);
     let manifest = format!(
-        r#"{{"version":1,"entries":[{{"path":"model.bin","hash":"b3:{}"}},{{"path":"a/.git/config","hash":"b3:{}"}}]}}"#,
+        r#"{{"version":1,"entries":[{{"path":"model.bin","hash":"{}"}},{{"path":"a/.git/config","hash":"{}"}}]}}"#,
         hash_model.to_hex(),
         hash_config.to_hex(),
     )

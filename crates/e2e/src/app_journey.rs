@@ -46,8 +46,8 @@ pub async fn run(mut application: Command, dir: &Path) -> anyhow::Result<()> {
         serde_json::json!({
             "version": 1,
             "entries": [
-                {"path": "a/small.bin", "hash": format!("b3:{}", blake3::hash(small).to_hex())},
-                {"path": "large.bin", "hash": format!("b3:{}", blake3::hash(&large).to_hex())},
+                {"path": "a/small.bin", "hash": blake3::hash(small).to_hex().as_str()},
+                {"path": "large.bin", "hash": blake3::hash(&large).to_hex().as_str()},
             ],
         })
         .to_string()
@@ -167,7 +167,7 @@ fn sized_bundle(small: &[u8]) -> String {
     serde_json::json!({
         "version": 1,
         "entries": [
-            {"path": "small.bin", "hash": format!("b3:{}", blake3::hash(small).to_hex()), "size": 7},
+            {"path": "small.bin", "hash": blake3::hash(small).to_hex().as_str(), "size": 7},
         ],
     })
     .to_string()

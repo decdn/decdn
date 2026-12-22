@@ -226,7 +226,7 @@ fn ensure_warned_once(run: &Output) -> anyhow::Result<()> {
 /// its `metal/` directory. The hashes and sizes are placeholders: no run
 /// fetches an entry.
 fn manifest_json() -> Vec<u8> {
-    let entry_hash = format!("b3:{}", blake3::hash(b"entry").to_hex());
+    let entry_hash = blake3::hash(b"entry").to_hex().to_string();
     serde_json::json!({
         "version": 1,
         "entries": [

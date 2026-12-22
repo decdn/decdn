@@ -155,7 +155,7 @@ async fn bundle_writes_a_non_ascii_path_as_raw_utf8() {
     assert_eq!(
         std::str::from_utf8(&bytes).unwrap(),
         "{\"version\":1,\"entries\":[{\"path\":\"café/日本語.txt\",\
-         \"hash\":\"b3:ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f\",\
+         \"hash\":\"ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f\",\
          \"size\":5}]}"
     );
     assert!(!bytes.contains(&b'\\'), "no escape sequence");
@@ -165,7 +165,7 @@ async fn bundle_writes_a_non_ascii_path_as_raw_utf8() {
 /// The BLAKE3 hash of the manifest in
 /// [`bundle_writes_a_non_ascii_path_as_raw_utf8`].
 const NON_ASCII_MANIFEST_HASH: &str =
-    "a611a0a5d15266038b6e5f9c26bc051c879a0c5eecd1c73c868dae7cb48eaabf";
+    "b2fedc3de2fd88464610a7aba7dee61c9ce91aeaf070fc2b1299a92640ac17f6";
 
 /// A path is stored as the origin lists it, byte for byte: a decomposed name
 /// (`e` and a combining accent) stays decomposed in the manifest, and a

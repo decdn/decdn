@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 fn sample() -> SavedFile {
     SavedFile {
-        hash: "b3:aa".into(),
+        hash: "aa".into(),
         size: 10,
         mtime: SavedMtime {
             secs: 1_757_800_000,
@@ -22,7 +22,7 @@ fn write_then_load_round_trips() {
 
     let loaded = load(tmp.path());
     let got = loaded.get("a/b.txt").expect("entry present");
-    assert_eq!(got.hash, "b3:aa");
+    assert_eq!(got.hash, "aa");
     assert_eq!(got.size, 10);
     assert_eq!(got.source, sample().source);
     assert_eq!(
@@ -52,7 +52,7 @@ fn an_earlier_version_loads_empty() {
     let tmp = tempfile::tempdir().expect("tmp");
     std::fs::write(
         tmp.path().join(SAVED_MANIFEST_NAME),
-        br#"{"version":1,"files":{"a.txt":{"hash":"b3:aa","size":1,"mtime":{"secs":1,"nanos":0}}}}"#,
+        br#"{"version":1,"files":{"a.txt":{"hash":"aa","size":1,"mtime":{"secs":1,"nanos":0}}}}"#,
     )
     .expect("write");
     assert!(load(tmp.path()).get("a.txt").is_none());
@@ -108,13 +108,13 @@ fn merge_overlays_updates_and_keeps_untouched() {
     let prior = load(tmp.path());
     let mut upd = BTreeMap::new();
     let mut changed = sample();
-    changed.hash = "b3:cc".into();
+    changed.hash = "cc".into();
     upd.insert("change.txt".to_string(), changed);
     merge_and_write(tmp.path(), prior, upd).expect("write2");
 
     let loaded = load(tmp.path());
-    assert_eq!(loaded.get("keep.txt").expect("kept").hash, "b3:aa");
-    assert_eq!(loaded.get("change.txt").expect("changed").hash, "b3:cc");
+    assert_eq!(loaded.get("keep.txt").expect("kept").hash, "aa");
+    assert_eq!(loaded.get("change.txt").expect("changed").hash, "cc");
 }
 
 #[test]
@@ -135,9 +135,9 @@ fn records_iterates_all_saved_files() {
 fn holds_matches_by_bytes_across_spellings() {
     let hex = "ab".repeat(32);
     for spelling in [
-        format!("b3:{hex}"),
-        format!("0x{}", hex.to_uppercase()),
         hex.clone(),
+        format!("0x{}", hex.to_uppercase()),
+        hex.to_uppercase(),
     ] {
         let rec = SavedFile {
             hash: spelling.clone(),
@@ -146,5 +146,5 @@ fn holds_matches_by_bytes_across_spellings() {
         assert!(rec.holds([0xab; 32]), "{spelling}");
         assert!(!rec.holds([0xcd; 32]), "{spelling}");
     }
-    assert!(!sample().holds([0xaa; 32]), "`b3:aa` does not parse");
+    assert!(!sample().holds([0xaa; 32]), "`aa` does not parse");
 }

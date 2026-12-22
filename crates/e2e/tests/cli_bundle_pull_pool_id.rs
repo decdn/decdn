@@ -95,7 +95,7 @@ async fn run() -> anyhow::Result<()> {
     // The v1 manifest naming both blobs, served by the node like any blob and
     // fetched by its own hash first.
     let manifest = format!(
-        r#"{{"version":1,"entries":[{{"path":"a.bin","hash":"b3:{}"}},{{"path":"b.bin","hash":"b3:{}"}}]}}"#,
+        r#"{{"version":1,"entries":[{{"path":"a.bin","hash":"{}"}},{{"path":"b.bin","hash":"{}"}}]}}"#,
         hash_a.to_hex(),
         hash_b.to_hex(),
     )

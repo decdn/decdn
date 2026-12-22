@@ -39,7 +39,7 @@ use tempfile::TempDir;
 /// second, which triggers the `**/` hint. The hashes and sizes are
 /// placeholders: a dry run fetches nothing.
 fn manifest_json() -> Vec<u8> {
-    let entry_hash = format!("b3:{}", blake3::hash(b"entry").to_hex());
+    let entry_hash = blake3::hash(b"entry").to_hex().to_string();
     serde_json::json!({
         "version": 1,
         "entries": [
@@ -247,7 +247,7 @@ fn a_default_dry_run_refuses_a_hidden_path_from_the_binary() {
     let home = TempDir::new().unwrap();
     let cwd = home.path().join("work");
     fs::create_dir(&cwd).unwrap();
-    let entry_hash = format!("b3:{}", blake3::hash(b"entry").to_hex());
+    let entry_hash = blake3::hash(b"entry").to_hex().to_string();
     let manifest = serde_json::json!({
         "version": 1,
         "entries": [
