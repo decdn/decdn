@@ -60,7 +60,7 @@ pre-commit install --hook-type pre-commit --hook-type pre-push   # one-time setu
 pre-commit run --all-files        # run all hooks manually
 ```
 
-Hooks: trailing-whitespace, end-of-file-fixer, check-yaml, check-merge-conflict, check-added-large-files, markdownlint, `cargo fmt`, `cargo clippy`, `cargo doc`, `cargo deny`, adr-book-list, adr-ref-hygiene, package-embeds, dashboard-lint, deployment-manifest-mirror, toolchain-pin, workspace-manifests, crate-edges, forge-fmt, solhint, forge-build, forge-test, slither.
+Hooks: trailing-whitespace, end-of-file-fixer, check-yaml, check-merge-conflict, check-added-large-files, markdownlint, `cargo fmt`, `cargo clippy`, `cargo doc`, `cargo deny`, adr-book-list, adr-ref-hygiene, package-embeds, dashboard-lint, deployment-manifest-mirror, toolchain-pin, workflow-hardening, workspace-manifests, binstall-metadata, tracing-field-names, doc-links, crate-edges, forge-fmt, solhint, forge-build, forge-test, slither.
 
 dashboard-lint runs the dashboard's `eslint` and `prettier` when a file under `crates/cli/dashboard/` changes, with pnpm from `PATH`, else through `corepack`. Without the app's `node_modules` it skips and says so, so `pre-commit run --all-files` needs no Node; CI's `dashboard` job lints every change to the app.
 
