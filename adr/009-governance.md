@@ -97,7 +97,7 @@ After the transition, the canceller multisig holds the Timelock's `CANCELLER_ROL
 On-chain, the role can cancel any queued operation. The legal entity that holds the canceller multisig binds, in its articles, the grounds on which it may cancel:
 
 - a proposal that would break applicable law or the articles;
-- a sensitive proposal that was not announced: published with its full calls at least 30 days before its vote opens and, for a fee-recipient change, naming a successor that has signed a service agreement for the fee recipient's duties;
+- a sensitive proposal that was not announced: published with its full calls at least 30 days before its vote opens and, for a change of the foundation or the fee recipient, with the documents in [§ Replacing the foundation](#replacing-the-foundation);
 - an operation whose execution reverts, for example a `k` step that exceeds its epoch's step limit or whose epoch has passed ([ADR 042 § k](042-participation-and-capacity-burn.md#k)).
 
 It may not cancel an announced sensitive proposal, an ordinary parameter proposal, or a proposal that replaces its own multisig on any other ground. The source of a voter's weight is not a ground: weight is bought with burned TOKEN by design ([ADR 036 § Buying weight](036-capacity-voting-weight.md#buying-weight)). Every cancellation is visible on-chain. The notice rule protects the fee-recipient choice: the payment pointers are immutable, so an announced change gives operators 30 days to see it and vote.
@@ -143,6 +143,19 @@ The foundation holds the legal and operational levers that no operator vote shou
 - The admin of `EMERGENCY_ROLE` on `OriginAssignment`, the admin of `VETTER_ROLE` on `ManualVettingPolicy`, and the admin of `PAUSER_ROLE` on `OperatorRegistry` and `FeeRouter`.
 
 The foundation cannot set a fee recipient, change a burn or vote parameter, or move funds. `setFeeRecipient` stays with `GOVERNANCE_ROLE`, so the foundation cannot set its own payee. The deployer holds `FOUNDATION_ROLE` only during the deploy.
+
+#### Replacing the foundation
+
+After the transition, one legal entity is both the foundation and the fee recipient, because the service fee pays for the foundation's duties. A proposal that replaces one of them replaces both, with the same successor. Its announcement ([§ Canceller](#canceller)) names the successor and publishes:
+
+- **Legal entity.** The registration of the successor and the name of its legal representative.
+- **Due diligence.** A report by an independent professional firm on the successor, its owners and its funding.
+- **Duties.** The published standard terms for the duties of both roles, signed by the successor. No other signature is necessary, so the current foundation cannot block a successor.
+- **Handover.** A plan for the open takedown cases, the records and the multisig signers.
+
+The 30-day notice gives time for this legal work. In that time the canceller multisig checks that the documents are complete and contacts the successor about each gap. It does not judge the merits of the successor. That is the decision of the vote. A gap that it does not raise before the vote opens is not a ground to cancel.
+
+A move to a new address of the same legal entity needs only the notice.
 
 ### Emergency Multisig
 
