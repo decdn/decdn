@@ -3839,12 +3839,11 @@ async fn node_origin_cancelled_pull_still_persists_the_acked_watermark() -> Resu
 /// `StreamError` MID-STREAM (#1145 review).
 ///
 /// The stage is what makes this distinct. A refusal at the OPEN arrives in the
-/// `StreamResponse` (`ok: false`) and has been typed since #1144. The same wire code
-/// arriving *mid-delivery* took a different code path entirely — three
-/// `bail!("stream failed: {e:?}")` sites that stringified it — so it fell through every
-/// `downcast_ref` in `classify_pull_failure` to the catch-all and scored the peer
-/// `Unreachable`. Same code, same meaning, opposite verdict, decided by nothing but which
-/// frame it rode in on.
+/// `StreamResponse` (`ok: false`). The same wire code arriving *mid-delivery* takes a
+/// different code path, and must keep its type there too: a stringified code matches no
+/// `downcast_ref` in the client's verdict, falls through to the catch-all, and scores the
+/// peer `Unreachable`. Same code, same meaning, so the same verdict, whichever frame it
+/// rides in on.
 #[allow(clippy::too_many_arguments)]
 async fn serve_then_error_mid_stream(
     mut send: iroh::endpoint::SendStream,

@@ -1476,9 +1476,8 @@ impl PullDeadlines {
     /// fires. That is exactly backwards: a zero window makes the throughput floor demand
     /// progress over no time at all, so the streaming stage can never satisfy it.
     ///
-    /// The only thing standing between config and that state was a `> 0` check in a resolver
-    /// in another crate — the same advisory-invariant shape `ChunkData` had before #1088, and
-    /// the reason this type owns its bounds at all.
+    /// This type owns its bounds so that no caller depends on a `> 0` check in a config
+    /// resolver in another crate.
     pub const fn new(
         open: Duration,
         window: Duration,
@@ -1837,9 +1836,9 @@ where
 /// Like `stream_fetch`, but issues vouchers through a caller-owned shared
 /// [`PoolLedger`] so multiple concurrent pulls on ONE pool lane coordinate.
 ///
-/// The bug this fixes: each `stream_fetch`/`stream_fetch_tracked` call seeds its
-/// own voucher state from `ctx.prior_*`, so N concurrent pulls on the same lane
-/// each compute the next cumulative `amount` independently and collide — the node
+/// Each `stream_fetch`/`stream_fetch_tracked` call seeds its own voucher state
+/// from `ctx.prior_*`, so N concurrent pulls through them on the same lane each
+/// compute the next cumulative `amount` independently and collide — the node
 /// accepts exactly one and rejects the rest as `AmountRegression`. Passing every
 /// concurrent caller the SAME `&Arc<PoolLedger>` (shared across
 /// `tokio::spawn`/`join!`) serializes their voucher issuance through the

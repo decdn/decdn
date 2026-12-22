@@ -63,10 +63,10 @@ fn forget_drops_only_the_named_lane() {
     assert!(!Arc::ptr_eq(&live, &fresh), "its own retire does drop it");
 }
 
-/// The bug this [`LaneKey`] keying closes (#1145 review): a call carrying a STALE pool —
-/// an older row a concurrent path read — must not evict the provider's LIVE ledger. The
-/// earlier provider-only key evicted on ANY mismatch, so the next pull on the live lane
-/// got a fresh ledger, re-signed a spent watermark, and wedged the lane.
+/// Why the key is a [`LaneKey`] (#1145 review): a call carrying a STALE pool — an older row
+/// a concurrent path read — must not evict the provider's LIVE ledger. A provider-only key
+/// would evict on ANY mismatch, so the next pull on the live lane would get a fresh ledger,
+/// re-sign a spent watermark, and wedge the lane.
 #[test]
 fn a_stale_pool_does_not_evict_the_live_ledger() {
     let ledgers = BuyerLedgers::default();

@@ -1325,7 +1325,7 @@ impl ClientHandler {
             warming_credit: deps.warming_credit,
             relay_foreign_namespaces: deps.relay_foreign_namespaces,
             // A handler with no clock wired (tests) reads the live wall clock on
-            // every call, exactly as before #1792 item 4.
+            // every call.
             coarse_clock: deps
                 .coarse_clock
                 .unwrap_or_else(|| Arc::new(crate::coarse_clock::CoarseClock::new())),

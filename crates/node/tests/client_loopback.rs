@@ -6556,8 +6556,8 @@ async fn closing_pool_stops_a_slow_payers_serve_miss_batch_between_proofs() -> a
 /// zero with `M = 0`, so the next re-check (ZERO interval) stops the stream.
 /// The client's ledger must cover the lane the node holds. Once the pool reads
 /// funded again, a resumed fetch on the same ledger completes with no rebase
-/// heal: before #2662 the client sat one `chunk_price` below the node and drew
-/// `AmountRegression`.
+/// heal. A client that dropped that last proof would sit one `chunk_price`
+/// below the node and draw `AmountRegression` (#2662).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mid_stream_pool_exhausted_keeps_the_proofs_the_node_accepted() -> anyhow::Result<()> {
     // 16 MiB = 16 intervals, so the boundary after the drain is `!done`.

@@ -831,9 +831,8 @@ contract OriginAssignmentTest is Test {
     }
 
     /// Event topic0s, frozen. `InterfaceFreeze` pins function selectors, so
-    /// nothing there covers events — and this redesign changed `OriginAdded`
-    /// from one indexed field plus an ABI-encoded array to three indexed fields
-    /// and an empty data section. That shape is what the node's `sol!` binding
+    /// nothing there covers events. `OriginAdded` has three indexed fields and
+    /// an empty data section. That shape is what the node's `sol!` binding
     /// decodes; drift makes every log undecodable, which the watcher swallows by
     /// design (a `warn!` plus a counter). Without this the only gate is the anvil
     /// e2e.

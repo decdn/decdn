@@ -29,7 +29,7 @@
 //! rule protects is a CI property. Do not read the tiers as containing a cold
 //! `forge build` on a fresh checkout.
 //!
-//! # Measurement (source: issue #1620, runs of 2026-08-05)
+//! # Measurement (source: issue #1620)
 //!
 //! `anvil e2e (journeys)` on `main`, four consecutive runs: 5m23s / 5m40s /
 //! 6m00s / 8m37s. Full suite locally at `--test-threads 1`: 377s for 36 tests.
