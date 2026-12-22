@@ -592,16 +592,26 @@ never push a route out. A restart drops them.
 - **Read fault.** A read fault keeps the held route, and the next request
   after 1 minute tries again. With no held route, the path answers 502.
 - **Missing.** The gateway keeps a 404 for 1 minute.
-- **Budget.** The gateway reads each host's routes root at most 600 times a
-  minute. Past the budget, a held route is served as it stands, and any
-  other path gets 429 with `Retry-After`. Thus a flood of made-up paths
-  sends a routes root a bounded load, and other hosts keep their reads.
+- **Budgets.** Each host has two budgets, and neither can spend the other.
+  In one minute, the gateway makes at most 600 reads of paths with no held
+  route, and at most 6,000 rechecks of held routes. Past the first budget, a
+  path gets 429 with `Retry-After`. Past the second, the gateway serves the
+  held route without a recheck. Thus a flood of made-up paths sends a routes
+  root a bounded load. It does not delay a recheck, and other hosts keep
+  their reads.
+- **Maximum age.** The gateway serves a held route for at most 1 hour after
+  the routes root last answered for its path. After that, each request tries
+  the read again. The path answers 429 with `Retry-After` when the recheck
+  budget is spent, and 502 on a read fault.
 - **Addresses.** The gateway connects only to a global address of the
   routes root: never a loopback, private, link-local or other
   special-purpose address.
 
-Thus a change or a removal in the routes root reaches every gateway within
-5 minutes. The publisher takes a path down by deleting its route. The
+Thus a change or a removal in the routes root reaches a gateway within
+5 minutes, while the gateway can read the routes root and the host is inside
+its recheck budget. The budget covers about 30,000 busy paths of a host on
+one gateway. In every other case, the gateway stops serving the old route
+within 1 hour. The publisher takes a path down by deleting its route. The
 network stops serving the hash within the attestation TTL of the
 namespace's origins
 ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)),

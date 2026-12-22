@@ -215,14 +215,189 @@ async fn a_full_route_cache_drops_its_oldest_route() {
     assert_eq!(table.reads(), reads + 1, "the oldest was dropped");
 }
 
+/// The start of a minute, so a test can place reads inside one budget.
+const MINUTE: u64 = NOW - NOW % 60;
+
+/// Spend every recheck that `host` has in the minute at [`MINUTE`]: a route
+/// past its maximum age whose reads fail is read on every request.
+async fn spend_rechecks(table: &Table, routes: &Routes, host: &str) {
+    let url = format!("{ROOT}/spender");
+    let p = path("spender");
+    table.set(&url, Read::Hash([9; 32]));
+    routes.lookup(ROOT, host, &p, MINUTE - MAX_AGE_SECS).await;
+    table.set(&url, Read::Fault);
+    let before = table.reads();
+    for _ in 0..RECHECKS_PER_HOST_PER_MINUTE {
+        assert_eq!(routes.lookup(ROOT, host, &p, MINUTE).await, Found::Fault);
+    }
+    let spent = u32::try_from(table.reads() - before).unwrap();
+    assert_eq!(spent, RECHECKS_PER_HOST_PER_MINUTE);
+}
+
+#[tokio::test]
+async fn made_up_paths_do_not_delay_a_removal() {
+    let (table, routes) = routes();
+    let url = format!("{ROOT}/held");
+    let held = path("held");
+    table.set(&url, Read::Hash([1; 32]));
+    routes
+        .lookup(ROOT, HOST, &held, MINUTE - RECHECK_SECS)
+        .await;
+    table.set(&url, Read::Missing);
+    for i in 0..READS_PER_HOST_PER_MINUTE {
+        routes
+            .lookup(ROOT, HOST, &path(&format!("p{i}")), MINUTE)
+            .await;
+    }
+    assert_eq!(
+        routes.lookup(ROOT, HOST, &path("one-more"), MINUTE).await,
+        Found::Busy(60),
+        "the first reads are spent"
+    );
+    assert_eq!(
+        routes.lookup(ROOT, HOST, &held, MINUTE).await,
+        Found::Missing
+    );
+}
+
+#[tokio::test]
+async fn rechecks_leave_the_first_reads_whole() {
+    let (table, routes) = routes();
+    spend_rechecks(&table, &routes, HOST).await;
+    assert_eq!(
+        routes.lookup(ROOT, HOST, &path("new"), MINUTE).await,
+        Found::Missing
+    );
+}
+
+#[tokio::test]
+async fn a_spent_recheck_budget_serves_a_held_route_up_to_its_maximum_age() {
+    let (table, routes) = routes();
+    let (young, old) = (path("young"), path("old"));
+    table.set(&format!("{ROOT}/young"), Read::Hash([1; 32]));
+    table.set(&format!("{ROOT}/old"), Read::Hash([2; 32]));
+    routes
+        .lookup(ROOT, HOST, &young, MINUTE + 21 - MAX_AGE_SECS)
+        .await;
+    routes
+        .lookup(ROOT, HOST, &old, MINUTE + 20 - MAX_AGE_SECS)
+        .await;
+    spend_rechecks(&table, &routes, HOST).await;
+    let reads = table.reads();
+    assert_eq!(
+        routes.lookup(ROOT, HOST, &young, MINUTE + 20).await,
+        Found::Hash([1; 32])
+    );
+    assert_eq!(
+        routes.lookup(ROOT, HOST, &old, MINUTE + 20).await,
+        Found::Busy(40)
+    );
+    assert_eq!(table.reads(), reads, "neither is read");
+    assert_eq!(
+        routes.lookup(ROOT, HOST, &old, MINUTE + 60).await,
+        Found::Hash([2; 32]),
+        "a new minute reads it again"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_routes_root_serves_a_held_route_up_to_its_maximum_age() {
+    let (table, routes) = routes();
+    let url = format!("{ROOT}/a");
+    let p = path("a");
+    table.set(&url, Read::Hash([1; 32]));
+    routes.lookup(ROOT, HOST, &p, NOW).await;
+    table.set(&url, Read::Fault);
+    // This failed read's retry window runs past the maximum age.
+    assert_eq!(
+        routes.lookup(ROOT, HOST, &p, NOW + MAX_AGE_SECS - 1).await,
+        Found::Hash([1; 32])
+    );
+    assert_eq!(
+        routes.lookup(ROOT, HOST, &p, NOW + MAX_AGE_SECS).await,
+        Found::Fault
+    );
+    // The routes root answers again.
+    table.set(&url, Read::Hash([2; 32]));
+    assert_eq!(
+        routes.lookup(ROOT, HOST, &p, NOW + MAX_AGE_SECS + 1).await,
+        Found::Hash([2; 32])
+    );
+}
+
+#[tokio::test]
+async fn one_hosts_rechecks_leave_another_hosts_whole() {
+    let (table, routes) = routes();
+    let other = "other.example.com";
+    let url = format!("{ROOT}/held");
+    let held = path("held");
+    table.set(&url, Read::Hash([1; 32]));
+    routes
+        .lookup(ROOT, other, &held, MINUTE - RECHECK_SECS)
+        .await;
+    table.set(&url, Read::Missing);
+    spend_rechecks(&table, &routes, HOST).await;
+    assert_eq!(
+        routes.lookup(ROOT, other, &held, MINUTE).await,
+        Found::Missing
+    );
+}
+
+/// [`Fetch`] whose reads each wait for the test to answer them, in the
+/// order they were made.
+#[derive(Debug, Default)]
+struct Manual(Mutex<VecDeque<tokio::sync::oneshot::Sender<Read>>>);
+
+impl Manual {
+    /// Answer the oldest read still waiting.
+    fn answer(&self, read: Read) {
+        let waiting = self.0.lock().unwrap().pop_front().unwrap();
+        waiting.send(read).unwrap();
+    }
+}
+
+impl Fetch for Arc<Manual> {
+    fn get(&self, _url: String) -> ReadFuture {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0.lock().unwrap().push_back(tx);
+        Box::pin(async move { rx.await.unwrap() })
+    }
+}
+
+#[tokio::test]
+async fn a_failed_read_does_not_bring_back_a_route_removed_meanwhile() {
+    let manual = Arc::new(Manual::default());
+    let routes = Routes::new(Arc::new(Arc::clone(&manual)));
+    let p = path("a");
+    let (found, ()) = tokio::join!(routes.lookup(ROOT, HOST, &p, NOW), async {
+        manual.answer(Read::Hash([1; 32]));
+    });
+    assert_eq!(found, Found::Hash([1; 32]));
+    // Two rechecks overlap: one finds the route gone, then the other fails.
+    let due = NOW + RECHECK_SECS;
+    let (removed, failed, ()) = tokio::join!(
+        biased;
+        routes.lookup(ROOT, HOST, &p, due),
+        routes.lookup(ROOT, HOST, &p, due),
+        async {
+            manual.answer(Read::Missing);
+            tokio::task::yield_now().await;
+            manual.answer(Read::Fault);
+        }
+    );
+    assert_eq!(removed, Found::Missing);
+    assert_eq!(failed, Found::Fault);
+    assert_eq!(
+        routes.lookup(ROOT, HOST, &p, due + 1).await,
+        Found::Missing,
+        "the route stays removed"
+    );
+}
+
 #[tokio::test]
 async fn each_host_reads_within_its_own_budget() {
-    let (table, routes) = routes();
-    let minute = NOW - NOW % 60;
-    table.set(&format!("{ROOT}/held"), Read::Hash([1; 32]));
-    routes
-        .lookup(ROOT, HOST, &path("held"), minute - RECHECK_SECS)
-        .await;
+    let (_table, routes) = routes();
+    let minute = MINUTE;
     for i in 0..READS_PER_HOST_PER_MINUTE {
         routes
             .lookup(ROOT, HOST, &path(&format!("p{i}")), minute)
@@ -234,13 +409,6 @@ async fn each_host_reads_within_its_own_budget() {
             .await,
         Found::Busy(40)
     );
-    // A held route due a recheck is served as it stands.
-    let reads = table.reads();
-    assert_eq!(
-        routes.lookup(ROOT, HOST, &path("held"), minute + 20).await,
-        Found::Hash([1; 32])
-    );
-    assert_eq!(table.reads(), reads);
     assert_eq!(
         routes
             .lookup(ROOT, "other.example.com", &path("x"), minute + 20)

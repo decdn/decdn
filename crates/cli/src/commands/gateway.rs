@@ -1778,7 +1778,8 @@ impl Gateway {
     /// entry named by the path, in `namespace`, paid for by the capabilities
     /// scoped to `scope` first. `None` when the request is not for a route,
     /// or its path has no route, so the namespace's pointer answers it. A
-    /// routes root that cannot be read, with no route held, answers 502.
+    /// routes root that cannot be read answers 502, and a spent read budget
+    /// 429, when no route under its maximum age is held.
     async fn routed<B>(
         self: &Arc<Self>,
         req: &Request<B>,
@@ -4419,8 +4420,8 @@ fn host_lookups_spent(retry: u64) -> Response<Body> {
     )
 }
 
-/// The answer to a route that is not held when the host's route reads for
-/// this minute are spent: 429, retry once the minute turns.
+/// The answer to a path with no route held under its maximum age when the
+/// host's budget for the read is spent: 429, retry once the minute turns.
 fn route_reads_spent(retry: u64) -> Response<Body> {
     too_many("this host's route reads for this minute are spent\n", retry)
 }
