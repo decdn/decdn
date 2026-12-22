@@ -54,9 +54,8 @@ new content cannot be admitted.
    `cache.gc_interval_sec = 0` nothing is reclaimed and the ceiling is
    unenforceable (the node warns at startup).
 2. If you moved `cache.cache_dir`, restart the node to pick up the new
-   value. SIGHUP reload for live re-tune lands with
-   [#236](https://github.com/decdn/decdn/issues/236); until then, restart
-   is the only path for a `cache_dir` change.
+   value. A reload (SIGHUP or `decdn node reload`) does not apply a
+   `cache_dir` change.
 3. If pruning manually, prefer evicting whole blob files — never truncate.
    Truncated bytes fail BLAKE3 verification on read, so the node cannot
    serve them.
@@ -962,24 +961,33 @@ store cannot be opened changes nothing and names the entry. After an upload, run
 content without reading the rest of the root. Run `decdn origin index <root>`
 with no path to drop the sources of files changed or deleted since.
 
-## Delivery hash mismatch — metered on the pull leg only
+## Delivery hash mismatch
 
 **Symptoms:** clients report corrupt or rejected blobs; a peer is serving bytes
 that do not hash to the requested root.
 
-**Detect:** mismatch **is** counted, but only where this node is the *buyer*:
+**Detect:** the first two counters cover the bytes this node *buys*, the third
+faults of its own origin, and the last the bytes it holds:
 
 - `decdn_node_pull_corruption_total` — an upstream served hash-mismatched bytes
   for a paid pull. This is the one to watch: USDC was spent on wrong content.
-- `decdn_node_pull_through_upstream_verify_failed_total` — the tee/window path's
-  bao decoder rejected a chunk group (`VerifyFailed` or `HashMismatch`).
-- `decdn_node_pull_through_errors_total` — the fill path's catch-all, shared
-  with `BlobTooLarge` / `VerifyFailed` / `EvictionLimitExceeded`, so a rise here
-  is a hint rather than a diagnosis.
+- `decdn_node_pull_through_upstream_verify_failed_total` — an upstream's bytes
+  failed bao verification while the node pulled a missed blob from it.
+- `decdn_node_pull_through_errors_total` — the node's own origin faulted while
+  the node looked up a missed blob: the lookup failed, or the kept size proof
+  could not be read back. It counts no bytes from a peer.
+- `decdn_cache_held_corruption_quarantined_total` — a held blob failed bao
+  validation while the node served it. The node quarantines the hash: it stops
+  serving and announcing it, and refuses requests for it on
+  `decdn_serve_stream_rejected_withdrawn_total` until GC reclaims the entry.
+  A rise means disk rot or tampering under the cache directory. With
+  `cache.gc_interval_sec = 0` the corrupt bytes stay on disk. The quarantine is
+  in memory: after a restart the node can serve those bytes again, until the next
+  failed validation quarantines them.
 
 The reference `DecdnNodePullCorruption` alert fires on any increase of
 `decdn_node_pull_corruption_total` in an hour. The reference delivery
-dashboard plots all three.
+dashboard plots all four.
 
 **Attribute:** `decdn_node_pull_{success,unreachable,corruption}_total` carry no
 peer label. To find the peer behind a rise, run with
@@ -987,42 +995,26 @@ peer label. To find the peer behind a rise, run with
 logs one `decdn::reputation` event with the peer's operator address, the outcome,
 and the operator's new local score. A discovery open that fails before any answer
 counts `decdn_node_pull_unreachable_total` and records no outcome, so it has no
-such event. The two `pull_through` counters above get no attribution from this
-event. `RUST_LOG` applies at startup only: a config reload (SIGHUP or
-`decdn node reload`) replaces the filter with `observability.log_level` and drops
-the per-target setting, so restart the daemon with `RUST_LOG` set to restore it.
-
-**The real blind spot is the serve leg.** `HashMismatch` is deliberately *not*
-classified as a `HardFault` (`crates/node/src/handlers/client/mod.rs`) — it is
-deterministic, and reporting it as "this node is broken" would steer clients off
-a healthy node forever over one bad blob. The consequence is that
-`miss_reason()` collapses it to `ServeRejectReason::CacheMiss`, so a serve-side
-integrity fault is indistinguishable from a blob the node simply does not have,
-inside the noisiest benign counter on the serve path
-(`decdn_serve_stream_rejected_cache_miss_total`). `DecdnServeInternalErrorRate`
-cannot fire on it either. Closing that needs a dedicated serve-side counter, not
-a rule.
-
-The reference alert rules carried a `DecdnHashMismatchAppearing` alert until #1513. It
-queried `decdn_streams_failed_total{reason="hash_mismatch"}` — a series the
-exporter has never emitted, and there is no outcome-labelled stream family to
-rebuild it from — so it never fired. It was deleted rather than repointed at one
-of the counters above, because the pull-leg counters mean something different
-from what that alert claimed to watch.
+such event. A rise in `decdn_node_pull_through_upstream_verify_failed_total` also
+logs a warning that names the provider, at the default log level.
+`decdn_node_pull_through_errors_total` names no peer. The daemon reads `RUST_LOG`
+at startup, so restart it to set or change the value. While `RUST_LOG` is set, a
+config reload (SIGHUP or `decdn node reload`) keeps that filter and does not
+apply `observability.log_level`.
 
 **Escalate if seen:** a mismatch means either a corrupted local store or an
 origin (or upstream peer) serving bytes that do not match their address. Both
 are data-integrity faults — see [ADR 002](../adr/002-content-addressing.md).
 
-## Gossip / peer table degraded
+## Discovery / peer table degraded
 
-**Symptoms:** node not discovering peers; clients stop selecting it;
-`NodeAnnounce` from this node not seen by neighbours.
+**Symptoms:** node not discovering peers; clients stop selecting it; the DHT
+records this node publishes do not reach its neighbours.
 
 **Detect:**
 
 - `DecdnNoActiveStreams` (warning) — `decdn_streams_active == 0` across all
-  directions for 15 minutes (gossip degradation is one of several causes).
+  directions for 15 minutes (a discovery fault is one of several causes).
 - `decdn_iroh_*` transport-level metrics for connection failures (registered
   under the `decdn_iroh_` prefix per `crates/node/src/metrics.rs`).
 
@@ -1047,8 +1039,8 @@ identity rotation, host clock skew breaking TLS.
    /ip4/<public-ip>/udp/<port>/quic-v1`, one `--multiaddr` per configured
    address.
 2. If a peer's iroh key was rotated, neighbours referring to its prior
-   `NodeId` will not reconnect until they re-discover the new identity via
-   gossip. The node config carries no static bootstrap-peer list
+   `NodeId` will not reconnect until they read the new identity from the
+   on-chain registry. The node config carries no static bootstrap-peer list
    (`crates/common/src/config/types.rs` exposes `network.bind_port`,
    `network.relay_urls`, `network.external_addrs`, and `network.discovery`;
    the optional `network.discovery.peers` address book is keyed by `NodeId`,
@@ -1057,7 +1049,7 @@ identity rotation, host clock skew breaking TLS.
    rotation procedure.
 3. Inspect `decdn_iroh_socket_*` metrics for connect failures; high
    failure rates with low success rates indicate NAT/firewall problems
-   rather than gossip-layer issues.
+   rather than discovery-layer issues.
 4. Verify host time is synchronised (`chronyc tracking` /
    `timedatectl status`). Skew greater than the QUIC handshake tolerance
    breaks every connection silently.
@@ -1070,8 +1062,49 @@ voucher state persistence). A pool id repeats across deployments, so the key
 keeps them apart. Changing a `[[blockchain.payment_chains]]` entry's `chain_id`
 or `payment_pools` therefore drops nothing: the node serves the pools now
 configured, and the rows of a pool no longer configured stay in `lanes.redb`,
-`settle.redb` and `buyer.redb` untouched. Put the pool back
-in the list to redeem its unredeemed vouchers before its owner reclaims it.
+`settle.redb` and `buyer.redb` untouched. To redeem the unredeemed vouchers of
+such a pool, put it back in the list and restart. Do this before the capability
+behind each voucher expires and, if the owner closes the pool, before its dispute
+window ends: after either, the voucher pays nothing.
+
+**Before repointing:**
+
+1. While the node still points at the old deployment, set
+   `blockchain.redeem_threshold_micro_usdc = 1` and restart it. The redeemer
+   submits a chunk once the chunk's aggregate unredeemed total clears this
+   floor (default 0.05 USDC). It also redeems an idle lane alone once the lane
+   clears the chain's `redeem_idle_floor_micro_usdc` (default 0.01 USDC).
+   Smaller lanes can stay unredeemed at the defaults, so
+   `decdn_unredeemed_usdc` may never reach 0. A floor of 1 µUSDC lowers both:
+   the self-tick (`blockchain.redeem_interval_secs`) redeems every lane whose
+   pool can still pay — accepting that dust redeems at a gas loss.
+2. Wait at least two `redeem_interval_secs` after the restart (the gauge
+   shows its initial 0 until the first sweep runs), then wait for
+   `decdn_unredeemed_usdc` to read 0 — near-zero is enough on a node that is
+   still serving; the shutdown sweep is the final drain. With more than one
+   accepted pool, do not rely on this gauge: it shows only the pool swept last.
+   Wait instead for the `pending redeem` line of `decdn node earnings`, which
+   sums the lanes of every configured pool, including lanes on a pool that
+   cannot pay. Also check that
+   `decdn_redemption_skipped_insolvent_total` stays flat across a sweep:
+   lanes on a drained-but-`Open` pool are held, never enter the gauge, and
+   are only redeemable after the payer tops the pool up. While
+   the pool is not in the list the node does not redeem them, so decide about
+   them before proceeding. Then stop the node gracefully and confirm the log
+   has no `shutdown redeem deadline elapsed` warning; if it has one, start the
+   node on the old config and stop it again.
+3. Update the config (new deployment, and restore
+   `redeem_threshold_micro_usdc`) and restart.
+
+Startup also verifies the configured deployment before touching the store:
+`eth_chainId` must match the payment chain's `chain_id`, and each configured
+pool address must hold code that answers `PaymentPool.operatorBps()` and
+`PaymentPool.sweepDomain()`, views only `PaymentPool` declares. So a typo —
+including a sibling contract pasted from the same deploy manifest — aborts
+boot.
+
+Each buyer row carries its own chain id and `PaymentPool` address, and the buyer
+ignores a row from another deployment.
 
 ## A settlement ledger row that does not decode
 
@@ -1080,49 +1113,14 @@ in the list to redeem its unredeemed vouchers before its owner reclaims it.
 N log M does not decode` when a row in `settle.redb`'s `settlement_ledger_v2`
 table is not in this binary's layout. The redeemer keeps landing redemptions
 and keeps its paid watermarks; only the earnings figures are affected. The
-ledger shares `settle.redb` with the sent `redeemMany` hashes the node reads receipts for on boot, so do not move the
-file aside while a pool this node holds unredeemed vouchers on is closing.
-Wait until `decdn_unredeemed_usdc` reads 0. Then stop the node, move
-`settle.redb` aside and restart: the earnings history starts over, and
+ledger shares `settle.redb` with the sent `redeemMany` hashes the node reads
+receipts for on boot, so do not move the file aside while a pool this node holds
+unredeemed vouchers on is closing. Wait until `decdn_unredeemed_usdc` reads 0.
+With more than one accepted pool the gauge shows only the pool swept last, so
+watch that it stays 0 for at least two `blockchain.redeem_interval_secs`.
+Then stop the node, move `settle.redb` aside and restart: the earnings history starts over, and
 `covered_from` reads that boot. `decdn node earnings --address` still has the
 chain's record.
-
-**Before repointing:**
-
-1. While the node still points at the old deployment, set
-   `blockchain.redeem_threshold_micro_usdc = 1` and restart it. The redeemer
-   submits a chunk only when the chunk's aggregate unredeemed total clears
-   this floor, and every redeem path uses it, graceful shutdown included. At
-   the default (0.05 USDC), a batch of small lanes can sit under the floor and
-   `decdn_unredeemed_usdc` may never reach 0. With the floor at 1 µUSDC, the
-   self-tick (`blockchain.redeem_interval_secs`) redeems every lane whose
-   pool can still pay — accepting that dust redeems at a gas loss.
-2. Wait at least two `redeem_interval_secs` after the restart (the gauge
-   shows its initial 0 until the first sweep runs), then wait for
-   `decdn_unredeemed_usdc` to read 0 — near-zero is enough on a node that is
-   still serving; the shutdown sweep is the final drain. Also check that
-   `decdn_redemption_skipped_insolvent_total` stays flat across a sweep:
-   lanes on a drained-but-`Open` pool are held, never enter the gauge, and
-   are only redeemable after the payer tops the pool up. The repoint
-   forfeits them — they surface only in step 3's `forfeited_micro_usdc` —
-   so decide about them before proceeding. Then stop the node gracefully
-   and confirm the log has no `shutdown redeem deadline elapsed` warning;
-   if it has one, start the node on the old config and stop it again.
-3. Update the config (new deployment, and restore
-   `redeem_threshold_micro_usdc`) and restart. The boot logs one WARN per dropped lane
-   with its `pool_id`, `signer`, `provider`, and unredeemed value — the last
-   record of each claim — plus a summary WARN with `dropped_lanes`,
-   `undecodable_lanes`, and `forfeited_micro_usdc`. Capture these lines if
-   you need an audit trail, and tally from the final boot's summary line:
-   the per-lane lines repeat if a boot crashes mid-drop.
-
-Startup also verifies the configured deployment before touching the store:
-`eth_chainId` must match `blockchain.chain_id`, and the configured address
-must hold code that answers `PaymentPool.getRateBounds()`, a view only
-`PaymentPool` declares, so a typo — including a sibling contract pasted from
-the same deploy manifest — aborts boot instead of triggering the drop. Buyer pool rows are not dropped by this path. Each
-buyer row carries its own chain id and `PaymentPool` address, and the buyer
-ignores a row from another deployment.
 
 ## Sweeping the protocol share
 

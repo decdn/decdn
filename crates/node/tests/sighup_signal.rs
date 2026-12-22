@@ -2,11 +2,10 @@
 //!
 //! The unit tests in `runtime::reload::tests` stub out signal delivery
 //! and call `RuntimeReloadState::reload` directly. That covers the reload
-//! semantics, but it can't catch the bug the SIGHUP path was originally
-//! refactored to fix: re-creating the `tokio::signal::unix::Signal`
-//! every iteration of the runtime select loop drops signals delivered
-//! while a reload is in flight. These tests raise real signals at the
-//! installed `HupStream` / `ShutdownStreams` and assert the persistent
+//! semantics, but it can't catch a lost signal: re-creating the
+//! `tokio::signal::unix::Signal` every iteration of the runtime select
+//! loop drops signals delivered while a reload is in flight. These tests
+//! raise real signals at the installed `HupStream` / `ShutdownStreams` and assert the persistent
 //! stream observes them — a regression that re-installs per-iteration
 //! would either drop the second signal or hot-spin.
 //!
@@ -314,7 +313,7 @@ async fn persistent_sighup_observes_both_signals() {
 /// The reload-unit tests cover the in-process commit semantics; this
 /// test proves the SIGHUP path actually wires through to the live
 /// limiter. Without this we'd have no test exercising
-/// `runtime::reload::reload`'s `limiter_guard` arm against a real OS
+/// `RuntimeReloadState::reload`'s security section against a real OS
 /// signal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sighup_applies_security_changes() {

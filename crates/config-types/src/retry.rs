@@ -1,6 +1,6 @@
 //! Origin pull-through retry policy (#285) — the value type only.
 //!
-//! The retry *loop* (`run_with_retry`, jitter sleep) lives in
+//! The retry *loop* (`run_with_retry_classified`, jitter sleep) lives in
 //! `decdn-cache`; this crate carries just the operator-facing config struct
 //! so `decdn-common`/the CLI can describe the policy without linking the
 //! cache engine.

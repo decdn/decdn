@@ -130,7 +130,7 @@ pub struct HealthResponse {
 pub struct EvictRequest {
     /// Hex of the BLAKE3 hash to evict. Must be exactly 64 hex characters
     /// (mixed case accepted, optional `0x`/`0X` prefix tolerated); rejected
-    /// at the server with `INVALID_PARAMS` otherwise.
+    /// at the server with [`INVALID_PARAMS_CODE`] otherwise.
     pub hash: String,
     /// If `true`, return only the pre-evict snapshot (size, last access,
     /// pin status, already-evicted flag) without mutating cache state
@@ -938,12 +938,9 @@ pub trait AdminRpc {
 ///
 /// Goes through `alloy::primitives::hex::decode` (case-insensitive,
 /// `0x`/`0X`-prefix-tolerant) rather than `Hash::from_str` so operators
-/// may paste a `0x`-prefixed hash and get a uniform `INVALID_PARAMS`
-/// error on malformed input. (The leaf [`struct@Hash`]'s own `FromStr`
-/// is panic-free since #578 — unlike the old iroh-blobs `Hash::from_str`
-/// which fell through to a base32 decoder that panicked on a
-/// wrong-size output buffer — but it does not accept a `0x` prefix, so
-/// the alloy path is kept for the operator ergonomics.)
+/// may paste a `0x`-prefixed hash and get a uniform
+/// [`INVALID_PARAMS_CODE`] error on malformed input. (The leaf [`struct@Hash`]'s own `FromStr`
+/// does not accept a `0x` prefix.)
 ///
 /// # Errors
 /// Returns an [`ErrorObjectOwned`] with [`INVALID_PARAMS_CODE`] when the

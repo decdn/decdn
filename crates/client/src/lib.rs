@@ -983,14 +983,12 @@ impl RateAboveCeiling {
 /// stable `timed out` text for logs (and for the `!contains("timed out")`
 /// negative assertion in `node_to_node_pull_through`'s deadline test).
 ///
-/// Since #1134 it is raised by OUR OWN wall clocks only, and the message is
-/// deliberately stage-NEUTRAL because there are THREE of them: the shared
-/// `exchange` open bound (`PullDeadlines::open`), the optional overall
+/// It is raised by OUR OWN wall clocks only (#1134), and the message is
+/// deliberately stage-NEUTRAL because there are THREE of them: the open bound
+/// (`PullDeadlines::open`), over the dial and the exchange, the optional overall
 /// `hard_cap` the `test-util` wrappers apply, and the stall clock elapsing before
 /// the FIRST byte (`cumulative == 0`) in the streaming loop — where it is
-/// measuring the server's time-to-first-byte, not mid-stream inactivity. `decdn-node`
-/// also wraps `open_progressive_pull` in its per-candidate budget as belt-and-braces,
-/// which raises the same sentinel.
+/// measuring the server's time-to-first-byte, not mid-stream inactivity.
 ///
 /// The one thing it is NOT is a mid-stream STALL once bytes have flowed — that is
 /// [`PullStalled`], a fact about the PEER that scores its reputation, whereas this is a
@@ -999,9 +997,7 @@ impl RateAboveCeiling {
 /// == 0` carve-out is where the two loops draw the line (see [`PullStalled`]).
 ///
 /// Callers that want to name the stage add a `.context(…)` layer; `downcast_ref`
-/// still recovers the sentinel through it — pinned by
-/// `buyer_side_sentinels_survive_anyhow_downcast` in `decdn-node`'s `node_origin.rs`,
-/// not in this crate.
+/// still recovers the sentinel through it.
 #[derive(Debug, thiserror::Error)]
 #[error("upstream pull timed out after {after:?}")]
 #[cfg_attr(not(feature = "test-util"), non_exhaustive)]
@@ -1079,8 +1075,9 @@ pub struct UpstreamVoucherRejected {
 ///   arrives here: it is the code designated for MID-stream, and the mid-stream receive
 ///   arms wrap any `StreamError` into this sentinel (#1145 review).
 ///
-/// `node_origin::classify_refusal` is the consumer and matches this exhaustively, so a new
-/// wire code breaks that build rather than silently inheriting a verdict.
+/// [`verdict`] judges it: `VoucherRejected` by its reason, every other class as a
+/// [`RefusalCause`]. It matches the classes exhaustively, so a new wire code breaks the
+/// build rather than silently inheriting a verdict.
 ///
 /// Only the wire class is recoverable here, never the finer server-side
 /// `ServeRejectReason` — that collapse is intentional and must not be reversed.
@@ -1479,9 +1476,8 @@ impl PullDeadlines {
     /// fires. That is exactly backwards: a zero window makes the throughput floor demand
     /// progress over no time at all, so the streaming stage can never satisfy it.
     ///
-    /// The only thing standing between config and that state was a `> 0` check in a resolver
-    /// in another crate — the same advisory-invariant shape `ChunkData` had before #1088, and
-    /// the reason this type owns its bounds at all.
+    /// This type owns its bounds so that no caller depends on a `> 0` check in a config
+    /// resolver in another crate.
     pub const fn new(
         open: Duration,
         window: Duration,
@@ -1840,10 +1836,11 @@ where
 /// Like `stream_fetch`, but issues vouchers through a caller-owned shared
 /// [`PoolLedger`] so multiple concurrent pulls on ONE pool lane coordinate.
 ///
-/// The bug this fixes: each `stream_fetch`/`stream_fetch_tracked` call seeds its
-/// own voucher state from `ctx.prior_*`, so N concurrent pulls on the same lane
-/// each compute the next cumulative `amount` independently and collide — the node
-/// accepts exactly one and rejects the rest as `AmountRegression`. Passing every
+/// Each `stream_fetch`/`stream_fetch_tracked` call seeds its own voucher state
+/// from `ctx.prior_*`, so N concurrent pulls through them on the same lane each
+/// compute the next cumulative `amount` independently and collide — the node
+/// accepts exactly one and rejects the rest (`AmountRegression`, or `UnderFold`
+/// once the first chain has proved reveals). Passing every
 /// concurrent caller the SAME `&Arc<PoolLedger>` (shared across
 /// `tokio::spawn`/`join!`) serializes their voucher issuance through the
 /// ledger's mutex: each issue advances the cumulative `amount`/`bytes_delivered`

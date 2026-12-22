@@ -1643,7 +1643,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     // upstream provider on a cache miss it pays via the same pool mechanism,
     // acting as the client: a separate wallet-filled provider signs `approve` /
     // `openPool` / `topUp` / `closePool` / `reclaim`. It shares the persistent
-    // store (a distinct `buyer_pool_state_v1` table in `buyer.redb`) and re-derives
+    // store (a distinct `buyer_pool_state_v2` table in `buyer.redb`) and re-derives
     // the voucher domain the handler consumed above. The cache-miss hook that
     // *calls* `open_or_reuse_pool` is the `NodeOrigin` provisioned below (#831), gated
     // on `cache.node_to_node_pull_through_enabled`; the service is also held for
@@ -1862,7 +1862,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     // Walk the on-disk store (NOT `access_times_snapshot`, which is
     // eviction-recency state rather than the on-disk set) so every held (complete or
     // partial), non-evicted blob gets a `uniform(0, 40 min)` republish entry
-    // per ADR 022 §Bootstrap AC 15. On a transient list-error we degrade: the
+    // per ADR 022 § Bootstrap. On a transient list-error we degrade: the
     // steady-state `subscribe_inserts` path catches only blobs newly fetched
     // or blocks newly completed post-boot — blobs already on disk that get
     // cache-HIT requests are NOT re-scheduled until the next lag sweep or
@@ -1885,7 +1885,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     // Same counters and lines as the lag sweep's degradation: both are this one
     // derivation coming up short, and the boot case is the worse of the two —
     // it lasts the whole process lifetime rather than until the next lag
-    // (ADR 022 §Bootstrap AC 15 degraded).
+    // (ADR 022 § Bootstrap).
     snapshot.report_degradation(&infra.node_metrics, "cold start");
     let cold_start_count = republish_scheduler.seed_cold_start(
         snapshot
@@ -2417,7 +2417,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
 /// The signal streams (SIGHUP, SIGTERM) are registered **once** before
 /// the select loop and reused on every iteration. Re-creating
 /// `tokio::signal::unix::Signal` each iteration would race with signal
-/// delivery: a SIGHUP that arrives while `reload_runtime_config(..)` is
+/// delivery: a SIGHUP that arrives while [`RuntimeReloadState::reload`] is
 /// running would have nowhere to land if the future holding the
 /// `Signal` had already been dropped, and would be silently lost. The
 /// persistent stream queues the signal until the next `recv()` call

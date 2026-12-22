@@ -377,9 +377,6 @@ async fn run_publish_expect_failure(node: &NodeFixture, args: &[&str]) -> anyhow
     Ok(rendered)
 }
 
-/// Parse the `namespace_id` from a `decdn publish namespace create --json`
-/// receipt. The receipt is a single JSON object; take the last non-empty stdout
-/// line defensively (other `--json` CLI tests do the same).
 /// The last non-empty stdout line of a `--json` command, parsed.
 fn last_json_line(stdout: &[u8], command: &str) -> anyhow::Result<serde_json::Value> {
     let text = String::from_utf8_lossy(stdout);
@@ -391,6 +388,9 @@ fn last_json_line(stdout: &[u8], command: &str) -> anyhow::Result<serde_json::Va
     serde_json::from_str(line).with_context(|| format!("parse {command} JSON receipt"))
 }
 
+/// Parse the `namespace_id` from a `decdn publish namespace create --json`
+/// receipt. The receipt is a single JSON object; take the last non-empty stdout
+/// line defensively (other `--json` CLI tests do the same).
 fn parse_namespace_id(stdout: &[u8]) -> anyhow::Result<u64> {
     let text = String::from_utf8_lossy(stdout);
     let line = text
@@ -402,7 +402,7 @@ fn parse_namespace_id(stdout: &[u8]) -> anyhow::Result<u64> {
         serde_json::from_str(line).context("parse namespace-create JSON receipt")?;
     // `status`, not `submitted`, is what separates a confirmed create from a
     // broadcast whose receipt could not be read — both carry `submitted: true`,
-    // and only the first has an id to read. Matches `parse_ready_at` above.
+    // and only the first has an id to read.
     anyhow::ensure!(
         v["status"] == serde_json::json!("created"),
         "namespace create did not confirm (dry run, in flight, or failed?): {v}",

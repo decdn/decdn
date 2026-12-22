@@ -780,7 +780,7 @@ impl<'a> BuyerPoolTable<'a> {
     ///
     /// Guards the reclaim sweep against a lost update: between the sweep
     /// loading a closed pool and forgetting it, a concurrent
-    /// `open_or_reuse` may have opened a replacement under the same owner
+    /// `open_or_reuse_pool` may have opened a replacement under the same owner
     /// key. An unconditional [`Self::forget`] would delete the live
     /// replacement.
     ///

@@ -767,7 +767,7 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     }
 
     /// @dev The cumulative-`min` redemption core (ADR 003 § Redemption
-    ///      behavior) for the payee `msg.sender`. Returns the USDC `paid`, the
+    ///      and Close) for the payee `msg.sender`. Returns the USDC `paid`, the
     ///      paid-proportional `bytesPaid`, and the lane's new cumulative, or
     ///      zeros on a voucher that writes no state: a transient-empty one (an
     ///      unregistered signer, an expired capability, a cumulative at or

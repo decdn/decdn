@@ -249,11 +249,7 @@ pub trait Funder: Send + Sync {
 }
 
 /// Current unix time in microseconds (the requester-echoed
-/// [`decdn_protocol::client::StreamRequest::timestamp_us`]). Mirrors the CLI's
-/// `micros_now` (`crates/cli/src/commands/fetch.rs`) and the node's `now_micros`
-/// (`crates/node/src/node_origin/mod.rs`) — each caller of `open_progressive_pull`
-/// owns its own copy rather than sharing one across crate boundaries, and
-/// `PeerSource` needs the same one-liner here.
+/// [`decdn_protocol::client::StreamRequest::timestamp_us`]).
 fn micros_now() -> u64 {
     u64::try_from(
         SystemTime::now()

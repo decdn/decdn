@@ -831,12 +831,10 @@ contract OriginAssignmentTest is Test {
     }
 
     /// Event topic0s, frozen. `InterfaceFreeze` pins function selectors, so
-    /// nothing there covers events — and this redesign changed `OriginAdded`
-    /// from one indexed field plus an ABI-encoded array to three indexed fields
-    /// and an empty data section. That shape is what the node's `sol!` binding
-    /// decodes; drift makes every log undecodable, which the watcher swallows by
-    /// design (a `warn!` plus a counter). Without this the only gate is the anvil
-    /// e2e.
+    /// nothing there covers events. The Rust `sol!` binding mirrors these events
+    /// by hand, and the CLI reads the unseated operator from the `OriginRemoved`
+    /// log, which a drifted signature makes unfindable. Topic0 does not cover
+    /// which fields are `indexed`. Without this the only gate is the anvil e2e.
     function test_eventTopics_frozen() public pure {
         assertEq(
             OriginAssignment.OriginAdded.selector, keccak256("OriginAdded(uint256,address,address)"), "OriginAdded"
@@ -867,9 +865,9 @@ contract OriginAssignmentTest is Test {
     // Namespace enumeration
     // -----------------------------------------------------------------
     //
-    // Membership within a namespace was always readable via `getOrigins`; the
-    // key set was not, which is why a consumer had to replay the seating events
-    // from the deploy block just to learn which ids exist.
+    // `getOrigins` reads the membership of one namespace. `assignedNamespaces`
+    // enumerates the key set, so a consumer learns which ids exist without
+    // replaying the seating events.
 
     /// Nothing seated yet enumerates as empty rather than reverting.
     function test_assignedNamespaces_emptyBeforeAnySeat() public view {

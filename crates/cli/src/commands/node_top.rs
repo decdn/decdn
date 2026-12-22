@@ -219,7 +219,7 @@ fn format_uptime(secs: u64) -> String {
 
 /// Render the live-view table to `w`. Writing to `&mut impl Write`
 /// rather than stdout makes the formatter unit-testable and matches
-/// the `write_peers_table` pattern used elsewhere in the CLI.
+/// the `write_lanes_table` pattern in the `node` commands.
 pub(crate) fn write_top_table(
     w: &mut impl io::Write,
     metrics_url: &str,

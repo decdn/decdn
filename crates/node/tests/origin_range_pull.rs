@@ -1423,7 +1423,7 @@ async fn end_past_the_blob_is_served_clamped_not_refused() -> anyhow::Result<()>
 }
 
 /// Parse an inclusive-end HTTP byte-range header (`bytes=START-END`, the shape
-/// `HttpOrigin::fetch_range_data` emits) into `(start, end_inclusive)`.
+/// `HttpOrigin::range_at` emits) into `(start, end_inclusive)`.
 fn parse_byte_range(h: &str) -> Option<(u64, u64)> {
     let (a, b) = h.strip_prefix("bytes=")?.split_once('-')?;
     Some((a.parse().ok()?, b.parse().ok()?))
@@ -3714,11 +3714,12 @@ async fn concurrent_whole_blob_own_origin_misses_coalesce_to_one_pull() -> anyho
 /// twin of `concurrent_whole_blob_own_origin_misses_coalesce_to_one_pull`.
 ///
 /// Two distinct hashes keep the two fills independent at the registry layer;
-/// disjoint RANGES of one hash coalesce per `fill_session.rs`'s
-/// `claim_disjoint_both_own` / `disjoint_halves_do_not_attach`. The proof here: the origin serves EACH hash's
-/// ranged span exactly once (TWO fetches, one per hash — not one shared, not
-/// double), both clients receive their whole blob byte-exact, and the whole race
-/// completes inside a hard timeout (no wedge / no deadlock).
+/// disjoint RANGES of one hash each own their pull too, which
+/// `claim_disjoint_halves_both_own` in the cache crate's fill-registry tests
+/// covers. The proof here: the origin serves EACH hash's ranged span exactly once
+/// (TWO fetches, one per hash — not one shared, not double), both clients receive
+/// their whole blob byte-exact, and the whole race completes inside a hard timeout
+/// (no wedge / no deadlock).
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)]
 async fn two_concurrent_disjoint_own_origin_misses_two_fetches_no_wedge() -> anyhow::Result<()> {

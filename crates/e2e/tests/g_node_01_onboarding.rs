@@ -281,7 +281,7 @@ async fn run_journey() -> anyhow::Result<()> {
     );
     // The registration must bind the key this daemon is ACTUALLY serving under.
     // A `setup` that registered some other id would leave the node unroutable
-    // and — since #1030 — permanently unable to sell, so this is the one field
+    // and permanently unable to sell (#1030), so this is the one field
     // worth cross-checking against the live process rather than against config.
     let live_node_id = node.current_node_id().await?;
     let live_hex = format!(

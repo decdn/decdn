@@ -280,8 +280,7 @@ impl LaneId {
 pub type PoolKey = (Deployment, B256);
 
 /// Per-lane delivery state: the validated voucher watermark, the lane-wide
-/// cumulative byte counter that feeds voucher reconstruction (ADR 003 §Voucher
-/// wire format — `bytes_delivered` is not on the wire), and the bytes of that
+/// cumulative bytes its claim covers, and the bytes of that
 /// payment the lane's streams have claimed (ADR 003 § Credit Window).
 ///
 /// Credit belongs to a stream. Each proof claims a share of the lane's payment
@@ -1326,7 +1325,7 @@ impl ClientHandler {
             warming_credit: deps.warming_credit,
             relay_foreign_namespaces: deps.relay_foreign_namespaces,
             // A handler with no clock wired (tests) reads the live wall clock on
-            // every call, exactly as before #1792 item 4.
+            // every call.
             coarse_clock: deps
                 .coarse_clock
                 .unwrap_or_else(|| Arc::new(crate::coarse_clock::CoarseClock::new())),
@@ -2352,9 +2351,9 @@ impl ClientHandler {
     /// without any chain access.
     ///
     /// `remaining` is a chain quantity read from `getPool`; the handler does not
-    /// hold an RPC client, so **E4 threads `remaining` to every call site** (from
-    /// the pool view's held `getPool` read, cached like
-    /// `withdrawn_cache`). This method owns only the policy arithmetic.
+    /// hold an RPC client, so every call site passes `remaining` in from the
+    /// pool view's held `getPool` read. This method owns only the policy
+    /// arithmetic.
     pub(super) fn pool_remaining_covers_window(
         &self,
         remaining: U256,
@@ -2641,10 +2640,9 @@ async fn read_first_message(recv: &mut RecvStream) -> Result<FirstMessage, Strea
 /// stream has not carried it yet, and a rollover voucher when the chain is
 /// spent. A metering voucher never credits a whole chunk, even when its
 /// rollover advances the lane's watermark, so the outstanding chunk stays
-/// outstanding until its reveal lands (see `voucher_credit_delta`). Three
-/// messages is the real worst case for a well-behaved payer: two zero-credit
-/// vouchers (re-anchor, roll) and then the reveal. The rest of the budget of 8
-/// is slack.
+/// outstanding until its reveal lands. Three messages is the real worst case for
+/// a well-behaved payer: two zero-credit vouchers (re-anchor, roll) and then the
+/// reveal. The rest of the budget of 8 is slack.
 ///
 /// The bound matters because without it a payer could hold a stream open
 /// indefinitely with a run of zero-credit vouchers, each one refreshing the

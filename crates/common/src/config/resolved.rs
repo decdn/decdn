@@ -161,8 +161,9 @@ pub struct ResolvedBlockchain {
     /// out-of-band (e.g. a tighter per-pool approval policy).
     pub buyer_max_approve: bool,
     /// The node's refundable floor `M` (base units, `µUSDC`), sized per ADR
-    /// 003 § Sizing (`M = k·ρ·B·Δ`). The node stops serving a pool once its
-    /// remaining on-chain balance minus `M` can no longer cover one chunk.
+    /// 003 § Pool solvency and the refundable floor `M` (`M = k·ρ·B·Δ`). The
+    /// node stops serving a pool once its remaining on-chain balance minus `M`
+    /// can no longer cover one chunk.
     /// Defaults to 1 USDC (`1_000_000` `µUSDC`).
     pub pool_min_remaining_deposit_micro_usdc: u64,
     /// The node warns when its operator's deposit pays fewer than this many

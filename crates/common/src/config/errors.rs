@@ -19,21 +19,19 @@
 //! SIGHUP path, so the caller — which is the only layer that knows whether a
 //! `tracing` subscriber exists yet — decides how to render it.
 
-/// Field labels that participate in a `has_field` cascade-suppression guard.
-///
-/// These are the only labels whose exact string is load-bearing for
-/// *correctness*: a producing-site `push`/`try_with` and a guarding-site
-/// `has_field` (e.g. `resolve_identity_into` and
-/// `ensure_region_when_publishing_global_into`) must agree byte-for-byte, or
-/// the cascade-suppression guard silently degrades and a misleading second
-/// error bubbles up. Naming them as constants makes that coupling
-/// refactor-safe.
-///
-/// Add a new constant here only when introducing a new `has_field` guard.
-/// The other ~60 non-guarded labels stay inline literals — they appear only
-/// in operator output, never in a guard, so promoting them all would defeat
-/// the point of singling these two out.
+/// Field label of the node's region. No `has_field` guard reads it.
 pub(crate) const IDENTITY_REGION: &str = "identity.region";
+/// Field label of the data directory, which a `has_field` cascade-suppression
+/// guard reads.
+///
+/// Its exact string is load-bearing for *correctness*: the producing-site
+/// `push` in `resolve_identity_into` and the guarding-site `has_field` in
+/// `resolve_config` must agree byte-for-byte, or the guard silently degrades
+/// and a misleading second error bubbles up. Naming the label as a constant
+/// makes that coupling refactor-safe.
+///
+/// Add a constant for each new `has_field` guard. Labels that appear only in
+/// operator output stay inline literals.
 pub(crate) const IDENTITY_DATA_DIR: &str = "identity.data_dir";
 
 /// How loud a [`ConfigNotice`] is.
@@ -226,8 +224,7 @@ impl ConfigDiagnostics {
     /// Match is exact-string, not prefix: a problem recorded under
     /// `cache.origins[0]` does *not* make `has_field("cache.origins")`
     /// true. Cascade guards must use the same label the producing site
-    /// used (see [`IDENTITY_REGION`] / [`IDENTITY_DATA_DIR`] for the
-    /// labels currently participating in guards).
+    /// used (see [`IDENTITY_DATA_DIR`]).
     pub(crate) fn has_field(&self, field: &str) -> bool {
         self.problems.iter().any(|p| p.field == field)
     }

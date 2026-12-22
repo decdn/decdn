@@ -5817,8 +5817,7 @@ fn resolve_blockchain_applies_default_receipt_poll_interval_when_absent() -> any
 fn resolve_blockchain_accepts_min_and_in_range_receipt_poll_interval() -> anyhow::Result<()> {
     // Pins the inclusive floor (exactly MIN is accepted, guarding an
     // off-by-one regression to `>`) and that an in-range value is preserved
-    // through resolution rather than clamped. Mirrors the
-    // `accepts_min_watchdog_interval` boundary test.
+    // through resolution rather than clamped.
     let dir = data_dir_with_keystore()?;
     let cli = BlockchainArgs {
         origin_assignment_address: None,

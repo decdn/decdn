@@ -22,7 +22,8 @@ use crate::rate_limit::{PeerRateLimiter, RateLimitConfig, RateLimitMetricsSink, 
 /// difference: a refusal is not counted here. A refused stream is an inbound
 /// failure, and the client handler's dispatch sink counts every failed end on
 /// exactly one reason ([`crate::metrics::INBOUND_FAILURE_REASONS`]), so it
-/// counts the refusal on `rejected_per_peer` when the stream ends.
+/// counts the refusal on `decdn_serve_rate_limit_rejected_per_peer_total` when
+/// the stream ends.
 struct ServeRateLimitMetrics(Arc<Metrics>);
 
 impl RateLimitMetricsSink for ServeRateLimitMetrics {

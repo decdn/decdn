@@ -578,11 +578,12 @@ impl DhtHandler {
         peer: AuthenticatedNodeId,
         req: wire::BatchStoreRequest,
     ) -> Result<wire::BatchStoreAck, u32> {
-        // Step 1: batch-level holder check. AC 19's size cap (≤ 256) is
-        // already enforced at wire decode (`deserialize_batch_hashes` →
-        // `MALFORMED_MESSAGE`), so by the time we're here `hashes.len()`
-        // is in range. `peer.node_id()` is the explicit assertion that we are
-        // comparing the wire `holder` against the authenticated identity.
+        // Step 1: batch-level holder check. The size cap
+        // (`MAX_BATCH_STORE_HASHES`) is already enforced at wire decode
+        // (`deserialize_batch_entries` → `MALFORMED_MESSAGE`), so by the time
+        // we're here `entries.len()` is in range. `peer.node_id()` is the
+        // explicit assertion that we are comparing the wire `holder` against
+        // the authenticated identity.
         if req.holder != peer.node_id() {
             self.metrics.dht_store_rejected_holder_mismatch();
             tracing::debug!(
@@ -996,7 +997,7 @@ async fn read_dht_request(
             // ADR 005: an unknown enum discriminant closes with
             // UNSUPPORTED_MESSAGE (0x01), not MALFORMED_MESSAGE (0x03). A
             // genuine parse fault (in-range discriminant, bad payload — e.g.
-            // an over-cap `BatchStore` rejected by `deserialize_batch_hashes`)
+            // an over-cap `BatchStore` rejected by `deserialize_batch_entries`)
             // stays MALFORMED.
             let app_code = if is_unknown_variant::<wire::DhtMessage>(&frame) {
                 APP_ERR_UNSUPPORTED_MESSAGE
@@ -1026,12 +1027,11 @@ async fn read_dht_request(
             // request set. Response variants on a server-accepted stream
             // close with `APP_ERR_UNSUPPORTED_MESSAGE`: the handler is a
             // request-only endpoint; responses belong on the client side.
-            // `BatchStore` is a request the handler now implements (#648)
-            // — it routes through `handle_batch_store`. Note an oversize
+            // `BatchStore` routes through `handle_batch_store` (#648). An oversize
             // `BatchStore` (> `MAX_BATCH_STORE_HASHES`) never reaches this
-            // match: `deserialize_batch_hashes` rejects it at the
+            // match: `deserialize_batch_entries` rejects it at the
             // `decode_message` step above, which maps to
-            // `APP_ERR_MALFORMED_MESSAGE` (AC 19).
+            // `APP_ERR_MALFORMED_MESSAGE` (ADR 022 § STORE Flow).
             match msg {
                 wire::DhtMessage::FindNode(req) => Ok(DhtServerRequest::FindNode(req)),
                 wire::DhtMessage::FindValue(req) => Ok(DhtServerRequest::FindValue(req)),

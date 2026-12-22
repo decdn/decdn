@@ -203,8 +203,8 @@ async fn a_faulted_pull_still_streams_the_held_prefix() {
 /// An encode fault is terminal, and a second call must say so rather than report
 /// the range as delivered.
 ///
-/// The distinction is the whole point: `serve_leg` reads `Ok(None)` as
-/// `done_delivering` and writes `StreamEnd`, so a producer that answered a second
+/// The distinction is the whole point: `serve_leg` reads `Ok(None)` as the end of
+/// the delivery and writes `StreamEnd`, so a producer that answered a second
 /// call with `None` would tell the client a truncated blob was complete — and the
 /// client would pay the closing voucher for it. The cache-hit twin pins the same
 /// rule in `a_mid_export_fault_propagates`.

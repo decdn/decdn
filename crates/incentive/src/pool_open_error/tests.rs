@@ -128,7 +128,7 @@ fn unrelated_string_revert_is_contract_revert() {
 #[test]
 fn unknown_revert_selector_is_contract_revert() {
     // A 4-byte selector that matches none of the insufficient-deposit
-    // errors (e.g. `ProviderNotActive`) → generic contract revert.
+    // errors (e.g. `PoolNotOpen`) → generic contract revert.
     let data = Bytes::from(vec![0xde, 0xad, 0xbe, 0xef, 0x00, 0x00]);
     assert_eq!(
         PoolOpenFailureReason::classify_revert_data(Some(&data)),
