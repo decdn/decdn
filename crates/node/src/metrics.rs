@@ -172,11 +172,17 @@ pub enum CapabilityIntakeDropReason {
     /// The 65-byte owner signature does not parse, for example an invalid
     /// recovery byte. A client-side signing bug.
     MalformedSignature,
-    /// The signature recovers to neither the pool owner nor an issuer the node
-    /// could confirm active: a key the owner never named, a revoked issuer, or
-    /// an issuer read that faulted or that no round took in time. One of the two drops the node
-    /// logs at `warn`.
+    /// The signature recovers to neither the pool owner nor an active issuer of
+    /// the pool: a key the owner never named, or a revoked issuer. One of the
+    /// two drops the node logs at `warn`.
     WrongOwner,
+    /// The signature recovers to a key other than the pool owner, and the
+    /// issuer read for that key faulted or found no read round in time, so the
+    /// node cannot confirm the key as an issuer. A rising value points at the
+    /// chain endpoint or at admission-read load (see
+    /// `decdn_serve_admit_read_slot_timeouts_total`), not at a client signing
+    /// bug.
+    IssuerUnconfirmed,
     /// The owner signature recovers to no address, for example a high-`s`
     /// signature outside the contract's verifiable set.
     InvalidSignature,
@@ -190,11 +196,12 @@ pub enum CapabilityIntakeDropReason {
 impl CapabilityIntakeDropReason {
     /// Every variant. [`Metrics::new`] materializes one child per entry, so
     /// each `reason` series exports at zero from startup.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::ExpiryZero,
         Self::NotEoaSignature,
         Self::MalformedSignature,
         Self::WrongOwner,
+        Self::IssuerUnconfirmed,
         Self::InvalidSignature,
         Self::StoreFailed,
     ];
@@ -881,7 +888,7 @@ pub struct DecdnMetrics {
     /// the slot wait, so the node sent no read (#2706). A pool or signer timeout
     /// refuses the request `NotFound` and counts on
     /// `decdn_serve_stream_rejected_pool_unconfirmed_total`. An issuer timeout
-    /// drops the capability and counts on the `wrong_owner` reason of
+    /// drops the capability and counts on the `issuer_unconfirmed` reason of
     /// `decdn_capability_intake_dropped_total`. Next to timeouts on
     /// `decdn_rpc_requests_total` it says the endpoint is slow; next to `ok`
     /// there, that more reads are queued than the rounds carry.

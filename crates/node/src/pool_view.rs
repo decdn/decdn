@@ -192,7 +192,7 @@ pub trait PoolView: Send + Sync + std::fmt::Debug {
     /// - `Some(u64::MAX)` — an active issuer.
     /// - `Some(t)` — a revoked issuer, valid through `t`.
     /// - `None` — the read faulted or found no round in time; intake drops the
-    ///   capability.
+    ///   capability on the `issuer_unconfirmed` reason.
     ///
     /// The default answers `Some(0)`: the bare [`PoolProjection`] and test
     /// doubles hold no chain. The production wrapper

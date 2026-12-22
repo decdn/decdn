@@ -1186,7 +1186,8 @@ pub struct ClientHandler {
     /// remote peer triggers it at will.
     unknown_lane_warn: WarnThrottle,
     /// Throttle for the `warn!` on a capability whose owner signature recovers
-    /// an address other than the pool owner. A remote peer triggers it at will.
+    /// a key that is neither the pool owner nor a confirmed issuer of the pool.
+    /// A remote peer triggers it at will.
     /// Each event also counts on the `wrong_owner` reason of
     /// `decdn_capability_intake_dropped_total`.
     wrong_owner_warn: WarnThrottle,
@@ -1695,34 +1696,52 @@ impl ClientHandler {
         // #1789 item 2: the ecrecover is cached keyed by the full signed
         // material, so a client that re-sends the same capability on every
         // request (the documented recovery path for a lost lane) skips it. The
-        // two drop reasons stay distinct in the log: a malformed signature is a
-        // client-side signing bug, while a well-formed signature recovering to
-        // the wrong address is operator-actionable — usually a client still
-        // signing against an owner the pool has since transferred away.
+        // drop reasons stay distinct in the log. A signature that recovers to
+        // no address is a client-side signing bug. A key the chain confirms is
+        // neither the owner nor an active issuer is operator-actionable at
+        // `warn` — usually a client still signing against an owner the pool
+        // has since transferred away. An issuer read that faults or finds no
+        // round in time logs at `debug` and counts on `issuer_unconfirmed`.
         let recovered = self.recover_capability_owner(&grant, route.voucher_domain());
         match recovered {
             CapabilityVerifyOutcome::Owner(owner) if owner == pool_owner => {}
-            CapabilityVerifyOutcome::Owner(recovered)
-                if self
-                    .is_issuer(deployment, &grant, recovered, priority)
-                    .await => {}
             CapabilityVerifyOutcome::Owner(recovered) => {
-                if let Some(suppressed) = self.wrong_owner_warn.admit() {
-                    tracing::warn!(
-                        %pool_id,
-                        %signer,
-                        error = %decdn_incentive::capability::CapabilityError::WrongOwner {
-                            expected: pool_owner,
-                            recovered,
-                        },
-                        suppressed,
-                        interval = ?self.wrong_owner_warn.interval(),
-                        "dropping capability: owner verification failed"
-                    );
+                match self
+                    .is_issuer(deployment, &grant, recovered, priority)
+                    .await
+                {
+                    Some(true) => {}
+                    Some(false) => {
+                        if let Some(suppressed) = self.wrong_owner_warn.admit() {
+                            tracing::warn!(
+                                %pool_id,
+                                %signer,
+                                error = %decdn_incentive::capability::CapabilityError::WrongOwner {
+                                    expected: pool_owner,
+                                    recovered,
+                                },
+                                suppressed,
+                                interval = ?self.wrong_owner_warn.interval(),
+                                "dropping capability: owner verification failed"
+                            );
+                        }
+                        self.metrics
+                            .capability_intake_dropped(CapabilityIntakeDropReason::WrongOwner);
+                        return None;
+                    }
+                    None => {
+                        tracing::debug!(
+                            %pool_id,
+                            %signer,
+                            %recovered,
+                            "dropping capability: issuer read unconfirmed"
+                        );
+                        self.metrics.capability_intake_dropped(
+                            CapabilityIntakeDropReason::IssuerUnconfirmed,
+                        );
+                        return None;
+                    }
                 }
-                self.metrics
-                    .capability_intake_dropped(CapabilityIntakeDropReason::WrongOwner);
-                return None;
             }
             CapabilityVerifyOutcome::Invalid => {
                 tracing::debug!(
@@ -1767,9 +1786,12 @@ impl ClientHandler {
         Some(lane)
     }
 
-    /// Whether `key` is an active issuer of `pool_id`: the pool view's
-    /// `issuerValidUntil` read is `u64::MAX`. A key never set, a revoked key, a
-    /// read fault, or no pool view all answer `false`, and the grant drops.
+    /// Whether `key` is an active issuer of `pool_id`: `Some(true)` when the
+    /// pool view's `issuerValidUntil` read is `u64::MAX`. A key never set or a
+    /// revoked key answers `Some(false)`, and so does a node with no pool view,
+    /// since no chain is wired. A read that faults or finds no read round in
+    /// time answers `None`: the issuer status is unconfirmed. The grant drops
+    /// on any answer but `Some(true)`.
     ///
     /// The deadline a revocation sets is for capabilities nodes took before
     /// it: a lane that already holds one still lands it with its next
@@ -1786,9 +1808,9 @@ impl ClientHandler {
         grant: &SignedCapability,
         key: Address,
         priority: crate::pool_view::ReadPriority,
-    ) -> bool {
+    ) -> Option<bool> {
         let Some(view) = self.pool_view(deployment) else {
-            return false;
+            return Some(false);
         };
         let pool_id = grant.capability.pool_id;
         let priority = if self.lane_holds(deployment, grant).await {
@@ -1796,7 +1818,9 @@ impl ClientHandler {
         } else {
             crate::pool_view::ReadPriority::Other
         };
-        view.issuer_valid_until(pool_id, key, priority).await == Some(u64::MAX)
+        view.issuer_valid_until(pool_id, key, priority)
+            .await
+            .map(|valid_until| valid_until == u64::MAX)
     }
 
     /// Whether the signer's lane on this node holds exactly `grant`: its cap,
