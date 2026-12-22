@@ -594,10 +594,10 @@ impl PoolContext {
         Ok(self.with_client_binding(binding))
     }
 
-    /// Attach a pool owner capability so this context's `cdn/client/v1`
-    /// requests carry it to the serving node at session start, letting the
-    /// node register `client_signer` on that signer's first on-chain
-    /// redemption (ADR 003 §Capability delegation). Pass the
+    /// Attach a pool owner capability, which every `cdn/client/v1` request of
+    /// this context carries. A node opens a lane for `client_signer` only from
+    /// a capability presented to it, and attaches the capability to its first
+    /// redemption for the signer (ADR 003 §Capability delegation). Pass the
     /// `SignedCapability` produced by `buyer_pool::self_owned_lane_ctx` /
     /// `issue_self_capability`; a capability whose `signer` doesn't match
     /// `client_signer` or that fails owner-signature recovery only ever hurts
@@ -646,8 +646,8 @@ pub fn sign_client_binding(
 
 /// Build the trailing [`StreamRequestExt`]: the context's client identity
 /// binding and owner capability, when it carries them. Applied by
-/// [`exchange`], the single request site, so the capability rides the same
-/// session-start request as the binding. Every open sends the same request:
+/// [`exchange`], the single request site, so the capability rides every
+/// request beside the binding. Every open sends the same request:
 /// a discovery open and a pull differ only in whether a voucher follows.
 fn request_ext(ctx: &PoolContext) -> StreamRequestExt {
     StreamRequestExt {
