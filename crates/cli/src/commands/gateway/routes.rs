@@ -65,8 +65,9 @@ pub(super) const MAX_MISSING: usize = 4096;
 /// The seconds a held route is served for after the routes root last answered
 /// for its path.
 const MAX_AGE_SECS: u64 = 3600;
-/// The reads of paths with no held route that one minute allows a host.
-const READS_PER_HOST_PER_MINUTE: u32 = 600;
+/// The reads of paths with no held route that one minute allows a host. A
+/// restart drops every held route, so a busy host's paths all spend it then.
+const READS_PER_HOST_PER_MINUTE: u32 = 6000;
 /// The rechecks of held routes that one minute allows a host.
 const RECHECKS_PER_HOST_PER_MINUTE: u32 = 6000;
 /// How long one read may take.
