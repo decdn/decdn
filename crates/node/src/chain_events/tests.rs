@@ -5,9 +5,8 @@ use super::*;
 /// caller's context composes onto something diagnostic. `start_paused` lets
 /// tokio auto-advance to the deadline, so this costs no wall-clock time.
 ///
-/// This is the mechanism every self-bounding sink read relies on (the
-/// `nodeIdOf` / `scope_check` pattern), so it is pinned here rather than at
-/// each call site.
+/// This is the mechanism every self-bounding chain read relies on, so it is
+/// pinned here rather than at each call site.
 #[tokio::test(start_paused = true)]
 async fn timed_bounds_a_hanging_call_at_the_default() {
     let hang = std::future::pending::<std::result::Result<u64, std::io::Error>>();

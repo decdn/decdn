@@ -999,9 +999,7 @@ impl RateAboveCeiling {
 /// == 0` carve-out is where the two loops draw the line (see [`PullStalled`]).
 ///
 /// Callers that want to name the stage add a `.context(…)` layer; `downcast_ref`
-/// still recovers the sentinel through it — pinned by
-/// `buyer_side_sentinels_survive_anyhow_downcast` in `decdn-node`'s `node_origin.rs`,
-/// not in this crate.
+/// still recovers the sentinel through it.
 #[derive(Debug, thiserror::Error)]
 #[error("upstream pull timed out after {after:?}")]
 #[cfg_attr(not(feature = "test-util"), non_exhaustive)]
@@ -1079,8 +1077,7 @@ pub struct UpstreamVoucherRejected {
 ///   arrives here: it is the code designated for MID-stream, and the mid-stream receive
 ///   arms wrap any `StreamError` into this sentinel (#1145 review).
 ///
-/// `node_origin::classify_refusal` is the consumer and matches this exhaustively, so a new
-/// wire code breaks that build rather than silently inheriting a verdict.
+/// [`verdict`] is the consumer: it maps each class to a [`RefusalCause`].
 ///
 /// Only the wire class is recoverable here, never the finer server-side
 /// `ServeRejectReason` — that collapse is intentional and must not be reversed.

@@ -2044,8 +2044,8 @@ impl BuyerPoolStore for WriteOnlyFault {
     }
 }
 
-/// Faults only `forget_if_pool`, so a test can hold a foreign row that
-/// refuses to be dropped — the one state `drop_foreign_row` returns `false`
+/// Faults only `forget_if_pool`, so a test can hold a stale row that
+/// refuses to be dropped — the one state `drop_stale_row` returns `false`
 /// for. Every other operation is the real in-memory store.
 struct ForgetFault(MemoryBuyerPoolStore);
 impl BuyerPoolStore for ForgetFault {

@@ -1643,7 +1643,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     // upstream provider on a cache miss it pays via the same pool mechanism,
     // acting as the client: a separate wallet-filled provider signs `approve` /
     // `openPool` / `topUp` / `closePool` / `reclaim`. It shares the persistent
-    // store (a distinct `buyer_pool_state_v1` table in `buyer.redb`) and re-derives
+    // store (a distinct `buyer_pool_state_v2` table in `buyer.redb`) and re-derives
     // the voucher domain the handler consumed above. The cache-miss hook that
     // *calls* `open_or_reuse_pool` is the `NodeOrigin` provisioned below (#831), gated
     // on `cache.node_to_node_pull_through_enabled`; the service is also held for
@@ -2417,7 +2417,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
 /// The signal streams (SIGHUP, SIGTERM) are registered **once** before
 /// the select loop and reused on every iteration. Re-creating
 /// `tokio::signal::unix::Signal` each iteration would race with signal
-/// delivery: a SIGHUP that arrives while `reload_runtime_config(..)` is
+/// delivery: a SIGHUP that arrives while [`RuntimeReloadState::reload`] is
 /// running would have nowhere to land if the future holding the
 /// `Signal` had already been dropped, and would be silently lost. The
 /// persistent stream queues the signal until the next `recv()` call

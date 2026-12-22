@@ -48,8 +48,8 @@ const KEYSTORE_PASSWORD: &str = "pool-reclaim-precheck-e2e-password";
 /// A password that cannot decrypt the keystore: any step that reaches the
 /// unlock with it fails on the keystore, not on the pre-check.
 const WRONG_PASSWORD: &str = "not-the-keystore-password";
-/// Past `PAYMENT_DISPUTE_WINDOW` (48 h in `BaseProtocolDeploy.s.sol`). A longer
-/// governed window makes step 4 fail loudly, never pass vacuously.
+/// Past `DEFAULT_DISPUTE_WINDOW` (48 h in `DeployPaymentPool.s.sol`). A longer
+/// deployed window makes step 4 fail loudly, never pass vacuously.
 const PAST_DISPUTE_WINDOW_SECS: u64 = 49 * 3_600;
 /// Standard journey tier (see [`decdn_e2e::timeout`] for the tier rule).
 const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::STANDARD;

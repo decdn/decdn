@@ -792,11 +792,11 @@ mod error_codes {
         Ok(())
     }
 
-    /// A `BatchStore` carrying more than `MAX_BATCH_STORE_HASHES` (256)
+    /// A `BatchStore` carrying more than `MAX_BATCH_STORE_HASHES` (192)
     /// hashes → `APP_ERR_MALFORMED_MESSAGE` (0x03), stream-close-without-
-    /// ack (ADR 022 §STORE Flow / AC 19). The oversize `hashes` vec is
+    /// ack (ADR 022 §STORE Flow / AC 19). The oversize `entries` vec is
     /// rejected at the wire-decode boundary
-    /// (`deserialize_batch_hashes`), which `frame_err_code` maps to
+    /// (`deserialize_batch_entries`), which `frame_err_code` maps to
     /// `MALFORMED_MESSAGE`. The publisher is expected to split the set,
     /// not back off.
     #[tokio::test(flavor = "multi_thread")]
@@ -1646,7 +1646,7 @@ mod batch_store_client {
         spin_up_looping_staked_server_with_cap(client_id, u32::MAX).await
     }
 
-    /// [`spin_up_looping_staked_server`] with a dispatch limiter of
+    /// [`spin_up_looping_participating_server`] with a dispatch limiter of
     /// `max_concurrent_handlers = cap`.
     #[allow(clippy::type_complexity)]
     pub(super) async fn spin_up_looping_staked_server_with_cap(

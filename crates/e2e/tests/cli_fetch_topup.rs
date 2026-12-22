@@ -487,13 +487,12 @@ async fn run_multi_interval_topup() -> anyhow::Result<()> {
         .context("mint buyer USDC")?;
 
     // Pre-open the pool ourselves and wait for the node to observe it, rather
-    // than letting the CLI's own `open_or_reuse` race the node's chain watcher.
+    // than letting the CLI's own `open_or_reuse_pool` race the node's chain watcher.
     // A blind retry loop that re-invokes the WHOLE `decdn get` process on ANY
     // failure — including ones unrelated to the race — would let a second
-    // invocation resume from whatever the first one flushed via the
-    // function-ENTRY `resume_offset(existing_partial_len(...))` path (unrelated
-    // to this fix, and pre-existing), which would corrupt the very cost
-    // measurement this test exists to take. Pre-clearing the race keeps this
+    // invocation resume from the bytes the first one kept beside its
+    // destination, which would corrupt the very cost measurement this test
+    // exists to take. Pre-clearing the race keeps this
     // test to exactly ONE `decdn get` invocation, so the recovery top-up
     // branch is the only thing that can move the byte offset.
     let deployment = Deployment {

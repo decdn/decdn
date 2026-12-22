@@ -30,7 +30,7 @@
 //!   * both hops price at the same rate, because the ADR 041 buy-margin gate
 //!     (`serve_economics.policy = "margin"`, the default) caps the SERVER's
 //!     upstream buy at its own sell rate — a higher provider rate is refused as
-//!     below-margin, so the CLI test's `HIGH_RATE` trick does not transfer to the
+//!     below-margin, so the CLI test's high node rate does not transfer to the
 //!     node-to-node leg. The blob is made expensive by size, not by an
 //!     asymmetric rate.
 //!
@@ -79,7 +79,7 @@ const CHUNK_GROUP: usize = 16 * 1024;
 /// buy at its own sell rate, so an equal provider rate clears the gate in the
 /// market regime while a higher one would be refused as below-margin.
 ///
-/// The rate, the provider's refundable floor `M` ([`PROVIDER_MIN_REMAINING`]), and
+/// The rate, the provider's refundable floor `M` ([`POOL_MIN_REMAINING`]), and
 /// the SERVER's working deposit ([`SERVER_WORKING_DEPOSIT`]) are sized together
 /// under `MAX_RATE_PER_MB` (1000) so the open-gate and exhaust-mid-blob
 /// inequalities hold for this node-to-node exhaust-mid-pull scenario.

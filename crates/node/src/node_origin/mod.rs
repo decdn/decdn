@@ -338,11 +338,10 @@ fn classify_pool_open_arm(err: &anyhow::Error) -> PoolOpenArm {
 ///
 /// Returns the [`PullMiss`] this failure is (#1560), so a pool open that failed because
 /// of a fault in THIS node is not answered to the client as an absent blob. That matters
-/// more than the buyer-key case #1560 was filed for: the loudest node-wide buyer faults in
-/// this crate all land here, each of which would otherwise sign every client a
-/// clean `NotFound` — a poisoned `opens_in_flight` mutex ("this node can no longer
-/// open a buyer pool to ANY provider and must be restarted"), an unreadable buyer pool
-/// store ("can neither open nor reuse a pool until the store recovers"), a store WRITE
+/// for more than a broken buyer key: the loudest node-wide buyer faults in this crate all
+/// land here, each of which would otherwise sign every client a clean `NotFound` — an
+/// unreadable buyer pool store ("can neither open nor reuse a pool until the store
+/// recovers"), a store WRITE
 /// that leaves a deposit untracked, an open task that does not run to completion, a lane
 /// whose already-paid watermark cannot be established, and a wallet that cannot fund a
 /// deposit.
@@ -475,7 +474,7 @@ fn record_pool_open_failure(
     // or a poisoned lock.
     //
     // This is a catch-all that defaults to the LOUDER verdict, which is the opposite
-    // discipline from `PullMiss::for_verdict` (deliberately catch-all-free so no future
+    // discipline from [`PullMiss::for_cause`] (deliberately catch-all-free so no future
     // variant inherits an answer). The inversion is intended and is the policy for this
     // ladder: attribution here comes from a marker the raising site attaches, so an unmarked
     // arrival is by definition a leg nobody classified — and an unclassified failure of our
@@ -1512,7 +1511,7 @@ async fn open_candidate(
         Err(err) => {
             // A `0x10` shed is the peer ANSWERING — "not now" — not the peer being
             // unreachable (#1986). It gets what a handler-level `NotFound` refusal
-            // gets in `classify_refusal`: the pair is suppressed for the short TTL so
+            // gets in [`classify_pull_failure`]: the pair is suppressed for the short TTL so
             // a retry burst stops re-spending an open slot on it, and no reputation
             // outcome is recorded.
             if err.downcast_ref::<UpstreamRateLimited>().is_some() {

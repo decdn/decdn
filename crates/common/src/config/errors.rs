@@ -23,8 +23,8 @@
 ///
 /// These are the only labels whose exact string is load-bearing for
 /// *correctness*: a producing-site `push`/`try_with` and a guarding-site
-/// `has_field` (e.g. `resolve_identity_into` and
-/// `ensure_region_when_publishing_global_into`) must agree byte-for-byte, or
+/// `has_field` (e.g. `resolve_identity_into` and the `IDENTITY_DATA_DIR`
+/// check in `resolve_config`) must agree byte-for-byte, or
 /// the cascade-suppression guard silently degrades and a misleading second
 /// error bubbles up. Naming them as constants makes that coupling
 /// refactor-safe.

@@ -314,7 +314,7 @@ async fn persistent_sighup_observes_both_signals() {
 /// The reload-unit tests cover the in-process commit semantics; this
 /// test proves the SIGHUP path actually wires through to the live
 /// limiter. Without this we'd have no test exercising
-/// `runtime::reload::reload`'s `limiter_guard` arm against a real OS
+/// `RuntimeReloadState::reload`'s security section against a real OS
 /// signal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sighup_applies_security_changes() {

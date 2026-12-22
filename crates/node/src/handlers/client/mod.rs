@@ -2352,9 +2352,9 @@ impl ClientHandler {
     /// without any chain access.
     ///
     /// `remaining` is a chain quantity read from `getPool`; the handler does not
-    /// hold an RPC client, so **E4 threads `remaining` to every call site** (from
-    /// the pool view's held `getPool` read, cached like
-    /// `withdrawn_cache`). This method owns only the policy arithmetic.
+    /// hold an RPC client, so every call site passes `remaining` in from the
+    /// pool view's held `getPool` read. This method owns only the policy
+    /// arithmetic.
     pub(super) fn pool_remaining_covers_window(
         &self,
         remaining: U256,
@@ -2641,7 +2641,7 @@ async fn read_first_message(recv: &mut RecvStream) -> Result<FirstMessage, Strea
 /// stream has not carried it yet, and a rollover voucher when the chain is
 /// spent. A metering voucher never credits a whole chunk, even when its
 /// rollover advances the lane's watermark, so the outstanding chunk stays
-/// outstanding until its reveal lands (see `voucher_credit_delta`). Three
+/// outstanding until its reveal lands. Three
 /// messages is the real worst case for a well-behaved payer: two zero-credit
 /// vouchers (re-anchor, roll) and then the reveal. The rest of the budget of 8
 /// is slack.

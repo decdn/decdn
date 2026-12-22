@@ -552,7 +552,7 @@ impl HolderSnapshot {
 /// re-probing — the hash stays out of the announce set until the memo expires,
 /// which bounds how long a blip suppresses it and is why the fault TTL is
 /// capped below the positive TTL. Skipping is still a hash this node holds and
-/// does not announce, so each one counts toward `origin_probe_faults` —
+/// does not announce, so each one counts toward `ownership_probe_faults` —
 /// otherwise an origin-only node drops its own store-only content on a blip and
 /// reports a healthy snapshot.
 ///

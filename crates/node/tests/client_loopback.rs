@@ -1122,7 +1122,7 @@ async fn read_exact_chunks(recv: &mut RecvStream, expect: u64) -> anyhow::Result
 }
 
 /// Assert the server has PARKED — that it has sent nothing beyond what was already
-/// read and is blocked in `collect_voucher` awaiting a voucher we are withholding.
+/// read and is blocked in the proof wait, awaiting a voucher we are withholding.
 ///
 /// This is the credit-exposure bound, checked as an ABSENCE and therefore robust
 /// under parallel test load: a correct pipelining node cannot send past the credit
@@ -2240,7 +2240,7 @@ async fn idle_fixture_with_cache(
 }
 
 /// A raw `cdn/client/v1` delivery parked at its closing-voucher exchange: every
-/// chunk has been read, and the server is blocked in `collect_voucher` awaiting
+/// chunk has been read, and the server is blocked in the proof wait, awaiting
 /// payment — so its `serve_stream` future is genuinely held in the serve loop's
 /// `inflight` set, for as long as the test declines to pay.
 struct StalledDelivery {
@@ -2464,7 +2464,7 @@ fn ensure_graceful_idle_close(err: &ConnectionError) -> anyhow::Result<()> {
 /// already pins the `inflight.is_empty()` gate itself (it kills the same
 /// delete/invert mutations); what is new here is the PARK POINT and the
 /// settlement assertions — the server sits past the whole blob in
-/// `collect_voucher`, with every byte on the wire and payment pending, so this
+/// the proof wait, with every byte on the wire and payment pending, so this
 /// is the test that fails if the deferral is ever narrowed to the request-read
 /// phase alone (e.g. by moving the reaper inside `serve_stream`).
 #[tokio::test(flavor = "multi_thread")]
@@ -4922,7 +4922,7 @@ async fn client_sub_interval_blob_serves_below_one_interval_cost() -> anyhow::Re
 
 /// The #1516 gate reserves remaining HEADROOM, not the gross deposit. Both
 /// deposit authorities — `LaneState::advance_presigned` off-chain and
-/// `PaymentPool._redeemVoucher` on-chain — compare the *cumulative*
+/// `PaymentPool._applyVoucher` on-chain — compare the *cumulative*
 /// voucher amount, so a long-lived lane that has already claimed most of its
 /// cap has almost nothing left to spend. Here the gross deposit (100) is ten
 /// times the window's cost and would sail through a gross-deposit check, while
@@ -4989,12 +4989,9 @@ async fn client_spent_down_pool_is_refused_pre_serve() -> anyhow::Result<()> {
 /// which is the shape `decdn get -o` sends when continuing a partial
 /// download. The gate must price only the remaining tail, not the whole blob.
 ///
-/// This is the arm with teeth. `decdn get` treats a `NotFound` on a resume as
-/// evidence the partial file may belong to another blob, so it rewinds to
-/// `byte_offset = 0` and re-downloads — and re-pays for — everything it already
-/// had (`crates/cli/src/commands/fetch.rs`, `resume_may_be_stale`). A gate that
-/// mispriced a resume as the whole blob would therefore not merely refuse: it
-/// would silently double the user's bill on every interrupted large fetch.
+/// This is the arm with teeth. A gate that priced a resume as the whole blob
+/// would refuse a pool that can pay for the tail, so an interrupted large fetch
+/// could not finish on the deposit it has left.
 ///
 /// Sized so the two readings diverge: a 1.4 MiB blob resumed at 1 MiB leaves a
 /// ~0.4 MiB tail costing 4, while the whole blob would cost 14 and one window
@@ -5918,7 +5915,7 @@ impl decdn_node::pool_view::PoolView for ForgottenPoolView {
 
 /// A [`PoolView`](decdn_node::pool_view::PoolView) for a funded pool that reads
 /// `Open` until the test flips `closing`, then `Closing` with `deadline`: the
-/// owner calls `initiateClose` under a live stream. Admission reads `Open`, so
+/// owner calls `closePool` under a live stream. Admission reads `Open`, so
 /// the stream starts; the admission gate refuses a `Closing` pool.
 #[derive(Debug)]
 struct ClosesMidStreamPoolView {
@@ -6487,7 +6484,7 @@ async fn forgotten_pool_stops_a_serve_miss_stream() -> anyhow::Result<()> {
     assert_own_origin_spine(&metrics)
 }
 
-/// The owner calls `initiateClose` under a live cache-hit stream: the `deliver`
+/// The owner calls `closePool` under a live cache-hit stream: the `deliver`
 /// loop stops the stream at the next re-check, although the dispute deadline
 /// is far off and the pool's `remaining` still funds it.
 #[tokio::test(flavor = "multi_thread")]
@@ -9797,9 +9794,8 @@ async fn register_lane_is_idempotent_and_preserves_watermark() -> anyhow::Result
 /// pre-populates the store and drops the origin).
 ///
 /// The engine is opened with an `Arc<CacheMetrics>` (returned) so callers can
-/// assert `pull_through_bytes`, the origin egress the node spent, and
-/// `origin_fetches`, the buffered populates it ran. `open` wires no metrics, so
-/// both would read zero there.
+/// assert `pull_through_bytes`, the origin egress the node spent. `open` wires
+/// no metrics, so the counter would read zero there.
 async fn empty_cache_with_fs_origin(
     payload: &[u8],
 ) -> anyhow::Result<(
@@ -12983,10 +12979,8 @@ async fn an_oversized_request_frame_is_refused_on_its_prefix() -> anyhow::Result
     Ok(())
 }
 
-/// The first `chunks_frame` bytes of `wire`, framed as `ChunkData` messages of at
-/// most [`LYING_FRAME`] bytes each — a raw upstream's byte stream, hand-rolled so
-/// a test can then append more (over-send) or swap in the wrong bytes
-/// (hash-mismatch).
+/// Most payload bytes in one `ChunkData` message a [`serve_lying_stream`]
+/// upstream sends.
 const LYING_FRAME: usize = 64 * 1024;
 
 /// Bao interleaved WIRE bytes for the whole of `payload` (content plus proof, ADR

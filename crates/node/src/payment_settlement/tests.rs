@@ -1051,7 +1051,7 @@ fn expired_registration_covers_no_floor() {
 
 /// An unregistered signer (`cap == 0 && expiry == 0`) is unconstrained — it
 /// has spent nothing on-chain and admits on its presented capability — and a
-/// second call within [`UNREGISTERED_AUTH_TTL`] is served from cache with no
+/// second call within [`POOL_REFRESH_INTERVAL`] is served from cache with no
 /// further `getAuthorization`.
 #[tokio::test]
 async fn unregistered_signer_is_unconstrained_and_cached() -> Result<()> {

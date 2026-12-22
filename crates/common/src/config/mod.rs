@@ -480,9 +480,6 @@ pub fn resolve_config(
     let mut bag = ConfigDiagnostics::new();
 
     let identity = resolve_identity_into(&cli.identity, file.identity.as_ref(), &mut bag);
-    // A region that was supplied but failed `normalize_region` is already
-    // reported under `identity.region`; the cross-section publish check
-    // must not also fire (see `ensure_region_when_publishing_global_into`).
     // A data_dir we could not determine becomes a `/nonexistent` placeholder
     // (see `resolve_identity_into`); the keystore/cache-dir derived from it
     // would surface as a "cannot access" cascade on top of the real
@@ -1545,10 +1542,10 @@ fn resolve_blockchain_into(
     let redeem_threshold_micro_usdc = file
         .and_then(|b| b.redeem_threshold_micro_usdc)
         .unwrap_or(DEFAULT_REDEEM_THRESHOLD_MICRO_USDC);
-    // A `0` threshold would withdraw on every accepted voucher — burning gas
-    // per MB and reverting on-chain (`NothingToWithdraw`) for any zero-delta
-    // re-hint. Reject it; operators wanting aggressive redemption set a small
-    // positive value (base units, µUSDC).
+    // A `0` threshold would redeem on every accepted voucher, and burn gas on
+    // a redemption that pays nothing for any zero-delta re-hint. Reject it;
+    // operators wanting aggressive redemption set a small positive value
+    // (base units, µUSDC).
     bag.check_with(
         redeem_threshold_micro_usdc > 0,
         "blockchain.redeem_threshold_micro_usdc",

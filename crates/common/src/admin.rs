@@ -130,7 +130,7 @@ pub struct HealthResponse {
 pub struct EvictRequest {
     /// Hex of the BLAKE3 hash to evict. Must be exactly 64 hex characters
     /// (mixed case accepted, optional `0x`/`0X` prefix tolerated); rejected
-    /// at the server with `INVALID_PARAMS` otherwise.
+    /// at the server with [`INVALID_PARAMS_CODE`] otherwise.
     pub hash: String,
     /// If `true`, return only the pre-evict snapshot (size, last access,
     /// pin status, already-evicted flag) without mutating cache state

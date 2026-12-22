@@ -368,7 +368,7 @@ async fn node_to_node_pull_through_two_hops() -> anyhow::Result<()> {
 //
 // The raw framed-message primitives these tests hand-roll (`read_client_msg`,
 // `write_client_msg`, `accept_one`) live in `support` so the other client
-// binaries can share them; only the test-specific `lying_upstream` is local.
+// binaries can share them.
 // ===========================================================================
 
 /// Sad path: opening the upstream delivery stream fails (#746).

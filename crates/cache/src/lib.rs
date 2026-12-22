@@ -120,7 +120,7 @@ pub use serve_store::{EncodeStream, PresentRangeWatch, ServeStore};
 /// The config-vocabulary hash type (`decdn_config_types::Hash`), re-exported so
 /// callers can build a [`DeniedHashes`] / [`PinnedHashes`] without taking a
 /// direct dependency on the leaf crate. Distinct from [`struct@Hash`], which is
-/// the iroh-blobs store hash — see the `hash_bridge` conversions.
+/// the iroh-blobs store hash; [`to_store_hash`] and [`from_store_hash`] convert.
 pub use decdn_config_types::Hash as LeafHash;
 pub use decdn_config_types::{
     Bytes, CircuitBreakerPolicy, DEFAULT_USER_AGENT, DeniedHashes, HashParseError, OriginKind,

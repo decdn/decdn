@@ -2391,7 +2391,7 @@ pub struct DecdnMetrics {
     /// a refresh read finds it closed or absent. The wire reason is
     /// `PoolExhausted`; this counter separates the close from a drained pool
     /// (`serve_stream_midstream_pool_exhausted`). A nonzero rate means owners
-    /// call `initiateClose` under live streams instead of draining the pool
+    /// call `closePool` under live streams instead of draining the pool
     /// first; the owner opens a new pool. A `warn!` names each stopped stream.
     pub serve_stream_midstream_pool_closed: Counter,
     /// `decdn_serve_pool_recheck_stale_total`: mid-stream pool-solvency
@@ -2898,10 +2898,8 @@ impl Metrics {
 /// including a one-expression transform of the argument (`sat(n)`,
 /// `i64::from(flag)`), which several entries do. Recorders whose body needs
 /// more than that — branching, multiple statements, or touching `Metrics`'s own
-/// `Mutex` state — do not fit this shape: the per-watcher downtime recorders
-/// (which edge-trigger off a `Mutex<Option<Instant>>` `down_since` field) have
-/// their own `watcher_downtime_recorders!` family below; anything else stays
-/// hand-written in the `impl` block above. There is no
+/// `Mutex` state — do not fit this shape and stay hand-written in the `impl`
+/// block above. There is no
 /// `Counter`/`Gauge` token to pick because the op is written explicitly per
 /// entry; the one dangerous confusion, calling `dec()` on a `Counter`, does not
 /// compile because `Counter` has no `dec()` (a wrong `set`/`inc` on the right

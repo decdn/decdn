@@ -103,7 +103,7 @@ async fn verify_voucher_advances_candidate() {
 }
 
 /// A voucher at-or-below the lane watermark — a concurrent sibling raced ahead
-/// — is `AlreadySatisfied`: `verify_voucher` returns Ok WITHOUT advancing the
+/// — is already satisfied: `verify_voucher` returns Ok WITHOUT advancing the
 /// candidate watermark. It must NOT reject (that would kill an honest lagging
 /// stream, #1699).
 #[test]
