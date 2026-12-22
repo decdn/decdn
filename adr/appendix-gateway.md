@@ -533,10 +533,13 @@ segment except the RFC 3986 unreserved characters is percent-encoded, so a
 `+` reaches an object store as `%2B`, never as a space.
 
 A read is `GET` of one object, with no redirect. The answer is 200 with 32
-bytes, or 404 when the path has no route. Any other answer is a read fault.
-A plain object store answers it: an S3, R2 or B2 bucket, or a CDN in front
-of one. Its host turns listing off, so a path that nothing links to stays
-unknown.
+bytes, or 404 or 403 when the path has no route. Any other answer is a read
+fault. A plain object store answers it: an S3, R2 or B2 bucket, or a CDN in
+front of one. Its host turns listing off, so a path that nothing links to
+stays unknown. With listing off, S3 answers 403 for a missing object, so the
+gateway cannot tell a missing route from a refused read. Thus when a
+bucket's permissions break, its paths have no route until a read succeeds
+again, at most 1 minute after the repair.
 
 The route object can carry a `Cache-Control` header, as object metadata. It
 is the publisher's cache setting for the file at the path. The gateway
@@ -623,10 +626,11 @@ never push a route out. A restart drops them.
   removal. A `no-cache` or a `no-store` counts as a lifetime of 0, also next
   to an age, so the recheck time is 30 seconds. With no header, or a header
   with none of these values, it is 5 minutes.
-- **Removed.** A 404 replaces the held route, and the path falls through.
+- **Removed.** A 404 or 403 replaces the held route, and the path falls
+  through.
 - **Read fault.** A read fault keeps the held route, and the next request
   after 1 minute tries again. With no held route, the path answers 502.
-- **Missing.** The gateway keeps a 404 for 1 minute.
+- **Missing.** The gateway keeps a 404 or 403 for 1 minute.
 - **Budgets.** Each host has two budgets, and neither can spend the other.
   In one minute, the gateway makes at most 6,000 reads of paths with no held
   route, and at most 6,000 rechecks of held routes. Past the first budget, a

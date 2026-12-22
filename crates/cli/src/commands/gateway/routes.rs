@@ -2,9 +2,10 @@
 //! root that the host's DNS record names ([`super::custom_host`]).
 //!
 //! The object at `<routes>/<path>` holds the 32-byte BLAKE3 hash of the file
-//! at `path`. A read is one `GET` by key: 200 with 32 bytes, or 404 when the
-//! path has no route. The domain's owner controls the routes root, and the
-//! capabilities scoped to the host pay for the hashes its routes name.
+//! at `path`. A read is one `GET` by key: 200 with 32 bytes, or 404 or 403
+//! when the path has no route. The domain's owner controls the routes root,
+//! and the capabilities scoped to the host pay for the hashes its routes
+//! name.
 //!
 //! The route object's own `Cache-Control` is the publisher's setting for the
 //! file. It is held with the route and returned with the file, unchanged.
@@ -103,7 +104,8 @@ impl Route {
 pub(super) enum Read {
     /// 200 with a 32-byte hash.
     Route(Route),
-    /// 404: the path has no route.
+    /// 404 or 403: the path has no route. S3 answers 403 for a missing
+    /// object when the reader may not list the bucket.
     Missing,
     /// Any other answer, a body of another length, or no answer.
     Fault,
@@ -211,9 +213,17 @@ impl Fetch for Http {
             };
             match response.status() {
                 reqwest::StatusCode::NOT_FOUND => Read::Missing,
+                reqwest::StatusCode::FORBIDDEN => {
+                    tracing::debug!(
+                        %url,
+                        "route read answered 403; reading it as no route. If the route exists, \
+                         check the bucket's permissions"
+                    );
+                    Read::Missing
+                }
                 reqwest::StatusCode::OK => read_route(response).await,
                 status => {
-                    tracing::debug!(%url, %status, "route read answered neither 200 nor 404");
+                    tracing::debug!(%url, %status, "route read answered none of 200, 403 and 404");
                     Read::Fault
                 }
             }
@@ -394,7 +404,7 @@ impl Budget {
 #[derive(Debug)]
 struct Inner {
     routes: Fifo<Held>,
-    /// When the routes root answered 404 for each path.
+    /// When the routes root answered that each path has no route.
     missing: Fifo<u64>,
     /// The reads of paths with no held route.
     reads: Budget,
