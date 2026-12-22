@@ -13,7 +13,11 @@
 //! `http://[<ns>-]<hash32>.localhost:<port>/` (`site`), so its pages run
 //! isolated from every other bundle and from the gateway, with no extension.
 //! `/` serves the bundle's `index.html` (or a file list), `/<path>` the entry
-//! at `<path>`, and a directory path its `index.html`; HTML, SVG and scripts
+//! at `<path>`, and a directory path its `index.html`. A path with no entry
+//! and no directory serves the entry `<path>.html`, when its last segment
+//! has no `.`; a path that names nothing answers 404 with the bundle's root
+//! `404.html`, or with a line of text. `GET` and `HEAD` resolve a path in
+//! that one order (`site::lookup`). HTML, SVG and scripts
 //! are served as themselves, with no `Content-Security-Policy`, as a web
 //! host serves a site: a page calls the APIs and loads the assets it names,
 //! and a publisher who wants a policy ships it in the page as a `<meta
@@ -2455,7 +2459,9 @@ impl Gateway {
     }
 
     /// `uri` answered out of the cache alone, at no pull: a blob, a bundle
-    /// entry, or a site's `index.html`, whose response bytes the cache holds
+    /// entry (on a site, the entry [`site::lookup`] resolves the path to,
+    /// its `404.html` included), or a site's `index.html`, whose response
+    /// bytes the cache holds
     /// ([`Self::cache_hit`]), at a size the gateway knows with no pull. The
     /// manifest comes from what the gateway already holds
     /// ([`Self::known_manifest`]). An empty blob and an unsatisfiable range
@@ -2473,18 +2479,38 @@ impl Gateway {
             return None;
         };
         let manifest;
+        // Whether the entry is the site's `404.html`, the body of a 404.
+        let mut names_nothing = false;
         let (hash, path, size) = if matches!(uri.target, UriTarget::Blob) {
             (uri.hash, name, Some(self.blob_size(uri.hash).await?))
         } else {
-            let wanted = match &uri.target {
-                UriTarget::BundleEntry(path) => path.as_str(),
-                UriTarget::Bundle if present == Present::Site => "index.html",
-                _ => return None,
-            };
             let cap_mb = manifest_cap_mb(self.common.max_blob_mb());
             manifest = self.known_manifest(uri.hash, cap_mb).await?.ok()?;
-            let entry = manifest.entries.iter().find(|e| e.path == wanted)?;
+            let exact = |wanted: &str| manifest.entries.iter().find(|e| e.path == wanted);
+            let entry = match &uri.target {
+                UriTarget::BundleEntry(path) if present == Present::Site => {
+                    match site::lookup(&manifest, path) {
+                        site::Lookup::Entry(entry) => entry,
+                        site::Lookup::NotFound(Some(page)) => {
+                            names_nothing = true;
+                            page
+                        }
+                        site::Lookup::Directory | site::Lookup::NotFound(None) => return None,
+                    }
+                }
+                UriTarget::BundleEntry(path) => exact(path)?,
+                UriTarget::Bundle if present == Present::Site => exact("index.html")?,
+                _ => return None,
+            };
             (entry.hash, Some(entry.path.as_str()), entry.size)
+        };
+        let range = range.filter(|_| !names_nothing);
+        let status = |response| {
+            if names_nothing {
+                not_found_page(response)
+            } else {
+                response
+            }
         };
         let name = served_name(hash, path);
         let extent = match Extent::of(size, range, rewrites(present, path.unwrap_or(&name))) {
@@ -2492,10 +2518,12 @@ impl Gateway {
             Err(size) => return Some(not_satisfiable(size)),
         };
         if size == Some(0) {
-            return Some(empty_entry(&name, hash, present));
+            return Some(status(empty_entry(&name, hash, present)));
         }
         let engine = self.cache_hit(hash, &extent).await?;
-        self.from_cache(engine, hash, path, &extent, present).ok()
+        self.from_cache(engine, hash, path, &extent, present)
+            .ok()
+            .map(status)
     }
 
     /// Serve what `uri` names, as `present` says, paid by `paying` for the
@@ -2722,10 +2750,13 @@ impl Gateway {
 
     /// One bundle entry, by its literal manifest path. A path the manifest
     /// lacks answers 404, and so does a blob that is not a manifest or a
-    /// malformed one ([`Self::manifest`]). On a site, a path that names a
-    /// directory with an `index.html` redirects to the directory, with the
-    /// request's query kept ([`to_directory`]). The entry is served as
-    /// [`Self::sized_entry`] serves it.
+    /// malformed one ([`Self::manifest`]). A site resolves the path as
+    /// [`site::lookup`] orders it: a path that names a directory with an
+    /// `index.html` redirects to the directory, with the request's query
+    /// kept ([`to_directory`]); a path with no entry serves the page
+    /// `<path>.html`; and a path that names nothing answers 404 with the
+    /// bundle's root `404.html`, when it has one ([`not_found_page`]). The
+    /// entry is served as [`Self::sized_entry`] serves it.
     async fn entry(
         self: &Arc<Self>,
         manifest_hash: [u8; 32],
@@ -2740,19 +2771,28 @@ impl Gateway {
             Ask::Head => (None, None),
         };
         let manifest = self.manifest(manifest_hash, namespace, pays).await?;
-        if let Some(entry) = manifest.entries.iter().find(|e| e.path == path) {
-            return self
-                .sized_entry(entry, namespace, pays, present, range)
-                .await;
+        let found = if present == Present::Site {
+            site::lookup(&manifest, path)
+        } else {
+            manifest
+                .entries
+                .iter()
+                .find(|e| e.path == path)
+                .map_or(site::Lookup::NotFound(None), site::Lookup::Entry)
+        };
+        match found {
+            site::Lookup::Entry(entry) => {
+                self.sized_entry(entry, namespace, pays, present, range)
+                    .await
+            }
+            site::Lookup::Directory => Ok(to_directory(manifest_hash, path, query)),
+            // The page is the body of a 404, whole: it takes no range.
+            site::Lookup::NotFound(Some(page)) => self
+                .sized_entry(page, namespace, pays, present, None)
+                .await
+                .map(not_found_page),
+            site::Lookup::NotFound(None) => Ok(no_entry(path)),
         }
-        let index = format!("{path}/index.html");
-        if present == Present::Site && manifest.entries.iter().any(|e| e.path == index) {
-            return Ok(to_directory(manifest_hash, path, query));
-        }
-        Ok(text(
-            StatusCode::NOT_FOUND,
-            &format!("the bundle has no entry {path:?}\n"),
-        ))
     }
 
     /// A bundle as a whole: on a site, its `index.html` when it has one;
@@ -3163,8 +3203,11 @@ impl Gateway {
     /// which the gateway pulls once and caches, so the request costs no pull
     /// of the entry. A directory answers for its `index.html`, and the root
     /// for the bundle's; a response the gateway would rewrite has no length.
-    /// A path that names a directory redirects to it with `query` kept, as
-    /// `GET` does. `scope` is the host, when a namespace's pointer named the
+    /// A path resolves as `GET` resolves it ([`site::lookup`]): one that
+    /// names a directory redirects to it with `query` kept, one with no
+    /// entry answers for the page `<path>.html`, and one that names nothing
+    /// answers 404, with the headers of the bundle's root `404.html` when it
+    /// has one. `scope` is the host, when a namespace's pointer named the
     /// site. A `visitor` with no clearance gets only a manifest the gateway
     /// holds.
     async fn head_site(
@@ -3225,39 +3268,21 @@ impl Gateway {
                 Err(e) => return pull_failed(e, &uri, true),
             }
         };
-        let path = match &uri.target {
+        match &uri.target {
             // The root is the bundle's `index.html`, else its listing: a page
             // with no fixed length.
-            UriTarget::Bundle => {
-                if manifest.entries.iter().any(|e| e.path == "index.html") {
-                    "index.html"
-                } else {
-                    return head_response(
-                        "text/html; charset=utf-8",
-                        None,
-                        site.hash,
-                        Present::Site,
-                    );
-                }
-            }
-            UriTarget::BundleEntry(path) => path.as_str(),
-            _ => return text(StatusCode::BAD_REQUEST, "unsupported URI target\n"),
-        };
-        let Some(entry) = manifest.entries.iter().find(|e| e.path == path) else {
-            let index = format!("{path}/index.html");
-            if manifest.entries.iter().any(|e| e.path == index) {
-                return to_directory(site.hash, path, query);
-            }
-            return text(
-                StatusCode::NOT_FOUND,
-                &format!("the bundle has no entry {path:?}\n"),
-            );
-        };
-        let name = path.rsplit('/').next().unwrap_or(path);
-        let content_type = site::content_type(name);
-        let essence = content_type.split(';').next().unwrap_or_default();
-        let length = entry.size.filter(|_| Rewrite::for_type(essence).is_none());
-        head_response(&content_type, length, entry.hash, Present::Site)
+            UriTarget::Bundle => match manifest.entries.iter().find(|e| e.path == "index.html") {
+                Some(index) => site_head(index),
+                None => head_response("text/html; charset=utf-8", None, site.hash, Present::Site),
+            },
+            UriTarget::BundleEntry(path) => match site::lookup(&manifest, path) {
+                site::Lookup::Entry(entry) => site_head(entry),
+                site::Lookup::Directory => to_directory(site.hash, path, query),
+                site::Lookup::NotFound(Some(page)) => not_found_page(site_head(page)),
+                site::Lookup::NotFound(None) => no_entry(path),
+            },
+            _ => text(StatusCode::BAD_REQUEST, "unsupported URI target\n"),
+        }
     }
 
     /// Hand the pull of `hash` to the worker, capped at `max_blob_mb` and at
@@ -4196,6 +4221,37 @@ fn head_response(
     response
         .body(full(String::new()))
         .unwrap_or_else(|_| text(StatusCode::INTERNAL_SERVER_ERROR, "bad head response\n"))
+}
+
+/// The `HEAD` answer for `entry` on a site: the type its name gives, its hash
+/// as the entity tag, and its declared size as the length, unless the gateway
+/// rewrites the type as it streams.
+fn site_head(entry: &decdn_client::bundle::ManifestEntry) -> Response<Body> {
+    let path = entry.path.as_str();
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let content_type = site::content_type(name);
+    let essence = content_type.split(';').next().unwrap_or_default();
+    let length = entry.size.filter(|_| Rewrite::for_type(essence).is_none());
+    head_response(&content_type, length, entry.hash, Present::Site)
+}
+
+/// The plain 404 for an entry `path` that a bundle lacks.
+fn no_entry(path: &str) -> Response<Body> {
+    text(
+        StatusCode::NOT_FOUND,
+        &format!("the bundle has no entry {path:?}\n"),
+    )
+}
+
+/// `response`, the answer that serves a site's root `404.html`, as the answer
+/// to a path that names nothing: the page's headers and body with status 404.
+/// An answer that does not serve the page (a refusal by size, a notice list)
+/// keeps its own status.
+fn not_found_page(mut response: Response<Body>) -> Response<Body> {
+    if response.status() == StatusCode::OK {
+        *response.status_mut() = StatusCode::NOT_FOUND;
+    }
+    response
 }
 
 /// The answer to a request for `uri` whose pull ended with `e`: a blob that

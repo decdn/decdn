@@ -413,7 +413,7 @@ impl Content {
             .map(|(path, bytes)| {
                 serde_json::json!({
                     "path": path,
-                    "hash": format!("b3:{}", blake3::hash(bytes).to_hex()),
+                    "hash": blake3::hash(bytes).to_hex().as_str(),
                     "size": bytes.len(),
                 })
             })

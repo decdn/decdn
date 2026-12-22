@@ -27,6 +27,7 @@
 use std::net::SocketAddr;
 
 use data_encoding::BASE32_NOPAD;
+use decdn_client::bundle::{BundleManifest, ManifestEntry};
 use hyper::{HeaderMap, Method, StatusCode};
 use url::Url;
 
@@ -269,6 +270,49 @@ pub(super) fn content_type(name: &str) -> String {
     } else {
         guess.essence_str().to_owned()
     }
+}
+
+/// The root entry a site serves, with status 404, for a path that names
+/// nothing.
+const NOT_FOUND_PAGE: &str = "404.html";
+
+/// What a site answers for an entry path.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Lookup<'m> {
+    /// The entry to serve at the requested URL: the entry at the path, or
+    /// the page `<path>.html`.
+    Entry(&'m ManifestEntry),
+    /// The path names a directory with an `index.html`: a redirect to
+    /// `<path>/`.
+    Directory,
+    /// The path names nothing: status 404, with the bundle's root `404.html`
+    /// as the body when it has one.
+    NotFound(Option<&'m ManifestEntry>),
+}
+
+/// What a site answers for `path`, an entry path with no leading `/`, where a
+/// directory path (`<dir>/`) already names its `index.html`. The order is
+/// fixed, so every gateway gives one answer for one bundle
+/// (`adr/appendix-gateway.md` § Site paths): the entry at `path`; the
+/// directory `path`, when `<path>/index.html` is an entry; the entry
+/// `<path>.html`, when the last segment of `path` has no `.`; else nothing,
+/// with the root `404.html`. `GET` and `HEAD` both resolve here.
+pub(super) fn lookup<'m>(manifest: &'m BundleManifest, path: &str) -> Lookup<'m> {
+    let entry = |wanted: &str| manifest.entries.iter().find(|e| e.path == wanted);
+    if let Some(found) = entry(path) {
+        return Lookup::Entry(found);
+    }
+    if entry(&format!("{path}/index.html")).is_some() {
+        return Lookup::Directory;
+    }
+    let last = path.rsplit('/').next().unwrap_or(path);
+    if !last.is_empty()
+        && !last.contains('.')
+        && let Some(page) = entry(&format!("{path}.html"))
+    {
+        return Lookup::Entry(page);
+    }
+    Lookup::NotFound(entry(NOT_FOUND_PAGE))
 }
 
 #[cfg(test)]

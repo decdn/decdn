@@ -6,7 +6,7 @@
 //! bytes. Keeping the entry type and the serializer in one place is what makes
 //! the manifest's hash stable across runs.
 //!
-//! The on-disk schema, hash format (`b3:<hex>`), path-safety rules, and the
+//! The on-disk schema, hash format (64 lowercase hex), path-safety rules, and the
 //! determinism contract that makes single-hash bundle distribution viable are
 //! specified in [`appendix-bundles`](https://github.com/decdn/decdn/blob/main/adr/appendix-bundles.md).
 
@@ -27,20 +27,21 @@ struct Bundle<'a> {
     entries: &'a [BundleEntry],
 }
 
-/// One manifest entry: a file's relative POSIX path, its `b3:<hex>` content
-/// address, and its byte length. `hash`/`size` describe the whole file, stored
+/// One manifest entry: a file's relative POSIX path, its BLAKE3 content
+/// address in hex, and its byte length. `hash`/`size` describe the whole file, stored
 /// and served as one blob.
 #[derive(Serialize)]
 pub(crate) struct BundleEntry {
     /// Relative POSIX path within the bundle root (`a/b.txt`, never absolute).
     pub(crate) path: String,
-    /// The whole file's BLAKE3 content address, `b3:<64 lowercase hex>`.
+    /// The whole file's BLAKE3 content address: 64 lowercase hex characters.
     pub(crate) hash: String,
     /// The whole file's length in bytes.
     pub(crate) size: u64,
 }
 
-/// Format a BLAKE3 hash as the `b3:<hex>` content-address string.
+/// Format a BLAKE3 hash as the content-address string a manifest writes: 64
+/// lowercase hex characters.
 pub(crate) fn b3_hex_str(h: blake3::Hash) -> String {
     decdn_client::bundle::format_hash(*h.as_bytes())
 }

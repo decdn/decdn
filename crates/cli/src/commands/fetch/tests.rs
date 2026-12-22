@@ -756,10 +756,7 @@ fn manifest_json(entries: &[(&str, &str)]) -> Vec<u8> {
 
 #[test]
 fn entry_hash_picks_the_named_entry() {
-    let bytes = manifest_json(&[
-        ("a/first.bin", &format!("b3:{ENTRY_A}")),
-        ("b/second.bin", ENTRY_B),
-    ]);
+    let bytes = manifest_json(&[("a/first.bin", ENTRY_A), ("b/second.bin", ENTRY_B)]);
     assert_eq!(
         entry_hash(&bytes, "b/second.bin").unwrap(),
         parse_hash(ENTRY_B).unwrap()

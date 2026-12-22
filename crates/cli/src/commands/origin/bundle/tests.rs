@@ -125,6 +125,65 @@ async fn bundle_uses_meta_hash_when_fingerprint_matches() {
     );
 }
 
+/// The manifest `run_bundle` stores for folder `rel` of a bucket that lists
+/// `files`, each a key under `rel/` and its bytes. A bucket lists a key with
+/// the bytes it was stored under, on every platform.
+async fn bucket_manifest(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let objects: Objects = Arc::default();
+    {
+        let mut map = objects.lock().unwrap();
+        for (name, data) in files {
+            let key = format!("pre/rel/{name}");
+            map.insert(key.clone(), (format!("seed-{key}"), data.to_vec()));
+        }
+    }
+    let (endpoint, _log) = serve(bucket_handler(Arc::clone(&objects))).await;
+    run_bundle(&s3_store(endpoint, "pre/", None), "rel")
+        .await
+        .unwrap();
+    let map = objects.lock().unwrap();
+    map.get("pre/rel/.decdn-bundle").unwrap().1.clone()
+}
+
+/// The test vector of `appendix-bundles.md` § Determinism: a non-ASCII path
+/// is written as its raw UTF-8 characters, `/` included, with no `\` escape
+/// sequence, so the manifest has these bytes and this hash in every
+/// generator.
+#[tokio::test]
+async fn bundle_writes_a_non_ascii_path_as_raw_utf8() {
+    let bytes = bucket_manifest(&[("café/日本語.txt", b"hello")]).await;
+    assert_eq!(
+        std::str::from_utf8(&bytes).unwrap(),
+        "{\"version\":1,\"entries\":[{\"path\":\"café/日本語.txt\",\
+         \"hash\":\"ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f\",\
+         \"size\":5}]}"
+    );
+    assert!(!bytes.contains(&b'\\'), "no escape sequence");
+    assert_eq!(hex_of(&bytes), NON_ASCII_MANIFEST_HASH);
+}
+
+/// The BLAKE3 hash of the manifest in
+/// [`bundle_writes_a_non_ascii_path_as_raw_utf8`].
+const NON_ASCII_MANIFEST_HASH: &str =
+    "b2fedc3de2fd88464610a7aba7dee61c9ce91aeaf070fc2b1299a92640ac17f6";
+
+/// A path is stored as the origin lists it, byte for byte: a decomposed name
+/// (`e` and a combining accent) stays decomposed in the manifest, and a
+/// composed one stays composed.
+#[tokio::test]
+async fn bundle_keeps_the_unicode_form_of_a_listed_path() {
+    let decomposed = "e\u{301}.txt";
+    let bytes = bucket_manifest(&[(decomposed, b"hello")]).await;
+    let manifest = BundleManifest::parse(&bytes).unwrap();
+    let paths: Vec<&[u8]> = manifest.entries.iter().map(|e| e.path.as_bytes()).collect();
+    assert_eq!(paths, [b"e\xcc\x81.txt"]);
+    let composed_bytes = bucket_manifest(&[("\u{e9}.txt", b"hello")]).await;
+    let composed = BundleManifest::parse(&composed_bytes).unwrap();
+    let paths: Vec<&[u8]> = composed.entries.iter().map(|e| e.path.as_bytes()).collect();
+    assert_eq!(paths, [b"\xc3\xa9.txt"]);
+    assert_ne!(hex_of(&bytes), hex_of(&composed_bytes));
+}
+
 #[tokio::test]
 async fn bundle_hashes_files_the_index_does_not_list() {
     let dir = tempfile::tempdir().unwrap();

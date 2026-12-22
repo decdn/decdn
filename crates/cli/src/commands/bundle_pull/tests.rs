@@ -654,20 +654,17 @@ async fn dry_run_fails_on_a_cached_manifest_with_a_malformed_hash() {
     }
 }
 
-/// The `--json` plan writes each entry hash in the manifest's `b3:<hex>`
-/// form, whatever spelling the manifest used.
+/// The `--json` plan writes each entry hash in the manifest's form: 64
+/// lowercase hex characters.
 #[test]
-fn json_plan_writes_hashes_in_the_b3_form() {
+fn json_plan_writes_hashes_in_the_manifest_form() {
     let json = format!(
-        r#"{{"version":1,"entries":[{{"path":"a.bin","hash":"0x{}","size":3}}]}}"#,
-        "AB".repeat(32)
+        r#"{{"version":1,"entries":[{{"path":"a.bin","hash":"{}","size":3}}]}}"#,
+        "ab".repeat(32)
     );
     let manifest = BundleManifest::parse(json.as_bytes()).unwrap();
     let plan = json_plan("out", &manifest.entries);
-    assert_eq!(
-        plan["entries"][0]["hash"],
-        format!("b3:{}", "ab".repeat(32))
-    );
+    assert_eq!(plan["entries"][0]["hash"], "ab".repeat(32));
     assert_eq!(plan["count"], 1);
 }
 
@@ -1254,7 +1251,7 @@ fn record_pull(out: &Path, name: &str, hash: [u8; 32], bundle_hex: &str, manifes
     let saved = serde_json::json!({"version": 2, "files": {name: {
         "hash": format_hash(hash), "size": meta.len(),
         "mtime": {"secs": mtime.as_secs(), "nanos": mtime.subsec_nanos()},
-        "source": {"bundle": format!("b3:{bundle_hex}"), "path": manifest_path},
+        "source": {"bundle": bundle_hex, "path": manifest_path},
     }}});
     std::fs::write(
         out.join(".decdn-manifest.json"),

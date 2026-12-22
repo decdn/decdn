@@ -85,22 +85,22 @@ fn build_glob_set_rejects_invalid_pattern() {
 fn b3_hex_str_format_matches_documented_shape() {
     let h = blake3::hash(b"");
     let s = b3_hex_str(h);
-    assert!(s.starts_with("b3:"));
-    assert_eq!(s.len(), 3 + 64);
+    assert_eq!(s.len(), 64);
+    assert!(s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
 }
 
 #[test]
 fn serialize_canonical_emits_struct_field_order_no_newline() {
     let entries = vec![BundleEntry {
         path: "a.txt".into(),
-        hash: "b3:abc".into(),
+        hash: "abc".into(),
         size: 12,
     }];
     let bytes = serialize_canonical(&entries).unwrap();
     let s = std::str::from_utf8(&bytes).unwrap();
     assert_eq!(
         s,
-        "{\"version\":1,\"entries\":[{\"path\":\"a.txt\",\"hash\":\"b3:abc\",\"size\":12}]}"
+        "{\"version\":1,\"entries\":[{\"path\":\"a.txt\",\"hash\":\"abc\",\"size\":12}]}"
     );
     assert!(!s.ends_with('\n'));
 }
@@ -115,7 +115,7 @@ fn serialize_canonical_empty_entries() {
 }
 
 /// A manifest this writer emits parses as one, with every hash and size it
-/// wrote: the writer's `b3:` form is the form the reader accepts.
+/// wrote: the writer's hash form is the form the reader accepts.
 #[test]
 fn serialize_canonical_output_parses_as_a_manifest() {
     let whole = blake3::hash(b"whole");

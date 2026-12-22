@@ -62,7 +62,7 @@ impl SavedManifest {
 /// bundle entry it came from.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SavedFile {
-    /// The whole-file BLAKE3 content address, `b3:<hex>`.
+    /// The whole-file BLAKE3 hash, in hex.
     pub(crate) hash: String,
     /// The file's byte length.
     pub(crate) size: u64,
@@ -92,7 +92,7 @@ impl SavedFile {
 /// so the record's key alone does not name its entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SavedSource {
-    /// The manifest blob's BLAKE3 hash, `b3:<hex>` ([`super::format_hash`]).
+    /// The manifest blob's BLAKE3 hash, in hex ([`super::format_hash`]).
     pub(crate) bundle: String,
     /// The entry's `path` in that manifest.
     pub(crate) path: String,
