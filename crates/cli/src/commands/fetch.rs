@@ -1267,6 +1267,12 @@ impl FetchHost {
         Arc::clone(&self.store)
     }
 
+    /// The queue every fetch on this host writes its lanes' watermarks
+    /// through.
+    pub(crate) const fn writes(&self) -> &OrderedWrites {
+        &self.writes
+    }
+
     /// The chain this host pays on, and its site.
     pub(crate) const fn chain(&self) -> &ResolvedChain {
         &self.chain
