@@ -51,16 +51,26 @@ of `ContentBlacklist` for that region and for each region in `[content] regions`
 does not start without one. A listed blob answers `451` and leaves the cache. See
 [`adr/appendix-gateway.md`](https://github.com/decdn/decdn/blob/main/adr/appendix-gateway.md#notice-lists).
 
-Fund it from the pool owner's machine: read the gateway's pending key, issue it a
-capability scoped to your hosts, and register that. `--host` (repeatable) signs the scope
-with the pool owner's key and prints the whole request body:
+Fund it from another machine, with the keystore of the pool's owner or of an issuer. The
+command reads the gateway's pending key, signs it a capability scoped to your hosts
+(`--host`, repeatable), and registers both:
 
 ```bash
-KEY=$(curl -s https://decdn.link/_delegate | jq -r .address)
-BODY=$(decdn pool assign --pool <pool-id> --signer "$KEY" --cap-micro-usdc 5000000 \
-  --expiry-secs 86400 --host 7.decdn.link | grep '^{')
-curl -X PUT https://decdn.link/_capability -H 'content-type: application/json' -d "$BODY"
+decdn pool assign --pool-id 0x… --gateway https://decdn.link --host 7.decdn.link \
+  --cap-micro-usdc 5000000 --expiry-secs 86400 \
+  --watch --low-water-micro-usdc 1000000 --metrics-listen 127.0.0.1:9092
 ```
+
+`--watch` keeps it running. Every `--interval-secs` (60 by default) it checks the gateway,
+and registers a new capability when the gateway restarted, when less than
+`--low-water-micro-usdc` is left, or when the current one nears its expiry. Without
+`--watch` it registers one and exits. Run one process per gateway.
+
+Under `--watch`, a compromised gateway can take the whole pool, not one cap: it can spend
+a capability, report that it holds none, and get the next one. Give each gateway its own
+pool, holding only what you are willing to lose there, and alert on a high rate of
+`decdn_gateway_keeper_registrations_total`, which counts registrations by `reason`
+(`missing`, `low_water`, `expiry`).
 
 A scoped capability pays only for requests on its hosts: on `7.decdn.link`, for the bundle
 that your signed pointer names, and on a custom host, for what its DNS record and routes
@@ -68,11 +78,10 @@ name. The gateway cache serves repeated requests with no new spend. Every regist
 states its scope. To fund any content anyone asks this gateway for, use `--any-host`
 instead, which registers the capability with `"scope": "any"`.
 
-`GET /_capability` and `GET /_status` show each capability's cap, expiry and spend.
-Register the next capability before the current one runs low or nears its expiry: the
-gateway pays with the first one that can pay. The keys live in memory, so a restarted
-gateway needs new capabilities. The routes take no authentication; put it on the proxy
-if you want it.
+`GET /_capability` lists the capabilities, and `GET /_status` also shows what each key
+spent. The gateway pays with the first one that can pay. The keys live in memory, so a
+restarted gateway needs new capabilities. The routes take no authentication; put it on
+the proxy if you want it.
 
 `--metrics-listen` serves Prometheus text at `GET /metrics` on that loopback address, for
 your scraper, and the gateway's state at `GET /_status` for `decdn dashboard --gateway`;

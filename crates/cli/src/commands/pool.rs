@@ -33,9 +33,7 @@ use decdn_incentive::buyer_pool_redb::{ReadOnlyBuyerPoolStore, RedbBuyerPoolStor
 use decdn_incentive::eth_identity::{PasswordUse, load_signer};
 use decdn_incentive::payment_pool::{PaymentPool, enumerate_owned_pools};
 use decdn_incentive::tx::{RECEIPT_TIMEOUT, await_receipt};
-use decdn_incentive::{
-    Capability, CapabilityGrant, Deployment, PoolId, PoolLifecycleRevert, voucher_domain,
-};
+use decdn_incentive::{Deployment, PoolId, PoolLifecycleRevert};
 use serde::Serialize;
 
 use decdn_client::provider;
@@ -45,11 +43,15 @@ use super::buyer_store::{
     open_client_store_for_escrow,
 };
 use super::chain_ctx;
-use super::gateway::scope::{Scope, SignedScope, scope_domain};
 use super::interrupt::{Interrupt, Interrupted, name_held_escrows};
 use super::node::format_usdc;
 
+mod fund;
+mod terms;
 pub(super) mod watch;
+
+use fund::Fund;
+use terms::Terms;
 
 /// Dispatch `decdn pool <subcommand>`.
 pub async fn pool_dispatch(args: &cli::PoolArgs, config_path: Option<&Path>) -> anyhow::Result<()> {
@@ -1694,14 +1696,31 @@ fn format_expiry(expiry: u64, now: u64) -> String {
 /// proves the token is already dead, and no token is printed. `--offline`
 /// skips every read: the local clock gives `now`, and the node is the only
 /// check.
+///
+/// With `--gateway`, the delegate is that gateway's pending key, and the
+/// capability is registered there ([`fund`]).
 async fn assign(args: &cli::PoolAssignArgs, config_path: Option<&Path>) -> anyhow::Result<()> {
     let file = load_file_config(config_path)?;
     let chain = resolve_chain(&args.chain, &file)?;
-    let pool_id = parse_pool_id(&args.pool_id)?;
-    let signer_addr = super::chain_ctx::parse_nonzero_address(&args.signer, "--signer")?;
-    if !args.hosts.is_empty() {
-        super::gateway::scope::check_hosts(&args.hosts).map_err(anyhow::Error::msg)?;
-    }
+    let terms = Terms::from_args(args)?;
+    let delegate = match (&args.signer, &args.gateway) {
+        (_, Some(gateway)) => Delegate::Gateway(Fund::new(gateway, args)?),
+        (Some(signer), None) => {
+            Delegate::Key(super::chain_ctx::parse_nonzero_address(signer, "--signer")?)
+        }
+        // clap requires one of the two.
+        (None, None) => anyhow::bail!("one of --signer or --gateway is required"),
+    };
+    let delegate = match delegate {
+        Delegate::Gateway(gateway) if gateway.watches() => {
+            let keystore = load_buyer_signer(&chain)?;
+            if !args.offline {
+                check_issuer(&chain, terms.pool_id, &keystore).await?;
+            }
+            return gateway.watch(terms, keystore, &chain).await;
+        }
+        delegate => delegate,
+    };
 
     let now = if args.offline {
         unix_now()?
@@ -1718,96 +1737,101 @@ async fn assign(args: &cli::PoolAssignArgs, config_path: Option<&Path>) -> anyho
         );
     }
 
-    let owner_signer = load_buyer_signer(&chain)?;
-    let owner = owner_signer.address();
-    let domain = voucher_domain(chain.chain_id, chain.payment_pool);
-    let spending_cap = args.cap_micro_usdc;
-
-    let capability = Capability {
-        signer: signer_addr,
-        spending_cap,
-        pool_id,
-        expiry,
-    };
-    let signed = capability.sign(&owner_signer, &domain)?;
-    let grant = CapabilityGrant::from_signed_capability(&signed);
-    let token = grant.to_token();
-
-    // The owner the node will recover from the token — by construction this is
-    // the keystore we just signed with, so decoding the token doubles as a codec
-    // round-trip check before it ever leaves the machine.
-    let recovered = CapabilityGrant::from_token(&token)
-        .map_err(|e| anyhow::anyhow!("the fresh token does not decode: {e}"))?
-        .owner(&domain)
-        .map_err(|e| anyhow::anyhow!("re-recovering the owner from the fresh token failed: {e}"))?;
-
-    // On-chain owner check. A read we could not perform only warns — offline
-    // issuance is valid, and the serving node enforces the owner signature
-    // against the pool's real owner at redemption. A read that *succeeded* and
-    // disagrees is different evidence entirely, and fails: see
-    // `ensure_on_chain_owner`.
-    // An RPC that answers for another chain is evidence too: the owner read
-    // there would look at some other contract, so it fails like a mismatched
-    // owner. `--offline` skips the check, and the node is the only judge.
+    let keystore = load_buyer_signer(&chain)?;
     if !args.offline {
-        let served =
-            tokio::time::timeout(HEAD_READ_TIMEOUT, provider::served_chain_id(&chain.rpc_url))
-                .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer within {HEAD_READ_TIMEOUT:?}")));
-        match served.and_then(|served| {
-            provider::chain_id_matches(chain.chain_id, served, &chain.deployment().pool_account())?;
-            provider::build_provider(&chain.rpc_url, chain.chain_id, &owner_signer)
-        }) {
-            Ok(rpc) => {
-                let contract = PaymentPool::new(chain.payment_pool, rpc);
-                ensure_on_chain_owner(&contract, pool_id, owner).await?;
-            }
-            Err(e) if e.is::<provider::ChainMismatch>() => return Err(e),
-            Err(e) => eprintln!(
+        check_issuer(&chain, terms.pool_id, &keystore).await?;
+    }
+    let (delegate, issued, gateway) = match delegate {
+        Delegate::Key(key) => {
+            let issued = terms.issue(&keystore, chain.deployment(), key, expiry)?;
+            (key, issued, None)
+        }
+        Delegate::Gateway(gateway) => {
+            let (key, issued) = gateway.once(&terms, &keystore, &chain, expiry).await?;
+            (key, issued, args.gateway.as_ref())
+        }
+    };
+
+    println!("pool:         {}", terms.pool_id);
+    println!("delegate:     {delegate} (the voucher-signing key this authorizes)");
+    println!(
+        "spending cap: {} USDC ({} µUSDC)",
+        format_usdc(U256::from(terms.cap)),
+        terms.cap
+    );
+    println!("expiry:       {}", format_expiry(expiry, now));
+    println!(
+        "signed by:    {} (recovered from the signature)",
+        issued.signed_by
+    );
+    if let Some(gateway) = gateway {
+        println!("registered:   {gateway}");
+        return Ok(());
+    }
+    println!("Token (give this to the delegated client):");
+    println!("{}", issued.token);
+    if let Some(registration) = &issued.registration {
+        if terms.hosts.is_empty() {
+            println!("Gateway registration, paying for any content (PUT this to /_capability):");
+        } else {
+            println!(
+                "Gateway registration, scoped to hosts {:?} (PUT this to /_capability):",
+                terms.hosts
+            );
+        }
+        println!("{}", serde_json::to_string(registration)?);
+    }
+    Ok(())
+}
+
+/// Whom `assign` signs a capability for.
+enum Delegate {
+    /// The key `--signer` names.
+    Key(Address),
+    /// The pending key of the gateway `--gateway` names.
+    Gateway(Fund),
+}
+
+/// Check on-chain that `keystore` may sign capabilities for `pool_id`.
+///
+/// A read that could not be performed only warns — offline issuance is valid,
+/// and the serving node enforces the owner signature against the pool's real
+/// owner at redemption. A read that *succeeded* and disagrees is different
+/// evidence entirely, and fails: see [`ensure_on_chain_owner`]. An RPC that
+/// answers for another chain is evidence too: the owner read there would look
+/// at some other contract, so it fails like a mismatched owner.
+///
+/// # Errors
+///
+/// The chain shows that a capability `keystore` signs is dead, or the RPC
+/// serves another chain.
+async fn check_issuer(
+    chain: &Resolved,
+    pool_id: PoolId,
+    keystore: &PrivateKeySigner,
+) -> anyhow::Result<()> {
+    let served = tokio::time::timeout(HEAD_READ_TIMEOUT, provider::served_chain_id(&chain.rpc_url))
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer within {HEAD_READ_TIMEOUT:?}")));
+    match served.and_then(|served| {
+        provider::chain_id_matches(chain.chain_id, served, &chain.deployment().pool_account())?;
+        provider::build_provider(&chain.rpc_url, chain.chain_id, keystore)
+    }) {
+        Ok(rpc) => {
+            let contract = PaymentPool::new(chain.payment_pool, rpc);
+            ensure_on_chain_owner(&contract, pool_id, keystore.address()).await
+        }
+        Err(e) if e.is::<provider::ChainMismatch>() => Err(e),
+        Err(e) => {
+            eprintln!(
                 "warning: could not reach the RPC to check the on-chain owner of pool \
                  {pool_id} ({}); issuing anyway — the node verifies the owner signature at \
                  redemption",
                 sanitize_err_chain(&e)
-            ),
+            );
+            Ok(())
         }
     }
-
-    println!("pool:         {pool_id}");
-    println!("delegate:     {signer_addr} (the voucher-signing key this authorizes)");
-    println!(
-        "spending cap: {} USDC ({} µUSDC)",
-        format_usdc(U256::from(spending_cap)),
-        args.cap_micro_usdc
-    );
-    println!("expiry:       {}", format_expiry(expiry, now));
-    println!("signed by:    {recovered} (recovered from the signature)");
-    println!("Token (give this to the delegated client):");
-    println!("{token}");
-    let scope = if args.any_host {
-        println!("Gateway registration, paying for any content (PUT this to /_capability):");
-        Some(Scope::Any)
-    } else if args.hosts.is_empty() {
-        None
-    } else {
-        println!(
-            "Gateway registration, scoped to hosts {:?} (PUT this to /_capability):",
-            args.hosts
-        );
-        Some(Scope::Hosts(SignedScope::sign(
-            &owner_signer,
-            signer_addr,
-            pool_id,
-            args.hosts.clone(),
-            &scope_domain(chain.chain_id, chain.payment_pool),
-        )?))
-    };
-    if let Some(scope) = scope {
-        println!(
-            "{}",
-            serde_json::json!({ "capability": token, "scope": scope })
-        );
-    }
-    Ok(())
 }
 
 /// Refuse to issue a capability the command has already proven dead, and warn

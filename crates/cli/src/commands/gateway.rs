@@ -945,22 +945,22 @@ fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// The body of `PUT /_capability`.
-#[derive(serde::Deserialize)]
+/// The body of `PUT /_capability`, which `decdn pool assign` writes.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RegisterRequest {
+pub(crate) struct RegisterRequest {
     /// The `dcap1:` capability.
-    capability: String,
+    pub(crate) capability: String,
     /// What the capability pays for: `"any"`, or the pool owner's signed
     /// host scope.
-    scope: Scope,
+    pub(crate) scope: Scope,
     /// The MiB of the largest object the capability pays for; 1 or more.
-    #[serde(default)]
-    max_blob_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_blob_mb: Option<u64>,
     /// The MiB above which the capability pays only for a client with a
     /// clearance; absent to take `--challenge-above-mb`.
-    #[serde(default)]
-    challenge_above_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) challenge_above_mb: Option<u64>,
 }
 
 /// The body of a `201` to `PUT /_capability`, in sorted key order. A scope's
