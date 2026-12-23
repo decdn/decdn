@@ -885,33 +885,103 @@ async fn a_route_read_before_a_purge_was_seen_is_not_fresh_after_it() {
     assert_eq!(after, found([2; 32]));
 }
 
+/// Two overlapping requests for `a` at `at`. The first one's read starts, the
+/// purge value `2` is seen, the second one reads and finds `newer`, and then
+/// the first one's read finds `late`. Returns the two answers in that order.
+async fn across_a_purge(
+    manual: &Manual,
+    routes: &Routes,
+    at: u64,
+    newer: Read,
+    late: Read,
+) -> (Found, Found) {
+    let p = path("a");
+    tokio::join!(biased; routes.lookup(ROOT, HOST, &p, at), async {
+        manual.answer_purge(value("2")).await;
+        let waiting = manual.reads.lock().unwrap().pop_front().unwrap();
+        let (second, ()) = tokio::join!(biased; routes.lookup(ROOT, HOST, &p, at), async {
+            manual.answer(newer);
+        });
+        waiting.send(late).unwrap();
+        second
+    })
+}
+
 #[tokio::test]
-async fn a_read_from_before_a_purge_does_not_replace_one_from_after_it() {
+async fn a_read_from_before_a_purge_does_not_replace_a_route_from_after_it() {
     for (late, name) in [
         (read([1; 32]), "an old route"),
         (Read::Missing, "an old 404"),
         (Read::Fault, "a fault"),
     ] {
         let (manual, routes) = watched().await;
-        let p = path("a");
         let seen = NOW + PURGE_SECS;
-        let (old, ()) = tokio::join!(biased; routes.lookup(ROOT, HOST, &p, seen), async {
-            manual.answer_purge(value("2")).await;
-            // A request after the purge reads first.
-            let waiting = manual.reads.lock().unwrap().pop_front().unwrap();
-            let (new, ()) = tokio::join!(biased; routes.lookup(ROOT, HOST, &p, seen), async {
-                manual.answer(read([2; 32]));
-            });
-            assert_eq!(new, found([2; 32]));
-            waiting.send(late).unwrap();
-        });
+        let (old, new) = across_a_purge(&manual, &routes, seen, read([2; 32]), late).await;
+        assert_eq!(new, found([2; 32]));
         assert_eq!(old, found([2; 32]), "{name}");
         assert_eq!(
-            routes.lookup(ROOT, HOST, &p, seen + 1).await,
+            routes.lookup(ROOT, HOST, &path("a"), seen + 1).await,
             found([2; 32]),
             "{name}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_read_from_before_a_purge_does_not_replace_a_404_from_after_it() {
+    for (late, name) in [(read([1; 32]), "an old route"), (Read::Fault, "a fault")] {
+        let (manual, routes) = watched().await;
+        let seen = NOW + PURGE_SECS;
+        let (old, new) = across_a_purge(&manual, &routes, seen, Read::Missing, late).await;
+        assert_eq!(new, Found::Missing);
+        assert_eq!(old, Found::Missing, "{name}");
+        assert!(routes.inner().routes.map.is_empty(), "{name}");
+        assert_eq!(
+            routes.lookup(ROOT, HOST, &path("a"), seen + 1).await,
+            Found::Missing,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_read_after_a_purge_does_not_discard_an_answer_from_before_it() {
+    for (late, want) in [
+        (read([2; 32]), found([2; 32])),
+        (Read::Missing, Found::Missing),
+    ] {
+        let (manual, routes) = watched().await;
+        let p = path("a");
+        tokio::join!(biased; routes.lookup(ROOT, HOST, &p, NOW), async {
+            manual.answer(read([1; 32]));
+        });
+        let due = NOW + RECHECK_SECS;
+        let (old, new) = across_a_purge(&manual, &routes, due, Read::Fault, late).await;
+        assert_eq!(new, found([1; 32]), "the failed read keeps the held route");
+        assert_eq!(old, want);
+        let held = routes
+            .inner()
+            .routes
+            .get(&(HOST.to_owned(), "a".to_owned()));
+        assert_eq!(held.map_or(Found::Missing, |h| Found::Route(h.route)), want);
+    }
+}
+
+#[tokio::test]
+async fn a_path_held_as_missing_keeps_its_time_through_a_purge() {
+    let (table, routes) = held_under(value("1")).await;
+    let (gone, url) = (path("gone"), format!("{ROOT}/gone"));
+    let lookup = |at| routes.lookup(ROOT, HOST, &gone, NOW + at);
+    assert_eq!(lookup(0).await, Found::Missing);
+    table.set(&url, read([3; 32]));
+    table.set_purge(ROOT, value("2"));
+    ask(&routes, NOW + PURGE_SECS).await;
+    // The purge was seen: the held route is read again.
+    assert_eq!(ask(&routes, NOW + PURGE_SECS).await, found([2; 32]));
+    let reads = table.reads();
+    assert_eq!(lookup(MISSING_SECS - 1).await, Found::Missing);
+    assert_eq!(table.reads(), reads);
+    assert_eq!(lookup(MISSING_SECS).await, found([3; 32]));
 }
 
 #[tokio::test]
@@ -1008,6 +1078,60 @@ async fn a_status_reads_as_a_route_a_missing_path_or_a_fault() {
             .await;
         let read = http.get(format!("{}/{status}", server.uri())).await;
         assert_eq!(read, want, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_route_body_of_another_length_is_a_fault() {
+    for len in [0, ROUTE_BYTES - 1, ROUTE_BYTES + 1] {
+        let answer = hyper::Response::new(vec![7; len]);
+        let read = read_route(reqwest::Response::from(answer)).await;
+        assert_eq!(read, Read::Fault, "{len}");
+    }
+}
+
+/// The URL of a server that sends `answer` to each request and then closes
+/// the connection.
+async fn cut_off(answer: &'static [u8]) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/purge", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = [0; 1024];
+            let _read = stream.read(&mut request).await;
+            let _sent = stream.write_all(answer).await;
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn a_purge_read_over_http_takes_an_answer_and_no_broken_one() {
+    decdn_common::tls::install_crypto_provider();
+    let server = wiremock::MockServer::start().await;
+    let http = Http(reqwest::Client::builder().no_proxy().build().unwrap());
+    for (status, want) in [
+        (200, value("v1")),
+        (403, Some(Purge::Absent)),
+        (404, Some(Purge::Absent)),
+        (500, None),
+    ] {
+        wiremock::Mock::given(wiremock::matchers::path(format!("/{status}")))
+            .respond_with(wiremock::ResponseTemplate::new(status).set_body_bytes(b"v1"))
+            .mount(&server)
+            .await;
+        let purge = http.purge(format!("{}/{status}", server.uri())).await;
+        assert_eq!(purge, want, "{status}");
+    }
+    for (answer, name) in [
+        (&b""[..], "no answer"),
+        (
+            b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nv1",
+            "a body that breaks off",
+        ),
+    ] {
+        assert_eq!(http.purge(cut_off(answer).await).await, None, "{name}");
     }
 }
 

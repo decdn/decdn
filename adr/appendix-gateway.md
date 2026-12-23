@@ -517,7 +517,10 @@ capabilities, up to their caps, on that host. Any party that the domain's
 owner trusts can host the routes root: the domain's owner, or a service
 that indexes and hosts it for the owner. Its host can change: the owner
 copies the objects and changes the DNS record. The gateway keys what it
-holds by host and path, not by the routes root's URL.
+holds by host and path, not by the routes root's URL. It also holds the
+last answer for the [purge object](#route-cache) by host. Thus the owner
+copies the purge object too. If the answer changes with the move, that is a
+purge.
 
 ### Routes root
 
@@ -561,7 +564,7 @@ bytes, such as the time or a release name. The object is optional. Any object
 store tool writes it:
 
 ```bash
-date +%s | aws s3 cp - s3://example-routes/blob/.decdn/purge
+date +%s | aws s3 cp --cache-control no-store - s3://example-routes/blob/.decdn/purge
 ```
 
 The purge object needs no signature. A false purge causes only rechecks, and
@@ -657,25 +660,28 @@ never push a route out. A restart drops them.
   the routes root last answered for its path. After that, each request tries
   the read again. The path answers 429 with `Retry-After` when the recheck
   budget is spent, and 502 on a read fault.
-- **Purge.** A request for a routed host starts a read of the
+- **Purge.** A request that looks up a route starts a read of the host's
   [purge object](#routes-root) when the last one started 30 or more seconds
   ago. The read runs in the background, one at a time for each host, and no
-  request waits for it. An answer is a value, or no object. A 404 and a 403
-  both mean no object, [as for a route](#routes-root). The first answer for a
-  host is a purge, and so is each answer that differs from the last one. Thus
-  the first value that a publisher writes is never lost, also after read
-  faults. The first answer costs one recheck of the few routes that the
-  gateway read before it. A read fault, which includes a value longer than
-  256 bytes, keeps the last answer.
+  request waits for it. These reads are outside the two budgets. An answer is
+  a value, or no object. A 404 and a 403 both mean no object, [as for a
+  route](#routes-root). The first answer for a host is a purge, and so is
+  each answer that differs from the last one. Thus the first value that a
+  publisher writes is never lost, also after read faults. The first answer
+  costs one recheck of each route that the gateway read before it. These
+  routes are few, unless earlier purge reads failed. A read fault, which
+  includes a value longer than 256 bytes, keeps the last answer.
   - A purge makes every route that the gateway holds for the host due for a
     recheck. A route read that started before the gateway saw the purge is
-    due too. A path held as missing keeps its 1 minute.
-  - When a bucket's permissions break, its purge object changes from a value
-    to a 403. That is a purge, so the held routes are due at once, and each
-    path has no route from its recheck.
+    due too. It does not replace the answer of a read that started after the
+    purge. A path held as missing keeps its 1 minute.
+  - When a bucket's permissions break, a purge object that holds a value
+    changes to a 403. That is a purge, so the held routes are due after the
+    next purge read, and each path has no route from its recheck. With no
+    purge object, each route keeps its own recheck time.
   - A purge drops no route and no cached file. Its rechecks stay inside the
     recheck budget. Until its recheck, a route stays in use, and its maximum
-    age still counts from its last read.
+    age still counts from the last answer of the routes root.
   - The gateway watches the purge objects of at most 4,096 hosts. A full
     list drops the host whose last purge read is the oldest. When that host
     comes back, all its held routes are due, so no purge is lost.
@@ -691,9 +697,10 @@ In every other case, the gateway stops serving the old route within 1 hour.
 A CDN in front of the routes root adds the time for which it holds a route.
 
 A gateway sees a purge within about 30 seconds while the host gets requests:
-30 seconds between reads, and at most 3 seconds for the read. On a host with
-no requests, the first request starts the read, and the requests after the
-read see the purge. Four limits apply:
+30 seconds between reads, and at most 3 seconds for the read. Each read that
+fails adds about 30 seconds. On a host with no requests, the first request
+starts the read, and the requests after the read see the purge. Four limits
+apply:
 
 - A purge covers every host that shares the routes root. It does not cover
   the paths that the namespace's pointer serves.
