@@ -10,8 +10,8 @@
 //! The route object's own `Cache-Control` is the publisher's setting for the
 //! file. It is held with the route and returned with the file, unchanged.
 //!
-//! The gateway keeps each answer by host and path, so a routes root that
-//! moves to another URL costs nothing. A route is read again after the
+//! The gateway keeps each answer by host and path, so a routes root that moves
+//! to another URL keeps its held routes. A route is read again after the
 //! shared-cache lifetime its `Cache-Control` states, held between
 //! [`MIN_RECHECK_SECS`] and [`RECHECK_SECS`], and after [`RECHECK_SECS`] when
 //! it states none. So a long lifetime for browsers delays no removal. A
@@ -19,6 +19,16 @@
 //! fails keeps a held route and retries after [`RETRY_SECS`]. At most
 //! [`MAX_ROUTES`] routes and [`MAX_MISSING`] missing paths are kept, each
 //! dropped oldest first, so made-up paths never push a route out.
+//!
+//! The object at `<routes>/.decdn/purge` ([`Purge`]) lets the publisher make
+//! every held route of the host due at once. While the host gets requests, the
+//! gateway reads it every [`PURGE_SECS`], in the background, so no request
+//! waits for it. The first answer, and each one that differs from the last, is
+//! a purge. It starts a new epoch of the host, and a route read under a lower
+//! epoch is due. The last answer is kept by host, so a routes root that moves
+//! without its purge object is purged. A purge drops nothing, so the budgets
+//! and the maximum age below hold for a purged route too. At most
+//! [`MAX_WATCHED`] hosts are watched.
 //!
 //! Each host has two budgets a minute: [`READS_PER_HOST_PER_MINUTE`] reads
 //! of paths with no held route, and [`RECHECKS_PER_HOST_PER_MINUTE`]
@@ -39,26 +49,29 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
+use std::hash::Hash;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use decdn_bao_range::SourcePath;
 use decdn_client::uri::{DecdnUri, UriTarget};
 use hyper::header::{CACHE_CONTROL, HeaderValue};
+use tokio::task::AbortHandle;
 
 use crate::commands::cache_control;
 
 /// The most seconds a route is served before a request reads it again, and
 /// the seconds for a route whose `Cache-Control` states no lifetime.
 pub(super) const RECHECK_SECS: u64 = 300;
-/// The fewest seconds a route is served before a request reads it again.
+/// The shortest recheck time a route's `Cache-Control` can set. A purge makes
+/// the route due sooner.
 const MIN_RECHECK_SECS: u64 = 30;
 /// The seconds a path with no route answers 404 before it is read again.
 pub(super) const MISSING_SECS: u64 = 60;
 /// The seconds a held route is served after a failed read, before the next
-/// read.
+/// read, unless a purge comes first.
 pub(super) const RETRY_SECS: u64 = 60;
 /// The most routes kept.
 const MAX_ROUTES: usize = 100_000;
@@ -76,6 +89,15 @@ const RECHECKS_PER_HOST_PER_MINUTE: u32 = 6000;
 const READ_TIMEOUT: Duration = Duration::from_secs(3);
 /// The length of a route object: one BLAKE3 hash.
 pub(super) const ROUTE_BYTES: usize = 32;
+/// The purge object's key in the routes root.
+const PURGE_KEY: &str = ".decdn/purge";
+/// The seconds between two reads of a host's purge object.
+const PURGE_SECS: u64 = 30;
+/// The longest purge object: a longer one is a read fault.
+const MAX_PURGE_BYTES: usize = 256;
+/// The most hosts whose purge object is watched. The lookup budget of
+/// [`super::custom_host`] keeps the hosts in use far below this.
+const MAX_WATCHED: usize = 4096;
 
 /// What a route object says.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,10 +136,26 @@ pub(super) enum Read {
 /// A read in flight.
 pub(super) type ReadFuture = Pin<Box<dyn Future<Output = Read> + Send>>;
 
-/// Reads one route object by its URL.
+/// What the purge object of a routes root says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Purge {
+    /// 200: the object's body, at most [`MAX_PURGE_BYTES`] long.
+    Value(Vec<u8>),
+    /// 404 or 403: the routes root has no purge object.
+    Absent,
+}
+
+/// A read of a purge object in flight: `None` on a read fault, which is any
+/// other answer, a longer body, or no answer.
+pub(super) type PurgeFuture = Pin<Box<dyn Future<Output = Option<Purge>> + Send>>;
+
+/// Reads the objects of a routes root by URL.
 pub(super) trait Fetch: fmt::Debug + Send + Sync {
-    /// The object at `url`.
+    /// The route object at `url`.
     fn get(&self, url: String) -> ReadFuture;
+
+    /// The purge object at `url`.
+    fn purge(&self, url: String) -> PurgeFuture;
 }
 
 /// [`Fetch`] over HTTPS, following no redirect.
@@ -125,7 +163,7 @@ pub(super) trait Fetch: fmt::Debug + Send + Sync {
 pub(super) struct Http(reqwest::Client);
 
 impl Http {
-    /// A client that reads route objects.
+    /// A client that reads the objects of routes roots.
     ///
     /// # Errors
     ///
@@ -229,12 +267,69 @@ impl Fetch for Http {
             }
         })
     }
+
+    fn purge(&self, url: String) -> PurgeFuture {
+        let client = self.0.clone();
+        Box::pin(async move {
+            match client.get(&url).send().await {
+                Ok(response) => read_purge(response).await,
+                Err(e) => {
+                    tracing::debug!(%url, error = %e, "purge read failed");
+                    None
+                }
+            }
+        })
+    }
 }
 
-/// The route in `response`: its 32-byte body, reading no more than one byte
-/// past it, and its `Cache-Control`. Several fields are one list, as HTTP
-/// joins them.
-async fn read_route(mut response: reqwest::Response) -> Read {
+/// The purge object in `response`, or `None` on a read fault. A 403 is an
+/// absent object, as it is an absent route ([`Read::Missing`]).
+async fn read_purge(response: reqwest::Response) -> Option<Purge> {
+    match response.status() {
+        reqwest::StatusCode::NOT_FOUND => Some(Purge::Absent),
+        reqwest::StatusCode::FORBIDDEN => {
+            tracing::debug!(
+                url = %response.url(),
+                "purge read answered 403; reading it as no purge object. If the object exists, \
+                 check the bucket's permissions"
+            );
+            Some(Purge::Absent)
+        }
+        reqwest::StatusCode::OK => read_body(response, MAX_PURGE_BYTES).await.map(Purge::Value),
+        status => {
+            tracing::debug!(
+                url = %response.url(),
+                %status,
+                "purge read answered none of 200, 403 and 404"
+            );
+            None
+        }
+    }
+}
+
+/// The body of `response`, or `None` when it is longer than `max` bytes or
+/// breaks off. The read ends at the first chunk that passes `max`.
+async fn read_body(mut response: reqwest::Response, max: usize) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if body.len().saturating_add(chunk.len()) > max => {
+                tracing::debug!(url = %response.url(), max, "the object is too long");
+                return None;
+            }
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            Ok(None) => return Some(body),
+            Err(e) => {
+                tracing::debug!(url = %response.url(), error = %e, "the object's body broke off");
+                return None;
+            }
+        }
+    }
+}
+
+/// The route in `response`: its 32-byte body and its `Cache-Control`.
+/// Several fields are one list, as HTTP joins them.
+async fn read_route(response: reqwest::Response) -> Read {
     let fields: Vec<&[u8]> = response
         .headers()
         .get_all(CACHE_CONTROL)
@@ -242,25 +337,15 @@ async fn read_route(mut response: reqwest::Response) -> Read {
         .map(HeaderValue::as_bytes)
         .collect();
     let cache_control = cache_control::accept(&fields.join(&b", "[..]));
-    let mut body = Vec::with_capacity(ROUTE_BYTES);
-    loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
-                body.extend_from_slice(&chunk);
-                if body.len() > ROUTE_BYTES {
-                    return Read::Fault;
-                }
-            }
-            Ok(None) => break,
-            Err(_) => return Read::Fault,
-        }
-    }
-    <[u8; 32]>::try_from(body.as_slice()).map_or(Read::Fault, |hash| {
-        Read::Route(Route {
-            hash,
-            cache_control,
+    read_body(response, ROUTE_BYTES)
+        .await
+        .and_then(|body| <[u8; ROUTE_BYTES]>::try_from(body).ok())
+        .map_or(Read::Fault, |hash| {
+            Read::Route(Route {
+                hash,
+                cache_control,
+            })
         })
-    })
 }
 
 /// What a lookup answers.
@@ -282,13 +367,17 @@ pub(super) enum Found {
 #[derive(Debug, Clone)]
 struct Held {
     route: Route,
-    /// The route's [`Route::recheck_secs`].
-    recheck_secs: u64,
     /// When the routes root last answered for the path.
     read_at: u64,
-    /// Until when a failed read keeps the route without a new read, while
-    /// the route is [`Self::servable`].
-    retry_at: u64,
+    /// When the route is due for its next read, if no purge makes it due
+    /// sooner: [`Route::recheck_secs`] after an answer, and [`RETRY_SECS`]
+    /// after a failed read.
+    due_at: u64,
+    /// The host's [`Watch::epoch`] when the read that found the route started.
+    epoch: u64,
+    /// The host's epoch when the last read started. It is above
+    /// [`Self::epoch`] when a read after a purge failed.
+    tried: u64,
 }
 
 impl Held {
@@ -297,11 +386,20 @@ impl Held {
         now < self.read_at.saturating_add(MAX_AGE_SECS)
     }
 
-    /// Whether the route is served at `now` without a read.
-    const fn fresh(&self, now: u64) -> bool {
-        now < self.read_at.saturating_add(self.recheck_secs)
-            || (now < self.retry_at && self.servable(now))
+    /// Whether the route is served at `now` without a read, when the host's
+    /// epoch is `epoch`.
+    const fn fresh(&self, epoch: u64, now: u64) -> bool {
+        self.tried >= epoch && now < self.due_at && self.servable(now)
     }
+}
+
+/// One path held as missing.
+#[derive(Debug, Clone, Copy)]
+struct Gone {
+    /// When the routes root answered that the path has no route.
+    read_at: u64,
+    /// The host's [`Watch::epoch`] when that read started.
+    epoch: u64,
 }
 
 /// The key of a held answer: the host and the path.
@@ -309,17 +407,17 @@ type Key = (String, String);
 
 /// Answers by key, at most `cap` of them, the oldest dropped first.
 #[derive(Debug)]
-struct Fifo<V> {
+struct Fifo<K, V> {
     /// Each answer, with the number of the insert that made its key held.
-    map: HashMap<Key, (V, u64)>,
+    map: HashMap<K, (V, u64)>,
     /// The keys in the order they were inserted, with that number: an entry
     /// whose number no longer matches the map's is stale.
-    order: VecDeque<(Key, u64)>,
+    order: VecDeque<(K, u64)>,
     inserts: u64,
     cap: usize,
 }
 
-impl<V: Clone> Fifo<V> {
+impl<K: Clone + Eq + Hash, V: Clone> Fifo<K, V> {
     fn new(cap: usize) -> Self {
         Self {
             map: HashMap::new(),
@@ -329,16 +427,16 @@ impl<V: Clone> Fifo<V> {
         }
     }
 
-    fn get(&self, key: &Key) -> Option<V> {
+    fn get(&self, key: &K) -> Option<V> {
         self.map.get(key).map(|(value, _)| value.clone())
     }
 
-    fn remove(&mut self, key: &Key) {
+    fn remove(&mut self, key: &K) {
         self.map.remove(key);
     }
 
     /// Hold `value` under `key`. A full cache drops its oldest key first.
-    fn put(&mut self, key: Key, value: V) {
+    fn put(&mut self, key: K, value: V) {
         if let Some((slot, _)) = self.map.get_mut(&key) {
             *slot = value;
             return;
@@ -365,6 +463,21 @@ impl<V: Clone> Fifo<V> {
         self.order.push_back((key.clone(), self.inserts));
         self.map.insert(key, (value, self.inserts));
     }
+}
+
+/// The watch on one host's purge object.
+#[derive(Debug, Clone)]
+struct Watch {
+    /// The last answer that was not a fault.
+    seen: Option<Purge>,
+    /// The host's epoch: a new, higher one starts at each purge. A route read
+    /// under a lower epoch is due for a recheck. Epochs order reads and
+    /// purges inside one second, which the clock does not.
+    epoch: u64,
+    /// When the last read started.
+    checked_at: u64,
+    /// The task of the last read.
+    reading: AbortHandle,
 }
 
 /// Each host's reads in one minute, at most `limit` of them.
@@ -403,19 +516,58 @@ impl Budget {
 
 #[derive(Debug)]
 struct Inner {
-    routes: Fifo<Held>,
-    /// When the routes root answered that each path has no route.
-    missing: Fifo<u64>,
+    routes: Fifo<Key, Held>,
+    /// The paths the routes root has no route for.
+    missing: Fifo<Key, Gone>,
+    /// The watch on each host's purge object. A purge read puts its host last
+    /// in line, so a full list drops the host whose last one is the oldest.
+    watches: Fifo<String, Watch>,
+    /// The last epoch given to a watch.
+    epochs: u64,
     /// The reads of paths with no held route.
     reads: Budget,
     /// The rechecks of held routes.
     rechecks: Budget,
 }
 
+impl Inner {
+    /// An epoch above every one given before.
+    const fn next_epoch(&mut self) -> u64 {
+        self.epochs = self.epochs.saturating_add(1);
+        self.epochs
+    }
+
+    /// Take `purge` as the last answer for the purge object of `host`. An
+    /// answer that differs from the one before starts a new epoch. So does
+    /// the first one: the value can be newer than the routes read before it.
+    fn saw_purge(&mut self, host: String, purge: Purge) {
+        let Some(mut watch) = self.watches.get(&host) else {
+            return;
+        };
+        if watch.seen.as_ref() == Some(&purge) {
+            return;
+        }
+        tracing::debug!(
+            %host,
+            absent = purge == Purge::Absent,
+            "new purge answer: every held route of the host is due"
+        );
+        watch.epoch = self.next_epoch();
+        watch.seen = Some(purge);
+        self.watches.put(host, watch);
+    }
+}
+
+/// `inner`, whatever a panic left of it.
+fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
+    inner.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The routes a public gateway has read.
 pub(super) struct Routes {
     fetch: Arc<dyn Fetch>,
-    inner: Mutex<Inner>,
+    /// Shared with the purge reads in the background.
+    inner: Arc<Mutex<Inner>>,
 }
 
 impl fmt::Debug for Routes {
@@ -428,25 +580,65 @@ impl fmt::Debug for Routes {
 
 impl Routes {
     pub(super) fn new(fetch: Arc<dyn Fetch>) -> Self {
-        Self::with_caps(fetch, MAX_ROUTES, MAX_MISSING)
+        Self::with_caps(fetch, MAX_ROUTES, MAX_MISSING, MAX_WATCHED)
     }
 
     /// [`Self::new`] holding at most `routes` routes and `missing` missing
-    /// paths.
-    fn with_caps(fetch: Arc<dyn Fetch>, routes: usize, missing: usize) -> Self {
+    /// paths, and watching the purge object of at most `watched` hosts.
+    fn with_caps(fetch: Arc<dyn Fetch>, routes: usize, missing: usize, watched: usize) -> Self {
         Self {
             fetch,
-            inner: Mutex::new(Inner {
+            inner: Arc::new(Mutex::new(Inner {
                 routes: Fifo::new(routes),
                 missing: Fifo::new(missing),
+                watches: Fifo::new(watched),
+                epochs: 0,
                 reads: Budget::new(READS_PER_HOST_PER_MINUTE),
                 rechecks: Budget::new(RECHECKS_PER_HOST_PER_MINUTE),
-            }),
+            })),
         }
     }
 
-    fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        lock(&self.inner)
+    }
+
+    /// The epoch of `host`, whose routes root is `routes`, at `now`. Starts a
+    /// read of its purge object in the background when none is in flight and
+    /// the last one started [`PURGE_SECS`] ago. A host with no watch gets one
+    /// under a new epoch, so a route held from before is due: a purge seen or
+    /// missed since then is not lost.
+    fn watch(&self, inner: &mut Inner, routes: &str, host: &String, now: u64) -> u64 {
+        let watch = inner.watches.get(host);
+        if let Some(watch) = &watch
+            && (now < watch.checked_at.saturating_add(PURGE_SECS) || !watch.reading.is_finished())
+        {
+            return watch.epoch;
+        }
+        let read = self.fetch.purge(format!("{routes}/{PURGE_KEY}"));
+        let (shared, name) = (Arc::clone(&self.inner), host.clone());
+        let reading = tokio::spawn(async move {
+            if let Some(purge) = read.await {
+                lock(&shared).saw_purge(name, purge);
+            }
+        })
+        .abort_handle();
+        let (seen, epoch) = match watch {
+            Some(watch) => (watch.seen, watch.epoch),
+            None => (None, inner.next_epoch()),
+        };
+        // Out and in again, so the host is last in line to be dropped.
+        inner.watches.remove(host);
+        inner.watches.put(
+            host.clone(),
+            Watch {
+                seen,
+                epoch,
+                checked_at: now,
+                reading,
+            },
+        );
+        epoch
     }
 
     /// The route of `path` on `host`, whose routes root is `routes`, at
@@ -459,17 +651,21 @@ impl Routes {
         now: u64,
     ) -> Found {
         let key = (host.to_owned(), path.as_str().to_owned());
+        // Taken before the read starts, so a purge seen during the read leaves
+        // its answer due.
+        let epoch;
         {
             let mut inner = self.inner();
+            epoch = self.watch(&mut inner, routes, &key.0, now);
             let held = inner.routes.get(&key);
-            if let Some(held) = held.as_ref().filter(|h| h.fresh(now)) {
+            if let Some(held) = held.as_ref().filter(|h| h.fresh(epoch, now)) {
                 return Found::Route(held.route.clone());
             }
             if held.is_none()
                 && inner
                     .missing
                     .get(&key)
-                    .is_some_and(|at| now < at.saturating_add(MISSING_SECS))
+                    .is_some_and(|gone| now < gone.read_at.saturating_add(MISSING_SECS))
             {
                 return Found::Missing;
             }
@@ -487,33 +683,52 @@ impl Routes {
         let url = format!("{routes}/{}", encode_path(path.as_str()));
         let read = self.fetch.get(url).await;
         let mut inner = self.inner();
+        let held = inner.routes.get(&key).filter(|h| h.servable(now));
+        // Another request read the path after a purge that this read began
+        // before: its answer is the newer one.
+        if let Some(newer) = held.as_ref().filter(|h| h.epoch > epoch) {
+            return Found::Route(newer.route.clone());
+        }
+        if inner.missing.get(&key).is_some_and(|g| g.epoch > epoch) {
+            return Found::Missing;
+        }
         match read {
             Read::Route(route) => {
                 inner.missing.remove(&key);
                 let held = Held {
-                    recheck_secs: route.recheck_secs(),
+                    due_at: now.saturating_add(route.recheck_secs()),
                     route: route.clone(),
                     read_at: now,
-                    retry_at: 0,
+                    epoch,
+                    tried: epoch,
                 };
                 inner.routes.put(key, held);
                 Found::Route(route)
             }
             Read::Missing => {
                 inner.routes.remove(&key);
-                inner.missing.put(key, now);
+                inner.missing.put(
+                    key,
+                    Gone {
+                        read_at: now,
+                        epoch,
+                    },
+                );
                 Found::Missing
             }
             // The route as another request's read left it, so a failed read
             // neither brings back a removed route nor ages a newer one.
-            Read::Fault => match inner.routes.get(&key).filter(|h| h.servable(now)) {
+            Read::Fault => match held {
                 Some(held) => {
                     let route = held.route.clone();
-                    let retry = Held {
-                        retry_at: now.saturating_add(RETRY_SECS),
-                        ..held
-                    };
-                    inner.routes.put(key, retry);
+                    if !held.fresh(epoch, now) {
+                        let retry = Held {
+                            due_at: now.saturating_add(RETRY_SECS),
+                            tried: epoch,
+                            ..held
+                        };
+                        inner.routes.put(key, retry);
+                    }
                     Found::Route(route)
                 }
                 None => Found::Fault,

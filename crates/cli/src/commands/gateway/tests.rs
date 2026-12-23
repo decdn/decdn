@@ -272,6 +272,10 @@ impl routes::Fetch for RouteTable {
         let read = self.0.get(&url).cloned().unwrap_or(routes::Read::Missing);
         Box::pin(async move { read })
     }
+
+    fn purge(&self, _url: String) -> routes::PurgeFuture {
+        Box::pin(async { Some(routes::Purge::Absent) })
+    }
 }
 
 /// A gateway on `backend` whose sites live under `sites`: a loopback gateway

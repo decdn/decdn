@@ -134,9 +134,14 @@ minutes. To keep a growing bucket's own paths, the record can also name a routes
 `"ns=7 routes=https://routes.example.net/www"`, that `decdn origin routes` keeps in step
 with the indexed bucket; a path's route then answers before the pointer's bundle. Its
 `--cache-control` and `--copy-cache-control` flags set the `Cache-Control` that the gateway
-returns with each file. For the certificate, let the proxy ask
-`GET /_host?domain=<name>` on the bare host before it requests one on demand (Caddy's
-`on_demand_tls { ask … }`): it answers 200 only for a domain that names a namespace. See
+returns with each file. To make gateways read every route again within about a minute,
+write a new value of at most 256 bytes to `.decdn/purge` in the routes root after the
+route changes, with any object store tool, for example
+`date +%s | aws s3 cp --cache-control no-store - s3://<routes bucket>/www/.decdn/purge`. A
+host with many busy paths takes longer, and so can a routes root behind a CDN. For the
+certificate, let the proxy ask `GET /_host?domain=<name>` on the bare host before it requests
+one on demand (Caddy's `on_demand_tls { ask … }`): it answers 200 only for a domain that names a
+namespace. See
 [`adr/appendix-gateway.md`](https://github.com/decdn/decdn/blob/main/adr/appendix-gateway.md#custom-hosts).
 
 ## Tags
