@@ -18,7 +18,7 @@ On Linux it needs the CA certificates of the system, which Debian's slim images,
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 ```
 
-**In a browser, or looking for a version before 0.4?** `@decdn/client` before 0.4 is another package under this name: an HTTP client for a `decdn gateway`, local or public ([decdn/sdk-typescript](https://github.com/decdn/sdk-typescript)). Its API is different, and it runs in browsers, which this one does not. To stay on it, install `"@decdn/client@<0.4"`. A page can also read from a public gateway with `fetch` alone.
+**In a browser, or looking for a version before 0.4?** `@decdn/client` before 0.4 is another package under this name: an HTTP client for a `decdn gateway`, local or public ([decdn/sdk-typescript](https://github.com/decdn/sdk-typescript)). Its API is different, and it runs in browsers, which this one does not. Its last version is 0.2.0, and it gets no more. To stay on it, install `@decdn/client@0.2.0`. A page can also read from a public gateway with `fetch` alone.
 
 ## Download a file
 

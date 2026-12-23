@@ -25,6 +25,10 @@ Per member:
   packages fine and then requires a sibling version that was never released.
   A crate's dev-dependency on itself (`path = "."`, to turn a feature on for
   its own integration tests) is the one exception: it is not a sibling.
+* The crates the Python and Node.js SDKs are built from give the package no
+  version of its own, so each registry gets the workspace's: PYTHON_SDK's
+  `pyproject.toml` leaves it to maturin, and NODE_SDK's `package.json` says
+  0.0.0, which `pack.mjs` replaces.
 
 Across the workspace:
 
@@ -47,6 +51,7 @@ Run: .github/scripts/check-workspace-manifests.sh
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -65,6 +70,8 @@ LOCAL_IF_PUBLISHABLE = ("description", "readme")
 # does not allow it. Cargo has no way to override one lint of an inherited
 # table, so such a member copies the table.
 DENIES_UNSAFE = frozenset({"decdn-napi"})
+PYTHON_SDK = "decdn-ffi"
+NODE_SDK = "decdn-napi"
 DEP_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 
 
@@ -103,6 +110,29 @@ def check_denies_unsafe(crate_root: Path, rel: Path, lints: dict, workspace_lint
                 "denies it only for the sake of its macros, and allows no `unsafe` of its own"
             )
     return errors
+
+
+def check_python_sdk(crate_root: Path, rel: Path) -> list[str]:
+    """What is wrong with where the Python SDK gets its version."""
+    path = crate_root / "pyproject.toml"
+    project = tomllib.loads(path.read_text()).get("project", {}) if path.is_file() else {}
+    if "version" not in project and "version" in project.get("dynamic", []):
+        return []
+    return [
+        f'{rel.parent / path.name}: [project] must say `dynamic = ["version"]` and no `version` '
+        "— the Python SDK ships at the workspace version"
+    ]
+
+
+def check_node_sdk(crate_root: Path, rel: Path) -> list[str]:
+    """What is wrong with where the Node.js SDK gets its version."""
+    path = crate_root / "package.json"
+    if path.is_file() and json.loads(path.read_text()).get("version") == "0.0.0":
+        return []
+    return [
+        f'{rel.parent / path.name}: `version` must be "0.0.0", which the build replaces — the '
+        "Node.js SDK ships at the workspace version"
+    ]
 
 
 def check(repo_root: Path) -> list[str]:
@@ -163,6 +193,11 @@ def check(repo_root: Path) -> list[str]:
                         f"{rel}: publishable crate must carry its own `{key}` — the "
                         "crates.io landing page is per crate, never inherited"
                     )
+
+        if name == PYTHON_SDK:
+            errors.extend(check_python_sdk(crate_root, rel))
+        if name == NODE_SDK:
+            errors.extend(check_node_sdk(crate_root, rel))
 
         dep_tables = [(table, manifest.get(table, {})) for table in DEP_TABLES]
         for target in manifest.get("target", {}).values():
