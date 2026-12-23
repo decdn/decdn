@@ -100,6 +100,17 @@ uploads is in [Trusted publishing](#trusted-publishing) for crates.io, in
 [The PyPI project](#the-pypi-project) for PyPI and in
 [The npm packages](#the-npm-packages) for npm.
 
+## One version
+
+A release has one version, and everything it ships carries it: the binaries, the
+images, the crates, the `decdn` Python package and the `@decdn/client` Node.js
+package. An SDK has no version of its own. Both take the one in the root
+`Cargo.toml`, and the `packaging` CI job refuses one written in
+`crates/ffi/pyproject.toml` or `crates/napi/package.json`.
+
+If a version cannot reach one registry, that registry skips it. The next patch
+version goes to all of them. Never renumber one package alone.
+
 ## Cutting a version
 
 `cargo release <patch|minor|major> --execute` does all of the following, driven
@@ -130,8 +141,8 @@ gh run list --workflow addons.yml --branch main --limit 1
 ```
 
 A platform that does not build at the tag keeps the whole version off PyPI or
-npm. Name a pre-release `-alpha.N`, `-beta.N` or `-rc.N`, with the dot: any
-other, such as `-rc1`, goes to crates.io and npm but not to PyPI.
+npm. Name a pre-release `-alpha.N`, `-beta.N` or `-rc.N`, with the dot. PyPI
+takes no other, so `release.yml` refuses a tag such as `v1.2.0-rc1`.
 
 The workspace reads `0.0.0` until the first release is cut. That is a
 statement, not a placeholder: `0.0.0` is never tagged, and the first cut is
@@ -189,7 +200,8 @@ write with `.github/scripts/check-workflow-hardening.sh`. The workflow:
 2. imports `KEYS` **from `origin/main`** and refuses the tag if it is not signed
    by a key published there, or if it no longer points at the commit that
    triggered the run;
-3. checks all fourteen crate versions match the tag;
+3. checks that PyPI can take the version, and that all fourteen crate versions
+   match the tag;
 4. re-runs `cargo fmt`, `clippy` and the test suite; then
    `cargo publish --workspace --dry-run`, which packages and verify-builds
    every crate. That runs here, before the draft exists, because a packaging
@@ -619,9 +631,10 @@ environment `release`. The environment is the one
 [crates.io uses](#trusted-publishing).
 
 **Once the first version has all its wheels:** the project also holds 0.1.0, the
-HTTP client from [decdn/sdk-python](https://github.com/decdn/sdk-python), as a
-wheel for any platform. On a platform without a wheel of ours, pip falls back to
-it and installs another API without an error.
+only release of the HTTP client from
+[decdn/sdk-python](https://github.com/decdn/sdk-python), as a wheel for any
+platform. On a platform without a wheel of ours, pip falls back to it and
+installs another API without an error.
 
 - Yank 0.1.0. pip and uv then report that there is no package for the platform,
   and `decdn==0.1.0` still installs.
@@ -747,10 +760,10 @@ fields with the ones above. An expired publisher cannot be edited: delete it and
 add it again. Then re-run the upload.
 
 `@decdn/client` already has a publisher, for
-[decdn/sdk-typescript](https://github.com/decdn/sdk-typescript). Leave it, and add
-this one beside it on the website: a package can have up to ten. That
-repository publishes the HTTP client, versions below 0.4, under the `http`
-dist-tag. `npm_packages.py` refuses a version below 0.4 for the same reason.
+[decdn/sdk-typescript](https://github.com/decdn/sdk-typescript), the HTTP client
+that versions below 0.4 are. It gets no more releases, so remove that publisher:
+while it is there, a release of that repository can take the name over from this
+package. `npm_packages.py` refuses a version below 0.4.
 
 ## Recovery
 

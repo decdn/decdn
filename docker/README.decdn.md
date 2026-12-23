@@ -152,7 +152,7 @@ namespace. See
 | `<version>`, e.g. `0.2.1` | that release |
 | `<major>.<minor>`, e.g. `0.2` | the newest stable release in that minor line |
 
-A prerelease (for example `0.3.0-rc1`) gets only its exact version tag.
+A prerelease (for example `0.3.0-rc.1`) gets only its exact version tag.
 
 This image is built for linux/amd64 and linux/arm64. It is also on GitHub Container
 Registry as [`ghcr.io/decdn/decdn`](https://github.com/decdn/decdn/pkgs/container/decdn),

@@ -137,7 +137,7 @@ it — the tags above are created from the signed digest. The manifest is still
 fetchable by digest in that window; what the tags guarantee is that a pull *by
 name* never reaches unsigned bytes.
 
-A prerelease (`v1.2.0-rc1`) is published only as its exact version tag —
+A prerelease (`v1.2.0-rc.1`) is published only as its exact version tag —
 `latest` and `<major>.<minor>` are never moved to a release candidate — and is
 marked pre-release on GitHub, so `decdn self-update` never offers it.
 
@@ -201,7 +201,8 @@ cover them. CI builds them from the signed tag after the GitHub Release is
 signed. PyPI serves each with an attestation that names the workflow
 `publish-pypi.yml` in `decdn/decdn`. The commit in the attestation is the `main`
 commit that workflow ran from, not the tag's. Version 0.1.0 is another package:
-it comes from [decdn/sdk-python](https://github.com/decdn/sdk-python).
+it comes from [decdn/sdk-python](https://github.com/decdn/sdk-python), which
+publishes no other.
 
 ### The Node.js package on npm
 
@@ -212,8 +213,9 @@ GitHub Release is signed. npm serves each with a provenance attestation, which
 `decdn/decdn`. The commit in the attestation is the `main` commit that workflow
 ran from, not the tag's. Two kinds of version have no such attestation.
 `@decdn/client` before 0.4 is another package: it comes from
-[decdn/sdk-typescript](https://github.com/decdn/sdk-typescript). Version
-`0.0.0-stage` of a platform package is an empty placeholder, published by hand.
+[decdn/sdk-typescript](https://github.com/decdn/sdk-typescript), whose last
+version is 0.2.0. Version `0.0.0-stage` of a platform package is an empty
+placeholder, published by hand.
 
 ### `cargo binstall`
 

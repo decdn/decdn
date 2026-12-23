@@ -6,7 +6,9 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import check_wheels
@@ -124,3 +126,15 @@ def test_a_missing_directory_says_what_to_do(
 ) -> None:
     assert run(monkeypatch, str(tmp_path / "dist")) == 1
     assert "Dispatch publish-pypi.yml again" in capsys.readouterr().err
+
+
+def test_a_release_run_checks_the_tag_before_anything_is_built() -> None:
+    """A tag PyPI cannot spell must stop the release, not only the PyPI upload."""
+    workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/release.yml").read_text())
+    steps = workflow["jobs"]["tag"]["steps"]
+    names = [step.get("name") for step in steps]
+    [at] = [i for i, s in enumerate(steps) if "check_wheels.py" in s.get("run", "")]
+    # The script comes from the tag, so the tag's signature is checked first.
+    assert names.index("Verify tag signature") < at
+    assert steps[at]["run"] == 'python3 .github/scripts/check_wheels.py --version "$VERSION"'
+    assert steps[at]["env"] == {"VERSION": "${{ steps.version.outputs.version }}"}

@@ -1227,7 +1227,9 @@ jobs:
 
       # A member that restates `version` or omits `[lints] workspace = true`
       # compiles green and ships its own value. release.yml catches the version
-      # half at tag time; this catches both on every PR.
+      # half at tag time; this catches both on every PR. An SDK package with a
+      # version of its own would not surface until its upload, once the release
+      # is signed.
       - name: Every member inherits the workspace version and lints
         run: .github/scripts/check-workspace-manifests.sh
 

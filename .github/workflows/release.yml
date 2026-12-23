@@ -143,6 +143,14 @@ jobs:
             exit 1
           fi
 
+      # One version goes to every registry. PyPI takes fewer pre-release names
+      # than crates.io and npm, so a tag such as v1.2.0-rc1 would reach those two
+      # and not PyPI. The script is the tag's, so this follows the signature check.
+      - name: Check that every registry can take the version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: python3 .github/scripts/check_wheels.py --version "$VERSION"
+
       # Pinned by SHA on the action's default branch, so the `toolchain` input
       # names the version. check_toolchain_pin.py reads that input as this
       # step's version and holds it to rust-toolchain.toml.

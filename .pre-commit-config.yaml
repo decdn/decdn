@@ -137,7 +137,7 @@ repos:
         name: every member inherits the workspace version and lints
         entry: .github/scripts/check-workspace-manifests.sh
         language: system
-        files: '^(Cargo\.toml|crates/[^/]+/Cargo\.toml|\.github/scripts/check[-_]workspace[-_]manifests\.(py|sh))$'
+        files: '^(Cargo\.toml|crates/[^/]+/Cargo\.toml|crates/ffi/pyproject\.toml|crates/napi/package\.json|\.github/scripts/check[-_]workspace[-_]manifests\.(py|sh))$'
         pass_filenames: false
 
       # Each binary crate's `cargo binstall` metadata names the archive

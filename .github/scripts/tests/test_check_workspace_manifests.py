@@ -483,3 +483,50 @@ def test_no_other_crate_may_carry_lints_of_its_own(addon_repo, monkeypatch):
 
 def test_only_the_node_addon_is_excepted():
     assert cwm.DENIES_UNSAFE == {"decdn-napi"}
+
+
+@pytest.fixture
+def sdk_repo(tmp_path, monkeypatch):
+    """The sink as both `crates/ffi` and `crates/napi`: it builds an SDK for each registry."""
+    monkeypatch.setattr(cwm, "PYTHON_SDK", "demo-cli")
+    monkeypatch.setattr(cwm, "NODE_SDK", "demo-cli")
+    repo = build_repo(tmp_path)
+    (repo / "crates/cli/pyproject.toml").write_text(
+        '[project]\nname = "demo"\ndynamic = ["version"]\n'
+    )
+    (repo / "crates/cli/package.json").write_text('{"name": "demo", "version": "0.0.0"}\n')
+    return repo
+
+
+def test_an_sdk_that_takes_the_workspace_version_passes(sdk_repo):
+    assert cwm.check(sdk_repo) == []
+
+
+@pytest.mark.parametrize(
+    ("file", "text"),
+    [
+        ("pyproject.toml", '[project]\nname = "demo"\nversion = "0.0.0"\n'),
+        ("pyproject.toml", '[project]\nname = "demo"\nversion = "1.0"\ndynamic = ["version"]\n'),
+        ("pyproject.toml", '[project]\nname = "demo"\ndynamic = ["readme"]\n'),
+        ("pyproject.toml", '[project]\nname = "demo"\n'),
+        ("pyproject.toml", None),
+        ("package.json", '{"name": "demo", "version": "0.4.0"}'),
+        ("package.json", '{"name": "demo"}'),
+        ("package.json", None),
+    ],
+    ids=["py-static", "py-both", "py-other", "py-none", "py-gone", "js-own", "js-none", "js-gone"],
+)
+def test_an_sdk_with_a_version_of_its_own_is_an_error(sdk_repo, file, text):
+    path = sdk_repo / "crates/cli" / file
+    path.unlink() if text is None else path.write_text(text)
+    errors = cwm.check(sdk_repo)
+    assert len(errors) == 1, errors
+    assert f"crates/cli/{file}" in errors[0] and "version" in errors[0]
+
+
+def test_the_sdk_crates_are_members_of_the_real_workspace():
+    """A renamed crate would leave its rule with nothing to check."""
+    assert (cwm.PYTHON_SDK, cwm.NODE_SDK) == ("decdn-ffi", "decdn-napi")
+    for crate in ("ffi", "napi"):
+        text = (REPO_ROOT / "crates" / crate / "Cargo.toml").read_text()
+        assert f'name = "decdn-{crate}"' in text
