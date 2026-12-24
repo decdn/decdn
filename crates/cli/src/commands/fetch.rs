@@ -2121,14 +2121,19 @@ pub(crate) fn annotate(err: anyhow::Error, at: &FaultContext) -> anyhow::Error {
     with_top_up_hint(err, at.pool_id)
 }
 
-/// Name the top-up command on a self-owned pool no provider's voucher fits.
+/// Name the top-up command on a self-owned pool no provider's voucher fits, and
+/// the working deposit, which a fetch restores the pool toward: one that is too
+/// small for the nodes leaves the next fetch short again.
 pub(crate) fn with_top_up_hint(err: anyhow::Error, pool_id: Option<PoolId>) -> anyhow::Error {
     if err.downcast_ref::<NoAffordableSource>().is_none() {
         return err;
     }
     let pool = pool_id.map_or_else(|| "<pool id>".to_string(), |id| id.to_string());
     err.context(format!(
-        "top up with: decdn pool top-up --pool-id {pool} --amount-micro-usdc <MICRO_USDC>"
+        "top up with: decdn pool top-up --pool-id {pool} --amount-micro-usdc <MICRO_USDC>; if \
+         fetches keep stopping here, raise `--working-deposit-micro-usdc` (or \
+         `blockchain.buyer_working_deposit_micro_usdc`) above 1.25 times what the nodes hold in \
+         reserve, 1 USDC by default"
     ))
 }
 

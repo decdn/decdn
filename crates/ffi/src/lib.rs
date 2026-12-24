@@ -87,8 +87,8 @@ pub struct ClientConfig {
     /// What a download that pays with [`Funds::Own`] deposits into its key's
     /// pool, in micro-USDC. `None` is 10 USDC. It tops the pool up to this as
     /// it spends, so this limits no download's cost. Keep it above 1.25 times
-    /// a node's floor, which is 1 USDC by default: a node refuses a pool with
-    /// less left than that, and a small shortfall is not topped up.
+    /// a node's floor, which is 1 USDC by default: a node refuses a pool that
+    /// is down to its floor, and a small shortfall is not topped up.
     #[uniffi(default = None)]
     pub deposit: Option<u64>,
 }

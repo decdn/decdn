@@ -51,8 +51,8 @@ export interface ClientConfig {
    * What a download that pays with `"own"` funds deposits into its key's pool,
    * in micro-USDC: 10 USDC by default. It tops the pool up to this as it
    * spends, so this limits no download's cost. Keep it above 1.25 times a
-   * node's floor, which is 1 USDC by default: a node refuses a pool with less
-   * left than that, and a small shortfall is not topped up.
+   * node's floor, which is 1 USDC by default: a node refuses a pool that is
+   * down to its floor, and a small shortfall is not topped up.
    */
   deposit?: number;
 }

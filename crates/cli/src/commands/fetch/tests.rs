@@ -714,6 +714,10 @@ fn a_self_owned_pool_no_voucher_fits_names_the_top_up_command() {
         )),
         "{hinted}"
     );
+    assert!(
+        hinted.contains("raise `--working-deposit-micro-usdc`"),
+        "a working deposit that is too small needs more than one top-up: {hinted}"
+    );
     let other = with_top_up_hint(anyhow::anyhow!("reset"), Some(pool));
     assert_eq!(other.to_string(), "reset");
 }
