@@ -119,6 +119,7 @@ pub const fn voucher_reject_reason(err: &PoolError) -> VoucherRejectReason {
         PoolError::BytesRegression { .. } => VoucherRejectReason::BytesRegression,
         PoolError::CapExceeded { .. } => VoucherRejectReason::SpendingCapExhausted,
         PoolError::BadPreimage { .. } => VoucherRejectReason::BadPreimage,
+        PoolError::ClaimOverflow { .. } => VoucherRejectReason::ClaimOverflow,
     }
 }
 

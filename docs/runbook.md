@@ -597,7 +597,7 @@ alone cannot tell them apart — this is why the log line exists:
    refundable floor `M`, cannot cover one chunk. Nothing is wrong with this
    node. Expect a low background rate.
 2. **This node's pool read is older than an on-chain top-up.** The seller's view
-   of a pool's deposit comes from a `getPool` read that lives for 30 seconds,
+   of a pool's deposit comes from a pool read that lives for 30 seconds,
    so a client that just topped up can be refused until the next read. A
    view that stays stale means the reads fail. Funded clients are being turned
    away and will route elsewhere.
@@ -1088,7 +1088,10 @@ window ends: after either, the voucher pays nothing.
    cannot pay. Also check that
    `decdn_redemption_skipped_insolvent_total` stays flat across a sweep:
    lanes on a drained-but-`Open` pool are held, never enter the gauge, and
-   are only redeemable after the payer tops the pool up. While
+   are only redeemable after the payer tops the pool up. The counter also
+   rises for a lane that a redemption would pay nothing, because its signer
+   has no cap room left or the pool's larger claims take the whole balance.
+   Such a lane stays in the gauge. While
    the pool is not in the list the node does not redeem them, so decide about
    them before proceeding. Then stop the node gracefully and confirm the log
    has no `shutdown redeem deadline elapsed` warning; if it has one, start the

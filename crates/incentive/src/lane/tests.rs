@@ -257,6 +257,79 @@ fn amount_exceeds_cap_rejected() -> anyhow::Result<()> {
     Ok(())
 }
 
+// --- The claim's byte count fits `uint64`, as the pool resolves it --------
+
+/// The largest anchor whose claim still fits with `index` chunks on top.
+fn last_fitting_anchor(index: u8) -> u64 {
+    u64::MAX - crate::chain::CHUNK_BYTES * u64::from(index)
+}
+
+/// At index 0 the claim is the voucher's own byte count: `u64::MAX` fits, and
+/// one byte more does not.
+#[test]
+fn a_byte_claim_past_u64_is_refused_at_index_zero() -> anyhow::Result<()> {
+    let (signer, mut state, domain) = fixture();
+    let mut over = build_metering(signer.address(), 1_000, u64::MAX, root(), PRICE);
+    over.bytes_delivered += U256::ONE;
+    let before = state.clone();
+    let err = err_of(advance(&mut state, &over.sign(&signer, &domain)?))?;
+    anyhow::ensure!(matches!(err, PoolError::ClaimOverflow { .. }), "{err:?}");
+    anyhow::ensure!(state == before, "a rejection advances nothing");
+
+    let fits = build_metering(signer.address(), 1_000, u64::MAX, root(), PRICE);
+    advance(&mut state, &fits.sign(&signer, &domain)?)?;
+    anyhow::ensure!(state.owed_bytes() == U256::from(u64::MAX));
+    Ok(())
+}
+
+/// A voucher that repeats the live root keeps the frontier, so its byte count
+/// answers for the chunks the chain already proved.
+#[test]
+fn a_byte_claim_past_u64_is_refused_with_the_frontier_on_top() -> anyhow::Result<()> {
+    let (signer, mut state, domain) = fixture();
+    let opened = build_metering(signer.address(), 1_000, 0, root(), PRICE);
+    advance(&mut state, &opened.sign(&signer, &domain)?)?;
+    (state, _) = fold(&state, root(), 1, reveal(1))?;
+
+    let edge = last_fitting_anchor(1);
+    let over = build_metering(signer.address(), 1_001, edge + 1, root(), PRICE);
+    let before = state.clone();
+    let err = err_of(advance(&mut state, &over.sign(&signer, &domain)?))?;
+    anyhow::ensure!(
+        err == PoolError::ClaimOverflow {
+            got: U256::from(u64::MAX) + U256::ONE
+        },
+        "{err:?}"
+    );
+    anyhow::ensure!(state == before, "a rejection advances nothing");
+
+    let fits = build_metering(signer.address(), 1_001, edge, root(), PRICE);
+    advance(&mut state, &fits.sign(&signer, &domain)?)?;
+    anyhow::ensure!(state.owed_bytes() == U256::from(u64::MAX));
+    Ok(())
+}
+
+/// A reveal extends the claim with no signature, so it answers for the limit
+/// too: the one that reaches it folds, and the one that crosses it does not.
+#[test]
+fn a_reveal_that_takes_the_byte_claim_past_u64_is_refused() -> anyhow::Result<()> {
+    let (signer, mut state, domain) = fixture();
+    let anchor = build_metering(
+        signer.address(),
+        1_000,
+        last_fitting_anchor(2),
+        root(),
+        PRICE,
+    );
+    advance(&mut state, &anchor.sign(&signer, &domain)?)?;
+
+    let (at_edge, _) = fold(&state, root(), 2, reveal(2))?;
+    anyhow::ensure!(at_edge.owed_bytes() == U256::from(u64::MAX));
+    let err = err_of(fold(&at_edge, root(), 3, reveal(3)))?;
+    anyhow::ensure!(matches!(err, PoolError::ClaimOverflow { .. }), "{err:?}");
+    Ok(())
+}
+
 // --- PayWord hash chain (ADR 003 §Hash-chain metering) -------------------
 
 /// The base case: a voucher opens an epoch, and the lane starts metering

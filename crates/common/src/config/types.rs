@@ -304,9 +304,9 @@ pub struct BlockchainConfig {
     /// function of the safety factor `k`, the price per bandwidth-time `ρ`, the
     /// aggregate bandwidth `B` the pool is defended against, and the detection
     /// delay `Δ`). The node stops serving a pool once its remaining on-chain
-    /// balance minus `M` can no longer cover the next credit window, so a buyer
-    /// that drains its pool balance cannot leave the node's already-delivered,
-    /// not-yet-redeemed bytes stranded. Absent => default (1 USDC =
+    /// balance minus `M` can no longer cover the next credit window, so the
+    /// reserve still pays the claims it has not redeemed. `M` reserves pool
+    /// balance only, not a signer's cap room, which every provider shares. Absent => default (1 USDC =
     /// `1_000_000` `µUSDC`), a conservative static value at the redeem-threshold
     /// scale; sizing this precisely per ADR 003 is governance/ops policy, not a
     /// build-time constant.

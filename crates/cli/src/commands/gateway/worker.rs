@@ -39,6 +39,7 @@ use std::time::Duration;
 
 use alloy::primitives::{Address, B256, U256};
 use decdn_client::Cumulative;
+use decdn_client::ordered_writes::OrderedWrites;
 use decdn_common::admin::{BuyerLaneSnapshot, BuyerPoolsResponse};
 use decdn_common::cli::ClientFetchArgs;
 use decdn_incentive::Deployment;
@@ -225,7 +226,8 @@ pub(super) trait Backend: Send + 'static {
     }
 
     /// What `host`'s store holds: its pools, and the lanes of each
-    /// `(contract, pool, signer)` in `delegates`. A backend without a store
+    /// `(contract, pool, signer)` in `delegates`. The answer includes every
+    /// watermark write queued before the call. A backend without a store
     /// holds nothing.
     async fn pools(
         &self,
@@ -288,16 +290,12 @@ impl Backend for FetchBackend {
         host.verified_size(&hash)
     }
 
-    /// Read off the async thread, so a slow store read never stalls the
-    /// pulls running on it.
     async fn pools(
         &self,
         host: &Self::Host,
         delegates: &[DelegateKey],
     ) -> anyhow::Result<PoolSnapshot> {
-        let store = host.store();
-        let queries = delegates.to_vec();
-        tokio::task::spawn_blocking(move || read_pools(store.as_ref(), &queries)).await?
+        read_landed_pools(host.writes(), host.store(), delegates.to_vec()).await
     }
 
     fn live_lanes(&self, payer: &Payer) -> Vec<(LaneKey, Cumulative)> {
@@ -307,6 +305,23 @@ impl Backend for FetchBackend {
     async fn close(&self, host: Self::Host) {
         host.close().await;
     }
+}
+
+/// [`read_pools`] once every write queued on `writes` has landed. A dropped
+/// pull queues its lanes' watermarks without waiting for them, so a read past
+/// that queue would miss what the pull spent. The read runs off the async
+/// thread, so a slow store never stalls the pulls running on it.
+///
+/// # Errors
+///
+/// As [`read_pools`].
+pub(super) async fn read_landed_pools(
+    writes: &OrderedWrites,
+    store: Arc<dyn BuyerPoolStore>,
+    queries: Vec<DelegateKey>,
+) -> anyhow::Result<PoolSnapshot> {
+    writes.landed().await;
+    tokio::task::spawn_blocking(move || read_pools(store.as_ref(), &queries)).await?
 }
 
 /// What `store` holds: its pool rows on every contract, and the delegate
@@ -525,7 +540,8 @@ async fn run<B: Backend>(
                     tasks.spawn_local(async move {
                         // The ledgers are read before the store: a pull that
                         // ends during the store read is already counted live,
-                        // and one that ended before it persisted first.
+                        // and one that ended before it has its watermarks
+                        // queued, which the store read waits for.
                         let live = live_lanes(backend.as_ref(), &payers);
                         let snapshot = backend.pools(&host, &delegates).await.map(|mut s| {
                             for delegate in &mut s.delegate_lanes {
@@ -596,7 +612,7 @@ async fn pull<B: Backend>(
         }
     };
     let mut sink = Sink::Writer(Box::new(StallLimit::new(writer, stall, blob.hash)));
-    // A fetch dropped mid-stream persists its lanes' watermarks on drop.
+    // A fetch dropped mid-stream queues its lanes' watermark writes on drop.
     let result = tokio::select! {
         result = backend.pull(&host, &payer, &blob, &mut sink) => Some(result),
         () = done.closed() => None,
