@@ -23,7 +23,9 @@
 //!   The pull leg's `CreditPacer` reads it, and draws only what the stream has
 //!   paid for, plus [`decdn_client::PULL_AHEAD_BYTES`]. The node's upstream
 //!   payment for a stream therefore never exceeds the stream's own payment, and
-//!   the pull draws nothing while the stream holds no credit.
+//!   the pull draws nothing while the stream holds no credit. A fill that hands
+//!   leaves over in memory (`FillSession::is_exclusive`) sees at most
+//!   [`PASS_THROUGH_WINDOW_BYTES`] of that credit.
 //! - **`serve_demand`** — the content end of the span this leg's encoder waits
 //!   on, for a leaf or a proof node the store does not hold yet, stood through the
 //!   leg's `DemandSlot` only while its frame producer has no encoded bytes left,
@@ -69,6 +71,26 @@ use super::{
 
 /// How often a frame wait parked on the pull re-checks for a takedown.
 const TAKEDOWN_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The most credit a serve leg publishes to an exclusive fill: how far that
+/// fill's pull runs past what the leg has delivered, however far ahead the
+/// client pays.
+///
+/// An exclusive fill hands the leaves past the node's cap on bytes held to the
+/// serve leg in memory (`FillSession::pass_leaf`), so this window, and not the
+/// client's payment, bounds the memory of one stream. Two origin read windows
+/// ([`decdn_cache::RANGE_PULL_WINDOW_BYTES`]) keep the pull ahead of a reading
+/// client while the next origin read starts.
+const PASS_THROUGH_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
+
+// The pull pauses while less than its minimum draw is open, so the window holds
+// that much on top of the largest frame and the pull's own allowance. The leg
+// can then always cut its next frame from what the paused pull handed over, and
+// neither leg waits on the other.
+const _: () = assert!(
+    PASS_THROUGH_WINDOW_BYTES
+        >= CHUNK_BYTES + decdn_client::pacer::MIN_CREDIT_DRAW + decdn_client::PULL_AHEAD_BYTES
+);
 
 /// The downstream credit frontier a serve leg publishes to its pull leg.
 #[derive(Debug, Clone, Copy)]
@@ -621,8 +643,14 @@ impl ClientHandler {
                 wire_total.saturating_sub(delivered)
             };
             // The credit frontier the pull leg paces against: what this stream has
-            // sent plus what it has paid for and not yet received.
-            frontier.publish(&session, also_pace, delivered.saturating_add(credit));
+            // sent plus what it has paid for and not yet received. An exclusive
+            // fill follows delivery instead, one window ahead at most.
+            let pull_credit = if session.is_exclusive() {
+                credit.min(PASS_THROUGH_WINDOW_BYTES)
+            } else {
+                credit
+            };
+            frontier.publish(&session, also_pace, delivered.saturating_add(pull_credit));
 
             // The next frame is cut to the stream's credit and to the
             // payment-chunk boundary ([`ClientHandler::frame_target`]), so the cut

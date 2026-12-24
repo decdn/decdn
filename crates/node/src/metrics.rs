@@ -1504,7 +1504,10 @@ pub struct DecdnMetrics {
     /// credit-paced serve loop paused the upstream pull because the pull
     /// frontier reached the downstream lane's paid frontier plus
     /// `PULL_AHEAD_BYTES` (ADR 003 § Credit Window) and it waited for the
-    /// downstream proof to clear. A high rate is benign (the pacer is
+    /// downstream proof to clear. An origin pass-through also pauses at its own
+    /// window past delivery, whatever the client paid
+    /// (`decdn_serve_origin_passthrough_streams_total`), and it then waits for
+    /// the client to read. A high rate is benign (the pacer is
     /// doing its job bounding unpaid pull); a flat zero under real pull-through
     /// traffic means the bound never binds.
     pub node_pull_through_window_paused: Counter,

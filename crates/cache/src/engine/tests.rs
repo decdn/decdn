@@ -3988,6 +3988,108 @@ async fn admit_bao_stream_until_with_a_zero_budget_stores_nothing_new() {
     assert_eq!(session.passed_bytes(), total - group);
 }
 
+/// The tail of a blob of `1 << levels` zeroed chunk groups, for a test that
+/// needs a large size without its bytes: the root, the size, and the
+/// header-less wire of the last chunk group, which is `levels` proof nodes and
+/// then the group. The proof names a placeholder hash for each subtree the tail
+/// does not touch, so only the tail verifies.
+fn sparse_tail(levels: u32) -> ([u8; 32], u64, Bytes) {
+    use bao_tree::blake3::{Hasher, hazmat};
+    let group = crate::CHUNK_GROUP_BYTES;
+    let total = group << levels;
+    let leaf = vec![0u8; usize::try_from(group).unwrap()];
+    let mut right = hazmat::HasherExt::finalize_non_root(
+        hazmat::HasherExt::set_input_offset(&mut Hasher::new(), total - group).update(&leaf),
+    );
+    let mut root = right;
+    let mut path = Vec::new();
+    for _ in 0..levels {
+        let left = [7u8; 32];
+        path.push([left, right].concat());
+        root = *hazmat::merge_subtrees_root(&left, &right, hazmat::Mode::Hash).as_bytes();
+        right = hazmat::merge_subtrees_non_root(&left, &right, hazmat::Mode::Hash);
+    }
+    path.reverse();
+    let mut wire = path.concat();
+    wire.extend_from_slice(&leaf);
+    (root, total, Bytes::from(wire))
+}
+
+/// Proof nodes reach the store only with the leaf they prove. A pull that ends
+/// between the two leaves no entry behind, and a later pull of the same range
+/// still lands it.
+#[tokio::test]
+async fn admit_bao_stream_that_ends_before_its_leaf_stores_nothing() {
+    // The last chunk group of a 16 GiB blob.
+    let (root, total, wire) = sparse_tail(20);
+    let group = crate::CHUNK_GROUP_BYTES;
+    let hash = Hash::from(root);
+    let ranges = crate::range_pull::align_range(total - group, group, total)
+        .unwrap()
+        .chunk_ranges()
+        .clone();
+    let proof_len = 20 * 64;
+
+    // The stream ends right after the proof nodes, or inside the leaf, or
+    // carries a leaf that does not verify; with a serve leg beside it or not.
+    let mut corrupt = wire.to_vec();
+    *corrupt.last_mut().unwrap() ^= 0xff;
+    let session = crate::FillSession::new(bao_tree::blake3::Hash::from(root), total);
+    for (what, body, session) in [
+        ("after the proof", wire.slice(..proof_len), None),
+        ("inside the leaf", wire.slice(..proof_len + 1024), None),
+        ("at a bad leaf", Bytes::from(corrupt), None),
+        ("beside a serve", wire.slice(..proof_len), Some(&session)),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = CacheEngine::open(tmp.path(), vec![], 16).await.unwrap();
+        let ended = engine
+            .admit_bao_stream(hash, ranges.clone(), total, body, session)
+            .await;
+        assert!(ended.is_err(), "{what}: the pull did not deliver its range");
+        let status = engine.inner.store.blobs().status(hash).await.unwrap();
+        assert_matches!(
+            status,
+            iroh_blobs::api::blobs::BlobStatus::NotFound,
+            "{what}: a proof with no leaf must not reach the store"
+        );
+
+        let landed = engine
+            .admit_bao_stream(hash, ranges.clone(), total, wire.clone(), None)
+            .await;
+        assert!(landed.is_ok(), "{what}: the next pull lands the range");
+        assert_eq!(
+            engine.present_ranges(hash).await.unwrap().held_bytes(),
+            group
+        );
+    }
+}
+
+/// A pull that ends on proof nodes keeps the leaves it verified before them.
+#[tokio::test]
+async fn admit_bao_stream_that_ends_on_proof_nodes_keeps_its_verified_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = CacheEngine::open(tmp.path(), vec![], 16).await.unwrap();
+    let group = crate::CHUNK_GROUP_BYTES;
+    let total = 8 * group;
+    let (root, plaintext, outboard) = synth_blob(total as usize);
+    let (hash, ranges, bao) = bao_for(root, &plaintext, outboard, 0, total, total);
+    // Four groups and the four nodes over them, then the two nodes over the
+    // fifth group.
+    let cut = (4 * group + 4 * 64 + 2 * 64) as usize;
+
+    let ended = engine
+        .admit_bao_stream(hash, ranges, total, bao.slice(8..).slice(..cut), None)
+        .await;
+
+    assert!(ended.is_err());
+    assert_eq!(
+        engine.present_ranges(hash).await.unwrap().chunk_ranges(),
+        &bao_tree::ChunkRanges::from(..bao_tree::ChunkNum(4 * group / 1024)),
+        "exactly the verified prefix is present"
+    );
+}
+
 #[tokio::test]
 async fn admit_bao_stream_captures_proof_into_the_session_during_import() {
     // With a serve leg attached, the decode pass captures the range's proof

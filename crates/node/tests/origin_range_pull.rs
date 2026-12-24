@@ -196,7 +196,7 @@ fn counter_value(metrics: &Arc<Metrics>, name: &str) -> anyhow::Result<u64> {
 /// `node_origin_pull::leaf_paced_pull`, but the last voucher keys on the
 /// requested `byte_len` — the server proves the *whole-blob* size, yet only the
 /// range is delivered.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 async fn ranged_paid_pull(
     client_ep: &iroh::Endpoint,
     target: EndpointAddr,
@@ -209,131 +209,212 @@ async fn ranged_paid_pull(
     byte_len: u64,
     rate: u64,
 ) -> anyhow::Result<Vec<u8>> {
-    let conn = client_ep
-        .connect(target, ALPN_CLIENT)
-        .await
-        .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
-    let (mut send, mut recv) = conn
-        .open_bi()
-        .await
-        .map_err(|e| anyhow::anyhow!("open_bi: {e}"))?;
-
-    let binding_hash = binding_signing_hash(client_node_id, &binding_dom());
-    let binding_signature = client_eth
-        .sign_hash_sync(&binding_hash)?
-        .as_bytes()
-        .to_vec();
-    let ext = StreamRequestExt {
-        binding: Some(ClientBinding {
-            ethereum_address: client_eth.address().into(),
-            binding_signature,
-        }),
-        capability: None,
-    };
-    let req = StreamRequest {
-        hash: *hash.as_bytes(),
-        namespace_id: decdn_protocol::client::NO_NAMESPACE,
-        payment_pool: decdn_protocol::PoolAccount::eip155(CHAIN_ID, [0x34; 20]),
-        pool_id: pool_id.into(),
+    RangedPull::open(
+        client_ep,
+        target,
+        client_node_id,
+        client_eth,
+        pool_id,
+        provider,
+        hash,
         byte_offset,
         byte_len,
-        timestamp_us: now_us(),
-    };
-    let payload =
-        encode_stream_request(&req, Some(&ext)).map_err(|e| anyhow::anyhow!("encode req: {e}"))?;
-    write_frame_to(&mut send, &payload).await?;
+        rate,
+    )
+    .await?
+    .read_paying_ahead(CHUNK_BYTES)
+    .await
+}
 
-    let (resp, resp_ext) = read_stream_response(&mut recv).await?;
-    anyhow::ensure!(resp.body.ok, "delivery refused: {:?}", resp_ext.error());
-    let total_bytes = resp_ext
-        .size_proof()
-        .map(decdn_protocol::SizeProof::size)
-        .ok_or_else(|| anyhow::anyhow!("an ok response carries a size proof"))?;
-    // The advertised size is the *whole* blob; the range delivers `byte_len`, or
-    // the whole tail when `byte_len == 0`. `byte_offset` must be inside the
-    // advertised total: a proven size at or before the offset is surfaced here
-    // as a server bug. An end past the advertised total is not a bug: it clamps
-    // and serves up to the blob's end, so it is NOT checked here.
-    // `align_range_clamped` below is the single source of truth for the served
-    // (and billed) span.
-    if byte_len == 0 {
-        total_bytes
-            .checked_sub(byte_offset)
-            .ok_or_else(|| anyhow::anyhow!("response size is before byte_offset"))?;
-    } else {
-        anyhow::ensure!(
-            byte_offset < total_bytes,
-            "response size is at or before the requested offset"
-        );
+/// One accepted stream of [`ranged_paid_pull`]'s client, before its first
+/// payment, for a test that chooses how far ahead it pays and what it reads.
+struct RangedPull {
+    conn: iroh::endpoint::Connection,
+    send: SendStream,
+    recv: iroh::endpoint::RecvStream,
+    client_eth: Arc<PrivateKeySigner>,
+    pool_id: B256,
+    provider: Address,
+    rate: u64,
+    hash: Hash,
+    byte_offset: u64,
+    byte_len: u64,
+    total_bytes: u64,
+    /// The bao wire bytes the range costs in all.
+    expected_wire: u64,
+    /// The wire bytes paid so far.
+    paid: u64,
+}
+
+impl RangedPull {
+    /// Request the range and read the server's answer.
+    #[allow(clippy::too_many_arguments)]
+    async fn open(
+        client_ep: &iroh::Endpoint,
+        target: EndpointAddr,
+        client_node_id: B256,
+        client_eth: &Arc<PrivateKeySigner>,
+        pool_id: B256,
+        provider: Address,
+        hash: Hash,
+        byte_offset: u64,
+        byte_len: u64,
+        rate: u64,
+    ) -> anyhow::Result<Self> {
+        let conn = client_ep
+            .connect(target, ALPN_CLIENT)
+            .await
+            .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| anyhow::anyhow!("open_bi: {e}"))?;
+
+        let binding_hash = binding_signing_hash(client_node_id, &binding_dom());
+        let binding_signature = client_eth
+            .sign_hash_sync(&binding_hash)?
+            .as_bytes()
+            .to_vec();
+        let ext = StreamRequestExt {
+            binding: Some(ClientBinding {
+                ethereum_address: client_eth.address().into(),
+                binding_signature,
+            }),
+            capability: None,
+        };
+        let req = StreamRequest {
+            hash: *hash.as_bytes(),
+            namespace_id: decdn_protocol::client::NO_NAMESPACE,
+            payment_pool: decdn_protocol::PoolAccount::eip155(CHAIN_ID, [0x34; 20]),
+            pool_id: pool_id.into(),
+            byte_offset,
+            byte_len,
+            timestamp_us: now_us(),
+        };
+        let payload = encode_stream_request(&req, Some(&ext))
+            .map_err(|e| anyhow::anyhow!("encode req: {e}"))?;
+        write_frame_to(&mut send, &payload).await?;
+
+        let (resp, resp_ext) = read_stream_response(&mut recv).await?;
+        anyhow::ensure!(resp.body.ok, "delivery refused: {:?}", resp_ext.error());
+        let total_bytes = resp_ext
+            .size_proof()
+            .map(decdn_protocol::SizeProof::size)
+            .ok_or_else(|| anyhow::anyhow!("an ok response carries a size proof"))?;
+        // The advertised size is the *whole* blob; the range delivers `byte_len`, or
+        // the whole tail when `byte_len == 0`. `byte_offset` must be inside the
+        // advertised total: a proven size at or before the offset is surfaced here
+        // as a server bug. An end past the advertised total is not a bug: it clamps
+        // and serves up to the blob's end, so it is NOT checked here.
+        // `align_range_clamped` below is the single source of truth for the served
+        // (and billed) span.
+        if byte_len == 0 {
+            total_bytes
+                .checked_sub(byte_offset)
+                .ok_or_else(|| anyhow::anyhow!("response size is before byte_offset"))?;
+        } else {
+            anyhow::ensure!(
+                byte_offset < total_bytes,
+                "response size is at or before the requested offset"
+            );
+        }
+        // ADR 038: the wire carries the bao verified-stream (content + interleaved
+        // proof) for the group-aligned superset of the request, so the paid/closing
+        // boundary is the bao-encoded WIRE size, not the requested content length.
+        // `align_range_clamped`, because `byte_len` may run past `total_bytes`: the
+        // server serves and bills that clamped to the blob's end rather than
+        // refusing it.
+        let aligned =
+            decdn_cache::range_pull::align_range_clamped(byte_offset, byte_len, total_bytes)
+                .map_err(|e| anyhow::anyhow!("align range: {e}"))?;
+        let expected_wire =
+            decdn_cache::range_pull::bao_encoded_size(total_bytes, aligned.chunk_ranges());
+        Ok(Self {
+            conn,
+            send,
+            recv,
+            client_eth: Arc::clone(client_eth),
+            pool_id,
+            provider,
+            rate,
+            hash,
+            byte_offset,
+            byte_len,
+            total_bytes,
+            expected_wire,
+            paid: 0,
+        })
     }
-    // ADR 038: the wire carries the bao verified-stream (content + interleaved
-    // proof) for the group-aligned superset of the request, so the paid/closing
-    // boundary is the bao-encoded WIRE size, not the requested content length.
-    // `align_range_clamped`, because `byte_len` may run past `total_bytes`: the
-    // server serves and bills that clamped to the blob's end rather than
-    // refusing it.
-    let aligned = decdn_cache::range_pull::align_range_clamped(byte_offset, byte_len, total_bytes)
-        .map_err(|e| anyhow::anyhow!("align range: {e}"))?;
-    let expected_wire =
-        decdn_cache::range_pull::bao_encoded_size(total_bytes, aligned.chunk_ranges());
-    let interval_bytes = CHUNK_BYTES;
 
-    let mut buf = BytesMut::new();
-    let mut cumulative: u64 = 0;
-    // The node sends only against the stream's credit (ADR 003 § Credit Window),
-    // so the client pays one interval ahead and tops the credit up each time
-    // delivery reaches it. The last voucher pays exactly `expected_wire`.
-    // Cumulative amounts over the lane's lifetime — vouchers are monotone in
-    // `amount` (there is no nonce). Each voucher assigns its new bytes to this
-    // stream (`stream_bytes`). Acceptance is implicit (ADR 005): a rejection
-    // arrives as a mid-stream `StreamError`.
-    let pay = |paid: u64, share: u64| -> anyhow::Result<ClientMessage> {
+    /// Pay up to `paid` wire bytes of the range, capped at its whole cost.
+    /// Cumulative amounts over the lane's lifetime — vouchers are monotone in
+    /// `amount` (there is no nonce). Each voucher assigns its new bytes to this
+    /// stream (`stream_bytes`). Acceptance is implicit (ADR 005): a rejection
+    /// arrives as a mid-stream `StreamError`.
+    async fn pay_to(&mut self, paid: u64) -> anyhow::Result<()> {
+        let paid = paid.min(self.expected_wire);
+        if paid <= self.paid {
+            return Ok(());
+        }
         let amount = U256::from(paid)
-            .saturating_mul(U256::from(rate))
+            .saturating_mul(U256::from(self.rate))
             .div_ceil(U256::from(MB_BYTES));
         let signed = Voucher {
-            pool_id,
-            signer: client_eth.address(),
-            provider,
+            pool_id: self.pool_id,
+            signer: self.client_eth.address(),
+            provider: self.provider,
             amount,
             bytes_delivered: U256::from(paid),
             chain_root: B256::ZERO,
             chunk_price: U256::ZERO,
         }
-        .sign(client_eth.as_ref(), &voucher_dom())
+        .sign(self.client_eth.as_ref(), &voucher_dom())
         .map_err(|e| anyhow::anyhow!("sign voucher: {e}"))?;
         let mut wire = signed_to_wire_voucher(&signed)?;
-        wire.stream_bytes = share;
-        Ok(ClientMessage::Voucher(wire))
-    };
-    let mut paid = interval_bytes.min(expected_wire);
-    if paid > 0 {
-        write_client_msg(&mut send, &pay(paid, paid)?).await?;
+        wire.stream_bytes = paid - self.paid;
+        write_client_msg(&mut self.send, &ClientMessage::Voucher(wire)).await?;
+        self.paid = paid;
+        Ok(())
     }
-    loop {
-        match read_client_msg(&mut recv).await? {
-            ClientMessage::ChunkData(chunk) => {
-                buf.extend_from_slice(chunk.bytes());
-                let len = u64::try_from(chunk.bytes().len()).unwrap_or(u64::MAX);
-                cumulative = cumulative.saturating_add(len);
-                if cumulative >= paid && paid < expected_wire {
-                    let before = paid;
-                    paid = paid.saturating_add(interval_bytes).min(expected_wire);
-                    write_client_msg(&mut send, &pay(paid, paid - before)?).await?;
+
+    /// Read the whole range, paying `ahead` wire bytes at a time.
+    ///
+    /// The node sends only against the stream's credit (ADR 003 § Credit Window),
+    /// so the client pays `ahead` first and tops the credit up each time
+    /// delivery reaches it. The last voucher pays exactly the range's cost.
+    async fn read_paying_ahead(mut self, ahead: u64) -> anyhow::Result<Vec<u8>> {
+        let mut buf = BytesMut::new();
+        let mut cumulative: u64 = 0;
+        self.pay_to(ahead).await?;
+        loop {
+            match read_client_msg(&mut self.recv).await? {
+                ClientMessage::ChunkData(chunk) => {
+                    buf.extend_from_slice(chunk.bytes());
+                    let len = u64::try_from(chunk.bytes().len()).unwrap_or(u64::MAX);
+                    cumulative = cumulative.saturating_add(len);
+                    if cumulative >= self.paid {
+                        self.pay_to(self.paid.saturating_add(ahead)).await?;
+                    }
                 }
+                ClientMessage::StreamEnd => break,
+                ClientMessage::StreamError(e) => {
+                    anyhow::bail!("stream error after {cumulative} bytes: {e:?}")
+                }
+                other => anyhow::bail!("unexpected message mid-delivery: {other:?}"),
             }
-            ClientMessage::StreamEnd => break,
-            ClientMessage::StreamError(e) => {
-                anyhow::bail!("stream error after {cumulative} bytes: {e:?}")
-            }
-            other => anyhow::bail!("unexpected message mid-delivery: {other:?}"),
         }
+        self.conn.close(0u32.into(), b"done");
+        // The wire is the header-less bao verified-stream for the aligned superset;
+        // decode + verify it against the root and trim to the requested span (ADR
+        // 038), so callers compare against the exact range content as before.
+        decode_bao_range(
+            self.hash,
+            self.total_bytes,
+            self.byte_offset,
+            self.byte_len,
+            &buf,
+        )
     }
-    conn.close(0u32.into(), b"done");
-    // The wire is the header-less bao verified-stream for the aligned superset;
-    // decode + verify it against the root and trim to the requested span (ADR
-    // 038), so callers compare against the exact range content as before.
-    decode_bao_range(hash, total_bytes, byte_offset, byte_len, &buf)
 }
 
 /// Decode the header-less bao verified-stream `wire` for `[byte_offset,
@@ -1076,7 +1157,7 @@ impl wiremock::Respond for RangeOrigin {
 /// (the blob, or a tampered copy). One lane per pool in `pool_ids`.
 struct CappedOriginNode {
     /// Held for the node's life: the mock origin stops when it drops.
-    _server: MockServer,
+    server: MockServer,
     cache: CacheEngine,
     metrics: Arc<Metrics>,
     _cache_tmp: tempfile::TempDir,
@@ -1091,17 +1172,17 @@ struct CappedOriginNode {
 impl CappedOriginNode {
     async fn start(
         blob: &[u8],
-        outboard: Vec<u8>,
         hash: Hash,
         data: Vec<u8>,
         pool_ids: &[B256],
     ) -> anyhow::Result<Self> {
         let hex = hash.to_hex();
         let server = MockServer::start().await;
+        let meta = decdn_cache::test_util::meta_object(blob, &[&hex])?;
         Mock::given(method("GET"))
             .and(path(meta_path(&hex)))
             .and(OutboardRead)
-            .respond_with(ResponseTemplate::new(206).set_body_bytes(outboard))
+            .respond_with(RangeOrigin(meta.bytes.to_vec()))
             .mount(&server)
             .await;
         mount_size_proof(&server, &hex, blob).await;
@@ -1131,7 +1212,7 @@ impl CappedOriginNode {
             local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
         let server_task = spawn_server(server_ep.clone(), handler);
         Ok(Self {
-            _server: server,
+            server,
             cache,
             metrics,
             _cache_tmp: cache_tmp,
@@ -1165,6 +1246,34 @@ impl CappedOriginNode {
         .await;
         client_ep.close().await;
         got
+    }
+
+    /// Open a stream for the whole blob on the lane of `pool_id` from a fresh
+    /// client endpoint, with nothing paid yet.
+    async fn open_whole(&self, pool_id: B256) -> anyhow::Result<(iroh::Endpoint, RangedPull)> {
+        let client_sk = fresh_key();
+        let client_node_id = B256::from(*client_sk.public().as_bytes());
+        let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
+        let pull = RangedPull::open(
+            &client_ep,
+            self.target.clone(),
+            client_node_id,
+            &self.client_eth,
+            pool_id,
+            self.provider,
+            self.hash,
+            0,
+            0,
+            RATE_PER_MB,
+        )
+        .await?;
+        Ok((client_ep, pull))
+    }
+
+    /// The ranged data reads the origin has answered so far.
+    async fn data_reads(&self) -> anyhow::Result<usize> {
+        let data_path = format!("/{}", self.hash.to_hex());
+        count_requests(&self.server, |r| r.url.path() == data_path).await
     }
 
     async fn held(&self) -> anyhow::Result<u64> {
@@ -1209,10 +1318,10 @@ async fn own_origin_serves_a_blob_past_the_cap() -> anyhow::Result<()> {
     // serves in full. The node stores bytes until it holds the cap's worth and
     // passes the rest through from the origin without storing it.
     let cap = MB_BYTES;
-    let (blob, outboard, hash) = blob_of_len(2 * cap);
+    let (blob, _outboard, hash) = blob_of_len(2 * cap);
     let blob_size = u64::try_from(blob.len())?;
     let pool = B256::repeat_byte(0x4a);
-    let node = CappedOriginNode::start(&blob, outboard, hash, blob.clone(), &[pool]).await?;
+    let node = CappedOriginNode::start(&blob, hash, blob.clone(), &[pool]).await?;
 
     let got = node.pull(pool, 0, blob_size).await?;
     anyhow::ensure!(got == blob, "the whole blob must serve, verified");
@@ -1238,15 +1347,99 @@ async fn own_origin_serves_a_blob_past_the_cap() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn own_origin_passthrough_waits_for_a_client_that_does_not_read() -> anyhow::Result<()> {
+    // ADR 037 § Origin-tier miss: past the cap the pull follows delivery, not
+    // payment. A client that pays for the whole blob at once and reads nothing
+    // leaves at most the pass-through window, plus the pull's three chunk
+    // groups, waiting in memory.
+    const WINDOW: u64 = 8 * MB_BYTES;
+    let (blob, _outboard, hash) = blob_of_len(32 * MB_BYTES);
+    let blob_size = u64::try_from(blob.len())?;
+    let pool = B256::repeat_byte(0x4e);
+    let node = CappedOriginNode::start(&blob, hash, blob.clone(), &[pool]).await?;
+
+    let (client_ep, mut pull) = node.open_whole(pool).await?;
+    pull.pay_to(u64::MAX).await?;
+
+    // The pull has settled once it has either paused at its bound or read the
+    // whole blob, and the origin then sees no new read for half a second.
+    let whole_blob_reads =
+        usize::try_from(blob_size.div_ceil(decdn_cache::RANGE_PULL_WINDOW_BYTES))?;
+    let settled = async {
+        let mut reads = 0;
+        let mut quiet = 0;
+        while quiet < 10 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let now = node.data_reads().await?;
+            let bound = now >= whole_blob_reads
+                || node.counter("node_pull_through_window_paused_total")? > 0
+                || node.counter("node_pull_through_min_draw_waits_total")? > 0;
+            quiet = if bound && now == reads { quiet + 1 } else { 0 };
+            reads = now;
+        }
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(60), settled).await??;
+
+    // The node reports what a stream passed through once the stream ends.
+    pull.conn.close(0u32.into(), b"gone");
+    let ended = async {
+        while node.counter("serve_origin_passthrough_streams_total")? == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(30), ended).await??;
+
+    let sent = node.counter("bytes_served_total")?;
+    let pulled = node.held().await? + node.counter("serve_origin_passthrough_bytes_total")?;
+    let waiting = pulled.saturating_sub(sent);
+    let slack = 3 * decdn_bao_range::CHUNK_GROUP_BYTES;
+    anyhow::ensure!(
+        sent < blob_size,
+        "a client that reads nothing must hold delivery back: {sent} of {blob_size} sent"
+    );
+    anyhow::ensure!(
+        waiting <= WINDOW + slack,
+        "{waiting} verified bytes waited for a client that reads nothing"
+    );
+    anyhow::ensure!(
+        pulled >= WINDOW / 2,
+        "the pull runs ahead of a client that reads nothing: only {pulled} bytes pulled"
+    );
+
+    client_ep.close().await;
+    node.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn own_origin_passthrough_serves_a_client_that_prepays_it_all() -> anyhow::Result<()> {
+    // The pass-through window paces the pull and never the client: a stream that
+    // pays for several windows at once still gets every byte.
+    let (blob, _outboard, hash) = blob_of_len(32 * MB_BYTES + 12_345);
+    let pool = B256::repeat_byte(0x4f);
+    let node = CappedOriginNode::start(&blob, hash, blob.clone(), &[pool]).await?;
+
+    let (client_ep, pull) = node.open_whole(pool).await?;
+    let got = tokio::time::timeout(Duration::from_secs(60), pull.read_paying_ahead(u64::MAX))
+        .await
+        .map_err(|_| anyhow::anyhow!("the stream stalled"))??;
+    anyhow::ensure!(got == blob, "the whole blob must serve, verified");
+    node.ensure_no_refusal_or_fault()?;
+
+    client_ep.close().await;
+    node.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn own_origin_range_past_a_held_cap_serves_at_open() -> anyhow::Result<()> {
     // Once the node holds the cap's worth of an own-origin blob, a range it
     // lacks still opens `ok: true` and serves in full by pass-through. The
     // store does not change.
     let cap = MB_BYTES;
-    let (blob, outboard, hash) = blob_of_len(2 * cap);
+    let (blob, _outboard, hash) = blob_of_len(2 * cap);
     let (first, second) = (B256::repeat_byte(0x4b), B256::repeat_byte(0x4c));
-    let node =
-        CappedOriginNode::start(&blob, outboard, hash, blob.clone(), &[first, second]).await?;
+    let node = CappedOriginNode::start(&blob, hash, blob.clone(), &[first, second]).await?;
 
     let got = node.pull(first, 0, cap).await?;
     anyhow::ensure!(
@@ -1282,7 +1475,7 @@ async fn own_origin_passthrough_rejects_tampered_bytes() -> anyhow::Result<()> {
     // them. An origin that serves a wrong byte past the cap ends the stream
     // before the client takes a wrong byte, and never as a cap refusal.
     let cap = MB_BYTES;
-    let (blob, outboard, hash) = blob_of_len(2 * cap);
+    let (blob, _outboard, hash) = blob_of_len(2 * cap);
     let blob_size = u64::try_from(blob.len())?;
     let mut tampered = blob.clone();
     let at = usize::try_from(cap + cap / 2)?;
@@ -1291,7 +1484,7 @@ async fn own_origin_passthrough_rejects_tampered_bytes() -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("tamper offset past the blob"))?;
     *byte ^= 0xff;
     let pool = B256::repeat_byte(0x4d);
-    let node = CappedOriginNode::start(&blob, outboard, hash, tampered, &[pool]).await?;
+    let node = CappedOriginNode::start(&blob, hash, tampered, &[pool]).await?;
 
     let pulled = node.pull(pool, 0, blob_size).await;
     anyhow::ensure!(
@@ -1322,11 +1515,10 @@ async fn concurrent_own_origin_serves_of_one_blob_past_the_cap() -> anyhow::Resu
     // store passes through. Each fill checks the bytes held as each of its legs
     // opens, so together they can pass the cap by at most one leg each.
     let cap = MB_BYTES;
-    let (blob, outboard, hash) = blob_of_len(2 * cap);
+    let (blob, _outboard, hash) = blob_of_len(2 * cap);
     let half = cap;
     let (first, second) = (B256::repeat_byte(0x50), B256::repeat_byte(0x51));
-    let node =
-        CappedOriginNode::start(&blob, outboard, hash, blob.clone(), &[first, second]).await?;
+    let node = CappedOriginNode::start(&blob, hash, blob.clone(), &[first, second]).await?;
 
     let (low, high) = tokio::join!(node.pull(first, 0, half), node.pull(second, half, half));
     anyhow::ensure!(low? == span_of(&blob, 0, half)?, "the low half serves");

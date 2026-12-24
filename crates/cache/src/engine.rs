@@ -1093,10 +1093,15 @@ impl std::fmt::Debug for AdmitControl<'_> {
 
 /// Routes each verified item of one admit under [`AdmitControl::store_budget`]:
 /// into the store while the leaves fit, else to the admit's session.
+///
+/// Proof nodes go to the store only with the leaf they prove, budget or not: a
+/// node with no leaf makes no byte readable. An admit that ends early loses
+/// nothing by it, because every pull carries the whole proof of its own range.
 struct StoreRouter {
-    /// The leaf bytes the admit may store; `None` stores every item.
+    /// The leaf bytes the admit may store; `None` stores every leaf.
     budget: Option<u64>,
-    /// The proof nodes that wait for their leaf to decide where they go.
+    /// The proof nodes that wait for their leaf. An admit that ends before the
+    /// leaf drops them.
     waiting: Vec<BaoContentItem>,
     /// The leaf bytes stored so far.
     stored: u64,
@@ -1134,9 +1139,6 @@ impl StoreRouter {
         item: BaoContentItem,
         session: Option<&Arc<crate::FillSession>>,
     ) -> Vec<BaoContentItem> {
-        let Some(budget) = self.budget else {
-            return vec![item];
-        };
         match item {
             BaoContentItem::Parent(_) => {
                 self.waiting.push(item);
@@ -1144,7 +1146,10 @@ impl StoreRouter {
             }
             BaoContentItem::Leaf(leaf) => {
                 let len = u64::try_from(leaf.data.len()).unwrap_or(u64::MAX);
-                self.passing = self.passing || self.stored.saturating_add(len) > budget;
+                self.passing = self.passing
+                    || self
+                        .budget
+                        .is_some_and(|budget| self.stored.saturating_add(len) > budget);
                 if self.passing {
                     self.waiting.clear();
                     if let Some(session) = session {

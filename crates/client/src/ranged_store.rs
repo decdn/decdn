@@ -1068,13 +1068,23 @@ impl ClientRangedStore {
     /// Write `items`, the verified items of `[start, end)` under a `size`-byte
     /// claim, to the store as one import, then mark `[start, end)` present and
     /// wake the readers ([`Self::mark_present`]).
+    ///
+    /// It drops the proof nodes after the last leaf, which a leg that ends
+    /// before their leaf leaves behind: a node with no leaf makes no byte
+    /// readable. Nothing is lost, because every leg carries the whole proof of
+    /// its own range.
     async fn commit(
         &self,
         size: NonZeroU64,
-        items: Vec<BaoContentItem>,
+        mut items: Vec<BaoContentItem>,
         start: u64,
         end: u64,
     ) -> anyhow::Result<()> {
+        let leaves_end = items
+            .iter()
+            .rposition(|item| leaf_end(item).is_some())
+            .map_or(0, |last| last.saturating_add(1));
+        items.truncate(leaves_end);
         if items.is_empty() {
             return Ok(());
         }

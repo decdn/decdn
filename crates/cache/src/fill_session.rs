@@ -617,7 +617,8 @@ pub struct FillSession {
     /// clean end, `Some(Err)` on a failure.
     ended: StdMutex<Option<Result<(), FillError>>>,
     /// The content frontier the downstream lane has paid for: the stream's
-    /// delivered wire plus the credit its lane holds, mapped into content. The
+    /// delivered wire plus the credit its lane holds, mapped into content. For an
+    /// exclusive fill the serve leg counts only a fixed window of that credit. The
     /// serve leg raises it before each frame it cuts ([`Self::advance_served`]);
     /// the pull leg's pacer (`CreditPacer`) reads it and draws only what the
     /// lane has paid for, plus a small pull-ahead bound, plus one bound to
@@ -677,9 +678,12 @@ pub struct FillSession {
     exclusive: AtomicBool,
     /// The leaves an exclusive fill verified and did not store, because the
     /// node holds its cap on bytes of the blob. The serve leg takes each one as
-    /// it reads it ([`Self::take_passed`]). The pull leg runs at most its
-    /// pull-ahead bound past the serve leg's paid frontier, so few leaves wait
-    /// here at once.
+    /// it reads it ([`Self::take_passed`]). Nothing here bounds the leaves that
+    /// wait: the serve leg does, with the frontier it publishes
+    /// ([`Self::extend_served_from`]). The pull leg runs at most its pull-ahead
+    /// bound past that frontier, and for an exclusive fill the serve leg keeps
+    /// the frontier within a fixed window of what it has delivered, however far
+    /// ahead the client pays.
     passed: StdMutex<PassedLeaves>,
     /// Woken each time [`Self::pass_leaf`] hands over a leaf.
     passed_grew: Notify,
