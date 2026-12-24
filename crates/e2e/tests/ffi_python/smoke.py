@@ -191,6 +191,16 @@ async def a_download_carries_the_namespace_of_its_uri(client):
     check_file(Path(out), UNREAD)
 
 
+async def a_linked_store_is_refused_before_any_node_is_asked(client):
+    out = SCRATCH / "linked" / "blob.bin"
+    out.parent.mkdir()
+    store_of(out).symlink_to(SCRATCH, target_is_directory=True)
+    # No node serves this one, so a download that asks looks until cancelled.
+    download = client.get(UNREAD["uri"] + "?ns=7", str(out), MAIN.bytes, MAIN.ample)
+    error = await raises(decdn.GetError.Other, asyncio.wait_for(download.wait(), 10))
+    assert "is a link" in str(error), error
+
+
 async def a_cancelled_download_resumes_at_once(client):
     out = SCRATCH / "cancel" / "large.bin"
     download = client.get(LARGE["uri"], str(out), MAIN.bytes, MAIN.ample)
@@ -572,6 +582,7 @@ async def main():
             a_bundle_replaces_only_files_of_a_bundle,
             a_file_that_fails_is_named,
             a_download_carries_the_namespace_of_its_uri,
+            a_linked_store_is_refused_before_any_node_is_asked,
             a_cancelled_download_resumes_at_once,
             a_capability_that_runs_low_is_raised,
             a_capability_that_runs_low_is_replaced_by_another_keys,

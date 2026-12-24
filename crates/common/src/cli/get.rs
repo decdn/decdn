@@ -47,9 +47,12 @@ pub struct GetArgs {
     #[arg(value_name = "URI")]
     pub uri: String,
 
-    /// The destination. For a blob URI, the file to write (atomically: temp
-    /// in the same directory, then rename), or `-` to stream verified bytes to
-    /// stdout. For a bundle or entry URI, the output directory (created if
+    /// The destination. For a blob URI, the file to write, or `-` to stream
+    /// verified bytes to stdout. The blob gathers in `<PATH>.decdn/`, which a
+    /// later run resumes, and takes the place of a file at `<PATH>` once it is
+    /// complete. A symbolic link at `<PATH>` is replaced too, and the file it
+    /// names stays as it is; with `--unseal`, the link stays and that file is
+    /// replaced. For a bundle or entry URI, the output directory (created if
     /// absent); each entry's relative path resolves within it, and
     /// `..`/absolute/escaping paths are rejected. An entry URI also takes `-`,
     /// to stream that one entry to stdout.

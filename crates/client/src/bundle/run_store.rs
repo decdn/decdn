@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use super::STAGING_DIR;
-use crate::ranged_store::{BlobDir, StaleStoreEntry};
+use crate::ranged_store::{BlobDir, StaleStoreEntry, refuse_link};
 
 /// The store a bundle puller fetches every entry into. See the module docs.
 #[derive(Debug, Default)]
@@ -40,10 +40,20 @@ impl RunStore {
     ///
     /// # Errors
     ///
-    /// The store cannot open.
+    /// The staging directory is a link, or the store cannot open.
     pub(super) async fn open(&self, out_root: &Path) -> anyhow::Result<&BlobDir> {
-        let path = out_root.join(STAGING_DIR).join("store");
-        self.dir.get_or_try_init(|| BlobDir::open(&path)).await
+        let staging = out_root.join(STAGING_DIR);
+        self.dir
+            .get_or_try_init(|| async {
+                refuse_link(&staging, &staging)?;
+                BlobDir::open(&Self::path(out_root)).await
+            })
+            .await
+    }
+
+    /// Where the store of a pull into `out_root` is.
+    pub(super) fn path(out_root: &Path) -> PathBuf {
+        out_root.join(STAGING_DIR).join("store")
     }
 
     /// Record that a pull into `out_root` started.

@@ -110,3 +110,23 @@ async fn only_a_lost_export_marks_the_store_for_removal() -> anyhow::Result<()> 
     assert!(store_survives(Ok(())).await?);
     Ok(())
 }
+
+/// A link at the staging directory is refused before the store opens, and
+/// nothing is written behind it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_at_the_staging_directory_is_refused() -> anyhow::Result<()> {
+    let out = tempfile::tempdir()?;
+    let other = tempfile::tempdir()?;
+    std::os::unix::fs::symlink(other.path(), out.path().join(STAGING_DIR))?;
+    let run = RunStore::default();
+    let err = run
+        .open(out.path())
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("a linked staging directory must be refused"))?;
+    anyhow::ensure!(format!("{err:#}").contains("is a link"), "{err:#}");
+    crate::ranged_store::tests::assert_local_fault(&err);
+    anyhow::ensure!(std::fs::read_dir(other.path())?.next().is_none());
+    Ok(())
+}
