@@ -1348,10 +1348,8 @@ async fn own_origin_serves_a_blob_past_the_cap() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn own_origin_passthrough_waits_for_a_client_that_does_not_read() -> anyhow::Result<()> {
-    // ADR 037 § Origin-tier miss: past the cap the pull follows delivery, not
-    // payment. A client that pays for the whole blob at once and reads nothing
-    // leaves at most the pass-through window, plus the pull's three chunk
-    // groups, waiting in memory.
+    // ADR 037 § Origin-tier miss: past the cap the pull stays within the
+    // pass-through window of delivery, plus its three chunk groups.
     const WINDOW: u64 = 8 * MB_BYTES;
     let (blob, _outboard, hash) = blob_of_len(32 * MB_BYTES);
     let blob_size = u64::try_from(blob.len())?;
@@ -1372,8 +1370,9 @@ async fn own_origin_passthrough_waits_for_a_client_that_does_not_read() -> anyho
             tokio::time::sleep(Duration::from_millis(50)).await;
             let now = node.data_reads().await?;
             let bound = now >= whole_blob_reads
-                || node.counter("node_pull_through_window_paused_total")? > 0
-                || node.counter("node_pull_through_min_draw_waits_total")? > 0;
+                || (now > 0
+                    && (node.counter("node_pull_through_window_paused_total")? > 0
+                        || node.counter("node_pull_through_min_draw_waits_total")? > 0));
             quiet = if bound && now == reads { quiet + 1 } else { 0 };
             reads = now;
         }
@@ -1415,7 +1414,8 @@ async fn own_origin_passthrough_waits_for_a_client_that_does_not_read() -> anyho
 #[tokio::test(flavor = "multi_thread")]
 async fn own_origin_passthrough_serves_a_client_that_prepays_it_all() -> anyhow::Result<()> {
     // The pass-through window paces the pull and never the client: a stream that
-    // pays for several windows at once still gets every byte.
+    // pays for several windows at once still gets every byte. The window moves in
+    // whole origin reads, so the origin sees few more than the blob needs.
     let (blob, _outboard, hash) = blob_of_len(32 * MB_BYTES + 12_345);
     let pool = B256::repeat_byte(0x4f);
     let node = CappedOriginNode::start(&blob, hash, blob.clone(), &[pool]).await?;
@@ -1426,6 +1426,14 @@ async fn own_origin_passthrough_serves_a_client_that_prepays_it_all() -> anyhow:
         .map_err(|_| anyhow::anyhow!("the stream stalled"))??;
     anyhow::ensure!(got == blob, "the whole blob must serve, verified");
     node.ensure_no_refusal_or_fault()?;
+    let needed = blob
+        .len()
+        .div_ceil(usize::try_from(decdn_cache::RANGE_PULL_WINDOW_BYTES)?);
+    let reads = node.data_reads().await?;
+    anyhow::ensure!(
+        reads <= needed + 4,
+        "{reads} origin reads for a blob of {needed} read windows"
+    );
 
     client_ep.close().await;
     node.shutdown().await

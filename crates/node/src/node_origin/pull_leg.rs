@@ -535,8 +535,8 @@ impl PacingWait for DownstreamWait {
                     served_paid = observed.served_paid,
                     serve_demand = observed.serve_demand,
                     waited_secs = PULL_WAIT_WARN_AFTER.as_secs(),
-                    "pull still paused on its downstream frontiers; a stalled payer or a \
-                     pacing regression holds it",
+                    "pull still paused on its downstream frontiers; a client that stopped \
+                     paying or reading, or a pacing regression, holds it",
                 );
                 past.await;
             }

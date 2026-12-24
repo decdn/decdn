@@ -678,12 +678,10 @@ pub struct FillSession {
     exclusive: AtomicBool,
     /// The leaves an exclusive fill verified and did not store, because the
     /// node holds its cap on bytes of the blob. The serve leg takes each one as
-    /// it reads it ([`Self::take_passed`]). Nothing here bounds the leaves that
-    /// wait: the serve leg does, with the frontier it publishes
-    /// ([`Self::extend_served_from`]). The pull leg runs at most its pull-ahead
+    /// it reads it ([`Self::take_passed`]). The serve leg bounds the leaves that
+    /// wait, with the frontier it publishes ([`Self::extend_served_from`]). The pull leg runs at most its pull-ahead
     /// bound past that frontier, and for an exclusive fill the serve leg keeps
-    /// the frontier within a fixed window of what it has delivered, however far
-    /// ahead the client pays.
+    /// the frontier within a fixed window of what it has delivered.
     passed: StdMutex<PassedLeaves>,
     /// Woken each time [`Self::pass_leaf`] hands over a leaf.
     passed_grew: Notify,

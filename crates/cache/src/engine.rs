@@ -5334,7 +5334,7 @@ impl CacheEngine {
         let finished = self
             .settle_admit(hash, total_bytes, decode_res, store_res, session)
             .await;
-        // On success and failure alike: the store keeps every item it verified
+        // On success and failure alike: the store keeps every leaf it verified
         // before a fault, and a gap-fill retry admits only the missing ranges, so
         // a block this admit completed is announced here or not at all.
         self.announce_completed_blocks(hash, &admitted).await;

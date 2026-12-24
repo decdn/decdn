@@ -72,25 +72,41 @@ use super::{
 /// How often a frame wait parked on the pull re-checks for a takedown.
 const TAKEDOWN_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// The most credit a serve leg publishes to an exclusive fill: how far that
-/// fill's pull runs past what the leg has delivered, however far ahead the
-/// client pays.
+/// How far an exclusive fill's pull runs past what its serve leg has delivered,
+/// at most, however far ahead the client pays ([`pass_through_frontier`]).
 ///
 /// An exclusive fill hands the leaves past the node's cap on bytes held to the
-/// serve leg in memory (`FillSession::pass_leaf`), so this window, and not the
-/// client's payment, bounds the memory of one stream. Two origin read windows
-/// ([`decdn_cache::RANGE_PULL_WINDOW_BYTES`]) keep the pull ahead of a reading
-/// client while the next origin read starts.
+/// serve leg in memory (`FillSession::pass_leaf`), so this window bounds the
+/// memory of one stream.
 const PASS_THROUGH_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 
-// The pull pauses while less than its minimum draw is open, so the window holds
-// that much on top of the largest frame and the pull's own allowance. The leg
-// can then always cut its next frame from what the paused pull handed over, and
-// neither leg waits on the other.
+/// The step in which the pass-through window follows delivery: one origin read
+/// ([`decdn_cache::RANGE_PULL_WINDOW_BYTES`]). The pull draws as soon as its
+/// minimum draw is open, so a window that moved with each frame would split one
+/// origin read into several.
+const PASS_THROUGH_STEP_BYTES: u64 = decdn_cache::RANGE_PULL_WINDOW_BYTES;
+
+// The pull pauses while less than its minimum draw is open, and the window
+// trails delivery by up to one step. So the window holds both on top of the
+// largest frame and the pull's own allowance. The leg can then always cut its
+// next frame from what the paused pull handed over, and neither leg waits on
+// the other.
 const _: () = assert!(
     PASS_THROUGH_WINDOW_BYTES
-        >= CHUNK_BYTES + decdn_client::pacer::MIN_CREDIT_DRAW + decdn_client::PULL_AHEAD_BYTES
+        >= PASS_THROUGH_STEP_BYTES
+            + CHUNK_BYTES
+            + decdn_client::pacer::MIN_CREDIT_DRAW
+            + decdn_client::PULL_AHEAD_BYTES
 );
+
+/// The wire offset an exclusive fill's pull may run to, for a stream that has
+/// sent `delivered` bytes and paid up to `paid`: what it paid for, within
+/// [`PASS_THROUGH_WINDOW_BYTES`] of the last whole [`PASS_THROUGH_STEP_BYTES`]
+/// delivered. It never moves back, because neither input does.
+fn pass_through_frontier(delivered: u64, paid: u64) -> u64 {
+    let step = delivered.saturating_sub(delivered % PASS_THROUGH_STEP_BYTES);
+    paid.min(step.saturating_add(PASS_THROUGH_WINDOW_BYTES))
+}
 
 /// The downstream credit frontier a serve leg publishes to its pull leg.
 #[derive(Debug, Clone, Copy)]
@@ -645,12 +661,13 @@ impl ClientHandler {
             // The credit frontier the pull leg paces against: what this stream has
             // sent plus what it has paid for and not yet received. An exclusive
             // fill follows delivery instead, one window ahead at most.
-            let pull_credit = if session.is_exclusive() {
-                credit.min(PASS_THROUGH_WINDOW_BYTES)
+            let paid = delivered.saturating_add(credit);
+            let frontier_wire = if session.is_exclusive() {
+                pass_through_frontier(delivered, paid)
             } else {
-                credit
+                paid
             };
-            frontier.publish(&session, also_pace, delivered.saturating_add(pull_credit));
+            frontier.publish(&session, also_pace, frontier_wire);
 
             // The next frame is cut to the stream's credit and to the
             // payment-chunk boundary ([`ClientHandler::frame_target`]), so the cut
