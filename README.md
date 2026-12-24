@@ -232,6 +232,11 @@ has a new hash, so it lands in its own directory; to update the old directory in
 `-o <the old bundle's directory>`: the pull replaces the files that changed and skips the
 rest. `--overwrite` fetches every file again.
 
+A blob URI replaces a file at `-o`, or a symbolic link there, once the blob is complete. The
+file such a link names stays as it is. `get` keeps a partial download in `<file>.decdn/`, or
+in `.decdn-partial/` inside a bundle's directory, and refuses one that is a symbolic link or
+that holds one. To keep partial downloads on another disk, put the output there.
+
 `get` opens an unpaid stream to participating nodes and pays on the one that holds the blob,
 nearest first, cancelling the rest. When none holds it, `get` tries
 participating non-holders nearest first. Each fills the miss from its own origin, or from a peer

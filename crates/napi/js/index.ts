@@ -355,8 +355,8 @@ export class Client {
    * The download waits for every download and reader started before it with the
    * same key.
    *
-   * A blob lands at the file `out`, and replaces one that is there. A bundle,
-   * or one file of a bundle, lands in the directory `out` at its path in the
+   * A blob lands at the file `out`, and replaces a file or a link that is there.
+   * A bundle, or one file of a bundle, lands in the directory `out` at its path in the
    * bundle. It fails before it replaces a file that did not come from a bundle,
    * or that changed since.
    *

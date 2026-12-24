@@ -11,8 +11,9 @@
 //! per holder (signing cumulative vouchers, resuming each lane's persisted
 //! watermark, verifying the `operator_sig` recovers to the provider, ADR 005 § Signer binding).
 //! Every byte is bao-verified; each lane's new watermark is persisted, and the
-//! file is promoted atomically. A holder that faults cools and returns; the
-//! command ends on done, a fault only the user can fix, or the stop policy.
+//! file is exported once every byte is verified. A holder that faults cools and
+//! returns; the command ends on done, a fault only the user can fix, or the stop
+//! policy.
 //!
 //! Pool lifecycle: the caller's live pool in the persistent
 //! [`decdn_incentive::buyer_pool_redb::RedbBuyerPoolStore`] is reused (the `(signer, provider)` lane watermark is
@@ -501,7 +502,8 @@ pub(crate) fn manifest_cap_mb(max_blob_mb: u64) -> u64 {
 
 /// `decdn get decdn:<hash>`: fetch the blob `uri` names over `cdn/client/v1`,
 /// auto-opening/reusing the caller's `PaymentPool` deposit, and write it
-/// atomically to `output` (or stream it to stdout when `output` is `-`). `config_path`
+/// to `output` once every byte is verified (or stream it to stdout when `output`
+/// is `-`). `config_path`
 /// (the global `--config`) supplies relays (#935), discovery (#936), and chain
 /// coordinates.
 ///
@@ -1625,6 +1627,10 @@ pub(crate) async fn fetch_on(
         args.unseal.is_none() || args.range.is_none(),
         "a sealed blob is fetched whole"
     );
+    // Before any node is asked, which can open a pool.
+    if !streams {
+        decdn_client::ranged_store::check_store_dir(&args.output).await?;
+    }
     // The holders to start from: the explicit `--node-id`, or auto-discovery.
     // A malformed `--node-id` ends the fetch here, before the keystore prompts
     // for a password; with no holder yet, the first open discovers them. The

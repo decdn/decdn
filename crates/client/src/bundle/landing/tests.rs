@@ -243,11 +243,12 @@ fn an_absolute_symlink_inside_the_root_is_an_escape() {
     assert!(!out.path().join("real/file").exists());
 }
 
-/// A staging directory that is a symlink elsewhere still lands its blob: the
-/// move is refused, and the copy fallback reads the blob by its own path.
+/// A move that fails falls back to a copy, which reads the blob by its own path
+/// and leaves it there. A staging path that leaves the root through a link makes
+/// the handle refuse the move, as a rename to another filesystem fails.
 #[cfg(unix)]
 #[test]
-fn a_symlinked_staging_dir_lands_through_the_copy_fallback() {
+fn a_move_that_fails_lands_through_the_copy_fallback() {
     let out = tempfile::tempdir().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(elsewhere.path(), out.path().join(STAGING_DIR)).unwrap();

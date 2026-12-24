@@ -45,10 +45,15 @@ impl RunStore {
         let staging = out_root.join(STAGING_DIR);
         self.dir
             .get_or_try_init(|| async {
-                refuse_link(&staging)?;
-                BlobDir::open(&staging.join("store")).await
+                refuse_link(&staging, &staging)?;
+                BlobDir::open(&Self::path(out_root)).await
             })
             .await
+    }
+
+    /// Where the store of a pull into `out_root` is.
+    pub(super) fn path(out_root: &Path) -> PathBuf {
+        out_root.join(STAGING_DIR).join("store")
     }
 
     /// Record that a pull into `out_root` started.

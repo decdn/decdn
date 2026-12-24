@@ -418,8 +418,8 @@ impl Client {
     /// and reader started before it with the same `key`. Two downloads into the
     /// same `out` never run at once, and either can go first.
     ///
-    /// A blob lands at the file `out`, and replaces one that is there. A
-    /// bundle, or one file of a bundle, lands in the directory `out` at its
+    /// A blob lands at the file `out`, and replaces a file or a link that is
+    /// there. A bundle, or one file of a bundle, lands in the directory `out` at its
     /// path in the bundle. It keeps hidden state there, and replaces the files
     /// of another bundle, such as an older version. It fails before it replaces
     /// a file that did not come from a bundle, or that changed since.

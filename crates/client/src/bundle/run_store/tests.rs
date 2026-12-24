@@ -126,6 +126,7 @@ async fn a_link_at_the_staging_directory_is_refused() -> anyhow::Result<()> {
         .err()
         .ok_or_else(|| anyhow::anyhow!("a linked staging directory must be refused"))?;
     anyhow::ensure!(format!("{err:#}").contains("is a link"), "{err:#}");
+    crate::ranged_store::tests::assert_local_fault(&err);
     anyhow::ensure!(std::fs::read_dir(other.path())?.next().is_none());
     Ok(())
 }

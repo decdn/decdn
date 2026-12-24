@@ -49,7 +49,8 @@ pub struct DownloadTarget<'a> {
     /// The blob's proven content length in bytes.
     pub total_bytes: crate::ProvenSize,
     /// Where to write the finished blob. The store sits beside it, in
-    /// `<dest>.decdn`, and the finished file IS `dest`.
+    /// `<dest>.decdn`, and the finished file IS `dest`. A file or a link that
+    /// is there is replaced once the blob is complete.
     pub dest: &'a Path,
 }
 
@@ -342,10 +343,10 @@ where
     ///
     /// # Errors
     ///
-    /// A `dest` with no file name, a store open, read, export or removal
-    /// error, a store that holds a lost export of the blob (a stale-store
-    /// error), a second exported file that fails its hash
-    /// ([`crate::HashMismatch`]), or
+    /// A `dest` with no file name, a store directory that is a symbolic link or
+    /// holds one, a store open, read, export or removal error, a store that
+    /// holds a lost export of the blob (a stale-store error), a second exported
+    /// file that fails its hash ([`crate::HashMismatch`]), or
     /// the error the fetch ends a target with: a fatal fault, a unanimous
     /// verdict of the sources, or [`crate::GaveUp`]. The first failing target
     /// aborts the batch; targets already written stay on disk.
@@ -578,15 +579,27 @@ where
                         "the store holds every range but not the blob; fetching its last group again"
                     );
                 }
-                // The export clears the name it lands at. A store that still read
-                // the blob from the file there, an earlier export that has
-                // changed since, holds nothing to export any more.
+                // The export removes an earlier export at `dest` whose bytes
+                // changed since. The store read the blob from that file, so it
+                // now holds a lost export. Any other failure keeps the store,
+                // whose bytes are paid for.
                 Err(err) => {
-                    return Err(if store.is_lost_export().await.unwrap_or(false) {
-                        anyhow::Error::new(StaleStoreEntry)
-                    } else {
-                        err.into()
+                    let lost = store.is_lost_export().await.unwrap_or_else(|probe| {
+                        tracing::debug!(
+                            error = %decdn_common::redact::sanitize_err_chain(&probe),
+                            "the store cannot be read after an export that failed"
+                        );
+                        false
                     });
+                    let err = anyhow::Error::from(err);
+                    if lost {
+                        tracing::debug!(
+                            error = %decdn_common::redact::sanitize_err_chain(&err),
+                            "the export failed and the store holds nothing to export"
+                        );
+                        return Err(anyhow::Error::new(StaleStoreEntry));
+                    }
+                    return Err(err);
                 }
             }
         }
