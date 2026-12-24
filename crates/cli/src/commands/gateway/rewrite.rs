@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use bytes::Bytes;
 use lol_html::html_content::ContentType;
 use lol_html::send::{HtmlRewriter, Settings};
-use lol_html::{OutputSink, element, text};
+use lol_html::{MemorySettings, OutputSink, element, text};
 
 /// What a `decdn:` URI starts with.
 const SCHEME: &[u8] = decdn_client::uri::SCHEME.as_bytes();
@@ -25,6 +25,11 @@ const SITE_PREFIX: &[u8] = b"/_decdn/";
 
 /// The scheme and the hash: the bytes that make a URI.
 const URI_HEAD: usize = SCHEME.len() + 64;
+
+/// The most memory, in bytes, that the parser of one HTML body may hold for
+/// the tag it is reading. A tag with many attributes needs far more memory
+/// than its own length. A body with a tag that needs more ends with an error.
+const MAX_REWRITE_MEMORY: usize = 8 * 1024 * 1024;
 
 /// The attributes whose values are URLs or carry them: `srcset` lists them,
 /// `style` holds CSS, and `content` is where `<meta http-equiv="refresh">`
@@ -196,6 +201,9 @@ impl HtmlRewrite {
         let mut css = CssRewrite::default();
         let mut out: Vec<u8> = Vec::new();
         let settings = Settings::new_send()
+            .with_memory_settings(
+                MemorySettings::new().with_max_allowed_memory_usage(MAX_REWRITE_MEMORY),
+            )
             .append_element_content_handler(element!("*", |el| {
                 for name in URL_ATTRIBUTES {
                     if let Some(value) = el.get_attribute(name)

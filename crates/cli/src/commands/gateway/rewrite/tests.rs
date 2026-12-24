@@ -120,3 +120,35 @@ fn other_types_are_not_rewritten() {
         assert!(Rewrite::for_type(essence).is_none(), "{essence}");
     }
 }
+
+/// One tag with a million attributes needs many times its own length to
+/// parse, so the rewrite ends in an error at its memory limit.
+#[test]
+fn a_tag_past_the_memory_limit_ends_the_rewrite() {
+    let page = format!(
+        "<a href=\"decdn:{}\"{}>x</a>",
+        hex(),
+        " a".repeat(1_000_000)
+    );
+    let mut rewrite = Rewrite::for_type("text/html").unwrap();
+    let ended = page
+        .as_bytes()
+        .chunks(64 * 1024)
+        .find_map(|chunk| rewrite.feed(chunk).err());
+    assert!(ended.is_some(), "the whole tag was rewritten");
+}
+
+/// The memory limit is on what the rewrite holds at once, not on the page: a
+/// page several times the limit passes whole, a large inline image included.
+#[test]
+fn a_page_longer_than_the_memory_limit_is_rewritten_whole() {
+    let h = hex();
+    let image = format!(
+        "<img src=\"data:image/png;base64,{}\">",
+        "A".repeat(1 << 20)
+    );
+    let page = format!("{}<a href=\"decdn:{h}\">x</a>", image.repeat(20));
+    assert!(page.len() > 2 * MAX_REWRITE_MEMORY);
+    let out = chunked(Rewrite::for_type("text/html").unwrap(), &page, 64 * 1024);
+    assert_eq!(out, page.replace("decdn:", "/_decdn/"));
+}

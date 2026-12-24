@@ -741,7 +741,8 @@ an entry under a site's `/_decdn/` redirects to the site of that bundle.
 ## Cache-Control
 
 An answer with content (200 or 206, for `GET`, `HEAD` and a range) carries
-the `Cache-Control` of its URL form:
+the `Cache-Control` of its URL form. A bundle or an entry at a hash path
+carries it on every answer:
 
 | URL form | `Cache-Control` |
 |----------|-----------------|
@@ -750,7 +751,7 @@ the `Cache-Control` of its URL form:
 | HTML and CSS on a site host, and the list of a bundle with no `index.html` | None |
 | A path of a [routed host](#routed-hosts) that has a route | The route object's own header, unchanged. None when it has none. |
 | A path that a namespace's [pointer](#namespace-pointer) serves | None |
-| A bundle or an entry at `/<hash>/<path>` or `/_decdn/<hash>/<path>` | None |
+| A bundle or an entry at `/<hash>/<path>` or `/_decdn/<hash>/<path>` | `no-store`, also on a redirect and on an error |
 | A path of a site host on a loopback gateway | None |
 
 The hash in the URL fixes the content of the first two forms, so the
@@ -760,15 +761,21 @@ takedown.
 The gateway rewrites the `decdn:` URIs in the HTML and CSS of a site, and it
 writes the list of a bundle itself. The hash fixes the source bytes, but not
 this output. A browser that kept the output would not get a correction to it.
+The parser of one HTML page holds at most 8 MiB for one tag. A page with a tag
+that needs more, such as a very large inline image, ends with an error.
 
 The last two forms name a hash, but their answer also depends on who asks. A
 page's own request for `/_decdn/<hash>/<path>` gets the bytes, and a
-navigation gets a redirect to the bundle's own site. A browser that kept the
-bytes would open that page on the origin of the site that loaded it. A
-loopback gateway asks before a page on another site opens a site. A browser
+navigation gets a redirect to the bundle's own site. A cache that kept the
+bytes would answer the navigation with them, and the page would open on the
+origin of the site that loaded it. This is true of a browser, and of a proxy
+or a CDN in front of the gateway. Thus no cache keeps an answer of this form.
+The bundle's own `404.html` is an answer of this form too.
+
+A loopback gateway asks before a page on another site opens a site. A browser
 that kept the page would open it without the question.
 
-An error answer, a redirect and a `404.html` page carry none of these
+Every other error answer, redirect and `404.html` page carries none of these
 values. A [challenge](#challenge) answer carries `no-store`.
 
 ## Cross-origin reads
