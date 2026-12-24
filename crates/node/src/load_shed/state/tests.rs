@@ -72,7 +72,7 @@ fn credited(state: &Arc<ShedState>, n: u8) -> ShedSlot {
 
 /// Whether the stream that waits in `wait` was told to end.
 fn told_to_end(wait: &SlotWait<'_>) -> bool {
-    wait.slot.ended.is_cancelled()
+    wait.slot.signal.ended.is_cancelled()
 }
 
 #[tokio::test(start_paused = true)]

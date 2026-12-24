@@ -134,6 +134,9 @@ pub(super) enum ServeStop {
     /// The client had stopped paying or reading, and a new stream took this
     /// one's place on a pressured node (ADR 005 § Stalled streams).
     Stalled,
+    /// The client had stopped paying or reading while the node's free disk was
+    /// low, and the stream pinned a blob (ADR 005 § Stalled streams).
+    LowDiskStalled,
 }
 
 impl ServeStop {
@@ -150,6 +153,7 @@ impl ServeStop {
             Self::ProofBudgetExhausted => "proof_budget_exhausted",
             Self::BlobTooLarge => "blob_too_large",
             Self::Stalled => "stalled",
+            Self::LowDiskStalled => "low_disk_stalled",
         }
     }
 }
@@ -185,6 +189,7 @@ impl ServeEnd {
                 ServeStop::ProofBudgetExhausted => metrics.serve_stream_proof_budget_exhausted(),
                 ServeStop::BlobTooLarge => metrics.serve_stream_midstream_blob_too_large(),
                 ServeStop::Stalled => metrics.serve_stream_midstream_stalled(),
+                ServeStop::LowDiskStalled => metrics.serve_stream_low_disk_stalled(),
             },
             Self::Reset(cause) => match cause {
                 ResetCause::StreamCapFull => metrics.serve_stream_rejected_stream_cap_full(),

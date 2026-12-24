@@ -3332,8 +3332,49 @@ async fn an_accept_error_does_not_end_the_gateway() {
     let listener = broken_listener();
     let accepted = listener.accept().await;
     assert!(accepted.is_err(), "{accepted:?}");
-    let served = tokio::time::timeout(Duration::from_millis(300), serve(&gateway, &listener)).await;
+    let served = tokio::time::timeout(
+        Duration::from_millis(300),
+        serve(&gateway, &listener, std::future::pending()),
+    )
+    .await;
     assert!(served.is_err(), "the gateway stopped serving: {served:?}");
+}
+
+/// A dead cache store ends the eviction loop, which stops the gateway's
+/// listener, and the close then ends with the store as its error. A store that
+/// works does neither.
+#[tokio::test]
+async fn a_dead_cache_store_stops_the_gateway_with_an_error() {
+    // The loop's tick is 1 s.
+    for (dies, serving) in [(true, 30), (false, 3)] {
+        let root = tempfile::tempdir().unwrap();
+        let (engine, metrics) = open_cache(root.path(), 1024, 16).await.unwrap().unwrap();
+        if dies {
+            engine.shutdown().await.unwrap();
+        }
+        let eviction = start_eviction(&engine, &metrics, 1024, root.path());
+        let (gateway, _logs, _) = public_gateway().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        let stop = until_stopped(Some(eviction.dead.clone()));
+        let served = tokio::time::timeout(
+            Duration::from_secs(serving),
+            serve(&gateway, &listener, stop),
+        )
+        .await;
+        assert_eq!(served.is_ok(), dies, "the listener stops for a dead store");
+
+        let closed = tokio::time::timeout(
+            Duration::from_secs(30),
+            close_cache(Some(eviction), Some(&engine)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(closed.is_err(), dies, "{closed:?}");
+        if let Err(e) = closed {
+            assert!(e.to_string().contains("cache store is dead"), "{e:#}");
+        }
+    }
 }
 
 /// The metrics listener answers `GET /metrics` with the exposition and

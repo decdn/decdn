@@ -11,8 +11,9 @@
 //! The loops also time every wait on the client here
 //! ([`SendGuards::wait_on_client`]): a proof read, a write, the last message of
 //! a stream, and the drain after it. A stream that stalls in one can be told to
-//! end, so that another stream takes its place (ADR 005 § Stalled streams). A
-//! last `StreamError` ends at [`FINAL_WRITE_TIMEOUT`](super::FINAL_WRITE_TIMEOUT)
+//! end, so that another stream takes its place, or so that a node whose free
+//! disk is low can evict its blob (ADR 005 § Stalled streams). A last
+//! `StreamError` ends at [`FINAL_WRITE_TIMEOUT`](super::FINAL_WRITE_TIMEOUT)
 //! instead.
 
 use std::future::Future;
@@ -64,8 +65,8 @@ pub(super) struct SendGuards {
 pub(super) struct ClientWait<'a>(Option<(SlotWait<'a>, EarnedWait<'a>)>);
 
 impl ClientWait<'_> {
-    /// Resolve once the stream must end to make room for another. Never
-    /// resolves for a stream that cannot stall.
+    /// Resolve once the stream must end because it stalled. Never resolves for a
+    /// stream that cannot stall.
     pub(super) async fn ended(&self) {
         match &self.0 {
             Some((slot, _)) => slot.ended().await,
@@ -96,6 +97,15 @@ impl SendGuards {
         self.hold.shed.forfeit();
     }
 
+    /// The stop of a stream that was told to end because it stalled.
+    pub(super) fn stalled(&self) -> ServeStop {
+        if self.hold.shed.ended_for_disk() {
+            ServeStop::LowDiskStalled
+        } else {
+            ServeStop::Stalled
+        }
+    }
+
     /// Whether `fault`, an error of the stream, follows from a lost work slot
     /// ([`Self::is_preempted`]). Such an error counts as a stall, so this logs it.
     pub(super) fn explained_by_preemption(&self, fault: &anyhow::Error) -> bool {
@@ -118,7 +128,7 @@ impl SendGuards {
     }
 
     /// Run `wait`, which only the client can end, until it ends or the stream
-    /// must make room for another.
+    /// must end because it stalled.
     pub(super) async fn until_ended(&mut self, wait: impl Future<Output = ()>) {
         let client = self.wait_on_client();
         tokio::select! {
@@ -129,9 +139,9 @@ impl SendGuards {
     }
 
     /// Run `write`, a write to the stream, as a wait on its client. Returns
-    /// whether it finished: `false` when the stream ended to make room for
-    /// another, or when its connection did ([`Self::is_preempted`]). Part of the
-    /// message can be on the wire then, so the caller resets the stream
+    /// whether it finished: `false` when the stream ended because it stalled, or
+    /// when its connection did ([`Self::is_preempted`]). Part of the message can
+    /// be on the wire then, so the caller resets the stream
     /// ([`ClientHandler::end_stalled_write`]).
     ///
     /// # Errors
@@ -468,7 +478,7 @@ impl ClientHandler {
                         let _wait = guards.wait_on_client();
                         self.write_stalled(send).await?;
                     }
-                    return Ok(Acquired::Stopped(ServeStop::Stalled));
+                    return Ok(Acquired::Stopped(guards.stalled()));
                 }
             }
         }

@@ -38,6 +38,13 @@ fn disk_findings_never_fail_even_when_headroom_dwarfs_the_volume() {
 }
 
 #[test]
+fn a_headroom_below_the_floor_counts_as_the_floor() {
+    assert_eq!(effective_headroom(0), 2 * GIB);
+    assert_eq!(effective_headroom(1024), 2 * GIB);
+    assert_eq!(effective_headroom(8192), 8 * GIB);
+}
+
+#[test]
 fn headroom_above_free_disk_only_warns() {
     // 8 GiB headroom, only 3 GiB free, on a 50 GiB volume: no room right now
     // but the volume is large enough in principle => Warn, never Fail. This

@@ -15,8 +15,9 @@
 //!
 //! The ceiling is not the static `cache.cache_size_mb`. That is an upper bound;
 //! each tick the driver calls the free-disk probe for the cache volume and
-//! clamps the ceiling down to keep `cache.disk_headroom_mb` free, defended
-//! against any process (#1930). See `effective_cap`. So a large `cache_size_mb`
+//! clamps the ceiling down to keep `cache.disk_headroom_mb` free, and never less
+//! than [`LOW_DISK_FLOOR_BYTES`], defended against any process (#1930). See
+//! `effective_cap`. So a large `cache_size_mb`
 //! lets a node size its cache to whatever disk the machine offers, and the
 //! high-water and target marks track that dynamic ceiling.
 //!
@@ -52,6 +53,16 @@
 //! `eviction_target_pct`, then idles until the next high-water crossing. The
 //! ≥5-point gap between the two (enforced at config resolution) is what prevents
 //! thrash on writes hovering near the trigger.
+//!
+//! ## A dead store ends the driver
+//!
+//! Each tick starts with a listing of the store. When the listing fails, the
+//! driver asks the store for an answer to an empty request
+//! ([`CacheEngine::check_store`]). A store that answers has an entry it cannot
+//! read: the driver counts the failure, skips the tick and goes on, because a
+//! restart would meet the same entry. A store that does not answer has lost its
+//! metadata task, and only a new process opens it again: [`run`] returns the
+//! error, and the caller stops the process.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -59,7 +70,14 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 
-use crate::{CacheEngine, CacheMetrics, EvictionPolicy, Hash};
+use crate::{CacheEngine, CacheMetrics, CacheResult, EvictionPolicy, Hash};
+
+/// The free disk below which a node counts its cache volume as low: it stores no
+/// more bytes until space returns ([`CacheEngine::set_low_disk`]). It is also
+/// the least headroom the driver keeps, whatever
+/// [`EvictionParams::disk_headroom_mb`] says, so eviction always works towards
+/// the end of a low disk.
+pub const LOW_DISK_FLOOR_BYTES: u64 = 2 * 1024 * BYTES_PER_MB;
 
 /// One mebibyte, the unit `cache.cache_size_mb` is expressed in.
 const BYTES_PER_MB: u64 = 1_048_576;
@@ -83,8 +101,8 @@ pub struct EvictionParams {
     /// Free disk in MiB the driver keeps unused on the `cache_dir` volume by
     /// *any* process (#1930). Each tick the effective ceiling is capped so the
     /// cache cannot grow into the last `disk_headroom_mb` of free space; below
-    /// it, the driver evicts to claw disk back. `0` opts out of the disk clamp
-    /// (only `cache_size_mb` binds).
+    /// it, the driver evicts to claw disk back. A value below
+    /// [`LOW_DISK_FLOOR_BYTES`], `0` included, keeps that floor free.
     pub disk_headroom_mb: u64,
     /// Crossing this percentage of the effective ceiling starts a sweep.
     pub high_water_pct: u64,
@@ -106,7 +124,8 @@ pub struct EvictionParams {
 struct Ceiling {
     /// `cache_size_mb × MiB` — the absolute upper bound on the ceiling.
     config_limit_bytes: u64,
-    /// `disk_headroom_mb × MiB` — free space kept on the volume.
+    /// `disk_headroom_mb × MiB`, at least [`LOW_DISK_FLOOR_BYTES`] — free
+    /// space kept on the volume.
     headroom_bytes: u64,
     /// Percent of the effective ceiling above which a sweep starts.
     high_water_pct: u64,
@@ -298,7 +317,7 @@ fn resolve_ceiling(
             free_bytes,
             headroom_bytes = ceiling.headroom_bytes,
             "eviction driver: free disk is the binding cache ceiling; cache.cache_size_mb \
-             is clamped down to keep cache.disk_headroom_mb free on the volume"
+             is clamped down to keep the headroom free on the volume"
         );
     } else if !clamped && state.disk_clamped {
         tracing::info!(
@@ -323,6 +342,12 @@ fn resolve_ceiling(
 /// `free_bytes` is the volume's available bytes probed for this tick, or
 /// `u64::MAX` when the probe failed — the sentinel that disables the disk clamp
 /// so `config_limit_bytes` binds (see [`effective_cap`]).
+///
+/// # Errors
+///
+/// The listing failed and the store does not answer
+/// ([`CacheEngine::check_store`]). A listing that fails over a store that
+/// answers is counted, and the tick is skipped.
 #[allow(clippy::too_many_arguments)]
 async fn tick(
     cache: &CacheEngine,
@@ -333,7 +358,7 @@ async fn tick(
     state: &mut DriverState,
     policy: &Arc<dyn EvictionPolicy>,
     on_release: &(dyn Fn(Hash) + Send + Sync),
-) {
+) -> CacheResult<()> {
     // Exactly ONE store walk per tick: this snapshot is both the footprint
     // source and the sweep's per-hash size lookup, so `sweep` takes it by
     // reference rather than re-walking, and the footprint and the sizes always
@@ -346,12 +371,13 @@ async fn tick(
         Ok(s) => s,
         Err(err) => {
             metrics.size_measure_failures.inc();
+            cache.check_store().await?;
             tracing::warn!(
                 error = %err.display_chain(),
                 "eviction driver: cache size measurement failed; skipping tick \
                  (decdn_cache_bytes is now stale — alert on decdn_cache_size_measure_failures_total)"
             );
-            return;
+            return Ok(());
         }
     };
 
@@ -375,10 +401,10 @@ async fn tick(
     if state.evicting {
         if effective <= target_bytes {
             state.evicting = false;
-            return;
+            return Ok(());
         }
     } else if effective <= high_water_bytes {
-        return;
+        return Ok(());
     } else {
         state.evicting = true;
     }
@@ -396,6 +422,7 @@ async fn tick(
     )
     .await;
     state.pending_reclaim = state.pending_reclaim.saturating_add(freed);
+    Ok(())
 }
 
 /// Probe free disk for one tick, or return the `u64::MAX` clamp-disabled
@@ -434,10 +461,15 @@ fn probe_free_bytes(
 /// Run the eviction driver until `shutdown` fires or its sender drops.
 ///
 /// - `free_space` returns the bytes an unprivileged process can still write on
-///   the cache volume. The driver calls it once per tick unless
-///   `params.disk_headroom_mb` is `0`.
+///   the cache volume. The driver calls it once per tick.
 /// - `on_release` sees every hash the driver releases, after the release
 ///   succeeds, so the caller can drop state it keys by hash.
+///
+/// # Errors
+///
+/// The store does not answer any more ([`CacheEngine::check_store`]). No later
+/// tick can succeed, so the caller must stop the process. A driver that is told
+/// to stop returns `Ok`, because its caller closes the store behind it.
 pub async fn run(
     cache: CacheEngine,
     metrics: Arc<CacheMetrics>,
@@ -446,10 +478,13 @@ pub async fn run(
     mut free_space: impl FnMut() -> anyhow::Result<u64> + Send,
     on_release: impl Fn(Hash) + Send + Sync,
     mut shutdown: oneshot::Receiver<()>,
-) {
+) -> CacheResult<()> {
     let ceiling = Ceiling {
         config_limit_bytes: params.cache_size_mb.saturating_mul(BYTES_PER_MB),
-        headroom_bytes: params.disk_headroom_mb.saturating_mul(BYTES_PER_MB),
+        headroom_bytes: params
+            .disk_headroom_mb
+            .saturating_mul(BYTES_PER_MB)
+            .max(LOW_DISK_FLOOR_BYTES),
         high_water_pct: params.high_water_pct,
         target_pct: params.target_pct,
     };
@@ -465,21 +500,13 @@ pub async fn run(
             biased;
             _ = &mut shutdown => {
                 tracing::debug!("eviction driver shutdown signal received");
-                return;
+                return Ok(());
             }
             _ = ticker.tick() => {}
         }
 
-        // `disk_headroom_mb = 0` opts out of the disk clamp (only `cache_size_mb`
-        // binds), so skip the syscall entirely and force the clamp-disabled
-        // sentinel — no probe, no probe-failure logging.
-        let free_bytes = if ceiling.headroom_bytes == 0 {
-            u64::MAX
-        } else {
-            probe_free_bytes(&mut free_space, &mut state)
-        };
-
-        tick(
+        let free_bytes = probe_free_bytes(&mut free_space, &mut state);
+        let outcome = tick(
             &cache,
             &metrics,
             ceiling,
@@ -490,8 +517,17 @@ pub async fn run(
             &on_release,
         )
         .await;
+        if outcome.is_err() {
+            return match shutdown.try_recv() {
+                Err(oneshot::error::TryRecvError::Empty) => outcome,
+                Ok(()) | Err(oneshot::error::TryRecvError::Closed) => Ok(()),
+            };
+        }
     }
 }
+
+#[cfg(test)]
+mod failed_store_tests;
 
 #[cfg(test)]
 mod tests;

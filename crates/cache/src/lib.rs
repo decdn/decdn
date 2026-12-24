@@ -80,7 +80,7 @@ pub use engine::{
     OriginHeldReport, OriginPresence, OriginSwap, PresentRanges, ServeAudit,
 };
 pub use error::{CacheError, CacheResult, ErrorChain, OriginPullError};
-pub use eviction_driver::EvictionParams;
+pub use eviction_driver::{EvictionParams, LOW_DISK_FLOOR_BYTES};
 pub use fill_session::{
     Demand, DemandSlot, DownstreamWatch, FillClaim, FillError, FillRegistry, FillSession, Frontier,
     HashOutboard, ObserverLease, SessionOutboardReader, ended_at_held_bytes_cap, is_unlanded,

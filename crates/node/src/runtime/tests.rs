@@ -285,7 +285,9 @@ fn cfg_with_origin(origin: Option<ResolvedOrigin>) -> (tempfile::TempDir, Resolv
 }
 
 #[allow(clippy::too_many_lines)] // exhaustive ResolvedConfig test builder
-fn cfg_with_origins(origins: Vec<ResolvedOrigin>) -> (tempfile::TempDir, ResolvedConfig) {
+pub(super) fn cfg_with_origins(
+    origins: Vec<ResolvedOrigin>,
+) -> (tempfile::TempDir, ResolvedConfig) {
     use decdn_common::config::{
         ResolvedBlockchain, ResolvedIdentity, ResolvedNetwork, ResolvedObservability,
         ResolvedPayment, ResolvedSecurity,
@@ -626,7 +628,8 @@ fn s3_origin_config_from_resolved_preserves_default_chain() {
     }
 }
 
-// Operators grep `signal=SIGINT` / `signal=SIGTERM` / `signal=admin-drain`
+// Operators grep `signal=SIGINT` / `signal=SIGTERM` / `signal=admin-drain` /
+// `signal=store-failed`
 // in the structured "shutdown signal received" log line; a rename here
 // would silently break dashboards and runbooks.
 #[test]
@@ -635,6 +638,7 @@ fn shutdown_signal_display_is_stable() {
     #[cfg(unix)]
     assert_eq!(ShutdownSignal::Sigterm.to_string(), "SIGTERM");
     assert_eq!(ShutdownSignal::AdminDrain.to_string(), "admin-drain");
+    assert_eq!(ShutdownSignal::StoreFailed.to_string(), "store-failed");
 }
 
 /// A `spawn_periodic` task exits promptly when its stop signal fires, even
@@ -1533,7 +1537,7 @@ async fn build_endpoint_binds_with_discovery_and_custom_relay() {
 
 /// Bind a loopback endpoint with relays off, returning it and a dialable
 /// address.
-async fn loopback_endpoint(alpns: Vec<Vec<u8>>) -> (Endpoint, iroh::EndpointAddr) {
+pub(super) async fn loopback_endpoint(alpns: Vec<Vec<u8>>) -> (Endpoint, iroh::EndpointAddr) {
     decdn_client::test_util::loopback_endpoint(alpns, None)
         .await
         .expect("bind loopback endpoint")
@@ -1815,6 +1819,23 @@ async fn free_loopback_port() -> u16 {
     l.local_addr().unwrap().port()
 }
 
+/// The reload state of a node with `cfg` and no flags.
+pub(super) fn reload_state(cfg: &ResolvedConfig) -> RuntimeReloadState {
+    RuntimeReloadState::new(
+        decdn_common::cli::run::ObservabilityArgs {
+            log_level: None,
+            log_format: None,
+            metrics_port: None,
+            metrics_bind: None,
+            admin_port: None,
+            otlp_endpoint: None,
+        },
+        decdn_common::cli::run::NetworkArgs::default(),
+        cfg,
+        Box::new(|_| Ok(LogLevelApply::Installed)) as LogLevelSetter,
+    )
+}
+
 /// Spawn `run` against `rpc_url` with `/metrics` on `metrics_port` and no
 /// admin listener. Returns the task and the registry `run` serves.
 fn spawn_boot(
@@ -1829,19 +1850,7 @@ fn spawn_boot(
     cfg.blockchain.rpc_url = rpc_url;
     cfg.observability.metrics_port = metrics_port;
     cfg.observability.admin_port = None;
-    let reload_state = Arc::new(RuntimeReloadState::new(
-        decdn_common::cli::run::ObservabilityArgs {
-            log_level: None,
-            log_format: None,
-            metrics_port: None,
-            metrics_bind: None,
-            admin_port: None,
-            otlp_endpoint: None,
-        },
-        decdn_common::cli::run::NetworkArgs::default(),
-        &cfg,
-        Box::new(|_| Ok(LogLevelApply::Installed)) as LogLevelSetter,
-    ));
+    let reload_state = Arc::new(reload_state(&cfg));
     let node_metrics = Arc::new(metrics::Metrics::new());
     let handle = tokio::spawn(run(
         cfg,

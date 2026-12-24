@@ -1,8 +1,8 @@
 //! Disk & cache-budget group. The eviction driver sizes the cache to real free
 //! disk: each tick it clamps the effective ceiling to
 //! `min(cache_size_mb, footprint + max(0, free - disk_headroom_mb))`, keeping
-//! `disk_headroom_mb` of the `cache_dir` volume free (ADR 040 §Free-disk-aware
-//! ceiling, #1930). So `cache_size_mb` is an upper bound and a large value is
+//! `disk_headroom_mb` of the `cache_dir` volume free, and at least
+//! [`LOW_DISK_FLOOR_BYTES`] (ADR 040 §Free-disk-aware ceiling, #1930). So `cache_size_mb` is an upper bound and a large value is
 //! expected — free disk, not the budget, normally binds. This group is the
 //! pre-boot advisory: it checks the volume and `disk_headroom_mb` leave room for
 //! a useful cache before the node starts and the reactive clamp takes over.
@@ -12,6 +12,7 @@
 
 use std::path::Path;
 
+use decdn_cache::LOW_DISK_FLOOR_BYTES;
 use decdn_common::config::ResolvedConfig;
 use decdn_common::disk::statvfs_target;
 
@@ -110,11 +111,18 @@ pub(crate) fn evaluate_disk(
     )
 }
 
+/// The free disk the eviction driver keeps under `disk_headroom_mb`.
+fn effective_headroom(disk_headroom_mb: u64) -> u64 {
+    disk_headroom_mb
+        .saturating_mul(BYTES_PER_MB)
+        .max(LOW_DISK_FLOOR_BYTES)
+}
+
 /// Push all disk-group findings.
 pub(crate) fn check_disk(report: &mut Report, cfg: &ResolvedConfig, live_footprint: Option<u64>) {
     let cache_dir = &cfg.cache.cache_dir;
     let budget = cfg.cache.cache_size_mb.saturating_mul(BYTES_PER_MB);
-    let headroom = cfg.cache.disk_headroom_mb.saturating_mul(BYTES_PER_MB);
+    let headroom = effective_headroom(cfg.cache.disk_headroom_mb);
 
     // headroom vs free disk (needs statvfs on an existing dir; fall back to the
     // nearest existing ancestor when cache_dir does not exist yet).

@@ -107,6 +107,7 @@ pub const INBOUND_FAILURE_REASONS: &[&str] = &[
     "decdn_serve_stream_midstream_lane_dropped_total",
     "decdn_serve_stream_midstream_blob_too_large_total",
     "decdn_serve_stream_midstream_stalled_total",
+    "decdn_serve_stream_low_disk_stalled_total",
     "decdn_serve_stream_terminated_takedown_total",
     "decdn_serve_stream_terminated_unattested_total",
     "decdn_serve_stream_voucher_rejected_total",
@@ -1916,6 +1917,13 @@ pub struct DecdnMetrics {
     /// `security.max_concurrent_handlers` for lost work slots, if the node has
     /// room for them.
     pub serve_stream_midstream_stalled: Counter,
+    /// `decdn_serve_stream_low_disk_stalled_total`: paid streams this node
+    /// ended because its free disk was low ([`Self::disk_low`]) and their client
+    /// had stopped paying or reading (ADR 005 § Stalled streams). The node ends
+    /// at most one each second, so that eviction can take the blob it pinned.
+    /// Each of these ends counts here and not on
+    /// `serve_stream_midstream_stalled`. Remedy: free disk on the cache volume.
+    pub serve_stream_low_disk_stalled: Counter,
     /// `decdn_serve_origin_passthrough_streams_total`: own-origin serves that
     /// passed at least one leaf through from the origin without storing it,
     /// because this node holds its cap on bytes of the blob (`max_blob_size`,
@@ -2186,6 +2194,18 @@ pub struct DecdnMetrics {
     /// so it is dashboard- and log-only and carries no alert.
     /// See [`Self::load_shed_refused_node_at_capacity`].
     pub load_shed_refused_client_at_capacity: Counter,
+    /// `decdn_load_shed_refused_low_disk_total`: cache misses refused because
+    /// the free disk of the cache volume was low ([`Self::disk_low`]). A miss
+    /// that the node's own origin could fill is refused too.
+    /// `serve_stream_rejected_load_shed_miss` counts the same refusals.
+    /// Remedy: free disk on the cache volume, or give the cache its own volume.
+    /// See [`Self::load_shed_refused_node_at_capacity`].
+    pub load_shed_refused_low_disk: Counter,
+    /// `decdn_disk_low`: 1 while the free disk of the cache volume is below
+    /// [`decdn_cache::LOW_DISK_FLOOR_BYTES`], else 0. While it is 1 the node
+    /// stores no more bytes, refuses cache misses and keeps serving hits. A
+    /// probe that fails counts as not low.
+    pub disk_low: Gauge,
     /// `decdn_warming_speculative_blocked_total` (ADR 041): times an above-floor
     /// (speculative) warming buy was downgraded to the amortized floor because
     /// the upstream source's per-source allowance was spent. Counted only when
@@ -3234,6 +3254,10 @@ recorders! {
     /// its place.
     serve_stream_midstream_stalled => serve_stream_midstream_stalled.inc();
 
+    /// Record a paid stream ended because it had stalled while the free disk was
+    /// low.
+    serve_stream_low_disk_stalled => serve_stream_low_disk_stalled.inc();
+
     /// Record an own-origin serve that passed at least one leaf through from the
     /// origin without storing it.
     serve_origin_passthrough_stream => serve_origin_passthrough_streams.inc();
@@ -3350,6 +3374,12 @@ recorders! {
 
     /// Record whether the load-shed policy considers the node pressured (1 for yes, 0 for no).
     load_shed_pressure_active(active: bool) => load_shed_pressure_active.set(i64::from(active));
+
+    /// Record a cache miss refused because the free disk was low.
+    load_shed_refused_low_disk => load_shed_refused_low_disk.inc();
+
+    /// Record whether the free disk of the cache volume is low (1 for yes, 0 for no).
+    disk_low(low: bool) => disk_low.set(i64::from(low));
 
     /// Publish node-wide serves in flight, sampled from the shed controller
     /// beside the egress EWMA. `u32 -> i64` is lossless.

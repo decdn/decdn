@@ -765,7 +765,10 @@ impl ClientHandler {
                 .await
             {
                 Ok(true) => guards.sent(clen),
-                Ok(false) => return Ok(Self::end_stalled_write(send, recv, hash, delivered)),
+                Ok(false) => {
+                    let stop = guards.stalled();
+                    return Ok(Self::end_stalled_write(send, recv, hash, delivered, stop));
+                }
                 Err(e) => {
                     if super::wire::is_peer_attributable(&e) {
                         self.metrics.node_pull_through_client_abandoned();
@@ -792,7 +795,8 @@ impl ClientHandler {
             )
             .await?;
         if !written {
-            return Ok(Self::end_stalled_write(send, recv, hash, delivered));
+            let stop = guards.stalled();
+            return Ok(Self::end_stalled_write(send, recv, hash, delivered, stop));
         }
         let _ = send.finish();
         // Drain the client's send half to its FIN before `recv` drops, so its

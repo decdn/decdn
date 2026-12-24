@@ -834,6 +834,21 @@ impl ClientHandler {
             self.metrics.serve_cache_miss();
             request_class = RequestClass::CacheMiss;
 
+            // A fill stores what it pulls, and on a low disk the store takes no
+            // more bytes. So no miss passes, not even one that this node's own
+            // origin holds: "not now", as any other shed of miss work.
+            if self.cache.is_low_disk() {
+                self.metrics.load_shed_refused_low_disk();
+                return self
+                    .respond_error(
+                        &mut send,
+                        &req,
+                        ServeRejectReason::LoadShedMiss,
+                        rate_per_mb,
+                    )
+                    .await;
+            }
+
             // The fault latch (#1129): declared before the first tier so every
             // tier's `CacheError::Store` lands in it.
             let mut fault_seen = false;

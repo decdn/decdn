@@ -239,6 +239,16 @@ pub enum StoreError {
     },
 }
 
+impl StoreError {
+    /// Whether the storage under the store failed, so that the store refuses
+    /// every later write until its process opens it again. An error about a
+    /// record or about how the file was opened is not one.
+    #[must_use]
+    pub const fn is_storage_fault(&self) -> bool {
+        matches!(self, Self::Io(_) | Self::Backend(_))
+    }
+}
+
 /// In-memory [`PoolStateStore`] for tests and the trait's reference semantics.
 /// Not durable — drops with the process. The runtime uses the redb-backed impl
 /// in `crates/node`.

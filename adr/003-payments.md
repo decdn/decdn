@@ -485,7 +485,12 @@ The node also caps its dust lanes at 16,384 for each `PaymentPool` contract. A d
 - The node keeps a lane while a stream uses it.
 - The node gives up the claims that it drops. If a client replays the vouchers of a dropped lane, the node serves their bytes again. Each drop costs the node less than the idle floor.
 
-The node mirrors the in-memory watermark to disk on a background timer. A crash between flushes loses at most one interval of **frontier** advance, which is safe: the node forfeits value it had earned, and an honest payer's next voucher carries a higher cumulative. The node MUST flush the store before every on-chain redemption, so the on-disk watermark is at least what it submitted. While it keeps the lane, it never re-serves redeemed bytes for free. A failed background flush is a metric, not a voucher rejection.
+The node mirrors the in-memory watermark to disk on a background timer. A crash between flushes loses at most one interval of **frontier** advance, which is safe: the node forfeits value it had earned, and an honest payer's next voucher carries a higher cumulative. The node MUST flush the store before every on-chain redemption, so the on-disk watermark is at least what it submitted. While it keeps the lane, it never re-serves redeemed bytes for free. The one exception is the shutdown sweep, which redeems from memory when the flush fails: to give up the claim costs more than to serve its bytes again. The on-chain watermark can then be past the on-disk watermark.
+
+A failed background flush rejects no voucher. The node counts it. What follows depends on the fault:
+
+- **A record does not encode.** The node keeps the lane for the next flush and goes on.
+- **The storage fails.** The store refuses every later write until a new process opens it, and each voucher that the node accepts is in memory alone. The node shuts down in the normal order, with the shutdown sweep, and exits with an error ([ADR 040 § A dead store stops the node](040-cache-policy.md#a-dead-store-stops-the-node)).
 
 A fault while advancing the in-memory watermark itself MUST NOT deliver further bytes for that voucher. The node aborts the stream cleanly with no voucher-rejection reason, and the client resends the same voucher on a fresh stream.
 

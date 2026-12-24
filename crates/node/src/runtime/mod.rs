@@ -1,8 +1,10 @@
 //! Node runtime: owns the iroh endpoint, metrics server, and protocol router.
 
 mod addr_publish;
+mod low_disk;
 mod reachability;
 pub mod reload;
+mod store_failure;
 
 pub(crate) use reload::emit_config_notices;
 pub use reload::{LogLevelApply, LogLevelSetter, ReloadSnapshot, RuntimeReloadState};
@@ -28,7 +30,9 @@ use iroh::endpoint::{BindOpts, IdleTimeout, QuicTransportConfig, VarInt, presets
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMap, RelayMode, RelayUrl, SecretKey};
 
 use addr_publish::node_publish_filter;
+use low_disk::LowDiskWatch;
 use noq_proto::congestion::Bbr3Config;
+use store_failure::StoreFailure;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -62,12 +66,18 @@ use decdn_incentive::eth_identity;
 /// `handlers::dht::FIRST_STREAM_TIMEOUT` + `READ_TIMEOUT` + `CLOSE_TIMEOUT`)
 /// so in-flight handlers finish naturally, and than an endpoint close's
 /// `3 * PTO` wait; each stage's give-up branch only fires as a
-/// safety net.
+/// safety net. Once a store is dead it also bounds the stages that wait on one
+/// ([`StoreFailure::bound`]).
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(15);
 
 /// Period between DHT record-store GC sweeps. 60s is well below the 1-hour
 /// record TTL, so an expired record frees its publisher's quota promptly.
 const RECORD_STORE_GC_INTERVAL: Duration = Duration::from_mins(1);
+
+/// Period between free-disk probes of the cache volume. The probe has its own
+/// timer, so neither `cache.eviction_tick_secs` nor a slow sweep delays the stop
+/// of a running fill.
+const LOW_DISK_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Sampling period for the load-shed controller's egress-bytes EWMA. One
 /// second keeps the `ResourcePressure` policy's egress-budget check
@@ -476,6 +486,9 @@ struct Infra {
     /// Periodic lane-store flush timer (ADR 003 §Off-chain voucher state
     /// persistence). Aborted after one final durable flush on shutdown.
     lane_flush_task: tokio::task::JoinHandle<()>,
+    /// Set once a store is dead, by the lane flush timer or by the eviction
+    /// driver. It ends [`serve_until_shutdown`].
+    store_failure: StoreFailure,
     node_origin: Option<crate::node_origin::NodeOrigin>,
     pull_through_origin: Option<Arc<crate::node_origin::NodeOrigin>>,
     cache: CacheEngine,
@@ -637,34 +650,14 @@ async fn build_infra(
 
     // Background lane-store flush (ADR 003 §Off-chain voucher state persistence):
     // mirror the in-memory voucher watermark to disk every
-    // `payment.voucher_commit_interval_ms`. A failed flush retains the dirty set
-    // for the next tick; it never blocks delivery.
-    let flush_stores: Vec<Arc<dyn PoolStateStore>> =
-        pools.iter().map(PoolInfra::lane_store).collect();
-    let flush_metrics = Arc::clone(&node_metrics);
-    let flush_interval =
-        std::time::Duration::from_millis(cfg.payment.voucher_commit_interval_ms.max(1));
-    let lane_flush_task = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(flush_interval);
-        ticker.tick().await; // skip the immediate first tick
-        loop {
-            ticker.tick().await;
-            let stores = flush_stores.clone();
-            let res = tokio::task::spawn_blocking(move || flush_all(&stores)).await;
-            match res {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    flush_metrics.lane_flush_failure();
-                    tracing::warn!(error = %err, "lane store background flush failed; retrying next tick");
-                }
-                Err(join_err) => {
-                    flush_metrics.lane_flush_failure();
-                    tracing::warn!(%join_err, "lane store flush task join failed");
-                }
-            }
-        }
-    });
-
+    // `payment.voucher_commit_interval_ms`.
+    let store_failure = StoreFailure::default();
+    let lane_flush_task = tokio::spawn(flush_lanes(
+        pools.iter().map(PoolInfra::lane_store).collect(),
+        Duration::from_millis(cfg.payment.voucher_commit_interval_ms.max(1)),
+        Arc::clone(&node_metrics),
+        store_failure.clone(),
+    ));
     // Node-to-node pull-through (#831, #856, ADR 037). Constructed empty up
     // front; its dependencies (DHT, buyer pool, reputation handles) don't exist
     // yet and are injected via `provision` once bring-up completes (below).
@@ -751,6 +744,7 @@ async fn build_infra(
         pools,
         settlement_ledger,
         lane_flush_task,
+        store_failure,
         node_origin,
         pull_through_origin,
         cache,
@@ -777,8 +771,9 @@ struct ServeInputs {
 
 /// Serve phase of [`run`] (#1253): build the paid-delivery router behind the
 /// fail-closed blacklist gate, install the signal + SIGHUP streams, and run the
-/// select loop until a shutdown signal arrives. Returns the live [`Router`] and
-/// the observed [`ShutdownSignal`] so [`run`] can drive the teardown sequence.
+/// select loop until a shutdown signal arrives or a store is dead. Returns the
+/// live [`Router`] and the observed [`ShutdownSignal`] so [`run`] can drive the
+/// teardown sequence.
 /// `drain_trigger` is borrowed, not consumed, because [`run`] still passes it to
 /// [`shutdown`] afterwards.
 #[allow(clippy::cognitive_complexity)]
@@ -786,6 +781,7 @@ async fn serve_until_shutdown(
     reload_state: &RuntimeReloadState,
     config_path: Option<&Path>,
     drain_trigger: &Arc<admin::DrainTrigger>,
+    store_failure: &StoreFailure,
     serve_in: ServeInputs,
 ) -> anyhow::Result<(Router, ShutdownSignal)> {
     let ServeInputs {
@@ -821,6 +817,19 @@ async fn serve_until_shutdown(
     })
     .await?;
 
+    let signal = wait_for_shutdown(reload_state, config_path, drain_trigger, store_failure).await;
+    tracing::info!(signal = %signal, "shutdown signal received; closing router");
+
+    Ok((router, signal))
+}
+
+/// Reload the config on each SIGHUP until the node must stop, and say why.
+async fn wait_for_shutdown(
+    reload_state: &RuntimeReloadState,
+    config_path: Option<&Path>,
+    drain_trigger: &admin::DrainTrigger,
+    store_failure: &StoreFailure,
+) -> ShutdownSignal {
     // Install signal streams once, before entering the select loop.
     // tokio docs are explicit that `Signal::recv` is the supported way
     // to await repeated signals, and re-creating the stream per signal
@@ -828,7 +837,7 @@ async fn serve_until_shutdown(
     let mut shutdown_streams = ShutdownStreams::install();
     let mut hup_stream = HupStream::install();
 
-    let signal = loop {
+    loop {
         tokio::select! {
             sig = shutdown_streams.recv() => break sig,
             () = hup_stream.recv() => {
@@ -849,11 +858,9 @@ async fn serve_until_shutdown(
                 tracing::info!("admin_v1_drain received; initiating graceful shutdown");
                 break ShutdownSignal::AdminDrain;
             }
+            () = store_failure.reported() => break ShutdownSignal::StoreFailed,
         }
-    };
-    tracing::info!(signal = %signal, "shutdown signal received; closing router");
-
-    Ok((router, signal))
+    }
 }
 
 /// Chain providers, chain-state refresh loops, and paid-delivery handlers built
@@ -1620,6 +1627,7 @@ async fn build_chain_and_handlers(
 /// creates and this region extends.
 struct Background {
     egress_ewma_stop_tx: oneshot::Sender<()>,
+    low_disk_stop_tx: oneshot::Sender<()>,
     /// Origin-held-index periodic rescan (#1130). `None` when
     /// `cache.fs_rescan_interval_sec == 0` disables it.
     origin_rescan_stop_tx: Option<oneshot::Sender<()>>,
@@ -1727,14 +1735,31 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     // round-trip. The provider/store/pending handles built just above are moved
     // into that task.
 
+    // The free-disk watch of the cache volume. The first probe runs here, before
+    // the router exists, so the node serves nothing with the flag unknown.
+    let low_disk_stop_tx = {
+        let cache_dir = cfg.cache.cache_dir.clone();
+        let mut watch = LowDiskWatch::new(
+            infra.cache.clone(),
+            Arc::clone(&infra.node_metrics),
+            move || decdn_common::disk::statvfs_target(&cache_dir).map(|space| space.avail),
+        );
+        watch.check();
+        spawn_periodic(&mut tasks, "low_disk", LOW_DISK_PROBE_INTERVAL, move || {
+            watch.check();
+        })
+    };
+
     // Periodic load-shed egress-EWMA sample: folds the last interval's served
     // bytes into the controller's smoothed rate and republishes it as the
     // gauges the `ResourcePressure` policy's egress-budget check reads live
     // from `LoadShedController::check`, and that operators watch via metrics.
+    // While the free disk is low it also ends one stalled stream per run.
     let egress_ewma_stop_tx = {
         let shed = Arc::clone(&ch.shed_controller);
         let warming = Arc::clone(&ch.warming);
         let metrics = Arc::clone(&infra.node_metrics);
+        let cache = infra.cache.clone();
         spawn_periodic(&mut tasks, "egress_ewma", EGRESS_EWMA_INTERVAL, move || {
             let bps = shed.sample_egress(EGRESS_EWMA_INTERVAL.as_secs());
             metrics.load_shed_egress_bps(i64::try_from(bps).unwrap_or(i64::MAX));
@@ -1744,6 +1769,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
             // (ADR 041), sampled on the same interval as the egress EWMA.
             metrics.load_shed_streams_in_flight(shed.node_in_flight());
             metrics.warming_sources_blocked(warming.blocked_source_count());
+            low_disk::relieve(&cache, &shed);
         })
     };
 
@@ -1812,7 +1838,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         // path credits. The driver forgets an evicted hash's tag, so a later
         // reuse of the slot never credits a stale source's allowance.
         let warming = Arc::clone(&ch.warming);
-        tasks.spawn(decdn_cache::eviction_driver::run(
+        let driver = decdn_cache::eviction_driver::run(
             infra.cache.clone(),
             infra.node_metrics.cache_metrics(),
             params,
@@ -1820,7 +1846,9 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
             move || decdn_common::disk::statvfs_target(&cache_dir).map(|space| space.avail),
             move |hash| warming.forget(hash),
             eviction_stop_rx,
-        ));
+        );
+        let store_failure = infra.store_failure.clone();
+        tasks.spawn(report_dead_cache(driver, store_failure));
         eviction_stop_tx
     };
 
@@ -2402,6 +2430,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
 
     Ok(Background {
         egress_ewma_stop_tx,
+        low_disk_stop_tx,
         origin_rescan_stop_tx,
         record_store_gc_stop_tx,
         eviction_stop_tx,
@@ -2431,6 +2460,9 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
 /// SIGHUP triggers a hot-reload of mutable config fields via
 /// [`RuntimeReloadState`] (see issue #236). Other signals
 /// (SIGINT/SIGTERM) trigger graceful shutdown.
+///
+/// A dead cache store or lane store triggers the same shutdown, and `run` then
+/// returns an error.
 ///
 /// The signal streams (SIGHUP, SIGTERM) are registered **once** before
 /// the select loop and reused on every iteration. Re-creating
@@ -2507,6 +2539,7 @@ pub async fn run(
         &reload_state,
         config_path.as_deref(),
         &bg.drain_trigger,
+        &infra.store_failure,
         ServeInputs {
             ep: infra.ep,
             client_handler: ch.client_handler,
@@ -2520,6 +2553,7 @@ pub async fn run(
     let handles = ShutdownHandles {
         metrics_stop_tx,
         egress_ewma_stop_tx: bg.egress_ewma_stop_tx,
+        low_disk_stop_tx: bg.low_disk_stop_tx,
         buyer_bootstrap_stop_tx: bg.buyer_bootstrap_stop_tx,
         origin_rescan_stop_tx: bg.origin_rescan_stop_tx,
         record_store_gc_stop_tx: bg.record_store_gc_stop_tx,
@@ -2536,6 +2570,7 @@ pub async fn run(
         payment_services: ch.payment_services,
         warming_creditor: ch.warming_creditor,
         lane_flush_task: infra.lane_flush_task,
+        store_failure: infra.store_failure,
         pool_state_stores: infra.pools.iter().map(PoolInfra::lane_store).collect(),
         node_metrics: infra.node_metrics,
         tasks: bg.tasks,
@@ -2552,6 +2587,7 @@ pub async fn run(
 struct ShutdownHandles<P: Provider + Clone + 'static> {
     metrics_stop_tx: oneshot::Sender<()>,
     egress_ewma_stop_tx: oneshot::Sender<()>,
+    low_disk_stop_tx: oneshot::Sender<()>,
     buyer_bootstrap_stop_tx: oneshot::Sender<()>,
     /// Origin-held-index periodic rescan (#1130). `None` when
     /// `cache.fs_rescan_interval_sec == 0` disables it.
@@ -2581,6 +2617,9 @@ struct ShutdownHandles<P: Provider + Clone + 'static> {
     /// Periodic lane-store flush timer, aborted below after one final durable
     /// flush of every pool's lane store.
     lane_flush_task: tokio::task::JoinHandle<()>,
+    /// Whether a store is dead. It bounds the steps that wait on a store, and
+    /// the shutdown then ends with an error.
+    store_failure: StoreFailure,
     pool_state_stores: Vec<Arc<dyn PoolStateStore>>,
     node_metrics: Arc<metrics::Metrics>,
     tasks: JoinSet<()>,
@@ -2641,6 +2680,7 @@ async fn shutdown<P: Provider + Clone + 'static>(
     let ShutdownHandles {
         metrics_stop_tx,
         egress_ewma_stop_tx,
+        low_disk_stop_tx,
         buyer_bootstrap_stop_tx,
         origin_rescan_stop_tx,
         record_store_gc_stop_tx,
@@ -2657,6 +2697,7 @@ async fn shutdown<P: Provider + Clone + 'static>(
         payment_services,
         warming_creditor,
         lane_flush_task,
+        store_failure,
         pool_state_stores,
         node_metrics,
         mut tasks,
@@ -2681,6 +2722,7 @@ async fn shutdown<P: Provider + Clone + 'static>(
     // `JoinSet::join_next` during the drain phase below — no
     // operator-actionable signal to log at this seam.
     let _ = egress_ewma_stop_tx.send(());
+    let _ = low_disk_stop_tx.send(());
     // Cancel a still-running buyer bootstrap and release the task's
     // process-lifetime hold on the service (#1109). Best-effort: on the
     // bootstrap-failed path the task already returned and dropped the receiver,
@@ -2757,13 +2799,18 @@ async fn shutdown<P: Provider + Clone + 'static>(
     // a membership change for exactly the requests still in flight. The loops
     // end at their next await once cancelled.
     chain_sync_stop.cancel();
-    for task in chain_sync_tasks {
-        if let Err(err) = task.await
-            && err.is_panic()
-        {
-            tracing::error!(error = %err, "a chain refresh loop panicked");
+    let chain_sync = async {
+        for task in chain_sync_tasks {
+            if let Err(err) = task.await
+                && err.is_panic()
+            {
+                tracing::error!(error = %err, "a chain refresh loop panicked");
+            }
         }
-    }
+    };
+    store_failure
+        .bound("chain refresh stop", SHUTDOWN_DEADLINE, chain_sync)
+        .await;
     // The router has drained, so no further serves complete and the ADR 041
     // warming-credit aggregator receives no further credits. Let it apply what
     // is already queued and exit; it is awaited in the drain phase below so a
@@ -2791,13 +2838,19 @@ async fn shutdown<P: Provider + Clone + 'static>(
     // The router has drained and the redeem sweep above already ran, so the
     // in-memory lane state is final; this is the last write before the
     // background flush task is aborted below.
-    let flush_result =
-        match tokio::task::spawn_blocking(move || flush_all(&pool_state_stores)).await {
-            Ok(result) => result,
-            Err(join_err) => Err(decdn_incentive::StoreError::Backend(format!(
-                "flush join: {join_err}"
-            ))),
-        };
+    let final_flush = tokio::task::spawn_blocking(move || flush_all(&pool_state_stores));
+    let flush_result = match store_failure
+        .bound("final lane store flush", SHUTDOWN_DEADLINE, final_flush)
+        .await
+    {
+        Some(Ok(result)) => result,
+        Some(Err(join_err)) => Err(decdn_incentive::StoreError::Backend(format!(
+            "flush join: {join_err}"
+        ))),
+        None => Err(decdn_incentive::StoreError::Backend(
+            "flush did not end within the shutdown deadline".into(),
+        )),
+    };
     if let Err(err) = flush_result {
         node_metrics.lane_flush_failure();
         tracing::warn!(error = %err, "final lane store flush on shutdown failed");
@@ -2834,13 +2887,17 @@ async fn shutdown<P: Provider + Clone + 'static>(
     }
 
     // Flush the cache store before the drain deadline so in-flight writes
-    // hit disk. Intentionally *not* gated by `SHUTDOWN_DEADLINE`: a slow
-    // flush is preferable to a lost write, and the watchdog at the outer
-    // process level catches a truly stuck shutdown. On failure we still
+    // hit disk. Intentionally *not* gated by `SHUTDOWN_DEADLINE` while the
+    // stores work: a slow flush is preferable to a lost write, and the watchdog
+    // at the outer process level catches a truly stuck shutdown. Once a store
+    // is dead the deadline applies. On failure we still
     // finish the task drain cleanly (so metrics/dispatch don't leak) and
     // then bubble the error out of `run()` — supervisors need a non-zero
     // exit to know the store may be inconsistent.
-    let cache_shutdown_err = cache.shutdown().await.err();
+    let cache_shutdown_err = store_failure
+        .bound("cache store shutdown", SHUTDOWN_DEADLINE, cache.shutdown())
+        .await
+        .and_then(Result::err);
     if let Some(err) = cache_shutdown_err.as_ref() {
         tracing::error!(error = %err.display_chain(), "cache shutdown failed; store state may be inconsistent");
     }
@@ -2922,6 +2979,9 @@ async fn shutdown<P: Provider + Clone + 'static>(
     }
 
     tracing::info!("node stopped");
+    if let Some(cause) = store_failure.cause() {
+        anyhow::bail!("{cause}");
+    }
     match cache_shutdown_err {
         None => Ok(()),
         Some(err) => Err(anyhow::Error::from(err).context("cache shutdown failed")),
@@ -3527,10 +3587,10 @@ fn origin_kinds_label(origins: &[ResolvedOriginEntry]) -> String {
         .join(",")
 }
 
-/// Which OS signal (or admin RPC call) triggered shutdown. Returned by
-/// [`ShutdownStreams::recv`] or synthesised by the `drain_trigger` arm so
-/// the "shutdown signal received" log line records the cause (SIGINT,
-/// SIGTERM, or admin drain) — operators grep that field for post-incident
+/// What triggered shutdown: an OS signal, an admin RPC call, or a dead store.
+/// Returned by [`ShutdownStreams::recv`] or synthesised by the other arms of
+/// [`wait_for_shutdown`] so the "shutdown signal received" log line records the
+/// cause (SIGINT, SIGTERM, admin drain, or store failure) — operators grep that field for post-incident
 /// analysis. `Sigterm` is unreachable on non-unix targets.
 #[derive(Debug, Clone, Copy)]
 enum ShutdownSignal {
@@ -3539,6 +3599,8 @@ enum ShutdownSignal {
     Sigterm,
     /// Graceful shutdown requested via `admin_v1_drain` (issue #244).
     AdminDrain,
+    /// A store is dead ([`StoreFailure`]).
+    StoreFailed,
 }
 
 impl std::fmt::Display for ShutdownSignal {
@@ -3548,6 +3610,7 @@ impl std::fmt::Display for ShutdownSignal {
             #[cfg(unix)]
             Self::Sigterm => f.write_str("SIGTERM"),
             Self::AdminDrain => f.write_str("admin-drain"),
+            Self::StoreFailed => f.write_str("store-failed"),
         }
     }
 }
@@ -3808,16 +3871,65 @@ fn accepted_pools(
     Ok(pools)
 }
 
-/// Flush every pool's lane store, each attempted even after one fails; the
-/// first error is returned.
-fn flush_all(stores: &[Arc<dyn PoolStateStore>]) -> Result<(), decdn_incentive::StoreError> {
-    let mut first_err = None;
-    for store in stores {
-        if let Err(err) = store.flush() {
-            first_err.get_or_insert(err);
+/// Run the eviction `driver`, and report the cache store dead when that is what
+/// ends it.
+async fn report_dead_cache(
+    driver: impl Future<Output = decdn_cache::CacheResult<()>>,
+    store_failure: StoreFailure,
+) {
+    if let Err(err) = driver.await {
+        store_failure.report("cache store", &err.display_chain());
+    }
+}
+
+/// Flush the lane stores every `interval`. A failed flush keeps its lanes for
+/// the next one and never blocks delivery. A flush that fails in the storage
+/// ends the timer and reports the lane store dead: its database refuses every
+/// later write, and each voucher the node accepts then is in memory alone.
+async fn flush_lanes(
+    stores: Vec<Arc<dyn PoolStateStore>>,
+    interval: Duration,
+    metrics: Arc<metrics::Metrics>,
+    store_failure: StoreFailure,
+) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.tick().await; // skip the immediate first tick
+    loop {
+        ticker.tick().await;
+        let stores = stores.clone();
+        match tokio::task::spawn_blocking(move || flush_all(&stores)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) if err.is_storage_fault() => {
+                metrics.lane_flush_failure();
+                store_failure.report("lane store", &err);
+                return;
+            }
+            Ok(Err(err)) => {
+                metrics.lane_flush_failure();
+                tracing::warn!(error = %err, "lane store background flush failed; retrying next tick");
+            }
+            Err(join_err) => {
+                metrics.lane_flush_failure();
+                tracing::warn!(%join_err, "lane store flush task join failed");
+            }
         }
     }
-    first_err.map_or(Ok(()), Err)
+}
+
+/// Flush every pool's lane store, each attempted even after one fails. The
+/// first error is returned, but a storage fault goes before any other.
+fn flush_all(stores: &[Arc<dyn PoolStateStore>]) -> Result<(), decdn_incentive::StoreError> {
+    let mut kept: Option<decdn_incentive::StoreError> = None;
+    for store in stores {
+        if let Err(err) = store.flush()
+            && kept
+                .as_ref()
+                .is_none_or(|kept| err.is_storage_fault() && !kept.is_storage_fault())
+        {
+            kept = Some(err);
+        }
+    }
+    kept.map_or(Ok(()), Err)
 }
 
 /// Retry budget for [`check_deployment_preflight`]'s chain reads. Its own

@@ -198,6 +198,7 @@ use hyper::{HeaderMap, Method, Request, Response, StatusCode, header};
 use tokio::io::{AsyncReadExt as _, DuplexStream};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore, SemaphorePermit, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use decdn_cache::{CacheEngine, CacheMetrics, Flights};
 
@@ -358,7 +359,7 @@ const CHUNK_BYTES: usize = 256 * 1024;
 /// pull-window floor when this is below it.
 const PUBLIC_READ_AHEAD_BYTES: u64 = 2 << 20;
 
-/// Run the gateway until Ctrl-C.
+/// Run the gateway until Ctrl-C, or until its cache store is dead.
 ///
 /// # Errors
 ///
@@ -366,8 +367,9 @@ const PUBLIC_READ_AHEAD_BYTES: u64 = 2 << 20;
 /// when the gateway is given keystore or capability flags, when
 /// `--public-url` is not an `http(s)` origin, when the data dir or listener
 /// cannot be set up, when the chain coordinates or a public
-/// gateway's `PublisherRegistry` cannot be resolved, or when a stored pointer
-/// is damaged.
+/// gateway's `PublisherRegistry` cannot be resolved, when a stored pointer is
+/// damaged, or when the cache store dies while the gateway runs: only a new
+/// process opens it again.
 pub async fn gateway(args: &GatewayArgs, config_path: Option<&Path>) -> anyhow::Result<()> {
     let public_url = args.public.public_url.clone();
     if let Some(url) = &public_url {
@@ -460,35 +462,77 @@ pub async fn gateway(args: &GatewayArgs, config_path: Option<&Path>) -> anyhow::
         tokio::spawn(serve_metrics(Arc::clone(&gateway), listener));
     }
     announce(&gateway);
-    serve(&gateway, &listener).await;
+    let store_dead = eviction.as_ref().map(|eviction| eviction.dead.clone());
+    serve(&gateway, &listener, until_stopped(store_dead)).await;
     if let Some(lists) = lists {
         lists.abort();
     }
     // The worker's queued lane writes land before the store dir is removed.
     gateway.pulls.stop().await;
     drop(temp_store);
-    close_cache(eviction, cache.as_ref()).await;
-    Ok(())
+    close_cache(eviction, cache.as_ref()).await
 }
+
+/// The cache's running eviction loop, from [`start_eviction`].
+struct Eviction {
+    /// Ends the loop at its next tick once it fires or drops.
+    stop: oneshot::Sender<()>,
+    /// Set once the loop ends because the cache store is dead.
+    dead: CancellationToken,
+    /// The loop. Its error is why the store is dead.
+    sweeping: tokio::task::JoinHandle<decdn_cache::CacheResult<()>>,
+}
+
+/// Resolve on Ctrl-C, or once `store_dead` is set. A gateway with no cache has
+/// no store that can die.
+async fn until_stopped(store_dead: Option<CancellationToken>) {
+    let store_dead = store_dead.unwrap_or_default();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = store_dead.cancelled() => {}
+    }
+}
+
+/// How long the close of a dead cache store may take. A call into one can wait
+/// forever.
+const DEAD_STORE_CLOSE: Duration = Duration::from_secs(15);
 
 /// Stop the eviction loop, wait for its sweep to end, then shut `cache` down,
 /// so no release races the cache's last writes and those writes reach its
 /// database before the process exits.
+///
+/// # Errors
+///
+/// The eviction loop ended because the cache store is dead. The store is shut
+/// down first, for at most [`DEAD_STORE_CLOSE`].
 async fn close_cache(
-    eviction: Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>,
+    eviction: Option<Eviction>,
     cache: Option<&CacheEngine>,
-) {
-    if let Some((stop, sweeping)) = eviction {
+) -> anyhow::Result<()> {
+    let mut dead = Ok(());
+    if let Some(Eviction { stop, sweeping, .. }) = eviction {
         let _ = stop.send(());
-        if let Err(e) = sweeping.await {
-            tracing::warn!(error = %e, "the gateway cache's eviction loop did not end cleanly");
+        match sweeping.await {
+            Ok(ended) => dead = ended,
+            Err(e) => {
+                tracing::warn!(error = %e, "the gateway cache's eviction loop did not end cleanly");
+            }
         }
     }
-    if let Some(engine) = cache
-        && let Err(e) = engine.shutdown().await
-    {
-        tracing::warn!(error = %e, "the gateway cache did not shut down cleanly");
+    if let Some(engine) = cache {
+        let closed = if dead.is_ok() {
+            engine.shutdown().await.map_err(anyhow::Error::from)
+        } else {
+            tokio::time::timeout(DEAD_STORE_CLOSE, engine.shutdown())
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|closed| closed.map_err(anyhow::Error::from))
+        };
+        if let Err(e) = closed {
+            tracing::warn!(error = %e, "the gateway cache did not shut down cleanly");
+        }
     }
+    dead.context("the gateway's cache store is dead; start the gateway again")
 }
 
 /// The cache directory under the gateway's data dir.
@@ -534,15 +578,14 @@ async fn open_cache(
 /// lets GC remove the blob, and GC that removes a blob under a fill loses the
 /// writes that follow. Concurrent pulls of one blob fill one cache entry, and
 /// each fetches the chunk groups missing when it plans its range, so two of
-/// them can each pay for the same chunk group. The loop stops at its next
-/// tick once the returned sender fires or drops; the returned task ends with
-/// it.
+/// them can each pay for the same chunk group. A cache store that is dead ends
+/// the loop, which sets [`Eviction::dead`].
 fn start_eviction(
     engine: &CacheEngine,
     metrics: &Arc<CacheMetrics>,
     cache_mb: u64,
     root: &Path,
-) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+) -> Eviction {
     use decdn_common::config as defaults;
     let (stop, stopped) = oneshot::channel();
     let params = decdn_cache::EvictionParams {
@@ -554,7 +597,7 @@ fn start_eviction(
         tick: Duration::from_secs(defaults::DEFAULT_EVICTION_TICK_SECS),
     };
     let dir = root.join(CACHE_DIR);
-    let sweeping = tokio::spawn(decdn_cache::eviction_driver::run(
+    let driver = decdn_cache::eviction_driver::run(
         engine.clone(),
         Arc::clone(metrics),
         params,
@@ -562,8 +605,22 @@ fn start_eviction(
         move || decdn_common::disk::statvfs_target(&dir).map(|space| space.avail),
         |_| {},
         stopped,
-    ));
-    (stop, sweeping)
+    );
+    let dead = CancellationToken::new();
+    let store_dead = dead.clone();
+    let sweeping = tokio::spawn(async move {
+        let ended = driver.await;
+        if let Err(e) = &ended {
+            tracing::error!(error = %e.display_chain(), "the gateway's cache store is dead; stopping");
+            store_dead.cancel();
+        }
+        ended
+    });
+    Eviction {
+        stop,
+        dead,
+        sweeping,
+    }
 }
 
 /// Print where the gateway serves, and on loopback the command that shows
@@ -715,17 +772,14 @@ async fn serve_metrics(gateway: Arc<Gateway>, listener: TcpListener) {
     local_http::serve(&listener, answer, std::future::pending()).await;
 }
 
-/// Answer requests on `listener` until Ctrl-C.
-async fn serve(gateway: &Arc<Gateway>, listener: &TcpListener) {
+/// Answer requests on `listener` until `stop` resolves.
+async fn serve(gateway: &Arc<Gateway>, listener: &TcpListener, stop: impl Future<Output = ()>) {
     let gateway = Arc::clone(gateway);
     let answer = move |req| {
         let gateway = Arc::clone(&gateway);
         async move { gateway.handle(req).await }
     };
-    local_http::serve(listener, answer, async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await;
+    local_http::serve(listener, answer, stop).await;
 }
 
 /// The fetch flags the gateway pulls with. The gateway holds its own delegate

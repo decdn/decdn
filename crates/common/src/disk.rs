@@ -1,11 +1,11 @@
 //! Filesystem free-space probing: `statvfs` on Unix, `GetDiskFreeSpaceExW` on
 //! Windows, both through `fs4`.
 //!
-//! Two consumers share this: `decdn node doctor` compares the configured cache
-//! budget against the real volume advisorily, and the node's eviction driver
-//! clamps its effective ceiling to real free disk each tick (#1930). Sharing one
-//! implementation keeps the advisory check and the runtime clamp measuring the
-//! same numbers.
+//! Three consumers share this: `decdn node doctor` compares the configured cache
+//! budget against the real volume advisorily, the eviction driver clamps its
+//! effective ceiling to real free disk each tick (#1930), and the node stops
+//! storing while the free disk is low. Sharing one implementation keeps them
+//! measuring the same numbers.
 
 use std::path::Path;
 

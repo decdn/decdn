@@ -430,7 +430,8 @@ impl ClientHandler {
                 )
                 .await?;
             if !written {
-                return Ok(Self::end_stalled_write(send, recv, hash, delivered));
+                let stop = guards.stalled();
+                return Ok(Self::end_stalled_write(send, recv, hash, delivered, stop));
             }
             guards.sent(len);
             if let Some(clock) = first_byte.take() {
@@ -475,7 +476,10 @@ impl ClientHandler {
             None => waits.time(Wait::Send, end).await.map(|()| true)?,
         };
         if !written {
-            return Ok(Self::end_stalled_write(send, recv, hash, delivered));
+            let stop = guards.map_or(super::outcome::ServeStop::Stalled, |guards| {
+                guards.stalled()
+            });
+            return Ok(Self::end_stalled_write(send, recv, hash, delivered, stop));
         }
         let _ = send.finish();
         // Drain the client's send half to its FIN before `recv` drops, so its
