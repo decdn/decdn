@@ -1,3 +1,5 @@
+use clap::Parser as _;
+use decdn_common::cli::{Cli, Command, PoolArgs, PoolCommand};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -129,15 +131,67 @@ async fn a_refusal_names_its_reason_in_plain_text() {
 /// spent is then unknown, not zero.
 #[test]
 fn an_unread_store_is_no_zero_spend() {
-    let (pool, signer) = (PoolId::repeat_byte(1), Address::repeat_byte(2));
     let funding: Funding = serde_json::from_value(serde_json::json!({
-        "capabilities": [{ "pool": pool, "signer": signer, "cap": 5 }],
+        "capabilities": [],
         "pools": null,
         "pool_error": "locked",
     }))
     .unwrap();
-    assert!(funding.holds(signer, pool));
-    assert!(!funding.holds(signer, PoolId::repeat_byte(9)));
-    let err = funding.spent(signer, pool).unwrap_err().to_string();
+    let err = funding
+        .spent(Address::repeat_byte(2), PoolId::repeat_byte(1))
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("locked"), "{err}");
+}
+
+/// A listed capability is the one looked for only when its key, pool, cap,
+/// expiry and hosts all agree. One that pays for any request lists no hosts.
+#[test]
+fn a_held_capability_matches_on_every_term() {
+    let signer = Address::repeat_byte(2);
+    let listed = serde_json::json!({
+        "cap": 5,
+        "expiry": 900,
+        "hosts": ["www.example.com"],
+        "pool": PoolId::repeat_byte(1),
+        "signer": signer,
+        "spent": false,
+    });
+    let holds = |listed: &serde_json::Value, pays_for: &[&str]| {
+        let funding: Funding = serde_json::from_value(serde_json::json!({
+            "capabilities": [listed],
+            "pools": null,
+        }))
+        .unwrap();
+        let pool = PoolId::repeat_byte(1).to_string();
+        let mut argv = vec!["decdn", "pool", "assign", "--pool-id", &pool];
+        argv.extend(["--gateway", "https://gw1.example.com"]);
+        argv.extend(["--cap-micro-usdc", "5", "--expiry-secs", "60"]);
+        argv.extend_from_slice(pays_for);
+        let Command::Pool(PoolArgs {
+            command: PoolCommand::Assign(assign),
+        }) = Cli::try_parse_from(argv).unwrap().command
+        else {
+            unreachable!("not an assign");
+        };
+        funding.holds(&Terms::from_args(&assign).unwrap(), signer, 900)
+    };
+    let host = ["--host", "www.example.com"];
+    assert!(holds(&listed, &host));
+    assert!(!holds(&listed, &["--any-host"]));
+    for (field, other) in [
+        ("cap", serde_json::json!(6)),
+        ("expiry", serde_json::json!(901)),
+        ("hosts", serde_json::json!(["other.example.com"])),
+        ("pool", serde_json::json!(PoolId::repeat_byte(9))),
+        ("signer", serde_json::json!(Address::repeat_byte(9))),
+    ] {
+        let mut changed = listed.clone();
+        *changed.get_mut(field).unwrap() = other;
+        assert!(!holds(&changed, &host), "{field}");
+    }
+    let mut unscoped = listed;
+    unscoped.as_object_mut().unwrap().remove("hosts");
+    assert!(holds(&unscoped, &["--any-host"]));
+    assert!(!holds(&unscoped, &host));
 }

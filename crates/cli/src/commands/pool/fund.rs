@@ -26,6 +26,7 @@ use alloy::primitives::Address;
 use alloy::signers::local::PrivateKeySigner;
 use anyhow::Context as _;
 use decdn_common::cli::PoolAssignArgs;
+use decdn_incentive::Deployment;
 use hyper::{Method, StatusCode};
 use tokio::net::TcpListener;
 use url::Url;
@@ -77,21 +78,30 @@ impl Fund {
     ///
     /// # Errors
     ///
-    /// The gateway does not answer, or refuses the capability.
+    /// The gateway does not answer, or refuses the capability. Once the
+    /// capability is sent, the error names it and says how to look for it,
+    /// because a second run signs another full cap.
     pub(super) async fn once(
         &self,
         terms: &Terms,
         keystore: &PrivateKeySigner,
-        chain: &Resolved,
+        deployment: Deployment,
         expiry: u64,
     ) -> anyhow::Result<(Address, Issued)> {
         let delegate = self.api.pending().await?;
-        let issued = terms.issue(keystore, chain.deployment(), delegate, expiry)?;
+        let issued = terms.issue(keystore, deployment, delegate, expiry)?;
         let registration = issued
             .registration
             .as_ref()
             .context("--gateway needs --host or --any-host")?;
-        self.api.register(registration).await?;
+        self.api.register(registration).await.with_context(|| {
+            // The route alone: error output redacts a full URL.
+            format!(
+                "{}; look for it in the gateway's GET /_capability before you run this again, \
+                 which signs another full cap",
+                sent_to(delegate, terms.cap, expiry),
+            )
+        })?;
         Ok((delegate, issued))
     }
 
@@ -164,6 +174,14 @@ impl Fund {
     }
 }
 
+/// What an error says of a capability that was sent and not confirmed.
+fn sent_to(signer: Address, cap: u64, expiry: u64) -> String {
+    format!(
+        "the gateway did not confirm the capability for signer {signer} (cap {cap} µUSDC, expiry \
+         {expiry}), and may hold it"
+    )
+}
+
 /// The keeper's metrics route: `GET /metrics` answers the exposition, any
 /// other request 404.
 fn metrics_route(method: &Method, path: &str, status: &KeeperStatus) -> hyper::Response<Body> {
@@ -177,3 +195,7 @@ fn metrics_route(method: &Method, path: &str, status: &KeeperStatus) -> hyper::R
         text(StatusCode::NOT_FOUND, "not found\n")
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests;

@@ -72,6 +72,11 @@ pool, holding only what you are willing to lose there, and alert on a high rate 
 `decdn_gateway_keeper_registrations_total`, which counts registrations by `reason`
 (`missing`, `low_water`, `expiry`).
 
+The same alert fires when the pool is spent or closing, or the issuer is revoked: the
+gateway refuses each capability with a `422`, the command logs an error, and
+`decdn_gateway_keeper_failures_total` rises too. Check the pool on-chain first, since a
+compromised gateway can answer `422` as well.
+
 A scoped capability pays only for requests on its hosts: on `7.decdn.link`, for the bundle
 that your signed pointer names, and on a custom host, for what its DNS record and routes
 name. The gateway cache serves repeated requests with no new spend. Every registration

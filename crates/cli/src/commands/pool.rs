@@ -1747,7 +1747,9 @@ async fn assign(args: &cli::PoolAssignArgs, config_path: Option<&Path>) -> anyho
             (key, issued, None)
         }
         Delegate::Gateway(gateway) => {
-            let (key, issued) = gateway.once(&terms, &keystore, &chain, expiry).await?;
+            let (key, issued) = gateway
+                .once(&terms, &keystore, chain.deployment(), expiry)
+                .await?;
             (key, issued, args.gateway.as_ref())
         }
     };

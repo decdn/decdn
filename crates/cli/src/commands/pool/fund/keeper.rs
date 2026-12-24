@@ -4,7 +4,12 @@
 //! The keeper counts only the capabilities it registered itself, and it keeps
 //! that list in memory: it registers a new one on its own first check. It
 //! lists a key before it sends the capability, so a registration whose answer
-//! is lost is found on the gateway at the next check instead of repeated.
+//! is lost is found on the gateway at the next check instead of repeated. It
+//! knows its own by their terms and expiry as well as their key
+//! ([`Funding::holds`]).
+//!
+//! A capability's age is its signed expiry against the wall clock, which is
+//! how the gateway drops it: a machine that sleeps wakes to the right age.
 //!
 //! Every answer comes from the gateway, so a compromised one can ask for as
 //! many capabilities as it likes, one per check. The count of capabilities
@@ -24,12 +29,14 @@ use anyhow::Context as _;
 use decdn_common::cli::PoolAssignArgs;
 use decdn_common::redact::sanitize_err_chain;
 use decdn_incentive::Deployment;
-use tokio::time::{Instant, MissedTickBehavior};
+use hyper::StatusCode;
+use tokio::time::MissedTickBehavior;
 
 use super::super::super::gateway::EXPIRY_MARGIN_SECS;
 use super::super::terms::Terms;
 use super::super::{HEAD_READ_TIMEOUT, issuance_now, resolve_expiry, unix_now};
-use super::api::{Funding, GatewayApi};
+use super::api::{Funding, GatewayApi, Refusal};
+use super::sent_to;
 
 /// Why a capability is due.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,10 +68,10 @@ impl Reason {
 pub(super) struct KeeperConfig {
     /// Register once less than this is left under the caps, in micro-USDC.
     low_water: u64,
-    /// How long each capability lives.
-    lifetime: Duration,
-    /// The age at which a capability nears its expiry.
-    renew_after: Duration,
+    /// How long each capability lives, in seconds.
+    lifetime: u64,
+    /// How long before its expiry a capability nears it, in seconds.
+    lead: u64,
     /// How often the gateway is checked.
     pub(super) interval: Duration,
 }
@@ -93,20 +100,23 @@ impl KeeperConfig {
             .interval_secs
             .saturating_mul(2)
             .saturating_add(EXPIRY_MARGIN_SECS);
-        let renew_after = lifetime.checked_sub(lead).filter(|secs| *secs > 0);
-        let renew_after = renew_after.with_context(|| {
-            format!(
-                "--expiry-secs {lifetime} is too short for --interval-secs {}: a capability is \
-                 renewed {lead}s before it expires, so give it a longer life than that",
-                args.interval_secs
-            )
-        })?;
+        anyhow::ensure!(
+            lifetime > lead,
+            "--expiry-secs {lifetime} is too short for --interval-secs {}: a capability is \
+             renewed {lead}s before it expires, so give it a longer life than that",
+            args.interval_secs
+        );
         Ok(Self {
             low_water,
-            lifetime: Duration::from_secs(lifetime),
-            renew_after: Duration::from_secs(renew_after),
+            lifetime,
+            lead,
             interval: Duration::from_secs(args.interval_secs),
         })
+    }
+
+    /// Whether a capability valid until `expiry` nears it at `now`.
+    const fn nears(&self, expiry: u64, now: u64) -> bool {
+        now.saturating_add(self.lead) >= expiry
     }
 }
 
@@ -175,13 +185,14 @@ pub(super) struct Keeper {
     pub(super) terms: Terms,
     pub(super) keystore: PrivateKeySigner,
     pub(super) deployment: Deployment,
-    /// The RPC whose chain head gives the time a capability's life starts;
-    /// `None` for the local clock.
+    /// The RPC whose chain head, when it is ahead of the local clock, gives
+    /// the time a capability's life starts; `None` for the local clock alone.
     pub(super) rpc_url: Option<String>,
     pub(super) cfg: KeeperConfig,
     pub(super) status: Arc<KeeperStatus>,
-    /// The keys this keeper sent a capability for, and when.
-    pub(super) sent: HashMap<Address, Instant>,
+    /// The keys this keeper sent a capability for, each with the expiry it
+    /// signed.
+    pub(super) sent: HashMap<Address, u64>,
 }
 
 impl Keeper {
@@ -205,11 +216,30 @@ impl Keeper {
             }
             Err(e) => {
                 self.status.failures.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(
-                    gateway = %self.api.origin(),
-                    error = %sanitize_err_chain(&e),
-                    "the check failed; trying again at the next one"
-                );
+                let gateway = self.api.origin();
+                let error = sanitize_err_chain(&e);
+                // The gateway answers so when the pool cannot pay or the key
+                // may not sign for it: no later check mends either.
+                let refused = e
+                    .downcast_ref::<Refusal>()
+                    .is_some_and(|r| r.status == StatusCode::UNPROCESSABLE_ENTITY);
+                if refused {
+                    tracing::error!(
+                        %gateway,
+                        pool = %self.terms.pool_id,
+                        error,
+                        "the gateway refused the capability; check that the pool is open and \
+                         has a balance, and that the signing key is its owner or an issuer, \
+                         then top the pool up or restart with another pool or key; trying \
+                         again at the next check"
+                    );
+                } else {
+                    tracing::warn!(
+                        %gateway,
+                        error,
+                        "the check failed; trying again at the next one"
+                    );
+                }
             }
         }
     }
@@ -217,28 +247,34 @@ impl Keeper {
     /// Read the gateway, and register a capability when one is due.
     async fn check(&mut self) -> anyhow::Result<()> {
         let funding = self.api.funding().await?;
-        let pool = self.terms.pool_id;
-        self.sent.retain(|key, _| funding.holds(*key, pool));
-        match self.due(&funding, Instant::now())? {
+        match self.due(&funding, unix_now()?)? {
             Some(reason) => self.register(reason).await,
             None => Ok(()),
         }
     }
 
-    /// Why a new capability is due at `now`, or `None` when none is.
+    /// Why a new capability is due at the Unix second `now`, or `None` when
+    /// none is. Forgets each one the gateway does not hold.
     ///
     /// # Errors
     ///
     /// The gateway holds one that is not near its expiry, and could not read
     /// what it spent.
-    fn due(&self, funding: &Funding, now: Instant) -> anyhow::Result<Option<Reason>> {
-        if self.sent.is_empty() {
+    fn due(&mut self, funding: &Funding, now: u64) -> anyhow::Result<Option<Reason>> {
+        let (cfg, terms) = (self.cfg, &self.terms);
+        // The gateway drops an expired one, so once each nears its expiry a
+        // missing one is due for that.
+        let expired =
+            !self.sent.is_empty() && self.sent.values().all(|expiry| cfg.nears(*expiry, now));
+        self.sent
+            .retain(|key, expiry| funding.holds(terms, *key, *expiry));
+        if self.sent.is_empty() && !expired {
             return Ok(Some(Reason::Missing));
         }
         let mut lasting = self
             .sent
             .iter()
-            .filter(|(_, sent)| now.saturating_duration_since(**sent) < self.cfg.renew_after)
+            .filter(|(_, expiry)| !cfg.nears(**expiry, now))
             .map(|(key, _)| *key)
             .peekable();
         if lasting.peek().is_none() {
@@ -255,19 +291,27 @@ impl Keeper {
     /// Sign a capability for the gateway's pending key and send it.
     async fn register(&mut self, reason: Reason) -> anyhow::Result<()> {
         let delegate = self.api.pending().await?;
+        // The later of the two clocks: from a chain head that lags, a new
+        // capability could be near its expiry already, and due again at every
+        // check.
         let now = match &self.rpc_url {
-            Some(rpc_url) => issuance_now(rpc_url, HEAD_READ_TIMEOUT).await?,
+            Some(rpc_url) => issuance_now(rpc_url, HEAD_READ_TIMEOUT)
+                .await?
+                .max(unix_now()?),
             None => unix_now()?,
         };
-        let expiry = resolve_expiry(now, Some(self.cfg.lifetime.as_secs()), None)?;
+        let expiry = resolve_expiry(now, Some(self.cfg.lifetime), None)?;
         let registration = self
             .terms
             .issue(&self.keystore, self.deployment, delegate, expiry)?
             .registration
             .context("--gateway needs --host or --any-host")?;
-        self.sent.insert(delegate, Instant::now());
+        self.sent.insert(delegate, expiry);
         self.status.sent(reason).fetch_add(1, Ordering::Relaxed);
-        self.api.register(&registration).await?;
+        self.api
+            .register(&registration)
+            .await
+            .with_context(|| sent_to(delegate, self.terms.cap, expiry))?;
         tracing::info!(
             gateway = %self.api.origin(),
             reason = reason.label(),

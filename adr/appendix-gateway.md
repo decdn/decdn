@@ -105,6 +105,13 @@ also when the gateway answers with an error, because the gateway can spend
 that capability. A compromised gateway and a restart loop both show as a
 high rate.
 
+A pool that cannot pay also shows as a high rate of `missing`. The gateway
+answers 422 when the pool is closing, when its deposit is spent, or when the
+issuer is revoked. The command then logs an error and tries again at each
+check, and `decdn_gateway_keeper_failures_total` rises at the same rate. A
+compromised gateway can send the same answer. Thus an operator reads the
+state of the pool on-chain to tell the two apart.
+
 ### Scope
 
 A publisher can fund a shared public gateway for its own hosts only. The

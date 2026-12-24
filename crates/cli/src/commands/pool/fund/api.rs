@@ -17,6 +17,7 @@ use reqwest::{Method, StatusCode, header};
 use url::{Host, Url};
 
 use super::super::super::gateway::RegisterRequest;
+use super::super::terms::Terms;
 
 /// How long one request may take. A registration waits on the gateway's own
 /// chain reads.
@@ -35,6 +36,25 @@ pub(super) struct GatewayApi {
     origin: Url,
     http: reqwest::Client,
 }
+
+/// An answer with another status than the request asks for.
+#[derive(Debug)]
+pub(super) struct Refusal {
+    /// The request's method and URL.
+    what: String,
+    /// The answer's status.
+    pub(super) status: StatusCode,
+    /// The answer's text, as [`printable`] leaves it.
+    reason: String,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}: {}", self.what, self.status, self.reason)
+    }
+}
+
+impl std::error::Error for Refusal {}
 
 /// The body of `GET /_delegate`.
 #[derive(serde::Deserialize)]
@@ -60,6 +80,11 @@ pub(super) struct Funding {
 struct Held {
     pool: PoolId,
     signer: Address,
+    cap: u64,
+    expiry: u64,
+    /// The hosts it pays for; absent when it pays for any request.
+    #[serde(default)]
+    hosts: Vec<String>,
 }
 
 /// The part of `/_status`'s `pools` that lists each key's spend.
@@ -77,11 +102,18 @@ struct KeySpend {
 }
 
 impl Funding {
-    /// Whether the gateway holds `signer`'s capability from `pool`.
-    pub(super) fn holds(&self, signer: Address, pool: PoolId) -> bool {
-        self.capabilities
-            .iter()
-            .any(|held| held.signer == signer && held.pool == pool)
+    /// Whether the gateway holds the capability signed under `terms` for
+    /// `signer`, valid until `expiry`. The key alone does not tell: two
+    /// registrants can read the same pending key, and the gateway keeps the
+    /// capability of the first.
+    pub(super) fn holds(&self, terms: &Terms, signer: Address, expiry: u64) -> bool {
+        self.capabilities.iter().any(|held| {
+            held.signer == signer
+                && held.pool == terms.pool_id
+                && held.expiry == expiry
+                && held.cap == terms.cap
+                && held.hosts == terms.hosts
+        })
     }
 
     /// What `signer` spent from `pool`, in micro-USDC: 0 for a key the
@@ -171,7 +203,9 @@ impl GatewayApi {
     ///
     /// # Errors
     ///
-    /// The gateway does not answer 201.
+    /// The gateway does not answer 201: a [`Refusal`] when it answers with
+    /// another status that is no redirect. It can hold the capability all the
+    /// same, as when its answer is lost.
     pub(super) async fn register(&self, registration: &RegisterRequest) -> anyhow::Result<()> {
         let body = serde_json::to_vec(registration).context("encode the registration")?;
         self.send(Method::PUT, "_capability", Some(body), StatusCode::CREATED)
@@ -238,11 +272,14 @@ impl GatewayApi {
             );
             answer.extend_from_slice(&chunk);
         }
-        anyhow::ensure!(
-            status == want,
-            "{what}: {status}: {}",
-            printable(&String::from_utf8_lossy(&answer))
-        );
+        if status != want {
+            return Err(Refusal {
+                what,
+                status,
+                reason: printable(&String::from_utf8_lossy(&answer)),
+            }
+            .into());
+        }
         Ok(answer)
     }
 }
