@@ -11,7 +11,7 @@ use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
 use decdn_common::redact::sanitize_err_chain;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::warn;
 
 use crate::metrics::Metrics;
 
@@ -64,8 +64,9 @@ pub(crate) async fn run<P: Provider>(
 }
 
 /// Read each chain once and publish the lowest balance, the one that stops
-/// redemptions first. A failed read keeps that chain's last balance, and
-/// nothing is published before a first read succeeds.
+/// redemptions first. A failed read keeps that chain's last balance. Nothing is
+/// published while a chain has no balance yet: the lowest of the others can hide
+/// an empty key there.
 async fn publish<P: Provider>(chains: &mut [GasChain<P>], owner: Address, metrics: &Metrics) {
     for chain in chains.iter_mut() {
         let read = tokio::time::timeout(READ_TIMEOUT, async {
@@ -76,15 +77,19 @@ async fn publish<P: Provider>(chains: &mut [GasChain<P>], owner: Address, metric
         .and_then(|read| read.map_err(anyhow::Error::from));
         match read {
             Ok(balance) => chain.balance = Some(balance),
-            Err(err) => debug!(
-                chain_id = chain.chain_id,
-                %owner,
-                error = %sanitize_err_chain(&err),
-                "could not read the operator key's gas balance"
-            ),
+            Err(err) => {
+                metrics.operator_gas_read_failure();
+                warn!(
+                    chain_id = chain.chain_id,
+                    %owner,
+                    error = %sanitize_err_chain(&err),
+                    "could not read the operator key's gas balance"
+                );
+            }
         }
     }
-    if let Some(lowest) = chains.iter().filter_map(|chain| chain.balance).min() {
+    let balances: Option<Vec<U256>> = chains.iter().map(|chain| chain.balance).collect();
+    if let Some(lowest) = balances.and_then(|all| all.into_iter().min()) {
         metrics.set_operator_gas_gwei(lowest / U256::from(WEI_PER_GWEI));
     }
 }

@@ -993,7 +993,8 @@ async fn run_e2e() -> anyhow::Result<()> {
     // first delivery, so a second sweep must resolve the redemption purely from
     // the registered terms it read back rather than a fresh capability grant.
     // A node admits a signer with no capability only on a registration it has
-    // read, and the read from before the first redeem answers for 30 s.
+    // read. It reads the signer back once the redeem's receipt lands, which can
+    // be after the chain shows the paid lane.
     let registration = poll_until(Duration::from_secs(60), || {
         let view = Arc::clone(&pool_view);
         async move {

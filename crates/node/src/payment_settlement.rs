@@ -193,11 +193,21 @@ const ADMIT_READ_FAULT_WARN_INTERVAL: Duration = Duration::from_mins(1);
 /// any time. So a read answers admission for [`POOL_REFRESH_INTERVAL`] only;
 /// the settlement service re-reads every live signer at that cadence.
 #[derive(Clone, Copy, Debug)]
-struct AuthRead<T = SignerAuthorization> {
+pub(crate) struct AuthRead<T = SignerAuthorization> {
     /// What the chain answered.
-    auth: T,
+    pub(crate) auth: T,
     /// When the read landed.
     at: Instant,
+}
+
+impl<T> AuthRead<T> {
+    /// `auth` as a read that landed now.
+    pub(crate) fn landed(auth: T) -> Self {
+        Self {
+            auth,
+            at: Instant::now(),
+        }
+    }
 }
 
 /// What the signer-auth cache holds for one `(pool, signer)` at an admit.
@@ -224,7 +234,7 @@ fn cached_auth(read: Option<&AuthRead>) -> CachedAuth {
 /// Store `read` for `key`. At [`AUTH_CACHE_MAX`], prune lapsed reads first; if
 /// the cache is still full, evict the oldest read. Pure, so the bound is
 /// unit-testable.
-fn remember_auth<T>(
+pub(crate) fn remember_auth<T>(
     cache: &mut HashMap<(B256, Address), AuthRead<T>>,
     key: (B256, Address),
     read: AuthRead<T>,
@@ -1033,21 +1043,17 @@ pub struct ResolvingPoolView<P: Provider + Clone> {
     contract: PaymentPool::PaymentPoolInstance<P>,
     /// The queue of the admit-read worker, which owns its own binding.
     admit_reads: mpsc::UnboundedSender<AdmitRead>,
-    /// The held `getPool` reads this view answers from and writes. Shared with
-    /// the redeemer.
+    /// The held pool and signer reads this view answers from and writes. Shared
+    /// with the redeemer. [`cached_auth`] decides whether a signer read still
+    /// answers an admission.
     projection: PoolProjection,
     /// Pool id → (why, when) for pools recently found not-servable or whose read
     /// faulted. The reason picks the entry's window ([`NegativeReason::ttl`]).
     /// The guard is held only to read/insert one entry, never across the
     /// `getPool` await.
     negative: Mutex<HashMap<B256, (NegativeReason, Instant)>>,
-    /// `(pool_id, signer)` → the last authorization read of that pair, for
-    /// the admit-path signer confirm. [`cached_auth`] decides whether a read
-    /// still answers. The guard is held only to read/insert one entry, never
-    /// across a chain read.
-    auth_cache: Mutex<HashMap<(B256, Address), AuthRead>>,
     /// `(pool_id, issuer)` → the last `issuerValidUntil` read of that pair,
-    /// for capability intake. Bounded like `auth_cache`, so a flood of
+    /// for capability intake. Bounded like the signer reads, so a flood of
     /// capabilities signed by random keys costs one batched read per batch
     /// and a bounded map.
     issuer_cache: Mutex<HashMap<(B256, Address), AuthRead<u64>>>,
@@ -1081,7 +1087,6 @@ impl<P: Provider + Clone + 'static> ResolvingPoolView<P> {
             admit_reads,
             projection,
             negative: Mutex::new(HashMap::new()),
-            auth_cache: Mutex::new(HashMap::new()),
             issuer_cache: Mutex::new(HashMap::new()),
             metrics,
         }
@@ -1127,45 +1132,16 @@ impl<P: Provider + Clone> ResolvingPoolView<P> {
         &self.projection
     }
 
-    /// What the signer-auth cache holds for `(pool_id, signer)` now.
+    /// What the held signer reads say of `(pool_id, signer)` now.
     fn lookup_auth(&self, pool_id: B256, signer: Address) -> CachedAuth {
-        let guard = self
-            .auth_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cached_auth(guard.get(&(pool_id, signer)))
-    }
-
-    /// The held read of `(pool_id, signer)`, whatever its age.
-    fn held_auth(&self, pool_id: B256, signer: Address) -> Option<SignerAuthorization> {
-        self.auth_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&(pool_id, signer))
-            .map(|read| read.auth)
-    }
-
-    /// Hold `auth` as a fresh read of `(pool_id, signer)`.
-    fn hold_auth(&self, pool_id: B256, signer: Address, auth: SignerAuthorization) {
-        let mut guard = self
-            .auth_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        remember_auth(
-            &mut guard,
-            (pool_id, signer),
-            AuthRead {
-                auth,
-                at: Instant::now(),
-            },
-        );
+        cached_auth(self.projection.signers().get(&(pool_id, signer)))
     }
 }
 
 impl<P: Provider + Clone + 'static> ResolvingPoolView<P> {
     /// Re-read every pool and signer with a live lane
-    /// (ADR 003 § Pool solvency and the refundable floor `M`): one `getPool` per live pool and one `getAuthorizations` batch
-    /// over every live `(pool, signer)`. A pool found `Closed` is dropped and
+    /// (ADR 003 § Pool solvency and the refundable floor `M`): one `getPoolsByIds` call for each batch of live pools and one
+    /// `getAuthorizations` call for each batch of live `(pool, signer)` pairs. A pool found `Closed` is dropped and
     /// queued for lane cleanup; an absent one is dropped. Then drop the old
     /// reads of every pool with no live lane. A failed read keeps the held one,
     /// which the mid-stream re-check keeps reading.
@@ -1183,7 +1159,11 @@ impl<P: Provider + Clone + 'static> ResolvingPoolView<P> {
             match timed(None, "refresh getAuthorizations", call.call()).await {
                 Ok(auths) => {
                     for ((pool, signer), auth) in chunk.iter().zip(&auths) {
-                        self.hold_auth(*pool, *signer, SignerAuthorization::from_onchain(auth));
+                        self.projection.hold_auth(
+                            *pool,
+                            *signer,
+                            SignerAuthorization::from_onchain(auth),
+                        );
                     }
                 }
                 Err(err) => {
@@ -1286,7 +1266,7 @@ impl<P: Provider + Clone + 'static> crate::pool_view::PoolView for ResolvingPool
         // its age, never a fresh `getAuthorization`. The settlement service
         // re-reads every live signer each refresh interval, so the drain at
         // other nodes reaches this number within one interval.
-        match self.held_auth(pool_id, signer) {
+        match self.projection.held_auth(pool_id, signer) {
             Some(SignerAuthorization::Registered { spent, .. }) => Some(spent),
             _ => Some(0),
         }
@@ -1313,7 +1293,7 @@ impl<P: Provider + Clone + 'static> crate::pool_view::PoolView for ResolvingPool
             .await
         {
             AdmitAnswer::Read(auth) => {
-                self.hold_auth(pool_id, signer, auth);
+                self.projection.hold_auth(pool_id, signer, auth);
                 Some(auth)
             }
             AdmitAnswer::Fault | AdmitAnswer::Busy => None,
@@ -2116,8 +2096,8 @@ struct PlannedLane {
     /// already reaches this, and recomputes `unredeemed` from the fresh read.
     owed: U256,
     /// The part of the claim the chain has not paid. Before the lanes are dealt
-    /// into chunks, [`cap_to_remaining`] lowers it to what the lane's pool can
-    /// still pay, so the redemption floors measure the payout.
+    /// into chunks, [`cap_to_payable`] lowers it to what the lane's signer and
+    /// pool can still pay, so the redemption floors measure the payout.
     unredeemed: U256,
     /// The lane accepted no voucher for [`idle_secs`] ([`is_idle`]), so it
     /// redeems on the idle floor ([`RedeemFloors::idle`]).
@@ -2859,6 +2839,7 @@ async fn submit_chunk<P: Provider + Clone>(
     metrics: &Arc<Metrics>,
     recorder: &SettlementRecorder,
     rejected: &RejectedClaims,
+    pool_view: &PoolProjection,
     depth: u32,
 ) -> bool {
     if lanes.is_empty() {
@@ -2916,6 +2897,7 @@ async fn submit_chunk<P: Provider + Clone>(
                 &settled,
                 rejected_lanes,
                 rejected,
+                pool_view,
                 metrics,
             )
             .await;
@@ -2948,6 +2930,7 @@ async fn submit_chunk<P: Provider + Clone>(
                 metrics,
                 recorder,
                 rejected,
+                pool_view,
                 depth + 1,
             )
             .await;
@@ -3009,15 +2992,16 @@ async fn submit_halves<P: Provider + Clone>(
     metrics: &Arc<Metrics>,
     recorder: &SettlementRecorder,
     rejected: &RejectedClaims,
+    pool_view: &PoolProjection,
     depth: u32,
 ) -> bool {
     let right = lanes.split_off(lanes.len() / 2);
     let left_faulted = Box::pin(submit_chunk(
-        contract, store, lanes, signer, metrics, recorder, rejected, depth,
+        contract, store, lanes, signer, metrics, recorder, rejected, pool_view, depth,
     ))
     .await;
     let right_faulted = Box::pin(submit_chunk(
-        contract, store, right, signer, metrics, recorder, rejected, depth,
+        contract, store, right, signer, metrics, recorder, rejected, pool_view, depth,
     ))
     .await;
     left_faulted || right_faulted
@@ -3076,7 +3060,9 @@ fn is_redemption_failure(outcome: &TxOutcome) -> bool {
 /// The same read covers every lane the chunk neither paid nor rejected
 /// (`settled` holds the ones it did). The pool pays such a lane nothing and
 /// says nothing, so its authorization tells why
-/// ([`hold_unpayable`]).
+/// ([`hold_unpayable`]). `pool_view` holds each answer, so the next admission of
+/// a signer this chunk registered finds its registration.
+#[allow(clippy::too_many_arguments)]
 async fn record_landed_chunk<P: Provider + Clone>(
     contract: &PaymentPool::PaymentPoolInstance<P>,
     store: &Arc<dyn PoolStateStore>,
@@ -3084,6 +3070,7 @@ async fn record_landed_chunk<P: Provider + Clone>(
     settled: &HashSet<LaneKey>,
     rejected_lanes: usize,
     rejected: &RejectedClaims,
+    pool_view: &PoolProjection,
     metrics: &Metrics,
 ) {
     metrics.pool_redemptions(
@@ -3102,6 +3089,11 @@ async fn record_landed_chunk<P: Provider + Clone>(
             Ok(auths) => {
                 record_registered_terms(store, &keys, &auths);
                 for (lane, auth) in chunk.iter().zip(&auths) {
+                    pool_view.hold_auth(
+                        lane.pool_id,
+                        lane.key.signer,
+                        SignerAuthorization::from_onchain(auth),
+                    );
                     if !settled.contains(&lane.key) {
                         hold_unpayable(lane, auth, rejected);
                     }
@@ -3400,7 +3392,9 @@ fn record_tx_failure(span: &tracing::Span, outcome: &'static str, tx: Option<TxH
 /// out of this cycle and counts on `redemption_skipped_pool_unresolved`. A lane
 /// whose pool resolved but cannot pay counts on `redemption_skipped_insolvent`.
 /// A `Closed` pool is queued for lane cleanup. Returns the kept lanes, what
-/// each of their pools has remaining, and whether a read faulted.
+/// each of their pools has remaining by its last held read, and whether a read
+/// faulted. A held read answers whatever its age, so after a fault the balance
+/// can be old.
 async fn resolve_unknown_pools<P: Provider + Clone>(
     contract: &PaymentPool::PaymentPoolInstance<P>,
     plans: Vec<PlannedLane>,
@@ -3440,17 +3434,44 @@ async fn resolve_unknown_pools<P: Provider + Clone>(
     (kept, remaining, read_failed)
 }
 
-/// Give what each pool has `remaining` to its lanes, from the largest claim
-/// down: a lane's `unredeemed` becomes what the pool can still pay it, and a
-/// lane the pool cannot reach drops until the pool holds more. A redemption
-/// pays at most the pool's remaining balance, whatever its lanes claim, so the
-/// floors have to measure the balance. Returns the kept lanes and the count
-/// dropped.
-fn cap_to_remaining(
+/// What the signer of `plan` can still be paid from its cap, once the
+/// capability in the plan lands. The held read decides ([`PoolProjection`]):
+/// `spent` only grows, so an older read can only state too much room, but a cap
+/// that another node raised since shows on the next refresh. A signer with no
+/// held read or no registration has no known limit.
+fn cap_room(plan: &PlannedLane, pool_view: &PoolProjection, now: u64) -> U256 {
+    let Some(mut auth) = pool_view.held_auth(plan.pool_id, plan.key.signer) else {
+        return U256::MAX;
+    };
+    if let Some(reg) = &plan.register {
+        auth = auth.raised_by(reg.spendingCap, reg.expiry);
+    }
+    match auth {
+        SignerAuthorization::Unregistered => U256::MAX,
+        SignerAuthorization::Registered { expiry, .. } if now >= expiry => U256::ZERO,
+        SignerAuthorization::Registered { cap, spent, .. } => U256::from(cap.saturating_sub(spent)),
+    }
+}
+
+/// Lower each lane's `unredeemed` to what a redemption can pay it now. The
+/// contract pays `min(desired, cap − spent, remaining)`, so a lane is worth at
+/// most its signer's [`cap_room`], and each pool's `remaining` goes to its lanes
+/// from the largest such value down. A lane left with nothing drops until its
+/// signer or its pool can pay it. Returns the kept lanes and the count dropped.
+///
+/// Call it after [`record_reconciled_paid`], which reads the paid watermark off
+/// the uncapped `unredeemed`: a capped value there would record unpaid money as
+/// paid.
+fn cap_to_payable(
     mut plans: Vec<PlannedLane>,
     mut remaining: HashMap<PoolId, U256>,
+    pool_view: &PoolProjection,
+    now: u64,
 ) -> (Vec<PlannedLane>, u64) {
     let planned = plans.len();
+    for plan in &mut plans {
+        plan.unredeemed = plan.unredeemed.min(cap_room(plan, pool_view, now));
+    }
     plans.sort_by_key(|plan| Reverse(plan.unredeemed));
     plans.retain_mut(|plan| {
         let Some(left) = remaining.get_mut(&plan.pool_id) else {
@@ -3477,8 +3498,8 @@ fn cap_to_remaining(
 /// floor, it returns before [`reconcile_onchain_watermarks`] when the whole
 /// set's cached `unredeemed` is below the chunk floor. The cached paid
 /// watermark can only lag the chain, so a fresh read can only lower
-/// `unredeemed`, and so can the pool's remaining balance
-/// ([`cap_to_remaining`]). No chunk after the reads can hold more than the
+/// `unredeemed`, and so can the signer's cap room and the pool's remaining
+/// balance ([`cap_to_payable`]). No chunk after the reads can hold more than the
 /// whole set.
 /// The gate is on the total, not per chunk, because a lane the read drops can
 /// shrink the chunk count and re-pack lanes from a failing chunk into one that
@@ -3535,7 +3556,7 @@ async fn redeem_planned_lanes<P: Provider + Clone>(
     let (plans, read_failed) = reconcile_onchain_watermarks(contract, plans, metrics).await;
     record_reconciled_paid(store.as_ref(), &owed, &plans, read_failed);
     let read_failed = read_failed || resolve_failed;
-    let (plans, unpayable) = cap_to_remaining(plans, remaining);
+    let (plans, unpayable) = cap_to_payable(plans, remaining, pool_view, unix_now());
     if unpayable > 0 {
         metrics.redemption_skipped_insolvent_by(unpayable);
     }
@@ -3551,7 +3572,7 @@ async fn redeem_planned_lanes<P: Provider + Clone>(
         let mut faulted = read_failed;
         for chunk in chunks {
             faulted |= submit_chunk(
-                contract, store, chunk, signer, metrics, recorder, rejected, 0,
+                contract, store, chunk, signer, metrics, recorder, rejected, pool_view, 0,
             )
             .await;
         }

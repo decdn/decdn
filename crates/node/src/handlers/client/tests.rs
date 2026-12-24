@@ -910,6 +910,7 @@ fn the_funding_refusals_are_unfunded() {
     for reason in [
         ServeRejectReason::InsufficientDeposit,
         ServeRejectReason::SignerCapExhausted,
+        ServeRejectReason::SignerUnregistered,
         ServeRejectReason::CapabilityExpired,
         ServeRejectReason::PoolClosing { proven: true },
     ] {
@@ -1342,7 +1343,7 @@ async fn a_held_lane_with_no_registration_needs_a_live_capability() {
     };
     let active = Some(u64::MAX);
     let revoked = Some(1_900_000_000);
-    let unpaid = Some("signer_cap_exhausted");
+    let unpaid = Some("signer_unregistered");
     for (name, valid_until, presents, signer_auth, refused) in [
         ("active issuer", active, true, Unregistered, None),
         ("revoked issuer", revoked, true, Unregistered, unpaid),
@@ -1399,6 +1400,93 @@ async fn a_held_lane_with_no_registration_needs_a_live_capability() {
             owner_signature: owner_sig.to_vec(),
         });
         let outcome = funding_gates_with_capability(&handler, pool_id, signer, capability).await;
+        assert_eq!(
+            outcome.err().map(super::outcome::refusal_reason),
+            refused,
+            "{name}"
+        );
+    }
+}
+
+/// A lane keeps its own capability when a request presents one with a lower cap
+/// or expiry, or one inside the expiry margin. The node then lands the lane's
+/// capability, so for an unregistered signer that one decides: the request is
+/// served while the lane's capability can still register.
+#[tokio::test]
+async fn a_capability_the_lane_does_not_take_rests_on_the_one_it_holds() {
+    use decdn_incentive::payment_pool::SignerAuthorization::Unregistered;
+
+    const CAP: u64 = 1_000_000;
+    const DAY: u64 = 86_400;
+    for (name, cap, lifetime, lane_issuer_active, refused) in [
+        ("a lower cap", CAP / 2, DAY, true, None),
+        ("an earlier expiry", CAP, DAY - 3_600, true, None),
+        (
+            "a lower cap and a later expiry",
+            CAP / 2,
+            DAY * 2,
+            true,
+            None,
+        ),
+        ("inside the expiry margin", CAP, 1, true, None),
+        (
+            "a lower cap, the lane's issuer inactive",
+            CAP / 2,
+            DAY,
+            false,
+            Some("signer_unregistered"),
+        ),
+    ] {
+        let metrics = Arc::new(Metrics::new());
+        let issuer = PrivateKeySigner::random();
+        let view = Arc::new(IssuerPoolView {
+            owner: Address::repeat_byte(0x0A),
+            issuer: issuer.address(),
+            valid_until: Some(u64::MAX),
+            signer: Unregistered,
+        });
+        let (handler, _dir) = handler_with_pool_view(&metrics, view).await;
+        let pool_id = B256::repeat_byte(0x7e);
+        let signer = Address::repeat_byte(0x17);
+        let now = handler.coarse_clock.unix_seconds();
+        let sign_terms = |spending_cap, expiry, by: &PrivateKeySigner| {
+            Capability {
+                signer,
+                spending_cap,
+                pool_id,
+                expiry,
+            }
+            .sign(by, &TEST_DEPLOYMENT.voucher_domain())
+            .expect("sign capability")
+            .signature
+            .as_bytes()
+        };
+        let lane_issuer = if lane_issuer_active {
+            issuer.clone()
+        } else {
+            PrivateKeySigner::random()
+        };
+        let mut lane = LaneState::hydrate(
+            pool_id,
+            signer,
+            handler.eth_signer.address(),
+            U256::from(CAP),
+            now + DAY,
+            U256::from(1u64),
+            U256::ZERO,
+            Some([9u8; 65]),
+            decdn_incentive::LaneChain::NONE,
+        );
+        lane.owner_sig = Some(sign_terms(CAP, now + DAY, &lane_issuer));
+        handler
+            .register_lane(TEST_DEPLOYMENT, lane)
+            .expect("register lane");
+        let offered = decdn_protocol::client::WireCapability {
+            spending_cap: cap,
+            expiry: now + lifetime,
+            owner_signature: sign_terms(cap, now + lifetime, &issuer).to_vec(),
+        };
+        let outcome = funding_gates_with_capability(&handler, pool_id, signer, Some(offered)).await;
         assert_eq!(
             outcome.err().map(super::outcome::refusal_reason),
             refused,

@@ -94,6 +94,7 @@ pub const INBOUND_FAILURE_REASONS: &[&str] = &[
     "decdn_serve_stream_rejected_range_not_satisfiable_total",
     "decdn_serve_stream_rejected_region_denied_total",
     "decdn_serve_stream_rejected_signer_cap_exhausted_total",
+    "decdn_serve_stream_rejected_signer_unregistered_total",
     "decdn_serve_stream_rejected_stream_cap_full_total",
     "decdn_serve_stream_rejected_timestamp_skew_total",
     "decdn_serve_stream_rejected_unaccepted_pool_total",
@@ -145,8 +146,9 @@ struct StreamLabels {
 /// Why capability intake dropped an owner-signed capability or failed to
 /// register its lane, as the `reason` label on
 /// `decdn_capability_intake_dropped_total`. A dropped capability registers no
-/// lane, so the client hears the same unknown-lane refusal as an
-/// ordinary miss; each drop site also logs its cause, and this label is the
+/// lane, so a client with no lane hears the same unknown-lane refusal as an
+/// ordinary miss, and one that holds a lane is refused only while its signer is
+/// unregistered; each drop site also logs its cause, and this label is the
 /// operator's only aggregate view of it. The derive renders variants in
 /// `snake_case`.
 #[derive(
@@ -434,9 +436,14 @@ pub struct DecdnMetrics {
     ///
     /// The key pays the gas of every redemption, so at zero the node still
     /// serves and collects nothing. Read at start and every five minutes. A
-    /// failed read keeps the last balance, and the gauge reads zero until a
-    /// first read succeeds.
+    /// failed read keeps the last balance of its chain and counts on
+    /// `decdn_operator_gas_read_failures_total`. The gauge reads zero until every
+    /// chain has answered once.
     pub operator_gas_gwei: Gauge,
+    /// `decdn_operator_gas_read_failures_total`: failed reads of the operator
+    /// key's gas balance, one per payment chain and five-minute round. While it
+    /// rises, `decdn_operator_gas_gwei` can be old. A `warn!` names the chain.
+    pub operator_gas_read_failures: Counter,
     /// `decdn_buyer_lane_seed_failures_total`: this node could not establish a
     /// lane's already-paid watermark, so it refused the pull rather than
     /// resuming the lane from zero.
@@ -860,9 +867,11 @@ pub struct DecdnMetrics {
     pub redemption_failures: Counter,
     /// Lanes the redeemer held or dropped for the pool's chain-observed
     /// solvency (`pool_is_redeemable`, ADR 003): a drained `Open` pool is held
-    /// for a top-up, a lane that the pool's balance does not reach after its
-    /// larger claims (`cap_to_remaining`) waits for one, and a drained `Closing` pool, or one whose close deadline
-    /// falls within the redeemer's landing slack, is dropped.
+    /// for a top-up, and a drained `Closing` pool, or one whose close deadline
+    /// falls within the redeemer's landing slack, is dropped. A lane that a
+    /// redemption would pay nothing (`cap_to_payable`) is left out of the pass
+    /// and stays in `unredeemed_usdc`: its signer has no cap room left, or the
+    /// pool's larger claims take the whole balance.
     /// Counted once per skipped lane per planning pass. A sustained non-zero
     /// rate means real unredeemed value is stuck behind pools this node can no
     /// longer collect from — worth checking against `pool_deposit_usdc` for
@@ -1785,7 +1794,8 @@ pub struct DecdnMetrics {
     /// the pool on-chain — the pool has no on-chain record, is closed/reclaimed, or
     /// the admit-path pool read faulted — or could not confirm the voucher signer:
     /// the admit-path signer read faulted and the node holds no cached
-    /// registered read of the signer. Either read also refuses when no round
+    /// registered read of the signer, or the signer is unregistered and the read
+    /// of its capability's issuer faulted, also on a lane this node holds. Each read also refuses when no round
     /// takes it in time, which `serve_admit_read_slot_timeouts` counts
     /// apart. Wire class `NotFound`, like a cache miss,
     /// so this counter is the only place the reason lives;
@@ -1810,7 +1820,8 @@ pub struct DecdnMetrics {
     /// `getAuthorization` fault never counts here (see `pool_unconfirmed`), and
     /// an expired registration counts on `capability_expired`. Wire class
     /// `Unfunded`: the requester holds a verified binding for a registered
-    /// signer, so it is proven (ADR 005 §Open-time refusal classes). The
+    /// signer, so it is proven (ADR 005 §Open-time refusal classes). An
+    /// unregistered signer counts on `signer_unregistered`. The
     /// `serve_stream` span `reason` is `signer_cap_exhausted`. A rising
     /// value flags capabilities presented whose signer has drained its shared
     /// `cap` at other nodes; the owner raises the signer's cap or delegates a
@@ -1819,6 +1830,16 @@ pub struct DecdnMetrics {
     /// A deferred admission (ADR 005 § Admission) sends the refusal as a
     /// `StreamError` after the signed answer, not as a signed `ok: false`.
     pub serve_stream_rejected_signer_cap_exhausted: Counter,
+    /// `decdn_serve_stream_rejected_signer_unregistered_total`: delivery
+    /// refused at admission on a lane this node holds, because the pool holds no
+    /// registration for the voucher signer and no capability can register it:
+    /// the request presents none this node can register, or the lane keeps one
+    /// whose issuer is no longer active (ADR 003 § Pool solvency and the
+    /// refundable floor `M`). Wire class `Unfunded`. The `serve_stream` span
+    /// `reason` is `signer_unregistered`. A rise after an issuer revocation is
+    /// expected; the client needs a capability from the pool owner or an active
+    /// issuer.
+    pub serve_stream_rejected_signer_unregistered: Counter,
     /// Delivery refused at admission because the request's voucher signer holds
     /// an on-chain registration at or past its expiry, or its lane's capability
     /// is inside the node's expiry margin (ADR 003 §Revocation). Wire class
@@ -2606,8 +2627,13 @@ impl Metrics {
     }
 
     /// Publish the operator key's lowest gas balance over the payment chains.
-    pub(crate) fn set_operator_gas_gwei(&self, balance: U256) {
-        self.decdn.operator_gas_gwei.set(sat_u256(balance));
+    pub(crate) fn set_operator_gas_gwei(&self, gwei: U256) {
+        self.decdn.operator_gas_gwei.set(sat_u256(gwei));
+    }
+
+    /// Count a failed read of the operator key's gas balance on one chain.
+    pub(crate) fn operator_gas_read_failure(&self) {
+        self.decdn.operator_gas_read_failures.inc();
     }
 
     /// Count a refused pull whose lane watermark could not be established.
@@ -2973,7 +2999,7 @@ recorders! {
     redemption_skipped_expired => redemption_skipped_expired.inc();
 
     /// `n` lanes were held or dropped by `pool_is_redeemable` or
-    /// `cap_to_remaining` in one planning pass (ADR 003); the batched form of `redemption_skipped_insolvent`.
+    /// `cap_to_payable` in one planning pass (ADR 003); the batched form of `redemption_skipped_insolvent`.
     redemption_skipped_insolvent_by(n: u64) => redemption_skipped_insolvent.inc_by(n);
 
     /// A landed `redeemMany`'s `ClaimsRejected` named `n` claims.
@@ -3179,6 +3205,10 @@ recorders! {
     /// signer has drained its shared on-chain `cap` (`cap − spent` below the serve
     /// floor) — a capability this node could never cash.
     serve_stream_rejected_signer_cap_exhausted => serve_stream_rejected_signer_cap_exhausted.inc();
+
+    /// Record a `serve_stream` admission refused because the pool holds no
+    /// registration for the voucher signer and no capability can register it.
+    serve_stream_rejected_signer_unregistered => serve_stream_rejected_signer_unregistered.inc();
 
     /// Record a `serve_stream` admission refused because the request's voucher
     /// signer's registration has expired, or its lane's capability is inside the

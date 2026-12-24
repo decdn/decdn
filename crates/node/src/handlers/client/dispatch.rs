@@ -1181,7 +1181,9 @@ pub(super) fn range_out_of_bounds(byte_offset: u64, byte_len: u64, total_bytes: 
 /// [`ServeRejectReason::PoolUnconfirmed`]. A registration at or past its expiry
 /// at `now` refuses as [`ServeRejectReason::CapabilityExpired`]. A live
 /// registration whose headroom cannot pay `floor_micro` refuses as
-/// [`ServeRejectReason::SignerCapExhausted`]. `None` from this function admits.
+/// [`ServeRejectReason::SignerCapExhausted`]. `None` from this function passes
+/// the gate; `funding_gates` still refuses an unregistered signer that no
+/// capability can register.
 pub(super) fn signer_refusal(
     auth: Option<SignerAuthorization>,
     floor_micro: U256,

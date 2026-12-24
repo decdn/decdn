@@ -943,9 +943,10 @@ impl std::fmt::Display for FoldAxis {
 /// Failure modes for [`LaneState::advance_presigned`] and
 /// [`LaneState::advance_preimage_verified`].
 ///
-/// [`PoolError::CapExceeded`], [`PoolError::BadPreimage`] and
-/// [`PoolError::ClaimOverflow`] map to a claim the on-chain `PaymentPool` does
-/// not pay; off-chain we surface them before they cost gas. The ordering and fold guards ([`PoolError::AmountRegression`],
+/// The on-chain `PaymentPool` pays a [`PoolError::CapExceeded`] claim only up to
+/// the cap, and rejects a [`PoolError::BadPreimage`] or
+/// [`PoolError::ClaimOverflow`] claim; off-chain we surface all three before they
+/// cost gas. The ordering and fold guards ([`PoolError::AmountRegression`],
 /// [`PoolError::BytesRegression`], [`PoolError::UnderFold`]) have no revert —
 /// redemption is cumulative — and keep the node's own ledger consistent.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

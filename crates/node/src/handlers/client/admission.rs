@@ -278,7 +278,9 @@ impl ClientHandler {
             }
             _ => Err(CapabilityDrop::Unusable),
         };
-        let issuer_unconfirmed = intake == Err(CapabilityDrop::IssuerUnconfirmed);
+        // Why no capability can register the signer. A verified grant clears it,
+        // also one the lane does not take below.
+        let mut unbacked = intake.as_ref().err().copied();
         let mut grant = intake.ok();
         let held_lane =
             lane_key.and_then(|key| self.lanes.get(&key).map(|e| Arc::clone(e.value())));
@@ -288,7 +290,8 @@ impl ClientHandler {
         // below only if the lane will hold it. A grant inside the expiry margin
         // cannot pay for a voucher, so no lane takes it, and a lane this node
         // already holds takes only a grant that lowers neither of its terms.
-        // The request still runs on that lane, under the lane's own terms.
+        // The request still runs on that lane, under the lane's own terms, and
+        // an unregistered signer then rests on the lane's own capability.
         let expiring_grant = grant
             .as_ref()
             .is_some_and(|grant| self.inside_expiry_margin(grant.expiry));
@@ -335,6 +338,18 @@ impl ClientHandler {
             }
             unregistered = matches!(auth, Some(SignerAuthorization::Unregistered));
         }
+        // The lane keeps its own capability, so this node lands that one, and
+        // its issuer can be revoked since the lane took it.
+        if unregistered
+            && unbacked.is_none()
+            && grant.is_none()
+            && let (Some(lane), Some(signer), Some(status)) =
+                (&held_lane, verified_client, pool_status)
+        {
+            unbacked = self
+                .held_capability_drop(deployment, pool_id, signer, status.owner, lane, priority)
+                .await;
+        }
 
         // A `Closing` pool takes no top-up, and its redemption ends at the
         // dispute deadline, so this node does not serve on it. A requester that
@@ -350,7 +365,6 @@ impl ClientHandler {
         // still register, so the request must present one, also on a lane this
         // node holds: the issuer of the lane's own capability can be revoked
         // since the lane took it.
-        let unbacked = unregistered && grant.is_none();
         if let Some(grant) = grant {
             self.register_grant(deployment, grant).await;
         }
@@ -374,10 +388,14 @@ impl ClientHandler {
                 if self.inside_expiry_margin(expiry) {
                     return Err(ServeRejectReason::CapabilityExpired);
                 }
-                match (unbacked, issuer_unconfirmed) {
-                    (true, true) => return Err(ServeRejectReason::PoolUnconfirmed),
-                    (true, false) => return Err(ServeRejectReason::SignerCapExhausted),
-                    (false, _) => {}
+                match unbacked.filter(|_| unregistered) {
+                    Some(CapabilityDrop::IssuerUnconfirmed) => {
+                        return Err(ServeRejectReason::PoolUnconfirmed);
+                    }
+                    Some(CapabilityDrop::Unusable) => {
+                        return Err(ServeRejectReason::SignerUnregistered);
+                    }
+                    None => {}
                 }
             }
             None if expiring_grant => return Err(ServeRejectReason::CapabilityExpired),

@@ -1088,7 +1088,10 @@ window ends: after either, the voucher pays nothing.
    cannot pay. Also check that
    `decdn_redemption_skipped_insolvent_total` stays flat across a sweep:
    lanes on a drained-but-`Open` pool are held, never enter the gauge, and
-   are only redeemable after the payer tops the pool up. While
+   are only redeemable after the payer tops the pool up. The counter also
+   rises for a lane that a redemption would pay nothing, because its signer
+   has no cap room left or the pool's larger claims take the whole balance.
+   Such a lane stays in the gauge. While
    the pool is not in the list the node does not redeem them, so decide about
    them before proceeding. Then stop the node gracefully and confirm the log
    has no `shutdown redeem deadline elapsed` warning; if it has one, start the

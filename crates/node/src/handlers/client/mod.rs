@@ -504,8 +504,8 @@ impl ClientHandler {
 /// Why capability intake returned no lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CapabilityDrop {
-    /// The capability cannot register: malformed, expired, or signed by neither
-    /// the pool owner nor an active issuer.
+    /// No capability can register: none presented, malformed, an expiry of 0,
+    /// or signed by neither the pool owner nor an active issuer.
     Unusable,
     /// The issuer read faulted or found no read round in time, so nothing says
     /// whether the capability can register.
@@ -563,16 +563,22 @@ enum ServeRejectReason {
         proven: bool,
     },
     /// The request's voucher signer cannot pay: its live on-chain registration
-    /// has `cap − spent` below a serve floor, or it has no registration and the
-    /// request presents no capability this node can register. A signer's `cap` is
-    /// shared across every provider (ADR 003 §Pool solvency), so a "spent"
-    /// capability — one whose signer has already drawn its full `cap` at other
-    /// nodes — is uncashable here: the node would serve for vouchers it could
-    /// never redeem. The owner raises the signer's cap or delegates a fresh
-    /// capability. Ships [`StreamError::Unfunded`] (see [`Self::wire_error`]): the
-    /// gate runs only for a requester that holds a lane here or presents a
-    /// verified capability, so the requester is proven.
+    /// has `cap − spent` below a serve floor. A signer's `cap` is shared across
+    /// every provider (ADR 003 §Pool solvency), so a "spent" capability — one
+    /// whose signer has already drawn its full `cap` at other nodes — is
+    /// uncashable here: the node would serve for vouchers it could never redeem.
+    /// The owner raises the signer's cap or delegates a fresh capability. Ships
+    /// [`StreamError::Unfunded`] (see [`Self::wire_error`]): the gate runs only
+    /// for a requester that holds a lane here or presents a verified capability,
+    /// so the requester is proven.
     SignerCapExhausted,
+    /// The pool holds no registration for the request's voucher signer, and no
+    /// capability can register it: the request presents none this node can
+    /// register, or the lane keeps one whose issuer is no longer active. The
+    /// client needs a capability from the pool owner or an active issuer. Ships
+    /// [`StreamError::Unfunded`]: only a request on a lane this node holds gets
+    /// it, so the requester is proven.
+    SignerUnregistered,
     /// The request's voucher signer holds an on-chain registration at or past
     /// its expiry, or its lane's capability is inside this node's expiry margin
     /// (ADR 003 §Revocation). No voucher it signs can redeem in time, so the
@@ -658,13 +664,15 @@ impl ServeRejectReason {
     const fn wire_error(self) -> StreamError {
         match self {
             // "No at the current funding". Spoken only to a proven requester: the
-            // floor and signer gates run past the lane-ownership proof or key on a
-            // verified binding for a registered signer, and a closing pool names
-            // its audience in `proven`. That requester already reads the pool's
-            // `remaining` and its signer's `{cap, expiry, spent}`, so the class
-            // leaks it nothing (ADR 003 §Pool solvency).
+            // floor gate runs past the lane-ownership proof, the signer gates run
+            // for a requester that holds a lane or presents a verified capability,
+            // and a closing pool names its audience in `proven`. That requester
+            // already reads the pool's `remaining` and its signer's
+            // `{cap, expiry, spent}`, so the class leaks it nothing (ADR 003
+            // §Pool solvency).
             Self::InsufficientDeposit
             | Self::SignerCapExhausted
+            | Self::SignerUnregistered
             | Self::CapabilityExpired
             | Self::PoolClosing { proven: true } => StreamError::Unfunded,
             // "Not now": try other nodes, and this one may answer differently
@@ -1654,8 +1662,9 @@ impl ClientHandler {
     /// ([`Self::is_issuer`]). A signature of any other length drops.
     ///
     /// Each drop logs and counts on one `reason` of
-    /// `decdn_capability_intake_dropped_total`: to the client, a drop is an
-    /// unknown-lane refusal, the same as an ordinary miss. A peer can present a
+    /// `decdn_capability_intake_dropped_total`: to a client with no lane, a drop
+    /// is an unknown-lane refusal, the same as an ordinary miss. On a held lane
+    /// it refuses only an unregistered signer. A peer can present a
     /// wrong-owner grant at any rate, so that `warn!` line is throttled.
     // Linear decode → recover → compare sequence.
     #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
@@ -1799,6 +1808,31 @@ impl ClientHandler {
         );
         lane.owner_sig = Some(signature.as_bytes());
         Ok(lane)
+    }
+
+    /// Why the capability `lane` holds can no longer register its signer, or
+    /// `None` while it can. Checked like a presented one
+    /// ([`Self::verify_capability`]).
+    async fn held_capability_drop(
+        &self,
+        deployment: Deployment,
+        pool_id: B256,
+        signer: Address,
+        pool_owner: Address,
+        lane: &Arc<Mutex<LaneDeliveryState>>,
+        priority: crate::pool_view::ReadPriority,
+    ) -> Option<CapabilityDrop> {
+        let held = {
+            let lane = lane.lock().await;
+            decdn_protocol::client::WireCapability {
+                spending_cap: lane.state.cap.saturating_to(),
+                expiry: lane.state.expiry,
+                owner_signature: lane.state.owner_sig.map_or_else(Vec::new, Vec::from),
+            }
+        };
+        self.verify_capability(deployment, pool_id, signer, pool_owner, &held, priority)
+            .await
+            .err()
     }
 
     /// Whether `key` is an active issuer of `pool_id`: `Some(true)` when the

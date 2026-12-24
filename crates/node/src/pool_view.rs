@@ -38,13 +38,15 @@
 //! `getPool`-on-miss view.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use alloy::primitives::{Address, B256, U256};
 use arc_swap::ArcSwap;
 use decdn_incentive::payment_pool::SignerAuthorization;
 use tokio::time::Instant;
+
+use crate::payment_settlement::{AuthRead, remember_auth};
 
 /// Wall-clock cadence for the serve loops' mid-stream pool-solvency re-check
 /// (ADR 003 § Pool solvency and the refundable floor `M`).
@@ -61,7 +63,8 @@ pub const POOL_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// reads again: the admit path re-reads an older one, and the settlement
 /// service re-reads every pool and signer with a live lane at this cadence.
 /// Thirty seconds bounds how long another node's drain or an owner's close
-/// stays unseen here, at two `eth_call`s per live pool per interval.
+/// stays unseen here, at one `eth_call` per batch of live pools and one per batch
+/// of live signers each interval.
 pub const POOL_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// A pool's on-chain lifecycle, from `getPool.status`. `Open` pools accept
@@ -223,7 +226,8 @@ struct PoolEntry {
     read_at: Instant,
 }
 
-/// The node's held `getPool` reads, one per pool this node admits or redeems.
+/// The node's held `getPool` reads, one per pool this node admits or redeems,
+/// and its held signer reads.
 ///
 /// The map holds only this node's own pools: an admission or a settlement
 /// read adds one, and [`Self::prune_idle`] drops a read with no live lane once
@@ -242,12 +246,17 @@ pub struct PoolProjection {
     /// Pools a read found `Closed`, waiting for the settlement service to
     /// forget their lanes.
     closed: Arc<Mutex<HashSet<B256>>>,
+    /// `(pool_id, signer)` → the last authorization read of that pair, for the
+    /// signer confirm at admission and the redeemer's payout estimate. The guard
+    /// is held only to read or insert, never across a chain read.
+    signers: Arc<Mutex<HashMap<(B256, Address), AuthRead>>>,
 }
 
 impl std::fmt::Debug for PoolProjection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PoolProjection")
             .field("pools", &self.pools.load().len())
+            .field("signers", &self.signers().len())
             .field(
                 "closed",
                 &self
@@ -308,6 +317,27 @@ impl PoolProjection {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(pool_id);
+    }
+
+    /// The held signer reads.
+    pub(crate) fn signers(&self) -> MutexGuard<'_, HashMap<(B256, Address), AuthRead>> {
+        self.signers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The held read of `(pool_id, signer)`, whatever its age.
+    pub(crate) fn held_auth(&self, pool_id: B256, signer: Address) -> Option<SignerAuthorization> {
+        self.signers().get(&(pool_id, signer)).map(|read| read.auth)
+    }
+
+    /// Hold `auth` as a fresh read of `(pool_id, signer)`.
+    pub(crate) fn hold_auth(&self, pool_id: B256, signer: Address, auth: SignerAuthorization) {
+        remember_auth(
+            &mut self.signers(),
+            (pool_id, signer),
+            AuthRead::landed(auth),
+        );
     }
 
     /// Take the pools reads found `Closed` since the last call.
