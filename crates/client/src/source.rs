@@ -183,14 +183,59 @@ pub struct PoolReplaced {
     pub opened: PoolId,
 }
 
+/// A funding recovery step that sent no transaction ([`Recovery::Settled`]).
+/// Its `Display` is the clause that a fetch's end appends to say why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settled {
+    /// The current pool's deposit, in micro-USDC.
+    pub deposit: U256,
+    /// What the pool still holds of it, in micro-USDC.
+    pub remaining: U256,
+    /// The deposit a step tops the pool up toward, in micro-USDC.
+    pub working_deposit: U256,
+    /// Why the pool could not be read from the chain, or `None` when it was
+    /// read. The step then goes by the fetch's own count of `remaining`, which
+    /// cannot see what other signers of the pool spent.
+    pub unread: Option<String>,
+}
+
+impl std::fmt::Display for Settled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            remaining,
+            working_deposit,
+            unread,
+            ..
+        } = self;
+        write!(
+            f,
+            "the step sent no top-up, because the pool holds {remaining} micro-USDC against a \
+             working deposit of {working_deposit}, and it is topped up only once a fifth of that \
+             is missing"
+        )?;
+        if let Some(error) = unread {
+            write!(
+                f,
+                " (this is the fetch's own count: the pool could not be read from the chain: \
+                 {error})"
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// What one funding recovery step did ([`Funder::recover`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Recovery {
-    /// The current pool's deposit is this total, in micro-USDC: the step
-    /// topped it up, or it already held its sized deposit and still accepts
-    /// funds, so the step settles at it while the nodes' views catch up.
+    /// The current pool's deposit is this total, in micro-USDC: the step, or a
+    /// sibling's, topped it up, or the step settles at it as
+    /// [`Self::Settled`] does.
     ToppedUp(U256),
+    /// The current pool still accepts funds and needs no top-up, so the step
+    /// sent no transaction. The caller asks the nodes again at its deposit
+    /// while their views catch up.
+    Settled(Settled),
     /// The current pool no longer accepts funds, and a new pool replaces it.
     Replaced(PoolReplaced),
     /// The buyer has no way to add funds: it is a delegated signer with no
@@ -219,7 +264,7 @@ pub trait Funder: Send + Sync {
     /// opens a new pool at its normal deposit and makes it current instead
     /// ([`Recovery::Replaced`]). A pool that already holds its sized deposit and
     /// still accepts funds needs no top-up: the step settles at its deposit
-    /// ([`Recovery::ToppedUp`]), so the caller asks the nodes again. A client's
+    /// ([`Recovery::Settled`]), so the caller asks the nodes again. A client's
     /// funder settles the same way when the pool lacks less than a fifth of its
     /// sized deposit. A buyer with no way to add funds returns
     /// [`Recovery::Unavailable`].
@@ -1682,7 +1727,7 @@ mod doubles {
                 }
                 let outcome = match self.script.lock() {
                     Ok(mut script) if script.len() > 1 => script.pop(),
-                    Ok(script) => script.last().copied(),
+                    Ok(script) => script.last().cloned(),
                     Err(_) => None,
                 };
                 Ok(outcome.unwrap_or(Recovery::Unavailable))

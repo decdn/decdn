@@ -322,6 +322,75 @@ async fn an_unfunded_sole_source_answers_after_a_recovery_step() -> anyhow::Resu
     Ok(())
 }
 
+/// A step that sends no top-up leaves the deposit where it is. The open then
+/// asks the source again through the settle window, and takes no second step.
+#[tokio::test(start_paused = true)]
+async fn an_unfunded_source_is_asked_again_after_a_step_that_sent_nothing() -> anyhow::Result<()> {
+    let (outcome, funder, calls) = open_after_settling(Some(3)).await?;
+    assert_eq!(outcome?, A);
+    assert_eq!(calls, 4, "three refusals and the answer");
+    assert_eq!(funder.calls().len(), 1, "one step");
+    Ok(())
+}
+
+/// A source that refuses through the whole settle window ends the open, and
+/// the end says that the step sent nothing.
+#[tokio::test(start_paused = true)]
+async fn a_settled_source_that_keeps_refusing_ends_funding_needed() -> anyhow::Result<()> {
+    let start = tokio::time::Instant::now();
+    let (outcome, funder, calls) = open_after_settling(None).await?;
+    let err = outcome
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("the open must end"))?;
+    assert!(
+        err.downcast_ref::<crate::NoAffordableSource>().is_some(),
+        "{err:#}"
+    );
+    assert!(format!("{err:#}").contains("sent no top-up"), "{err:#}");
+    assert!(start.elapsed() >= crate::recovery::RECOVERY_SETTLE);
+    assert!(calls > 2, "asked again through the window: {calls}");
+    assert_eq!(funder.calls().len(), 1, "one step");
+    Ok(())
+}
+
+/// Open a sole source that refuses `Unfunded` `refusals` times (always, when
+/// `None`), with a funder whose step settles at the deposit the lane already
+/// has. Also returns the funder and how often the source was asked.
+async fn open_after_settling(
+    refusals: Option<u32>,
+) -> anyhow::Result<(anyhow::Result<Address>, FakeFunder, u32)> {
+    let sources = StaticSources::new(vec![lane(0xA1)])?;
+    let mut set = SourceSet::new(&sources, [0; 32], Arc::default(), sources.holders());
+    let deposit = U256::from(1_000u32);
+    let funder = FakeFunder::new(Recovery::Settled(crate::Settled {
+        deposit,
+        remaining: deposit,
+        working_deposit: deposit,
+        unread: None,
+    }));
+    let calls = AtomicU32::new(0);
+    let opened = first_open(
+        &mut set,
+        &policy(None),
+        &funder,
+        &RecoveryGate::new(),
+        None,
+        None,
+        |_lane| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if refusals.is_none_or(|refusals| call < refusals) {
+                    return Err(unfunded());
+                }
+                Ok(())
+            }
+        },
+    )
+    .await;
+    let calls = calls.load(Ordering::SeqCst);
+    Ok((opened.map(|(provider, ())| provider), funder, calls))
+}
+
 /// A funder with no way to add funds (a delegated signer with no funder)
 /// ends the open "funding needed" once the sole source refuses `Unfunded`.
 #[tokio::test(start_paused = true)]
@@ -986,7 +1055,7 @@ impl crate::Funder for SlowFunder {
         Box::pin(async move {
             tokio::time::sleep(self.delay).await;
             self.done.store(true, Ordering::SeqCst);
-            Ok(self.outcome)
+            Ok(self.outcome.clone())
         })
     }
 

@@ -322,7 +322,7 @@ pub use opened::{OpenedStream, OperatorMismatch, UnverifiedAnswer, discovery_ope
 pub use rate_ceiling::RateCeiling;
 pub use recovery::RecoveryGate;
 pub use sink::{BlobCache, NoCache, SinkFuture};
-pub use source::{Funder, PeerSource, PoolReplaced, Recovery, SourceFuture};
+pub use source::{Funder, PeerSource, PoolReplaced, Recovery, Settled, SourceFuture};
 pub use source_set::{Holder, NoAffordableSource, NoNodeWillServe, NoSourceHasBlob, StaticSources};
 pub use stop::{ClockHold, GaveUp, ProgressClock, StopPolicy};
 pub use streamer::{

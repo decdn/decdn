@@ -631,6 +631,7 @@ pub mod decdn_client::source
 pub use decdn_client::source::SourceFuture
 #[non_exhaustive] pub enum decdn_client::source::Recovery
 pub decdn_client::source::Recovery::Replaced(decdn_client::source::PoolReplaced)
+pub decdn_client::source::Recovery::Settled(decdn_client::source::Settled)
 pub decdn_client::source::Recovery::ToppedUp(alloy_primitives::aliases::U256)
 pub decdn_client::source::Recovery::Unavailable
 pub struct decdn_client::source::PeerSource<'a>
@@ -641,6 +642,13 @@ pub fn decdn_client::source::PeerSource<'_>::fmt(&self, &mut core::fmt::Formatte
 pub struct decdn_client::source::PoolReplaced
 pub decdn_client::source::PoolReplaced::closed: decdn_incentive::lane::PoolId
 pub decdn_client::source::PoolReplaced::opened: decdn_incentive::lane::PoolId
+pub struct decdn_client::source::Settled
+pub decdn_client::source::Settled::deposit: alloy_primitives::aliases::U256
+pub decdn_client::source::Settled::remaining: alloy_primitives::aliases::U256
+pub decdn_client::source::Settled::unread: core::option::Option<alloc::string::String>
+pub decdn_client::source::Settled::working_deposit: alloy_primitives::aliases::U256
+impl core::fmt::Display for decdn_client::source::Settled
+pub fn decdn_client::source::Settled::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub trait decdn_client::source::Funder: core::marker::Send + core::marker::Sync
 pub fn decdn_client::source::Funder::pool_spent(&self) -> core::option::Option<alloy_primitives::aliases::U256>
 pub fn decdn_client::source::Funder::recover(&self, alloy_primitives::aliases::U256) -> decdn_bao_range::ingest::SourceFuture<'_, decdn_client::source::Recovery>
@@ -812,6 +820,7 @@ pub decdn_client::FundingNeeded::PublisherPool
 pub decdn_client::FundingNeeded::PublisherPool::pool: alloy_primitives::aliases::B256
 #[non_exhaustive] pub enum decdn_client::Recovery
 pub decdn_client::Recovery::Replaced(decdn_client::source::PoolReplaced)
+pub decdn_client::Recovery::Settled(decdn_client::source::Settled)
 pub decdn_client::Recovery::ToppedUp(alloy_primitives::aliases::U256)
 pub decdn_client::Recovery::Unavailable
 #[non_exhaustive] pub enum decdn_client::VerifiedReader<S>
@@ -1027,6 +1036,13 @@ pub fn decdn_client::recovery::RecoveryGate::default() -> Self
 pub struct decdn_client::ScratchStores<'a>
 impl<'a> decdn_client::streamer::ScratchStores<'a>
 pub const fn decdn_client::streamer::ScratchStores<'a>::new(&'a std::path::Path) -> Self
+pub struct decdn_client::Settled
+pub decdn_client::Settled::deposit: alloy_primitives::aliases::U256
+pub decdn_client::Settled::remaining: alloy_primitives::aliases::U256
+pub decdn_client::Settled::unread: core::option::Option<alloc::string::String>
+pub decdn_client::Settled::working_deposit: alloy_primitives::aliases::U256
+impl core::fmt::Display for decdn_client::source::Settled
+pub fn decdn_client::source::Settled::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::StaticSources<S>
 impl<S> decdn_client::source_set::StaticSources<S>
 pub fn decdn_client::source_set::StaticSources<S>::holders(&self) -> alloc::vec::Vec<decdn_client::source_set::Holder>

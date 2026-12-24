@@ -285,10 +285,15 @@ pub struct BlockchainConfig {
     /// the funding recovery step, which every fetch path (`decdn get` and the
     /// daemon's node-to-node cache-miss pull) runs once no node serves at the
     /// current deposit (#1530). Larger values amortize gas across more delivery
-    /// at the cost of more capital locked. Size it to at least 1.25 times
-    /// what a seller needs to serve, which is its refundable floor `M` plus the
-    /// price of one chunk (ADR 003 § Deposit Economics). Absent => default (10 USDC = `10_000_000`). Must be nonzero
-    /// (the pool's `openPool` reverts on a zero deposit).
+    /// at the cost of more capital locked. Absent => default (10 USDC =
+    /// `10_000_000`). Must be nonzero (the pool's `openPool` reverts on a zero
+    /// deposit).
+    ///
+    /// Size a client's to at least 1.25 times what a node needs to serve, which
+    /// is the sum of its refundable floor `M` and the price of one chunk: a
+    /// client's recovery step tops up only a shortfall of at least a fifth of
+    /// this deposit (ADR 003 § Deposit Economics). The daemon's step tops up
+    /// any shortfall.
     pub buyer_working_deposit_micro_usdc: Option<u64>,
     /// Whether to issue an unlimited (max) USDC approval for the
     /// `PaymentPool` contract so the buyer path can join a pool (#744).

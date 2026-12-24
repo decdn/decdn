@@ -1604,11 +1604,20 @@ async fn a_full_open_pool_settles_without_a_top_up() {
     asserter.push_success(&full_pool_on_chain(0));
     asserter.push_success(&alloy::primitives::U64::from(50_000u64));
     let stepped = step_on_a_full_pool(asserter.clone()).await.0.unwrap();
-    assert_matches!(stepped, Recovery::ToppedUp(d) if d == U256::from(WORKING));
+    assert_eq!(settled_at(stepped).deposit, U256::from(WORKING));
     assert!(
         asserter.read_q().is_empty(),
         "only the pool read and the estimate ran"
     );
+}
+
+/// What a step that sent no transaction reports.
+fn settled_at(stepped: Recovery) -> Settled {
+    let settled = match stepped {
+        Recovery::Settled(settled) => Ok(settled),
+        other => Err(other),
+    };
+    settled.expect("the step must settle")
 }
 
 /// A fifth of the working deposit: the smallest shortfall a recovery step tops
@@ -1640,8 +1649,53 @@ async fn a_shortfall_below_a_fifth_settles_without_a_transaction() {
             ["eth_call", "eth_estimateGas"],
             "only the pool read and the estimate ran at a shortfall of {shortfall}"
         );
-        assert_matches!(stepped, Ok(Recovery::ToppedUp(d)) if d == U256::from(WORKING));
+        let expected = Settled {
+            deposit: U256::from(WORKING),
+            remaining: U256::from(WORKING - shortfall),
+            working_deposit: U256::from(WORKING),
+            unread: None,
+        };
+        assert_eq!(settled_at(stepped.unwrap()), expected);
         assert!(opens.is_empty(), "{opens:?}");
+    }
+}
+
+/// A step that cannot read the pool goes by the run's own count. Below the
+/// minimum it sends nothing, and reports the failed read, without the RPC URL.
+#[tokio::test]
+async fn a_small_shortfall_sends_nothing_when_the_pool_read_fails() {
+    let asserter = Asserter::new();
+    asserter.push_failure_msg("no answer from https://rpc.example/secret-key");
+    asserter.push_success(&alloy::primitives::U64::from(50_000u64));
+    let (stepped, opens) = step_on_the_pool(asserter.clone(), None, false, WORKING - 1).await;
+    assert_eq!(methods_asked(&asserter), ["eth_call", "eth_estimateGas"]);
+    let settled = settled_at(stepped.unwrap());
+    assert_eq!(settled.remaining, U256::from(WORKING - 1));
+    let unread = settled.unread.expect("the failed read is reported");
+    assert!(unread.contains("no answer from"), "{unread}");
+    assert!(!unread.contains("secret-key"), "{unread}");
+    assert!(opens.is_empty(), "{opens:?}");
+}
+
+/// A step that needs no top-up needs no USDC and no earlier `topUp`: a wallet
+/// known to be empty, and a `topUp` of the run that is still unconfirmed, both
+/// leave it to settle.
+#[tokio::test]
+async fn a_small_shortfall_settles_whatever_the_wallet_and_earlier_top_ups_hold() {
+    let short = RunFunding::default();
+    *short.shortfall.lock().unwrap() = Some("wallet 0x01 holds 0 µUSDC".to_owned());
+    let pending = RunFunding::default();
+    pending.escrows().hold_pending_for_test(HELD);
+    for (case, funding) in [("empty wallet", short), ("unconfirmed topUp", pending)] {
+        let asserter = Asserter::new();
+        asserter.push_success(&full_pool_on_chain(0));
+        asserter.push_success(&alloy::primitives::U64::from(50_000u64));
+        let stepped = step_in(asserter.clone(), &funding, WORKING - 1).await;
+        assert_eq!(
+            settled_at(stepped.expect(case)).deposit,
+            U256::from(WORKING),
+            "{case}"
+        );
     }
 }
 
@@ -1660,14 +1714,14 @@ async fn a_small_shortfall_keeps_an_open_pool_whose_allowance_is_spent() {
         ["eth_call", "eth_estimateGas", "eth_call"],
         "the pool read, the estimate and the status read ran"
     );
-    assert_matches!(stepped, Ok(Recovery::ToppedUp(d)) if d == U256::from(WORKING));
+    assert_eq!(settled_at(stepped.unwrap()).deposit, U256::from(WORKING));
     assert!(opens.is_empty(), "{opens:?}");
 }
 
-/// A closing pool that lacks less than a fifth of its working deposit is
-/// replaced, as a full one is.
+/// A closing pool that lacks less than a fifth of its working deposit gets a
+/// replacement open, as a full one does.
 #[tokio::test]
-async fn a_small_shortfall_on_a_closing_pool_is_replaced() {
+async fn a_small_shortfall_on_a_closing_pool_sends_a_replacement_open() {
     let asserter = Asserter::new();
     asserter.push_success(&full_pool_on_chain(0));
     answer_a_top_up_reverting_pool_not_open(&asserter);
@@ -1695,12 +1749,12 @@ async fn a_shortfall_of_a_fifth_sends_one_top_up() {
     assert_eq!(rpc.sent_nonces().len(), 1, "one topUp");
 }
 
-/// A download that costs several working deposits keeps its pool funded. Each
-/// leg spends a twentieth of the deposit before a node refuses, so three steps
+/// Successive steps of a download that costs several working deposits keep its
+/// pool funded. Each leg spends a twentieth of the deposit before a node refuses, so three steps
 /// of four settle, and the fourth, a fifth of the deposit after the last
 /// `topUp`, sends the next one.
 #[tokio::test(start_paused = true)]
-async fn a_long_download_on_a_small_deposit_tops_up_once_a_fifth_is_spent() {
+async fn successive_steps_top_up_once_a_fifth_of_the_deposit_is_spent() {
     use decdn_incentive::test_rpc::ScriptedRpc;
 
     let dir = tempfile::tempdir().unwrap();
@@ -1746,7 +1800,7 @@ async fn a_long_download_on_a_small_deposit_tops_up_once_a_fifth_is_spent() {
                 ["eth_call", "eth_estimateGas"],
                 "no transaction at leg {leg}"
             );
-            assert_matches!(stepped, Ok(Recovery::ToppedUp(d)) if d == U256::from(deposit));
+            assert_eq!(settled_at(stepped.unwrap()).deposit, U256::from(deposit));
         }
     }
     assert_eq!(deposit, 4 * WORKING, "three deposits' worth was spent");
@@ -2060,7 +2114,7 @@ async fn a_pool_the_command_saw_live_is_not_replaced_on_a_lagging_read() {
     // The settle path's `topUp` gas estimate answers: the pool accepts funds.
     asserter.push_success(&alloy::primitives::U64::from(50_000u64));
     let (stepped, opens) = step_on_the_pool(asserter.clone(), None, true, WORKING).await;
-    assert_matches!(stepped.unwrap(), Recovery::ToppedUp(d) if d == U256::from(WORKING));
+    assert_eq!(settled_at(stepped.unwrap()).deposit, U256::from(WORKING));
     assert!(
         asserter.read_q().is_empty(),
         "only the pool read and the estimate ran"

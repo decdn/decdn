@@ -732,7 +732,7 @@ fn render_client_blockchain_section(chain: &known_chains::KnownChain) -> anyhow:
          rpc_url = \"{rpc}\"\n\
          chain_id = {chain_id}\n\
          # eth_keystore = \"~/.decdn/client/keystore.json\"   # defaults to <data_dir>/keystore.json\n\
-         # buyer_working_deposit_micro_usdc = 10000000  # deposit when OPENING a pool and refill target; must be > 0, and at least 1.25 times a node's refundable floor plus one chunk; default 10 USDC\n\
+         # buyer_working_deposit_micro_usdc = 10000000  # deposit when OPENING a pool and refill target; must be > 0; keep it at least 1.25 times (a node's refundable floor + the price of one chunk); default 10 USDC\n\
          # buyer_max_approve = false          # exact deposit-sized USDC approvals (client default); true opts into an unlimited standing approval\n\
          # --- Node registry and signing domain ---\n\
          operator_registry_address       = \"{operator_registry}\"\n\
@@ -924,7 +924,7 @@ const CLIENT_CONFIG: &str = r#"# deCDN client configuration — fetch-only consu
 # rpc_url = ""                       # REQUIRED: governance-chain JSON-RPC URL
 # chain_id = 421614                  # governance-chain EIP-712 chain id; default Arbitrum Sepolia
 # eth_keystore = "~/.decdn/client/keystore.json"   # defaults to <data_dir>/keystore.json; create with `decdn key-gen --output-dir ~/.decdn/client`
-# buyer_working_deposit_micro_usdc = 10000000  # deposit when OPENING a pool and refill target; must be > 0, and at least 1.25 times a node's refundable floor plus one chunk; default 10 USDC
+# buyer_working_deposit_micro_usdc = 10000000  # deposit when OPENING a pool and refill target; must be > 0; keep it at least 1.25 times (a node's refundable floor + the price of one chunk); default 10 USDC
 # buyer_max_approve = false          # exact deposit-sized USDC approvals (client default); true opts into an unlimited standing approval
 # One table per payment chain, after every other [blockchain] key. The client
 # opens its pool on a listed PaymentPool; the token is the pool's own usdc().
@@ -1000,7 +1000,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # redeem_threshold_micro_usdc = 50000            # seller redeems accrued vouchers on-chain at this µUSDC balance (#327); default 0.05 USDC
 # redeem_max_vouchers_per_tx = 300  # max vouchers per redeemMany tx; the redeemer chunks a sweep to stay under the block gas limit (default 300)
 # redeem_interval_secs = 300                      # redeemer self-tick sweep cadence, the backstop beside the per-voucher hints (#327/#751); default 300s, must be > 0
-# buyer_working_deposit_micro_usdc = 10000000    # deposit when OPENING a pool and refill target on reuse or mid-transfer shortfall; must be > 0, and at least 1.25 times a node's refundable floor plus one chunk; default 10 USDC
+# buyer_working_deposit_micro_usdc = 10000000    # deposit when OPENING a pool and refill target on reuse or mid-transfer shortfall; must be > 0; default 10 USDC
 # buyer_max_approve = true                       # unlimited USDC approval for PaymentPool (#744); node default true, decdn client default false (exact deposit-sized approval); set true on the client to opt into unlimited
 # pool_min_remaining_deposit_micro_usdc = 1000000 # refundable floor M the node keeps in reserve on a pool it serves (ADR 003 § Pool solvency and the refundable floor `M`); default 1 USDC
 # deposit_warn_epochs = 4            # warn (and see decdn_operator_deposit_epochs_remaining) when the OperatorRegistry deposit pays fewer epochs than this; 0 turns the warning off; default 4

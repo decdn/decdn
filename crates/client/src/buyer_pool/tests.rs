@@ -1500,9 +1500,10 @@ fn recovery_amount_tops_up_any_shortfall_of_a_tiny_working_deposit() {
     );
 }
 
-/// The two rules leave no gap: a working deposit of 1.25 times what a seller
-/// needs to serve (its floor and the price of one chunk) covers that need at
-/// every remaining deposit a recovery step tops up nothing at.
+/// The top-up minimum and the deposit sizing rule leave no gap: a working
+/// deposit of 1.25 times what a seller needs to serve (its floor and the price
+/// of one chunk) covers that need at every remaining deposit a recovery step
+/// tops up nothing at.
 #[test]
 fn a_pool_recovery_leaves_alone_covers_a_seller_within_the_sizing_rule() {
     for need in 1..=200u64 {

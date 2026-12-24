@@ -33,7 +33,7 @@ use crate::buyer_pool::{
 use crate::fault::PoolOpenRefused;
 use crate::lanes::LaneDeps;
 use crate::session::{ChainAdoption, DepositPolicy, GovernanceChain, PoolOpen};
-use crate::source::{Funder, SourceFuture};
+use crate::source::{Funder, Settled, SourceFuture};
 use crate::{NoAffordableSource, PoolContext, PoolLedger, PoolReplaced, Recovery};
 
 /// A pool status as the operator reads it.
@@ -470,12 +470,11 @@ impl RunFunding {
 /// (`settle_or_replace`). Once a `topUp` of the run is unconfirmed, a step that
 /// needs one sends none and fails with it, and once the run's handle holds an
 /// untracked escrow, it sends no `topUp` or `openPool`. A pool that is `Closing`
-/// or `Closed` reverts the `topUp` with `PoolNotOpen`; the owner
-/// then opens a new pool at the working deposit and records it as the current
-/// pool in the buyer store, and the step reports [`Recovery::Replaced`]. The
-/// old pool is not reclaimed here. A pool the chain holds no record of, and
-/// that no run of the command saw live, is replaced the same way
-/// (`chain_remaining`).
+/// or `Closed` reverts the `topUp` with `PoolNotOpen`; the owner then opens a
+/// new pool at the working deposit and records it as the current pool in the
+/// buyer store, and the step reports [`Recovery::Replaced`]. The old pool is not
+/// reclaimed here. A pool the chain holds no record of, and that no run of the
+/// command saw live, is replaced the same way (`chain_remaining`).
 ///
 /// A delegated signer has no funder this command can ask, so its working
 /// deposit is zero and every step reports [`Recovery::Unavailable`]: the fetch
@@ -536,16 +535,18 @@ where
                 .funding
                 .pool_id()
                 .ok_or_else(|| anyhow::anyhow!("no payment lane is built, so no pool to top up"))?;
-            let (remaining, overdraft) = match self.chain_remaining(pool_id, remaining).await {
-                PoolFunds::Held {
-                    remaining,
-                    overdraft,
-                } => (remaining, overdraft),
-                PoolFunds::Gone => return self.replace_unknown(pool_id).await,
-            };
+            let (remaining, overdraft, unread) =
+                match self.chain_remaining(pool_id, remaining).await {
+                    PoolFunds::Held {
+                        remaining,
+                        overdraft,
+                        unread,
+                    } => (remaining, overdraft, unread),
+                    PoolFunds::Gone => return self.replace_unknown(pool_id).await,
+                };
             let additional = recovery_amount(remaining, overdraft, self.working_deposit);
             if additional.is_zero() {
-                return self.settle_or_replace(pool_id, remaining).await;
+                return self.settle_or_replace(pool_id, remaining, unread).await;
             }
             if let Some(shortfall) = self.funding.shortfall() {
                 return Err(
@@ -610,7 +611,7 @@ where
 }
 
 /// A funding recovery step's read of its pool ([`PoolFunder::chain_remaining`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PoolFunds {
     /// The pool's remaining deposit, and how far its spend runs past its
     /// deposit.
@@ -619,6 +620,8 @@ enum PoolFunds {
         remaining: U256,
         /// The spend past the deposit.
         overdraft: U256,
+        /// The failed `getPool` read behind the run's own view, or `None`.
+        unread: Option<String>,
     },
     /// The chain holds no record of the pool, and no run of this command saw
     /// it live.
@@ -669,13 +672,14 @@ where
         let pool = match self.contract.getPool(pool_id).call().await {
             Ok(pool) => pool,
             Err(error) => {
+                let error = decdn_common::redact::sanitize_err_chain(&anyhow::Error::new(error));
                 tracing::warn!(
                     %pool_id,
                     %error,
                     "could not read the buyer pool; the funding step uses the run's view and \
                      cannot see other signers' redemptions"
                 );
-                return self.run_view(pool_id, remaining);
+                return self.run_view(pool_id, remaining, Some(error));
             }
         };
         self.funds_on_chain(pool_id, remaining, &pool)
@@ -701,7 +705,7 @@ where
                     "the chain holds no record of the buyer pool this command saw open; the \
                      RPC may lag, so the funding step uses the run's view"
                 );
-                self.run_view(pool_id, remaining)
+                self.run_view(pool_id, remaining, None)
             }
             PoolStanding::Foreign => {
                 tracing::warn!(
@@ -711,7 +715,7 @@ where
                     "the chain does not show the buyer pool as this wallet's; the funding \
                      step uses the run's view"
                 );
-                self.run_view(pool_id, remaining)
+                self.run_view(pool_id, remaining, None)
             }
         }
     }
@@ -732,15 +736,18 @@ where
         PoolFunds::Held {
             remaining: remaining.min(deposit.saturating_sub(spent)),
             overdraft: spent.saturating_sub(deposit),
+            unread: None,
         }
     }
 
     /// The run's own view of the pool's funds: its `remaining`, and its
-    /// overdraft ([`Self::local_overdraft`]).
-    fn run_view(&self, pool_id: PoolId, remaining: U256) -> PoolFunds {
+    /// overdraft ([`Self::local_overdraft`]). `unread` is the failed read that
+    /// leaves the step with this view.
+    fn run_view(&self, pool_id: PoolId, remaining: U256, unread: Option<String>) -> PoolFunds {
         PoolFunds::Held {
             remaining,
             overdraft: self.local_overdraft(pool_id),
+            unread,
         }
     }
 
@@ -776,9 +783,10 @@ where
     /// which a new pool replaces. An open pool is never replaced. The nodes may
     /// refuse it on a stale view of a deposit they have not yet seen, so the
     /// step settles: the gate's settle window holds those nodes' refusals and
-    /// asks them again ([`Recovery::ToppedUp`] at the current deposit). If they
+    /// asks them again ([`Recovery::Settled`] at the current deposit). If they
     /// still refuse when the window ends, the progress rule allows no further
-    /// step without a newly verified byte, and the fetch ends "funding needed".
+    /// step without a newly verified byte, and the fetch ends "funding needed",
+    /// naming what the pool holds and `unread`, the failed chain read, if any.
     ///
     /// # Errors
     ///
@@ -787,6 +795,7 @@ where
         &self,
         pool_id: PoolId,
         remaining: U256,
+        unread: Option<String>,
     ) -> anyhow::Result<Recovery> {
         if !pool_accepts_funds(self.contract, self.owner, pool_id).await {
             tracing::info!(
@@ -818,7 +827,12 @@ where
             working_deposit = %self.working_deposit,
             "the buyer pool needs no top-up; asking the nodes again at its current deposit"
         );
-        Ok(Recovery::ToppedUp(deposit))
+        Ok(Recovery::Settled(Settled {
+            deposit,
+            remaining,
+            working_deposit: self.working_deposit,
+            unread,
+        }))
     }
 
     /// Replace `pool_id`, a stored pool the chain holds no record of
