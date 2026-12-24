@@ -1,7 +1,8 @@
 //! What the CLI's HTTP servers share: the token their operator routes ask
 //! for, the `Host` names a loopback listener answers, the plain responses
-//! they build, and the accept loop that `decdn gateway` and
-//! `decdn pool top-up --watch` run ([`serve`]).
+//! they build, and the accept loop that `decdn gateway`,
+//! `decdn pool top-up --watch` and `decdn pool assign --watch` run
+//! ([`serve`]).
 
 use std::convert::Infallible;
 use std::net::SocketAddr;

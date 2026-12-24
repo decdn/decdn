@@ -50,9 +50,9 @@ pub const fn requested_level(log_level: Option<LogLevel>, verbose: u8) -> Option
 }
 
 /// The level a command logs at when the command line asks for none: `info`
-/// for one that runs unattended, `decdn gateway` or
-/// `decdn pool top-up --watch`, whose warnings and errors are the only report
-/// of what fails while it runs; `None`, silent, for every other command.
+/// for one that runs unattended, `decdn gateway`, `decdn pool top-up --watch`
+/// or `decdn pool assign --watch`, whose warnings and errors are the only
+/// report of what fails while it runs; `None`, silent, for every other command.
 #[must_use]
 pub const fn unattended_level(command: &Command) -> Option<LogLevel> {
     match command {
@@ -60,6 +60,9 @@ pub const fn unattended_level(command: &Command) -> Option<LogLevel> {
         Command::Pool(PoolArgs {
             command: PoolCommand::TopUp(top_up),
         }) if top_up.watch => Some(LogLevel::Info),
+        Command::Pool(PoolArgs {
+            command: PoolCommand::Assign(assign),
+        }) if assign.watch => Some(LogLevel::Info),
         _ => None,
     }
 }
