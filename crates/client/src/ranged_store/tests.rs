@@ -265,6 +265,99 @@ async fn ingest_stream_fault_before_the_first_leaf_marks_nothing_present() -> an
     Ok(())
 }
 
+/// The tail of a blob of `1 << levels` chunk groups whose last group is zeroed,
+/// for a test that needs a large size without its bytes: the root, the size,
+/// and the header-less wire of that group, which is `levels` proof nodes and
+/// then the group. The proof names a placeholder hash for each subtree the tail
+/// does not touch, so only the tail verifies.
+fn sparse_tail(levels: u32) -> anyhow::Result<([u8; 32], u64, Bytes)> {
+    use bao_tree::blake3::{Hasher, hazmat};
+    let total = GROUP << levels;
+    let leaf = vec![0u8; usize::try_from(GROUP)?];
+    let mut right = hazmat::HasherExt::finalize_non_root(
+        hazmat::HasherExt::set_input_offset(&mut Hasher::new(), total - GROUP).update(&leaf),
+    );
+    let mut root = right;
+    let mut path = Vec::new();
+    for _ in 0..levels {
+        let left = [7u8; 32];
+        path.push([left, right].concat());
+        root = *hazmat::merge_subtrees_root(&left, &right, hazmat::Mode::Hash).as_bytes();
+        right = hazmat::merge_subtrees_non_root(&left, &right, hazmat::Mode::Hash);
+    }
+    path.reverse();
+    let mut wire = path.concat();
+    wire.extend_from_slice(&leaf);
+    Ok((root, total, Bytes::from(wire)))
+}
+
+/// Proof nodes reach the store only with the leaf they prove. A leg that ends
+/// between the two leaves no entry behind, and a later leg over the same range
+/// still lands it.
+#[tokio::test]
+async fn a_leg_that_ends_before_its_leaf_stores_nothing() -> anyhow::Result<()> {
+    // The last chunk group of a 16 GiB blob.
+    let (root, total, wire) = sparse_tail(20)?;
+    let range = decdn_bao_range::align_range(total - GROUP, GROUP, total)?;
+    let proof_len = 20 * 64;
+    let mut corrupt = wire.to_vec();
+    if let Some(last) = corrupt.last_mut() {
+        *last ^= 0xff;
+    }
+
+    for (what, body) in [
+        ("after the proof", wire.slice(..proof_len)),
+        ("inside the leaf", wire.slice(..proof_len + 1024)),
+        ("at a bad leaf", Bytes::from(corrupt)),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let store = ClientRangedStore::on_disk(dir.path(), root, total).await?;
+        let ended = store.ingest_stream(&range, body, None, total).await;
+        assert!(ended.is_err(), "{what}: the leg did not deliver its range");
+        let status = store.store.blobs().status(store.hash).await?;
+        assert_matches!(
+            status,
+            iroh_blobs::api::blobs::BlobStatus::NotFound,
+            "{what}: a proof with no leaf must not reach the store"
+        );
+
+        store
+            .ingest_stream(&range, wire.clone(), None, total)
+            .await?;
+        assert_eq!(&store.present_ranges().await?, range.chunk_ranges());
+        assert_eq!(store.proven(), Some(total));
+        store.close().await?;
+    }
+    Ok(())
+}
+
+/// A leg that ends on proof nodes keeps the leaves it verified before them.
+#[tokio::test]
+async fn a_leg_that_ends_on_proof_nodes_keeps_its_verified_prefix() -> anyhow::Result<()> {
+    let total = 8 * GROUP;
+    let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
+    let range = decdn_bao_range::align_range(0, 0, total)?;
+    // Six groups and the six nodes over them, then the node over the seventh.
+    // The first batch lands four groups, so the last one holds two and that
+    // node.
+    let cut = usize::try_from(6 * GROUP + 7 * 64)?;
+    let body = bao_for(root, &plaintext, outboard, &range)
+        .slice(8..)
+        .slice(..cut);
+    let store = fresh_store(root, total);
+
+    assert!(
+        store
+            .ingest_stream(&range, body, None, total)
+            .await
+            .is_err()
+    );
+    assert_eq!(store.present_byte_ranges(), vec![(0, 6 * GROUP)]);
+    let kept = usize::try_from(6 * GROUP)?;
+    assert_eq!(store.read(0, 6 * GROUP).await?, plaintext[..kept]);
+    Ok(())
+}
+
 /// A mid-range fault keeps every verified group before it: the store lands
 /// every batch it holds before it returns, and claims nothing past the fault.
 #[tokio::test]

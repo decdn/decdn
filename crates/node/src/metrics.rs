@@ -1504,9 +1504,11 @@ pub struct DecdnMetrics {
     /// credit-paced serve loop paused the upstream pull because the pull
     /// frontier reached the downstream lane's paid frontier plus
     /// `PULL_AHEAD_BYTES` (ADR 003 § Credit Window) and it waited for the
-    /// downstream proof to clear. A high rate is benign (the pacer is
-    /// doing its job bounding unpaid pull); a flat zero under real pull-through
-    /// traffic means the bound never binds.
+    /// downstream proof to clear. A fill of an own-origin blob larger than
+    /// `max_blob_size` also pauses 8 MiB past delivery, whatever the client paid,
+    /// until the client reads. A high rate is benign (the pacer is doing its job
+    /// bounding unpaid pull and pass-through memory); a flat zero under real
+    /// pull-through traffic means the bound never binds.
     pub node_pull_through_window_paused: Counter,
     /// `decdn_node_pull_through_min_draw_waits_total` (#2061): times the
     /// credit-paced serve loop paused the upstream pull because the lane's
@@ -1518,12 +1520,13 @@ pub struct DecdnMetrics {
     pub node_pull_through_min_draw_waits: Counter,
     /// `decdn_node_pull_through_wait_seconds`: how long one window-paced pause
     /// (window full or minimum draw) held the upstream pull before a downstream
-    /// payment or a parked serve leg released it, or its leg cancelled it. One
-    /// observation per pause.
+    /// payment, delivery progress or a parked serve leg released it, or its leg
+    /// cancelled it. One observation per pause.
     /// Most pauses end within a voucher round trip; a tail near the top bucket
-    /// means a payer that stalls or a pacing regression that parks the pull
-    /// with no serve leg left to wake it. A pause past `PULL_WAIT_WARN_AFTER` (45 s)
-    /// also logs a warning.
+    /// means a client that stops paying or reads slowly, or a pacing regression
+    /// that parks the pull with no serve leg left to wake it. A pause past
+    /// `PULL_WAIT_WARN_AFTER` (45 s) also logs a warning, or a debug line for a
+    /// fill that waits for its client to read.
     #[default(Histogram::new(FIRST_BYTE_BUCKETS.to_vec()))]
     pub node_pull_through_wait_seconds: Histogram,
     /// `decdn_node_pull_through_client_abandoned_total` (#856): credit-paced
