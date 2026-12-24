@@ -61,6 +61,8 @@ The node exports far more series than this registry lists. The registry lists on
 | `decdn_pool_deposit_usdc` | Gauge | M | live |
 | `decdn_unredeemed_usdc` | Gauge | M | live |
 | `decdn_buyer_wallet_usdc` | Gauge | M | live |
+| `decdn_operator_gas_gwei` | Gauge | M | live |
+| `decdn_operator_gas_read_failures_total` | Counter | M | live |
 | `decdn_buyer_lane_seed_failures_total` | Counter | M | live |
 | `decdn_buyer_pool_open_unresolved` | Gauge | M | live |
 | `decdn_buyer_topup_unresolved` | Gauge | M | live |

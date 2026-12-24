@@ -326,6 +326,7 @@ fn voucher_reject_reason_variant_order_is_frozen() -> Result<(), postcard::Error
         VoucherRejectReason::ChunkPriceMismatch,
         VoucherRejectReason::Underpaid,
         VoucherRejectReason::UnderFold,
+        VoucherRejectReason::ClaimOverflow,
     ]
     .into_iter()
     .enumerate()
@@ -368,6 +369,7 @@ fn watermark_gated_reasons_are_the_resyncable_ones() {
         R::ChainIndexZero,
         R::UnanchoredPreimage,
         R::ChunkPriceMismatch,
+        R::ClaimOverflow,
     ] {
         assert!(!r.is_watermark_gated(), "{r:?} must not be watermark-gated");
     }
@@ -396,6 +398,7 @@ fn only_the_gate_stops_keep_the_last_proof() {
         R::ChunkPriceMismatch,
         R::Underpaid,
         R::UnderFold,
+        R::ClaimOverflow,
     ] {
         assert!(r.refuses_proof(), "{r:?} refuses the proof");
     }

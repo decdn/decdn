@@ -29,12 +29,14 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use decdn_incentive::payment_pool::SignerAuthorization;
+
 use super::credit::SendGuards;
 use super::outcome::ServeEnd;
 use super::{
-    Address, Arc, B256, BufferedProofReader, CHUNK_BYTES, ClientHandler, Connection, Deployment,
-    Hash, LaneDeliveryState, LaneId, Mutex, PublicKey, RecvStream, SendStream, ServeRejectReason,
-    StreamRequest, StreamRequestExt,
+    Address, Arc, B256, BufferedProofReader, CHUNK_BYTES, CapabilityDrop, ClientHandler,
+    Connection, Deployment, Hash, LaneDeliveryState, LaneId, Mutex, PublicKey, RecvStream,
+    SendStream, ServeRejectReason, StreamRequest, StreamRequestExt,
 };
 use crate::dispatch::{Earned, Shield};
 use crate::load_shed::{RequestClass, ShedSlot};
@@ -229,7 +231,8 @@ impl ClientHandler {
     ///
     /// With no pool view wired for `deployment` (dev/test) the pool gates pass
     /// and no lane registers from a capability.
-    #[allow(clippy::cognitive_complexity)] // linear sequence of gates, each one refusal.
+    // Linear sequence of gates, each one refusal.
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub(super) async fn funding_gates(
         &self,
         req: &StreamRequest,
@@ -261,7 +264,7 @@ impl ClientHandler {
         // runs only with a confirmed pool, so the owner is known. The grant
         // registers its lane only after the closing and expiry gates below, so
         // a refused request leaves no lane behind.
-        let mut grant = match (verified_client, ext.capability.as_ref(), pool_status) {
+        let intake = match (verified_client, ext.capability.as_ref(), pool_status) {
             (Some(signer), Some(capability), Some(status)) => {
                 self.verify_capability(
                     deployment,
@@ -273,8 +276,12 @@ impl ClientHandler {
                 )
                 .await
             }
-            _ => None,
+            _ => Err(CapabilityDrop::Unusable),
         };
+        // Why no capability can register the signer. A verified grant clears it,
+        // also one the lane does not take below.
+        let mut unbacked = intake.as_ref().err().copied();
+        let mut grant = intake.ok();
         let held_lane =
             lane_key.and_then(|key| self.lanes.get(&key).map(|e| Arc::clone(e.value())));
         let proven = held_lane.is_some() || grant.is_some();
@@ -283,7 +290,8 @@ impl ClientHandler {
         // below only if the lane will hold it. A grant inside the expiry margin
         // cannot pay for a voucher, so no lane takes it, and a lane this node
         // already holds takes only a grant that lowers neither of its terms.
-        // The request still runs on that lane, under the lane's own terms.
+        // The request still runs on that lane, under the lane's own terms, and
+        // an unregistered signer then rests on the lane's own capability.
         let expiring_grant = grant
             .as_ref()
             .is_some_and(|grant| self.inside_expiry_margin(grant.expiry));
@@ -315,6 +323,7 @@ impl ClientHandler {
         // Any other request reads nothing here and refuses as an unknown lane
         // below. A read fault with no earlier registered read refuses as
         // unconfirmed, never as an exhausted cap.
+        let mut unregistered = false;
         if let (Some(view), Some(signer)) = (pool_view, verified_client)
             && proven
         {
@@ -327,6 +336,19 @@ impl ClientHandler {
             if let Some(reason) = super::dispatch::signer_refusal(auth, floor_micro, now) {
                 return Err(reason);
             }
+            unregistered = matches!(auth, Some(SignerAuthorization::Unregistered));
+        }
+        // The lane keeps its own capability, so this node lands that one, and
+        // its issuer can be revoked since the lane took it.
+        if unregistered
+            && unbacked.is_none()
+            && grant.is_none()
+            && let (Some(lane), Some(signer), Some(status)) =
+                (&held_lane, verified_client, pool_status)
+        {
+            unbacked = self
+                .held_capability_drop(deployment, pool_id, signer, status.owner, lane, priority)
+                .await;
         }
 
         // A `Closing` pool takes no top-up, and its redemption ends at the
@@ -339,6 +361,10 @@ impl ClientHandler {
             return Err(ServeRejectReason::PoolClosing { proven });
         }
 
+        // An unregistered signer pays only through a capability this node can
+        // still register, so the request must present one, also on a lane this
+        // node holds: the issuer of the lane's own capability can be revoked
+        // since the lane took it.
         if let Some(grant) = grant {
             self.register_grant(deployment, grant).await;
         }
@@ -361,6 +387,15 @@ impl ClientHandler {
                 let expiry = lane.lock().await.state.expiry;
                 if self.inside_expiry_margin(expiry) {
                     return Err(ServeRejectReason::CapabilityExpired);
+                }
+                match unbacked.filter(|_| unregistered) {
+                    Some(CapabilityDrop::IssuerUnconfirmed) => {
+                        return Err(ServeRejectReason::PoolUnconfirmed);
+                    }
+                    Some(CapabilityDrop::Unusable) => {
+                        return Err(ServeRejectReason::SignerUnregistered);
+                    }
+                    None => {}
                 }
             }
             None if expiring_grant => return Err(ServeRejectReason::CapabilityExpired),

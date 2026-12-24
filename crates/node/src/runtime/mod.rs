@@ -1510,6 +1510,24 @@ async fn build_chain_and_handlers(
         blacklist_poll,
         blacklist_stop,
     )));
+    // One gas read for each payment chain, whatever number of its pools the node
+    // accepts.
+    let gas_chains: std::collections::BTreeMap<u64, _> = infra
+        .pools
+        .iter()
+        .map(|pool| {
+            (
+                pool.deployment.chain_id,
+                pool.providers.read_only(receipt_poll_interval),
+            )
+        })
+        .collect();
+    chain_sync_tasks.push(Box::pin(crate::gas_wallet::run(
+        gas_chains.into_iter().collect(),
+        infra.eth_signer.address(),
+        Arc::clone(&infra.node_metrics),
+        chain_sync_stop.clone(),
+    )));
     let chain_sync_tasks: Vec<tokio::task::JoinHandle<()>> =
         chain_sync_tasks.into_iter().map(tokio::spawn).collect();
 

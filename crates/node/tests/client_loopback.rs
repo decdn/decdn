@@ -14800,7 +14800,13 @@ impl decdn_node::pool_view::PoolView for ReadCountingPoolView {
     ) -> Option<decdn_incentive::payment_pool::SignerAuthorization> {
         self.signer_reads
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Some(decdn_incentive::payment_pool::SignerAuthorization::Unregistered)
+        Some(
+            decdn_incentive::payment_pool::SignerAuthorization::Registered {
+                cap: u64::MAX,
+                expiry: u64::MAX,
+                spent: 0,
+            },
+        )
     }
 }
 
