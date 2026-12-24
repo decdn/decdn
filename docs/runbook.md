@@ -1335,7 +1335,8 @@ no address and keeps everything.
 | The node does not start after `bindNodeId` | Bad key install | Restore `node.secret.bak.<ts>`, run `rotate-key --key iroh --bind-existing`, restart |
 | `bindNodeId` or `migrate` reverts `AddressMigrated` or `EnforcedPause` | The address migrated away, or the registry is paused | Rotate from the address `migratedTo` names, or wait for the unpause |
 | `migrate` reverts `MigrationTargetUsed` | The new address registered, claims a NodeId, or migrated before | Create a fresh keystore and re-run |
-| `migrate` reverts `InvalidAcceptance` | The configured chain id (`--chain-id` or `blockchain.chain_id`) is not the registry's chain, or the terms hash changed after signing | Correct the chain id, then re-run; the command signs a fresh acceptance |
+| `migrate` reverts `InvalidAcceptance` | The terms hash changed after signing | Re-run; the command signs a fresh acceptance |
+| `rotate-key` fails with `chainId does not match` (the text varies by RPC) | The configured chain id (`--chain-id` or `blockchain.chain_id`) is not the chain of the RPC endpoint | Correct the chain id or the endpoint, then re-run |
 | `rotate-key --key eth` exits non-zero after sending | The command did not confirm the migration | Check the transaction, then re-run. A landed migration reports `phase=complete` |
 
 ## Testnet funds
