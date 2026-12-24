@@ -226,7 +226,8 @@ pub(super) trait Backend: Send + 'static {
     }
 
     /// What `host`'s store holds: its pools, and the lanes of each
-    /// `(contract, pool, signer)` in `delegates`. A backend without a store
+    /// `(contract, pool, signer)` in `delegates`. The answer includes every
+    /// watermark write queued before the call. A backend without a store
     /// holds nothing.
     async fn pools(
         &self,
@@ -611,7 +612,7 @@ async fn pull<B: Backend>(
         }
     };
     let mut sink = Sink::Writer(Box::new(StallLimit::new(writer, stall, blob.hash)));
-    // A fetch dropped mid-stream persists its lanes' watermarks on drop.
+    // A fetch dropped mid-stream queues its lanes' watermark writes on drop.
     let result = tokio::select! {
         result = backend.pull(&host, &payer, &blob, &mut sink) => Some(result),
         () = done.closed() => None,
