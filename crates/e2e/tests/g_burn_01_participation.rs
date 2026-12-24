@@ -1,7 +1,7 @@
 //! G-BURN-01: participation follows the deposit, on chain and in a running
 //! peer's DHT set (ADR 042 § Participation, § Lapse; #3061).
 //!
-//! Two journeys, each with a participating peer daemon and a second daemon
+//! Two journeys and a quote, each with a participating peer daemon and a second daemon
 //! whose operator the journey drives:
 //!
 //! - **Join.** A registration with a deposit joins from the next epoch. In
@@ -19,6 +19,8 @@
 //!   from another wallet (`--for`, sized by `--amount`) pays at least one
 //!   epoch: the CLI refuses a smaller one, with and without a run, and one
 //!   that lands keeps the run as it is.
+//! - **Quote.** `--for --dry-run` prices the funded operator, not the payer,
+//!   and sends nothing.
 //!
 //! The peer's set is read from its `decdn_participating_set_count` gauge;
 //! the driven node's own view from `admin_v1_health.registry_active` and
@@ -94,6 +96,64 @@ async fn lapse_leaves_peer_set_and_fund_or_rejoin_returns() -> anyhow::Result<()
     tokio::time::timeout(LAPSE_TIMEOUT, Box::pin(lapse_and_return()))
         .await
         .context("G-BURN-01 lapse and return exceeded the overall timeout")??;
+    Ok(())
+}
+
+/// A dry run of `deposit fund --for` quotes the funded operator's capacity and
+/// the rate the registry prices the minimum at, for a payer whose own capacity
+/// differs. It sends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_top_up_quote_prices_the_funded_operator() -> anyhow::Result<()> {
+    tokio::time::timeout(JOIN_TIMEOUT, Box::pin(quote()))
+        .await
+        .context("G-BURN-01 quote exceeded the overall timeout")??;
+    Ok(())
+}
+
+async fn quote() -> anyhow::Result<()> {
+    let chain = ChainFixture::launch().await?;
+    let (payer, _) = NodeFixture::launch(&chain, "US", b"g-burn-01 quote payer").await?;
+    let (node, _) = NodeFixture::launch(&chain, "DE", b"g-burn-01 quote node").await?;
+    let operator = node.operator_addr();
+    chain.declare_mbps(payer.operator(), 2 * HIGH_MBPS).await?;
+    let mbps = chain.effective_mbps(operator).await?;
+    assert_ne!(chain.effective_mbps(payer.operator_addr()).await?, mbps);
+    let one_epoch = chain.deposit_for_epochs(operator, 1).await?;
+    chain
+        .transfer_token(payer.operator_addr(), one_epoch)
+        .await?;
+    let before = chain.projected_deposit(operator).await?;
+
+    let target = format!("{operator:#x}");
+    let amount = format_ether(one_epoch);
+    let out = run_node_cli(
+        &payer,
+        &[
+            "deposit",
+            "fund",
+            "--for",
+            &target,
+            "--amount",
+            &amount,
+            "--dry-run",
+            "--json",
+        ],
+    )
+    .await?;
+    let quote = last_json_line(&out)?;
+    assert_eq!(json_bool(&quote, "submitted"), Some(false), "{quote}");
+    assert_eq!(json_bool(&quote, "dry_run"), Some(true), "{quote}");
+    // The registry projects the next epoch at the live rate.
+    let epoch = chain.current_epoch().await?;
+    let live_rate = chain.cumulative_rate(epoch + 1).await? - chain.cumulative_rate(epoch).await?;
+    for (key, want) in [("effective_mbps", mbps), ("rate_base", live_rate)] {
+        assert_eq!(
+            json_str(&quote, key),
+            Some(want.to_string().as_str()),
+            "{key}: {quote}"
+        );
+    }
+    assert_eq!(chain.projected_deposit(operator).await?, before);
     Ok(())
 }
 
@@ -286,41 +346,6 @@ async fn lapse_and_return() -> anyhow::Result<()> {
         .await?;
     let target = format!("{operator:#x}");
     let amount = format_ether(one_epoch);
-
-    // The quote prices the operator, not the payer, whose capacity differs. It
-    // sends nothing.
-    chain.declare_mbps(peer.operator(), 2 * HIGH_MBPS).await?;
-    let mbps = chain.effective_mbps(operator).await?;
-    assert_ne!(chain.effective_mbps(peer.operator_addr()).await?, mbps);
-    let out = run_node_cli(
-        &peer,
-        &[
-            "deposit",
-            "fund",
-            "--for",
-            &target,
-            "--amount",
-            &amount,
-            "--dry-run",
-            "--json",
-        ],
-    )
-    .await?;
-    let quote = last_json_line(&out)?;
-    assert_eq!(json_bool(&quote, "submitted"), Some(false), "{quote}");
-    assert_eq!(json_bool(&quote, "dry_run"), Some(true), "{quote}");
-    for (key, want) in [
-        ("effective_mbps", mbps),
-        ("rate_base", chain.current_rate().await?),
-    ] {
-        assert_eq!(
-            json_str(&quote, key),
-            Some(want.to_string().as_str()),
-            "{quote}"
-        );
-    }
-    assert_eq!(chain.projected_deposit(operator).await?, before);
-
     let out = run_node_cli(
         &peer,
         &[
