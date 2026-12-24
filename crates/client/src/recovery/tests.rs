@@ -309,28 +309,29 @@ async fn an_end_after_a_step_that_could_not_read_the_pool_names_the_read() {
     );
 }
 
-/// The end of a fetch whose step did top the pool up does not claim that
-/// nothing was sent, also when an earlier step of the fetch settled.
+/// A fetch that ends after a step that topped the pool up, or that could not,
+/// does not report an earlier step that settled.
 #[tokio::test]
-async fn an_end_after_a_top_up_does_not_report_an_earlier_settle() {
-    let gate = RecoveryGate::new();
-    let mut top_ups = 0;
+async fn an_end_after_a_later_step_does_not_report_an_earlier_settle() {
     let raised = U256::from(2_000u64);
-    let funder = FakeFunder::scripted(vec![
-        Recovery::Settled(settled(None)),
-        Recovery::ToppedUp(raised),
-    ]);
-    let _ = gate
-        .step(&funder, DEPOSIT, &mut top_ups, || DEPOSIT, U256::ZERO)
-        .await;
-    gate.record_verified(1);
-    let _ = gate
-        .step(&funder, DEPOSIT, &mut top_ups, || DEPOSIT, U256::ZERO)
-        .await;
-    let stepped = gate
-        .step(&funder, raised, &mut top_ups, || raised, U256::ZERO)
-        .await;
-    assert_matches!(stepped, Stepped::NoProgress(None), "{stepped:?}");
+    for later in [Recovery::ToppedUp(raised), Recovery::Unavailable] {
+        let gate = RecoveryGate::new();
+        let mut top_ups = 0;
+        let funder = FakeFunder::scripted(vec![Recovery::Settled(settled(None)), later.clone()]);
+        for _ in 0..2 {
+            let _ = gate
+                .step(&funder, DEPOSIT, &mut top_ups, || DEPOSIT, U256::ZERO)
+                .await;
+            if funder.calls().len() == 1 {
+                gate.record_verified(1);
+            }
+        }
+        assert_eq!(funder.calls().len(), 2, "{later:?}");
+        let stepped = gate
+            .step(&funder, raised, &mut top_ups, || raised, U256::ZERO)
+            .await;
+        assert_matches!(stepped, Stepped::NoProgress(None), "{later:?}: {stepped:?}");
+    }
 }
 
 /// A settling step opens the settle window, as a top-up does, and counts as a
