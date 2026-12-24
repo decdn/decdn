@@ -1349,8 +1349,8 @@ impl StreamError {
 
 /// Why a [`Voucher`] was rejected (ADR 005 §`VoucherRejected` semantics).
 ///
-/// The first seven variants, [`Self::BadPreimage`], and [`Self::UnderFold`]
-/// mirror `decdn_incentive::PoolError` ∪ `VoucherError` one-to-one; the
+/// The first seven variants, [`Self::BadPreimage`], [`Self::UnderFold`], and
+/// [`Self::ClaimOverflow`] mirror `decdn_incentive::PoolError` ∪ `VoucherError` one-to-one; the
 /// handler-side conversion `voucher_reject_reason` matches those exhaustively
 /// so a new `PoolError` variant fails to compile until this enum is extended
 /// (ADR 005 § `VoucherRejected` semantics). The other variants are emitted directly by the
@@ -1498,6 +1498,13 @@ pub enum VoucherRejectReason {
     /// payer's amount — so the payer surfaces it as terminal.
     /// `PoolError::UnderFold`.
     UnderFold,
+    /// The lane's claimed bytes, the voucher's `bytes_delivered` plus the chunks
+    /// the live chain proved, do not fit `uint64`. On-chain the same claim is
+    /// rejected `ClaimOverflow`, so it can never pay. A payer bug: no lane
+    /// delivers that many bytes. Byte counts are cumulative, so no later proof
+    /// on the lane helps, and the reject carries no watermark bundle.
+    /// `PoolError::ClaimOverflow`.
+    ClaimOverflow,
 }
 
 impl VoucherRejectReason {
@@ -1560,7 +1567,8 @@ impl VoucherRejectReason {
             | Self::UnanchoredPreimage
             | Self::ChunkPriceMismatch
             | Self::Underpaid
-            | Self::UnderFold => true,
+            | Self::UnderFold
+            | Self::ClaimOverflow => true,
         }
     }
 }

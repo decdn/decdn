@@ -136,17 +136,18 @@ pub trait PoolView: Send + Sync + std::fmt::Debug {
     /// solvency). A signer's `cap` is shared across every provider, so a signer
     /// that has drawn its full `cap` at other nodes is uncashable here.
     ///
-    /// - `Some(SignerAuthorization::Unregistered)` — no on-chain constraint. An
-    ///   unregistered signer (it has spent nothing on-chain, so it admits on its
-    ///   presented capability) or no chain wired.
+    /// - `Some(SignerAuthorization::Unregistered)` — the pool holds no
+    ///   registration for the signer. It has spent nothing on-chain, and it admits
+    ///   only on a capability that the request presents and the node can register.
     /// - `Some(SignerAuthorization::Registered { .. })` — the registered terms and
     ///   the signer's `spent` at the read.
     /// - `None` — the on-chain read faulted or found no round in time, and no
     ///   fresh read of this signer is held. The caller refuses it as unconfirmed
     ///   rather than fail open.
     ///
-    /// The default reports every signer unregistered: the bare [`PoolProjection`]
-    /// and test doubles hold no chain. The production wrapper
+    /// The default puts no on-chain constraint on a signer, a registration with
+    /// no spend and no limit: the bare [`PoolProjection`] and test doubles hold
+    /// no chain. The production wrapper
     /// ([`crate::payment_settlement::ResolvingPoolView`]) overrides it with one
     /// batched signer read per `(pool, signer)` that answers for
     /// [`POOL_REFRESH_INTERVAL`].
@@ -157,7 +158,11 @@ pub trait PoolView: Send + Sync + std::fmt::Debug {
         priority: ReadPriority,
     ) -> Option<SignerAuthorization> {
         let _ = (pool_id, signer, priority);
-        Some(SignerAuthorization::Unregistered)
+        Some(SignerAuthorization::Registered {
+            cap: u64::MAX,
+            expiry: u64::MAX,
+            spent: 0,
+        })
     }
 
     /// The mid-stream signer-drain read: a `signer`'s total on-chain `spent` across

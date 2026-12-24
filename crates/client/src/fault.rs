@@ -358,7 +358,8 @@ const fn voucher_cause(reason: VoucherRejectReason, has_bundle: bool) -> Cause {
         | VoucherRejectReason::Underpaid
         | VoucherRejectReason::SpendingCapExhausted
         | VoucherRejectReason::SignerCapExhausted
-        | VoucherRejectReason::CapabilityExpired => Cause::DeadLane(reason),
+        | VoucherRejectReason::CapabilityExpired
+        | VoucherRejectReason::ClaimOverflow => Cause::DeadLane(reason),
     }
 }
 

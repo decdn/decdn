@@ -21,11 +21,11 @@
 //! - **Pool reads.** The serve path's `{owner, remaining, lifecycle}` comes from
 //!   pool reads held in a [`PoolProjection`]: one on an admission that holds
 //!   no fresh read, batched with the other admissions' reads into one
-//!   `getPoolsByIds` call, and a `getPool` refresh every
+//!   `getPoolsByIds` call, and a batched refresh every
 //!   [`crate::pool_view::POOL_REFRESH_INTERVAL`] of every
 //!   pool with a live lane, with a `getAuthorizations` read of that pool's live
-//!   signers. The redeemer reads `getPool` before a submit for a pool it holds
-//!   no fresh read of. A read that finds a pool `Closed` forgets its lanes.
+//!   signers. The redeemer reads a pool it holds no fresh read of before a
+//!   submit, in the same batches. A read that finds a pool `Closed` forgets its lanes.
 //! - **Redemption (chunk and idle floors + on-shutdown).** On a redeem hint (a
 //!   [`LaneKey`]) emitted by the voucher-accept path, the node reads the lane's
 //!   owed voucher and its cached paid watermark and plans the lane for
@@ -920,11 +920,11 @@ fn compact_signature(sig: &[u8]) -> Result<(B256, B256)> {
     Ok((r, B256::from(vs)))
 }
 
-/// How many pre-redeem and refresh `getPool` reads run at once.
+/// How many pre-redeem and refresh `getPoolsByIds` calls run at once.
 const POOL_READ_CONCURRENCY: usize = 8;
 
-/// Bound on each pre-redeem and refresh `getPool` read. A hung endpoint costs
-/// one wave of reads, whose first fault stops the batch.
+/// Bound on each pre-redeem and refresh `getPoolsByIds` call. A hung endpoint
+/// costs one wave of calls, whose first fault stops the reads.
 const POOL_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The lanes of a pool a read found `Closed` (the owner reclaimed it), the dead
@@ -1704,39 +1704,59 @@ fn status_of(pool: &PaymentPool::Pool) -> Option<PoolStatus> {
     })
 }
 
-/// Read `pools` with `getPool`, at most [`POOL_READ_CONCURRENCY`] at once, and
+/// Read `pools` with `getPoolsByIds`, at most [`WATERMARK_READ_BATCH_MAX`] a
+/// call and [`POOL_READ_CONCURRENCY`] calls at once, and
 /// hold each answer in `projection`: a servable pool's read, a `Closed` pool
 /// dropped and queued for lane cleanup, an absent pool dropped. The first
-/// fault stops the reads, so an RPC outage costs one wave of read timeouts.
+/// fault stops the reads, so an RPC outage costs one wave of read timeouts. An
+/// answer of the wrong length is a fault: its order says nothing about which
+/// pool each entry is for.
 /// Returns whether a read faulted.
 async fn read_pools<P: Provider + Clone>(
     contract: &PaymentPool::PaymentPoolInstance<P>,
     pools: &[PoolId],
     projection: &PoolProjection,
 ) -> bool {
-    let mut reads = futures_util::stream::iter(pools.iter().copied())
-        .map(|pool_id| async move {
-            let call = contract.getPool(pool_id);
-            let read = timed(Some(POOL_READ_TIMEOUT), "getPool", call.call()).await;
-            (pool_id, read)
+    let chunks: Vec<Vec<PoolId>> = pools
+        .chunks(WATERMARK_READ_BATCH_MAX)
+        .map(<[PoolId]>::to_vec)
+        .collect();
+    let mut reads = futures_util::stream::iter(chunks)
+        .map(|chunk| async move {
+            let call = contract.getPoolsByIds(chunk.clone());
+            let read = timed(Some(POOL_READ_TIMEOUT), "getPoolsByIds", call.call())
+                .await
+                .and_then(|answers| {
+                    anyhow::ensure!(
+                        answers.len() == chunk.len(),
+                        "getPoolsByIds returned {} answers for {} pools",
+                        answers.len(),
+                        chunk.len()
+                    );
+                    Ok(answers)
+                });
+            (chunk, read)
         })
         .buffer_unordered(POOL_READ_CONCURRENCY);
-    while let Some((pool_id, read)) = reads.next().await {
-        match read {
-            Ok(pool) => match status_of(&pool) {
+    while let Some((chunk, read)) = reads.next().await {
+        let answers = match read {
+            Ok(answers) => answers,
+            Err(err) => {
+                warn!(
+                    error = %sanitize_err_chain(&err),
+                    pools = chunk.len(),
+                    "getPoolsByIds failed; the unread pools wait for the next attempt"
+                );
+                return true;
+            }
+        };
+        for (pool_id, pool) in chunk.into_iter().zip(&answers) {
+            match status_of(pool) {
                 Some(status) => projection.record_read(pool_id, status),
                 None if matches!(pool.status, PaymentPool::Status::Closed) => {
                     projection.mark_closed(pool_id);
                 }
                 None => projection.forget(pool_id),
-            },
-            Err(err) => {
-                warn!(
-                    error = %sanitize_err_chain(&err),
-                    %pool_id,
-                    "getPool failed; the unread pools wait for the next attempt"
-                );
-                return true;
             }
         }
     }
@@ -2095,6 +2115,9 @@ struct PlannedLane {
     /// ([`reconcile_onchain_watermarks`]) drops a lane whose on-chain watermark
     /// already reaches this, and recomputes `unredeemed` from the fresh read.
     owed: U256,
+    /// The part of the claim the chain has not paid. Before the lanes are dealt
+    /// into chunks, [`cap_to_remaining`] lowers it to what the lane's pool can
+    /// still pay, so the redemption floors measure the payout.
     unredeemed: U256,
     /// The lane accepted no voucher for [`idle_secs`] ([`is_idle`]), so it
     /// redeems on the idle floor ([`RedeemFloors::idle`]).
@@ -3365,8 +3388,8 @@ fn record_tx_failure(span: &tracing::Span, outcome: &'static str, tx: Option<TxH
     span.record("otel.status_code", "ERROR");
 }
 
-/// Read `getPool` for every pool of `plans` the projection holds no fresh read
-/// of ([`PoolProjection::fresh`]), and drop each lane whose pool cannot pay now
+/// Read every pool of `plans` the projection holds no fresh read
+/// of ([`PoolProjection::fresh`], [`read_pools`]), and drop each lane whose pool cannot pay now
 /// ([`pool_is_redeemable`]). A lane on a pool that is closed or closing past its
 /// deadline is rejected as `PoolClosed`, and would be rejected again on every
 /// sweep. A live pool's read is at most one refresh interval
@@ -3376,14 +3399,14 @@ fn record_tx_failure(span: &tracing::Span, outcome: &'static str, tx: Option<TxH
 /// faulted, was not sent, or the chain shows the pool absent or `Closed`) stays
 /// out of this cycle and counts on `redemption_skipped_pool_unresolved`. A lane
 /// whose pool resolved but cannot pay counts on `redemption_skipped_insolvent`.
-/// A `Closed` pool is queued for lane cleanup. Returns the kept lanes and
-/// whether a read faulted.
+/// A `Closed` pool is queued for lane cleanup. Returns the kept lanes, what
+/// each of their pools has remaining, and whether a read faulted.
 async fn resolve_unknown_pools<P: Provider + Clone>(
     contract: &PaymentPool::PaymentPoolInstance<P>,
     plans: Vec<PlannedLane>,
     pool_view: &PoolProjection,
     metrics: &Arc<Metrics>,
-) -> (Vec<PlannedLane>, bool) {
+) -> (Vec<PlannedLane>, HashMap<PoolId, U256>, bool) {
     let unknown: Vec<PoolId> = plans
         .iter()
         .map(|plan| plan.pool_id)
@@ -3394,6 +3417,7 @@ async fn resolve_unknown_pools<P: Provider + Clone>(
     let read_failed = read_pools(contract, &unknown, pool_view).await;
     let now = unix_now();
     let mut kept = Vec::with_capacity(plans.len());
+    let mut remaining = HashMap::new();
     let (mut unresolved, mut insolvent) = (0u64, 0u64);
     for plan in plans {
         match pool_view.snapshot(plan.pool_id) {
@@ -3401,7 +3425,10 @@ async fn resolve_unknown_pools<P: Provider + Clone>(
             Some(status) if !pool_is_redeemable(Some(status), now) => {
                 insolvent = insolvent.saturating_add(1);
             }
-            Some(_) => kept.push(plan),
+            Some(status) => {
+                remaining.insert(plan.pool_id, status.remaining);
+                kept.push(plan);
+            }
         }
     }
     if unresolved > 0 {
@@ -3410,7 +3437,31 @@ async fn resolve_unknown_pools<P: Provider + Clone>(
     if insolvent > 0 {
         metrics.redemption_skipped_insolvent_by(insolvent);
     }
-    (kept, read_failed)
+    (kept, remaining, read_failed)
+}
+
+/// Give what each pool has `remaining` to its lanes, from the largest claim
+/// down: a lane's `unredeemed` becomes what the pool can still pay it, and a
+/// lane the pool cannot reach drops until the pool holds more. A redemption
+/// pays at most the pool's remaining balance, whatever its lanes claim, so the
+/// floors have to measure the balance. Returns the kept lanes and the count
+/// dropped.
+fn cap_to_remaining(
+    mut plans: Vec<PlannedLane>,
+    mut remaining: HashMap<PoolId, U256>,
+) -> (Vec<PlannedLane>, u64) {
+    let planned = plans.len();
+    plans.sort_by_key(|plan| Reverse(plan.unredeemed));
+    plans.retain_mut(|plan| {
+        let Some(left) = remaining.get_mut(&plan.pool_id) else {
+            return false;
+        };
+        plan.unredeemed = plan.unredeemed.min(*left);
+        *left = left.saturating_sub(plan.unredeemed);
+        !plan.unredeemed.is_zero()
+    });
+    let dropped = planned.saturating_sub(plans.len());
+    (plans, dropped as u64)
 }
 
 /// Chunk planned lanes under the redemption floors + voucher-count cap and
@@ -3426,7 +3477,9 @@ async fn resolve_unknown_pools<P: Provider + Clone>(
 /// floor, it returns before [`reconcile_onchain_watermarks`] when the whole
 /// set's cached `unredeemed` is below the chunk floor. The cached paid
 /// watermark can only lag the chain, so a fresh read can only lower
-/// `unredeemed`, and no chunk after the read can hold more than the whole set.
+/// `unredeemed`, and so can the pool's remaining balance
+/// ([`cap_to_remaining`]). No chunk after the reads can hold more than the
+/// whole set.
 /// The gate is on the total, not per chunk, because a lane the read drops can
 /// shrink the chunk count and re-pack lanes from a failing chunk into one that
 /// clears. A sub-floor hint therefore costs no `eth_call`. At a zero chunk
@@ -3473,7 +3526,8 @@ async fn redeem_planned_lanes<P: Provider + Clone>(
     // Every submitted lane's pool must be known to the projection and able to
     // pay: a lane on a pool that is closed, or closing past its deadline, is
     // rejected as `PoolClosed` and spends gas for nothing.
-    let (plans, resolve_failed) = resolve_unknown_pools(contract, plans, pool_view, metrics).await;
+    let (plans, remaining, resolve_failed) =
+        resolve_unknown_pools(contract, plans, pool_view, metrics).await;
     // Last check before spending gas: reconcile against the on-chain watermark
     // and drop lanes the chain already shows settled, so a missed receipt or a
     // concurrent redeemer can never cost a no-op `redeemMany`.
@@ -3481,6 +3535,10 @@ async fn redeem_planned_lanes<P: Provider + Clone>(
     let (plans, read_failed) = reconcile_onchain_watermarks(contract, plans, metrics).await;
     record_reconciled_paid(store.as_ref(), &owed, &plans, read_failed);
     let read_failed = read_failed || resolve_failed;
+    let (plans, unpayable) = cap_to_remaining(plans, remaining);
+    if unpayable > 0 {
+        metrics.redemption_skipped_insolvent_by(unpayable);
+    }
     let chunks = chunk_redemptions(plans, floors, max_vouchers);
     if chunks.is_empty() {
         return read_failed;

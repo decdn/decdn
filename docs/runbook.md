@@ -597,7 +597,7 @@ alone cannot tell them apart — this is why the log line exists:
    refundable floor `M`, cannot cover one chunk. Nothing is wrong with this
    node. Expect a low background rate.
 2. **This node's pool read is older than an on-chain top-up.** The seller's view
-   of a pool's deposit comes from a `getPool` read that lives for 30 seconds,
+   of a pool's deposit comes from a pool read that lives for 30 seconds,
    so a client that just topped up can be refused until the next read. A
    view that stays stale means the reads fail. Funded clients are being turned
    away and will route elsewhere.

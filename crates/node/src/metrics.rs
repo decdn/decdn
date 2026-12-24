@@ -429,6 +429,14 @@ pub struct DecdnMetrics {
     /// each read of an empty wallet, and `decdn node status` shows the last
     /// read on its `pull_through=` line.
     pub buyer_wallet_usdc: Gauge,
+    /// `decdn_operator_gas_gwei`: the operator key's gas balance in gwei, the
+    /// lowest over the payment chains this node accepts.
+    ///
+    /// The key pays the gas of every redemption, so at zero the node still
+    /// serves and collects nothing. Read at start and every five minutes. A
+    /// failed read keeps the last balance, and the gauge reads zero until a
+    /// first read succeeds.
+    pub operator_gas_gwei: Gauge,
     /// `decdn_buyer_lane_seed_failures_total`: this node could not establish a
     /// lane's already-paid watermark, so it refused the pull rather than
     /// resuming the lane from zero.
@@ -852,7 +860,8 @@ pub struct DecdnMetrics {
     pub redemption_failures: Counter,
     /// Lanes the redeemer held or dropped for the pool's chain-observed
     /// solvency (`pool_is_redeemable`, ADR 003): a drained `Open` pool is held
-    /// for a top-up, and a drained `Closing` pool, or one whose close deadline
+    /// for a top-up, a lane that the pool's balance does not reach after its
+    /// larger claims (`cap_to_remaining`) waits for one, and a drained `Closing` pool, or one whose close deadline
     /// falls within the redeemer's landing slack, is dropped.
     /// Counted once per skipped lane per planning pass. A sustained non-zero
     /// rate means real unredeemed value is stuck behind pools this node can no
@@ -877,7 +886,7 @@ pub struct DecdnMetrics {
     /// `decdn_redemption_skipped_rejected_total`.
     pub redemption_skipped_rejected: Counter,
     /// Lanes the redeemer kept out of a submit because their pool stayed
-    /// unknown after its pre-submit `getPool`: the read faulted, a fault ended
+    /// unknown after its pre-submit read: the read faulted, a fault ended
     /// the reads before this pool's, or the chain shows the pool absent or
     /// `Closed`. A fault clears on a later cycle; an absent or `Closed` pool
     /// logs a `warn!` naming it and stays out. Counted once per skipped lane per
@@ -2596,6 +2605,11 @@ impl Metrics {
         self.decdn.buyer_wallet_usdc.set(sat_u256(balance));
     }
 
+    /// Publish the operator key's lowest gas balance over the payment chains.
+    pub(crate) fn set_operator_gas_gwei(&self, balance: U256) {
+        self.decdn.operator_gas_gwei.set(sat_u256(balance));
+    }
+
     /// Count a refused pull whose lane watermark could not be established.
     pub(crate) fn buyer_lane_seed_failure(&self) {
         self.decdn.buyer_lane_seed_failures.inc();
@@ -2958,8 +2972,8 @@ recorders! {
     /// (ADR 003 §Revocation).
     redemption_skipped_expired => redemption_skipped_expired.inc();
 
-    /// `n` lanes were held or dropped by `pool_is_redeemable` in one planning
-    /// pass (ADR 003); the batched form of `redemption_skipped_insolvent`.
+    /// `n` lanes were held or dropped by `pool_is_redeemable` or
+    /// `cap_to_remaining` in one planning pass (ADR 003); the batched form of `redemption_skipped_insolvent`.
     redemption_skipped_insolvent_by(n: u64) => redemption_skipped_insolvent.inc_by(n);
 
     /// A landed `redeemMany`'s `ClaimsRejected` named `n` claims.
@@ -2970,7 +2984,7 @@ recorders! {
     redemption_skipped_rejected_by(n: u64) => redemption_skipped_rejected.inc_by(n);
 
     /// `n` lanes were kept out of a submit because their pool stayed unknown
-    /// after the pre-submit `getPool` (`resolve_unknown_pools`).
+    /// after the pre-submit pool read (`resolve_unknown_pools`).
     redemption_skipped_pool_unresolved_by(n: u64) => redemption_skipped_pool_unresolved.inc_by(n);
 
     /// No admit round took an admission chain read within its wait.

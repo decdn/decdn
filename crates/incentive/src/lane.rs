@@ -576,7 +576,8 @@ impl LaneState {
     ///
     /// [`PoolError::BadPreimage`] when the value does not reach the live tip in
     /// `index − verified` steps; [`PoolError::CapExceeded`] when the reveal would
-    /// push the claim past the capability's cap.
+    /// push the claim past the capability's cap; [`PoolError::ClaimOverflow`]
+    /// when it would push the claim's byte count past `uint64`.
     pub fn advance_preimage_verified(
         &self,
         root: B256,
@@ -635,7 +636,22 @@ impl LaneState {
                 got: claimed,
             });
         }
+        next.check_claim_width()?;
         Ok((next, applied))
+    }
+
+    /// Refuse a lane whose byte claim, the signed anchor plus the chunks its
+    /// chain proved, does not fit `uint64`. The contract rejects such a claim
+    /// `ClaimOverflow`, so it never pays. The money axis needs no check of its
+    /// own: the cap that binds it is a `uint64`.
+    fn check_claim_width(&self) -> Result<(), PoolError> {
+        let got = self
+            .last_bytes_delivered
+            .saturating_add(self.chain.accrued_bytes());
+        if got > U256::from(u64::MAX) {
+            return Err(PoolError::ClaimOverflow { got });
+        }
+        Ok(())
     }
 
     /// The tracked epoch `root` names, if it is the one the lane meters against.
@@ -663,6 +679,7 @@ impl LaneState {
     /// - `voucher.amount <= self.cap`, and on a voucher that repeats the live
     ///   root, `voucher.amount + verified_index × voucher.chunk_price <= self.cap`
     /// - a voucher under a new root folds the live chain's frontier
+    /// - the claim's byte count, `verified_index` chunks included, fits `uint64`
     ///
     /// The serve loop recovers the (watermark-independent) signature OUTSIDE the
     /// per-lane lock so concurrent same-lane streams do not serialize on the
@@ -687,7 +704,8 @@ impl LaneState {
     /// # Errors
     ///
     /// [`PoolError::AmountRegression`], [`PoolError::BytesRegression`],
-    /// [`PoolError::CapExceeded`], or [`PoolError::UnderFold`].
+    /// [`PoolError::CapExceeded`], [`PoolError::UnderFold`], or
+    /// [`PoolError::ClaimOverflow`].
     pub fn advance_presigned(
         &self,
         signed: &SignedVoucher,
@@ -815,6 +833,7 @@ impl LaneState {
 
         next.last_amount = signed.voucher.amount;
         next.last_bytes_delivered = signed.voucher.bytes_delivered;
+        next.check_claim_width()?;
         // Retain the signature so the seller path can submit this exact voucher
         // to the on-chain `PaymentPool.redeem`. Same `r‖s‖v` encoding as the
         // wire form in `client_bridge`; `Signature::as_bytes` is exactly 65
@@ -924,9 +943,9 @@ impl std::fmt::Display for FoldAxis {
 /// Failure modes for [`LaneState::advance_presigned`] and
 /// [`LaneState::advance_preimage_verified`].
 ///
-/// [`PoolError::CapExceeded`] and [`PoolError::BadPreimage`] map to an
-/// on-chain `PaymentPool.redeem` revert; off-chain we surface them before they
-/// cost gas. The ordering and fold guards ([`PoolError::AmountRegression`],
+/// [`PoolError::CapExceeded`], [`PoolError::BadPreimage`] and
+/// [`PoolError::ClaimOverflow`] map to a claim the on-chain `PaymentPool` does
+/// not pay; off-chain we surface them before they cost gas. The ordering and fold guards ([`PoolError::AmountRegression`],
 /// [`PoolError::BytesRegression`], [`PoolError::UnderFold`]) have no revert —
 /// redemption is cumulative — and keep the node's own ledger consistent.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -991,6 +1010,15 @@ pub enum PoolError {
         index: u8,
         /// Index of the tip the lane has verified to.
         verified: u8,
+    },
+    /// The claim's byte count, the voucher's `bytes_delivered` plus the chunks
+    /// the live chain proved, does not fit `uint64`. Terminal: byte counts are
+    /// cumulative, so no later proof on the lane fits either, and the contract
+    /// rejects the claim `ClaimOverflow`.
+    #[error("claimed bytes {got} do not fit uint64")]
+    ClaimOverflow {
+        /// The claim's byte count.
+        got: U256,
     },
 }
 

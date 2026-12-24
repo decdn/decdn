@@ -501,6 +501,17 @@ impl ClientHandler {
     }
 }
 
+/// Why capability intake returned no lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapabilityDrop {
+    /// The capability cannot register: malformed, expired, or signed by neither
+    /// the pool owner nor an active issuer.
+    Unusable,
+    /// The issuer read faulted or found no read round in time, so nothing says
+    /// whether the capability can register.
+    IssuerUnconfirmed,
+}
+
 /// Server-side classification of a `serve_stream` refusal, used to pick the
 /// per-reason reject counter (#876). Finer-grained than the wire `StreamError`,
 /// which carries only the three open-time refusal classes (ADR 005 §Open-time
@@ -552,13 +563,15 @@ enum ServeRejectReason {
         proven: bool,
     },
     /// The request's voucher signer cannot pay: its live on-chain registration
-    /// has `cap − spent` below a serve floor. A signer's `cap` is shared across
-    /// every provider (ADR 003 §Pool solvency), so a "spent" capability — one
-    /// whose signer has already drawn its full `cap` at other nodes — is
-    /// uncashable here: the node would serve for vouchers it could never redeem.
-    /// The owner raises the signer's cap or delegates a fresh capability. Ships
-    /// [`StreamError::Unfunded`] (see [`Self::wire_error`]): the gate keys on a
-    /// verified binding for a registered signer, so the requester is proven.
+    /// has `cap − spent` below a serve floor, or it has no registration and the
+    /// request presents no capability this node can register. A signer's `cap` is
+    /// shared across every provider (ADR 003 §Pool solvency), so a "spent"
+    /// capability — one whose signer has already drawn its full `cap` at other
+    /// nodes — is uncashable here: the node would serve for vouchers it could
+    /// never redeem. The owner raises the signer's cap or delegates a fresh
+    /// capability. Ships [`StreamError::Unfunded`] (see [`Self::wire_error`]): the
+    /// gate runs only for a requester that holds a lane here or presents a
+    /// verified capability, so the requester is proven.
     SignerCapExhausted,
     /// The request's voucher signer holds an on-chain registration at or past
     /// its expiry, or its lane's capability is inside this node's expiry margin
@@ -1617,7 +1630,7 @@ impl ClientHandler {
 
     /// Verify a capability presented at session start (ADR 003 §Capability
     /// delegation) against the on-chain pool owner and its issuers, and return
-    /// the lane it authorizes, or `None` when the grant drops. The caller
+    /// the lane it authorizes, or why the grant drops. The caller
     /// registers the lane ([`Self::register_grant`]) once the request passes its
     /// funding gates, so the voucher path serves it and the redeemer can
     /// land it with the lane's next redemption. `signer` is the
@@ -1644,7 +1657,8 @@ impl ClientHandler {
     /// `decdn_capability_intake_dropped_total`: to the client, a drop is an
     /// unknown-lane refusal, the same as an ordinary miss. A peer can present a
     /// wrong-owner grant at any rate, so that `warn!` line is throttled.
-    #[allow(clippy::cognitive_complexity)] // linear decode → recover → compare sequence.
+    // Linear decode → recover → compare sequence.
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     async fn verify_capability(
         &self,
         deployment: Deployment,
@@ -1653,9 +1667,11 @@ impl ClientHandler {
         pool_owner: Address,
         capability: &decdn_protocol::client::WireCapability,
         priority: crate::pool_view::ReadPriority,
-    ) -> Option<LaneState> {
+    ) -> Result<LaneState, CapabilityDrop> {
         use crate::metrics::CapabilityIntakeDropReason;
-        let route = self.pool_route(deployment)?;
+        let route = self
+            .pool_route(deployment)
+            .ok_or(CapabilityDrop::Unusable)?;
         let spending_cap = capability.spending_cap;
         let expiry = capability.expiry;
         // The on-chain `PaymentPool` reads an expiry of `0` as already expired
@@ -1667,7 +1683,7 @@ impl ClientHandler {
             tracing::debug!(%pool_id, %signer, "dropping capability: expiry 0 is never redeemable");
             self.metrics
                 .capability_intake_dropped(CapabilityIntakeDropReason::ExpiryZero);
-            return None;
+            return Err(CapabilityDrop::Unusable);
         }
         // Only the common EOA (65-byte) owner signature is recoverable off-chain;
         // a contract-wallet signature is dropped rather than persisted unverified.
@@ -1675,13 +1691,13 @@ impl ClientHandler {
             tracing::debug!(%pool_id, %signer, "dropping capability: owner signature is not a recoverable EOA signature");
             self.metrics
                 .capability_intake_dropped(CapabilityIntakeDropReason::NotEoaSignature);
-            return None;
+            return Err(CapabilityDrop::Unusable);
         };
         let Ok(signature) = alloy::primitives::Signature::from_raw(&sig_bytes) else {
             tracing::debug!(%pool_id, %signer, "dropping capability: malformed owner signature");
             self.metrics
                 .capability_intake_dropped(CapabilityIntakeDropReason::MalformedSignature);
-            return None;
+            return Err(CapabilityDrop::Unusable);
         };
         let grant = SignedCapability {
             capability: Capability {
@@ -1726,7 +1742,7 @@ impl ClientHandler {
                         }
                         self.metrics
                             .capability_intake_dropped(CapabilityIntakeDropReason::WrongOwner);
-                        return None;
+                        return Err(CapabilityDrop::Unusable);
                     }
                     None => {
                         tracing::debug!(
@@ -1738,7 +1754,7 @@ impl ClientHandler {
                         self.metrics.capability_intake_dropped(
                             CapabilityIntakeDropReason::IssuerUnconfirmed,
                         );
-                        return None;
+                        return Err(CapabilityDrop::IssuerUnconfirmed);
                     }
                 }
             }
@@ -1751,7 +1767,7 @@ impl ClientHandler {
                 );
                 self.metrics
                     .capability_intake_dropped(CapabilityIntakeDropReason::InvalidSignature);
-                return None;
+                return Err(CapabilityDrop::Unusable);
             }
         }
 
@@ -1782,7 +1798,7 @@ impl ClientHandler {
             decdn_incentive::LaneChain::NONE,
         );
         lane.owner_sig = Some(signature.as_bytes());
-        Some(lane)
+        Ok(lane)
     }
 
     /// Whether `key` is an active issuer of `pool_id`: `Some(true)` when the

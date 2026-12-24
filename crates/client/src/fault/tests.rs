@@ -54,6 +54,7 @@ fn an_unhealed_rejection_scopes_to_its_source() {
         VoucherRejectReason::Underpaid,
         VoucherRejectReason::UnderFold,
         VoucherRejectReason::AmountRegression,
+        VoucherRejectReason::ClaimOverflow,
     ] {
         assert_eq!(classify(&rejected(reason)), Fault::Source, "{reason:?}");
         assert_eq!(

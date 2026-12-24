@@ -254,12 +254,17 @@ fn resolved_lifecycle_skips_zero_owner_and_closed() {
     assert_eq!(resolved_lifecycle(&closed), None);
 }
 
-/// The ABI-encoded `getPoolsByIds` answer of a one-pool admit batch.
+/// The ABI-encoded `getPoolsByIds` answer of a one-pool batch.
 fn pools_answer(pool: PaymentPool::Pool) -> Bytes {
+    pools_answers(&[pool])
+}
+
+/// The ABI-encoded `getPoolsByIds` answer of a batch of `pools`.
+fn pools_answers(pools: &[PaymentPool::Pool]) -> Bytes {
     use alloy::sol_types::SolCall;
-    Bytes::from(PaymentPool::getPoolsByIdsCall::abi_encode_returns(&vec![
-        pool,
-    ]))
+    Bytes::from(PaymentPool::getPoolsByIdsCall::abi_encode_returns(
+        &pools.to_vec(),
+    ))
 }
 
 /// A mocked provider whose `eth_call` queue returns one admit batch that
@@ -683,8 +688,6 @@ fn mocked_contract() -> (
 /// for lane cleanup, and drops an absent one.
 #[tokio::test]
 async fn read_pools_records_each_answer() {
-    use alloy::sol_types::SolValue;
-
     let owner = Address::from([7u8; 20]);
     let (open, closed, absent) = (
         B256::repeat_byte(0x46),
@@ -693,21 +696,16 @@ async fn read_pools_records_each_answer() {
     );
     let projection = PoolProjection::new();
     projection.record_read(absent, seed(1_000, 0));
-    for (pool_id, answer) in [
-        (
-            open,
-            PaymentPool::Pool {
-                totalRedeemed: 700,
-                ..pool(owner, PaymentPool::Status::Open, 0)
-            },
-        ),
-        (closed, pool(owner, PaymentPool::Status::Closed, 0)),
-        (absent, pool(Address::ZERO, PaymentPool::Status::Open, 0)),
-    ] {
-        let (contract, asserter) = mocked_contract();
-        asserter.push_success(&Bytes::from(answer.abi_encode()));
-        assert!(!read_pools(&contract, &[pool_id], &projection).await);
-    }
+    let (contract, asserter) = mocked_contract();
+    asserter.push_success(&pools_answers(&[
+        PaymentPool::Pool {
+            totalRedeemed: 700,
+            ..pool(owner, PaymentPool::Status::Open, 0)
+        },
+        pool(owner, PaymentPool::Status::Closed, 0),
+        pool(Address::ZERO, PaymentPool::Status::Open, 0),
+    ]));
+    assert!(!read_pools(&contract, &[open, closed, absent], &projection).await);
     assert_eq!(
         projection.snapshot(open).map(|s| s.remaining),
         Some(U256::from(300u64))
@@ -715,6 +713,51 @@ async fn read_pools_records_each_answer() {
     assert!(projection.snapshot(closed).is_none());
     assert!(projection.snapshot(absent).is_none());
     assert_eq!(projection.take_closed(), vec![closed]);
+}
+
+/// `read_pools` sends one call for each [`WATERMARK_READ_BATCH_MAX`] pools, and
+/// each pool gets its own answer whatever call carried it.
+#[tokio::test]
+async fn read_pools_sends_one_call_for_each_full_batch() {
+    let owner = Address::from([7u8; 20]);
+    let pools: Vec<PoolId> = (0..=WATERMARK_READ_BATCH_MAX)
+        .map(|i| B256::from(U256::from(i)))
+        .collect();
+    let answer = |i: usize| PaymentPool::Pool {
+        deposit: i as u64 + 1,
+        ..pool(owner, PaymentPool::Status::Open, 0)
+    };
+    let projection = PoolProjection::new();
+    let (contract, asserter) = mocked_contract();
+    let full: Vec<_> = (0..WATERMARK_READ_BATCH_MAX).map(answer).collect();
+    asserter.push_success(&pools_answers(&full));
+    asserter.push_success(&pools_answers(&[answer(WATERMARK_READ_BATCH_MAX)]));
+    assert!(!read_pools(&contract, &pools, &projection).await);
+    assert!(asserter.read_q().is_empty(), "two calls");
+    for (i, pool_id) in pools.iter().enumerate() {
+        assert_eq!(
+            projection.snapshot(*pool_id).map(|s| s.remaining),
+            Some(U256::from(i as u64 + 1)),
+            "pool {i}"
+        );
+    }
+}
+
+/// An answer with fewer pools than were asked for says nothing about which
+/// pool each entry is, so it is a fault and records none of them.
+#[tokio::test]
+async fn read_pools_takes_a_short_answer_as_a_fault() {
+    let (first, second) = (B256::repeat_byte(0x4c), B256::repeat_byte(0x4d));
+    let projection = PoolProjection::new();
+    let (contract, asserter) = mocked_contract();
+    asserter.push_success(&pools_answer(pool(
+        Address::from([7u8; 20]),
+        PaymentPool::Status::Open,
+        0,
+    )));
+    assert!(read_pools(&contract, &[first, second], &projection).await);
+    assert!(projection.snapshot(first).is_none());
+    assert!(projection.snapshot(second).is_none());
 }
 
 /// A faulted read reports the fault and keeps the held read.
@@ -729,20 +772,22 @@ async fn read_pools_keeps_the_held_read_on_a_fault() {
     assert!(projection.snapshot(pool_id).is_some());
 }
 
-/// The live refresh reads `getPool` and `getAuthorizations` for the live pools
+/// The live refresh reads `getPoolsByIds` and `getAuthorizations` for the live pools
 /// and signers only, and drops the old reads of pools with no live lane.
 #[tokio::test(start_paused = true)]
 async fn refresh_live_reads_only_live_pools_and_drops_idle_reads() {
-    use alloy::sol_types::{SolCall, SolValue};
+    use alloy::sol_types::SolCall;
 
     let (live, idle) = (B256::repeat_byte(0x70), B256::repeat_byte(0x71));
     let signer = Address::from([0xa1; 20]);
     let (view, projection, asserter) = mocked_getpool_view(None);
     projection.record_read(idle, seed(1_000, 0));
     tokio::time::advance(POOL_REFRESH_INTERVAL).await;
-    asserter.push_success(&Bytes::from(
-        pool(Address::from([7u8; 20]), PaymentPool::Status::Open, 0).abi_encode(),
-    ));
+    asserter.push_success(&pools_answer(pool(
+        Address::from([7u8; 20]),
+        PaymentPool::Status::Open,
+        0,
+    )));
     asserter.push_success(&Bytes::from(
         PaymentPool::getAuthorizationsCall::abi_encode_returns(&vec![PaymentPool::Authorization {
             cap: 10,
@@ -754,7 +799,7 @@ async fn refresh_live_reads_only_live_pools_and_drops_idle_reads() {
         .await;
     assert!(
         asserter.read_q().is_empty(),
-        "one getPool, one getAuthorizations"
+        "one getPoolsByIds, one getAuthorizations"
     );
     assert!(projection.fresh(live).is_some());
     assert!(
@@ -2294,7 +2339,7 @@ fn partition_keeps_redeemable_and_counts_skips() {
 }
 
 /// A projection that holds pools `[1; 32]` to `[4; 32]` open and funded, so a
-/// redemption cycle submits their lanes without a pre-redeem `getPool`. A lane
+/// redemption cycle submits their lanes without a pre-redeem pool read. A lane
 /// on any other pool makes the cycle read that pool first, which a test's mock
 /// queue must answer.
 fn open_pools() -> PoolProjection {
@@ -4067,15 +4112,15 @@ async fn a_failed_strict_flush_skips_the_submit_without_a_chain_fault() -> Resul
 /// lanes without reading the pool again.
 #[tokio::test]
 async fn a_lane_on_an_unknown_pool_past_its_close_deadline_is_not_submitted() -> Result<()> {
-    use alloy::sol_types::SolValue;
-
     let metrics = Arc::new(Metrics::new());
     let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
     let projection = PoolProjection::new();
     let (contract, asserter) = mocked_contract();
-    asserter.push_success(&Bytes::from(
-        pool(Address::from([7u8; 20]), PaymentPool::Status::Closing, 1).abi_encode(),
-    ));
+    asserter.push_success(&pools_answer(pool(
+        Address::from([7u8; 20]),
+        PaymentPool::Status::Closing,
+        1,
+    )));
 
     for _ in 0..2 {
         let faulted = redeem_planned_lanes(
@@ -4107,13 +4152,100 @@ async fn a_lane_on_an_unknown_pool_past_its_close_deadline_is_not_submitted() ->
     )
 }
 
+/// Each `(pool, signer, unredeemed)` of `plans`, in signer order.
+fn values(plans: &[PlannedLane]) -> Vec<(u8, u8, u64)> {
+    let mut values: Vec<_> = plans
+        .iter()
+        .map(|plan| {
+            (
+                plan.pool_id.first().copied().unwrap_or_default(),
+                plan.key.signer.first().copied().unwrap_or_default(),
+                plan.unredeemed.saturating_to(),
+            )
+        })
+        .collect();
+    values.sort_unstable();
+    values
+}
+
+/// A pool's remaining goes to its lanes from the largest claim down. The lane
+/// it runs out on keeps what is left, a lane it does not reach drops, and one
+/// pool's lanes never draw on another's.
+#[test]
+fn a_pools_remaining_goes_to_its_largest_claims_first() {
+    let plans = vec![
+        planned(1, 0, 100, false),
+        planned(1, 1, 700, false),
+        planned(1, 2, 400, false),
+        planned(2, 3, 50, false),
+    ];
+    let remaining = HashMap::from([
+        (PoolId::from([1; 32]), U256::from(1_000u64)),
+        (PoolId::from([2; 32]), U256::from(1_000u64)),
+    ]);
+    let (kept, dropped) = cap_to_remaining(plans, remaining);
+    assert_eq!(values(&kept), [(1, 1, 700), (1, 2, 300), (2, 3, 50)]);
+    assert_eq!(dropped, 1);
+    assert!(
+        kept.iter().any(|plan| plan.owed == U256::from(400u64)),
+        "the claim itself is unchanged"
+    );
+}
+
+/// A pool that can pay less than the floors defers its lanes, however much
+/// they claim. Nothing is submitted, and nothing faults.
+#[tokio::test]
+async fn the_floors_measure_what_the_pool_can_pay() -> Result<()> {
+    use alloy::sol_types::SolCall;
+
+    let metrics = Arc::new(Metrics::new());
+    let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
+    let projection = PoolProjection::new();
+    projection.record_read(PoolId::from([1u8; 32]), seed(1, 0));
+    let (contract, asserter) = mocked_contract();
+    asserter.push_success(&Bytes::from(
+        PaymentPool::getWatermarksCall::abi_encode_returns(&vec![lane(0); 3]),
+    ));
+    let mut idle = planned(1, 2, 60_000, false);
+    idle.idle = true;
+
+    let faulted = redeem_planned_lanes(
+        &contract,
+        &store,
+        vec![
+            planned(1, 0, 60_000, false),
+            planned(1, 1, 60_000, false),
+            idle,
+        ],
+        SELLER,
+        floors(U256::from(50_000u64)),
+        300,
+        true,
+        &metrics,
+        &projection,
+        &test_recorder(),
+        &RejectedClaims::default(),
+    )
+    .await;
+
+    anyhow::ensure!(!faulted, "a deferred lane is not a chain fault");
+    ensure_metric_lines(
+        &metrics,
+        &[
+            "decdn_redemption_skipped_insolvent_total 2",
+            "decdn_redemption_reconcile_ok_total 1",
+            "decdn_onchain_tx_send_failed_total 0",
+        ],
+    )
+}
+
 /// #2692: a pool the cycle cannot read keeps its lanes out of the
 /// `redeemMany` and reports a chain fault, so a parked lane stays parked.
 #[tokio::test]
 async fn a_failed_pre_redeem_pool_read_holds_the_lane() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
-    // Nothing queued: the `getPool` fails.
+    // Nothing queued: the pool read fails.
     let (contract, _asserter) = mocked_contract();
 
     let faulted = redeem_planned_lanes(
@@ -4148,7 +4280,7 @@ async fn a_failed_pre_redeem_pool_read_holds_the_lane() -> Result<()> {
 /// on purpose, so the cycle stops after the watermark reconcile.
 #[tokio::test]
 async fn a_lane_on_an_unknown_open_pool_is_seeded_and_kept() -> Result<()> {
-    use alloy::sol_types::{SolCall, SolValue};
+    use alloy::sol_types::SolCall;
 
     let metrics = Arc::new(Metrics::new());
     let store: Arc<dyn PoolStateStore> = Arc::new(FailingFlushStore(
@@ -4156,9 +4288,11 @@ async fn a_lane_on_an_unknown_open_pool_is_seeded_and_kept() -> Result<()> {
     ));
     let projection = PoolProjection::new();
     let (contract, asserter) = mocked_contract();
-    asserter.push_success(&Bytes::from(
-        pool(Address::from([7u8; 20]), PaymentPool::Status::Open, 0).abi_encode(),
-    ));
+    asserter.push_success(&pools_answer(pool(
+        Address::from([7u8; 20]),
+        PaymentPool::Status::Open,
+        0,
+    )));
     asserter.push_success(&Bytes::from(
         PaymentPool::getWatermarksCall::abi_encode_returns(&vec![lane(0)]),
     ));
@@ -4212,7 +4346,7 @@ async fn a_faulted_pool_read_leaves_known_pools_to_redeem() -> Result<()> {
     let projection = PoolProjection::new();
     projection.record_read(PoolId::from([1u8; 32]), seed(u64::MAX, 0));
     let (contract, asserter) = mocked_contract();
-    asserter.push_failure_msg("getPool refused");
+    asserter.push_failure_msg("getPoolsByIds refused");
     asserter.push_success(&Bytes::from(
         PaymentPool::getWatermarksCall::abi_encode_returns(&vec![lane(0)]),
     ));
