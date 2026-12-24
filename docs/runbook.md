@@ -1111,7 +1111,10 @@ table is not in this binary's layout. The redeemer keeps landing redemptions
 and keeps its paid watermarks; only the earnings figures are affected. The
 ledger shares `settle.redb` with the sent `redeemMany` hashes the node reads
 receipts for on boot, so do not move the file aside while a pool this node holds
-unredeemed vouchers on is closing. Wait until `decdn_unredeemed_usdc` reads 0.
+unredeemed vouchers on is closing. Wait at least two
+`blockchain.redeem_interval_secs` after the last restart, because an accepted
+pool adds nothing to `decdn_unredeemed_usdc` until its first sweep. Then wait
+until the gauge reads 0.
 Then stop the node, move `settle.redb` aside and restart: the earnings history starts over, and
 `covered_from` reads that boot. `decdn node earnings --address` still has the
 chain's record.
