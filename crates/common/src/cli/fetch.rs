@@ -177,7 +177,9 @@ pub struct ClientFetchArgs {
     /// Deposit (`µUSDC`) to escrow when OPENING a pool, and the target each
     /// top-up refills the pool toward once it has served verified bytes.
     /// Overrides `blockchain.buyer_working_deposit_micro_usdc`; default
-    /// 10 USDC. Must be nonzero (openPool reverts on a zero deposit).
+    /// 10 USDC. Keep it above 1.25 times a node's refundable floor (1 USDC by
+    /// default): a refused fetch tops the pool up only once a fifth of this
+    /// deposit is spent. Must be nonzero (openPool reverts on a zero deposit).
     #[arg(long, value_name = "MICRO_USDC")]
     pub working_deposit_micro_usdc: Option<u64>,
 

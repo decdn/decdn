@@ -1611,6 +1611,147 @@ async fn a_full_open_pool_settles_without_a_top_up() {
     );
 }
 
+/// A fifth of the working deposit: the smallest shortfall a recovery step tops
+/// up.
+const FIFTH: u64 = WORKING / 5;
+
+/// The RPC methods `asserter`'s provider was asked for, in order.
+fn methods_asked(asserter: &Asserter) -> Vec<String> {
+    asserter
+        .take_requests()
+        .iter()
+        .map(|request| request.method().to_owned())
+        .collect()
+}
+
+/// An open pool that lacks less than a fifth of its working deposit settles
+/// like a full one: the step sends no approval and no `topUp`, and reports the
+/// deposit the pool holds, so the settle window asks the nodes again.
+#[tokio::test]
+async fn a_shortfall_below_a_fifth_settles_without_a_transaction() {
+    for shortfall in [1, FIFTH - 1] {
+        let asserter = Asserter::new();
+        asserter.push_success(&full_pool_on_chain(0));
+        asserter.push_success(&alloy::primitives::U64::from(50_000u64));
+        let (stepped, opens) =
+            step_on_the_pool(asserter.clone(), None, false, WORKING - shortfall).await;
+        assert_eq!(
+            methods_asked(&asserter),
+            ["eth_call", "eth_estimateGas"],
+            "only the pool read and the estimate ran at a shortfall of {shortfall}"
+        );
+        assert_matches!(stepped, Ok(Recovery::ToppedUp(d)) if d == U256::from(WORKING));
+        assert!(opens.is_empty(), "{opens:?}");
+    }
+}
+
+/// An exact approval is spent by the deposit it was made for, so the settle
+/// step's `topUp` estimate on a healthy pool reverts for want of allowance. The
+/// step then reads the pool's status, and keeps the open pool.
+#[tokio::test]
+async fn a_small_shortfall_keeps_an_open_pool_whose_allowance_is_spent() {
+    let asserter = Asserter::new();
+    asserter.push_success(&full_pool_on_chain(0));
+    asserter.push_failure_msg("ERC20: insufficient allowance");
+    asserter.push_success(&full_pool_on_chain(0));
+    let (stepped, opens) = step_on_the_pool(asserter.clone(), None, false, WORKING - 1).await;
+    assert_eq!(
+        methods_asked(&asserter),
+        ["eth_call", "eth_estimateGas", "eth_call"],
+        "the pool read, the estimate and the status read ran"
+    );
+    assert_matches!(stepped, Ok(Recovery::ToppedUp(d)) if d == U256::from(WORKING));
+    assert!(opens.is_empty(), "{opens:?}");
+}
+
+/// A closing pool that lacks less than a fifth of its working deposit is
+/// replaced, as a full one is.
+#[tokio::test]
+async fn a_small_shortfall_on_a_closing_pool_is_replaced() {
+    let asserter = Asserter::new();
+    asserter.push_success(&full_pool_on_chain(0));
+    answer_a_top_up_reverting_pool_not_open(&asserter);
+    answer_a_replacement_open(&asserter);
+    let (stepped, opens) = step_on_the_pool(asserter.clone(), None, false, WORKING - 1).await;
+    assert_replaced_without_a_top_up(stepped, &opens, &asserter);
+}
+
+/// A shortfall of exactly a fifth of the working deposit is topped up: one
+/// `topUp` that restores the working deposit.
+#[tokio::test(start_paused = true)]
+async fn a_shortfall_of_a_fifth_sends_one_top_up() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = client_store(&dir);
+    let signer = Arc::new(PrivateKeySigner::random());
+    let funding = RunFunding::default();
+    funding.note_pool(a_spent_pool(&store, &signer));
+    let rpc = ScriptedRpc::mined(mined_top_up()).answering_calls(refill_reads(signer.address()));
+    let stepped = recover_scripted_at(&store, &signer, &rpc, &funding, WORKING - FIFTH)
+        .await
+        .expect("the step tops the pool up");
+    assert_matches!(stepped, Recovery::ToppedUp(d) if d == U256::from(WORKING + FIFTH));
+    assert_eq!(rpc.sent_nonces().len(), 1, "one topUp");
+}
+
+/// A download that costs several working deposits keeps its pool funded. Each
+/// leg spends a twentieth of the deposit before a node refuses, so three steps
+/// of four settle, and the fourth, a fifth of the deposit after the last
+/// `topUp`, sends the next one.
+#[tokio::test(start_paused = true)]
+async fn a_long_download_on_a_small_deposit_tops_up_once_a_fifth_is_spent() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = client_store(&dir);
+    let signer = Arc::new(PrivateKeySigner::random());
+    store
+        .record(&tracked_row(
+            STEPPED_POOL,
+            signer.address(),
+            lane_of(&store, &signer),
+            WORKING,
+            &[],
+        ))
+        .unwrap();
+    let funding = RunFunding::default();
+    funding.note_pool(STEPPED_POOL);
+    let lane = lane_key(STEPPED_POOL, signer.address(), PROVIDER);
+    let mut deposit = WORKING;
+    for leg in 1..=60u64 {
+        let spent = leg * (WORKING / 20);
+        funding.join_lane(lane, spend(0, 0, false, false), &ledger_at(spent));
+        let on_chain: Bytes = pool(signer.address(), deposit, 0).abi_encode().into();
+        let remaining = deposit - spent;
+        if leg % 4 == 0 {
+            let rpc = ScriptedRpc::mined(mined_top_up())
+                .answering_calls([on_chain, Bytes::from(U256::MAX.abi_encode())]);
+            deposit += FIFTH;
+            let stepped = recover_scripted_at(&store, &signer, &rpc, &funding, remaining)
+                .await
+                .expect("the step tops the pool up");
+            assert_matches!(stepped, Recovery::ToppedUp(d) if d == U256::from(deposit));
+            assert_eq!(rpc.sent_nonces().len(), 1, "one topUp at leg {leg}");
+        } else {
+            let asserter = Asserter::new();
+            asserter.push_success(&on_chain);
+            asserter.push_success(&alloy::primitives::U64::from(50_000u64));
+            let rpc = ProviderBuilder::new()
+                .layer(SendLegLayer)
+                .connect_mocked_client(asserter.clone());
+            let stepped = recover_on(&store, &signer, &rpc, &funding, remaining).await;
+            assert_eq!(
+                methods_asked(&asserter),
+                ["eth_call", "eth_estimateGas"],
+                "no transaction at leg {leg}"
+            );
+            assert_matches!(stepped, Ok(Recovery::ToppedUp(d)) if d == U256::from(deposit));
+        }
+    }
+    assert_eq!(deposit, 4 * WORKING, "three deposits' worth was spent");
+}
+
 /// #2468 review: another data dir on the wallet redeemed 9 of the pool's 10
 /// USDC while this run went on. The run's own view reads the pool full, but
 /// the step reads the chain and tops up rather than only settling. Here the
@@ -2539,18 +2680,42 @@ async fn recover_until_err(
 }
 
 /// Run a recovery step for `signer`'s pool on `rpc` for at most twice
-/// [`RECEIPT_TIMEOUT`].
+/// [`RECEIPT_TIMEOUT`], the run seeing none of the pool's deposit left.
 async fn recover_scripted(
     store: &dyn BuyerPoolStore,
     signer: &Arc<PrivateKeySigner>,
     rpc: &decdn_incentive::test_rpc::ScriptedRpc,
     funding: &RunFunding,
 ) -> anyhow::Result<Recovery> {
-    let provider = rpc.clone().provider();
+    recover_scripted_at(store, signer, rpc, funding, 0).await
+}
+
+/// [`recover_scripted`] for a run that sees `remaining` of the pool's deposit.
+async fn recover_scripted_at(
+    store: &dyn BuyerPoolStore,
+    signer: &Arc<PrivateKeySigner>,
+    rpc: &decdn_incentive::test_rpc::ScriptedRpc,
+    funding: &RunFunding,
+    remaining: u64,
+) -> anyhow::Result<Recovery> {
+    recover_on(store, signer, &rpc.clone().provider(), funding, remaining).await
+}
+
+/// [`recover_scripted_at`] on any `provider`.
+async fn recover_on<P>(
+    store: &dyn BuyerPoolStore,
+    signer: &Arc<PrivateKeySigner>,
+    provider: &P,
+    funding: &RunFunding,
+    remaining: u64,
+) -> anyhow::Result<Recovery>
+where
+    P: alloy::providers::Provider + Clone,
+{
     let contract = PaymentPool::new(PP, provider.clone());
     let funder = PoolFunder {
         contract: &contract,
-        rpc: &provider,
+        rpc: provider,
         store,
         owner: signer.address(),
         deployment: DEPLOYMENT,
@@ -2561,7 +2726,7 @@ async fn recover_scripted(
         open: PoolOpen::Allowed,
         funding,
     };
-    tokio::time::timeout(RECEIPT_TIMEOUT * 2, funder.recover(U256::ZERO))
+    tokio::time::timeout(RECEIPT_TIMEOUT * 2, funder.recover(U256::from(remaining)))
         .await
         .expect("the recovery step must end within twice RECEIPT_TIMEOUT")
 }

@@ -207,8 +207,9 @@ pub enum Recovery {
 /// The acquire loop calls [`recover`](Funder::recover) only when its candidate
 /// set is exhausted with at least one source priced out, and only when the
 /// progress rule allows a step: the first step of a fetch always, a further
-/// step only after a newly verified byte. That rule, not the funder, bounds how
-/// often one fetch adds funds.
+/// step only after a newly verified byte. That rule bounds how often one fetch
+/// asks for a step. A funder can also decline to add a small amount, so not
+/// every step sends a transaction.
 pub trait Funder: Send + Sync {
     /// Run one funding recovery step. `remaining` is the pool's spendable
     /// deposit as the caller sees it (deposit less every lane's spend).
@@ -218,8 +219,10 @@ pub trait Funder: Send + Sync {
     /// opens a new pool at its normal deposit and makes it current instead
     /// ([`Recovery::Replaced`]). A pool that already holds its sized deposit and
     /// still accepts funds needs no top-up: the step settles at its deposit
-    /// ([`Recovery::ToppedUp`]), so the caller asks the nodes again. A buyer with
-    /// no way to add funds returns [`Recovery::Unavailable`].
+    /// ([`Recovery::ToppedUp`]), so the caller asks the nodes again. A client's
+    /// funder settles the same way when the pool lacks less than a fifth of its
+    /// sized deposit. A buyer with no way to add funds returns
+    /// [`Recovery::Unavailable`].
     ///
     /// # Errors
     ///

@@ -27,8 +27,8 @@ use tokio_util::sync::CancellationToken;
 use crate::buyer_pool::{
     LOW_WATER_DIVISOR, OpenedPool, OwnedPayer, PoolNotOpen, TopUpUnconfirmed, ToppedUpPool,
     UnconfirmedEscrows, UnrecordedEscrow, WalletShortfall, ensure_allowance,
-    escrowed_but_untracked, grade_deposit_credit, open_pool, pool_accepts_funds, refill_amount,
-    self_owned_lane_ctx, top_up_unless_ended, topped_up_effect,
+    escrowed_but_untracked, grade_deposit_credit, open_pool, pool_accepts_funds, recovery_amount,
+    refill_amount, self_owned_lane_ctx, top_up_unless_ended, topped_up_effect,
 };
 use crate::fault::PoolOpenRefused;
 use crate::lanes::LaneDeps;
@@ -79,9 +79,9 @@ pub fn cached_pool_token(
 /// true remaining deposit whichever lanes the acquire loop starts. The second
 /// is a wallet that holds too little USDC to top the pool up: once seen, no
 /// later lane build of the run tries the proactive refill again, a funding
-/// recovery step fails without a transaction, and the command ends with one
-/// `warning:` line naming it. It also names the pool the run's first built
-/// lane pays from, which a funding recovery step tops up: every entry of a
+/// recovery step that needs a top-up fails without a transaction, and the
+/// command ends with one `warning:` line naming it. It also names the pool the
+/// run's first built lane pays from, which a funding recovery step tops up: every entry of a
 /// bundle pull shares it, the entries that have built no lane yet included.
 /// Every `openPool` and `topUp` a lane build or a recovery step sends is held
 /// in its [`UnconfirmedEscrows`] until its local record or credit resolves
@@ -464,11 +464,13 @@ impl RunFunding {
 /// recovery). A self-funded owner tops its current pool up toward the working
 /// deposit, plus the overdraft the run's lanes signed past the deposit
 /// (`chain_remaining`), through the same allowance → `topUp` → `add_deposit` path as the
-/// proactive low-water refill (`escrow_top_up`, then `add_deposit`). Once a
-/// `topUp` of the run is unconfirmed, the step sends none and fails with it,
-/// and once the run's handle holds an untracked escrow, it sends no `topUp` or
-/// `openPool`. A pool that is `Closing` or `Closed` reverts that `topUp` with
-/// `PoolNotOpen`; the owner
+/// proactive low-water refill (`escrow_top_up`, then `add_deposit`). An open
+/// pool that lacks less than a fifth of its working deposit gets no `topUp`
+/// (`recovery_amount`): the step sends nothing, and the nodes are asked again
+/// (`settle_or_replace`). Once a `topUp` of the run is unconfirmed, a step that
+/// needs one sends none and fails with it, and once the run's handle holds an
+/// untracked escrow, it sends no `topUp` or `openPool`. A pool that is `Closing`
+/// or `Closed` reverts the `topUp` with `PoolNotOpen`; the owner
 /// then opens a new pool at the working deposit and records it as the current
 /// pool in the buyer store, and the step reports [`Recovery::Replaced`]. The
 /// old pool is not reclaimed here. A pool the chain holds no record of, and
@@ -541,10 +543,7 @@ where
                 } => (remaining, overdraft),
                 PoolFunds::Gone => return self.replace_unknown(pool_id).await,
             };
-            let additional = self
-                .working_deposit
-                .saturating_sub(remaining)
-                .saturating_add(overdraft);
+            let additional = recovery_amount(remaining, overdraft, self.working_deposit);
             if additional.is_zero() {
                 return self.settle_or_replace(pool_id, remaining).await;
             }
@@ -771,12 +770,15 @@ where
         }
     }
 
-    /// The recovery step for a pool that already holds its working deposit,
-    /// so a top-up has nothing to add. A `topUp` gas estimate (no transaction)
-    /// tells a closing or closed pool, which a new pool replaces. An open pool
-    /// is the nodes' stale view of a deposit they have not yet seen: the step
-    /// settles, so the gate's settle window holds those nodes' refusals and
-    /// asks them again ([`Recovery::ToppedUp`] at the current deposit).
+    /// The recovery step for a pool that needs no top-up: it holds its working
+    /// deposit, or lacks less than a fifth of it ([`recovery_amount`]). A
+    /// `topUp` gas estimate (no transaction) tells a closing or closed pool,
+    /// which a new pool replaces. An open pool is never replaced. The nodes may
+    /// refuse it on a stale view of a deposit they have not yet seen, so the
+    /// step settles: the gate's settle window holds those nodes' refusals and
+    /// asks them again ([`Recovery::ToppedUp`] at the current deposit). If they
+    /// still refuse when the window ends, the progress rule allows no further
+    /// step without a newly verified byte, and the fetch ends "funding needed".
     ///
     /// # Errors
     ///
@@ -789,8 +791,8 @@ where
         if !pool_accepts_funds(self.contract, self.owner, pool_id).await {
             tracing::info!(
                 %pool_id,
-                "the current buyer pool holds its working deposit but accepts no more funds; \
-                 opening a new pool"
+                "the current buyer pool needs no top-up but accepts no more funds; opening a \
+                 new pool"
             );
             return self.replace(pool_id).await;
         }
@@ -812,7 +814,9 @@ where
         tracing::info!(
             %pool_id,
             %deposit,
-            "the buyer pool already holds its working deposit; waiting for the nodes to see it"
+            %remaining,
+            working_deposit = %self.working_deposit,
+            "the buyer pool needs no top-up; asking the nodes again at its current deposit"
         );
         Ok(Recovery::ToppedUp(deposit))
     }

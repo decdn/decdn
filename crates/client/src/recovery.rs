@@ -9,9 +9,11 @@
 //! fetch's [`RecoveryGate`]: the first step of a fetch is always allowed, and a
 //! further step only after at least one new BLAKE3-verified byte. A caller that
 //! reaches the gate after a sibling's step answered its exhausted set makes one
-//! more pass on that step, and takes none of its own. A node cannot
-//! fake a verified byte, so a node that lies with `Unfunded` costs the buyer at
-//! most one step.
+//! more pass on that step, and takes none of its own. A node cannot fake a
+//! verified byte, so a node that refuses `Unfunded` and serves nothing costs
+//! the buyer at most one step. A step is not always a transaction: a client's
+//! funder sends a `topUp` only once the pool lacks a fifth of its working
+//! deposit.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
