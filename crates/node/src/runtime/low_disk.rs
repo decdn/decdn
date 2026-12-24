@@ -8,14 +8,33 @@
 //! eviction keeps running until space returns.
 
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 
 use decdn_cache::{CacheEngine, LOW_DISK_FLOOR_BYTES};
 
 use crate::load_shed::LoadShedController;
 use crate::metrics::Metrics;
 
+/// Start the watch: probe once before this returns, then every `interval` on a
+/// task of `tasks`, until the returned sender fires or drops. `probe` returns the
+/// bytes free on the cache volume.
+pub(super) fn start(
+    tasks: &mut JoinSet<()>,
+    interval: Duration,
+    cache: CacheEngine,
+    metrics: Arc<Metrics>,
+    probe: impl FnMut() -> anyhow::Result<u64> + Send + 'static,
+) -> oneshot::Sender<()> {
+    let mut watch = LowDiskWatch::new(cache, metrics, probe);
+    watch.check();
+    super::spawn_periodic(tasks, "low_disk", interval, move || watch.check())
+}
+
 /// Probes the free disk of the cache volume and tells the engine.
-pub(super) struct LowDiskWatch<F> {
+struct LowDiskWatch<F> {
     cache: CacheEngine,
     metrics: Arc<Metrics>,
     /// The bytes free on the cache volume.
@@ -25,7 +44,7 @@ pub(super) struct LowDiskWatch<F> {
 }
 
 impl<F: FnMut() -> anyhow::Result<u64>> LowDiskWatch<F> {
-    pub(super) const fn new(cache: CacheEngine, metrics: Arc<Metrics>, probe: F) -> Self {
+    const fn new(cache: CacheEngine, metrics: Arc<Metrics>, probe: F) -> Self {
         Self {
             cache,
             metrics,
@@ -36,7 +55,7 @@ impl<F: FnMut() -> anyhow::Result<u64>> LowDiskWatch<F> {
 
     /// Probe once and set or clear the low-disk flag. A probe that fails counts
     /// as not low: a volume that cannot be measured does not stop the node.
-    pub(super) fn check(&mut self) {
+    fn check(&mut self) {
         let free = self.measure();
         let low = free.is_some_and(|free| free < LOW_DISK_FLOOR_BYTES);
         if self.cache.set_low_disk(low) {

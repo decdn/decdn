@@ -30,7 +30,6 @@ use iroh::endpoint::{BindOpts, IdleTimeout, QuicTransportConfig, VarInt, presets
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMap, RelayMode, RelayUrl, SecretKey};
 
 use addr_publish::node_publish_filter;
-use low_disk::LowDiskWatch;
 use noq_proto::congestion::Bbr3Config;
 use store_failure::StoreFailure;
 use tokio::sync::oneshot;
@@ -409,6 +408,26 @@ where
         }
     });
     stop_tx
+}
+
+/// One run of the load sampler: fold the last interval's egress into the shed
+/// controller, publish the load gauges, and while the free disk is low end one
+/// stalled stream.
+fn sample_load(
+    shed: &crate::load_shed::LoadShedController,
+    warming: &crate::warming_allowance::WarmingAllowance,
+    metrics: &metrics::Metrics,
+    cache: &CacheEngine,
+) {
+    let bps = shed.sample_egress(EGRESS_EWMA_INTERVAL.as_secs());
+    metrics.load_shed_egress_bps(i64::try_from(bps).unwrap_or(i64::MAX));
+    metrics.load_shed_pressure_active(shed.pressure_active());
+    // Live concurrency against the shed high-water mark (#load-shed
+    // telemetry), and how many upstream sources warming has cut off
+    // (ADR 041), sampled on the same interval as the egress EWMA.
+    metrics.load_shed_streams_in_flight(shed.node_in_flight());
+    metrics.warming_sources_blocked(warming.blocked_source_count());
+    low_disk::relieve(cache, shed);
 }
 
 /// Warn when the pin set cannot fit under the cache ceiling (#1130).
@@ -1739,15 +1758,13 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     // the router exists, so the node serves nothing with the flag unknown.
     let low_disk_stop_tx = {
         let cache_dir = cfg.cache.cache_dir.clone();
-        let mut watch = LowDiskWatch::new(
+        low_disk::start(
+            &mut tasks,
+            LOW_DISK_PROBE_INTERVAL,
             infra.cache.clone(),
             Arc::clone(&infra.node_metrics),
             move || decdn_common::disk::statvfs_target(&cache_dir).map(|space| space.avail),
-        );
-        watch.check();
-        spawn_periodic(&mut tasks, "low_disk", LOW_DISK_PROBE_INTERVAL, move || {
-            watch.check();
-        })
+        )
     };
 
     // Periodic load-shed egress-EWMA sample: folds the last interval's served
@@ -1761,15 +1778,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         let metrics = Arc::clone(&infra.node_metrics);
         let cache = infra.cache.clone();
         spawn_periodic(&mut tasks, "egress_ewma", EGRESS_EWMA_INTERVAL, move || {
-            let bps = shed.sample_egress(EGRESS_EWMA_INTERVAL.as_secs());
-            metrics.load_shed_egress_bps(i64::try_from(bps).unwrap_or(i64::MAX));
-            metrics.load_shed_pressure_active(shed.pressure_active());
-            // Live concurrency against the shed high-water mark (#load-shed
-            // telemetry), and how many upstream sources warming has cut off
-            // (ADR 041), sampled on the same interval as the egress EWMA.
-            metrics.load_shed_streams_in_flight(shed.node_in_flight());
-            metrics.warming_sources_blocked(warming.blocked_source_count());
-            low_disk::relieve(&cache, &shed);
+            sample_load(&shed, &warming, &metrics, &cache);
         })
     };
 
@@ -2571,6 +2580,7 @@ pub async fn run(
         warming_creditor: ch.warming_creditor,
         lane_flush_task: infra.lane_flush_task,
         store_failure: infra.store_failure,
+        deadline: SHUTDOWN_DEADLINE,
         pool_state_stores: infra.pools.iter().map(PoolInfra::lane_store).collect(),
         node_metrics: infra.node_metrics,
         tasks: bg.tasks,
@@ -2620,6 +2630,8 @@ struct ShutdownHandles<P: Provider + Clone + 'static> {
     /// Whether a store is dead. It bounds the steps that wait on a store, and
     /// the shutdown then ends with an error.
     store_failure: StoreFailure,
+    /// How long each bounded step of the shutdown may take.
+    deadline: Duration,
     pool_state_stores: Vec<Arc<dyn PoolStateStore>>,
     node_metrics: Arc<metrics::Metrics>,
     tasks: JoinSet<()>,
@@ -2698,6 +2710,7 @@ async fn shutdown<P: Provider + Clone + 'static>(
         warming_creditor,
         lane_flush_task,
         store_failure,
+        deadline,
         pool_state_stores,
         node_metrics,
         mut tasks,
@@ -2792,7 +2805,7 @@ async fn shutdown<P: Provider + Clone + 'static>(
 
     // Router::shutdown cancels the handlers, then closes the endpoint.
     // Bounded, so every step below still runs.
-    close_router(router, SHUTDOWN_DEADLINE).await;
+    close_router(router, deadline).await;
     // The governance-chain refresh loops stop here, once, after
     // `router.shutdown` deliberately: the registry's cached participating set
     // gates DHT `Store` admission, so freezing it before the drain would miss
@@ -2809,7 +2822,7 @@ async fn shutdown<P: Provider + Clone + 'static>(
         }
     };
     store_failure
-        .bound("chain refresh stop", SHUTDOWN_DEADLINE, chain_sync)
+        .bound("chain refresh stop", deadline, chain_sync)
         .await;
     // The router has drained, so no further serves complete and the ADR 041
     // warming-credit aggregator receives no further credits. Let it apply what
@@ -2830,7 +2843,7 @@ async fn shutdown<P: Provider + Clone + 'static>(
     futures_util::future::join_all(
         payment_services
             .iter()
-            .map(|service| service.shutdown(SHUTDOWN_DEADLINE)),
+            .map(|service| service.shutdown(deadline)),
     )
     .await;
 
@@ -2840,7 +2853,7 @@ async fn shutdown<P: Provider + Clone + 'static>(
     // background flush task is aborted below.
     let final_flush = tokio::task::spawn_blocking(move || flush_all(&pool_state_stores));
     let flush_result = match store_failure
-        .bound("final lane store flush", SHUTDOWN_DEADLINE, final_flush)
+        .bound("final lane store flush", deadline, final_flush)
         .await
     {
         Some(Ok(result)) => result,
@@ -2888,14 +2901,13 @@ async fn shutdown<P: Provider + Clone + 'static>(
 
     // Flush the cache store before the drain deadline so in-flight writes
     // hit disk. Intentionally *not* gated by `SHUTDOWN_DEADLINE` while the
-    // stores work: a slow flush is preferable to a lost write, and the watchdog
-    // at the outer process level catches a truly stuck shutdown. Once a store
-    // is dead the deadline applies. On failure we still
+    // stores work: a slow flush is preferable to a lost write. Once a store is
+    // dead the deadline applies. On failure we still
     // finish the task drain cleanly (so metrics/dispatch don't leak) and
     // then bubble the error out of `run()` — supervisors need a non-zero
     // exit to know the store may be inconsistent.
     let cache_shutdown_err = store_failure
-        .bound("cache store shutdown", SHUTDOWN_DEADLINE, cache.shutdown())
+        .bound("cache store shutdown", deadline, cache.shutdown())
         .await
         .and_then(Result::err);
     if let Some(err) = cache_shutdown_err.as_ref() {
@@ -2945,11 +2957,11 @@ async fn shutdown<P: Provider + Clone + 'static>(
             tracing::warn!(error = %err, "RPC watchdog task panicked during shutdown");
         }
     };
-    if tokio::time::timeout(SHUTDOWN_DEADLINE, drain).await.is_ok() {
+    if tokio::time::timeout(deadline, drain).await.is_ok() {
         tracing::info!("graceful shutdown complete");
     } else {
         tracing::warn!(
-            deadline = ?SHUTDOWN_DEADLINE,
+            ?deadline,
             out_of_joinset_aborts = usize::from(watchdog_abort.is_some()) + 1,
             "graceful shutdown timed out; aborting remaining tasks",
         );
@@ -2973,8 +2985,15 @@ async fn shutdown<P: Provider + Clone + 'static>(
              queued serve credits are lost"
         );
         warming_creditor_abort.abort();
-        while let Some(result) = tasks.join_next().await {
-            log_join_result(result, "abort");
+        let reap = async {
+            while let Some(result) = tasks.join_next().await {
+                log_join_result(result, "abort");
+            }
+        };
+        // An aborted task ends at its next await. One that is stuck in a system
+        // call has none, so the wait has a limit.
+        if tokio::time::timeout(deadline, reap).await.is_err() {
+            tracing::error!("an aborted task does not end; leaving it behind");
         }
     }
 
@@ -3590,8 +3609,8 @@ fn origin_kinds_label(origins: &[ResolvedOriginEntry]) -> String {
 /// What triggered shutdown: an OS signal, an admin RPC call, or a dead store.
 /// Returned by [`ShutdownStreams::recv`] or synthesised by the other arms of
 /// [`wait_for_shutdown`] so the "shutdown signal received" log line records the
-/// cause (SIGINT, SIGTERM, admin drain, or store failure) — operators grep that field for post-incident
-/// analysis. `Sigterm` is unreachable on non-unix targets.
+/// cause (SIGINT, SIGTERM, admin drain, or store failure) — operators grep that
+/// field for post-incident analysis. `Sigterm` is unreachable on non-unix targets.
 #[derive(Debug, Clone, Copy)]
 enum ShutdownSignal {
     Sigint,

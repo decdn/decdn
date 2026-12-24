@@ -37,6 +37,31 @@ fn disk_findings_never_fail_even_when_headroom_dwarfs_the_volume() {
     }
 }
 
+/// Under 2 GiB of free disk the node stores nothing, whatever the headroom, so
+/// the finding says so and does not send the operator to the headroom.
+#[test]
+fn free_disk_below_the_floor_says_that_misses_are_refused() {
+    let low = evaluate_disk(100 * GIB, 2 * GIB, 50 * GIB, 2 * GIB - 1, 10 * GIB);
+    assert_eq!(low.severity, Severity::Warn);
+    assert!(low.title.contains("refuses cache misses"), "{}", low.title);
+    let fix = low.remediation.unwrap();
+    assert!(!fix.contains("disk_headroom_mb"), "{fix}");
+
+    let enough = evaluate_disk(100 * GIB, 2 * GIB, 50 * GIB, 2 * GIB, 10 * GIB);
+    assert!(!enough.title.contains("refuses"), "{}", enough.title);
+}
+
+/// A headroom at the floor cannot be lowered, so the advice leaves it out.
+#[test]
+fn little_room_at_the_floor_does_not_advise_a_lower_headroom() {
+    let at_floor = evaluate_disk(100 * GIB, 2 * GIB, 50 * GIB, 3 * GIB, 0);
+    assert_eq!(at_floor.severity, Severity::Warn);
+    let fix = at_floor.remediation.unwrap();
+    assert!(!fix.contains("disk_headroom_mb"), "{fix}");
+    let above = evaluate_disk(100 * GIB, 8 * GIB, 50 * GIB, 9 * GIB, 0);
+    assert!(above.remediation.unwrap().contains("disk_headroom_mb"));
+}
+
 #[test]
 fn a_headroom_below_the_floor_counts_as_the_floor() {
     assert_eq!(effective_headroom(0), 2 * GIB);

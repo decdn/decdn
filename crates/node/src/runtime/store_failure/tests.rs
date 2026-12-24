@@ -48,6 +48,18 @@ fn flush_failures(metrics: &metrics::Metrics) -> anyhow::Result<u64> {
         .context("counter value")
 }
 
+/// A storage fault of one pool counts over the codec error of another, in
+/// either order.
+#[test]
+fn a_storage_fault_goes_before_a_codec_error() {
+    for stores in [
+        [store(codec), store(storage)],
+        [store(storage), store(codec)],
+    ] {
+        assert!(flush_all(&stores).is_err_and(|err| err.is_storage_fault()));
+    }
+}
+
 /// The first flush that fails in the storage reports the lane store dead.
 #[tokio::test]
 async fn a_storage_fault_of_a_flush_reports_the_lane_store() -> anyhow::Result<()> {
@@ -57,8 +69,6 @@ async fn a_storage_fault_of_a_flush_reports_the_lane_store() -> anyhow::Result<(
     tokio::time::timeout(
         DEADLINE,
         flush_lanes(
-            // The storage fault of one pool counts over the codec error of
-            // another.
             vec![store(codec), store(storage)],
             Duration::from_millis(1),
             Arc::clone(&metrics),
@@ -151,10 +161,84 @@ fn handles(
         warming_creditor: StopHandle::spawn(|_| async {}),
         lane_flush_task: tokio::spawn(async {}),
         store_failure,
+        deadline: SHUTDOWN_DEADLINE,
         pool_state_stores: stores,
         node_metrics: Arc::new(metrics::Metrics::new()),
         tasks: JoinSet::new(),
     }
+}
+
+/// A lane store whose flush waits until the test drops the sender, as a write
+/// to a disk that does not answer.
+struct FlushHangs(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+
+impl PoolStateStore for FlushHangs {
+    fn load_all(&self) -> Result<Vec<LaneState>, StoreError> {
+        Ok(Vec::new())
+    }
+    fn record(&self, _: &LaneState) -> Result<(), StoreError> {
+        Ok(())
+    }
+    fn forget(&self, _: LaneKey) -> Result<(), StoreError> {
+        Ok(())
+    }
+    fn get(&self, _: LaneKey) -> Result<Option<LaneState>, StoreError> {
+        Ok(None)
+    }
+    fn flush(&self) -> Result<(), StoreError> {
+        let _ = self.0.lock().map(|hung| hung.recv());
+        Ok(())
+    }
+}
+
+/// Steps that hang once a store is dead do not hold the shutdown: a chain task
+/// that never ends, a flush that never returns, and a background task that is
+/// stuck in a system call.
+#[tokio::test(flavor = "multi_thread")]
+async fn steps_that_hang_do_not_hold_the_shutdown() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cache = CacheEngine::open(dir.path(), Vec::new(), 16).await?;
+    let failure = StoreFailure::default();
+    failure.report("lane store", &"gone");
+    let (flush_ends, hung) = std::sync::mpsc::channel();
+    let (task_ends, stuck) = std::sync::mpsc::channel::<()>();
+    let mut handles = handles(
+        vec![Arc::new(FlushHangs(std::sync::Mutex::new(hung)))],
+        failure,
+    );
+    handles.deadline = Duration::from_millis(100);
+    handles
+        .chain_sync_tasks
+        .push(tokio::spawn(std::future::pending()));
+    handles.tasks.spawn(async move {
+        let _ = stuck.recv();
+    });
+
+    let ended = end_node(cache, handles, ShutdownSignal::StoreFailed).await;
+    drop((flush_ends, task_ends));
+
+    let err = ended.err().context("the node exits with success")?;
+    anyhow::ensure!(err.to_string().contains("lane store is dead"), "{err}");
+    Ok(())
+}
+
+/// Shut a node down over `cache`, and fail if that hangs.
+async fn end_node(
+    cache: CacheEngine,
+    handles: ShutdownHandles<alloy::providers::RootProvider>,
+    signal: ShutdownSignal,
+) -> anyhow::Result<()> {
+    let (ep, _) = super::super::tests::loopback_endpoint(Vec::new()).await;
+    let router = Router::spawn(
+        ep,
+        Vec::new(),
+        HandshakeLimits::default(),
+        Arc::new(metrics::Metrics::new()),
+    );
+    let drain = Arc::new(admin::DrainTrigger::default());
+    tokio::time::timeout(DEADLINE, shutdown(handles, router, signal, &drain, cache))
+        .await
+        .context("the shutdown hangs on the dead store")?
 }
 
 /// Run the end of a node over `cache`: wait for the signal that `failure`
@@ -171,17 +255,7 @@ async fn stop_node(cache: CacheEngine, failure: StoreFailure) -> anyhow::Result<
     .context("a dead store does not stop the node")?;
     assert_eq!(signal.to_string(), "store-failed");
 
-    let (ep, _) = super::super::tests::loopback_endpoint(Vec::new()).await;
-    let router = Router::spawn(
-        ep,
-        Vec::new(),
-        HandshakeLimits::default(),
-        Arc::new(metrics::Metrics::new()),
-    );
-    let handles = handles(vec![store(storage)], failure);
-    tokio::time::timeout(DEADLINE, shutdown(handles, router, signal, &drain, cache))
-        .await
-        .context("the shutdown hangs on the dead store")?
+    end_node(cache, handles(vec![store(storage)], failure), signal).await
 }
 
 /// The metadata task of the cache store is gone. The eviction driver finds

@@ -42,28 +42,13 @@ enum DaemonCommand {
 /// source error carries the `rpc_url` (API keys live in its path/query). Mid-run
 /// chain errors are logged via `tracing` and sanitized at their own call sites.
 /// See issue #954.
-#[tokio::main]
 #[expect(
     clippy::print_stderr,
     reason = "process exit boundary; tracing may never have started"
 )]
-async fn main() -> std::process::ExitCode {
-    // First, so the systemd watchdog also covers bring-up and shutdown drain.
-    decdn_node::systemd_watchdog::spawn();
-    // Before any reqwest client: chain RPC, origin pulls, metrics push.
-    decdn_common::tls::install_crypto_provider();
-    let parsed = DaemonCli::parse();
-    let config_path = parsed.config.map(|p| cli::common::expand_tilde(&p));
-    let result = match parsed.command {
-        // `Box::pin` the bring-up future: the runtime `run` state machine is
-        // large (many sequential await points across endpoint/handler/task
-        // setup) and crosses clippy's `large_futures` threshold. It runs once
-        // per process, so heap-allocating it has no meaningful cost.
-        DaemonCommand::Run(run_args) => {
-            Box::pin(commands::run(config_path.as_deref(), &run_args)).await
-        }
-    };
-    match result {
+fn main() -> std::process::ExitCode {
+    let result = decdn_node::exit::run(decdn_node::exit::BLOCKING_GRACE, start());
+    match result.map_err(anyhow::Error::from).flatten() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             // `eprintln!` not `tracing::error!`: this is the process exit
@@ -71,6 +56,25 @@ async fn main() -> std::process::ExitCode {
             // from ever initializing.
             eprintln!("Error: {}", decdn_common::redact::sanitize_err_chain(&e));
             std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// Parse the command line and run the node until it stops.
+async fn start() -> anyhow::Result<()> {
+    // First, so the systemd watchdog also covers bring-up and shutdown drain.
+    decdn_node::systemd_watchdog::spawn();
+    // Before any reqwest client: chain RPC, origin pulls, metrics push.
+    decdn_common::tls::install_crypto_provider();
+    let parsed = DaemonCli::parse();
+    let config_path = parsed.config.map(|p| cli::common::expand_tilde(&p));
+    match parsed.command {
+        // `Box::pin` the bring-up future: the runtime `run` state machine is
+        // large (many sequential await points across endpoint/handler/task
+        // setup) and crosses clippy's `large_futures` threshold. It runs once
+        // per process, so heap-allocating it has no meaningful cost.
+        DaemonCommand::Run(run_args) => {
+            Box::pin(commands::run(config_path.as_deref(), &run_args)).await
         }
     }
 }

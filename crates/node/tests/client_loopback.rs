@@ -16145,6 +16145,15 @@ struct HoldFixture {
     server_task: tokio::task::JoinHandle<()>,
 }
 
+/// What the node ends a stalled stream for.
+#[derive(Clone, Copy)]
+enum EndedFor {
+    /// A new stream on a full node takes its place.
+    NewStream,
+    /// The free disk is low.
+    LowDisk,
+}
+
 impl HoldFixture {
     async fn new(
         cache: CacheEngine,
@@ -16331,6 +16340,23 @@ impl HoldFixture {
         ] {
             anyhow::ensure!(counter(&self.metrics, abandoned)? == 0, "{abandoned}");
         }
+        Ok(())
+    }
+
+    /// Assert that the node ended one stalled stream, and counts it on the reason
+    /// `ended_for` alone.
+    async fn ensure_one_end(&self, ended_for: EndedFor) -> anyhow::Result<()> {
+        let low_disk = || counter(&self.metrics, "decdn_serve_stream_low_disk_stalled_total");
+        let (stalled, for_disk) = match ended_for {
+            EndedFor::NewStream => (1, 0),
+            EndedFor::LowDisk => (0, 1),
+        };
+        eventually(Duration::from_secs(5), || {
+            low_disk().is_ok_and(|n| n >= for_disk)
+        })
+        .await;
+        self.ensure_stalled_ends(stalled).await?;
+        anyhow::ensure!(low_disk()? == for_disk, "{} for the disk", low_disk()?);
         Ok(())
     }
 
@@ -17002,16 +17028,31 @@ async fn ensure_shed_reset(recv: &mut RecvStream) -> anyhow::Result<()> {
 /// with a reset, because a frame is partly on the wire.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_stops_reading_a_miss_gives_its_slot_to_a_new_one() -> anyhow::Result<()> {
-    a_client_that_stops_reading_gives_its_slot_to_a_new_one(false).await
+    a_client_that_stops_reading_loses_its_slot(false, EndedFor::NewStream).await
 }
 
 /// The same for a blob that the node holds, which another loop serves.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_stops_reading_a_hit_gives_its_slot_to_a_new_one() -> anyhow::Result<()> {
-    a_client_that_stops_reading_gives_its_slot_to_a_new_one(true).await
+    a_client_that_stops_reading_loses_its_slot(true, EndedFor::NewStream).await
 }
 
-async fn a_client_that_stops_reading_gives_its_slot_to_a_new_one(hit: bool) -> anyhow::Result<()> {
+/// The node ends such a stream for its low disk too, and counts that apart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_stops_reading_a_miss_ends_for_a_low_disk() -> anyhow::Result<()> {
+    a_client_that_stops_reading_loses_its_slot(false, EndedFor::LowDisk).await
+}
+
+/// The same for a blob that the node holds, which another loop serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_stops_reading_a_hit_ends_for_a_low_disk() -> anyhow::Result<()> {
+    a_client_that_stops_reading_loses_its_slot(true, EndedFor::LowDisk).await
+}
+
+async fn a_client_that_stops_reading_loses_its_slot(
+    hit: bool,
+    ended_for: EndedFor,
+) -> anyhow::Result<()> {
     // More than the client's stream receive window, so the write blocks.
     let held = vec![0x43u8; 12 * 1024 * 1024];
     let wanted = vec![0x44u8; 64 * 1024];
@@ -17035,13 +17076,21 @@ async fn a_client_that_stops_reading_gives_its_slot_to_a_new_one(hit: bool) -> a
         "the stream takes the loop under test"
     );
 
-    let (mut send, mut recv) = fx.open_uncredited(wanted_hash).await?;
-    release(&mut send, 14).await?;
-    read_to_stream_end(&mut recv).await?;
+    match ended_for {
+        EndedFor::NewStream => {
+            let (mut send, mut recv) = fx.open_uncredited(wanted_hash).await?;
+            release(&mut send, 14).await?;
+            read_to_stream_end(&mut recv).await?;
+        }
+        EndedFor::LowDisk => {
+            anyhow::ensure!(fx.shed.relieve_disk(), "the stream is stalled");
+        }
+    }
+    // The client reads only after the end: a read makes room for the write.
+    fx.ensure_one_end(ended_for).await?;
     // Past the frames the client has room for, the stream ends in a reset.
     ensure_shed_reset(&mut held_recv).await?;
     fx.await_nothing_held(held_hash, "after the stall").await?;
-    fx.ensure_stalled_ends(1).await?;
     fx.shutdown().await
 }
 
@@ -17121,11 +17170,38 @@ async fn a_free_stream_that_is_not_read_keeps_its_slot() -> anyhow::Result<()> {
 /// write is a wait like any other, so the stream stalls in it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stream_stalls_on_an_unread_stream_end() -> anyhow::Result<()> {
-    let payload = vec![0x4Cu8; 16 * 1024];
-    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    a_stream_ends_on_an_unread_stream_end(true, EndedFor::NewStream).await
+}
+
+/// The node ends such a stream for its low disk too, and counts that apart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hit_ends_for_a_low_disk_on_an_unread_stream_end() -> anyhow::Result<()> {
+    a_stream_ends_on_an_unread_stream_end(true, EndedFor::LowDisk).await
+}
+
+/// The same for a blob that the node does not hold, which another loop serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_miss_ends_for_a_low_disk_on_an_unread_stream_end() -> anyhow::Result<()> {
+    a_stream_ends_on_an_unread_stream_end(false, EndedFor::LowDisk).await
+}
+
+async fn a_stream_ends_on_an_unread_stream_end(
+    hit: bool,
+    ended_for: EndedFor,
+) -> anyhow::Result<()> {
+    // Two blobs of one size, so the answers to both have one length.
+    let measured = vec![0x4Cu8; 16 * 1024];
+    let payload = vec![0x4Eu8; 16 * 1024];
+    let (cache, measured_hash, _cache_metrics, origin_tmp, _cache_tmp) =
+        empty_cache_with_fs_origin(&measured).await?;
+    let hash = support::seed_origin_object(origin_tmp.path(), &payload)?;
+    if hit {
+        cache.insert_blob(measured).await?;
+        cache.insert_blob(payload.clone()).await?;
+    }
     let fx = HoldFixture::new(cache, None, 1).await?;
     let share = support::bao_wire_len_whole(payload.len() as u64);
-    let open = async |conn: &Connection, ext: &StreamRequestExt| {
+    let open = async |conn: &Connection, ext: &StreamRequestExt, hash: decdn_cache::Hash| {
         let (mut send, recv) = conn.open_bi().await?;
         let request = whole_blob_request(*hash.as_bytes());
         write_frame(&mut send, &encode_stream_request(&request, Some(ext))?).await?;
@@ -17134,10 +17210,10 @@ async fn a_stream_stalls_on_an_unread_stream_end() -> anyhow::Result<()> {
     };
 
     // The length of the whole answer, from a client that reads it.
-    let (mut send, mut recv) = open(fx.warm.connection(), &fx.ext).await?;
+    let (mut send, mut recv) = open(fx.warm.connection(), &fx.ext, measured_hash).await?;
     send.finish()?;
     let whole = recv.read_to_end(1024 * 1024).await?.len();
-    fx.await_nothing_held(hash, "after the whole delivery")
+    fx.await_nothing_held(measured_hash, "after the whole delivery")
         .await?;
 
     let narrow_ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
@@ -17151,13 +17227,25 @@ async fn a_stream_stalls_on_an_unread_stream_end() -> anyhow::Result<()> {
         .await?;
     let conn = narrow_ep.connect(fx.target.clone(), ALPN_CLIENT).await?;
     let ext = binding_ext(&fx.signer, B256::from(*narrow_ep.id().as_bytes()))?;
-    let (_send, mut recv) = open(&conn, &ext).await?;
+    let (_send, mut recv) = open(&conn, &ext, hash).await?;
     fx.await_one_slot("the stream takes its slot").await?;
     fx.await_stalled(Duration::from_secs(5)).await?;
-    let _newcomer = fx.shed.acquire(B256::repeat_byte(0xAA));
-    fx.shed.relieve();
+    match ended_for {
+        EndedFor::NewStream => {
+            let _newcomer = fx.shed.acquire(B256::repeat_byte(0xAA));
+            fx.shed.relieve();
+        }
+        EndedFor::LowDisk => {
+            anyhow::ensure!(fx.shed.relieve_disk(), "the stream is stalled");
+        }
+    }
+    // The client reads only after the end: a read makes room for the write.
+    fx.ensure_one_end(ended_for).await?;
     ensure_shed_reset(&mut recv).await?;
-    fx.ensure_stalled_ends(1).await?;
+    anyhow::ensure!(
+        counter(&fx.metrics, "decdn_serve_cache_hit_total")? == if hit { 2 } else { 0 },
+        "the stream takes the loop under test"
+    );
     conn.close(0u32.into(), b"done");
     narrow_ep.close().await;
     fx.shutdown().await

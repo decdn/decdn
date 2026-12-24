@@ -92,6 +92,63 @@ async fn a_running_fill_stops_and_the_blob_completes_later() -> anyhow::Result<(
     Ok(())
 }
 
+/// The disk becomes low as the last leaf lands: nothing is left to store, so the
+/// fill ends as a whole one.
+#[tokio::test]
+async fn a_fill_that_is_done_when_the_disk_gets_low_succeeds() -> anyhow::Result<()> {
+    let (engine, _dir) = empty_cache().await?;
+    let total = 3 * GROUP;
+    let (root, data, outboard) = synth_blob(usize::try_from(total)?);
+    let (hash, ranges, bao) = bao_for(root, &data, outboard, 0, total, total);
+    let on_progress = |end: u64| {
+        if end == total {
+            engine.set_low_disk(true);
+        }
+    };
+    let (_, end) = engine
+        .admit_bao_stream_until(
+            hash,
+            ranges,
+            total,
+            bao.slice(8..),
+            None,
+            AdmitControl {
+                on_progress: Some(&on_progress),
+                ..AdmitControl::default()
+            },
+        )
+        .await
+        .map_err(|(_, e)| e)?;
+    anyhow::ensure!(engine.is_low_disk() && end == AdmitEnd::Drained);
+    anyhow::ensure!(engine.read_blob(hash).await? == data, "the blob is whole");
+    Ok(())
+}
+
+/// A store budget with no serve leg to take the leaves does not bind, so a low
+/// disk ends that fill as any other: no leaf is dropped in silence.
+#[tokio::test]
+async fn a_store_budget_without_a_session_ends_on_a_low_disk() -> anyhow::Result<()> {
+    let (engine, _dir) = empty_cache().await?;
+    let total = 4 * GROUP;
+    let (root, data, outboard) = synth_blob(usize::try_from(total)?);
+    let (hash, ranges, bao) = bao_for(root, &data, outboard, 0, total, total);
+    engine.set_low_disk(true);
+    let ended = engine
+        .admit_bao_stream_until(
+            hash,
+            ranges,
+            total,
+            bao.slice(8..),
+            None,
+            AdmitControl {
+                store_budget: Some(total),
+                ..AdmitControl::default()
+            },
+        )
+        .await;
+    ensure_low_disk_fault(ended)
+}
+
 /// A fill that starts on a low disk stores nothing, by either admit.
 #[tokio::test]
 async fn a_fill_that_starts_on_a_low_disk_stores_nothing() -> anyhow::Result<()> {

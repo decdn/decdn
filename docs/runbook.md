@@ -79,7 +79,8 @@ and it takes misses again by itself once 2 GiB are free. Allow one
 A store refuses every write after the first one that fails, most often because the
 disk is full or faulty. Only a new process opens it again
 ([ADR 040 § A dead store stops the node](../adr/040-cache-policy.md#a-dead-store-stops-the-node)).
-The shutdown still redeems the lanes it holds in memory.
+The shutdown still redeems from memory each lane that holds enough to redeem, for as
+long as the shutdown sweep runs (15 s).
 
 **Remediate:**
 

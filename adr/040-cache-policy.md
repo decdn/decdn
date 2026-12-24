@@ -239,7 +239,8 @@ free disk of the `cache_dir` volume is **low** while it is below 2 GiB. The
 floor is a constant, not a config key.
 
 The node probes the free disk every second, and once before it starts to serve.
-A probe that fails counts as not low, and the node logs the fault once. A node
+A probe that fails counts as not low, and the node logs the fault once. A
+filesystem that reports no size fails the probe. A node
 that boots on a low disk starts.
 
 While the disk is low:
@@ -283,7 +284,8 @@ normal order and exits with an error, and its supervisor restarts it.
   persistence](003-payments.md#off-chain-voucher-state-persistence)).
 
 While a store is dead, each step of the shutdown that waits on a store has a time
-limit. `decdn gateway` runs the same eviction driver, and a dead cache store stops
+limit. A disk call that does not return cannot hold the exit: the process leaves it
+behind after 15 s. `decdn gateway` runs the same eviction driver, and a dead cache store stops
 it in the same way.
 
 ### Pinning, durable operator-evict, and the open-stream pin stay engine-enforced

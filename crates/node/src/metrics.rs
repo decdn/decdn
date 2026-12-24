@@ -1025,10 +1025,10 @@ pub struct DecdnMetrics {
     /// and the buyer contend for the key's nonces. Operator-visible name:
     /// `decdn_buyer_topup_nonce_lost_total`.
     pub buyer_topup_nonce_lost: Counter,
-    /// Lane-store background flushes that failed (the dirty set is retained and
-    /// retried next tick). A sustained non-zero rate means the store cannot be
-    /// fsynced — the frontier-only replay surface is widening. Operator-visible
-    /// name: `decdn_lane_flush_failures_total`.
+    /// Lane-store flushes that failed, on the timer, before a redemption or at
+    /// shutdown. A record that does not encode stays in memory for the next
+    /// flush. A storage fault on the timer stops the node, which exits with an
+    /// error. Operator-visible name: `decdn_lane_flush_failures_total`.
     pub lane_flush_failures: Counter,
     /// Settlement ledger rows (#2598) that decoded from a landed `redeemMany`
     /// but could not be written to `settle.redb`. The redemption stands; the
@@ -3099,10 +3099,10 @@ recorders! {
     /// `fund_pool`.
     buyer_topup_nonce_lost => buyer_topup_nonce_lost.inc();
 
-    /// A lane-store background flush failed — the dirty in-memory set is
-    /// retained and retried on the next timer tick, or a final flush on
-    /// shutdown failed. Pairs with the `warn!`s in the background flush task
-    /// and the shutdown flush in `runtime/mod.rs`.
+    /// A lane-store flush failed: on the timer, before a redemption or at
+    /// shutdown. Pairs with the `warn!`s in the flush timer and the shutdown
+    /// flush in `runtime/mod.rs`, and in `payment_settlement.rs`; a storage
+    /// fault on the timer reports the store dead instead.
     lane_flush_failure => lane_flush_failures.inc();
 
     /// A settlement ledger row decoded from a landed `redeemMany` could not be

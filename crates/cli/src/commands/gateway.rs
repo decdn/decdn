@@ -462,15 +462,30 @@ pub async fn gateway(args: &GatewayArgs, config_path: Option<&Path>) -> anyhow::
         tokio::spawn(serve_metrics(Arc::clone(&gateway), listener));
     }
     announce(&gateway);
-    let store_dead = eviction.as_ref().map(|eviction| eviction.dead.clone());
-    serve(&gateway, &listener, until_stopped(store_dead)).await;
+    let ended = serve_until_stopped(&gateway, &listener, eviction, cache.as_ref()).await;
     if let Some(lists) = lists {
         lists.abort();
     }
-    // The worker's queued lane writes land before the store dir is removed.
-    gateway.pulls.stop().await;
     drop(temp_store);
-    close_cache(eviction, cache.as_ref()).await
+    ended
+}
+
+/// Serve until Ctrl-C or until the cache store dies, then stop the pull worker
+/// and close `cache`. The worker's queued lane writes land before this returns.
+///
+/// # Errors
+///
+/// The cache store is dead ([`close_cache`]).
+async fn serve_until_stopped(
+    gateway: &Arc<Gateway>,
+    listener: &TcpListener,
+    eviction: Option<Eviction>,
+    cache: Option<&CacheEngine>,
+) -> anyhow::Result<()> {
+    let store_dead = eviction.as_ref().map(|eviction| eviction.dead.clone());
+    serve(gateway, listener, until_stopped(store_dead)).await;
+    gateway.pulls.stop().await;
+    close_cache(eviction, cache).await
 }
 
 /// The cache's running eviction loop, from [`start_eviction`].

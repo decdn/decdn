@@ -21,12 +21,23 @@ pub struct DiskSpace {
 /// Read filesystem capacity at `path`. On Unix, bytes = fragment size × block
 /// counts (`f_frsize × f_blocks`, `f_frsize × f_bavail`); on Windows, the
 /// caller-visible totals `GetDiskFreeSpaceExW` reports.
+///
+/// # Errors
+///
+/// The path cannot be read, or its filesystem reports no size, as some network
+/// and FUSE filesystems do. Its free space then says nothing.
 pub fn read_disk_space(path: &Path) -> anyhow::Result<DiskSpace> {
     let total = fs4::total_space(path)
         .map_err(|e| anyhow::anyhow!("disk total_space({}) failed: {e}", path.display()))?;
     let avail = fs4::available_space(path)
         .map_err(|e| anyhow::anyhow!("disk available_space({}) failed: {e}", path.display()))?;
-    Ok(DiskSpace { total, avail })
+    sized(DiskSpace { total, avail })
+        .ok_or_else(|| anyhow::anyhow!("the filesystem of {} reports no size", path.display()))
+}
+
+/// `space`, unless its filesystem reports no size.
+fn sized(space: DiskSpace) -> Option<DiskSpace> {
+    (space.total > 0).then_some(space)
 }
 
 /// Probe the path, or the nearest existing ancestor if it does not exist

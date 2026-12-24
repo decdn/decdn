@@ -71,6 +71,19 @@ pub(crate) fn evaluate_disk(
         gib(fs_total),
     );
 
+    // Below the floor the node stores nothing, whatever the headroom says.
+    if fs_avail < LOW_DISK_FLOOR_BYTES {
+        return base(
+            Severity::Warn,
+            "free disk is low: the node refuses cache misses".into(),
+            data,
+            Some(
+                "free disk space until 2 GiB are available, or move cache.cache_dir to a larger \
+                 volume"
+                    .into(),
+            ),
+        );
+    }
     // Headroom at or above the entire volume can never be satisfied: the
     // effective ceiling is pinned to the footprint forever, so the cache can
     // never hold anything. A misconfiguration worth surfacing, but the node
@@ -96,11 +109,13 @@ pub(crate) fn evaluate_disk(
             Severity::Warn,
             "little room for the cache above the disk headroom".into(),
             data,
-            Some(
+            Some(if headroom_bytes > LOW_DISK_FLOOR_BYTES {
                 "free disk space, lower cache.disk_headroom_mb, or move cache.cache_dir to a \
                  larger volume"
-                    .into(),
-            ),
+                    .into()
+            } else {
+                "free disk space, or move cache.cache_dir to a larger volume".into()
+            }),
         );
     }
     base(

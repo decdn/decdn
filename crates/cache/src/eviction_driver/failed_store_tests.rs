@@ -169,23 +169,25 @@ async fn an_unreadable_entry_does_not_end_the_driver() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `disk_headroom_mb = 0` keeps the 2 GiB floor free: below it the driver
-/// evicts, above it only the configured size binds.
+/// The driver keeps the larger of `disk_headroom_mb` and the 2 GiB floor free:
+/// below that it evicts, above it only the configured size binds.
 #[tokio::test]
-async fn no_headroom_still_evicts_below_the_floor() -> anyhow::Result<()> {
-    for (free, evicts) in [
-        (LOW_DISK_FLOOR_BYTES - 1, true),
-        (2 * LOW_DISK_FLOOR_BYTES, false),
+async fn the_driver_keeps_the_headroom_and_at_least_the_floor_free() -> anyhow::Result<()> {
+    for (headroom_mb, free, evicts) in [
+        (0, LOW_DISK_FLOOR_BYTES - 1, true),
+        (0, 2 * LOW_DISK_FLOOR_BYTES, false),
+        (8192, 2 * LOW_DISK_FLOOR_BYTES, true),
+        (8192, 8 * LOW_DISK_FLOOR_BYTES, false),
     ] {
         let dir = tempfile::tempdir()?;
         let (cache, hashes) = four_blobs(dir.path()).await?;
         let metrics = Arc::new(CacheMetrics::default());
 
-        run_for(&cache, &metrics, params(0), free, 2).await??;
+        run_for(&cache, &metrics, params(headroom_mb), free, 2).await??;
 
         anyhow::ensure!(
             (cache.eviction_candidates().len() < hashes.len()) == evicts,
-            "{free} bytes free: eviction must be {evicts}, {} evicted",
+            "{free} bytes free, {headroom_mb} MiB kept: eviction must be {evicts}, {} evicted",
             metrics.evictions.get()
         );
     }
