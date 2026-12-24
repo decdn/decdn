@@ -79,7 +79,7 @@ use anyhow::Context;
 use decdn_client::buyer_pool::{SELF_CAPABILITY_CAP, issue_self_capability};
 use decdn_client::sign_client_binding;
 use decdn_client::{PoolContext, stream_fetch};
-use decdn_incentive::payment_pool::PaymentPool;
+use decdn_incentive::payment_pool::{PaymentPool, SignerAuthorization};
 use decdn_incentive::{
     BuyerPoolStore, MemoryBuyerPoolStore, PoolStateStore, operator_registry_domain, voucher_domain,
 };
@@ -992,6 +992,22 @@ async fn run_e2e() -> anyhow::Result<()> {
     // No `capability` is attached this time — the lane already registered on its
     // first delivery, so a second sweep must resolve the redemption purely from
     // the registered terms it read back rather than a fresh capability grant.
+    // A node admits a signer with no capability only on a registration it has
+    // read, and the read from before the first redeem answers for 30 s.
+    let registration = poll_until(Duration::from_secs(60), || {
+        let view = Arc::clone(&pool_view);
+        async move {
+            use decdn_node::pool_view::{PoolView, ReadPriority};
+            view.signer_authorization(pool_id, client_addr, ReadPriority::Other)
+                .await
+                .filter(|auth| matches!(auth, SignerAuthorization::Registered { .. }))
+        }
+    })
+    .await;
+    anyhow::ensure!(
+        registration.is_some(),
+        "the node never read the signer's registration"
+    );
     let second_ctx = PoolContext {
         prior_bytes_delivered: lane_after_first.owed_bytes(),
         prior_amount: lane_after_first.owed(),
