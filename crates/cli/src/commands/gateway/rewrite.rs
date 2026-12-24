@@ -26,9 +26,11 @@ const SITE_PREFIX: &[u8] = b"/_decdn/";
 /// The scheme and the hash: the bytes that make a URI.
 const URI_HEAD: usize = SCHEME.len() + 64;
 
-/// The most memory, in bytes, that the parser of one HTML body may hold for
-/// the tag it is reading. A tag with many attributes needs far more memory
-/// than its own length. A body with a tag that needs more ends with an error.
+/// The most memory, in bytes, that the parser of one HTML body may hold: the
+/// tag it is reading, that tag's attributes, and the elements still open. A
+/// tag with many attributes needs far more memory than its own length, and
+/// about 65,000 open elements reach the limit alone. A body that needs more
+/// ends with an error.
 const MAX_REWRITE_MEMORY: usize = 8 * 1024 * 1024;
 
 /// The attributes whose values are URLs or carry them: `srcset` lists them,

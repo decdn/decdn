@@ -742,7 +742,7 @@ an entry under a site's `/_decdn/` redirects to the site of that bundle.
 
 An answer with content (200 or 206, for `GET`, `HEAD` and a range) carries
 the `Cache-Control` of its URL form. A bundle or an entry at a hash path
-carries it on every answer:
+carries it also on a redirect, and on an error of the fetch:
 
 | URL form | `Cache-Control` |
 |----------|-----------------|
@@ -751,8 +751,8 @@ carries it on every answer:
 | HTML and CSS on a site host, and the list of a bundle with no `index.html` | None |
 | A path of a [routed host](#routed-hosts) that has a route | The route object's own header, unchanged. None when it has none. |
 | A path that a namespace's [pointer](#namespace-pointer) serves | None |
-| A bundle or an entry at `/<hash>/<path>` or `/_decdn/<hash>/<path>` | `no-store`, also on a redirect and on an error |
-| A path of a site host on a loopback gateway | None |
+| A bundle or an entry at `/<hash>/<path>` or `/_decdn/<hash>/<path>` | `no-store`, also on a redirect and on an error of the fetch |
+| Any other path of a site host on a loopback gateway | None |
 
 The hash in the URL fixes the content of the first two forms, so the
 publisher sets nothing. A browser that holds such an answer keeps it after a
@@ -761,8 +761,10 @@ takedown.
 The gateway rewrites the `decdn:` URIs in the HTML and CSS of a site, and it
 writes the list of a bundle itself. The hash fixes the source bytes, but not
 this output. A browser that kept the output would not get a correction to it.
-The parser of one HTML page holds at most 8 MiB for one tag. A page with a tag
-that needs more, such as a very large inline image, ends with an error.
+The parser of one HTML page holds at most 8 MiB. It holds the tag that it
+reads and the elements that are still open. A page that needs more ends with an
+error. Two examples are an inline image of 8 MiB, and a page that omits the end
+tags of more than about 65,000 elements.
 
 The last two forms name a hash, but their answer also depends on who asks. A
 page's own request for `/_decdn/<hash>/<path>` gets the bytes, and a
@@ -776,7 +778,9 @@ A loopback gateway asks before a page on another site opens a site. A browser
 that kept the page would open it without the question.
 
 Every other error answer, redirect and `404.html` page carries none of these
-values. A [challenge](#challenge) answer carries `no-store`.
+values. This includes a request that the gateway refuses before it looks for the
+content, such as one with a malformed path. A [challenge](#challenge) answer
+carries `no-store`, and so does the page on which a loopback gateway asks.
 
 ## Cross-origin reads
 
@@ -873,6 +877,7 @@ other `Host` with 403, so a page that rebinds its name to the loopback
 address cannot read `/_status`. The series follow
 [Observability and Metrics § Naming Convention](appendix-observability.md#naming-convention).
 
+The gateway logs to stderr at `info` unless the operator sets another level.
 Each request that a capability can pay for writes one `info` log line when
 its body ends. The line holds the `decdn:` URI, the `Host`, what answered it
 (`cache` or `pull`), the status, the bytes delivered, the bytes the pull was

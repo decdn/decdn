@@ -72,8 +72,8 @@ fn malformed_rust_log_without_level_falls_back_to_info() {
     assert_eq!(malformed_rust_log_fallback(None), LogLevel::Info);
 }
 
-/// `pool top-up --watch` logs at `info` with no level asked for; the one-shot
-/// `pool top-up` and other commands stay silent.
+/// `pool top-up --watch` and `gateway` log at `info` with no level asked for;
+/// the one-shot `pool top-up` and other commands stay silent.
 #[test]
 #[allow(clippy::unwrap_used)]
 fn only_an_unattended_command_logs_by_default() {
@@ -95,6 +95,7 @@ fn only_an_unattended_command_logs_by_default() {
     let mut watch = top_up.to_vec();
     watch.extend_from_slice(&["--watch", "--low-water-micro-usdc", "7"]);
     assert_eq!(level(&watch), Some(LogLevel::Info));
+    assert_eq!(level(&["gateway"]), Some(LogLevel::Info));
     assert_eq!(level(&top_up), None);
     assert_eq!(level(&["whoami"]), None);
 }

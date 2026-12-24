@@ -152,3 +152,19 @@ fn a_page_longer_than_the_memory_limit_is_rewritten_whole() {
     let out = chunked(Rewrite::for_type("text/html").unwrap(), &page, 64 * 1024);
     assert_eq!(out, page.replace("decdn:", "/_decdn/"));
 }
+
+/// The elements a page leaves open count toward the memory limit too, so a
+/// page that omits end tags holds tens of thousands of them, not any number.
+/// The same elements with their end tags pass.
+#[test]
+fn the_memory_limit_counts_the_elements_left_open() {
+    let ended = |page: &str| {
+        let mut rewrite = Rewrite::for_type("text/html").unwrap();
+        page.as_bytes()
+            .chunks(64 * 1024)
+            .any(|chunk| rewrite.feed(chunk).is_err())
+    };
+    assert!(!ended(&"<td>x".repeat(60_000)), "60,000 open elements");
+    assert!(ended(&"<td>x".repeat(70_000)), "70,000 open elements");
+    assert!(!ended(&"<td>x</td>".repeat(200_000)), "closed elements");
+}

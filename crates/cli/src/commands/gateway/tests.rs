@@ -6115,3 +6115,58 @@ async fn a_flat_page_and_a_404_page_are_served_from_the_cache() {
         Some(etag_of(not_found_hash).as_str())
     );
 }
+
+/// A page the HTML rewrite cannot hold ends its response with an error, out
+/// of a pull and out of the cache alike: a body that ended cleanly there
+/// would pass for the whole page.
+#[tokio::test]
+async fn a_page_past_the_rewrite_limit_fails_its_response() {
+    let page = format!("<p>start</p><a{}>x</a>", " a".repeat(1_000_000)).into_bytes();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = CacheEngine::open(&dir.path().join("cache"), Vec::new(), 0)
+        .await
+        .unwrap();
+    let page_hash = admit(&engine, &page, (0, page.len() as u64)).await;
+    let manifest = serde_json::json!({"version": 1, "entries": [
+        {"path": "index.html", "hash": format_hash(page_hash), "size": page.len()},
+    ]})
+    .to_string()
+    .into_bytes();
+    let bundle = admit(&engine, &manifest, (0, manifest.len() as u64)).await;
+    let cached = cached_public_gateway(engine, dir.path()).await;
+    let replies = HashMap::from([
+        (bundle, Reply::Bytes(manifest)),
+        (page_hash, Reply::Bytes(page)),
+    ]);
+    let (pulled, _logs, _) = public_gateway_answering(
+        replies,
+        HashMap::new(),
+        HashMap::new(),
+        flags(&[]),
+        |public| public,
+    )
+    .await;
+    hold_capability(&pulled, 0);
+
+    for (from, gateway) in [("cache", cached), ("pull", pulled)] {
+        let host = gateway.sites.site_host(&Site {
+            hash: bundle,
+            namespace: None,
+        });
+        let req = Request::builder()
+            .uri("/")
+            .header(header::HOST, &host)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let response = Arc::clone(&gateway).handle(req).await;
+        assert_eq!(response.status(), StatusCode::OK, "{from}");
+        assert!(
+            response.headers().get(header::CONTENT_LENGTH).is_none(),
+            "{from}"
+        );
+        let body = tokio::time::timeout(Duration::from_secs(30), response.into_body().collect())
+            .await
+            .unwrap();
+        assert!(body.is_err(), "{from}: the page ended as if whole");
+    }
+}
