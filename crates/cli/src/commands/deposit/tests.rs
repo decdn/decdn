@@ -449,8 +449,8 @@ fn a_short_top_up_from_another_wallet_is_refused() {
         let err = check_top_up_minimum(&p).unwrap_err().to_string();
         assert!(err.contains(&format!("{:#x}", p.operator)), "{err}");
         assert!(err.contains("99.5 TOKEN is too small"), "{err}");
-        assert!(err.contains("--epochs 1"), "names a way out: {err}");
-        assert!(err.contains("--amount 100`"), "names the minimum: {err}");
+        assert!(err.contains("`--amount 100`"), "names the minimum: {err}");
+        assert!(!err.contains("--epochs"), "`--for` takes no epochs: {err}");
         assert!(!err.contains("base units"), "{err}");
 
         p.amount = base(100 * TOKEN);

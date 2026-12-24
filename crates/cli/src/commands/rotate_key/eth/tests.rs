@@ -1,3 +1,4 @@
+use alloy::primitives::{address, b256, bytes};
 use alloy::signers::local::PrivateKeySigner;
 
 use super::*;
@@ -222,25 +223,87 @@ fn dry_run_is_distinguishable_from_a_failed_send() {
     assert!(failed.contains("submitted=false dry_run=false"), "{failed}");
 }
 
-/// The registry's digest is already the EIP-191 eth-signed-message hash, so
-/// the acceptance is a raw signature over it: it must recover to the new key
-/// as a prehash, with no second EIP-191 wrap.
+/// The acceptance is a fixed vector made with Foundry, not with this crate:
+///
+/// ```bash
+/// TAG=$(cast keccak "decdn.OperatorRegistry.migrate")
+/// ENC=$(cast abi-encode "f(bytes32,uint256,address,address,address,bytes32)" \
+///     $TAG 421614 0xcbcb…cb 0x0e0e…0e 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A 0x3333…33)
+/// MSG=$(cast keccak $ENC)
+/// cast wallet sign --private-key 0x1111…11 $MSG
+/// ```
+///
+/// `OperatorRegistry` at that address, on that chain and with those terms
+/// accepts the signature: its `migrationDigest` is the EIP-191 hash of `MSG`.
 #[tokio::test]
-async fn the_acceptance_recovers_to_the_new_key_over_the_raw_digest() {
-    let signer = PrivateKeySigner::random();
-    let digest = B256::repeat_byte(0x42);
-    let acceptance = sign_acceptance(&signer, digest).await.unwrap();
-    assert_eq!(acceptance.len(), 65);
-    let sig = alloy::primitives::Signature::try_from(acceptance.as_ref()).unwrap();
+async fn the_acceptance_matches_the_registry_vector() {
+    let signer = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x11)).unwrap();
     assert_eq!(
-        sig.recover_address_from_prehash(&digest).unwrap(),
-        signer.address()
+        signer.address(),
+        address!("0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A")
     );
-    // A `sign_message` wrap would recover to a different address here.
-    assert_ne!(
-        sig.recover_address_from_msg(digest.as_slice()).ok(),
-        Some(signer.address())
+    let message = acceptance_message(
+        421_614,
+        Address::repeat_byte(0xCB),
+        Address::repeat_byte(0x0E),
+        signer.address(),
+        B256::repeat_byte(0x33),
     );
+    assert_eq!(
+        message,
+        b256!("0x49feae212d2553016f0e8868828340854693967bf45d41179fc07162c2f12687")
+    );
+    assert_eq!(
+        sign_acceptance(&signer, message).await.unwrap(),
+        bytes!(
+            "0xea6e81135490d528f75dc5d378bf198e7f57fc119eeea4d94c17d710b10e3cdc"
+            "4f9a7b976936c920ff2997d2ebc9bcfb1dd7e5e4ea4ec35d7c3a7cd821aaa233"
+            "1b"
+        )
+    );
+}
+
+/// The new key signs a message built from local values: the configured chain
+/// id, the registry address, both addresses and the embedded terms. The terms
+/// hash is the only value `migrate` reads from the endpoint, so the second
+/// scripted answer stays unread and out of the signature.
+#[tokio::test]
+async fn migrate_signs_only_the_message_it_computes() {
+    use alloy::sol_types::{SolCall, SolValue};
+    use decdn_incentive::test_rpc::{ScriptedRpc, mined_receipt};
+
+    let signer = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x11)).unwrap();
+    let mut plan = plan(Phase::Migrate);
+    plan.new_operator = signer.address();
+    let answer = B256::repeat_byte(0x42);
+    let rpc = ScriptedRpc::mined(mined_receipt(plan.registry, Vec::new())).answering_calls([
+        terms::terms_hash().abi_encode().into(),
+        answer.abi_encode().into(),
+    ]);
+    let registry = OperatorRegistry::new(plan.registry, rpc.clone().provider());
+    let mut tx = None;
+    migrate(&registry, 421_614, &plan, &signer, true, &mut tx)
+        .await
+        .unwrap();
+
+    let sent = rpc.sent_inputs();
+    assert_eq!(sent.len(), 1, "one transaction");
+    let call = OperatorRegistry::migrateCall::abi_decode(&sent[0]).unwrap();
+    assert_eq!(call.newAddress, plan.new_operator);
+    let message = acceptance_message(
+        421_614,
+        plan.registry,
+        plan.old_operator,
+        plan.new_operator,
+        terms::terms_hash(),
+    );
+    let sig = alloy::primitives::Signature::try_from(call.acceptance.as_ref()).unwrap();
+    assert_eq!(
+        sig.recover_address_from_msg(message).unwrap(),
+        signer.address(),
+        "the acceptance covers the computed message"
+    );
+    assert!(!rpc.calls_drained(), "the endpoint supplies no digest");
 }
 
 /// `migrate` is the single transaction this path sends, with the new address

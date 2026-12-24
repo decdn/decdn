@@ -8,8 +8,10 @@
 //! from the next epoch: `newAddress` holds none in the epoch of the move. The
 //! old address never participates again, so a share swept for it after the
 //! move credits no vote weight. `acceptance` is the new key's EIP-191
-//! signature over `migrationDigest(old, new)`, which commits to the chain, the
-//! registry, both addresses and the current operator terms hash. The new
+//! signature over a message that commits to the chain, the registry, both
+//! addresses and the current operator terms hash. The command computes that
+//! message from its own values: the configured chain id and registry address,
+//! the two keystore addresses, and the terms embedded in the binary. The new
 //! keystore therefore signs, and the current keystore sends.
 //!
 //! What moves and what does not:
@@ -46,9 +48,10 @@
 use std::io;
 use std::path::Path;
 
-use alloy::primitives::{Address, B256, Bytes, U256};
+use alloy::primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy::providers::Provider;
 use alloy::signers::Signer;
+use alloy::sol_types::SolValue;
 use anyhow::Context;
 use decdn_common::cli;
 use decdn_common::config::FileConfig;
@@ -60,6 +63,10 @@ use crate::commands::deposit::tx_hex;
 use crate::commands::rotate_key::confirm_or_bail;
 use crate::commands::seat::{format_namespaces, read_seated};
 use crate::commands::{chain_ctx, terms};
+
+/// The preimage of the registry's `MIGRATE_TAG`, the domain tag of the
+/// acceptance message.
+const MIGRATE_TAG: &str = "decdn.OperatorRegistry.migrate";
 
 /// Entry point for `decdn node rotate-key --key eth`.
 pub(crate) async fn run(
@@ -129,7 +136,17 @@ pub(crate) async fn run(
     // reported, because the migration may have landed.
     let mut tx = None;
     let result = match plan.phase {
-        Phase::Migrate => migrate(&registry, &plan, &new_signer, args.accept_terms, &mut tx).await,
+        Phase::Migrate => {
+            migrate(
+                &registry,
+                resolved.chain_id,
+                &plan,
+                &new_signer,
+                args.accept_terms,
+                &mut tx,
+            )
+            .await
+        }
         Phase::Complete => Ok(()),
     };
     let result = match (result, &assignment) {
@@ -615,17 +632,20 @@ async fn build_plan<P: Provider + Clone>(
 }
 
 /// Accept the current terms, sign the acceptance with the new key, and send
-/// `migrate` from the old address.
+/// `migrate` from the old address. `chain_id` is the configured chain id, the
+/// one the provider binds the transaction to.
 async fn migrate<P: Provider + Clone, S: Signer + Sync>(
     registry: &OperatorRegistry::OperatorRegistryInstance<P>,
+    chain_id: u64,
     plan: &Plan,
     new_signer: &S,
     accept_terms: bool,
     tx: &mut Option<B256>,
 ) -> anyhow::Result<()> {
     let registry_addr = plan.registry;
-    // ADR 016 § Operator-terms acceptance: the acceptance digest commits to the current
-    // terms hash, so the operator accepts those terms here.
+    // ADR 016 § Operator-terms acceptance: the acceptance commits to the current terms
+    // hash, so the operator accepts those terms here. The gate passes only when the
+    // embedded terms are the current ones, so the embedded hash is the one to sign.
     let terms_hash = registry
         .currentTermsHash()
         .call()
@@ -633,24 +653,50 @@ async fn migrate<P: Provider + Clone, S: Signer + Sync>(
         .with_context(|| format!("failed to read currentTermsHash from {registry_addr}"))?;
     terms::ensure_accepted_async(terms_hash, accept_terms).await?;
 
-    let digest = registry
-        .migrationDigest(plan.old_operator, plan.new_operator)
-        .call()
-        .await
-        .with_context(|| format!("failed to read migrationDigest from {registry_addr}"))?;
-    let acceptance = sign_acceptance(new_signer, digest).await?;
+    let message = acceptance_message(
+        chain_id,
+        registry_addr,
+        plan.old_operator,
+        plan.new_operator,
+        terms::terms_hash(),
+    );
+    let acceptance = sign_acceptance(new_signer, message).await?;
     send_migrate(registry, plan.new_operator, acceptance, tx).await
 }
 
-/// Sign `digest` with the new key. The registry returns the EIP-191
-/// eth-signed-message hash already, so the raw 32 bytes are signed as they
-/// are (`sign_hash`), never wrapped a second time.
-pub(crate) async fn sign_acceptance<S: Signer + Sync>(
-    signer: &S,
-    digest: B256,
-) -> anyhow::Result<Bytes> {
+/// The message the new address signs to accept the migration:
+/// `keccak256(abi.encode(MIGRATE_TAG, chainId, registry, from, newAddress,
+/// currentTermsHash))`, the hash `OperatorRegistry.migrationDigest` wraps
+/// ([ADR 042 § Migrate]).
+///
+/// [ADR 042 § Migrate]: https://github.com/decdn/decdn/blob/main/adr/042-participation-and-capacity-burn.md#migrate
+fn acceptance_message(
+    chain_id: u64,
+    registry: Address,
+    old_operator: Address,
+    new_operator: Address,
+    terms_hash: B256,
+) -> B256 {
+    let tag = keccak256(MIGRATE_TAG);
+    keccak256(
+        (
+            tag,
+            U256::from(chain_id),
+            registry,
+            old_operator,
+            new_operator,
+            terms_hash,
+        )
+            .abi_encode_params(),
+    )
+}
+
+/// Sign `message`, an [`acceptance_message`], with the new key as an EIP-191
+/// personal message. `sign_message` adds the wrap that the registry checks
+/// the signature against.
+async fn sign_acceptance<S: Signer + Sync>(signer: &S, message: B256) -> anyhow::Result<Bytes> {
     let signature = signer
-        .sign_hash(&digest)
+        .sign_message(message.as_slice())
         .await
         .context("failed to sign the migration acceptance with the new key")?;
     Ok(Bytes::from(signature.as_bytes().to_vec()))
@@ -669,7 +715,8 @@ pub(crate) async fn send_migrate<P: Provider + Clone>(
         Some(
             "the old address must be registered, the new one never registered, bound or \
              migrated, the acceptance signed by \
-             the new key, and the registry not paused; re-run this command to re-read the state",
+             the new key for the registry's chain (`blockchain.chain_id`), and the registry not \
+             paused; re-run this command to re-read the state",
         ),
         tx,
     )

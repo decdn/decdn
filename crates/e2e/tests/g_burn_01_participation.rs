@@ -16,9 +16,9 @@
 //!   (here, after the operator lowers its declaration), and `decdn node
 //!   deposit fund` brings it back when it does not. Each return starts a run
 //!   in the next epoch, so `participatingSince` names that epoch. A top-up
-//!   from another wallet (`--for`) pays at least one epoch: the CLI refuses a
-//!   smaller one, with and without a run, and one that lands keeps the run as
-//!   it is.
+//!   from another wallet (`--for`, sized by `--amount`) pays at least one
+//!   epoch: the CLI refuses a smaller one, with and without a run, and one
+//!   that lands keeps the run as it is.
 //!
 //! The peer's set is read from its `decdn_participating_set_count` gauge;
 //! the driven node's own view from `admin_v1_health.registry_active` and
@@ -45,7 +45,7 @@
 use std::process::Output;
 use std::time::Duration;
 
-use alloy::primitives::{Address, U256};
+use alloy::primitives::{Address, U256, utils::format_ether};
 use anyhow::Context;
 use decdn_common::admin::AdminRpcClient;
 use decdn_e2e::chain::ChainFixture;
@@ -285,10 +285,11 @@ async fn lapse_and_return() -> anyhow::Result<()> {
         .transfer_token(peer.operator_addr(), one_epoch)
         .await?;
     let target = format!("{operator:#x}");
+    let amount = format_ether(one_epoch);
     let out = run_node_cli(
         &peer,
         &[
-            "deposit", "fund", "--for", &target, "--epochs", "1", "--json",
+            "deposit", "fund", "--for", &target, "--amount", &amount, "--json",
         ],
     )
     .await?;
@@ -297,13 +298,15 @@ async fn lapse_and_return() -> anyhow::Result<()> {
     let paid: U256 = json_str(&receipt, "amount_base")
         .context("the receipt names the amount")?
         .parse()?;
+    assert_eq!(paid, one_epoch, "`--amount` is exact");
     assert_eq!(chain.projected_deposit(operator).await?, before + paid);
     assert_eq!(chain.participating_since(operator).await?, since);
     Ok(())
 }
 
 /// A dry run of `decdn node deposit fund --for <operator>` from `payer`'s
-/// wallet refuses 1 TOKEN, which is short of one epoch.
+/// wallet refuses 1 TOKEN, which is short of one epoch, and still prints the
+/// operator's effective capacity and the live rate.
 async fn refuses_short_top_up(payer: &NodeFixture, operator: Address) -> anyhow::Result<()> {
     let target = format!("{operator:#x}");
     let args = [
@@ -322,6 +325,13 @@ async fn refuses_short_top_up(payer: &NodeFixture, operator: Address) -> anyhow:
         stderr.contains("1 TOKEN is too small a top-up"),
         "the refusal names the minimum: {stderr}"
     );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for quoted in ["effective_mbps=", "rate_base="] {
+        assert!(
+            stdout.contains(quoted),
+            "the dry run quotes `{quoted}`: {stdout}"
+        );
+    }
     Ok(())
 }
 

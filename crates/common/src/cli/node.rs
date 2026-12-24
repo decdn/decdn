@@ -812,9 +812,10 @@ pub struct DepositArgs {
 pub enum DepositCommand {
     /// Add TOKEN to an operator's deposit via `fund(operator, amount)`.
     /// Approves the registry for the amount first when the allowance is
-    /// short. The amount defaults to 26 epochs of burn at the operator's
-    /// effective capacity and the live rate. Pass `--dry-run` to print the
-    /// plan without submitting.
+    /// short. For the signer's own deposit, the amount defaults to 26 epochs
+    /// of burn at its effective capacity and the live rate. With `--for`,
+    /// `--amount` sets it. Pass `--dry-run` to print the plan without
+    /// submitting.
     Fund(DepositFundArgs),
     /// Withdraw TOKEN from the operator's own deposit via `withdraw(amount,
     /// to)`. Withdraws everything by default. A withdrawal that leaves the
@@ -838,12 +839,12 @@ pub struct DepositRejoinArgs {
     pub chain: ChainArgs,
 }
 
-/// `decdn node deposit fund [--epochs N | --amount X] [--for ADDR]`.
+/// `decdn node deposit fund [--epochs N | --amount X | --for ADDR --amount X]`.
 #[derive(Args, Debug)]
 pub struct DepositFundArgs {
-    /// Fund this many epochs of burn: `N × effectiveMbps × rate`, where the
-    /// rate is the live `k × totalSupply / 1e18`, all read on chain.
-    /// Defaults to 26.
+    /// Fund this many epochs of the signer's own burn: `N × effectiveMbps ×
+    /// rate`, where the rate is the live `k × totalSupply / 1e18`, all read on
+    /// chain. Defaults to 26.
     #[arg(long, value_name = "N", conflicts_with = "amount")]
     pub epochs: Option<NonZeroU64>,
 
@@ -855,9 +856,19 @@ pub struct DepositFundArgs {
     /// Fund this operator's deposit instead of the signer's own. The signer
     /// pays; anyone may fund any operator. A top-up for another address
     /// never starts a run: a registered operator with no run starts one with
-    /// `decdn node deposit rejoin` from its own key. The top-up must pay at
-    /// least one epoch of that operator's burn.
-    #[arg(long = "for", value_name = "ADDR")]
+    /// `decdn node deposit rejoin` from its own key. Requires `--amount`,
+    /// because that operator sets the capacity its burn is priced at. The
+    /// top-up must pay at least one epoch of that burn; `--dry-run` prints the
+    /// operator's effective capacity and the live rate.
+    // `requires` alone lets `--for --epochs` through: clap waives a required
+    // argument that conflicts with a present one, and `--epochs` conflicts
+    // with `--amount`.
+    #[arg(
+        long = "for",
+        value_name = "ADDR",
+        requires = "amount",
+        conflicts_with = "epochs"
+    )]
     pub for_operator: Option<String>,
 
     /// Chain coordinates: RPC endpoint, contract addresses, and keystore.

@@ -41,6 +41,48 @@ fn max_lane_streams_is_bounded_to_1_through_64() {
     assert!(parse("0").is_err(), "0 is below the bound");
 }
 
+/// `deposit fund --for` pays another operator's deposit, so the payer names
+/// the amount: `--for` parses only beside `--amount`. A fund of the signer's
+/// own deposit takes `--epochs`, `--amount` or neither.
+#[test]
+fn deposit_fund_for_another_operator_requires_an_amount() {
+    use clap::error::ErrorKind;
+    const OPERATOR: &str = "0x0101010101010101010101010101010101010101";
+    let parse = |extra: &[&str]| {
+        let mut argv = vec!["decdn", "node", "deposit", "fund"];
+        argv.extend_from_slice(extra);
+        Cli::try_parse_from(argv)
+    };
+    let refusal = |extra: &[&str]| parse(extra).err().map(|err| err.kind());
+    for own in [&[][..], &["--epochs", "4"], &["--amount", "150.5"]] {
+        assert!(parse(own).is_ok(), "{own:?} funds the signer's own deposit");
+    }
+    for quoted in [
+        &["--for", OPERATOR, "--amount", "150.5"][..],
+        &["--for", OPERATOR, "--amount", "1", "--dry-run"],
+    ] {
+        assert!(parse(quoted).is_ok(), "{quoted:?} names the amount");
+    }
+    for unsized_top_up in [&["--for", OPERATOR][..], &["--for", OPERATOR, "--dry-run"]] {
+        assert_eq!(
+            refusal(unsized_top_up),
+            Some(ErrorKind::MissingRequiredArgument),
+            "{unsized_top_up:?} names no amount"
+        );
+    }
+    for sized_in_epochs in [
+        &["--for", OPERATOR, "--epochs", "1"][..],
+        &["--for", OPERATOR, "--epochs", "1", "--dry-run"],
+        &["--for", OPERATOR, "--epochs", "1", "--amount", "150.5"],
+    ] {
+        assert_eq!(
+            refusal(sized_in_epochs),
+            Some(ErrorKind::ArgumentConflict),
+            "{sized_in_epochs:?} sizes a top-up in epochs"
+        );
+    }
+}
+
 /// `--json` is a per-subcommand flag, declared on each args struct that renders
 /// JSON. [`json_requested`] finds it at whatever depth the parsed command
 /// nests it, so the post-run update notice can stay out of machine-read output
