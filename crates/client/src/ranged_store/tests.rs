@@ -265,9 +265,9 @@ async fn ingest_stream_fault_before_the_first_leaf_marks_nothing_present() -> an
     Ok(())
 }
 
-/// The tail of a blob of `1 << levels` zeroed chunk groups, for a test that
-/// needs a large size without its bytes: the root, the size, and the
-/// header-less wire of the last chunk group, which is `levels` proof nodes and
+/// The tail of a blob of `1 << levels` chunk groups whose last group is zeroed,
+/// for a test that needs a large size without its bytes: the root, the size,
+/// and the header-less wire of that group, which is `levels` proof nodes and
 /// then the group. The proof names a placeholder hash for each subtree the tail
 /// does not touch, so only the tail verifies.
 fn sparse_tail(levels: u32) -> anyhow::Result<([u8; 32], u64, Bytes)> {
@@ -337,9 +337,10 @@ async fn a_leg_that_ends_on_proof_nodes_keeps_its_verified_prefix() -> anyhow::R
     let total = 8 * GROUP;
     let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
     let range = decdn_bao_range::align_range(0, 0, total)?;
-    // Four groups and the four nodes over them, then the two nodes over the
-    // fifth group.
-    let cut = usize::try_from(4 * GROUP + 4 * 64 + 2 * 64)?;
+    // Six groups and the six nodes over them, then the node over the seventh.
+    // The first batch lands four groups, so the last one holds two and that
+    // node.
+    let cut = usize::try_from(6 * GROUP + 7 * 64)?;
     let body = bao_for(root, &plaintext, outboard, &range)
         .slice(8..)
         .slice(..cut);
@@ -351,9 +352,9 @@ async fn a_leg_that_ends_on_proof_nodes_keeps_its_verified_prefix() -> anyhow::R
             .await
             .is_err()
     );
-    assert_eq!(store.present_byte_ranges(), vec![(0, 4 * GROUP)]);
-    let kept = usize::try_from(4 * GROUP)?;
-    assert_eq!(store.read(0, 4 * GROUP).await?, plaintext[..kept]);
+    assert_eq!(store.present_byte_ranges(), vec![(0, 6 * GROUP)]);
+    let kept = usize::try_from(6 * GROUP)?;
+    assert_eq!(store.read(0, 6 * GROUP).await?, plaintext[..kept]);
     Ok(())
 }
 

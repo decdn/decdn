@@ -619,7 +619,7 @@ pub struct FillSession {
     /// The content frontier the downstream lane has paid for: the stream's
     /// delivered wire plus the credit its lane holds, mapped into content. For an
     /// exclusive fill the serve leg counts only a fixed window of that credit. The
-    /// serve leg raises it before each frame it cuts ([`Self::advance_served`]);
+    /// serve leg raises it before each frame it cuts ([`Self::extend_served_from`]);
     /// the pull leg's pacer (`CreditPacer`) reads it and draws only what the
     /// lane has paid for, plus a small pull-ahead bound, plus one bound to
     /// serve `serve_demand`. A cloneable handle, so a pull leg on its own
@@ -679,9 +679,9 @@ pub struct FillSession {
     /// The leaves an exclusive fill verified and did not store, because the
     /// node holds its cap on bytes of the blob. The serve leg takes each one as
     /// it reads it ([`Self::take_passed`]). The serve leg bounds the leaves that
-    /// wait, with the frontier it publishes ([`Self::extend_served_from`]). The pull leg runs at most its pull-ahead
-    /// bound past that frontier, and for an exclusive fill the serve leg keeps
-    /// the frontier within a fixed window of what it has delivered.
+    /// wait, with the frontier it publishes ([`Self::extend_served_from`]): it
+    /// keeps that frontier within a fixed window of what it has delivered, and the
+    /// pull leg runs at most its pull-ahead bound past it.
     passed: StdMutex<PassedLeaves>,
     /// Woken each time [`Self::pass_leaf`] hands over a leaf.
     passed_grew: Notify,
@@ -898,7 +898,8 @@ impl FillSession {
     }
 
     /// The current PAID content frontier (absolute): how far the observers of
-    /// this fill have paid, and therefore how far past it the pull may run.
+    /// this fill have paid, and for an exclusive fill at most a fixed window past
+    /// delivery. The pull runs at most its pull-ahead bound past it.
     #[must_use]
     pub fn served_paid(&self) -> u64 {
         self.served_paid.get()

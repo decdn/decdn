@@ -216,7 +216,8 @@ impl IngestStore for CacheStore {
                     },
                 )
                 .await;
-            // Every group the admit verified is in the store now.
+            // Every group the admit verified is now in the store or handed to
+            // the serve leg.
             self.grew.notify_waiters();
             match admitted {
                 Ok((mut reader, end)) => {

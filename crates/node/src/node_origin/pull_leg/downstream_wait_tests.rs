@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use decdn_cache::{FillSession, Hash};
+use decdn_cache::{FillRegistry, FillSession, Hash};
 
 use super::DownstreamWait;
 use crate::metrics::Metrics;
@@ -97,6 +97,47 @@ async fn a_long_pause_keeps_waiting_and_records_its_length() {
         sum >= (super::PULL_WAIT_WARN_AFTER * 2).as_secs_f64(),
         "the recorded length spans the whole pause, got {sum}",
     );
+}
+
+/// A pause past the threshold warns, except on an exclusive fill: its pull waits
+/// for a client that reads slowly, which is no fault.
+#[tokio::test(start_paused = true)]
+async fn a_long_pause_warns_unless_its_fill_is_exclusive() {
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for exclusive in [false, true] {
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (session, _) = session_and_hook();
+        let registry = Arc::new(FillRegistry::default());
+        let _claim = exclusive.then(|| {
+            registry.claim_exclusive(Hash::from([7; 32]), 0, 0, 1 << 20, Arc::clone(&session))
+        });
+        let hook =
+            DownstreamWait::for_session(&session, Hash::from([7; 32]), Arc::new(Metrics::new()));
+        let pause = hook.wait(DownstreamFrontier::default(), WaitReason::WindowFull);
+        let ended = tokio::time::timeout(super::PULL_WAIT_WARN_AFTER * 2, pause).await;
+        assert!(ended.is_err(), "nothing advances");
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("pull still paused"), "{text}");
+        assert_eq!(text.contains("WARN"), !exclusive, "{text}");
+    }
 }
 
 /// A pull whose window is full draws one floor for the serve leg parked at its

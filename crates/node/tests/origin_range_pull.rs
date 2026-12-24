@@ -20,6 +20,7 @@
 //!    → an origin fault: the stream ends before any `ChunkData`, and the node
 //!    commits nothing and never reads the whole blob.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,7 +36,7 @@ use decdn_incentive::{
     LaneState, MemoryPoolStateStore, PoolStateStore, Voucher, binding_signing_hash,
     operator_registry_domain, signed_to_wire_voucher, voucher_domain,
 };
-use decdn_node::handlers::client::ClientHandler;
+use decdn_node::handlers::client::{ClientHandler, FreePeers};
 use decdn_node::handlers::timestamp_skew::now_us;
 use decdn_node::metrics::Metrics;
 use decdn_protocol::client::{ClientBinding, ClientMessage, StreamRequest, StreamRequestExt};
@@ -113,12 +114,15 @@ async fn handler_over_http_origin(
         server_id,
         pull_through,
         16,
+        FreePeers::default(),
     )
     .await
 }
 
-/// [`handler_over_http_origin`] with a `max_blob_size` of `max_blob_mb`, and
-/// one lane per pool in `pool_ids`, so a test can run one stream per pool.
+/// [`handler_over_http_origin`] with a `max_blob_size` of `max_blob_mb`,
+/// `free_peers` that pay nothing, and one lane per pool in `pool_ids`, so a
+/// test can run one stream per pool.
+#[allow(clippy::too_many_arguments)]
 async fn handler_over_http_origin_capped(
     origin_uri: &str,
     pool_ids: &[B256],
@@ -127,6 +131,7 @@ async fn handler_over_http_origin_capped(
     server_id: iroh::PublicKey,
     pull_through: Option<Duration>,
     max_blob_mb: u64,
+    free_peers: FreePeers,
 ) -> anyhow::Result<(
     Arc<ClientHandler>,
     CacheEngine,
@@ -170,7 +175,10 @@ async fn handler_over_http_origin_capped(
         RATE_PER_MB,
         &domains(),
         16,
-        |deps| deps.pull_through = pull_through,
+        |deps| {
+            deps.pull_through = pull_through;
+            deps.free_peers = free_peers;
+        },
     )?;
     Ok((handler, cache, metrics, cache_dir))
 }
@@ -406,7 +414,7 @@ impl RangedPull {
         self.conn.close(0u32.into(), b"done");
         // The wire is the header-less bao verified-stream for the aligned superset;
         // decode + verify it against the root and trim to the requested span (ADR
-        // 038), so callers compare against the exact range content as before.
+        // 038), so callers compare against the exact range content.
         decode_bao_range(
             self.hash,
             self.total_bytes,
@@ -1152,7 +1160,7 @@ impl wiremock::Respond for RangeOrigin {
     }
 }
 
-/// An origin-only node with a 1 MiB cap on bytes held, over a wiremock origin
+/// An origin-only node with a cap on bytes held, over a wiremock origin
 /// that serves a blob's outboard and size proof, and any `Range` of `data`
 /// (the blob, or a tampered copy). One lane per pool in `pool_ids`.
 struct CappedOriginNode {
@@ -1167,14 +1175,28 @@ struct CappedOriginNode {
     client_eth: Arc<PrivateKeySigner>,
     provider: Address,
     hash: Hash,
+    /// The peers this node serves for nothing, empty at the start.
+    free_peers: FreePeers,
 }
 
 impl CappedOriginNode {
+    /// A node with a cap of 1 MiB.
     async fn start(
         blob: &[u8],
         hash: Hash,
         data: Vec<u8>,
         pool_ids: &[B256],
+    ) -> anyhow::Result<Self> {
+        Self::start_with_cap(blob, hash, data, pool_ids, 1).await
+    }
+
+    /// A node with a cap of `cap_mb` MiB.
+    async fn start_with_cap(
+        blob: &[u8],
+        hash: Hash,
+        data: Vec<u8>,
+        pool_ids: &[B256],
+        cap_mb: u64,
     ) -> anyhow::Result<Self> {
         let hex = hash.to_hex();
         let server = MockServer::start().await;
@@ -1198,6 +1220,7 @@ impl CappedOriginNode {
         let server_id = server_sk.public();
         let server_eth = Arc::new(PrivateKeySigner::random());
         let provider = server_eth.address();
+        let free_peers = FreePeers::default();
         let (handler, cache, metrics, cache_tmp) = handler_over_http_origin_capped(
             &server.uri(),
             pool_ids,
@@ -1205,7 +1228,8 @@ impl CappedOriginNode {
             &server_eth,
             server_id,
             None,
-            1,
+            cap_mb,
+            Arc::clone(&free_peers),
         )
         .await?;
         let (server_ep, server_addr) =
@@ -1222,6 +1246,7 @@ impl CappedOriginNode {
             client_eth,
             provider,
             hash,
+            free_peers,
         })
     }
 
@@ -1251,7 +1276,22 @@ impl CappedOriginNode {
     /// Open a stream for the whole blob on the lane of `pool_id` from a fresh
     /// client endpoint, with nothing paid yet.
     async fn open_whole(&self, pool_id: B256) -> anyhow::Result<(iroh::Endpoint, RangedPull)> {
+        self.open_from(pool_id, 0, false).await
+    }
+
+    /// Open a stream for the blob from `offset` to its end, with nothing paid
+    /// yet, from a peer that the node serves for nothing if `free`.
+    async fn open_from(
+        &self,
+        pool_id: B256,
+        offset: u64,
+        free: bool,
+    ) -> anyhow::Result<(iroh::Endpoint, RangedPull)> {
         let client_sk = fresh_key();
+        if free {
+            self.free_peers
+                .store(Arc::new(HashSet::from([client_sk.public()])));
+        }
         let client_node_id = B256::from(*client_sk.public().as_bytes());
         let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
         let pull = RangedPull::open(
@@ -1262,7 +1302,7 @@ impl CappedOriginNode {
             pool_id,
             self.provider,
             self.hash,
-            0,
+            offset,
             0,
             RATE_PER_MB,
         )
@@ -1346,31 +1386,34 @@ async fn own_origin_serves_a_blob_past_the_cap() -> anyhow::Result<()> {
     node.shutdown().await
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn own_origin_passthrough_waits_for_a_client_that_does_not_read() -> anyhow::Result<()> {
-    // ADR 037 § Origin-tier miss: past the cap the pull stays within the
-    // pass-through window of delivery, plus its three chunk groups.
+/// ADR 037 § Origin-tier miss: the pull of a blob larger than the cap stays
+/// within the pass-through window of delivery, plus its three chunk groups. The
+/// client opens the blob from `offset`, holds credit for all of it (paid, or
+/// `free`), and reads nothing.
+async fn passthrough_waits_for_delivery(offset: u64, free: bool) -> anyhow::Result<()> {
     const WINDOW: u64 = 8 * MB_BYTES;
     let (blob, _outboard, hash) = blob_of_len(32 * MB_BYTES);
     let blob_size = u64::try_from(blob.len())?;
     let pool = B256::repeat_byte(0x4e);
     let node = CappedOriginNode::start(&blob, hash, blob.clone(), &[pool]).await?;
 
-    let (client_ep, mut pull) = node.open_whole(pool).await?;
-    pull.pay_to(u64::MAX).await?;
+    let span = blob_size - offset;
+    let (client_ep, mut pull) = node.open_from(pool, offset, free).await?;
+    if !free {
+        pull.pay_to(u64::MAX).await?;
+    }
 
     // The pull has settled once it has either paused at its bound or read the
-    // whole blob, and the origin then sees no new read for half a second.
-    let whole_blob_reads =
-        usize::try_from(blob_size.div_ceil(decdn_cache::RANGE_PULL_WINDOW_BYTES))?;
+    // whole span, and the origin then sees no new read for half a second.
+    let whole_span_reads = usize::try_from(span.div_ceil(decdn_cache::RANGE_PULL_WINDOW_BYTES))?;
     let settled = async {
         let mut reads = 0;
         let mut quiet = 0;
         while quiet < 10 {
             tokio::time::sleep(Duration::from_millis(50)).await;
             let now = node.data_reads().await?;
-            let bound = now >= whole_blob_reads
-                || (now > 0
+            let bound = now >= whole_span_reads
+                || (now >= 2
                     && (node.counter("node_pull_through_window_paused_total")? > 0
                         || node.counter("node_pull_through_min_draw_waits_total")? > 0));
             quiet = if bound && now == reads { quiet + 1 } else { 0 };
@@ -1395,8 +1438,8 @@ async fn own_origin_passthrough_waits_for_a_client_that_does_not_read() -> anyho
     let waiting = pulled.saturating_sub(sent);
     let slack = 3 * decdn_bao_range::CHUNK_GROUP_BYTES;
     anyhow::ensure!(
-        sent < blob_size,
-        "a client that reads nothing must hold delivery back: {sent} of {blob_size} sent"
+        sent < span,
+        "a client that reads nothing must hold delivery back: {sent} of {span} sent"
     );
     anyhow::ensure!(
         waiting <= WINDOW + slack,
@@ -1407,6 +1450,50 @@ async fn own_origin_passthrough_waits_for_a_client_that_does_not_read() -> anyho
         "the pull runs ahead of a client that reads nothing: only {pulled} bytes pulled"
     );
 
+    client_ep.close().await;
+    node.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn own_origin_passthrough_waits_for_a_client_that_does_not_read() -> anyhow::Result<()> {
+    passthrough_waits_for_delivery(0, false).await
+}
+
+/// A free peer's credit is always its whole range, so only the window paces its
+/// pull.
+#[tokio::test(flavor = "multi_thread")]
+async fn own_origin_passthrough_waits_for_a_free_peer_that_does_not_read() -> anyhow::Result<()> {
+    passthrough_waits_for_delivery(0, true).await
+}
+
+/// The window counts the bytes of this stream, wherever in the blob it starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn own_origin_passthrough_waits_for_a_tail_client_that_does_not_read() -> anyhow::Result<()> {
+    passthrough_waits_for_delivery(12 * MB_BYTES, false).await
+}
+
+/// A fill that stores the blob follows what the client paid, not what it read:
+/// its bytes wait on disk, and other streams read them.
+#[tokio::test(flavor = "multi_thread")]
+async fn own_origin_store_fill_runs_ahead_of_a_client_that_does_not_read() -> anyhow::Result<()> {
+    let (blob, _outboard, hash) = blob_of_len(32 * MB_BYTES);
+    let blob_size = u64::try_from(blob.len())?;
+    let pool = B256::repeat_byte(0x50);
+    let node = CappedOriginNode::start_with_cap(&blob, hash, blob.clone(), &[pool], 64).await?;
+
+    let (client_ep, mut pull) = node.open_whole(pool).await?;
+    pull.pay_to(u64::MAX).await?;
+    let filled = async {
+        while node.held().await? < blob_size {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        anyhow::Ok(())
+    };
+    let landed = tokio::time::timeout(Duration::from_secs(30), filled).await;
+    let held = node.held().await?;
+    anyhow::ensure!(landed.is_ok(), "the fill stopped at {held} of {blob_size}");
+
+    pull.conn.close(0u32.into(), b"done");
     client_ep.close().await;
     node.shutdown().await
 }

@@ -3988,9 +3988,9 @@ async fn admit_bao_stream_until_with_a_zero_budget_stores_nothing_new() {
     assert_eq!(session.passed_bytes(), total - group);
 }
 
-/// The tail of a blob of `1 << levels` zeroed chunk groups, for a test that
-/// needs a large size without its bytes: the root, the size, and the
-/// header-less wire of the last chunk group, which is `levels` proof nodes and
+/// The tail of a blob of `1 << levels` chunk groups whose last group is zeroed,
+/// for a test that needs a large size without its bytes: the root, the size,
+/// and the header-less wire of that group, which is `levels` proof nodes and
 /// then the group. The proof names a placeholder hash for each subtree the tail
 /// does not touch, so only the tail verifies.
 fn sparse_tail(levels: u32) -> ([u8; 32], u64, Bytes) {
@@ -4061,6 +4061,95 @@ async fn admit_bao_stream_that_ends_before_its_leaf_stores_nothing() {
         assert_eq!(
             engine.present_ranges(hash).await.unwrap().held_bytes(),
             group
+        );
+    }
+}
+
+/// The decode fault is the admit's error, and a store fault behind it reaches
+/// the log.
+#[tokio::test]
+async fn a_decode_fault_does_not_hide_a_store_fault() {
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = CacheEngine::open(tmp.path(), vec![], 16).await.unwrap();
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let feed = || std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+    let settle = |store: Result<Result<(), std::io::Error>, std::io::Error>| {
+        engine.settle_admit(Hash::from([7; 32]), 1024, Err(feed()), store, None)
+    };
+
+    let err = settle(Ok(Ok(()))).await.unwrap_err();
+    assert_matches!(err, CacheError::Feed { .. });
+    assert!(log.0.lock().unwrap().is_empty(), "the store has no fault");
+
+    let err = settle(Ok(Err(std::io::Error::other("disk is full"))))
+        .await
+        .unwrap_err();
+    assert_matches!(err, CacheError::Feed { .. });
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        text.contains("WARN") && text.contains("disk is full"),
+        "{text}"
+    );
+}
+
+/// A proof node stays out of the store when its leaf goes to the serve leg
+/// instead, and when an admit under a budget ends before the leaf.
+#[tokio::test]
+async fn admit_bao_stream_until_stores_no_proof_of_a_leaf_past_its_budget() {
+    let (root, total, wire) = sparse_tail(20);
+    let group = crate::CHUNK_GROUP_BYTES;
+    let hash = Hash::from(root);
+    let ranges = crate::range_pull::align_range(total - group, group, total)
+        .unwrap()
+        .chunk_ranges()
+        .clone();
+    for (what, body, passed) in [
+        ("a passed leaf", wire.clone(), group),
+        ("no leaf", wire.slice(..20 * 64), 0),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = CacheEngine::open(tmp.path(), vec![], 16).await.unwrap();
+        let session = crate::FillSession::new(bao_tree::blake3::Hash::from(root), total);
+        session.mark_exclusive();
+        let ended = engine
+            .admit_bao_stream_until(
+                hash,
+                ranges.clone(),
+                total,
+                body,
+                Some(&session),
+                crate::AdmitControl {
+                    on_progress: None,
+                    stop_at: None,
+                    store_budget: Some(0),
+                },
+            )
+            .await;
+        assert_eq!(ended.is_ok(), passed > 0, "{what}");
+        assert_eq!(session.passed_bytes(), passed, "{what}");
+        let status = engine.inner.store.blobs().status(hash).await.unwrap();
+        assert_matches!(
+            status,
+            iroh_blobs::api::blobs::BlobStatus::NotFound,
+            "{what}: its proof must not reach the store"
         );
     }
 }

@@ -76,8 +76,9 @@ const TAKEDOWN_POLL: std::time::Duration = std::time::Duration::from_millis(250)
 /// at most, however far ahead the client pays ([`pass_through_frontier`]).
 ///
 /// An exclusive fill hands the leaves past the node's cap on bytes held to the
-/// serve leg in memory (`FillSession::pass_leaf`), so this window bounds the
-/// memory of one stream.
+/// serve leg in memory (`FillSession::pass_leaf`). This window, plus the pull's
+/// own allowance ([`decdn_client::PULL_AHEAD_BYTES`]), bounds the verified bytes
+/// of one stream that wait there.
 const PASS_THROUGH_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The step in which the pass-through window follows delivery: one origin read
@@ -88,9 +89,9 @@ const PASS_THROUGH_STEP_BYTES: u64 = decdn_cache::RANGE_PULL_WINDOW_BYTES;
 
 // The pull pauses while less than its minimum draw is open, and the window
 // trails delivery by up to one step. So the window holds both on top of the
-// largest frame and the pull's own allowance. The leg can then always cut its
-// next frame from what the paused pull handed over, and neither leg waits on
-// the other.
+// largest frame and the pull's own allowance. Where the window sets the
+// frontier, the leg can then always cut its next frame from what the paused
+// pull landed, and neither leg waits on the other.
 const _: () = assert!(
     PASS_THROUGH_WINDOW_BYTES
         >= PASS_THROUGH_STEP_BYTES
@@ -660,7 +661,7 @@ impl ClientHandler {
             };
             // The credit frontier the pull leg paces against: what this stream has
             // sent plus what it has paid for and not yet received. An exclusive
-            // fill follows delivery instead, one window ahead at most.
+            // fill also stays within one window of delivery.
             let paid = delivered.saturating_add(credit);
             let frontier_wire = if session.is_exclusive() {
                 pass_through_frontier(delivered, paid)

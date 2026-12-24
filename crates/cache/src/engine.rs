@@ -5121,9 +5121,10 @@ impl CacheEngine {
     ///
     /// Drives `bao_tree`'s [`ResponseDecoder`] directly over the header-less wire
     /// (ADR 038 — the size is the trusted `total_bytes`, not an in-band prefix),
-    /// forwarding each decoded [`BaoContentItem`] to iroh-blobs' `import_bao`
-    /// handle. The decoder pulls one chunk at a time and the import channel
-    /// backpressures, so memory stays O(one item), not O(range size).
+    /// forwarding each leaf, with the proof nodes before it, to iroh-blobs'
+    /// `import_bao` handle. The decoder pulls one chunk at a time and the import
+    /// channel backpressures, so memory stays O(one leaf and its proof nodes), not
+    /// O(range size).
     ///
     /// When a serve leg shares this fill (`session`), the decoder's `Parent` items
     /// ARE the outboard proof nodes, so they are captured into the shared session
@@ -5138,7 +5139,8 @@ impl CacheEngine {
     ///
     /// - [`CacheError::VerifyFailed`] — the decoder rejected a chunk group or
     ///   parent hash against the root `hash`: the forwarded bytes are corrupt
-    ///   (a lying upstream). Nothing is admitted.
+    ///   (a lying upstream). The leaves verified before the fault stay in the
+    ///   store.
     /// - [`CacheError::Feed`] — a truncated or failed feed off `reader`, or a zero
     ///   `total_bytes` for a non-empty `hash`: the sender's fault (distinct from
     ///   corruption — see `classify_admit_decode_error`).
@@ -5334,8 +5336,8 @@ impl CacheEngine {
         let finished = self
             .settle_admit(hash, total_bytes, decode_res, store_res, session)
             .await;
-        // On success and failure alike: the store keeps every leaf it verified
-        // before a fault, and a gap-fill retry admits only the missing ranges, so
+        // On success and failure alike: the store keeps every verified leaf
+        // within its budget, and a gap-fill retry admits only the missing ranges, so
         // a block this admit completed is announced here or not at all.
         self.announce_completed_blocks(hash, &admitted).await;
         match finished {
@@ -5363,7 +5365,17 @@ impl CacheEngine {
         // truncated feed) and wins over the store side.
         let pairs = match decode_res {
             Ok(pairs) => pairs,
-            Err(io_err) => return Err(classify_admit_decode_error(hash, io_err)),
+            Err(io_err) => {
+                if let Ok(Err(e)) = store_res {
+                    let e = anyhow::Error::from(e);
+                    tracing::warn!(
+                        %hash,
+                        error = %format_args!("{e:#}"),
+                        "the store import failed too, behind a decode fault"
+                    );
+                }
+                return Err(classify_admit_decode_error(hash, io_err));
+            }
         };
         // Then the store's own result, or a dropped receiver (the store task died).
         match store_res {
