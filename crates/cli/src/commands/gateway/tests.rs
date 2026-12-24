@@ -3310,6 +3310,32 @@ async fn pull_failures_are_counted_by_cause() {
     );
 }
 
+/// A listener whose every accept fails, with an error that is not one
+/// connection's own.
+#[cfg(target_os = "linux")]
+fn broken_listener() -> tokio::net::TcpListener {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let same = std::os::fd::OwnedFd::from(listener.try_clone().unwrap());
+    std::net::TcpStream::from(same)
+        .shutdown(std::net::Shutdown::Both)
+        .unwrap();
+    tokio::net::TcpListener::from_std(listener).unwrap()
+}
+
+/// An accept error does not end the gateway: it keeps its delegate keys and
+/// capabilities, which it holds in memory only.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_accept_error_does_not_end_the_gateway() {
+    let (gateway, _logs, _) = public_gateway().await;
+    let listener = broken_listener();
+    let accepted = listener.accept().await;
+    assert!(accepted.is_err(), "{accepted:?}");
+    let served = tokio::time::timeout(Duration::from_millis(300), serve(&gateway, &listener)).await;
+    assert!(served.is_err(), "the gateway stopped serving: {served:?}");
+}
+
 /// The metrics listener answers `GET /metrics` with the exposition and
 /// nothing else.
 #[tokio::test]
@@ -4901,6 +4927,9 @@ fn cache_control_of(answer: &Answer) -> Option<&str> {
 /// The header of a hash that fixes the answer.
 const FOR_GOOD: Option<&str> = Some("public, max-age=31536000, immutable");
 
+/// The header of an answer that nothing may keep.
+const NOT_KEPT: Option<&str> = Some("no-store");
+
 /// A routed path returns its route's `Cache-Control` unchanged for `GET`,
 /// `HEAD` and a range, and none when the route has none. An error answer and
 /// a path that the pointer serves carry none.
@@ -4975,8 +5004,7 @@ async fn a_routed_path_returns_its_routes_cache_control() {
 }
 
 /// A raw blob on every host, and a file that a public site host serves as it
-/// is, are fixed by their hash. A pointer path is not, nor is a bundle entry under a hash
-/// path, whose answer depends on who asks. No error answer is.
+/// is, are fixed by their hash. A pointer path is not. No error answer is.
 #[tokio::test]
 async fn an_answer_that_a_hash_fixes_is_immutable() {
     let sizes = HashMap::from([(OTHER, 11)]);
@@ -4986,7 +5014,7 @@ async fn an_answer_that_a_hash_fixes_is_immutable() {
         unsigned_pointer(7, BLOB, 1),
         Address::repeat_byte(7),
     );
-    let (blob, bundle) = (alloy::hex::encode(OTHER), alloy::hex::encode(BLOB));
+    let blob = alloy::hex::encode(OTHER);
     let raw = format!("/{blob}");
     let inner = format!("/_decdn/{blob}");
     let hinted = format!("/{blob}?ns=7");
@@ -5010,14 +5038,11 @@ async fn an_answer_that_a_hash_fixes_is_immutable() {
     assert_eq!(cache_control_of(&ranged), FOR_GOOD);
 
     let absent = format!("/{}", alloy::hex::encode([0x77; 32]));
-    let entry = format!("/_decdn/{bundle}/a.txt");
     for (host, path, headers) in [
         ("7.decdn.test", "/a.txt", &[][..]),
         ("7.decdn.test", "/", &[]),
         (&site_host, "/none.txt", &[]),
         (&site_host, "/a.txt", &[("range", "bytes=99-")]),
-        (&site_host, &entry, SAME_ORIGIN),
-        (&site_host, &entry, CLICK),
         ("decdn.test", &absent, &[]),
         ("decdn.test", "/nonsense", &[]),
         ("decdn.test", "/", &[]),
@@ -5025,6 +5050,64 @@ async fn an_answer_that_a_hash_fixes_is_immutable() {
         let answer = request(&gateway, host, path, headers).await;
         assert_eq!(cache_control_of(&answer), None, "{host}{path}");
     }
+}
+
+/// A URL that names a bundle or an entry by a hash path answers by who asks,
+/// so nothing on the way may keep any answer it gives: the bytes, the
+/// redirect, the bundle's own 404 page or a refusal.
+#[tokio::test]
+async fn no_cache_may_keep_an_answer_under_a_bundles_hash_path() {
+    let manifest = serde_json::json!({"version": 1, "entries": [
+        {"path": "404.html", "hash": format_hash(PAGE)},
+        {"path": "a.txt", "hash": format_hash(ENTRY), "size": 3},
+    ]});
+    let replies = HashMap::from([
+        (BLOB, Reply::Bytes(noindex_manifest())),
+        (NOINDEX, Reply::Bytes(manifest.to_string().into_bytes())),
+        (PAGE, Reply::Bytes(b"<p>gone</p>".to_vec())),
+        (ENTRY, Reply::Bytes(b"abc".to_vec())),
+    ]);
+    let (gateway, _logs, site_host) = public_gateway_answering(
+        replies,
+        HashMap::new(),
+        HashMap::new(),
+        flags(&[]),
+        |public| public,
+    )
+    .await;
+    hold_capability(&gateway, 0);
+    hold(
+        &gateway,
+        unsigned_pointer(7, BLOB, 1),
+        Address::repeat_byte(7),
+    );
+    let other = alloy::hex::encode(NOINDEX);
+    let ranged = [SAME_ORIGIN, &[("range", "bytes=1-")]].concat();
+    for host in [site_host.as_str(), "7.decdn.test"] {
+        for (path, headers, status) in [
+            ("", SAME_ORIGIN, StatusCode::OK),
+            ("a.txt", SAME_ORIGIN, StatusCode::OK),
+            ("a.txt", &ranged, StatusCode::PARTIAL_CONTENT),
+            ("none", SAME_ORIGIN, StatusCode::NOT_FOUND),
+            ("", CLICK, StatusCode::FOUND),
+            ("a.txt", CLICK, StatusCode::FOUND),
+        ] {
+            let path = format!("/_decdn/{other}/{path}");
+            let answer = request(&gateway, host, &path, headers).await;
+            assert_eq!(answer.status, status, "{host}{path}: {}", answer.body);
+            assert_eq!(cache_control_of(&answer), NOT_KEPT, "{host}{path}");
+        }
+    }
+    for host in [site_host.as_str(), "7.decdn.test", "decdn.test"] {
+        let under = if host == "decdn.test" { "" } else { "/_decdn" };
+        let path = format!("{under}/{other}/a.txt");
+        let head = send(&gateway, Method::HEAD, host, &path, &[]).await;
+        assert_eq!(head.status, StatusCode::FOUND, "HEAD {host}{path}");
+        assert_eq!(cache_control_of(&head), NOT_KEPT, "HEAD {host}{path}");
+    }
+    let bare = request(&gateway, "decdn.test", &format!("/{other}/a.txt"), &[]).await;
+    assert_eq!(bare.status, StatusCode::FOUND);
+    assert_eq!(cache_control_of(&bare), NOT_KEPT);
 }
 
 /// The gateway writes part of a site's HTML and CSS, and all of a listing. The
@@ -6031,4 +6114,59 @@ async fn a_flat_page_and_a_404_page_are_served_from_the_cache() {
         head.header(header::ETAG),
         Some(etag_of(not_found_hash).as_str())
     );
+}
+
+/// A page the HTML rewrite cannot hold ends its response with an error, out
+/// of a pull and out of the cache alike: a body that ended cleanly there
+/// would pass for the whole page.
+#[tokio::test]
+async fn a_page_past_the_rewrite_limit_fails_its_response() {
+    let page = format!("<p>start</p><a{}>x</a>", " a".repeat(1_000_000)).into_bytes();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = CacheEngine::open(&dir.path().join("cache"), Vec::new(), 0)
+        .await
+        .unwrap();
+    let page_hash = admit(&engine, &page, (0, page.len() as u64)).await;
+    let manifest = serde_json::json!({"version": 1, "entries": [
+        {"path": "index.html", "hash": format_hash(page_hash), "size": page.len()},
+    ]})
+    .to_string()
+    .into_bytes();
+    let bundle = admit(&engine, &manifest, (0, manifest.len() as u64)).await;
+    let cached = cached_public_gateway(engine, dir.path()).await;
+    let replies = HashMap::from([
+        (bundle, Reply::Bytes(manifest)),
+        (page_hash, Reply::Bytes(page)),
+    ]);
+    let (pulled, _logs, _) = public_gateway_answering(
+        replies,
+        HashMap::new(),
+        HashMap::new(),
+        flags(&[]),
+        |public| public,
+    )
+    .await;
+    hold_capability(&pulled, 0);
+
+    for (from, gateway) in [("cache", cached), ("pull", pulled)] {
+        let host = gateway.sites.site_host(&Site {
+            hash: bundle,
+            namespace: None,
+        });
+        let req = Request::builder()
+            .uri("/")
+            .header(header::HOST, &host)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let response = Arc::clone(&gateway).handle(req).await;
+        assert_eq!(response.status(), StatusCode::OK, "{from}");
+        assert!(
+            response.headers().get(header::CONTENT_LENGTH).is_none(),
+            "{from}"
+        );
+        let body = tokio::time::timeout(Duration::from_secs(30), response.into_body().collect())
+            .await
+            .unwrap();
+        assert!(body.is_err(), "{from}: the page ended as if whole");
+    }
 }

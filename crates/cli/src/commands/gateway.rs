@@ -172,7 +172,6 @@
 //! that ends with it.
 
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -195,9 +194,7 @@ use decdn_incentive::publisher_registry::PublisherRegistry;
 use decdn_incentive::{CapabilityGrant, Deployment, PoolId};
 use http_body_util::{BodyExt as _, Limited, StreamBody};
 use hyper::body::{Body as HttpBody, Frame};
-use hyper::service::service_fn;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, header};
-use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt as _, DuplexStream};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore, SemaphorePermit, mpsc, oneshot};
@@ -209,7 +206,9 @@ use super::fetch::{
     BlobFetch, CacheStores, Credential, MALFORMED_MANIFEST, MAX_MANIFEST_BYTES, manifest_cap_mb,
     resolve_chain,
 };
-use super::local_http::{Body, allowed_hosts, full, host_header, json, private_dir, text, typed};
+use super::local_http::{
+    self, Body, allowed_hosts, full, host_header, json, private_dir, text, typed,
+};
 use crate::known_chains;
 
 mod blacklist;
@@ -461,7 +460,7 @@ pub async fn gateway(args: &GatewayArgs, config_path: Option<&Path>) -> anyhow::
         tokio::spawn(serve_metrics(Arc::clone(&gateway), listener));
     }
     announce(&gateway);
-    let served = serve(&gateway, &listener).await;
+    serve(&gateway, &listener).await;
     if let Some(lists) = lists {
         lists.abort();
     }
@@ -469,7 +468,7 @@ pub async fn gateway(args: &GatewayArgs, config_path: Option<&Path>) -> anyhow::
     gateway.pulls.stop().await;
     drop(temp_store);
     close_cache(eviction, cache.as_ref()).await;
-    served
+    Ok(())
 }
 
 /// Stop the eviction loop, wait for its sweep to end, then shut `cache` down,
@@ -693,74 +692,40 @@ fn registry_address(
 /// rebound to this address reads nothing.
 async fn serve_metrics(gateway: Arc<Gateway>, listener: TcpListener) {
     let hosts = Arc::new(listener.local_addr().map_or_default(allowed_hosts));
-    loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            continue;
-        };
+    let answer = move |req: Request<hyper::body::Incoming>| {
         let gateway = Arc::clone(&gateway);
-        let hosts = Arc::clone(&hosts);
-        tokio::spawn(async move {
-            let service =
-                service_fn(move |req: Request<hyper::body::Incoming>| {
-                    let gateway = Arc::clone(&gateway);
-                    let known = hosts
-                        .iter()
-                        .any(|allowed| allowed == host_header(req.headers()));
-                    async move {
-                        if !known {
-                            return Ok(text(StatusCode::FORBIDDEN, "unknown Host\n"));
-                        }
-                        let response = match (req.method(), req.uri().path()) {
-                            (&Method::GET, "/metrics") => Some(typed(
-                                StatusCode::OK,
-                                gateway.metrics.render(),
-                                "text/plain; version=0.0.4; charset=utf-8",
-                            )),
-                            (&Method::GET, "/_status") => {
-                                Some(json(StatusCode::OK, &gateway.status().await))
-                            }
-                            _ => None,
-                        };
-                        Ok::<_, Infallible>(response.unwrap_or_else(|| {
-                            text(StatusCode::NOT_FOUND, "GET /_status, /metrics\n")
-                        }))
-                    }
-                });
-            if let Err(e) = hyper::server::conn::http1::Builder::new()
-                .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(10))
-                .serve_connection(TokioIo::new(stream), service)
-                .await
-            {
-                tracing::debug!(error = %e, "metrics connection ended");
+        let known = hosts
+            .iter()
+            .any(|allowed| allowed == host_header(req.headers()));
+        async move {
+            if !known {
+                return text(StatusCode::FORBIDDEN, "unknown Host\n");
             }
-        });
-    }
+            match (req.method(), req.uri().path()) {
+                (&Method::GET, "/metrics") => typed(
+                    StatusCode::OK,
+                    gateway.metrics.render(),
+                    "text/plain; version=0.0.4; charset=utf-8",
+                ),
+                (&Method::GET, "/_status") => json(StatusCode::OK, &gateway.status().await),
+                _ => text(StatusCode::NOT_FOUND, "GET /_status, /metrics\n"),
+            }
+        }
+    };
+    local_http::serve(&listener, answer, std::future::pending()).await;
 }
 
-/// Accept connections on `listener` until Ctrl-C.
-async fn serve(gateway: &Arc<Gateway>, listener: &TcpListener) -> anyhow::Result<()> {
-    loop {
-        let (stream, _) = tokio::select! {
-            accepted = listener.accept() => accepted.context("accept a connection")?,
-            _ = tokio::signal::ctrl_c() => return Ok(()),
-        };
-        let gateway = Arc::clone(gateway);
-        tokio::spawn(async move {
-            let service = service_fn(move |req| {
-                let gateway = Arc::clone(&gateway);
-                async move { Ok::<_, Infallible>(gateway.handle(req).await) }
-            });
-            if let Err(e) = hyper::server::conn::http1::Builder::new()
-                .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(10))
-                .serve_connection(TokioIo::new(stream), service)
-                .await
-            {
-                tracing::debug!(error = %e, "gateway connection ended");
-            }
-        });
-    }
+/// Answer requests on `listener` until Ctrl-C.
+async fn serve(gateway: &Arc<Gateway>, listener: &TcpListener) {
+    let gateway = Arc::clone(gateway);
+    let answer = move |req| {
+        let gateway = Arc::clone(&gateway);
+        async move { gateway.handle(req).await }
+    };
+    local_http::serve(listener, answer, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await;
 }
 
 /// The fetch flags the gateway pulls with. The gateway holds its own delegate
@@ -945,22 +910,22 @@ fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// The body of `PUT /_capability`.
-#[derive(serde::Deserialize)]
+/// The body of `PUT /_capability`, which `decdn pool assign` writes.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RegisterRequest {
+pub(crate) struct RegisterRequest {
     /// The `dcap1:` capability.
-    capability: String,
+    pub(crate) capability: String,
     /// What the capability pays for: `"any"`, or the pool owner's signed
     /// host scope.
-    scope: Scope,
+    pub(crate) scope: Scope,
     /// The MiB of the largest object the capability pays for; 1 or more.
-    #[serde(default)]
-    max_blob_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_blob_mb: Option<u64>,
     /// The MiB above which the capability pays only for a client with a
     /// clearance; absent to take `--challenge-above-mb`.
-    #[serde(default)]
-    challenge_above_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) challenge_above_mb: Option<u64>,
 }
 
 /// The body of a `201` to `PUT /_capability`, in sorted key order. A scope's
@@ -1641,7 +1606,7 @@ impl Gateway {
 
     /// A request on the host that names `site` by its hash. The hash fixes
     /// the bytes of each file of the site, so a public gateway marks a file
-    /// it serves as it is ([`served_as_is`]) [`IMMUTABLE`]; [`fixed_by_hash`]
+    /// it serves as it is ([`served_as_is`]) [`IMMUTABLE`]; [`cached_as`]
     /// decides for a `/_decdn/` path. A loopback site first asks a visitor
     /// from another site ([`consent`]), and a file that the browser kept
     /// would open without the question.
@@ -1723,18 +1688,17 @@ impl Gateway {
                 let answer = self
                     .paid(scope, &uri, Present::Site, get, visitor, None)
                     .await;
-                return fixed_by_hash(&uri.target, answer);
+                return cached_as(&uri.target, answer);
             }
             // Another bundle's pages run on their own origin; a blob has none.
-            return match uri.target {
+            let answer = match uri.target {
                 UriTarget::Blob => {
-                    let answer = self
-                        .paid(scope, &uri, Present::Download, get, visitor, None)
-                        .await;
-                    fixed_by_hash(&uri.target, answer)
+                    self.paid(scope, &uri, Present::Download, get, visitor, None)
+                        .await
                 }
                 _ => self.to_site(&uri, named),
             };
+            return cached_as(&uri.target, answer);
         }
         // The query belongs to the page's scripts: the gateway reads none of
         // it, and a directory's redirect keeps it. A directory serves its
@@ -2381,7 +2345,7 @@ impl Gateway {
         if matches!(uri.target, UriTarget::Bundle | UriTarget::BundleEntry(_))
             && (navigation || self.public())
         {
-            return self.to_site(&uri, Named::AsIs);
+            return cached_as(&uri.target, self.to_site(&uri, Named::AsIs));
         }
         let get = Ask::Get {
             range: range_header(headers),
@@ -2390,7 +2354,7 @@ impl Gateway {
         let answer = self
             .paid(None, &uri, Present::Bare, get, visitor, None)
             .await;
-        fixed_by_hash(&uri.target, answer)
+        cached_as(&uri.target, answer)
     }
 
     /// Serve `uri` as `present` says, paid by [`Self::paying`]. On a public
@@ -3209,23 +3173,21 @@ impl Gateway {
         let scope = scoped_bundle
             .filter(|(_, bundle)| *bundle == uri.hash)
             .map(|(host, _)| host);
-        match uri.target {
-            UriTarget::Blob => {
-                let answer = match self.blob_size(uri.hash).await {
-                    Some(size) => {
-                        let name = alloy::hex::encode(uri.hash);
-                        head_response(&blob_type(present, &name), Some(size), uri.hash, present)
-                    }
-                    None => {
-                        self.paid(scope, &uri, present, Ask::Head, visitor, None)
-                            .await
-                    }
-                };
-                fixed_by_hash(&uri.target, answer)
-            }
+        let answer = match uri.target {
+            UriTarget::Blob => match self.blob_size(uri.hash).await {
+                Some(size) => {
+                    let name = alloy::hex::encode(uri.hash);
+                    head_response(&blob_type(present, &name), Some(size), uri.hash, present)
+                }
+                None => {
+                    self.paid(scope, &uri, present, Ask::Head, visitor, None)
+                        .await
+                }
+            },
             UriTarget::Bundle | UriTarget::BundleEntry(_) => self.to_site(&uri, named),
             _ => text(StatusCode::BAD_REQUEST, "unsupported URI target\n"),
-        }
+        };
+        cached_as(&uri.target, answer)
     }
 
     /// `HEAD` on a public site: the entry's headers from the bundle manifest,
@@ -4512,17 +4474,22 @@ fn served_as_is(response: &Response<Body>) -> bool {
     Rewrite::for_type(essence).is_none()
 }
 
-/// `response` to a URL whose hash names `target`, marked [`IMMUTABLE`] when
-/// that is a raw blob. A URL that names a bundle or an entry by a hash path
-/// answers a page's own request with the bytes and a navigation with a
-/// redirect to the bundle's site. A browser that kept the bytes would open
-/// them in place of the redirect, on the origin of the page that loaded
-/// them.
-fn fixed_by_hash(target: &UriTarget, response: Response<Body>) -> Response<Body> {
-    match target {
-        UriTarget::Blob => with_cache_control(response, IMMUTABLE),
-        _ => response,
+/// `response` to a URL whose hash names `target`, with the `Cache-Control`
+/// of that URL form. A raw blob's content is [`IMMUTABLE`]. A URL that names
+/// a bundle or an entry by a hash path answers a page's own request with the
+/// bytes and a navigation with a redirect to the bundle's site. A browser or
+/// a proxy that kept the bytes would answer the navigation with them, on the
+/// origin of the page that loaded them, so no answer of that form may be
+/// kept: an error neither, since a bundle's own 404 page is one.
+fn cached_as(target: &UriTarget, mut response: Response<Body>) -> Response<Body> {
+    if matches!(target, UriTarget::Blob) {
+        return with_cache_control(response, IMMUTABLE);
     }
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 fn html(status: StatusCode, body: &str) -> Response<Body> {

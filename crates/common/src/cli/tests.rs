@@ -67,6 +67,113 @@ fn json_requested_sees_the_flag_at_every_depth() {
     }
 }
 
+/// `decdn pool assign`: it takes exactly one of `--signer` and `--gateway`, a
+/// gateway and the size limits need something to pay for, `--watch` needs a
+/// gateway, a low-water mark and a relative expiry, and the watch-only flags
+/// need `--watch`.
+#[test]
+#[allow(clippy::unwrap_used, clippy::panic)]
+fn pool_assign_gateway_flags_go_together() {
+    const POOL: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+    const SIGNER: [&str; 2] = ["--signer", "0x000000000000000000000000000000000000dEaD"];
+    const GATEWAY: [&str; 2] = ["--gateway", "https://gw1.example.com"];
+    const HOST: [&str; 2] = ["--host", "www.example.com"];
+    const LIFE: [&str; 2] = ["--expiry-secs", "3600"];
+    const LOW: [&str; 2] = ["--low-water-micro-usdc", "2"];
+    const WATCH: [&str; 1] = ["--watch"];
+    let parse = |extra: &[&[&str]]| {
+        let mut argv = vec![
+            "decdn",
+            "pool",
+            "assign",
+            "--pool-id",
+            POOL,
+            "--cap-micro-usdc",
+            "5",
+        ];
+        argv.extend(extra.iter().copied().flatten());
+        Cli::try_parse_from(argv).map(|cli| match cli.command {
+            Command::Pool(PoolArgs {
+                command: PoolCommand::Assign(assign),
+            }) => assign,
+            other => panic!("parsed as {other:?}"),
+        })
+    };
+
+    parse(&[&SIGNER, &LIFE]).unwrap();
+    let once = parse(&[&GATEWAY, &HOST, &LIFE]).unwrap();
+    assert!(!once.watch);
+    assert_eq!(once.signer, None);
+    parse(&[&GATEWAY, &["--any-host"], &LIFE]).unwrap();
+    parse(&[&SIGNER, &HOST, &LIFE, &["--max-blob-mb", "10"]]).unwrap();
+    let watch = parse(&[&GATEWAY, &HOST, &LIFE, &WATCH, &LOW]).unwrap();
+    assert!(watch.watch);
+    assert_eq!(watch.interval_secs, 60);
+
+    for (refused, why) in [
+        (&[&LIFE[..]][..], "neither a signer nor a gateway"),
+        (&[&SIGNER, &GATEWAY, &HOST, &LIFE], "both"),
+        (&[&GATEWAY, &LIFE], "a gateway with no scope"),
+        (
+            &[&SIGNER, &LIFE, &["--max-blob-mb", "10"]],
+            "a limit with no registration",
+        ),
+        (
+            &[&SIGNER, &LIFE, &["--challenge-above-mb", "1"]],
+            "a threshold with no registration",
+        ),
+        (
+            &[&SIGNER, &HOST, &LIFE, &["--max-blob-mb", "0"]],
+            "a 0 MiB limit",
+        ),
+        (
+            &[&SIGNER, &HOST, &LIFE, &WATCH, &LOW],
+            "watching no gateway",
+        ),
+        (&[&GATEWAY, &HOST, &LIFE, &WATCH], "no low-water mark"),
+        (
+            &[
+                &GATEWAY,
+                &HOST,
+                &["--expiry-at", "4000000000"],
+                &WATCH,
+                &LOW,
+            ],
+            "an absolute expiry that cannot renew",
+        ),
+        (
+            &[&GATEWAY, &HOST, &LIFE, &LOW],
+            "a low-water mark unwatched",
+        ),
+        (
+            &[&GATEWAY, &HOST, &LIFE, &["--interval-secs", "5"]],
+            "an interval unwatched",
+        ),
+        (
+            &[
+                &GATEWAY,
+                &HOST,
+                &LIFE,
+                &["--metrics-listen", "127.0.0.1:9091"],
+            ],
+            "metrics unwatched",
+        ),
+        (
+            &[
+                &GATEWAY,
+                &HOST,
+                &LIFE,
+                &WATCH,
+                &LOW,
+                &["--interval-secs", "0"],
+            ],
+            "a 0 interval",
+        ),
+    ] {
+        assert!(parse(refused).is_err(), "accepted {why}");
+    }
+}
+
 /// `decdn pool top-up`: the one-shot form parses as before, `--watch` needs
 /// a low-water mark, the watch-only flags need `--watch`, and neither amount
 /// may be 0.
