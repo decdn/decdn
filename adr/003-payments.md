@@ -62,7 +62,7 @@ A `decdn gateway` holds capabilities for keys that it keeps, and pays for the re
 
 **Registration keeps the larger value of each field** for each `(poolId, signer)`. Every capability that lands on-chain for a signer sets `cap` to the larger of the registered and the landed `cap`, and `expiry` to the later of the two. A capability that raises no field is a no-op. The owner is bound by the most generous terms it signed for a signer. An owner that wants separate budgets uses separate signers.
 
-A node holds the terms of the capability that it was given. Its first redemption for the signer carries that capability, so the registration rises to at least those terms before any of its vouchers redeem. A node needs no read of the registration to protect its vouchers. A client that presents a narrower capability than it holds gets the narrower terms.
+A node holds the terms of the capability that it was given. Its first redemption for the signer carries that capability, so the registration rises to at least those terms before any of its vouchers redeem. A node needs no read of the registration to make sure that these terms apply. It reads `spent` to check the signer's cap room ([Pool solvency and the refundable floor `M`](#pool-solvency-and-the-refundable-floor-m)). A client that presents a narrower capability than it holds gets the narrower terms.
 
 **Renewal.** An owner renews a client with a capability for a new signer key, or with larger terms for the key that the client has. A renewal for the same key replaces the capability that a node holds only if it lowers neither the `cap` nor the `expiry`. The node takes it whole: the two terms and the signature. The signer's earlier spend counts against the new `cap`. A capability with one larger term and one smaller term does not replace the held one, because the node holds one signature and can land only the terms that it covers.
 
@@ -70,7 +70,7 @@ A node holds the terms of the capability that it was given. Its first redemption
 
 A pool is opened once and reused. There is no per-node, per-fetch, or per-client open, and no pool close on the client's fetch path. The on-chain footprint of a pool is one open plus occasional top-ups, independent of how many nodes it pays or how many signers it delegates. A node registers each new capability once, on its next redemption. Many clients collapse to one pool plus lazy per-`(signer, provider)` register slots for active pairs only.
 
-**Deposit sizing is node-informed policy.** The pool is oversubscribable. Nodes keep the pool solvent by reserving a refundable minimum remaining deposit `M`: they stop serving before the balance reaches `M`, so the reserve covers the pool balance that in-flight vouchers need, and it refunds to the owner ([Pool solvency and the refundable floor `M`](#pool-solvency-and-the-refundable-floor-m)). The owner sizes the deposit to cover expected spend plus that reserve. A single user opens a small pool, authorizes the key its client derives for each data dir ([ADR 012 § Ethereum Key](012-client.md#ethereum-key-secp256k1)), and tops up when the pool is low. A client that fans out to many signers opens one larger pool and issues each signer a small capped capability.
+**Deposit sizing is node-informed policy.** The pool is oversubscribable. Nodes keep the pool solvent with a refundable minimum remaining deposit `M` ([Pool solvency and the refundable floor `M`](#pool-solvency-and-the-refundable-floor-m)). They stop serving before the balance reaches `M`, so the pool holds enough balance for the in-flight vouchers. The reserve refunds to the owner. The owner sizes the deposit to cover expected spend plus that reserve. A single user opens a small pool, authorizes the key its client derives for each data dir ([ADR 012 § Ethereum Key](012-client.md#ethereum-key-secp256k1)), and tops up when the pool is low. A client that fans out to many signers opens one larger pool and issues each signer a small capped capability.
 
 **The pool opens at its full sized deposit.** The pool is fully refundable, so opening below the sized deposit and enlarging later reduces no exposure. It only risks a stream running short. One deposit already backs payments to every node the owner fetches from.
 
@@ -93,7 +93,7 @@ A serving node refuses a stream it will not serve at the requester's current fun
 
 The contract stores `minDeposit`, an immutable minimum for the credited `openPool` deposit. The check reads the received balance delta, not the requested amount. An open below the floor reverts `BelowMinDeposit(received, minDeposit)`. `topUp` is exempt: the floor prices a new pool identity, not growth of an existing pool.
 
-The knob is a Sybil defense. The per-pool reserve `M` bounds loss per pool, and an attacker escapes it by fanning out across many pools. With the floor armed, N concurrent pools lock at least `N × minDeposit` of capital. The deposit stays fully refundable, so the floor taxes locked capital, not a sunk cost. `0` keeps the knob dormant. The reference value is `0`. Pool spam under a dormant floor is bounded by gas and by real funds locked per pool.
+The knob is a Sybil defense. The per-pool reserve `M` bounds the balance shortfall per pool. An attacker escapes it by fanning out across many pools. With the floor armed, N concurrent pools lock at least `N × minDeposit` of capital. The deposit stays fully refundable, so the floor taxes locked capital, not a sunk cost. `0` keeps the knob dormant. The reference value is `0`. Pool spam under a dormant floor is bounded by gas and by real funds locked per pool.
 
 #### Smart Account Support and Gasless Pool Opens
 
@@ -213,7 +213,7 @@ The payment quantum is the billing granularity, not the delivery granularity. A 
 
 ### Pool solvency and the refundable floor `M`
 
-The per-signer cap gives **isolation, not solvency**. One signer drawing heavily while others draw nothing over-provisions the pool (`Σ caps > deposit`), so it can be drawn dry and the last outstanding vouchers eat the shortfall (the **tail**). Solvency is a **node serving policy**, not a contract invariant. The contract holds the deposit and pays `min(desired, capRoom, remaining)`.
+The per-signer cap gives **isolation, not solvency**. One signer drawing heavily while others draw nothing over-provisions the pool (`Σ caps > deposit`), so it can be drawn dry and the last outstanding vouchers eat the shortfall (the **balance tail**). Solvency is a **node serving policy**, not a contract invariant. The contract holds the deposit and pays `min(desired, capRoom, remaining)`.
 
 **Nodes serve partly blind, but only to other parties' vouchers.** Before redemption a node cannot see other nodes' outstanding vouchers against the same pool. A node is never blind to the pool itself: it confirms the pool on-chain before it serves.
 
@@ -225,7 +225,7 @@ The per-signer cap gives **isolation, not solvency**. One signer drawing heavily
 
 **Admission confirms the signer's registration.** A node reads the signer's on-chain `{cap, expiry, spent}` at the payer's first proof, cached briefly. An unregistered signer has spent nothing and admits on its presented capability. A registered signer is refused `Unfunded` when the registration has expired, or when `cap − spent` cannot cover a serve floor, after raising each term to the presented capability that the node's next redemption lands. A signer's `cap` is shared across every provider, so a signer spent elsewhere is refused here.
 
-**The mechanism: a refundable minimum remaining deposit `M`.** A node stops serving a pool once its on-chain **remaining balance reaches `M`**. The reserved `M` covers the pool balance behind every outstanding in-flight voucher, so **the balance tail is structurally zero**, and whatever `M` is not needed refunds to the owner at close. `M` is locked but returned, so it can be sized generously. `M` does not cover signer cap room. A claim is safe only after it is redeemed.
+**The mechanism: a refundable minimum remaining deposit `M`.** A node stops serving a pool once its on-chain **remaining balance reaches `M`**. The reserved `M` keeps enough balance in the pool for every outstanding in-flight voucher, so **the balance tail is structurally zero** up to the fan-out that `M` is sized for. Whatever `M` is not needed refunds to the owner at close. `M` is locked but returned, so it can be sized generously. `M` does not cover signer cap room. Until a claim is redeemed, another node can spend the cap room that the claim needs, so a claim is safe from that loss only after it is redeemed.
 
 **Node logic:**
 
@@ -237,9 +237,9 @@ A chunk is one `redeemMany` transaction. Every lane in a submitted chunk settles
 
 The floor `t` is a **gas knob**: a larger `t` means fewer, fatter redemptions. **`M` is the security parameter.**
 
-**Sizing.** `M` reserves the proved-but-unredeemed tail, including the chain frontier: a lane metering a live chain can owe up to `MAX_CHAIN_LENGTH × chunk_price` more than its last signature shows. `M ≥ N · t` (fan-out `N` × per-lane threshold `t`). Equivalently `M = k · ρ · B · Δ`, where `ρ` is the price per bandwidth-time (`$0.00125` per Gbps·s at the `$0.01/GB` market rate), `B` is the maximum aggregate bandwidth the pool is defended against, `Δ` is the detection delay (how fast nodes notice the balance crossing `M`, chain-dependent), and `k ≈ 2` is a safety factor. The per-lane threshold is `t = ρ · V · Δ` for a lane serving at bandwidth `V`.
+**Sizing.** `M` reserves pool balance for the proved-but-unredeemed claims, including the chain frontier: a lane metering a live chain can owe up to `MAX_CHAIN_LENGTH × chunk_price` more than its last signature shows. `M ≥ N · t` (fan-out `N` × per-lane threshold `t`). Equivalently `M = k · ρ · B · Δ`, where `ρ` is the price per bandwidth-time (`$0.00125` per Gbps·s at the `$0.01/GB` market rate), `B` is the maximum aggregate bandwidth the pool is defended against, `Δ` is the detection delay (how fast nodes notice the balance crossing `M`, chain-dependent), and `k ≈ 2` is a safety factor. The per-lane threshold is `t = ρ · V · Δ` for a lane serving at bandwidth `V`.
 
-**`M` resolves the balance tail and node-vs-node racing for pool balance.** With `M ≥` in-flight, the pool always holds enough balance for every outstanding voucher, so no node races another for that balance. Nodes that serve one signer do race for that signer's cap room (see **Residuals**).
+**`M` resolves the balance tail and node-vs-node racing for pool balance.** With `M ≥` in-flight, the pool always holds enough balance for every outstanding voucher, so no node races another for that balance. Nodes that hold unredeemed vouchers from one signer do race for that signer's cap room (see **Residuals**).
 
 **`M` is node policy, not a contract field.** Nodes enforce `M` by watching the on-chain remaining balance. A pool MAY declare its expected fan-out as an off-chain hint so the nodes serving it size `M` consistently.
 
@@ -247,7 +247,7 @@ The floor `t` is a **gas knob**: a larger `t` means fewer, fatter redemptions. *
 
 - **Pool solvency.** It stops the stream with `PoolExhausted` when the remaining balance less `M` cannot fund the next chunk. Per-stream throughput is bounded, so `T` bounds over-delivery on a drained pool.
 - **Pool close.** It stops the stream with `PoolExhausted` when the pool is `Closing` or has closed, so the node keeps the whole dispute window to redeem. An owner who rotates a pool stops funding new capabilities on it and calls `closePool` after its streams end.
-- **Signer cap.** It stops the stream with `SignerCapExhausted` when `held_cap − spent` cannot cover a serve floor. `spent` comes from the same folded on-chain redemptions, so the check adds no chain call. An unfolded pre-admission spend over-states headroom, which fails toward serving, and the admission check already refuses a spent signer.
+- **Signer cap.** It stops the stream with `SignerCapExhausted` when `held_cap − spent` cannot cover a serve floor. `spent` comes from the node's periodic read of each live signer, so the check adds no chain call. A stale read overstates headroom, which fails toward serving. The admission check already refuses a spent signer.
 - **Lane.** It stops the stream with `SignerCapExhausted` when the pool is open and the node has dropped the stream's lane ([Off-chain voucher state persistence](#off-chain-voucher-state-persistence)). The node redeems no voucher on a dropped lane. The node also makes the pool checks and this check when a proof arrives on a dropped lane, so the stream does not wait for the interval.
 
 The on-chain `min(desired, capRoom, remaining)` stays the backstop for each.
@@ -256,8 +256,8 @@ The on-chain `min(desired, capRoom, remaining)` stays the backstop for each.
 
 **Residuals.**
 
-- **Fan-out.** `M` gives a zero balance tail only up to fan-out `N = M/t`. A pool fanned wider reopens a bounded tail. Each node's exposure to a fresh pool is only its own threshold `t`, and enlarging the tail forces the attacker to pull real bytes from proportionally many nodes. Sizing `M` for the expected fan-out closes this residual in the common case.
-- **Signer cap room.** A signer's `cap` is shared by every provider, and `spent` moves only at redemption. Nodes that serve one signer at the same time can together accept vouchers above `cap − spent`. Redemption pays them in landing order until the cap is spent, and the rest pays `0`, also when the pool holds enough balance. The bound for each signer at each node is about one redemption threshold `t`, plus what the node serves while its redemption lands. The mid-stream signer-cap check stops the stream after the node sees the spend.
+- **Fan-out.** `M` gives a zero balance tail only up to fan-out `N = M/t`. A pool fanned wider reopens a bounded balance tail. Each node's exposure to a fresh pool is about its own threshold `t`, plus what it serves while its redemption lands. Enlarging the tail forces the attacker to pull real bytes from proportionally many nodes. Sizing `M` for the expected fan-out closes this residual in the common case.
+- **Signer cap room.** A signer's `cap` is shared by every provider, and `spent` moves only at redemption. Nodes that hold unredeemed vouchers from one signer can together accept more than `cap − spent`. Redemption pays the claims in landing order. The claim that reaches the cap gets a partial payment. Each later claim pays `0`, even when the pool holds enough balance. For each signer in each pool, a node risks about one redemption threshold `t`, plus the vouchers that it accepts while its redemption lands and until it sees the spend. The node sees the spend at its next read of the signer, and the mid-stream signer-cap check then stops the stream. A failed or delayed redemption or read increases the amount at risk. The claim on a lane never exceeds the `cap` that the node holds.
 - **Self-dealing.** A client that also runs a node can serve itself below `M` and recover the deposit rather than spend it on honest service. It is unpreventable (no delivery oracle) but taxed by the protocol share. Escrow is un-yankable: reclaim waits for the grace window.
 
 ### Concurrent Streams
@@ -332,7 +332,7 @@ A transient-empty voucher (drained pool, stale claim, expired capability, cap re
 
 The contract cannot tell a voucher for rendered service from one for future service, because there is no delivery oracle. A mechanism that refuses a validly signed voucher therefore risks stealing service a node already delivered. There is **no redemption-gating epoch** that the owner can bump. Revocation is the capability `expiry`.
 
-The node knows `expiry` in advance, so this gate is safe. The node stops accepting a signer's vouchers and preimages before `expiry`, with a margin of one redeem interval plus a landing slack of 120 seconds. When the margin starts, the lane's claim is final, and the node starts a redeem sweep one second later. A diligent node therefore holds no voucher it cannot redeem.
+The node knows `expiry` in advance, so this gate is safe. The node stops accepting a signer's vouchers and preimages before `expiry`, with a margin of one redeem interval plus a landing slack of 120 seconds. When the margin starts, the lane's claim is final, and the node starts a redeem sweep one second later. A diligent node therefore loses no voucher to `expiry`.
 
 A short-TTL `expiry` retires a compromised key on its own. Only a capability from the owner or an issuer raises a registration, so the key cannot extend its own expiry. Until then, the pool balance and the per-signer cap bound the loss. No on-chain action stops spending at once: `closePool` moves no funds, and `redeemMany` accepts capabilities and vouchers on a `Closing` pool until `disputeDeadline`.
 
@@ -401,7 +401,7 @@ A client sends discovery opens at high frequency to map the network or exhaust n
 
 #### Pool oversubscription (one deposit backs many nodes)
 
-One deposit backs vouchers to many nodes by design, so the owner can commit more voucher value than the deposit covers. This is bounded: redemption pays `min(desired, capRoom, remaining)`, so payouts never exceed the deposit; the per-signer cap isolates signers; and each node stops serving at its reserve `M` ([Pool solvency and the refundable floor `M`](#pool-solvency-and-the-refundable-floor-m)). The reserve `M` protects the pool balance only, and the signer cap room residual in that section bounds the rest.
+One deposit backs vouchers to many nodes by design, so the owner can commit more voucher value than the deposit covers. This is bounded: redemption pays `min(desired, capRoom, remaining)`, so payouts never exceed the deposit; the per-signer cap isolates signers; and each node stops serving at its reserve `M` ([Pool solvency and the refundable floor `M`](#pool-solvency-and-the-refundable-floor-m)). The reserve `M` protects the pool balance only. It does not protect signer cap room, which is a residual in that section.
 
 ### Node-side
 
