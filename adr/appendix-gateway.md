@@ -287,10 +287,23 @@ hostname that resolves to the gateway.
   minutes. It keeps an answer that names none, or a failed lookup, for 1
   minute. A changed or removed record takes effect within that time. The
   cache holds at most 4096 hosts.
-- **Budget.** The gateway makes at most 120 lookups per minute for hosts that
-  its cache does not answer. A request past the budget gets 429 with
+- **Known hosts.** A known host is a host whose answer names a namespace and
+  expired less than 5 minutes ago. The gateway looks its record up again. One
+  such refresh runs at a time for each host. While the refresh runs, or when
+  the refresh budget is spent, the gateway serves the expired answer. It does
+  so for at most 5 minutes after the expiry. Thus, when the refresh budget is
+  spent, a changed or removed record takes effect within 10 minutes.
+- **Budget.** The gateway makes at most 60 lookups per minute for names that
+  are not known hosts, and at most 60 refreshes per minute for known hosts.
+  `Host` values and `/_host` queries for unknown names cannot spend the
+  refreshes. Only an unknown name past its budget gets 429, with
   `Retry-After`. Thus a flood of made-up `Host` values gives the resolver a
-  bounded load.
+  bounded load, and takes no refresh from a known host.
+- **Limits of the refresh budget.** All known hosts share the refresh budget.
+  A party that controls many names with valid records can spend it. A known
+  host becomes an unknown name in three cases: its refresh fails, its refresh
+  finds no namespace, or no refresh completes in the 5 minutes after the
+  expiry. The last case includes a host that gets no request in that time.
 - **Payment.** A capability scoped to the host pays for every request on
   it: a path's [route](#routes), or the bundle that the namespace's pointer
   names. The namespace is a routing hint for the pull. It authorizes

@@ -14,10 +14,16 @@
 //! pointer. Neither needs the operator.
 //!
 //! Each answer is kept for [`NAMED_SECS`] when the record names a namespace
-//! and [`UNNAMED_SECS`] when it does not or the lookup fails, so a changed or
-//! removed record takes effect within that time. A lookup the cache does not
-//! answer comes out of a budget per minute ([`LOOKUPS_PER_MINUTE`]), so a
-//! flood of made-up `Host` values costs the resolver a bounded load.
+//! and [`UNNAMED_SECS`] when it does not or the lookup fails.
+//!
+//! A known host is one whose answer names a namespace and expired less than
+//! [`STALE_SECS`] ago. Its refresh comes out of a budget per minute of its own
+//! ([`REFRESHES_PER_MINUTE`]); a lookup of any other name comes out of
+//! [`LOOKUPS_PER_MINUTE`]. So a flood of made-up `Host` values costs the
+//! resolver a bounded load, and takes no refresh from a host that works. A
+//! known host serves its expired answer while its refresh runs, or while the
+//! refreshes are spent. A changed or removed record thus takes effect within
+//! [`NAMED_SECS`], or within [`STALE_SECS`] more when the refreshes are spent.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -34,14 +40,22 @@ const RECORD_LABEL: &str = "_decdn";
 const NAMESPACE_KEY: &str = "ns=";
 /// The key of the routes root in the record: `routes=<https URL>`.
 const ROUTES_KEY: &str = "routes=";
-/// The seconds an answer that names a namespace is kept.
+/// The seconds an answer that names a namespace is fresh.
 pub(super) const NAMED_SECS: u64 = 300;
 /// The seconds an answer that names no namespace, or a failed lookup, is
 /// kept.
 pub(super) const UNNAMED_SECS: u64 = 60;
-/// The DNS lookups the gateway makes per minute for hosts its cache does not
-/// answer.
-pub(super) const LOOKUPS_PER_MINUTE: u32 = 120;
+/// The seconds past its expiry that an answer that names a namespace can
+/// still serve, while its refresh runs or has no budget.
+pub(super) const STALE_SECS: u64 = 300;
+/// The DNS lookups the gateway makes per minute for names that are not known
+/// hosts.
+pub(super) const LOOKUPS_PER_MINUTE: u32 = 60;
+/// The DNS lookups the gateway makes per minute to refresh its known hosts.
+pub(super) const REFRESHES_PER_MINUTE: u32 = 60;
+/// The seconds one refresh of a known host holds off others for the same
+/// host. Longer than [`LOOKUP_TIMEOUT`], so it outlasts the lookup.
+const REFRESH_LEASE_SECS: u64 = 5;
 /// The most hosts the cache keeps. The budget and the lifetimes keep it far
 /// below this; the cap holds it if they change.
 const MAX_HOSTS: usize = 4096;
@@ -94,8 +108,8 @@ pub(super) enum Resolved {
     /// It is not a DNS name, it has no record, its record names no single
     /// namespace, or the lookup failed.
     Unnamed,
-    /// The lookups for this minute are spent. A retry after these seconds can
-    /// succeed.
+    /// It is not a known host, and the lookups for such names are spent for
+    /// this minute. A retry after these seconds can succeed.
     Busy(u64),
 }
 
@@ -103,14 +117,45 @@ pub(super) enum Resolved {
 #[derive(Debug, Clone)]
 struct Known {
     record: Option<HostRecord>,
+    /// When it expires.
     until: u64,
+    /// Until when a refresh that started holds off others. 0 before the
+    /// first one.
+    lease_until: u64,
 }
 
-/// The custom hosts a public gateway has looked up, and its lookup budget.
+impl Known {
+    /// When it can no longer serve: a named answer outlasts its expiry by
+    /// [`STALE_SECS`], for when its refresh has to wait.
+    const fn serves_until(&self) -> u64 {
+        if self.record.is_some() {
+            self.until.saturating_add(STALE_SECS)
+        } else {
+            self.until
+        }
+    }
+}
+
+/// The cached answers, by DNS name.
+type Cache = Mutex<HashMap<String, Known>>;
+
+/// What to do for a name, from its cached answer.
+enum Next {
+    /// Answer with this record.
+    Serve(Option<HostRecord>),
+    /// Look the known host up. Its refresh is paid for and holds the lease.
+    Refresh,
+    /// Look the name up, out of the budget for names that are not known hosts.
+    LookUp,
+}
+
+/// The custom hosts a public gateway has looked up, and its lookup budgets:
+/// `refreshes` for the known hosts, `budget` for every other name.
 pub(super) struct CustomHosts {
     lookup: Arc<dyn Lookup>,
-    known: Mutex<HashMap<String, Known>>,
+    known: Arc<Cache>,
     budget: Mutex<Lookups>,
+    refreshes: Mutex<Lookups>,
 }
 
 impl fmt::Debug for CustomHosts {
@@ -125,70 +170,119 @@ impl CustomHosts {
     pub(super) fn new(lookup: Arc<dyn Lookup>) -> Self {
         Self {
             lookup,
-            known: Mutex::new(HashMap::new()),
+            known: Arc::default(),
             budget: Mutex::new(Lookups::default()),
+            refreshes: Mutex::new(Lookups::default()),
         }
     }
 
     /// What `host` (a `Host` header) names in DNS at `now` (unix seconds):
-    /// from the cache, else from one lookup of `_decdn.<host>`.
+    /// from the cache, else from one lookup of `_decdn.<host>`. A known host
+    /// is never [`Resolved::Busy`].
     pub(super) async fn resolve(&self, host: &str, now: u64) -> Resolved {
         let Some(name) = dns_name(host) else {
             return Resolved::Unnamed;
         };
-        if let Some(known) = self.cached(&name, now) {
-            return known
-                .record
-                .map_or(Resolved::Unnamed, |record| Resolved::Named(name, record));
-        }
-        if let Err(retry) = self
-            .budget
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take(LOOKUPS_PER_MINUTE, now)
-        {
-            return Resolved::Busy(retry);
-        }
-        let record = match self.lookup.txt(format!("{RECORD_LABEL}.{name}")).await {
-            Ok(records) => named(&records),
-            Err(e) => {
-                tracing::debug!(host = %name, error = %e, "custom host lookup failed");
-                None
+        let refresh = match self.next(&name, now) {
+            Next::Serve(record) => {
+                return record.map_or(Resolved::Unnamed, |record| Resolved::Named(name, record));
+            }
+            Next::Refresh => true,
+            Next::LookUp => {
+                if let Err(retry) = self
+                    .budget
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take(LOOKUPS_PER_MINUTE, now)
+                {
+                    return Resolved::Busy(retry);
+                }
+                false
             }
         };
-        self.remember(name.clone(), record.clone(), now);
+        let txt = self.lookup.txt(format!("{RECORD_LABEL}.{name}"));
+        let answer = look_up(txt, Arc::clone(&self.known), name.clone(), now);
+        let record = if refresh {
+            // On a task of its own, so a client that disconnects cannot drop
+            // the refresh and let the host's stale time run out.
+            tokio::spawn(answer).await.unwrap_or_else(|e| {
+                tracing::debug!(host = %name, error = %e, "custom host refresh failed");
+                None
+            })
+        } else {
+            answer.await
+        };
         record.map_or(Resolved::Unnamed, |record| Resolved::Named(name, record))
     }
 
-    /// The cached answer for `name` at `now`, while it lasts.
-    fn cached(&self, name: &str, now: u64) -> Option<Known> {
-        let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-        known.get(name).filter(|k| now < k.until).cloned()
-    }
-
-    /// Keep the answer for `name` from `now`. A full cache drops its expired
-    /// answers first, and keeps nothing new when none expired.
-    fn remember(&self, name: String, record: Option<HostRecord>, now: u64) {
-        let lasts = if record.is_some() {
-            NAMED_SECS
-        } else {
-            UNNAMED_SECS
+    /// What to do for `name` at `now`. A [`Next::Refresh`] takes the host's
+    /// lease under the same lock hold that finds it free, so one refresh of a
+    /// host runs at a time.
+    fn next(&self, name: &str, now: u64) -> Next {
+        let mut hosts = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(known) = hosts.get_mut(name).filter(|k| now < k.serves_until()) else {
+            return Next::LookUp;
         };
-        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-        if known.len() >= MAX_HOSTS && !known.contains_key(&name) {
-            known.retain(|_, k| now < k.until);
-            if known.len() >= MAX_HOSTS {
-                return;
-            }
+        let refresh = now >= known.until
+            && now >= known.lease_until
+            && self
+                .refreshes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(REFRESHES_PER_MINUTE, now)
+                .is_ok();
+        if !refresh {
+            return Next::Serve(known.record.clone());
         }
-        known.insert(
-            name,
-            Known {
-                record,
-                until: now.saturating_add(lasts),
-            },
-        );
+        known.lease_until = now.saturating_add(REFRESH_LEASE_SECS);
+        Next::Refresh
     }
+}
+
+/// What `txt`, the lookup of `name`'s record, names. Keeps the answer in
+/// `known` from `now`. A lookup that fails or passes [`LOOKUP_TIMEOUT`] names
+/// none.
+async fn look_up(txt: TxtFuture, known: Arc<Cache>, name: String, now: u64) -> Option<HostRecord> {
+    // The resolver starts its own timeout again when the network changes.
+    let records = tokio::time::timeout(LOOKUP_TIMEOUT, txt)
+        .await
+        .map_err(anyhow::Error::from)
+        .flatten();
+    let record = match records {
+        Ok(records) => named(&records),
+        Err(e) => {
+            tracing::debug!(host = %name, error = %e, "custom host lookup failed");
+            None
+        }
+    };
+    remember(&known, name, record.clone(), now);
+    record
+}
+
+/// Keep the answer for `name` from `now`, in place of any it has. A full
+/// cache first drops the answers that can no longer serve, and keeps
+/// nothing new when there are none.
+fn remember(known: &Cache, name: String, record: Option<HostRecord>, now: u64) {
+    let lasts = if record.is_some() {
+        NAMED_SECS
+    } else {
+        UNNAMED_SECS
+    };
+    let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
+    if known.len() >= MAX_HOSTS && !known.contains_key(&name) {
+        known.retain(|_, k| now < k.serves_until());
+        if known.len() >= MAX_HOSTS {
+            return;
+        }
+    }
+    known.insert(
+        name,
+        Known {
+            record,
+            until: now.saturating_add(lasts),
+            lease_until: 0,
+        },
+    );
 }
 
 /// `host`, a `Host` header, as a DNS name to look up: lower case, without
