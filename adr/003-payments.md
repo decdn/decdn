@@ -70,7 +70,7 @@ A node holds the terms of the capability that it was given. Its first redemption
 
 A pool is opened once and reused. There is no per-node, per-fetch, or per-client open, and no pool close on the client's fetch path. The on-chain footprint of a pool is one open plus occasional top-ups, independent of how many nodes it pays or how many signers it delegates. A node registers each new capability once, on its next redemption. Many clients collapse to one pool plus lazy per-`(signer, provider)` register slots for active pairs only.
 
-**Deposit sizing is node-informed policy.** The pool is oversubscribable. Nodes keep the pool solvent by reserving a refundable minimum remaining deposit `M`: they stop serving before the balance reaches `M`, so the reserve covers every in-flight voucher and refunds to the owner ([Pool solvency and the refundable floor `M`](#pool-solvency-and-the-refundable-floor-m)). The owner sizes the deposit to cover expected spend plus that reserve. A single user opens a small pool, authorizes the key its client derives for each data dir ([ADR 012 § Ethereum Key](012-client.md#ethereum-key-secp256k1)), and tops up when the pool is low. A client that fans out to many signers opens one larger pool and issues each signer a small capped capability.
+**Deposit sizing is node-informed policy.** The pool is oversubscribable. Nodes keep the pool solvent by reserving a refundable minimum remaining deposit `M`: they stop serving before the balance reaches `M`, so the reserve covers the pool balance that in-flight vouchers need, and it refunds to the owner ([Pool solvency and the refundable floor `M`](#pool-solvency-and-the-refundable-floor-m)). The owner sizes the deposit to cover expected spend plus that reserve. A single user opens a small pool, authorizes the key its client derives for each data dir ([ADR 012 § Ethereum Key](012-client.md#ethereum-key-secp256k1)), and tops up when the pool is low. A client that fans out to many signers opens one larger pool and issues each signer a small capped capability.
 
 **The pool opens at its full sized deposit.** The pool is fully refundable, so opening below the sized deposit and enlarging later reduces no exposure. It only risks a stream running short. One deposit already backs payments to every node the owner fetches from.
 
@@ -213,7 +213,7 @@ The payment quantum is the billing granularity, not the delivery granularity. A 
 
 ### Pool solvency and the refundable floor `M`
 
-The per-signer cap gives **isolation, not solvency**. One signer drawing heavily while others draw nothing over-provisions the pool (`Σ caps > deposit`), so it can be drawn dry and the last outstanding vouchers eat the shortfall (the **tail**). Solvency is a **node serving policy**, not a contract invariant. The contract holds the deposit and pays `min(desired, remaining)`.
+The per-signer cap gives **isolation, not solvency**. One signer drawing heavily while others draw nothing over-provisions the pool (`Σ caps > deposit`), so it can be drawn dry and the last outstanding vouchers eat the shortfall (the **tail**). Solvency is a **node serving policy**, not a contract invariant. The contract holds the deposit and pays `min(desired, capRoom, remaining)`.
 
 **Nodes serve partly blind, but only to other parties' vouchers.** Before redemption a node cannot see other nodes' outstanding vouchers against the same pool. A node is never blind to the pool itself: it confirms the pool on-chain before it serves.
 
@@ -225,7 +225,7 @@ The per-signer cap gives **isolation, not solvency**. One signer drawing heavily
 
 **Admission confirms the signer's registration.** A node reads the signer's on-chain `{cap, expiry, spent}` at the payer's first proof, cached briefly. An unregistered signer has spent nothing and admits on its presented capability. A registered signer is refused `Unfunded` when the registration has expired, or when `cap − spent` cannot cover a serve floor, after raising each term to the presented capability that the node's next redemption lands. A signer's `cap` is shared across every provider, so a signer spent elsewhere is refused here.
 
-**The mechanism: a refundable minimum remaining deposit `M`.** A node stops serving a pool once its on-chain **remaining balance reaches `M`**. The reserved `M` covers every outstanding in-flight voucher, so **the tail is structurally zero**, and whatever `M` is not needed refunds to the owner at close. `M` is locked but returned, so it can be sized generously.
+**The mechanism: a refundable minimum remaining deposit `M`.** A node stops serving a pool once its on-chain **remaining balance reaches `M`**. The reserved `M` covers the pool balance behind every outstanding in-flight voucher, so **the balance tail is structurally zero**, and whatever `M` is not needed refunds to the owner at close. `M` is locked but returned, so it can be sized generously. `M` does not cover signer cap room. A claim is safe only after it is redeemed.
 
 **Node logic:**
 
@@ -239,7 +239,7 @@ The floor `t` is a **gas knob**: a larger `t` means fewer, fatter redemptions. *
 
 **Sizing.** `M` reserves the proved-but-unredeemed tail, including the chain frontier: a lane metering a live chain can owe up to `MAX_CHAIN_LENGTH × chunk_price` more than its last signature shows. `M ≥ N · t` (fan-out `N` × per-lane threshold `t`). Equivalently `M = k · ρ · B · Δ`, where `ρ` is the price per bandwidth-time (`$0.00125` per Gbps·s at the `$0.01/GB` market rate), `B` is the maximum aggregate bandwidth the pool is defended against, `Δ` is the detection delay (how fast nodes notice the balance crossing `M`, chain-dependent), and `k ≈ 2` is a safety factor. The per-lane threshold is `t = ρ · V · Δ` for a lane serving at bandwidth `V`.
 
-**`M` resolves both the tail and node-vs-node racing.** With `M ≥` in-flight, there is always enough to pay every outstanding voucher, so no node races another to redeem.
+**`M` resolves the balance tail and node-vs-node racing for pool balance.** With `M ≥` in-flight, the pool always holds enough balance for every outstanding voucher, so no node races another for that balance. Nodes that serve one signer do race for that signer's cap room (see **Residuals**).
 
 **`M` is node policy, not a contract field.** Nodes enforce `M` by watching the on-chain remaining balance. A pool MAY declare its expected fan-out as an off-chain hint so the nodes serving it size `M` consistently.
 
@@ -256,7 +256,8 @@ The on-chain `min(desired, capRoom, remaining)` stays the backstop for each.
 
 **Residuals.**
 
-- **Fan-out.** `M` gives a zero tail only up to fan-out `N = M/t`. A pool fanned wider reopens a bounded tail. Each node's exposure to a fresh pool is only its own threshold `t`, and enlarging the tail forces the attacker to pull real bytes from proportionally many nodes. Sizing `M` for the expected fan-out closes this residual in the common case.
+- **Fan-out.** `M` gives a zero balance tail only up to fan-out `N = M/t`. A pool fanned wider reopens a bounded tail. Each node's exposure to a fresh pool is only its own threshold `t`, and enlarging the tail forces the attacker to pull real bytes from proportionally many nodes. Sizing `M` for the expected fan-out closes this residual in the common case.
+- **Signer cap room.** A signer's `cap` is shared by every provider, and `spent` moves only at redemption. Nodes that serve one signer at the same time can together accept vouchers above `cap − spent`. Redemption pays them in landing order until the cap is spent, and the rest pays `0`, also when the pool holds enough balance. The bound for each signer at each node is about one redemption threshold `t`, plus what the node serves while its redemption lands. The mid-stream signer-cap check stops the stream after the node sees the spend.
 - **Self-dealing.** A client that also runs a node can serve itself below `M` and recover the deposit rather than spend it on honest service. It is unpreventable (no delivery oracle) but taxed by the protocol share. Escrow is un-yankable: reclaim waits for the grace window.
 
 ### Concurrent Streams
@@ -367,7 +368,7 @@ A node rejects a payment proof (a `Voucher` or a `ChunkPreimage`) off-chain, bef
 ### Negative
 
 - Solvency is not a contract invariant. It relies on nodes reserving the refundable floor `M`, which self-interest enforces.
-- The tail is zero only up to fan-out `N = M/t`, a bounded residual. Self-dealing is bounded by `M` and taxed by the protocol share.
+- The balance tail is zero only up to fan-out `N = M/t`, a bounded residual. Signer cap room is a separate residual that `M` does not cover ([Pool solvency and the refundable floor `M`](#pool-solvency-and-the-refundable-floor-m)). Self-dealing is bounded by `M` and taxed by the protocol share.
 - Revocation is future-only: a short-TTL `expiry`, not an on-chain switch that voids earned vouchers.
 - Close and reclaim finalize per `(signer, provider)` lane over the grace window.
 - A released preimage is a bearer proof. A payer that reuses one `chain_root` across lanes pays twice for one tick, and only the payer's own seed discipline prevents it ([Cross-lane preimage spend](#cross-lane-preimage-spend)).
@@ -400,7 +401,7 @@ A client sends discovery opens at high frequency to map the network or exhaust n
 
 #### Pool oversubscription (one deposit backs many nodes)
 
-One deposit backs vouchers to many nodes by design, so the owner can commit more voucher value than the deposit covers. This is bounded: redemption pays `min(desired, capRoom, remaining)`, so payouts never exceed the deposit; the per-signer cap isolates signers; and each node stops serving at its reserve `M` ([Pool solvency and the refundable floor `M`](#pool-solvency-and-the-refundable-floor-m)).
+One deposit backs vouchers to many nodes by design, so the owner can commit more voucher value than the deposit covers. This is bounded: redemption pays `min(desired, capRoom, remaining)`, so payouts never exceed the deposit; the per-signer cap isolates signers; and each node stops serving at its reserve `M` ([Pool solvency and the refundable floor `M`](#pool-solvency-and-the-refundable-floor-m)). The reserve `M` protects the pool balance only, and the signer cap room residual in that section bounds the rest.
 
 ### Node-side
 
