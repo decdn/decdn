@@ -87,6 +87,15 @@ pub(crate) async fn run(
     let file = chain_ctx::load_config(config_path)?.file;
     let resolved = chain_ctx::resolve(&args.chain, &file)?;
     let registry_addr = resolved.operator_registry_address;
+    // The acceptance commits to the configured chain id, so an endpoint of
+    // another chain is refused here, in a dry run too, and before any password
+    // prompt.
+    decdn_client::provider::ensure_chain_id(
+        &resolved.rpc_url,
+        resolved.chain_id,
+        "--chain-id/config (--rpc-url)",
+    )
+    .await?;
 
     let old_signer =
         chain_ctx::load_operator_signer(&args.chain.common, &resolved.keystore).await?;
@@ -665,9 +674,9 @@ async fn migrate<P: Provider + Clone, S: Signer + Sync>(
 }
 
 /// The message the new address signs to accept the migration:
-/// `keccak256(abi.encode(MIGRATE_TAG, chainId, registry, from, newAddress,
-/// currentTermsHash))`, the hash `OperatorRegistry.migrationDigest` wraps
-/// ([ADR 042 § Migrate]).
+/// `keccak256(abi.encode(tag, chainId, registry, from, newAddress,
+/// currentTermsHash))`, where `tag` is `keccak256(MIGRATE_TAG)`. It is the hash
+/// `OperatorRegistry.migrationDigest` wraps ([ADR 042 § Migrate]).
 ///
 /// [ADR 042 § Migrate]: https://github.com/decdn/decdn/blob/main/adr/042-participation-and-capacity-burn.md#migrate
 fn acceptance_message(
@@ -714,9 +723,10 @@ pub(crate) async fn send_migrate<P: Provider + Clone>(
         "migrate",
         Some(
             "the old address must be registered, the new one never registered, bound or \
-             migrated, the acceptance signed by \
-             the new key for the registry's chain (`blockchain.chain_id`), and the registry not \
-             paused; re-run this command to re-read the state",
+             migrated, and the registry not paused; the acceptance must name the registry's \
+             chain (`--chain-id` or `blockchain.chain_id`) and its current operator terms. \
+             Re-run this command to re-read the state: it names what no longer fits, such as a \
+             `decdn` build whose terms are out of date",
         ),
         tx,
     )

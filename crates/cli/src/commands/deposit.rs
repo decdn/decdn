@@ -11,9 +11,8 @@
 //!   deposit, and a registered operator with no run then starts one with
 //!   `rejoin` from its own key. A top-up from another wallet must pay at
 //!   least one epoch, or the registry reverts it, so the command refuses a
-//!   smaller one before any send. `--for` takes an explicit `--amount`,
-//!   because the operator, not the payer, sets the capacity an epoch is
-//!   priced at. For the signer's own deposit the default amount is
+//!   smaller one before any send. `--for` takes an explicit `--amount`:
+//!   the payer names what it pays. For the signer's own deposit the default amount is
 //!   [`cli::DEFAULT_DEPOSIT_EPOCHS`] epochs of burn at its effective capacity
 //!   and the live rate (`k × totalSupply / 1e18`), the rate the next epoch and
 //!   a join are priced at. After the send it reads
@@ -435,10 +434,12 @@ fn check_top_up_minimum(plan: &FundPlan) -> anyhow::Result<()> {
     anyhow::ensure!(
         plan.payer == plan.operator || plan.amount >= minimum,
         "{} TOKEN is too small a top-up: a fund from another wallet must pay at least one epoch \
-         of {:#x}'s burn at the live rate. Pass `--amount {}` or more, or fund from the \
-         operator's own key, which has no minimum",
+         of {:#x}'s burn, {} Mbps at {} TOKEN per Mbps. Pass `--amount {}` or more, or fund from \
+         the operator's own key, which has no minimum",
         format_token(plan.amount),
         plan.operator,
+        plan.state.effective_mbps,
+        format_token(plan.state.rate),
         format_token(minimum),
     );
     Ok(())

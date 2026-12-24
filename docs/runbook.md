@@ -756,12 +756,15 @@ before the snapshot of the proposal.
    default; `--epochs N` or `--amount X` to size it). A `fund` from the
    operator's own key for a registered operator with no run also starts a new
    run from the next epoch. To fund another operator from this wallet, pass
-   `--for <addr> --amount X`. `--for` takes no epoch count, because that
-   operator sets the capacity an epoch is priced at. Add `--dry-run` for a
-   quote: it prints that operator's effective capacity (`effective_mbps`) and
-   the live rate (`rate_base`), and sends nothing. The top-up must pay at least
-   one epoch; the command refuses a smaller amount and names the minimum. It
-   never starts a run, so follow it with step 2.
+   `--for <addr> --amount X`. `--for` takes an amount, not an epoch count.
+   The top-up must pay at least one epoch. Add `--dry-run` for a quote: it
+   prints that operator's effective capacity (`effective_mbps`) and the live
+   rate (`rate_base`), and sends nothing. One epoch burns `effective_mbps ×
+   rate_base` base units; divide by 10^18 for `--amount`. A dry run whose
+   amount is under one epoch, or over the wallet's balance, prints the quote
+   and exits non-zero, and the refusal names the minimum. The rate can rise
+   before the transaction lands, so pay a little more than the minimum. A
+   top-up never starts a run, so follow it with step 2.
 2. If the deposit already covers an epoch, start the run without new TOKEN
    with `decdn node deposit rejoin`.
 3. The node participates again from the next epoch. Tenure, and with it the
@@ -1333,10 +1336,11 @@ no address and keeps everything.
 | `rotate-key --key iroh` exits non-zero with `parked_key=<path>` (`submitted=unknown` when the transaction may still be pending) | No receipt read within the 3-minute bound, an unreadable receipt, or no decodable `NodeIdBound` | The new key waits at `node.secret.pending.<node_id>`, not installed. If the transaction confirmed, move it over `node.secret`: no second transaction is needed. If not, delete it and re-run. An ABI-drift diagnosis means the binding probably moved |
 | `decdn node health` reports `binding=mismatch`; the daemon logs a WARN at start | The key on disk was replaced with no `bindNodeId`. No participating address claims the served NodeId, so the DHT does not admit it | Run `decdn node rotate-key --key iroh --bind-existing`, or restore the key the binding names. Restart and confirm `binding=bound` |
 | The node does not start after `bindNodeId` | Bad key install | Restore `node.secret.bak.<ts>`, run `rotate-key --key iroh --bind-existing`, restart |
-| `bindNodeId` or `migrate` reverts `AddressMigrated` or `EnforcedPause` | The address migrated away, or the registry is paused | Rotate from the address `migratedTo` names, or wait for the unpause |
+| `bindNodeId` reverts `AddressMigrated` | The address migrated away | Rotate from the address `migratedTo` names |
+| `bindNodeId` or `migrate` reverts `EnforcedPause` | The registry is paused | Wait for the unpause |
 | `migrate` reverts `MigrationTargetUsed` | The new address registered, claims a NodeId, or migrated before | Create a fresh keystore and re-run |
-| `migrate` reverts `InvalidAcceptance` | The terms hash changed after signing | Re-run; the command signs a fresh acceptance |
-| `rotate-key` fails with `chainId does not match` (the text varies by RPC) | The configured chain id (`--chain-id` or `blockchain.chain_id`) is not the chain of the RPC endpoint | Correct the chain id or the endpoint, then re-run |
+| `migrate` reverts `InvalidAcceptance` | The operator terms changed after the command checked them | Update `decdn` to a build that ships the current terms, then re-run. An older build refuses with `operator terms mismatch` |
+| `rotate-key --key eth` refuses with `the configured chain_id is <A> but its rpc_url serves chain <B>` | `--chain-id` or `blockchain.chain_id` is not the chain of the RPC endpoint | Correct the chain id or the endpoint, then re-run. The command sent nothing |
 | `rotate-key --key eth` exits non-zero after sending | The command did not confirm the migration | Check the transaction, then re-run. A landed migration reports `phase=complete` |
 
 ## Testnet funds

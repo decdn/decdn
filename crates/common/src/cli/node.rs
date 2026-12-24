@@ -856,10 +856,10 @@ pub struct DepositFundArgs {
     /// Fund this operator's deposit instead of the signer's own. The signer
     /// pays; anyone may fund any operator. A top-up for another address
     /// never starts a run: a registered operator with no run starts one with
-    /// `decdn node deposit rejoin` from its own key. Requires `--amount`,
-    /// because that operator sets the capacity its burn is priced at. The
-    /// top-up must pay at least one epoch of that burn; `--dry-run` prints the
-    /// operator's effective capacity and the live rate.
+    /// `decdn node deposit rejoin` from its own key. Requires `--amount`:
+    /// the payer names what it pays. The top-up must pay at least one epoch of
+    /// that operator's burn; `--dry-run` prints its effective capacity and the
+    /// live rate.
     // `requires` alone lets `--for --epochs` through: clap waives a required
     // argument that conflicts with a present one, and `--epochs` conflicts
     // with `--amount`.

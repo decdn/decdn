@@ -286,6 +286,41 @@ async fn lapse_and_return() -> anyhow::Result<()> {
         .await?;
     let target = format!("{operator:#x}");
     let amount = format_ether(one_epoch);
+
+    // The quote prices the operator, not the payer, whose capacity differs. It
+    // sends nothing.
+    chain.declare_mbps(peer.operator(), 2 * HIGH_MBPS).await?;
+    let mbps = chain.effective_mbps(operator).await?;
+    assert_ne!(chain.effective_mbps(peer.operator_addr()).await?, mbps);
+    let out = run_node_cli(
+        &peer,
+        &[
+            "deposit",
+            "fund",
+            "--for",
+            &target,
+            "--amount",
+            &amount,
+            "--dry-run",
+            "--json",
+        ],
+    )
+    .await?;
+    let quote = last_json_line(&out)?;
+    assert_eq!(json_bool(&quote, "submitted"), Some(false), "{quote}");
+    assert_eq!(json_bool(&quote, "dry_run"), Some(true), "{quote}");
+    for (key, want) in [
+        ("effective_mbps", mbps),
+        ("rate_base", chain.current_rate().await?),
+    ] {
+        assert_eq!(
+            json_str(&quote, key),
+            Some(want.to_string().as_str()),
+            "{quote}"
+        );
+    }
+    assert_eq!(chain.projected_deposit(operator).await?, before);
+
     let out = run_node_cli(
         &peer,
         &[
@@ -323,7 +358,7 @@ async fn refuses_short_top_up(payer: &NodeFixture, operator: Address) -> anyhow:
     assert!(!out.status.success(), "a short top-up passed: {stderr}");
     assert!(
         stderr.contains("1 TOKEN is too small a top-up"),
-        "the refusal names the minimum: {stderr}"
+        "the refusal names the amount: {stderr}"
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     for quoted in ["effective_mbps=", "rate_base="] {
