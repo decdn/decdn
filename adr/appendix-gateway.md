@@ -62,11 +62,12 @@ pays each pull with the first capability in that order that can pay, after
 the [scope](#scope) rule. A capability can pay when no funding stop retired
 it, when it is outside the expiry margin of the nodes
 ([ADR 003 § Revocation](003-payments.md#revocation)), and when its
-[size limits](#size-limits) let it pay for the request. A
-capability whose pull stops for funding before its first byte is retired,
-and the next one takes the request. A retired capability stays in the list,
-with `spent` true, until it expires. Thus an operator registers the next
-capability before the current one runs low, and the gateway does not stop.
+[size limits](#size-limits) let it pay for the request. When a pull stops
+for funding before its first byte, the next capability takes the request,
+and the gateway reads the chain. It drops a capability that the chain shows
+cannot pay. The list thus holds only capabilities that can pay, each with
+`spent` false. An operator registers the next capability before the current
+one runs low, and the gateway does not stop.
 
 These routes need no credential. Nothing they do spends money without a
 pool owner's signature. An operator who wants authentication puts a proxy
@@ -74,8 +75,42 @@ in front of the gateway. `GET /_capability` and [`/_status`](#state) carry
 public data: pools, caps, expiries and the spend of each key.
 
 The keys and the capabilities live in memory only. A restart drops all of
-them. The operator's controller then gets the new pending key and registers
-new capabilities.
+them. `decdn pool assign --gateway <URL>` funds a gateway from outside: it
+reads the pending key, signs a capability and its scope, and registers both.
+With `--watch` it keeps running, and it registers a new capability when one
+of these is true:
+
+- The gateway holds no capability that this process registered, as after a
+  restart.
+- The amount left under the caps of those that it holds is below
+  `--low-water-micro-usdc`. The spend comes from [`/_status`](#state).
+- Each one that it holds nears its expiry.
+
+One process funds one gateway under one set of terms. It signs with the key
+of the pool's owner or of an issuer, so the owner's key can stay offline.
+
+The command signs for the key that the gateway names, so that answer must
+come from the correct host. The URL is `https`, and the command verifies the
+certificate. It accepts plain `http` for a loopback IP address only. It
+refuses a redirect.
+
+A compromised gateway passes each of these checks. It can spend a
+capability, report that it holds none, and get the next one. **Thus under
+`--watch` a compromised gateway can take the whole pool, not one cap.** An
+operator uses one pool for each gateway, with only the balance that the
+operator accepts to lose there. `--metrics-listen` serves
+`decdn_gateway_keeper_registrations_total` with a `reason` label: `missing`,
+`low_water` or `expiry`. It counts each capability that the command sends,
+also when the gateway answers with an error, because the gateway can spend
+that capability. A compromised gateway and a restart loop both show as a
+high rate.
+
+A pool that cannot pay also shows as a high rate of `missing`. The gateway
+answers 422 when the pool is closing, when its deposit is spent, or when the
+issuer is revoked. The command then logs an error and tries again at each
+check, and `decdn_gateway_keeper_failures_total` rises at the same rate. A
+compromised gateway can send the same answer. Thus an operator reads the
+state of the pool on-chain to tell the two apart.
 
 ### Scope
 
@@ -920,6 +955,6 @@ answers 403. A public gateway's `/_status` is readable by every origin.
   a gateway from outside, with capabilities, and the caps bound its spend.
 - A capability chosen per page or per host. The gateway pays every pull with
   the capabilities it holds, in the order of registration.
-- Keys that outlive a restart. The operator's controller provisions them
-  again.
+- Keys that outlive a restart. `decdn pool assign --gateway --watch` funds
+  the new key.
 - Authentication of the API. A proxy in front of the gateway gives it.
