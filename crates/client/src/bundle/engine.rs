@@ -82,7 +82,7 @@ use crate::lane_sources::{FirstLeg, LaneSources, discovery_span};
 use crate::lanes::{LaneDeps, LanePayer, STALL_WINDOW, SettleOnDrop};
 use crate::ordered_writes::OrderedWrites;
 use crate::pool_route::PoolPasses;
-use crate::ranged_store::BlobDir;
+use crate::ranged_store::{BlobDir, refuse_link};
 use crate::receipt::ReceiptEvidence;
 use crate::scheduler::{BUILD_DRAIN, fold_late_escrow};
 use crate::session::{ChainConfig, DepositPolicy, DiscoveryOptions, PaymentPoolChain, PullSite};
@@ -3340,9 +3340,11 @@ fn manifest_cap_bytes(max_blob_bytes: u64) -> u64 {
 /// rather than re-paying for bytes already landed.
 /// Creates the staging directory (idempotent, and only ever called once a
 /// group has real work to do — an all-skipped group never creates one) but
-/// not the file itself; the store's export does that.
+/// not the file itself; the store's export does that. A link at the staging
+/// directory is refused: the store and its exports would follow it.
 fn staging_path(out_root: &Path, hash: [u8; 32]) -> anyhow::Result<PathBuf> {
     let dir = out_root.join(STAGING_DIR);
+    refuse_link(&dir)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let name = blake3::Hash::from_bytes(hash).to_hex().to_string();
     Ok(dir.join(name))

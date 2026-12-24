@@ -578,7 +578,16 @@ where
                         "the store holds every range but not the blob; fetching its last group again"
                     );
                 }
-                Err(err) => return Err(err.into()),
+                // The export clears the name it lands at. A store that still read
+                // the blob from the file there, an earlier export that has
+                // changed since, holds nothing to export any more.
+                Err(err) => {
+                    return Err(if store.is_lost_export().await.unwrap_or(false) {
+                        anyhow::Error::new(StaleStoreEntry)
+                    } else {
+                        err.into()
+                    });
+                }
             }
         }
     }

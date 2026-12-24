@@ -522,6 +522,31 @@ async fn an_export_that_fails_its_hash_fetches_again() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A run that exported its blob and ended before it removed its store leaves a
+/// store that reads the exported file. When that file changed since, the next
+/// run replaces it and fetches the blob again.
+#[tokio::test]
+async fn a_changed_export_that_the_store_still_reads_fetches_again() -> anyhow::Result<()> {
+    use decdn_bao_range::RangedStore as _;
+
+    let blob = payload(2 * 1024 * 1024);
+    let total = u64::try_from(blob.len())?;
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("model.bin");
+    let store = BlobDir::open(&crate::ranged_store::store_dir_for(&dest)?).await?;
+    let root = *blake3::hash(&blob).as_bytes();
+    let exported = store.blob(root, total, Some(dest.clone())).await?;
+    exported.admit_prefix(&blob, total).await?;
+    exported.finalize().await?;
+    store.shutdown().await?;
+    std::fs::write(&dest, b"changed")?;
+
+    let (_probe, paths) = fetch_whole(&blob, &dest, total).await?;
+    anyhow::ensure!(paths == vec![dest.clone()], "the fetch exports");
+    anyhow::ensure!(std::fs::read(&dest)? == blob, "the file is the blob");
+    Ok(())
+}
+
 /// The whole-file hash spans every read: a file several reads long that
 /// holds the blob matches, one with a byte changed in its last read does not,
 /// and a missing file holds nothing.

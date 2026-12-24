@@ -562,6 +562,103 @@ async fn a_read_only_export_dir_fails_finalize_as_a_local_disk_fault() -> anyhow
     Ok(())
 }
 
+/// An export replaces what sits at its destination and never writes through
+/// it: the file a link names keeps its content, also when the link dangles, and
+/// so does the other name of a hard link. The sizes take the three ways a blob
+/// is written: empty, from the store's database, and from its own file.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_export_replaces_a_link_at_its_destination() -> anyhow::Result<()> {
+    for len in [0, 1000, 1024 * 1024] {
+        let tmp = tempfile::tempdir()?;
+        let store = BlobDir::open(&tmp.path().join("store")).await?;
+        let (root, plaintext, _) = synth_blob(len);
+        let total = u64::try_from(len)?;
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, b"mine")?;
+        let missing = tmp.path().join("missing");
+
+        for kind in ["symlink", "dangling", "hard link", "file"] {
+            let dest = tmp.path().join(kind);
+            match kind {
+                "symlink" => std::os::unix::fs::symlink(&victim, &dest)?,
+                "dangling" => std::os::unix::fs::symlink(&missing, &dest)?,
+                "hard link" => std::fs::hard_link(&victim, &dest)?,
+                _ => std::fs::write(&dest, b"old")?,
+            }
+            let blob = store.blob(root, total, Some(dest.clone())).await?;
+            if len > 0 {
+                blob.admit_prefix(&plaintext, total).await?;
+            }
+            blob.finalize().await?;
+
+            let case = format!("{kind}, {len} bytes");
+            anyhow::ensure!(
+                std::fs::symlink_metadata(&dest)?.is_file(),
+                "{case}: a file"
+            );
+            anyhow::ensure!(std::fs::read(&dest)? == plaintext, "{case}: the blob");
+            anyhow::ensure!(std::fs::read(&victim)? == b"mine", "{case}: the other file");
+            anyhow::ensure!(!missing.exists(), "{case}: nothing at the link's target");
+        }
+        store.shutdown().await?;
+    }
+    Ok(())
+}
+
+/// A store directory opens only when it is the download's own: a link at the
+/// directory, at a directory or the database in it, or at a data file is
+/// refused, and what the link names keeps every file.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_store_with_a_link_in_it_does_not_open() -> anyhow::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let data = format!("data/{}.data", "ab".repeat(32));
+    for link in ["", "data", "temp", "blobs.db", data.as_str()] {
+        let tmp = tempfile::tempdir()?;
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other)?;
+        std::fs::write(other.join("mine"), b"mine")?;
+        let to_file = matches!(link, "blobs.db") || link.starts_with("data/");
+        let victim = if to_file {
+            other.join("mine")
+        } else {
+            other.clone()
+        };
+
+        let store = tmp.path().join("store");
+        let at = if link.is_empty() {
+            store.clone()
+        } else {
+            store.join(link)
+        };
+        std::fs::create_dir_all(at.parent().expect("a parent"))?;
+        symlink(&victim, &at)?;
+
+        let err = match BlobDir::open(&store).await {
+            Ok(dir) => {
+                dir.shutdown().await?;
+                anyhow::bail!("a link at store/{link} must be refused");
+            }
+            Err(err) => err,
+        };
+        anyhow::ensure!(
+            format!("{err:#}").contains(&format!("{} is a link", at.display())),
+            "store/{link}: {err:#}"
+        );
+        let kept: Vec<_> = std::fs::read_dir(&other)?
+            .map(|e| e.map(|e| e.file_name()))
+            .collect::<Result<_, _>>()?;
+        anyhow::ensure!(kept == ["mine"], "store/{link}: {kept:?}");
+        anyhow::ensure!(
+            std::fs::read(other.join("mine"))? == b"mine",
+            "store/{link}"
+        );
+    }
+    Ok(())
+}
+
 /// A store directory whose parent refuses writes fails the open with the
 /// `PermissionDenied` I/O error in its chain, judged as this side's fault.
 #[cfg(unix)]

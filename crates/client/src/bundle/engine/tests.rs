@@ -1801,6 +1801,19 @@ fn hash_file_matches_direct_blake3_of_file_contents() {
     assert_eq!(got, *blake3::hash(&data).as_bytes());
 }
 
+/// A link at the staging directory is refused: every export would follow it.
+#[cfg(unix)]
+#[test]
+fn staging_path_refuses_a_link_at_the_staging_directory() {
+    let (out, other) = (
+        tempfile::tempdir().expect("tmp"),
+        tempfile::tempdir().expect("tmp"),
+    );
+    std::os::unix::fs::symlink(other.path(), out.path().join(STAGING_DIR)).expect("symlink");
+    let err = staging_path(out.path(), [0xabu8; 32]).expect_err("a link is refused");
+    assert!(format!("{err:#}").contains("is a link"), "{err:#}");
+}
+
 #[test]
 fn staging_path_is_the_plain_hex_final_blob_not_a_partial() {
     let tmp = tempfile::tempdir().expect("tmp");

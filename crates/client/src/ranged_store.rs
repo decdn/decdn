@@ -50,7 +50,7 @@ use iroh_blobs::Hash;
 use iroh_blobs::api::Store;
 use iroh_blobs::api::blobs::{BlobStatus, ExportMode, ExportOptions};
 use iroh_blobs::store::fs::FsStore;
-use iroh_blobs::store::fs::options::Options;
+use iroh_blobs::store::fs::options::{Options, PathOptions};
 use tokio_util::task::TaskTracker;
 
 use crate::sink::{StashedFault, decode_failure};
@@ -143,15 +143,22 @@ pub(crate) struct BlobDir {
 impl BlobDir {
     /// Open (or create) the store in `path`.
     ///
+    /// The store works by path and follows links, so a directory that holds one
+    /// is refused ([`refuse_links_in`]).
+    ///
     /// # Errors
     ///
-    /// The directory cannot be created, or the store cannot load: another
-    /// process holds it, or its database is unreadable.
+    /// The directory cannot be created, it holds a link, or the store cannot
+    /// load: another process holds it, or its database is unreadable.
     pub(crate) async fn open(path: &Path) -> anyhow::Result<Self> {
+        let opts = Options::new(path);
+        let (dir, paths) = (path.to_path_buf(), opts.path.clone());
+        tokio::task::spawn_blocking(move || refuse_links_in(&dir, &paths))
+            .await
+            .context("the store link check")??;
         tokio::fs::create_dir_all(path)
             .await
             .with_context(|| format!("create store dir {}", path.display()))?;
-        let opts = Options::new(path);
         let fs = FsStore::load_with_opts(path.join("blobs.db"), opts.clone())
             .await
             .with_context(|| format!("open store {}", path.display()))?;
@@ -221,6 +228,67 @@ impl BlobDir {
             );
         }
         remove_store_dir(&self.path).await
+    }
+}
+
+/// Refuse a store directory `dir`, laid out as `paths`, that is a link or that
+/// holds one where the store would follow it: at its data or temp directory,
+/// at its database, or at a file in its data directory. A file in the temp
+/// directory needs no check: the store removes it by name and opens none.
+///
+/// # Errors
+///
+/// There is such a link, or a path cannot be checked.
+fn refuse_links_in(dir: &Path, paths: &PathOptions) -> anyhow::Result<()> {
+    for path in [
+        dir,
+        paths.data_path.as_path(),
+        paths.temp_path.as_path(),
+        dir.join("blobs.db").as_path(),
+    ] {
+        refuse_link(path)?;
+    }
+    let unreadable = || format!("list the store directory {}", paths.data_path.display());
+    let files = match std::fs::read_dir(&paths.data_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        files => files.with_context(unreadable)?,
+    };
+    for file in files {
+        refuse_link(&file.with_context(unreadable)?.path())?;
+    }
+    Ok(())
+}
+
+/// Refuse a link at `path`. Nothing there is fine.
+///
+/// # Errors
+///
+/// `path` is a link, or it cannot be checked.
+pub(crate) fn refuse_link(path: &Path) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => anyhow::ensure!(
+            !meta.file_type().is_symlink(),
+            "{} is a link, and a download keeps its partial files only in a directory of its own; \
+             remove the link and run again",
+            path.display()
+        ),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("look up {}", path.display())),
+    }
+    Ok(())
+}
+
+/// Remove the file or the link at `path`, if there is one, so that an export
+/// creates its file and never writes through a name that is already there.
+/// Anything else, such as a directory, stays for the export to report.
+async fn clear_export_name(path: &Path) -> io::Result<()> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
+            tokio::fs::remove_file(path).await
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -1377,6 +1445,7 @@ impl RangedStore for ClientRangedStore {
                 .map_err(|err| RangedStoreError::Backend(err.into()))?;
             if proven == 0 {
                 if let Some(path) = &self.export_to {
+                    clear_export_name(path).await.map_err(export_backend)?;
                     tokio::fs::write(path, b"").await.map_err(export_backend)?;
                 }
                 self.exported.store(true, Ordering::SeqCst);
@@ -1394,6 +1463,7 @@ impl RangedStore for ClientRangedStore {
                 return Err(RangedStoreError::Incomplete);
             }
             if let Some(path) = &self.export_to {
+                clear_export_name(path).await.map_err(export_backend)?;
                 // The store exports only to an absolute path; a download's
                 // destination can be relative to the working directory.
                 let target = std::path::absolute(path).map_err(export_backend)?;
