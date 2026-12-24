@@ -2,6 +2,8 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use iroh::dns::NameserverConfig;
+
 use super::*;
 
 /// A minute boundary, so a test's lookups share one budget minute.
@@ -9,7 +11,7 @@ const NOW: u64 = 4_000_000_020;
 const _: () = assert!(NOW.is_multiple_of(60));
 
 /// [`Lookup`] over fixed records, counting its lookups. A name it does not
-/// hold fails, as a lookup of a name with no record does.
+/// hold has no records.
 #[derive(Debug, Default)]
 struct Names {
     records: HashMap<String, Vec<String>>,
@@ -37,8 +39,8 @@ impl Names {
 impl Lookup for Names {
     fn txt(&self, name: String) -> TxtFuture {
         self.lookups.fetch_add(1, Ordering::SeqCst);
-        let found = self.records.get(&name).cloned();
-        Box::pin(async move { found.ok_or_else(|| anyhow::anyhow!("no record at {name}")) })
+        let found = self.records.get(&name).cloned().unwrap_or_default();
+        Box::pin(async move { Ok(found) })
     }
 }
 
@@ -230,8 +232,7 @@ impl Lookup for Turns {
 
 /// Spend `budget`'s `per_minute` lookups for the minute of `now`.
 fn spend(budget: &Mutex<Lookups>, per_minute: u32, now: u64) {
-    let mut budget = budget.lock().unwrap();
-    while budget.take(per_minute, now).is_ok() {}
+    while take(budget, per_minute, now).is_ok() {}
 }
 
 #[tokio::test]
@@ -342,11 +343,80 @@ async fn a_lookup_ends_before_a_refresh_lease_does() {
 }
 
 #[tokio::test]
+async fn a_host_refreshes_once_the_budget_is_whole_again() {
+    let names = Names::of(&[("www.example.com", &["ns=54"])]);
+    let hosts = CustomHosts::new(names.clone());
+    assert_eq!(hosts.resolve("www.example.com", NOW).await, www(54));
+    let expired = NOW + NAMED_SECS;
+    spend(&hosts.refreshes, REFRESHES_PER_MINUTE, expired);
+    assert_eq!(
+        hosts.resolve("www.example.com", expired + 15).await,
+        www(54)
+    );
+    assert_eq!(names.lookups.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        hosts.resolve("www.example.com", expired + 60).await,
+        www(54)
+    );
+    assert_eq!(names.lookups.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn an_answer_from_the_cache_spends_no_refresh() {
+    // The third lookup never answers.
+    let names = Turns::of(|n| {
+        Box::pin(async move {
+            if n == 2 {
+                std::future::pending::<()>().await;
+            }
+            Ok(vec!["ns=54".to_owned()])
+        })
+    });
+    let hosts = CustomHosts::new(names.clone());
+    let expired = NOW + NAMED_SECS;
+    hosts.resolve("other.example.com", NOW).await;
+    hosts.resolve("fresh.example.com", expired).await;
+    remember(
+        &mut hosts.known.lock().unwrap(),
+        "www.example.com".into(),
+        Some(ns(54)),
+        NOW,
+    );
+    let mut refresh = Box::pin(hosts.resolve("www.example.com", expired));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(refresh.as_mut().poll(&mut cx).is_pending());
+    // One host is fresh, and the other's refresh runs.
+    for _ in 0..=REFRESHES_PER_MINUTE {
+        hosts.resolve("fresh.example.com", expired).await;
+        assert_eq!(hosts.resolve("www.example.com", expired).await, www(54));
+    }
+    let before = names.lookups.load(Ordering::SeqCst);
+    hosts.resolve("other.example.com", expired).await;
+    assert_eq!(names.lookups.load(Ordering::SeqCst), before + 1);
+}
+
+#[tokio::test]
+async fn an_expired_unnamed_answer_takes_no_refresh() {
+    let hosts = CustomHosts::new(Names::of(&[]));
+    let unnamed = hosts.resolve("missing.example.com", NOW).await;
+    assert_eq!(unnamed, Resolved::Unnamed);
+    let expired = NOW + UNNAMED_SECS;
+    spend(&hosts.budget, LOOKUPS_PER_MINUTE, expired);
+    assert_eq!(
+        hosts.resolve("missing.example.com", expired).await,
+        Resolved::Busy(60)
+    );
+}
+
+#[tokio::test]
 async fn a_refresh_that_finds_no_record_unnames_the_host() {
     let names = Turns::of(|n| {
         Box::pin(async move {
-            anyhow::ensure!(n == 0, "no record");
-            Ok(vec!["ns=54".to_owned()])
+            Ok(if n == 0 {
+                vec!["ns=54".to_owned()]
+            } else {
+                Vec::new()
+            })
         })
     });
     let hosts = CustomHosts::new(names.clone());
@@ -362,26 +432,144 @@ async fn a_refresh_that_finds_no_record_unnames_the_host() {
 }
 
 #[tokio::test]
-async fn a_full_cache_drops_expired_answers_first() {
+async fn a_failed_refresh_keeps_the_answer_and_waits_to_retry() {
+    let names = Turns::of(|n| {
+        Box::pin(async move {
+            anyhow::ensure!(n == 0, "the nameserver does not answer");
+            Ok(vec!["ns=54".to_owned()])
+        })
+    });
+    let hosts = CustomHosts::new(names.clone());
+    assert_eq!(hosts.resolve("www.example.com", NOW).await, www(54));
+    let expired = NOW + NAMED_SECS;
+    for (now, lookups) in [
+        (expired, 2),
+        (expired + REFRESH_RETRY_SECS - 1, 2),
+        (expired + REFRESH_RETRY_SECS, 3),
+    ] {
+        assert_eq!(hosts.resolve("www.example.com", now).await, www(54));
+        assert_eq!(names.lookups.load(Ordering::SeqCst), lookups);
+    }
+    assert_eq!(
+        hosts.resolve("www.example.com", expired + STALE_SECS).await,
+        Resolved::Unnamed,
+        "a failure does not extend the stale time"
+    );
+}
+
+#[tokio::test]
+async fn a_refresh_that_panics_serves_the_expired_answer() {
+    let hosts = CustomHosts::new(Turns::of(|n| {
+        Box::pin(async move { Ok(vec![(n == 0).then(|| "ns=54".to_owned()).unwrap()]) })
+    }));
+    assert_eq!(hosts.resolve("www.example.com", NOW).await, www(54));
+    assert_eq!(
+        hosts.resolve("www.example.com", NOW + NAMED_SECS).await,
+        www(54)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_lookup_does_not_replace_another_requests_answer() {
+    // The first lookup never answers.
+    let hosts = CustomHosts::new(Turns::of(|n| {
+        Box::pin(async move {
+            if n == 0 {
+                std::future::pending::<()>().await;
+            }
+            Ok(vec!["ns=54".to_owned()])
+        })
+    }));
+    let answers = tokio::join!(
+        hosts.resolve("www.example.com", NOW),
+        hosts.resolve("www.example.com", NOW)
+    );
+    assert_eq!(answers, (www(54), www(54)));
+    assert_eq!(hosts.resolve("www.example.com", NOW + 4).await, www(54));
+}
+
+/// A nameserver that answers every query with `rcode` and no records.
+async fn nameserver(rcode: u8) -> std::net::SocketAddr {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+            // The 12-byte header, then the one question: its name, up to the
+            // zero label, and 4 bytes of type and class.
+            let name = buf[12..len].iter().position(|&b| b == 0).unwrap();
+            let mut answer = buf[..12 + name + 1 + 4].to_vec();
+            answer[2] |= 0x80;
+            answer[3] = 0x80 | rcode;
+            // One question and no records of any kind.
+            answer[4..12].copy_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+            socket.send_to(&answer, from).await.unwrap();
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn dns_tells_a_missing_record_from_a_fault() {
+    const NO_ERROR: u8 = 0;
+    const SERVER_FAILURE: u8 = 2;
+    const NAME_ERROR: u8 = 3;
+    let txt = async |rcode| {
+        let addr = nameserver(rcode).await;
+        let server = NameserverConfig::udp(addr.ip()).with_port(addr.port());
+        // Without this, a server failure goes on to public resolvers.
+        let resolver = iroh::dns::DnsResolver::builder()
+            .add_nameserver_config(server)
+            .disable_fallback()
+            .build();
+        Dns(resolver).txt("_decdn.www.example.com".to_owned()).await
+    };
+    assert_eq!(txt(NO_ERROR).await.unwrap(), Vec::<String>::new());
+    assert_eq!(txt(NAME_ERROR).await.unwrap(), Vec::<String>::new());
+    assert!(txt(SERVER_FAILURE).await.is_err());
+}
+
+#[tokio::test]
+async fn a_full_cache_drops_answers_that_cannot_serve_first() {
     let hosts = CustomHosts::new(Names::of(&[]));
     let kept = |name: &str| hosts.known.lock().unwrap().contains_key(name);
     let later = NOW + UNNAMED_SECS;
     // At `later`, one named answer is in the last second of its stale time
     // and one is just past it.
     let stale = later - NAMED_SECS - STALE_SECS + 1;
-    remember(&hosts.known, "stale.example.com".into(), Some(ns(5)), stale);
     remember(
-        &hosts.known,
+        &mut hosts.known.lock().unwrap(),
+        "stale.example.com".into(),
+        Some(ns(5)),
+        stale,
+    );
+    remember(
+        &mut hosts.known.lock().unwrap(),
         "gone.example.com".into(),
         Some(ns(6)),
         stale - 1,
     );
     for n in 2..MAX_HOSTS {
-        remember(&hosts.known, format!("h{n}.example.com"), None, NOW);
+        remember(
+            &mut hosts.known.lock().unwrap(),
+            format!("h{n}.example.com"),
+            None,
+            NOW,
+        );
     }
-    remember(&hosts.known, "new.example.com".into(), Some(ns(7)), NOW);
-    assert!(!kept("new.example.com"), "nothing expired");
-    remember(&hosts.known, "new.example.com".into(), Some(ns(7)), later);
+    remember(
+        &mut hosts.known.lock().unwrap(),
+        "new.example.com".into(),
+        Some(ns(7)),
+        NOW,
+    );
+    assert!(!kept("new.example.com"), "every answer can still serve");
+    remember(
+        &mut hosts.known.lock().unwrap(),
+        "new.example.com".into(),
+        Some(ns(7)),
+        later,
+    );
     assert!(kept("new.example.com"));
     assert!(kept("stale.example.com"), "it can still serve");
     assert!(!kept("gone.example.com"));

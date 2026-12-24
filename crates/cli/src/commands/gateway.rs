@@ -1064,7 +1064,7 @@ struct Public {
     routes: routes::Routes,
 }
 
-/// The on-chain owner lookups `PUT /_pointer` made in one minute.
+/// The lookups one budget made in one minute.
 #[derive(Debug, Default)]
 struct Lookups {
     minute: u64,
@@ -2009,8 +2009,9 @@ impl Gateway {
     /// custom host, for a TLS proxy that asks before it requests a
     /// certificate. 200 with `{"host", "namespace"}` when the name's DNS
     /// record names a namespace; 404 when it names none, for a name in the
-    /// gateway's own domain, and on a loopback gateway; 429 when the lookups
-    /// for this minute are spent.
+    /// gateway's own domain, and on a loopback gateway; 429 when the name is
+    /// not a known host and the lookups for such names are spent for this
+    /// minute.
     async fn host_check(&self, query: Option<&str>) -> Response<Body> {
         let Some(public) = self.public.as_ref() else {
             return text(
@@ -4439,8 +4440,8 @@ fn cannot_pay(uri: &DecdnUri) -> Response<Body> {
     response
 }
 
-/// The 429 for a custom host the cache does not answer once the minute's
-/// DNS lookups are spent, with `Retry-After: retry`.
+/// The 429 for a name that is not a known custom host once the minute's DNS
+/// lookups for such names are spent, with `Retry-After: retry`.
 fn host_lookups_spent(retry: u64) -> Response<Body> {
     too_many(
         "the gateway's custom host lookups for this minute are spent\n",
