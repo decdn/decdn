@@ -714,8 +714,52 @@ fn a_self_owned_pool_no_voucher_fits_names_the_top_up_command() {
         )),
         "{hinted}"
     );
+    for part in [
+        "raise `--working-deposit-micro-usdc`",
+        "`blockchain.buyer_working_deposit_micro_usdc`",
+        "for example to 2000000 (2 USDC)",
+        "at least 1.25 times the sum of a node's reserve",
+        "and the price of one MiB",
+    ] {
+        assert!(
+            hinted.contains(part),
+            "a working deposit that is too small needs more than one top-up: {hinted}"
+        );
+    }
     let other = with_top_up_hint(anyhow::anyhow!("reset"), Some(pool));
     assert_eq!(other.to_string(), "reset");
+}
+
+/// A step that failed on a wallet short of USDC names the top-up command only:
+/// a larger working deposit needs more USDC.
+#[test]
+fn a_wallet_short_of_usdc_is_not_told_to_raise_the_working_deposit() {
+    let pool = B256::repeat_byte(7);
+    let err = anyhow::Error::new(NoAffordableSource {
+        deposit: U256::from(5u32),
+    })
+    .context(WalletShortfall);
+    let hinted = format!("{:#}", with_top_up_hint(err, Some(pool)));
+    assert!(hinted.contains("decdn pool top-up --pool-id"), "{hinted}");
+    assert!(!hinted.contains("working-deposit"), "{hinted}");
+}
+
+/// A delegated command that no node serves is sent to the pool owner. It can
+/// neither top the pool up nor set its working deposit.
+#[test]
+fn a_delegated_command_is_sent_to_the_pool_owner() {
+    let err = anyhow::Error::new(NoAffordableSource {
+        deposit: U256::from(5u32),
+    });
+    let at = FaultContext {
+        first_lane: None,
+        pool_id: Some(B256::repeat_byte(7)),
+        delegated: true,
+    };
+    let hinted = format!("{:#}", annotate(err, &at));
+    assert!(hinted.contains("Ask the pool owner"), "{hinted}");
+    assert!(!hinted.contains("decdn pool top-up"), "{hinted}");
+    assert!(!hinted.contains("working-deposit"), "{hinted}");
 }
 
 /// A delegated command's slot refuses a loaded key the capability does not

@@ -86,7 +86,10 @@ pub struct ClientConfig {
     pub max_rate_per_mb: u64,
     /// What a download that pays with [`Funds::Own`] deposits into its key's
     /// pool, in micro-USDC. `None` is 10 USDC. It tops the pool up to this as
-    /// it spends, so this limits no download's cost.
+    /// it spends, so this limits no download's cost. Keep it at least 1.25
+    /// times the sum of a node's floor (1 USDC by default) and the price of one
+    /// MiB: a node refuses a pool that is down to its floor, and a shortfall
+    /// under a fifth of this deposit is not topped up.
     #[uniffi(default = None)]
     pub deposit: Option<u64>,
 }
@@ -224,7 +227,8 @@ pub enum GetError {
         reason: String,
     },
     /// The key's own USDC does not pay: it holds too little for the deposit, it
-    /// has no ETH for the gas, or the nodes refuse its pool.
+    /// has no ETH for the gas, or the nodes refuse its pool, as when
+    /// [`ClientConfig::deposit`] is too small for them.
     #[error("{reason}")]
     OwnFunds {
         /// What the key lacks.

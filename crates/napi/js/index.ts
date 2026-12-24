@@ -50,7 +50,10 @@ export interface ClientConfig {
   /**
    * What a download that pays with `"own"` funds deposits into its key's pool,
    * in micro-USDC: 10 USDC by default. It tops the pool up to this as it
-   * spends, so this limits no download's cost.
+   * spends, so this limits no download's cost. Keep it at least 1.25 times the
+   * sum of a node's floor (1 USDC by default) and the price of one MiB: a node
+   * refuses a pool that is down to its floor, and a shortfall under a fifth of
+   * this deposit is not topped up.
    */
   deposit?: number;
 }
@@ -129,7 +132,8 @@ export interface FileFailure {
  * - `BUSY`: another client uses the data directory.
  * - `NEW_CAPABILITY`: the capability is spent, expired or refused. Get a new one.
  * - `PUBLISHER_POOL`: the publisher's pool cannot pay. The publisher tops it up.
- * - `OWN_FUNDS`: the key lacks USDC or ETH, or the nodes refuse its pool.
+ * - `OWN_FUNDS`: the key lacks USDC or ETH, or the nodes refuse its pool, as
+ *   when `deposit` is too small for them. The message says which.
  * - `NO_PROGRESS`: no byte arrived for 10 minutes, as when no node has the content.
  * - `DEPOSIT_UNCONFIRMED`: a deposit of the key's own USDC was sent and is not
  *   known to have arrived. The content can be in place. Start the download again

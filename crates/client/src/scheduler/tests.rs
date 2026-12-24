@@ -3649,6 +3649,44 @@ async fn a_settling_step_asks_the_priced_out_source_again() -> anyhow::Result<()
     Ok(())
 }
 
+/// A source that still refuses the pool's funding once a settling step's
+/// window ends, with no byte verified, ends the fetch "funding needed": one
+/// step, no second one, and no wait past the window.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_that_outlasts_a_settling_step_ends_funding_needed() -> anyhow::Result<()> {
+    let la = Arc::new(PoolLedger::new(Cumulative::default()));
+    let a = ScriptedSource::new(blob(1024 * 1024))?
+        .paying(Arc::clone(&la))
+        .with_fault_after(0, || {
+            anyhow::Error::new(UpstreamRefused::mid_stream(StreamError::Unfunded))
+        });
+    let (root, total) = (a.root(), a.total_bytes());
+    let (store, _dir) = fresh_store(root, total);
+    let provider = StaticSources::new(vec![candidate(a, la, 0xA1, None)])?;
+    // The deposit the context already holds: nothing rises.
+    let funder = FakeFunder::new(Recovery::ToppedUp(U256::from(u128::MAX)));
+    let started = tokio::time::Instant::now();
+    let err = acquire_under(&store, &provider, root, &funder, &RecoveryGate::new())
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("must stop"))?;
+    assert!(
+        err.downcast_ref::<NoAffordableSource>().is_some(),
+        "{err:#}"
+    );
+    assert!(
+        format!("{err:#}").contains("no byte was verified"),
+        "{err:#}"
+    );
+    assert_eq!(funder.calls().len(), 1, "one settling step");
+    let waited = started.elapsed();
+    assert!(
+        waited >= crate::recovery::RECOVERY_SETTLE && waited < 2 * crate::recovery::RECOVERY_SETTLE,
+        "the fetch ends with the settle window: {waited:?}"
+    );
+    Ok(())
+}
+
 /// A pool that no longer accepts funds is replaced, and the acquire ends this
 /// pass with the replacement so the caller runs the remaining work against
 /// the new pool.

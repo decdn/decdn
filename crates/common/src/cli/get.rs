@@ -169,9 +169,10 @@ pub struct GetArgs {
     /// it for the pull that follows. That manifest fetch is the only payment
     /// the dry run makes: it sends no other voucher, and it opens no pool
     /// unless `--open-pool` is given. An open pool of your own still gets a
-    /// `topUp` back to the working deposit when it runs low or a node refuses
-    /// it for funds, which escrows USDC and pays gas. With this flag, a quote
-    /// that fails fails the dry run.
+    /// `topUp` back to the working deposit when it runs low, or when a node
+    /// refuses it for funds and it lacks at least a fifth of that deposit.
+    /// Such a `topUp` escrows USDC and pays gas. With this flag, a quote that
+    /// fails fails the dry run.
     #[arg(long, requires = "dry_run")]
     pub fetch_manifest: bool,
 

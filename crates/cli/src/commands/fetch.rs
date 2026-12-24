@@ -43,7 +43,7 @@ use alloy::primitives::U256;
 use anyhow::Context as _;
 use decdn_client::ProvenSize;
 use decdn_client::bundle::{BundleManifest, MalformedManifest};
-use decdn_client::buyer_pool::{OwnedPayer, UnconfirmedEscrows};
+use decdn_client::buyer_pool::{OwnedPayer, UnconfirmedEscrows, WalletShortfall};
 use decdn_client::funding::{PoolFunder, RunFunding, cached_pool_token, discovery_ctx};
 use decdn_client::lane_sources::{FaultContext, FirstLeg, LaneSources, discovery_span};
 use decdn_client::lanes::{LaneDeps, LanePayer, STALL_WINDOW, SettleOnDrop};
@@ -2121,15 +2121,27 @@ pub(crate) fn annotate(err: anyhow::Error, at: &FaultContext) -> anyhow::Error {
     with_top_up_hint(err, at.pool_id)
 }
 
-/// Name the top-up command on a self-owned pool no provider's voucher fits.
+/// Name the top-up command on a self-owned pool no provider's voucher fits, and
+/// the working deposit, which a fetch restores the pool toward: one that is too
+/// small for the nodes leaves the next fetch short again. A wallet short of USDC
+/// ([`WalletShortfall`]) gets the command alone, because a larger working
+/// deposit needs more USDC.
 pub(crate) fn with_top_up_hint(err: anyhow::Error, pool_id: Option<PoolId>) -> anyhow::Error {
     if err.downcast_ref::<NoAffordableSource>().is_none() {
         return err;
     }
     let pool = pool_id.map_or_else(|| "<pool id>".to_string(), |id| id.to_string());
-    err.context(format!(
-        "top up with: decdn pool top-up --pool-id {pool} --amount-micro-usdc <MICRO_USDC>"
-    ))
+    let mut hint =
+        format!("top up with: decdn pool top-up --pool-id {pool} --amount-micro-usdc <MICRO_USDC>");
+    if err.downcast_ref::<WalletShortfall>().is_none() {
+        hint.push_str(
+            "; if fetches keep stopping here, raise `--working-deposit-micro-usdc` (or \
+             `blockchain.buyer_working_deposit_micro_usdc`), for example to 2000000 (2 USDC): it \
+             must be at least 1.25 times the sum of a node's reserve (1 USDC unless its operator \
+             changes it) and the price of one MiB",
+        );
+    }
+    err.context(hint)
 }
 
 /// [`annotate_cache_miss`] against the lane context `ctx`.

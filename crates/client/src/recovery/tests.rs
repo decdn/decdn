@@ -44,7 +44,7 @@ async fn a_second_step_without_a_verified_byte_is_refused() {
     let stepped = gate
         .step(&funder, raised, &mut top_ups, || raised, U256::ZERO)
         .await;
-    assert_matches!(stepped, Stepped::NoProgress, "{stepped:?}");
+    assert_matches!(stepped, Stepped::NoProgress(None), "{stepped:?}");
     assert_eq!(funder.calls().len(), 1, "no funding call without progress");
 }
 
@@ -211,7 +211,7 @@ async fn the_next_pass_steps_on_the_new_pool_under_the_same_progress_rule() {
     let stepped = gate
         .step(&funder, DEPOSIT, &mut top_ups, || DEPOSIT, U256::ZERO)
         .await;
-    assert_matches!(stepped, Stepped::NoProgress, "{stepped:?}");
+    assert_matches!(stepped, Stepped::NoProgress(None), "{stepped:?}");
     gate.record_verified(1);
     let stepped = gate
         .step(&funder, DEPOSIT, &mut top_ups, || DEPOSIT, U256::ZERO)
@@ -253,6 +253,104 @@ async fn no_progress_ends_funding_needed_and_says_why() {
     );
 }
 
+/// A step that sent no transaction, on a pool that lacks less than a fifth of
+/// its working deposit.
+fn settled(unread: Option<&str>) -> Settled {
+    Settled {
+        deposit: DEPOSIT,
+        remaining: U256::from(850u64),
+        working_deposit: DEPOSIT,
+        unread: unread.map(str::to_owned),
+    }
+}
+
+/// The end of a fetch whose one step answered `outcome` and that verified no
+/// byte since.
+async fn end_after(outcome: Recovery) -> anyhow::Error {
+    let gate = RecoveryGate::new();
+    let mut top_ups = 0;
+    let funder = FakeFunder::new(outcome);
+    for _ in 0..2 {
+        let stepped = gate
+            .step(&funder, DEPOSIT, &mut top_ups, || DEPOSIT, U256::ZERO)
+            .await;
+        let exhausted = anyhow::Error::new(crate::NoAffordableSource { deposit: DEPOSIT });
+        if let Err(end) = after_step(stepped, exhausted) {
+            return end;
+        }
+    }
+    panic!("the second step needs a verified byte");
+}
+
+/// A fetch that ends after a step that sent no `topUp` says so, with what the
+/// pool holds and the working deposit. The pool's state explains the refusal,
+/// and a wallet with more USDC would not change it.
+#[tokio::test]
+async fn an_end_after_a_step_that_sent_nothing_says_so() {
+    let end = end_after(Recovery::Settled(settled(None))).await;
+    assert!(end.downcast_ref::<crate::NoAffordableSource>().is_some());
+    let text = format!("{end:#}");
+    assert!(text.contains("no byte was verified"), "{text}");
+    assert!(text.contains("sent no top-up"), "{text}");
+    assert!(text.contains("holds 850 micro-USDC"), "{text}");
+    assert!(text.contains("working deposit of 1000"), "{text}");
+    assert!(!text.contains("could not be read"), "{text}");
+}
+
+/// A step that could not read the pool names the failed read in the fetch's
+/// end, so an RPC outage does not read as a refusal for funds alone.
+#[tokio::test]
+async fn an_end_after_a_step_that_could_not_read_the_pool_names_the_read() {
+    let end = end_after(Recovery::Settled(settled(Some("connection refused")))).await;
+    let text = format!("{end:#}");
+    assert!(
+        text.contains("could not be read from the chain: connection refused"),
+        "{text}"
+    );
+}
+
+/// A fetch that ends after a step that topped the pool up, or that could not,
+/// does not report an earlier step that settled.
+#[tokio::test]
+async fn an_end_after_a_later_step_does_not_report_an_earlier_settle() {
+    let raised = U256::from(2_000u64);
+    for later in [Recovery::ToppedUp(raised), Recovery::Unavailable] {
+        let gate = RecoveryGate::new();
+        let mut top_ups = 0;
+        let funder = FakeFunder::scripted(vec![Recovery::Settled(settled(None)), later.clone()]);
+        for _ in 0..2 {
+            let _ = gate
+                .step(&funder, DEPOSIT, &mut top_ups, || DEPOSIT, U256::ZERO)
+                .await;
+            if funder.calls().len() == 1 {
+                gate.record_verified(1);
+            }
+        }
+        assert_eq!(funder.calls().len(), 2, "{later:?}");
+        let stepped = gate
+            .step(&funder, raised, &mut top_ups, || raised, U256::ZERO)
+            .await;
+        assert_matches!(stepped, Stepped::NoProgress(None), "{later:?}: {stepped:?}");
+    }
+}
+
+/// A settling step opens the settle window, as a top-up does, and counts as a
+/// step a sibling can pass on.
+#[tokio::test(start_paused = true)]
+async fn a_settling_step_opens_the_settle_window() {
+    let gate = RecoveryGate::with_settle(Duration::from_secs(10));
+    let mut top_ups = 0;
+    let funder = FakeFunder::new(Recovery::Settled(settled(None)));
+    let stepped = gate
+        .step(&funder, DEPOSIT, &mut top_ups, || DEPOSIT, U256::ZERO)
+        .await;
+    assert_matches!(stepped, Stepped::Raised(d) if d == DEPOSIT, "{stepped:?}");
+    assert_eq!(gate.top_ups(), 1);
+    assert!(gate.settling(Instant::now()));
+    tokio::time::advance(Duration::from_secs(11)).await;
+    assert!(!gate.settling(Instant::now()));
+}
+
 /// A sibling's step that settles leaves the deposit where it was. A caller
 /// that found its set exhausted before that step makes one more pass on it,
 /// and takes no step of its own; its next exhaustion with no byte verified
@@ -279,7 +377,7 @@ async fn a_siblings_settle_step_answers_a_caller_that_has_not_seen_it() {
     let stepped = gate
         .step(&funder, DEPOSIT, &mut second, || DEPOSIT, U256::ZERO)
         .await;
-    assert_matches!(stepped, Stepped::NoProgress, "{stepped:?}");
+    assert_matches!(stepped, Stepped::NoProgress(None), "{stepped:?}");
 }
 
 /// Two callers exhausted at the same deposit step at once: one tops up, and
@@ -352,7 +450,7 @@ async fn the_next_pass_forgets_the_old_pools_deposit() {
     let stepped = gate
         .step(&funder, DEPOSIT, &mut top_ups, || DEPOSIT, U256::ZERO)
         .await;
-    assert_matches!(stepped, Stepped::NoProgress, "{stepped:?}");
+    assert_matches!(stepped, Stepped::NoProgress(None), "{stepped:?}");
 }
 
 #[test]
@@ -387,8 +485,22 @@ fn any_other_failed_step_ends_funding_needed_with_its_cause() {
     assert!(format!("{end:#}").contains("rpc down"));
 }
 
+/// A step that failed on a wallet short of USDC keeps its typed marker, so a
+/// caller can tell it from a pool that nodes refuse, and names it once.
+#[test]
+fn a_step_short_of_usdc_keeps_its_marker() {
+    let exhausted = anyhow::Error::new(crate::NoAffordableSource { deposit: DEPOSIT });
+    let failed = anyhow::anyhow!("wallet 0x01 holds 0").context(WalletShortfall);
+    let end = after_step(Stepped::Failed(failed), exhausted).unwrap_err();
+    assert!(end.downcast_ref::<crate::NoAffordableSource>().is_some());
+    assert!(end.downcast_ref::<WalletShortfall>().is_some());
+    let text = format!("{end:#}");
+    assert!(text.contains("wallet 0x01 holds 0"), "{text}");
+    assert_eq!(text.matches("too little USDC").count(), 1, "{text}");
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_top_up_opens_the_settle_window_and_nothing_else_does() {
+async fn a_top_up_opens_the_settle_window_and_an_unavailable_funder_does_not() {
     let gate = RecoveryGate::with_settle(Duration::from_secs(10));
     let mut top_ups = 0;
     assert!(!gate.settling(Instant::now()));

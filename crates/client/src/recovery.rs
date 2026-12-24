@@ -9,9 +9,11 @@
 //! fetch's [`RecoveryGate`]: the first step of a fetch is always allowed, and a
 //! further step only after at least one new BLAKE3-verified byte. A caller that
 //! reaches the gate after a sibling's step answered its exhausted set makes one
-//! more pass on that step, and takes none of its own. A node cannot
-//! fake a verified byte, so a node that lies with `Unfunded` costs the buyer at
-//! most one step.
+//! more pass on that step, and takes none of its own. A node cannot fake a
+//! verified byte, so a node that refuses `Unfunded` and serves nothing costs
+//! the buyer at most one step. A step is not always a transaction: a client's
+//! funder sends a `topUp` only once the pool lacks a fifth of its working
+//! deposit.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -20,7 +22,8 @@ use std::time::Duration;
 use alloy::primitives::U256;
 use tokio::time::Instant;
 
-use crate::source::{Funder, PoolReplaced, Recovery};
+use crate::buyer_pool::WalletShortfall;
+use crate::source::{Funder, PoolReplaced, Recovery, Settled};
 
 /// How long after a funding recovery step's top-up a source's `Unfunded`
 /// refusal is read as its stale view of the deposit rather than a refusal at
@@ -68,6 +71,9 @@ struct GateState {
     /// The verified-byte count when the last step ran, or `None` before the
     /// first step.
     last_step: Option<u64>,
+    /// What the last step reported when it sent no transaction, or `None` when
+    /// it moved funds or failed. The fetch's end names it.
+    settled: Option<Settled>,
     /// The step that replaced the pool, which every later step reports.
     replaced: Option<PoolReplaced>,
     /// Every replacement a step of the gate made, in order. No pass or fetch
@@ -97,8 +103,9 @@ pub enum Stepped {
     /// A step opened a new pool. The remaining work runs again against it.
     Replaced(PoolReplaced),
     /// The progress rule allows no step: no new byte was verified since the
-    /// last one. The fetch ends "funding needed".
-    NoProgress,
+    /// last one. The fetch ends "funding needed", and names what the last step
+    /// reported when it sent no transaction.
+    NoProgress(Option<Settled>),
     /// The funder has no way to add funds. The fetch ends "funding needed".
     Unavailable,
     /// The funder's step failed.
@@ -258,7 +265,7 @@ impl RecoveryGate {
             return Stepped::Raised(deposit);
         }
         if !self.take_step() {
-            return Stepped::NoProgress;
+            return Stepped::NoProgress(self.lock().settled.clone());
         }
         let remaining = deposit.saturating_sub(spent);
         tracing::info!(
@@ -268,12 +275,13 @@ impl RecoveryGate {
         );
         match funder.recover(remaining).await {
             Ok(Recovery::ToppedUp(new_deposit)) => {
-                let mut state = self.lock();
-                state.settle_until = Some(Instant::now() + self.settle);
-                state.reached = Some(state.reached.map_or(new_deposit, |d| d.max(new_deposit)));
-                state.top_ups = state.top_ups.saturating_add(1);
-                *seen_top_ups = state.top_ups;
+                *seen_top_ups = self.settle_at(new_deposit, None);
                 Stepped::Raised(new_deposit)
+            }
+            Ok(Recovery::Settled(settled)) => {
+                let deposit = settled.deposit;
+                *seen_top_ups = self.settle_at(deposit, Some(settled));
+                Stepped::Raised(deposit)
             }
             Ok(Recovery::Replaced(replaced)) => {
                 let mut state = self.lock();
@@ -333,14 +341,28 @@ impl RecoveryGate {
         self.lock().last_step = None;
     }
 
+    /// Note a step that leaves the current pool at `deposit`, by a top-up or,
+    /// with `settled`, without one: open the settle window and count the step.
+    /// Returns the count.
+    fn settle_at(&self, deposit: U256, settled: Option<Settled>) -> u64 {
+        let mut state = self.lock();
+        state.settle_until = Some(Instant::now() + self.settle);
+        state.reached = Some(state.reached.map_or(deposit, |d| d.max(deposit)));
+        state.settled = settled;
+        state.top_ups = state.top_ups.saturating_add(1);
+        state.top_ups
+    }
+
     /// Take a step under the progress rule: the first step always, a further
-    /// one only when a byte was verified since the last.
+    /// one only when a byte was verified since the last. A step that is taken
+    /// clears what the one before it reported.
     fn take_step(&self) -> bool {
         let verified = self.verified.load(Ordering::Relaxed);
         let mut state = self.lock();
         let allowed = state.last_step.is_none_or(|at| verified > at);
         if allowed {
             state.last_step = Some(verified);
+            state.settled = None;
         }
         allowed
     }
@@ -363,14 +385,35 @@ pub(crate) fn after_step(stepped: Stepped, exhausted: anyhow::Error) -> anyhow::
     match stepped {
         Stepped::Raised(deposit) => Ok(deposit),
         Stepped::Replaced(replaced) => Err(anyhow::Error::new(replaced)),
-        Stepped::NoProgress => Err(exhausted.context(
-            "no node serves at the current funding, and no byte was verified since the last \
-             funding recovery step",
-        )),
+        Stepped::NoProgress(settled) => {
+            let why = "no node serves at the current funding, and no byte was verified since the \
+                       last funding recovery step";
+            Err(match settled {
+                Some(settled) => exhausted.context(format!("{why}; {settled}")),
+                None => exhausted.context(why),
+            })
+        }
         Stepped::Unavailable => Err(exhausted),
         Stepped::Failed(err) => Err(match crate::fault::classify(&err) {
             crate::Fault::Fatal(_) => err,
-            _ => exhausted.context(format!("the funding recovery step failed: {err:#}")),
+            _ => match err.downcast_ref::<WalletShortfall>() {
+                // The marker outlives the step's error, which the message
+                // flattens: a caller names another remedy for it. It is its
+                // own layer of the end, so the message leaves its text out.
+                Some(short) => {
+                    let marker = short.to_string();
+                    let cause: Vec<String> = err
+                        .chain()
+                        .map(ToString::to_string)
+                        .filter(|layer| *layer != marker)
+                        .collect();
+                    exhausted.context(*short).context(format!(
+                        "the funding recovery step failed: {}",
+                        cause.join(": ")
+                    ))
+                }
+                None => exhausted.context(format!("the funding recovery step failed: {err:#}")),
+            },
         }),
     }
 }

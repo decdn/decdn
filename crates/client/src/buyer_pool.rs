@@ -1466,9 +1466,9 @@ pub struct PoolNotOpen;
 /// When that read fails too, the pool reads as open, and the warning names
 /// both failures.
 ///
-/// The funding recovery step checks this when the pool already holds its
-/// working deposit and there is nothing to add: a full pool that is `Closing`
-/// or `Closed` still needs a replacement.
+/// The funding recovery step checks this when it adds nothing to the pool: a
+/// pool that needs no top-up but is `Closing` or `Closed` still needs a
+/// replacement.
 pub async fn pool_accepts_funds<P: Provider + Clone>(
     contract: &PaymentPool::PaymentPoolInstance<P>,
     owner: Address,
@@ -1828,7 +1828,9 @@ pub fn topped_up_from_receipt(
 /// `5` → refill triggers below 20% remaining, then restores to a full deposit.
 ///
 /// Shared by the CLI fetch auto-refill (#1103) and the node's node-to-node reuse
-/// path (#1146), so the refill policy has a single source of truth.
+/// path (#1146), so the refill policy has a single source of truth. The same
+/// fraction is the smallest top-up a client's funding recovery step sends
+/// (`recovery_amount`).
 #[doc(hidden)]
 pub const LOW_WATER_DIVISOR: u64 = 5;
 
@@ -1861,6 +1863,34 @@ pub fn refill_amount(
         return U256::ZERO;
     }
     target_deposit.saturating_sub(remaining)
+}
+
+/// Decide how much USDC a client's funding recovery step adds to a pool that has
+/// `remaining` of its deposit left and is overdrawn by `overdraft` (ADR 003 §
+/// Funding recovery).
+///
+/// Pure decision (no I/O), like [`refill_amount`]. The shortfall is what the
+/// pool lacks of `working_deposit`, plus the overdraft. A shortfall of at least
+/// `1/`[`LOW_WATER_DIVISOR`] of `working_deposit` is topped up whole. A smaller
+/// one returns `U256::ZERO`, and the step sends no transaction. So a pool that
+/// a step topped up is topped up again only once a fifth of the working deposit
+/// is spent. An overdrawn pool has nothing left, so its shortfall is always
+/// above the minimum. The minimum rounds down, so a `working_deposit` below
+/// [`LOW_WATER_DIVISOR`] base units has none.
+///
+/// A step that adds nothing leaves more than four fifths of `working_deposit`
+/// in the pool. That covers what a seller needs to serve, its refundable floor
+/// `M` and the price of one chunk, when `working_deposit` is at least 1.25
+/// times that need
+/// ([`DepositPolicy::working_deposit`](crate::session::DepositPolicy::working_deposit)).
+pub(crate) fn recovery_amount(remaining: U256, overdraft: U256, working_deposit: U256) -> U256 {
+    let shortfall = working_deposit
+        .saturating_sub(remaining)
+        .saturating_add(overdraft);
+    if shortfall < working_deposit / U256::from(LOW_WATER_DIVISOR) {
+        return U256::ZERO;
+    }
+    shortfall
 }
 
 #[cfg(test)]
