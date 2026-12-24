@@ -6,13 +6,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use alloy::primitives::U256;
 use bytes::Bytes;
 use decdn_cache::CacheMetrics;
-use decdn_incentive::PoolOpenFailureReason;
+use decdn_incentive::{Deployment, PoolOpenFailureReason};
 use decdn_protocol::Region;
 use http_body_util::Full;
 use hyper::service::service_fn;
@@ -403,10 +403,11 @@ pub struct DecdnMetrics {
     /// Currently open inbound serve lanes (distinct `(pool, signer, provider)` keys).
     pub lanes_open: Gauge,
     /// Raw USDC still recoverable from the pools currently paying this node:
-    /// `Σ (deposit − totalRedeemed)` over the distinct pools the redeemer
-    /// planned lanes against, refreshed once per redeemer sweep (each self-tick
-    /// and each idle wake) beside [`Self::unredeemed_usdc`]. A sweep that plans
-    /// no lane keeps the last value. Already-redeemed funds have left the pool,
+    /// `Σ (deposit − totalRedeemed)` over the distinct pools the redeemers
+    /// planned lanes against. Summed over every accepted `PaymentPool`
+    /// deployment, each as of its own last sweep (each self-tick and each idle
+    /// wake), beside [`Self::unredeemed_usdc`]. A sweep that plans no lane keeps
+    /// its deployment's last figure. Already-redeemed funds have left the pool,
     /// so this is the ceiling those pools can still pay — not their lifetime
     /// deposits. Operator-visible name: `decdn_pool_deposit_usdc`.
     pub pool_deposit_usdc: Gauge,
@@ -485,10 +486,11 @@ pub struct DecdnMetrics {
     pub buyer_topup_unresolved: Gauge,
     /// Total raw USDC this node holds in accepted vouchers that it has not yet
     /// redeemed on-chain — the sum of `owed − paid` across every inbound lane
-    /// the redeemer plans to collect. Refreshed once per redeemer sweep (each
-    /// self-tick of `redeem_interval_secs` and each idle wake), not on every
-    /// voucher, so it lags live accrual by up to one interval. Operator-visible
-    /// name: `decdn_unredeemed_usdc`.
+    /// the redeemers plan to collect. Summed over every accepted `PaymentPool`
+    /// deployment, each as of its own last sweep (each self-tick of
+    /// `redeem_interval_secs` and each idle wake), not on every voucher, so it
+    /// lags live accrual by up to one interval. Operator-visible name:
+    /// `decdn_unredeemed_usdc`.
     pub unredeemed_usdc: Gauge,
     /// `cdn/client/v1` connections closed by the application-layer idle reaper
     /// (ADR 005 §Connection lifetime): no stream for `APP_IDLE_TIMEOUT` after the
@@ -2434,6 +2436,16 @@ struct RpcMetrics {
     rpc_request_duration_seconds: Family<RpcMethodLabels, Histogram>,
 }
 
+/// One accepted `PaymentPool` deployment's share of the settlement gauges, as
+/// of its last sweep.
+#[derive(Debug, Default)]
+struct PoolMoney {
+    /// Its share of `decdn_unredeemed_usdc`.
+    unredeemed: U256,
+    /// Its share of `decdn_pool_deposit_usdc`.
+    deposit: U256,
+}
+
 /// Aggregated deCDN node metrics.
 #[derive(Debug)]
 pub struct Metrics {
@@ -2451,6 +2463,9 @@ pub struct Metrics {
     /// `Family` cannot enumerate its children, so this is what tells
     /// [`Self::participating_set_by_region`] which ones to remove.
     published_regions: Mutex<BTreeSet<Region>>,
+    /// The latest settlement figures of each accepted deployment. Every
+    /// deployment has its own sweep, and the gauges publish the sum.
+    pool_money: Mutex<BTreeMap<Deployment, PoolMoney>>,
     started_at: Instant,
 }
 
@@ -2551,6 +2566,7 @@ impl Metrics {
             outbound_completed,
             outbound_failed,
             published_regions: Mutex::new(BTreeSet::new()),
+            pool_money: Mutex::new(BTreeMap::new()),
             started_at: Instant::now(),
         }
     }
@@ -2571,24 +2587,49 @@ impl Metrics {
         self.decdn.lanes_open.set(sat(open));
     }
 
-    /// Publish the on-chain value still recoverable from the pools currently
-    /// paying this node — `Σ (deposit − totalRedeemed)` over the distinct pools
-    /// the redeemer planned lanes against.
+    /// Record the on-chain value still recoverable from the pools `pool`'s
+    /// redeemer planned lanes against — `Σ (deposit − totalRedeemed)` — and
+    /// publish the sum over every accepted deployment, each as of its own last
+    /// sweep.
     ///
-    /// Called once per redeemer self-tick beside
-    /// [`Self::set_unredeemed_usdc`], so the two money gauges share a cadence
-    /// and can be read against each other: `unredeemed` is what the node has
-    /// earned and not yet cashed, and this is the ceiling the pools can still
-    /// pay it.
-    pub(crate) fn set_pool_deposit_usdc(&self, remaining: U256) {
-        self.decdn.pool_deposit_usdc.set(sat_u256(remaining));
+    /// Called by a redeemer sweep that plans at least one lane, beside
+    /// [`Self::set_unredeemed_usdc`], so the two money gauges can be read
+    /// against each other: `unredeemed` is what the node has earned and not yet
+    /// cashed, and this is the ceiling the pools can still pay it.
+    pub(crate) fn set_pool_deposit_usdc(&self, pool: Deployment, remaining: U256) {
+        // Held until the gauge is set, so two sweeps cannot publish out of order.
+        let mut money = self.lock_pool_money();
+        money.entry(pool).or_default().deposit = remaining;
+        let sum = money
+            .values()
+            .fold(U256::ZERO, |acc, m| acc.saturating_add(m.deposit));
+        self.decdn.pool_deposit_usdc.set(sat_u256(sum));
     }
 
-    /// Publish the total raw USDC held in accepted-but-unredeemed vouchers.
-    /// Called once per redeemer self-tick from the settlement sweep, so the
-    /// gauge tracks what the node plans to redeem as of the last interval.
-    pub(crate) fn set_unredeemed_usdc(&self, total: U256) {
-        self.decdn.unredeemed_usdc.set(sat_u256(total));
+    /// Record the raw USDC `pool` owes in accepted-but-unredeemed vouchers, and
+    /// publish the sum over every accepted deployment, each as of its own last
+    /// sweep. Called once per redeemer sweep.
+    pub(crate) fn set_unredeemed_usdc(&self, pool: Deployment, total: U256) {
+        // Held until the gauge is set, so two sweeps cannot publish out of order.
+        let mut money = self.lock_pool_money();
+        money.entry(pool).or_default().unredeemed = total;
+        let sum = money
+            .values()
+            .fold(U256::ZERO, |acc, m| acc.saturating_add(m.unredeemed));
+        self.decdn.unredeemed_usdc.set(sat_u256(sum));
+    }
+
+    /// Lock the per-deployment settlement figures. A poisoned lock still holds
+    /// whole figures, since each one is replaced in a single assignment.
+    fn lock_pool_money(&self) -> MutexGuard<'_, BTreeMap<Deployment, PoolMoney>> {
+        match self.pool_money.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                tracing::warn!("pool-money Mutex poisoned; recovering inner state");
+                self.pool_money.clear_poison();
+                poisoned.into_inner()
+            }
+        }
     }
 
     /// Publish the USDC balance of this node's own buyer wallet.

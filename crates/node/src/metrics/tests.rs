@@ -2,6 +2,8 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use alloy::primitives::Address;
+
 use super::*;
 
 /// Match an exact `<name> <value>` metric line, anchored against
@@ -229,7 +231,7 @@ fn set_unredeemed_usdc_publishes_the_total() {
     // the node's lanes; the gauge must reflect exactly that raw value so
     // `decdn node top` and dashboards report the pending redemption.
     let metrics = Metrics::new();
-    metrics.set_unredeemed_usdc(U256::from(12_345u64));
+    metrics.set_unredeemed_usdc(deployment(0xAA), U256::from(12_345u64));
     let text = metrics.encode().unwrap();
     assert!(
         has_metric_line(&text, "decdn_unredeemed_usdc", 12_345),
@@ -237,12 +239,56 @@ fn set_unredeemed_usdc_publishes_the_total() {
     );
     // A later, smaller sweep result replaces (not accumulates) the value —
     // a gauge, so a redemption that draws the total down is visible.
-    metrics.set_unredeemed_usdc(U256::from(42u64));
+    metrics.set_unredeemed_usdc(deployment(0xAA), U256::from(42u64));
     let text = metrics.encode().unwrap();
     assert!(
         has_metric_line(&text, "decdn_unredeemed_usdc", 42),
         "gauge must overwrite on the next sweep:\n{text}"
     );
+}
+
+/// A deployment on the test chain whose `PaymentPool` address is `[byte; 20]`.
+fn deployment(byte: u8) -> Deployment {
+    Deployment {
+        chain_id: 31_337,
+        payment_pool: Address::from([byte; 20]),
+    }
+}
+
+/// Each settlement gauge is the sum of every pool's latest figure: setting one
+/// pool replaces that pool's share only, and the sum saturates.
+#[test]
+fn settlement_gauges_sum_over_pools() {
+    let metrics = Metrics::new();
+    let (a, b) = (deployment(0xAA), deployment(0xBB));
+    let assert_gauge = |name: &str, expected: u64| {
+        let text = metrics.encode().unwrap();
+        assert!(
+            has_metric_line(&text, name, expected),
+            "{name} must read {expected}:\n{text}"
+        );
+    };
+
+    metrics.set_unredeemed_usdc(a, U256::from(100u64));
+    metrics.set_unredeemed_usdc(b, U256::ZERO);
+    assert_gauge("decdn_unredeemed_usdc", 100);
+    metrics.set_unredeemed_usdc(b, U256::from(40u64));
+    assert_gauge("decdn_unredeemed_usdc", 140);
+    metrics.set_unredeemed_usdc(a, U256::from(10u64));
+    assert_gauge("decdn_unredeemed_usdc", 50);
+
+    metrics.set_pool_deposit_usdc(a, U256::from(100u64));
+    metrics.set_pool_deposit_usdc(b, U256::ZERO);
+    assert_gauge("decdn_pool_deposit_usdc", 100);
+    metrics.set_pool_deposit_usdc(b, U256::from(40u64));
+    assert_gauge("decdn_pool_deposit_usdc", 140);
+    // The two gauges keep separate figures.
+    assert_gauge("decdn_unredeemed_usdc", 50);
+
+    metrics.set_unredeemed_usdc(a, U256::MAX);
+    assert_gauge("decdn_unredeemed_usdc", i64::MAX.unsigned_abs());
+    metrics.set_pool_deposit_usdc(a, U256::MAX);
+    assert_gauge("decdn_pool_deposit_usdc", i64::MAX.unsigned_abs());
 }
 
 /// Every `(method, outcome)` child of `decdn_rpc_requests_total` and every
