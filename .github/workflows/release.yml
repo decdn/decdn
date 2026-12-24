@@ -186,7 +186,7 @@ jobs:
       # artifact, so the job that holds `contents: write` runs no git-cliff.
       # This job already has the full history `--latest` needs.
       - name: Install git-cliff
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: git-cliff@2.14.2
           fallback: none
@@ -268,7 +268,7 @@ jobs:
       # fails the step for a version the manifest lacks, rather than handing it
       # to cargo-binstall, which installs it unchecked.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-nextest@0.9.152
           fallback: none
@@ -510,7 +510,7 @@ jobs:
 
       - name: Install cross
         if: matrix.cross
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cross@0.2.5
           fallback: none
