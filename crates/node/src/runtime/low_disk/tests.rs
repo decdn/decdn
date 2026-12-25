@@ -81,7 +81,8 @@ async fn the_watch_probes_before_it_returns_and_goes_on() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// A probe that keeps failing logs its fault once, and so does its end.
+/// A probe that keeps failing logs its fault once, and so does its end. It clears
+/// a low disk without the claim that space returned.
 #[tokio::test]
 async fn a_failing_probe_is_logged_once() -> anyhow::Result<()> {
     let (cache, _dir) = cache().await?;
@@ -91,6 +92,7 @@ async fn a_failing_probe_is_logged_once() -> anyhow::Result<()> {
         .with_writer(std::sync::Mutex::new(logs.reopen()?))
         .finish();
     let mut answers = VecDeque::from([
+        Ok(0),
         Err(anyhow::anyhow!("gone")),
         Err(anyhow::anyhow!("gone")),
         Ok(u64::MAX),
@@ -100,7 +102,7 @@ async fn a_failing_probe_is_logged_once() -> anyhow::Result<()> {
         answers.pop_front().unwrap_or(Ok(u64::MAX))
     });
     tracing::subscriber::with_default(subscriber, || {
-        for _ in 0..4 {
+        for _ in 0..5 {
             watch.check();
         }
     });
@@ -111,6 +113,7 @@ async fn a_failing_probe_is_logged_once() -> anyhow::Result<()> {
     ] {
         anyhow::ensure!(logs.matches(line).count() == 1, "`{line}` in\n{logs}");
     }
+    anyhow::ensure!(!logs.contains("no longer low"), "{logs}");
     Ok(())
 }
 

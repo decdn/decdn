@@ -3357,7 +3357,7 @@ async fn a_dead_cache_store_stops_the_gateway_with_an_error() {
 
         let ended = tokio::time::timeout(
             Duration::from_secs(serving),
-            serve_until_stopped(&gateway, &listener, Some(eviction), Some(&engine)),
+            serve_until_stopped(&gateway, &listener, None, Some(eviction), Some(&engine)),
         )
         .await;
         assert_eq!(ended.is_ok(), dies, "the gateway stops for a dead store");
@@ -3366,6 +3366,72 @@ async fn a_dead_cache_store_stops_the_gateway_with_an_error() {
             assert!(e.to_string().contains("cache store is dead"), "{e:#}");
         }
     }
+}
+
+/// An eviction loop that ends as `ends` once it is polled.
+fn eviction_that(
+    ends: impl Future<Output = decdn_cache::CacheResult<()>> + Send + 'static,
+) -> Eviction {
+    let (stop, stopped) = oneshot::channel();
+    let sweeping = tokio::spawn(async move {
+        let _held: oneshot::Receiver<()> = stopped;
+        ends.await
+    });
+    Eviction { stop, sweeping }
+}
+
+/// A panic of the eviction loop stops the gateway with an error too, and with
+/// it the refresh of the lists: nothing would keep the cache under its limit.
+#[tokio::test]
+async fn a_panic_of_the_eviction_loop_stops_the_gateway_with_an_error() {
+    let (gateway, _logs, _) = public_gateway().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let eviction = eviction_that(async { panic!("a sweep panics") });
+    let lists = tokio::spawn(std::future::pending());
+    let refresh = lists.abort_handle();
+    let ended = tokio::time::timeout(
+        Duration::from_secs(30),
+        serve_until_stopped(&gateway, &listener, Some(lists), Some(eviction), None),
+    )
+    .await
+    .expect("the gateway serves on without eviction");
+    let e = ended.unwrap_err();
+    assert!(e.to_string().contains("eviction loop"), "{e:#}");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !refresh.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the refresh of the lists goes on");
+}
+
+/// A gateway with no cache has no eviction loop, so only Ctrl-C stops it.
+#[tokio::test(start_paused = true)]
+async fn a_gateway_with_no_cache_serves_on() {
+    let wait = tokio::time::timeout(Duration::from_hours(1), until_stopped(None)).await;
+    assert!(wait.is_err());
+}
+
+/// A step of the shutdown takes as long as it needs while the eviction loop
+/// runs, and `limit` once the loop ended by itself.
+#[tokio::test(start_paused = true)]
+async fn an_ended_eviction_loop_bounds_each_step_of_the_shutdown() {
+    let limit = Duration::from_secs(1);
+    let mut runs = eviction_that(std::future::pending());
+    let slow = tokio::time::sleep(limit * 10);
+    assert!(bound(Some(&mut runs), limit, slow).await.is_some());
+
+    let dead =
+        || eviction_that(async { Err(decdn_cache::CacheError::Store(anyhow::anyhow!("gone"))) });
+    let hangs = std::future::pending::<()>();
+    let step = tokio::time::timeout(limit * 2, bound(Some(&mut dead()), limit, hangs)).await;
+    assert_eq!(step, Ok(None));
+
+    let hangs = Some(std::future::pending());
+    let closed = tokio::time::timeout(limit * 2, close_cache(Some(dead()), hangs, limit)).await;
+    let e = closed.expect("the close hangs").unwrap_err();
+    assert!(format!("{e:#}").contains("cache store is dead"), "{e:#}");
 }
 
 /// The metrics listener answers `GET /metrics` with the exposition and

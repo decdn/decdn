@@ -1704,7 +1704,7 @@ fn resolve_cache_into(
         .unwrap_or(DEFAULT_CACHE_SIZE_MB);
 
     // Free-disk headroom the eviction driver defends on the cache volume (#1930).
-    // No range check: `0` is the valid opt-out (only `cache_size_mb` binds), and
+    // No range check: the driver keeps at least 2 GiB free whatever this says, and
     // a headroom larger than the volume simply keeps the effective ceiling pinned
     // to the footprint — degenerate but safe, and `decdn node doctor` flags a
     // headroom that leaves the cache no room to grow.

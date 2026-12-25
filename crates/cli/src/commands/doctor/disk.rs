@@ -12,7 +12,7 @@
 
 use std::path::Path;
 
-use decdn_cache::LOW_DISK_FLOOR_BYTES;
+use decdn_cache::{LOW_DISK_FLOOR_BYTES, headroom_bytes};
 use decdn_common::config::ResolvedConfig;
 use decdn_common::disk::statvfs_target;
 
@@ -126,18 +126,11 @@ pub(crate) fn evaluate_disk(
     )
 }
 
-/// The free disk the eviction driver keeps under `disk_headroom_mb`.
-fn effective_headroom(disk_headroom_mb: u64) -> u64 {
-    disk_headroom_mb
-        .saturating_mul(BYTES_PER_MB)
-        .max(LOW_DISK_FLOOR_BYTES)
-}
-
 /// Push all disk-group findings.
 pub(crate) fn check_disk(report: &mut Report, cfg: &ResolvedConfig, live_footprint: Option<u64>) {
     let cache_dir = &cfg.cache.cache_dir;
     let budget = cfg.cache.cache_size_mb.saturating_mul(BYTES_PER_MB);
-    let headroom = effective_headroom(cfg.cache.disk_headroom_mb);
+    let headroom = headroom_bytes(cfg.cache.disk_headroom_mb);
 
     // headroom vs free disk (needs statvfs on an existing dir; fall back to the
     // nearest existing ancestor when cache_dir does not exist yet).
@@ -150,7 +143,8 @@ pub(crate) fn check_disk(report: &mut Report, cfg: &ResolvedConfig, live_footpri
                 space.avail,
                 live_footprint.unwrap_or(0),
             ));
-            // A single max-size blob larger than free disk can fill the volume.
+            // A fill of a max-size blob larger than free disk stops at the low-disk
+            // floor, so the node never holds that blob whole.
             let max_blob = cfg.cache.max_blob_size_mb.saturating_mul(BYTES_PER_MB);
             if max_blob > space.avail {
                 report.push(Finding {

@@ -80,11 +80,11 @@ pub use engine::{
     OriginHeldReport, OriginPresence, OriginSwap, PresentRanges, ServeAudit,
 };
 pub use error::{CacheError, CacheResult, ErrorChain, OriginPullError};
-pub use eviction_driver::{EvictionParams, LOW_DISK_FLOOR_BYTES};
+pub use eviction_driver::{EvictionParams, LOW_DISK_FLOOR_BYTES, headroom_bytes};
 pub use fill_session::{
     Demand, DemandSlot, DownstreamWatch, FillClaim, FillError, FillRegistry, FillSession, Frontier,
-    HashOutboard, ObserverLease, SessionOutboardReader, ended_at_held_bytes_cap, is_unlanded,
-    unlanded,
+    HashOutboard, ObserverLease, SessionOutboardReader, ended_at_held_bytes_cap, ended_on_low_disk,
+    is_unlanded, is_unlanded_by_siblings, unlanded,
 };
 pub use flights::Flights;
 /// The blob-store hash: `decdn_cache::Hash` is `iroh_blobs::Hash`, the BLAKE3

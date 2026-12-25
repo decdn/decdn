@@ -1579,7 +1579,10 @@ pub(crate) async fn run_local_pull_leg(
     // An internal fault (an encode panic or a broken invariant) is a code bug, not
     // the origin's: say so, so the operator does not audit a healthy origin. A
     // clean leg that moved neither frontier gets its own counter and log for the
-    // same reason.
+    // same reason, and a leg that a low disk ended gets its own log.
+    let low_disk = result
+        .as_ref()
+        .is_err_and(|err| err.chain().any(decdn_cache::ended_on_low_disk));
     if !cancelled && let Err(err) = &result {
         if let Some(stuck) = err.downcast_ref::<LegNoProgress>() {
             // Not the origin's fault: the store or the bookkeeping ledger did not
@@ -1591,6 +1594,12 @@ pub(crate) async fn run_local_pull_leg(
                 %hash,
                 error = %format_args!("{err:#}"),
                 "own-origin pull leg failed on an internal fault (code bug), not the origin"
+            );
+        } else if low_disk {
+            metrics.node_pull_local_fault();
+            tracing::info!(
+                %hash,
+                "own-origin pull leg ended: free disk on the cache volume is low"
             );
         } else {
             metrics.node_pull_local_fault();
@@ -1605,7 +1614,14 @@ pub(crate) async fn run_local_pull_leg(
     // Record the terminal outcome so the serve leg can decide a gap it is waiting on
     // (`mark_ended` sets the outcome then wakes waiters). `anyhow::Error` is not
     // `Clone`, so flatten it into a `FillError` message.
-    session.mark_ended(result.map_err(|e| FillError::new(format!("{e:#}"))));
+    session.mark_ended(result.map_err(|e| {
+        let msg = format!("{e:#}");
+        if low_disk {
+            FillError::low_disk(msg)
+        } else {
+            FillError::new(msg)
+        }
+    }));
 }
 
 #[allow(

@@ -6,29 +6,42 @@
 //! loopback admin RPC surface (`appendix-binaries.md` § Admin surface) and fails
 //! cleanly on a publisher's laptop where no daemon is running.
 //!
-//! Its one direct write is the top-level error boundary in `main`; everything
+//! Its one direct write is the top-level error boundary under `main`; everything
 //! else prints from [`decdn_cli::commands`].
 
 use clap::{CommandFactory, FromArgMatches};
 
 use decdn_cli::commands;
 use decdn_common::cli::{self, Cli, Command, ConfigCommand};
+use decdn_common::exit;
 
 /// Print failures through [`decdn_common::redact::sanitize_err_chain`] rather
 /// than letting `anyhow`'s `Termination` impl `Debug`-print the raw chain: a
 /// chain-RPC failure's source error carries the `rpc_url` (API keys live in its
 /// path/query), and this is the single boundary every CLI command propagates
 /// to. See issue #954.
-#[tokio::main]
 #[expect(
     clippy::print_stderr,
     reason = "process exit boundary; the final user-facing error line, not a log event"
 )]
-async fn main() -> std::process::ExitCode {
+fn main() -> std::process::ExitCode {
+    // A gateway whose disk does not answer still exits.
+    exit::run(exit::BLOCKING_GRACE, report()).unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        std::process::ExitCode::FAILURE
+    })
+}
+
+/// Run the command and print its failure.
+#[expect(
+    clippy::print_stderr,
+    reason = "process exit boundary; the final user-facing error line, not a log event"
+)]
+async fn report() -> std::process::ExitCode {
     // Before any reqwest client: chain RPC, `doctor` and `setup` probes.
     decdn_common::tls::install_crypto_provider();
     // `run()` dispatches every CLI command, so its future aggregates the
-    // largest command's locals; box it to keep `main`'s future off the stack
+    // largest command's locals; box it to keep this future off the stack
     // (clippy::large_futures).
     match Box::pin(run()).await {
         Ok(()) => std::process::ExitCode::SUCCESS,

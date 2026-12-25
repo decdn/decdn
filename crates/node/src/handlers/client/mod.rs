@@ -2516,8 +2516,8 @@ enum VoucherStop {
     /// The node dropped the stream's lane, so it took no proof. Nothing was
     /// written.
     LaneDropped,
-    /// No proof came, and the stream must end to make room for another: it has
-    /// stalled on a pressured node. Nothing was written.
+    /// No proof came, and the stalled stream must end: to make room for another on
+    /// a pressured node, or because free disk is low. Nothing was written.
     Stalled,
 }
 

@@ -176,7 +176,7 @@ impl ClientHandler {
     /// stream's own proofs claimed covers it, and reads the payer's proofs while
     /// the credit falls short. Returns how the stream ended: `Completed`, a
     /// mid-stream stop (a rejected voucher, a drained pool or signer cap, a
-    /// takedown, a spent proof budget, a stall on a pressured node), or `Refused`
+    /// takedown, a spent proof budget, a stall that the node ended), or `Refused`
     /// when the stream answered before admission and its admission refused at the
     /// payer's first proof.
     ///

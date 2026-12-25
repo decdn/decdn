@@ -447,6 +447,14 @@ impl ClientHandler {
         })
     }
 
+    /// Whether a frame read that failed with `e` waited on a fill that a low disk
+    /// stopped: this serve's own fill ([`decdn_cache::ended_on_low_disk`]), or,
+    /// while the disk is low, sibling fills that covered the bytes.
+    fn stopped_on_low_disk(&self, e: &anyhow::Error) -> bool {
+        e.chain().any(decdn_cache::ended_on_low_disk)
+            || (self.cache.is_low_disk() && e.chain().any(decdn_cache::is_unlanded_by_siblings))
+    }
+
     /// End the stream for a frame read of `hash` that failed with `e` before
     /// the leg sent any `ChunkData`. A fill fault there (a missing or broken
     /// origin object, an upstream that failed) is a refusal: the node writes
@@ -455,6 +463,10 @@ impl ClientHandler {
     /// caused ([`super::wire::is_peer_attributable`]: a client that left, a
     /// payment fault) or a fault after the first frame passes through
     /// unchanged.
+    ///
+    /// A fill that a low disk stopped ([`Self::stopped_on_low_disk`]) is no
+    /// fault: the node refuses the rest as it refuses a miss
+    /// ([`ServeRejectReason::LoadShedMiss`]), also after the first frame.
     ///
     /// The stream's credit returns to its lane only when the fill drew on this
     /// node's own origin ([`MissStream::return_credit`]). A fill from a peer can
@@ -470,22 +482,41 @@ impl ClientHandler {
         stream: &mut MissStream,
         guards: &mut SendGuards,
     ) -> anyhow::Result<ServeEnd> {
-        if delivered > 0 || super::wire::is_peer_attributable(&e) {
+        let low_disk = self.stopped_on_low_disk(&e);
+        if (delivered > 0 && !low_disk) || super::wire::is_peer_attributable(&e) {
             return Err(e);
         }
-        tracing::warn!(
-            %hash,
-            error = %format_args!("{e:#}"),
-            "fill faulted before the first chunk; refusing the stream"
-        );
-        if stream.fills_from_own_origin {
-            stream.return_credit(guards).await;
+        let reason = if low_disk {
+            tracing::info!(%hash, delivered, "free disk is low, so the fill ended; refusing the rest");
+            ServeRejectReason::LoadShedMiss
+        } else {
+            tracing::warn!(
+                %hash,
+                error = %format_args!("{e:#}"),
+                "fill faulted before the first chunk; refusing the stream"
+            );
+            ServeRejectReason::InternalError
+        };
+        if delivered == 0 {
+            if low_disk {
+                self.metrics.load_shed_refused_low_disk();
+            }
+            if stream.fills_from_own_origin {
+                stream.return_credit(guards).await;
+            }
         }
         let _wait = guards.wait_on_client();
-        self.write_midstream_refusal(send, ServeRejectReason::InternalError)
+        self.write_midstream_refusal(send, reason)
             .await
             .map_err(|write| write.context(format!("{e:#}")))?;
-        Ok(ServeEnd::Refused(ServeRejectReason::InternalError))
+        Ok(if delivered == 0 {
+            ServeEnd::Refused(reason)
+        } else {
+            ServeEnd::Stopped {
+                stop: ServeStop::LowDiskFill,
+                bytes: delivered,
+            }
+        })
     }
 
     /// [`Self::acquire_credit`], with the miss leg's client-abandon metering: a

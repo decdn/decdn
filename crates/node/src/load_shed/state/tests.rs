@@ -72,7 +72,7 @@ fn credited(state: &Arc<ShedState>, n: u8) -> ShedSlot {
 
 /// Whether the stream that waits in `wait` was told to end.
 fn told_to_end(wait: &SlotWait<'_>) -> bool {
-    wait.slot.signal.ended.is_cancelled()
+    wait.slot.signal.initialized()
 }
 
 #[tokio::test(start_paused = true)]
@@ -170,6 +170,31 @@ async fn an_ended_wait_leaves_no_stalled_stream() {
     let wait = slot.wait_on_client();
     assert!(!state.has_stalled(), "a stream told to end is not counted");
     wait.ended().await;
+}
+
+/// A stream ends for the cause that told it first.
+#[tokio::test(start_paused = true)]
+async fn the_first_cause_of_an_end_stays() {
+    for for_disk in [true, false] {
+        let state = ShedState::new();
+        let mut slot = credited(&state, 1);
+        let wait = slot.wait_on_client();
+        tokio::time::advance(STALL_GRACE).await;
+        let end = |for_disk| {
+            if for_disk {
+                state.end_longest_stalled_for_disk()
+            } else {
+                state.end_longest_stalled()
+            }
+        };
+        assert!(end(for_disk) && !end(!for_disk));
+        drop(wait);
+        assert_eq!(slot.ended_for_disk(), for_disk);
+        let wait = slot.wait_on_client();
+        assert!(!end(!for_disk), "a new wait does not enter it again");
+        drop(wait);
+        assert_eq!(slot.ended_for_disk(), for_disk);
+    }
 }
 
 /// A new stream has no free time: a byte of credit buys a byte's worth, however

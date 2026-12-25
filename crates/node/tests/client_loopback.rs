@@ -17436,9 +17436,118 @@ async fn a_low_disk_refuses_misses_and_serves_hits() -> anyhow::Result<()> {
     fx.shutdown().await
 }
 
-/// A stream that pays for a fill breaks off when the free disk gets low, as on
-/// any store fault, and holds nothing after it. The bytes that landed stay, and
-/// a later stream completes the blob.
+/// While the free disk is low, a node that holds a part of a blob still serves
+/// that part. Its refusal of the rest names the blocks it holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_low_disk_serves_a_held_part_and_names_it_in_a_refusal() -> anyhow::Result<()> {
+    let cache_dir = tempfile::tempdir()?;
+    let cache = CacheEngine::open(cache_dir.path(), vec![], 128).await?;
+    let block = decdn_protocol::DISCOVERY_BLOCK_BYTES;
+    let group = decdn_cache::CHUNK_GROUP_BYTES;
+    let total = block + 3 * group;
+    let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
+    let blob = (&root, plaintext.as_slice(), &outboard);
+    admit_span(&cache, blob, 0, block).await?;
+    admit_span(&cache, blob, total - group, group).await?;
+    support::register_payload(&plaintext);
+    let fx = HoldFixture::new(cache, None, 1_000).await?;
+    fx.cache.set_low_disk(true);
+
+    let (resp, ext) = open_expecting_refusal_with(
+        fx.warm.connection(),
+        &whole_blob_request(root),
+        Some(&fx.ext),
+    )
+    .await?;
+    anyhow::ensure!(!resp.body.ok && ext.error() == Some(&StreamError::NotFound));
+    anyhow::ensure!(
+        ext.coverage.covers(0) && !ext.coverage.covers(1),
+        "the refusal names the held block, got {:?}",
+        ext.coverage
+    );
+    let refused = || counter(&fx.metrics, "decdn_load_shed_refused_low_disk_total");
+    eventually(Duration::from_secs(5), || refused().is_ok_and(|n| n == 1)).await;
+    anyhow::ensure!(refused()? == 1);
+
+    let held = StreamRequest {
+        byte_len: 4 * group,
+        ..whole_blob_request(root)
+    };
+    let (_send, _recv, resp, _) =
+        open_and_read_answer(fx.warm.connection(), &held, Some(&fx.ext)).await?;
+    anyhow::ensure!(resp.body.ok, "a span the node holds is a hit");
+    anyhow::ensure!(counter(&fx.metrics, "decdn_serve_cache_partial_hit_total")? == 1);
+    anyhow::ensure!(refused()? == 1, "the hit is not refused");
+    fx.shutdown().await
+}
+
+/// Read `recv` past its data, and assert that it ends with `NotFound`.
+async fn ensure_data_then_not_found(recv: &mut RecvStream) -> anyhow::Result<()> {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), read_client_msg(recv)).await?? {
+            ClientMessage::ChunkData(_) => {}
+            ClientMessage::StreamError(StreamError::NotFound) => return Ok(()),
+            other => anyhow::bail!("the stream must end with `NotFound`, got {other:?}"),
+        }
+    }
+}
+
+/// A fill that the low disk stops before the stream's first chunk refuses the
+/// stream as a miss, and the payment stays the client's: the same reveal pays for
+/// a stream on another blob.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fill_that_a_low_disk_stops_at_its_start_is_a_refused_miss() -> anyhow::Result<()> {
+    let payload = vec![0x56u8; 64 * 1024];
+    let held = vec![0x57u8; 64 * 1024];
+    let origin_dir = tempfile::tempdir()?;
+    let hash = support::seed_origin_object(origin_dir.path(), &payload)?;
+    let held_hash = support::seed_origin_object(origin_dir.path(), &held)?;
+    let origin = Arc::new(GatedOrigin {
+        inner: decdn_cache::FilesystemOrigin::new(origin_dir.path()).await?,
+        gate: tokio::sync::Semaphore::new(0),
+    });
+    let cache_dir = tempfile::tempdir()?;
+    let root = decdn_cache::test_util::root(Arc::clone(&origin) as _);
+    let cache = CacheEngine::open(cache_dir.path(), vec![root], 16).await?;
+    cache.insert_blob(held.clone()).await?;
+    let fx = HoldFixture::new(cache, None, 1_000).await?;
+
+    let (mut send, mut recv) = fx.open_uncredited(hash).await?;
+    release(&mut send, 1).await?;
+    fx.await_one_slot("the paid stream waits for its fill")
+        .await?;
+    fx.cache.set_low_disk(true);
+    origin.gate.add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+    ensure_ends_not_found(&mut recv).await?;
+    for name in [
+        "decdn_load_shed_refused_low_disk_total",
+        "decdn_serve_stream_rejected_load_shed_miss_total",
+    ] {
+        anyhow::ensure!(
+            eventually(Duration::from_secs(5), || {
+                counter(&fx.metrics, name).is_ok_and(|n| n == 1)
+            })
+            .await,
+            "{name} counts the refusal"
+        );
+    }
+    anyhow::ensure!(
+        counter(
+            &fx.metrics,
+            "decdn_serve_stream_rejected_internal_error_total"
+        )? == 0
+    );
+
+    let (mut send, mut recv) = fx.open_uncredited(held_hash).await?;
+    release(&mut send, 1).await?;
+    let got = read_to_stream_end(&mut recv).await?;
+    anyhow::ensure!(got == support::bao_wire_len_whole(held.len() as u64));
+    fx.shutdown().await
+}
+
+/// A stream that pays for a fill gets the bytes that landed before the free disk
+/// got low, and a refusal for the rest: it is no fault of the node. The stream
+/// holds nothing after it, and a later one completes the blob.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fill_ends_on_a_low_disk_and_a_later_stream_completes_it() -> anyhow::Result<()> {
     let payload = vec![0x53u8; 12 * 1024 * 1024];
@@ -17456,20 +17565,16 @@ async fn a_fill_ends_on_a_low_disk_and_a_later_stream_completes_it() -> anyhow::
             break;
         }
     }
-    let end = loop {
-        match tokio::time::timeout(Duration::from_secs(10), read_client_msg(&mut recv)).await? {
-            Ok(ClientMessage::ChunkData(_)) => {}
-            end => break end,
-        }
-    };
-    anyhow::ensure!(end.is_err(), "the fill cannot finish, got {end:?}");
+    ensure_data_then_not_found(&mut recv).await?;
     anyhow::ensure!(
         eventually(Duration::from_secs(5), || {
-            counter(&fx.metrics, "decdn_serve_stream_node_fault_total").is_ok_and(|n| n == 1)
+            counter(&fx.metrics, "decdn_serve_stream_midstream_low_disk_total")
+                .is_ok_and(|n| n == 1)
         })
         .await,
-        "the end counts as a fault of the node"
+        "the end counts on its own reason"
     );
+    anyhow::ensure!(counter(&fx.metrics, "decdn_serve_stream_node_fault_total")? == 0);
     fx.await_nothing_held(hash, "after the low disk").await?;
     anyhow::ensure!(!fx.cache.serve_audit(hash).await?.is_serveable());
 

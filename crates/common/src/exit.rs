@@ -3,9 +3,10 @@
 use std::future::Future;
 use std::time::Duration;
 
-/// How long the process waits, after the node stopped, for blocking calls that
-/// still run. The node flushes its stores before it stops, so what is left is a
-/// call that hangs, such as a write to a disk that does not answer.
+/// How long the process waits, after its work ended, for blocking calls that
+/// still run. The node and the gateway flush their stores before they stop, so
+/// what is left is a call that hangs, such as a write to a disk that does not
+/// answer.
 pub const BLOCKING_GRACE: Duration = Duration::from_secs(15);
 
 /// Run `main` on a new multi-thread runtime, and return its output once the

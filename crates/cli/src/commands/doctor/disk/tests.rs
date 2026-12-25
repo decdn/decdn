@@ -64,9 +64,9 @@ fn little_room_at_the_floor_does_not_advise_a_lower_headroom() {
 
 #[test]
 fn a_headroom_below_the_floor_counts_as_the_floor() {
-    assert_eq!(effective_headroom(0), 2 * GIB);
-    assert_eq!(effective_headroom(1024), 2 * GIB);
-    assert_eq!(effective_headroom(8192), 8 * GIB);
+    assert_eq!(headroom_bytes(0), 2 * GIB);
+    assert_eq!(headroom_bytes(1024), 2 * GIB);
+    assert_eq!(headroom_bytes(8192), 8 * GIB);
 }
 
 #[test]

@@ -58,7 +58,7 @@
 //!
 //! Each tick starts with a listing of the store. When the listing fails, the
 //! driver asks the store for an answer to an empty request
-//! ([`CacheEngine::check_store`]). A store that answers has an entry it cannot
+//! (`CacheEngine::check_store`). A store that answers has an entry it cannot
 //! read: the driver counts the failure, skips the tick and goes on, because a
 //! restart would meet the same entry. A store that does not answer has lost its
 //! metadata task, and only a new process opens it again: [`run`] returns the
@@ -81,6 +81,19 @@ pub const LOW_DISK_FLOOR_BYTES: u64 = 2 * 1024 * BYTES_PER_MB;
 
 /// One mebibyte, the unit `cache.cache_size_mb` is expressed in.
 const BYTES_PER_MB: u64 = 1_048_576;
+
+/// The free disk in bytes that the driver keeps under a
+/// [`EvictionParams::disk_headroom_mb`] of `disk_headroom_mb`: never less than
+/// [`LOW_DISK_FLOOR_BYTES`].
+#[must_use]
+pub const fn headroom_bytes(disk_headroom_mb: u64) -> u64 {
+    let bytes = disk_headroom_mb.saturating_mul(BYTES_PER_MB);
+    if bytes > LOW_DISK_FLOOR_BYTES {
+        bytes
+    } else {
+        LOW_DISK_FLOOR_BYTES
+    }
+}
 
 /// Saturating `u64 -> i64` for gauge writes (`iroh_metrics::Gauge` is `i64`).
 fn as_gauge(v: u64) -> i64 {
@@ -467,7 +480,7 @@ fn probe_free_bytes(
 ///
 /// # Errors
 ///
-/// The store does not answer any more ([`CacheEngine::check_store`]). No later
+/// The store does not answer any more (`CacheEngine::check_store`). No later
 /// tick can succeed, so the caller must stop the process. A driver that is told
 /// to stop returns `Ok`, because its caller closes the store behind it.
 pub async fn run(
@@ -481,10 +494,7 @@ pub async fn run(
 ) -> CacheResult<()> {
     let ceiling = Ceiling {
         config_limit_bytes: params.cache_size_mb.saturating_mul(BYTES_PER_MB),
-        headroom_bytes: params
-            .disk_headroom_mb
-            .saturating_mul(BYTES_PER_MB)
-            .max(LOW_DISK_FLOOR_BYTES),
+        headroom_bytes: headroom_bytes(params.disk_headroom_mb),
         high_water_pct: params.high_water_pct,
         target_pct: params.target_pct,
     };

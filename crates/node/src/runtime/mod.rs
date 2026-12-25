@@ -2866,7 +2866,12 @@ async fn shutdown<P: Provider + Clone + 'static>(
     };
     if let Err(err) = flush_result {
         node_metrics.lane_flush_failure();
-        tracing::warn!(error = %err, "final lane store flush on shutdown failed");
+        if err.is_storage_fault() {
+            // The newest vouchers are in memory alone, so the exit is no success.
+            store_failure.report("lane store", &err);
+        } else {
+            tracing::warn!(error = %err, "final lane store flush on shutdown failed");
+        }
     }
     lane_flush_task.abort();
 
@@ -2900,19 +2905,11 @@ async fn shutdown<P: Provider + Clone + 'static>(
     }
 
     // Flush the cache store before the drain deadline so in-flight writes
-    // hit disk. Intentionally *not* gated by `SHUTDOWN_DEADLINE` while the
-    // stores work: a slow flush is preferable to a lost write. Once a store is
-    // dead the deadline applies. On failure we still
+    // hit disk. On failure we still
     // finish the task drain cleanly (so metrics/dispatch don't leak) and
     // then bubble the error out of `run()` — supervisors need a non-zero
     // exit to know the store may be inconsistent.
-    let cache_shutdown_err = store_failure
-        .bound("cache store shutdown", deadline, cache.shutdown())
-        .await
-        .and_then(Result::err);
-    if let Some(err) = cache_shutdown_err.as_ref() {
-        tracing::error!(error = %err.display_chain(), "cache shutdown failed; store state may be inconsistent");
-    }
+    let cache_shutdown_err = close_cache(&store_failure, deadline, cache.shutdown()).await;
 
     // Last-resort abort handle for the RPC watchdog, which lives *outside* the
     // `JoinSet`. On the normal path the watchdog oneshot drains it cleanly;
@@ -3901,6 +3898,22 @@ async fn report_dead_cache(
     }
 }
 
+/// Wait for `close`, the shutdown of the cache store, and return its error.
+/// Intentionally *not* gated by `deadline` while the stores work: a slow flush is
+/// preferable to a lost write. Once a store is dead the deadline applies.
+async fn close_cache(
+    store_failure: &StoreFailure,
+    deadline: Duration,
+    close: impl Future<Output = decdn_cache::CacheResult<()>>,
+) -> Option<decdn_cache::CacheError> {
+    let err = store_failure
+        .bound("cache store shutdown", deadline, close)
+        .await?
+        .err()?;
+    tracing::error!(error = %err.display_chain(), "cache shutdown failed; store state may be inconsistent");
+    Some(err)
+}
+
 /// Flush the lane stores every `interval`. A failed flush keeps its lanes for
 /// the next one and never blocks delivery. A flush that fails in the storage
 /// ends the timer and reports the lane store dead: its database refuses every
@@ -3929,7 +3942,7 @@ async fn flush_lanes(
             }
             Err(join_err) => {
                 metrics.lane_flush_failure();
-                tracing::warn!(%join_err, "lane store flush task join failed");
+                tracing::error!(%join_err, "lane store flush panicked; retrying next tick");
             }
         }
     }

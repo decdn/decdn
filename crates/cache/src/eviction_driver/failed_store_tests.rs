@@ -118,7 +118,9 @@ async fn many_blobs(dir: &std::path::Path) -> anyhow::Result<Vec<Hash>> {
 
 /// Damage each leaf page of the entry table that holds `hash`, in the closed
 /// store under `dir`: its entry count points past the page. The page of the
-/// empty blob stays, which an open writes to.
+/// empty blob stays, which an open writes to. This reads redb's file format: a
+/// leaf page starts with its type byte, a spare byte and its entry count. After a
+/// format change it finds no page and fails.
 fn damage_entry(dir: &std::path::Path, hash: Hash) -> anyhow::Result<()> {
     const PAGE: usize = 4096;
     /// The type byte of a leaf page.

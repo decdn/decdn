@@ -3170,6 +3170,11 @@ fn record_registered_terms(
     }
 }
 
+/// How long the shutdown sweep waits for its lane store flush before it redeems
+/// without it. A disk that does not answer would otherwise take the whole
+/// shutdown deadline, and no lane would redeem.
+const SHUTDOWN_FLUSH_LIMIT: Duration = Duration::from_secs(3);
+
 /// Flush the lane store durable off the async worker (the fsync must not block a
 /// runtime worker). One flush lands the lane frontier AND the buffered
 /// capability rows, so it is the durability floor for both. Returns `true` on
@@ -3179,34 +3184,41 @@ fn record_registered_terms(
 /// so the log reports the outcome the caller actually takes: the periodic sweep
 /// and hint paths defer their submit, while the shutdown sweep redeems anyway —
 /// with the residual that a `CapabilityReg` can go on-chain against material
-/// that never reached disk.
+/// that never reached disk. The shutdown sweep also waits for at most
+/// [`SHUTDOWN_FLUSH_LIMIT`], and the flush goes on behind it.
 async fn flush_store_durable(
     store: &Arc<dyn PoolStateStore>,
     metrics: &Arc<Metrics>,
     strict: bool,
 ) -> bool {
     let store = Arc::clone(store);
-    match tokio::task::spawn_blocking(move || store.flush()).await {
-        Ok(Ok(())) => true,
-        Ok(Err(err)) => {
-            metrics.lane_flush_failure();
-            if strict {
-                warn!(error = %err, "pre-redeem lane store flush failed; deferring redeem");
-            } else {
-                warn!(
-                    error = %err,
-                    "pre-redeem lane store flush failed; the shutdown sweep proceeds \
-                     with un-flushed lane and capability state"
-                );
-            }
-            false
+    let flush = async move {
+        match tokio::task::spawn_blocking(move || store.flush()).await {
+            Ok(flushed) => flushed.map_err(|err| err.to_string()),
+            Err(join_err) => Err(join_err.to_string()),
         }
-        Err(join_err) => {
-            metrics.lane_flush_failure();
-            warn!(%join_err, "pre-redeem lane store flush task join failed");
-            false
-        }
+    };
+    let flushed = if strict {
+        flush.await
+    } else {
+        tokio::time::timeout(SHUTDOWN_FLUSH_LIMIT, flush)
+            .await
+            .unwrap_or_else(|_| Err(format!("no end after {SHUTDOWN_FLUSH_LIMIT:?}")))
+    };
+    let Err(error) = flushed else {
+        return true;
+    };
+    metrics.lane_flush_failure();
+    if strict {
+        warn!(%error, "pre-redeem lane store flush failed; deferring redeem");
+    } else {
+        warn!(
+            %error,
+            "pre-redeem lane store flush failed; the shutdown sweep proceeds \
+             with un-flushed lane and capability state"
+        );
     }
+    false
 }
 
 /// Read the on-chain paid watermark for every planned lane and drop any lane the

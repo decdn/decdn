@@ -350,9 +350,10 @@ impl ClientHandler {
     /// short end the stream as [`ServeStop::ProofBudgetExhausted`], because a payer
     /// that sends proofs that credit nothing is at fault, not this node. The
     /// per-frame proof-wait ceiling and the no-progress timeout of
-    /// [`super::proof_wait`] end a payer that sends nothing. On a pressured node
-    /// a stalled stream ends sooner, as [`ServeStop::Stalled`], when a new one
-    /// takes its place.
+    /// [`super::proof_wait`] end a payer that sends nothing. A stalled stream ends
+    /// sooner: on a pressured node when a new one takes its place
+    /// ([`ServeStop::Stalled`]), and on a low disk
+    /// ([`ServeStop::LowDiskStalled`]).
     ///
     /// The first proof that credits the stream takes the rest of the stream's
     /// [`ServeHold`]. Load pressure does not refuse it: the node has taken the

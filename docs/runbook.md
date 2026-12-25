@@ -37,7 +37,9 @@ and it takes misses again by itself once 2 GiB are free. Allow one
 **Detect:**
 
 - `decdn_disk_low` is `1` while the free disk is low.
-  `decdn_load_shed_refused_low_disk_total` counts the refused misses, and
+  `decdn_load_shed_refused_low_disk_total` counts the refused misses,
+  `decdn_serve_stream_midstream_low_disk_total` counts the streams that ended
+  because their fill stopped, and
   `decdn_serve_stream_low_disk_stalled_total` counts the stalled streams that the
   node ended so that eviction can take their blobs.
 - `df -h $cache_dir` against the configured `cache.cache_dir` — the
@@ -80,7 +82,11 @@ A store refuses every write after the first one that fails, most often because t
 disk is full or faulty. Only a new process opens it again
 ([ADR 040 § A dead store stops the node](../adr/040-cache-policy.md#a-dead-store-stops-the-node)).
 The shutdown still redeems from memory each lane that holds enough to redeem, for as
-long as the shutdown sweep runs (15 s).
+long as the shutdown sweep runs (15 s, of which it waits at most 3 s for the flush of
+the lane store).
+
+`decdn gateway` exits in the same way when its cache store dies, with
+`the gateway's cache store is dead` in its last line.
 
 **Remediate:**
 

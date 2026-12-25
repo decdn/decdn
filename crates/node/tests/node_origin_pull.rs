@@ -10383,6 +10383,69 @@ async fn window_pull_through_leaf_drop_after_paying_is_a_serve_abandon() -> Resu
     Ok(())
 }
 
+/// A low disk stops the fill from another node too: B serves the bytes that
+/// landed and refuses the rest, with no node fault counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn window_pull_through_stops_on_a_low_disk() -> Result<()> {
+    let payload = vec![0xB2u8; 16 * 1024 * 1024];
+    let hash = support::register_payload(&payload);
+    let ab_pool_id = B256::repeat_byte(0xA7);
+    let b_buyer = Arc::new(PrivateKeySigner::random());
+    let (a_id, a_addr, _, ep_a, task_a) =
+        spawn_node_a(&payload, ab_pool_id, b_buyer.address()).await?;
+    let leaf_eth = Arc::new(PrivateKeySigner::random());
+    let leaf_pool_id = B256::repeat_byte(0x71);
+    let (handler_b, b_target, ep_b, _recorded, cache_b, b_metrics, _local_rep, b_operator) =
+        build_node_b(
+            a_id,
+            a_addr,
+            hash,
+            ab_pool_id,
+            &b_buyer,
+            leaf_pool_id,
+            leaf_eth.address(),
+            U256::from(DEPOSIT_MICRO_USDC),
+            0,
+        )
+        .await?;
+    let task_b = spawn_server(ep_b.clone(), handler_b);
+
+    let leaf_sk = fresh_key();
+    let leaf_node_id = B256::from(*leaf_sk.public().as_bytes());
+    let (leaf_ep, _) = local_endpoint(leaf_sk, vec![]).await?;
+    let gets_low = async {
+        while cache_b.present_ranges(hash).await?.held_bytes() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        cache_b.set_low_disk(true);
+        anyhow::Ok(())
+    };
+    let pull = leaf_paced_pull(
+        &leaf_ep,
+        b_target,
+        leaf_node_id,
+        &leaf_eth,
+        b_operator,
+        leaf_pool_id,
+        hash,
+        RATE,
+        None,
+    );
+    let (low, pulled) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(gets_low, pull)
+    })
+    .await?;
+    low?;
+    anyhow::ensure!(pulled.is_err(), "the fill cannot finish");
+    anyhow::ensure!(!cache_b.has(hash).await?);
+
+    support::assert_inbound_failures_attributed(&b_metrics, 1).await?;
+    assert_counter(&b_metrics, "serve_stream_midstream_low_disk_total", 1)?;
+    assert_counter(&b_metrics, "serve_stream_node_fault_total", 0)?;
+    shutdown([task_a, task_b], [&leaf_ep, &ep_b, &ep_a]).await?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)] // multi-node fixture setup, like its siblings above
 async fn window_pull_through_oversized_upstream_stops_at_the_held_cap() -> Result<()> {

@@ -1023,8 +1023,9 @@ impl ClientHandler {
     }
 
     /// Meter and log the origin pass-through of one own-origin serve: the bytes
-    /// its fill handed to the serve leg past this node's cap on bytes held. The
-    /// operator's view of a node that streams blobs larger than it keeps.
+    /// its fill handed to the serve leg past this node's cap on bytes held, or
+    /// while free disk was low. The operator's view of a node that streams bytes
+    /// it does not keep.
     fn report_passthrough(&self, hash: Hash, total_bytes: u64, session: &decdn_cache::FillSession) {
         let passed = session.passed_bytes();
         if passed == 0 {
@@ -1036,8 +1037,8 @@ impl ClientHandler {
             %hash,
             total_bytes,
             passed,
-            "own-origin stream passed bytes past this node's cap on bytes held \
-             (cache.max_blob_size_mb) through from the origin without storing them"
+            "own-origin stream passed bytes through from the origin without storing them: \
+             the node holds its cap of the blob (cache.max_blob_size_mb), or free disk is low"
         );
     }
 

@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use decdn_common::cli::{self, RunArgs};
+use decdn_common::exit;
 use decdn_node::commands;
 
 #[derive(Parser, Debug)]
@@ -47,17 +48,19 @@ enum DaemonCommand {
     reason = "process exit boundary; tracing may never have started"
 )]
 fn main() -> std::process::ExitCode {
-    let result = decdn_node::exit::run(decdn_node::exit::BLOCKING_GRACE, start());
-    match result.map_err(anyhow::Error::from).flatten() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(e) => {
-            // `eprintln!` not `tracing::error!`: this is the process exit
-            // boundary, and the failure may be the one that stopped tracing
-            // from ever initializing.
-            eprintln!("Error: {}", decdn_common::redact::sanitize_err_chain(&e));
-            std::process::ExitCode::FAILURE
-        }
-    }
+    // `eprintln!` not `tracing::error!`: this is the process exit boundary, and
+    // the failure may be the one that stopped tracing from ever initializing.
+    let report = |e: &anyhow::Error| {
+        eprintln!("Error: {}", decdn_common::redact::sanitize_err_chain(e));
+        std::process::ExitCode::FAILURE
+    };
+    // The report comes before the wait for blocking calls that hang.
+    let node = async {
+        start()
+            .await
+            .map_or_else(|e| report(&e), |()| std::process::ExitCode::SUCCESS)
+    };
+    exit::run(exit::BLOCKING_GRACE, node).unwrap_or_else(|e| report(&e.into()))
 }
 
 /// Parse the command line and run the node until it stops.

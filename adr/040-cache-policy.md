@@ -248,10 +248,12 @@ While the disk is low:
 - **Fills stop.** A running fill ends with a local store error after the leaf
   that it stores. A new fill stores nothing. The bytes that landed stay valid.
   The node announces them, and a later fill completes the blob. A stream that
-  waits for the fill ends as on any other store fault.
+  waits for the fill gets the bytes that landed. The node then refuses the rest
+  with `NotFound`, and the requester asks another node.
 - **Misses are refused.** The node answers a miss with `NotFound`, before it
   looks for a source. A miss that its own origin can fill is refused too,
-  whether or not the node holds an origin seat.
+  whether or not the node holds an origin seat. The answer still names the
+  blocks that the node holds.
 - **Hits are served.**
 - **Pass-through goes on.** A running stream of an own-origin blob over the
   `max_blob_size` cap does not end. The node stores no more of the blob. It
@@ -283,10 +285,14 @@ normal order and exits with an error, and its supervisor restarts it.
   dead ([ADR 003 § Off-chain voucher state
   persistence](003-payments.md#off-chain-voucher-state-persistence)).
 
-While a store is dead, each step of the shutdown that waits on a store has a time
-limit. A disk call that does not return cannot hold the exit: the process leaves it
-behind after 15 s. `decdn gateway` runs the same eviction driver, and a dead cache store stops
-it in the same way.
+Once a store is reported dead, each step of the shutdown that waits on a store has
+a time limit of 15 s. A disk call that does not return then cannot hold the exit:
+the process leaves it behind. A final flush of the lane store that fails in the
+storage reports the store dead too, so the node exits with an error. The final
+redeem sweep waits at most 3 s for its own flush, then redeems from memory.
+
+`decdn gateway` runs the same eviction driver. When the driver ends by itself, the
+gateway stops in the same way: it closes its cache store and exits with an error.
 
 ### Pinning, durable operator-evict, and the open-stream pin stay engine-enforced
 

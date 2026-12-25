@@ -3791,8 +3791,8 @@ impl UpstreamPull {
     ///
     /// A node stops our send half only once it needs nothing more from us: a
     /// completed delivery leaves a `StreamEnd` on the wire, a mid-stream rejection a
-    /// `StreamError`. A loaded node also stops it, with `RATE_LIMITED`, to end a
-    /// stalled stream. The write half and the read half run in lock-step in the
+    /// `StreamError`. A node that is loaded or has a low disk also stops it, with
+    /// `RATE_LIMITED`, to end a stalled stream. The write half and the read half run in lock-step in the
     /// receive loop, so a raw voucher-write failure — the end-of-stream
     /// `STOP_SENDING(0)` a node emits when it finishes and drops `recv` — would
     /// otherwise mask that terminal signal and abort a complete, paid fetch (or

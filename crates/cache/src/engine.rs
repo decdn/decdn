@@ -5778,7 +5778,7 @@ impl CacheEngine {
     /// # Errors
     ///
     /// [`CacheError::Store`] when the task is gone.
-    pub async fn check_store(&self) -> CacheResult<()> {
+    pub(crate) async fn check_store(&self) -> CacheResult<()> {
         self.inner.store.sync_db().await.map_err(|e| {
             CacheError::Store(
                 anyhow::Error::from(e).context("the blob store's metadata task has stopped"),
@@ -6272,13 +6272,9 @@ fn export_cut_short(err: &std::io::Error) -> bool {
 }
 
 /// The fault of a fill that stores no more bytes because free disk is low
-/// ([`CacheEngine::set_low_disk`]). The I/O kind says that only this machine can
-/// fix it, so a pull blames no source for it.
+/// ([`CacheEngine::set_low_disk`]).
 fn low_disk_fault() -> CacheError {
-    CacheError::Store(
-        anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::StorageFull))
-            .context("free disk on the cache volume is low"),
-    )
+    CacheError::Store(anyhow::Error::new(crate::error::LowDisk::default()))
 }
 
 /// Classify the `io::Error` [`CacheEngine::admit_bao_stream`]'s decoder surfaces. A

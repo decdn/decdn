@@ -194,7 +194,8 @@ impl PoolStateStore for FlushHangs {
 /// Steps that hang once a store is dead do not hold the shutdown: a chain task
 /// that never ends, a flush that never returns, and a background task that is
 /// stuck in a system call.
-#[tokio::test(flavor = "multi_thread")]
+// One worker sits in the stuck task, so the test needs a second one on any host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steps_that_hang_do_not_hold_the_shutdown() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let cache = CacheEngine::open(dir.path(), Vec::new(), 16).await?;
@@ -206,6 +207,7 @@ async fn steps_that_hang_do_not_hold_the_shutdown() -> anyhow::Result<()> {
         vec![Arc::new(FlushHangs(std::sync::Mutex::new(hung)))],
         failure,
     );
+    let metrics = Arc::clone(&handles.node_metrics);
     handles.deadline = Duration::from_millis(100);
     handles
         .chain_sync_tasks
@@ -219,6 +221,57 @@ async fn steps_that_hang_do_not_hold_the_shutdown() -> anyhow::Result<()> {
 
     let err = ended.err().context("the node exits with success")?;
     anyhow::ensure!(err.to_string().contains("lane store is dead"), "{err}");
+    anyhow::ensure!(
+        flush_failures(&metrics)? == 1,
+        "the final flush did not end"
+    );
+    Ok(())
+}
+
+/// The final flush is the first to meet a dead lane store: the node exits with
+/// an error. A record that does not encode is no reason for one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_storage_fault_of_the_final_flush_is_an_error_of_the_node() -> anyhow::Result<()> {
+    for (fails_with, message) in [
+        (storage as fn() -> StoreError, Some("lane store is dead")),
+        (codec, None),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let cache = CacheEngine::open(dir.path(), Vec::new(), 16).await?;
+        let handles = handles(vec![store(fails_with)], StoreFailure::default());
+        let ended = end_node(cache, handles, ShutdownSignal::Sigint).await;
+        match (ended, message) {
+            (Ok(()), None) => {}
+            (Err(err), Some(message)) => {
+                anyhow::ensure!(err.to_string().contains(message), "{err}");
+            }
+            (ended, _) => anyhow::bail!("the node ends with {ended:?}"),
+        }
+    }
+    Ok(())
+}
+
+/// The close of the cache store takes as long as it needs while every store
+/// works. A close that hangs on a dead store ends at the deadline.
+#[tokio::test(start_paused = true)]
+async fn a_dead_store_bounds_the_close_of_the_cache_store() -> anyhow::Result<()> {
+    let failure = StoreFailure::default();
+    let limit = Duration::from_secs(1);
+    let fails_late = async {
+        tokio::time::sleep(limit * 10).await;
+        Err(decdn_cache::CacheError::Store(anyhow::anyhow!("late")))
+    };
+    let closed = close_cache(&failure, limit, fails_late).await;
+    anyhow::ensure!(closed.is_some(), "a slow close is not cut");
+
+    failure.report("cache store", &"gone");
+    let closed = tokio::time::timeout(
+        limit * 2,
+        close_cache(&failure, limit, std::future::pending()),
+    )
+    .await
+    .context("the close hangs")?;
+    anyhow::ensure!(closed.is_none());
     Ok(())
 }
 
@@ -228,15 +281,18 @@ async fn end_node(
     handles: ShutdownHandles<alloy::providers::RootProvider>,
     signal: ShutdownSignal,
 ) -> anyhow::Result<()> {
-    let (ep, _) = super::super::tests::loopback_endpoint(Vec::new()).await;
-    let router = Router::spawn(
-        ep,
-        Vec::new(),
-        HandshakeLimits::default(),
-        Arc::new(metrics::Metrics::new()),
-    );
-    let drain = Arc::new(admin::DrainTrigger::default());
-    tokio::time::timeout(DEADLINE, shutdown(handles, router, signal, &drain, cache))
+    let end = async {
+        let (ep, _) = super::super::tests::loopback_endpoint(Vec::new()).await;
+        let router = Router::spawn(
+            ep,
+            Vec::new(),
+            HandshakeLimits::default(),
+            Arc::new(metrics::Metrics::new()),
+        );
+        let drain = Arc::new(admin::DrainTrigger::default());
+        shutdown(handles, router, signal, &drain, cache).await
+    };
+    tokio::time::timeout(DEADLINE, end)
         .await
         .context("the shutdown hangs on the dead store")?
 }
@@ -317,7 +373,7 @@ async fn a_dead_lane_store_stops_the_node_with_an_error() -> anyhow::Result<()> 
         "{err}"
     );
     anyhow::ensure!(
-        cache.check_store().await.is_err(),
+        cache.size_snapshot().await.is_err(),
         "the shutdown closed the cache store"
     );
     Ok(())

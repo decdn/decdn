@@ -836,15 +836,18 @@ impl ClientHandler {
 
             // A fill stores what it pulls, and on a low disk the store takes no
             // more bytes. So no miss passes, not even one that this node's own
-            // origin holds: "not now", as any other shed of miss work.
+            // origin holds: "not now", as any other shed of miss work. The answer
+            // still names the blocks the node holds, which it serves.
             if self.cache.is_low_disk() {
                 self.metrics.load_shed_refused_low_disk();
+                let coverage = self.miss_coverage(hash, &req).await;
                 return self
-                    .respond_error(
+                    .respond_refusal(
                         &mut send,
                         &req,
                         ServeRejectReason::LoadShedMiss,
                         rate_per_mb,
+                        coverage,
                     )
                     .await;
             }

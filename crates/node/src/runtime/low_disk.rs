@@ -66,7 +66,8 @@ impl<F: FnMut() -> anyhow::Result<u64>> LowDiskWatch<F> {
                     "free disk on the cache volume is low; storing no more bytes and refusing \
                      cache misses until space returns"
                 );
-            } else {
+            } else if free.is_some() {
+                // A failed probe logs its own line: it says nothing about space.
                 tracing::info!(
                     free_bytes = free,
                     "free disk on the cache volume is no longer low"

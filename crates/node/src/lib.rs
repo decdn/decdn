@@ -38,7 +38,6 @@ pub mod coarse_clock;
 pub mod commands;
 pub mod dht;
 pub mod dispatch;
-pub mod exit;
 pub mod fee_shares;
 pub(crate) mod gas_wallet;
 pub mod geo_filter;
