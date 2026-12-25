@@ -611,6 +611,9 @@ const fn reject_reason_label(reason: PaymentPool::RejectReason) -> &'static str 
 /// `redeemMany` write path). Cheap to construct; owns its background tasks.
 pub struct PoolSettlementService<P: Provider + Clone + 'static> {
     contract: PaymentPool::PaymentPoolInstance<P>,
+    /// The `PaymentPool` deployment this service settles; keys its share of the
+    /// settlement gauges.
+    deployment: Deployment,
     /// A sender on the redeemer's hint channel, held so the channel stays open
     /// while the service lives.
     _redeem_tx: mpsc::Sender<LaneKey>,
@@ -775,6 +778,7 @@ impl<P: Provider + Clone + 'static> PoolSettlementService<P> {
 
         Ok(Self {
             contract,
+            deployment,
             _redeem_tx: redeem_tx,
             store,
             paid,
@@ -833,6 +837,7 @@ impl<P: Provider + Clone + 'static> PoolSettlementService<P> {
         // has no use here.
         let _chain_fault = redeem_sweep(
             &self.contract,
+            self.deployment,
             &self.store,
             states,
             &self.paid,
@@ -2045,6 +2050,7 @@ async fn redeemer_loop<P: Provider + Clone>(
         });
         let chain_fault = redeem_sweep(
             &contract,
+            activity.deployment,
             &store,
             states,
             &paid,
@@ -2109,7 +2115,8 @@ struct PlannedLane {
 /// Sum the unredeemed value across planned lanes — the raw USDC the node holds
 /// in accepted vouchers it has not yet cashed on-chain. Saturating so a
 /// pathological total can never wrap; in practice pool deposits bound it far
-/// below `U256::MAX`. Feeds the `decdn_unredeemed_usdc` gauge once per sweep.
+/// below `U256::MAX`. Feeds this deployment's share of the
+/// `decdn_unredeemed_usdc` gauge once per sweep.
 fn sum_unredeemed(plans: &[PlannedLane]) -> U256 {
     plans
         .iter()
@@ -2118,7 +2125,8 @@ fn sum_unredeemed(plans: &[PlannedLane]) -> U256 {
 
 /// Sum the value still recoverable from the distinct pools behind `plans` —
 /// `Σ (deposit − totalRedeemed)`, the ceiling those pools can still pay this
-/// node. Feeds the `decdn_pool_deposit_usdc` gauge once per sweep.
+/// node. Feeds this deployment's share of the `decdn_pool_deposit_usdc` gauge on
+/// each sweep that plans a lane.
 ///
 /// `remaining`, not the raw deposit: already-redeemed funds have left the pool
 /// and are not recoverable from it, so counting them would overstate what the
@@ -2129,9 +2137,9 @@ fn sum_unredeemed(plans: &[PlannedLane]) -> U256 {
 /// Scoped to planned lanes, so it reads "pools that currently owe this node":
 /// the projection also holds reads of pools this node admitted but is owed
 /// nothing by, such as a pool whose lane is fully redeemed. A lane settles out
-/// of the planned set once it is fully redeemed. The caller skips the publish
-/// on an empty plan set so that settling out does not read as the escrow
-/// disappearing.
+/// of the planned set once it is fully redeemed. The caller passes
+/// `None`, not a zero sum, for an empty plan set, so that settling out does not
+/// read as the escrow disappearing.
 ///
 /// The gauge under-reports while the projection holds no read of a planned
 /// pool, as after a restart, where the planner deliberately fails open on an
@@ -2735,6 +2743,7 @@ fn load_lanes(store: &dyn PoolStateStore) -> Option<Vec<LaneState>> {
 #[allow(clippy::too_many_arguments)]
 async fn redeem_sweep<P: Provider + Clone>(
     contract: &PaymentPool::PaymentPoolInstance<P>,
+    deployment: Deployment,
     store: &Arc<dyn PoolStateStore>,
     states: Vec<LaneState>,
     paid: &PaidWatermarks,
@@ -2752,20 +2761,18 @@ async fn redeem_sweep<P: Provider + Clone>(
     for plan in &mut plans {
         plan.idle = idle(&plan.key);
     }
-    // Publish the pending-redemption total once per sweep. This is the whole
-    // planned set, before the floors defer any dust — a lane below the
+    // Publish this deployment's pending-redemption total once per sweep. This is
+    // the whole planned set, before the floors defer any dust — a lane below the
     // floor is still owed and rides a later sweep, unless the dust cap drops it
-    // first, so counting it here is what
-    // makes the gauge "USDC waiting to be redeemed" rather than "redeeming now".
-    metrics.set_unredeemed_usdc(sum_unredeemed(&plans));
-    // Only when there is something to measure. An empty plan set is the HEALTHY
-    // steady state — everything owed has been redeemed — and publishing zero for
-    // it would sawtooth the gauge to 0 after every successful sweep, which reads
-    // exactly like insolvent counterparties. Leaving the last value standing is
-    // the same discipline the buyer-wallet read takes.
-    if !plans.is_empty() {
-        metrics.set_pool_deposit_usdc(sum_recoverable_deposit(&plans, pool_view));
-    }
+    // first, so counting it here is what makes the gauge "USDC waiting to be
+    // redeemed" rather than "redeeming now".
+    metrics.set_unredeemed_usdc(deployment, sum_unredeemed(&plans));
+    // `None`, not zero, when there is nothing to measure. An empty plan set is
+    // the HEALTHY steady state — everything owed has been redeemed. A zero would
+    // sawtooth the gauge to 0 after every successful sweep of a node's only
+    // owing deployment, which reads exactly like insolvent counterparties.
+    let deposit = (!plans.is_empty()).then(|| sum_recoverable_deposit(&plans, pool_view));
+    metrics.set_pool_deposit_usdc(deployment, deposit);
     // A sweep is the retry for every lane, so it parks nothing itself. The
     // caller decides from the chain-fault flag whether parked lanes go free.
     redeem_planned_lanes(

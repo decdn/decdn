@@ -3204,6 +3204,7 @@ async fn a_zero_floor_still_reads_every_lane() -> Result<()> {
 /// planning treats the whole claim as unredeemed and fails open on the pool.
 fn shutdown_service<P: Provider + Clone + 'static>(
     contract: PaymentPool::PaymentPoolInstance<P>,
+    deployment: Deployment,
     store: Arc<dyn PoolStateStore>,
     self_address: Address,
     redeem_threshold: U256,
@@ -3212,6 +3213,7 @@ fn shutdown_service<P: Provider + Clone + 'static>(
     let (redeem_tx, _redeem_rx) = mpsc::channel(1);
     PoolSettlementService {
         contract,
+        deployment,
         _redeem_tx: redeem_tx,
         store,
         paid: PaidWatermarks::default(),
@@ -3313,6 +3315,7 @@ async fn shutdown_sweep_leaves_a_sub_floor_lane_unread() -> Result<()> {
     let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0)]]);
     let svc = shutdown_service(
         contract,
+        test_deployment(),
         store,
         me,
         owed + U256::from(1u64),
@@ -3337,6 +3340,92 @@ async fn shutdown_sweep_leaves_a_sub_floor_lane_unread() -> Result<()> {
     Ok(())
 }
 
+/// Two services that share one `Metrics` settle two `PaymentPool` deployments:
+/// a sweep of the second, which has no lane, keeps the first one's unredeemed
+/// total in `decdn_unredeemed_usdc`.
+#[tokio::test]
+async fn a_second_pools_sweep_keeps_the_first_pools_unredeemed_total() -> Result<()> {
+    let metrics = Arc::new(Metrics::new());
+    let (store, me, owed) = store_with_one_owed_lane()?;
+    let floor = owed + U256::from(1u64);
+    let (contract, _asserter) = mocked_getwatermarks_pool(&[]);
+    let owing = shutdown_service(
+        contract.clone(),
+        test_deployment(),
+        store,
+        me,
+        floor,
+        Arc::clone(&metrics),
+    );
+    let settled = shutdown_service(
+        contract,
+        Deployment {
+            payment_pool: Address::from([0xBB; 20]),
+            ..test_deployment()
+        },
+        Arc::new(decdn_incentive::MemoryPoolStateStore::new()),
+        me,
+        floor,
+        Arc::clone(&metrics),
+    );
+
+    owing.shutdown(Duration::from_secs(5)).await;
+    settled.shutdown(Duration::from_secs(5)).await;
+
+    let text = metrics.encode()?;
+    let expected = format!("decdn_unredeemed_usdc {owed}");
+    anyhow::ensure!(text.lines().any(|l| l == expected), "{expected}\n{text}");
+    Ok(())
+}
+
+/// A sweep that plans no lane takes its deployment's share out of both
+/// settlement gauges and leaves another deployment's share in them.
+#[tokio::test]
+async fn an_empty_sweep_drops_its_shares_from_both_gauges() -> Result<()> {
+    let metrics = Arc::new(Metrics::new());
+    let other = Deployment {
+        payment_pool: Address::from([0xBB; 20]),
+        ..test_deployment()
+    };
+    metrics.set_unredeemed_usdc(other, U256::from(7u64));
+    metrics.set_pool_deposit_usdc(other, Some(U256::from(40u64)));
+
+    // Two lanes on one pool, whose deposit counts once.
+    let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
+    let lane = owed_lane(1, 100);
+    store.record(&lane)?;
+    store.record(&owed_lane(2, 100))?;
+    let (contract, _asserter) = mocked_getwatermarks_pool(&[]);
+    // The floor is out of reach, so no sweep makes a chain call.
+    let service = |store: Arc<dyn PoolStateStore>| {
+        shutdown_service(
+            contract.clone(),
+            test_deployment(),
+            store,
+            lane.provider,
+            U256::MAX,
+            Arc::clone(&metrics),
+        )
+    };
+
+    let owing = service(store);
+    owing
+        .pool_view
+        .record_read(lane.pool_id, status(250, Lifecycle::Open));
+    owing.shutdown(Duration::from_secs(5)).await;
+    ensure_metric_lines(
+        &metrics,
+        &["decdn_unredeemed_usdc 207", "decdn_pool_deposit_usdc 290"],
+    )?;
+
+    let settled = service(Arc::new(decdn_incentive::MemoryPoolStateStore::new()));
+    settled.shutdown(Duration::from_secs(5)).await;
+    ensure_metric_lines(
+        &metrics,
+        &["decdn_unredeemed_usdc 7", "decdn_pool_deposit_usdc 40"],
+    )
+}
+
 /// `final_redeem_sweep` passes a lane owed exactly `redeem_threshold` on to
 /// the pre-submit reconcile. The chain reports the lane settled, so nothing
 /// reaches `redeemMany`.
@@ -3345,7 +3434,14 @@ async fn shutdown_sweep_reconciles_a_lane_at_the_floor() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     let (store, me, owed) = store_with_one_owed_lane()?;
     let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(u64::try_from(owed)?)]]);
-    let svc = shutdown_service(contract, store, me, owed, Arc::clone(&metrics));
+    let svc = shutdown_service(
+        contract,
+        test_deployment(),
+        store,
+        me,
+        owed,
+        Arc::clone(&metrics),
+    );
 
     svc.shutdown(Duration::from_secs(5)).await;
 
@@ -3372,7 +3468,14 @@ async fn shutdown_sweep_submits_redeem_many_for_an_unsettled_lane() -> Result<()
     let (store, me, owed) = store_with_one_owed_lane()?;
     let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0)]]);
     asserter.push_failure(alloy_json_rpc::ErrorPayload::internal_error());
-    let svc = shutdown_service(contract, store, me, owed, Arc::clone(&metrics));
+    let svc = shutdown_service(
+        contract,
+        test_deployment(),
+        store,
+        me,
+        owed,
+        Arc::clone(&metrics),
+    );
 
     svc.shutdown(Duration::from_secs(5)).await;
 
@@ -3422,7 +3525,14 @@ async fn shutdown_sweep_redeems_past_a_flush(
     let (me, owed) = seed_one_owed_lane(store.as_ref())?;
     let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0)]]);
     asserter.push_failure(alloy_json_rpc::ErrorPayload::internal_error());
-    let svc = shutdown_service(contract, store, me, owed, Arc::clone(&metrics));
+    let svc = shutdown_service(
+        contract,
+        test_deployment(),
+        store,
+        me,
+        owed,
+        Arc::clone(&metrics),
+    );
 
     svc.shutdown(Duration::from_secs(15)).await;
 

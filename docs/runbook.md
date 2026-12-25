@@ -1128,11 +1128,7 @@ window ends: after either, the voucher pays nothing.
 2. Wait at least two `redeem_interval_secs` after the restart (the gauge
    shows its initial 0 until the first sweep runs), then wait for
    `decdn_unredeemed_usdc` to read 0 — near-zero is enough on a node that is
-   still serving; the shutdown sweep is the final drain. With more than one
-   accepted pool, do not rely on this gauge: it shows only the pool swept last.
-   Wait instead for the `pending redeem` line of `decdn node earnings`, which
-   sums the lanes of every configured pool, including lanes on a pool that
-   cannot pay. Also check that
+   still serving; the shutdown sweep is the final drain. Also check that
    `decdn_redemption_skipped_insolvent_total` stays flat across a sweep:
    lanes on a drained-but-`Open` pool are held, never enter the gauge, and
    are only redeemable after the payer tops the pool up. The counter also
@@ -1165,9 +1161,10 @@ table is not in this binary's layout. The redeemer keeps landing redemptions
 and keeps its paid watermarks; only the earnings figures are affected. The
 ledger shares `settle.redb` with the sent `redeemMany` hashes the node reads
 receipts for on boot, so do not move the file aside while a pool this node holds
-unredeemed vouchers on is closing. Wait until `decdn_unredeemed_usdc` reads 0.
-With more than one accepted pool the gauge shows only the pool swept last, so
-watch that it stays 0 for at least two `blockchain.redeem_interval_secs`.
+unredeemed vouchers on is closing. Wait at least two
+`blockchain.redeem_interval_secs` after the last restart, because an accepted
+pool adds nothing to `decdn_unredeemed_usdc` until its first sweep. Then wait
+until the gauge reads 0.
 Then stop the node, move `settle.redb` aside and restart: the earnings history starts over, and
 `covered_from` reads that boot. `decdn node earnings --address` still has the
 chain's record.
