@@ -205,8 +205,8 @@ fn public_with(pointers_dir: &Path) -> Public {
 }
 
 /// [`custom_host::Lookup`] over fixed records: `ns=<id>` at `_decdn.<host>`
-/// for each `(host, id)`, counting its lookups. A name it does not hold
-/// fails, as a lookup of a name with no record does.
+/// for each `(host, id)`, counting its lookups. A name it does not hold has
+/// no records.
 #[derive(Debug)]
 struct Names {
     records: HashMap<String, String>,
@@ -238,8 +238,8 @@ impl custom_host::Lookup for Names {
     fn txt(&self, name: String) -> custom_host::TxtFuture {
         self.lookups
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let found = self.records.get(&name).map(|record| vec![record.clone()]);
-        Box::pin(async move { found.ok_or_else(|| anyhow::anyhow!("no record at {name}")) })
+        let found = self.records.get(&name).cloned().into_iter().collect();
+        Box::pin(async move { Ok(found) })
     }
 }
 
@@ -4874,6 +4874,45 @@ async fn the_host_check_answers_for_custom_hosts_only() {
         StatusCode::OK,
         "the check is the bare host's"
     );
+}
+
+/// Once strangers spend the custom host lookups, an unknown name gets 429 with
+/// `Retry-After`, as a `Host` and in `/_host`, and a known host still serves.
+#[tokio::test]
+async fn an_unknown_host_past_the_lookup_budget_gets_429() {
+    let (gateway, _logs, _site_host) =
+        public_gateway_naming(Names::of(&[("www.example.com", 7)])).await;
+    let known = "/_host?domain=www.example.com";
+    let named = request(&gateway, "decdn.test", known, &[]).await;
+    assert_eq!(named.status, StatusCode::OK, "{}", named.body);
+    // The minute can turn once in the loop, so two budgets and one more
+    // lookup are sure to pass one minute's budget.
+    let tries = 2 * custom_host::LOOKUPS_PER_MINUTE + 1;
+    for by_host in [true, false] {
+        let mut spent = None;
+        for n in 0..tries {
+            let name = format!("h{n}-{by_host}.example.com");
+            let answer = if by_host {
+                request(&gateway, &name, "/", &[]).await
+            } else {
+                request(
+                    &gateway,
+                    "decdn.test",
+                    &format!("/_host?domain={name}"),
+                    &[],
+                )
+                .await
+            };
+            if answer.status == StatusCode::TOO_MANY_REQUESTS {
+                spent = Some(answer);
+                break;
+            }
+        }
+        let spent = spent.unwrap();
+        assert!(spent.header(header::RETRY_AFTER).is_some(), "{by_host}");
+    }
+    let named = request(&gateway, "decdn.test", known, &[]).await;
+    assert_eq!(named.status, StatusCode::OK, "{}", named.body);
 }
 
 /// With `--namespace 7`, the bare host serves namespace 7's bundle as
