@@ -358,7 +358,7 @@ const CHUNK_BYTES: usize = 256 * 1024;
 /// pull-window floor when this is below it.
 const PUBLIC_READ_AHEAD_BYTES: u64 = 2 << 20;
 
-/// Run the gateway until Ctrl-C.
+/// Run the gateway until Ctrl-C, or until its cache store is dead.
 ///
 /// # Errors
 ///
@@ -366,8 +366,9 @@ const PUBLIC_READ_AHEAD_BYTES: u64 = 2 << 20;
 /// when the gateway is given keystore or capability flags, when
 /// `--public-url` is not an `http(s)` origin, when the data dir or listener
 /// cannot be set up, when the chain coordinates or a public
-/// gateway's `PublisherRegistry` cannot be resolved, or when a stored pointer
-/// is damaged.
+/// gateway's `PublisherRegistry` cannot be resolved, when a stored pointer is
+/// damaged, or when the cache store dies while the gateway runs: only a new
+/// process opens it again.
 pub async fn gateway(args: &GatewayArgs, config_path: Option<&Path>) -> anyhow::Result<()> {
     let public_url = args.public.public_url.clone();
     if let Some(url) = &public_url {
@@ -460,35 +461,133 @@ pub async fn gateway(args: &GatewayArgs, config_path: Option<&Path>) -> anyhow::
         tokio::spawn(serve_metrics(Arc::clone(&gateway), listener));
     }
     announce(&gateway);
-    serve(&gateway, &listener).await;
+    let ended = serve_until_stopped(&gateway, &listener, lists, eviction, cache.as_ref()).await;
+    drop(temp_store);
+    ended
+}
+
+/// Serve until Ctrl-C or until the eviction loop ends, then stop the refresh of
+/// the takedown `lists` and the pull worker, and close `cache`. The lists stop
+/// first, because an enforcement over a closed store fails. The worker's queued
+/// lane writes land before this returns, unless they hang on a dead cache store.
+///
+/// # Errors
+///
+/// The eviction loop ended by itself ([`close_cache`]).
+async fn serve_until_stopped(
+    gateway: &Arc<Gateway>,
+    listener: &TcpListener,
+    lists: Option<tokio::task::JoinHandle<()>>,
+    mut eviction: Option<Eviction>,
+    cache: Option<&CacheEngine>,
+) -> anyhow::Result<()> {
+    serve(gateway, listener, until_stopped(eviction.as_mut())).await;
     if let Some(lists) = lists {
         lists.abort();
     }
-    // The worker's queued lane writes land before the store dir is removed.
-    gateway.pulls.stop().await;
-    drop(temp_store);
-    close_cache(eviction, cache.as_ref()).await;
-    Ok(())
+    let limit = DEAD_STORE_CLOSE;
+    if bound(eviction.as_mut(), limit, gateway.pulls.stop())
+        .await
+        .is_none()
+    {
+        tracing::error!("the gateway's pull worker does not stop; leaving it behind");
+    }
+    close_cache(eviction, cache.map(CacheEngine::shutdown), limit).await
 }
 
-/// Stop the eviction loop, wait for its sweep to end, then shut `cache` down,
-/// so no release races the cache's last writes and those writes reach its
-/// database before the process exits.
+/// The cache's running eviction loop, from [`start_eviction`].
+struct Eviction {
+    /// Ends the loop at its next tick once it fires or drops. The loop holds the
+    /// other half, so this closes when the loop ends.
+    stop: oneshot::Sender<()>,
+    /// The loop. Its error is why the store is dead.
+    sweeping: tokio::task::JoinHandle<decdn_cache::CacheResult<()>>,
+}
+
+/// Resolve once the eviction loop ended by itself: the cache store is dead, or
+/// the loop panicked. A gateway with no cache has no loop, so this never
+/// resolves.
+async fn loop_ended(eviction: Option<&mut Eviction>) {
+    match eviction {
+        Some(eviction) => eviction.stop.closed().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Resolve on Ctrl-C, or once the eviction loop ended by itself: a gateway that
+/// serves on without it fills the disk.
+async fn until_stopped(eviction: Option<&mut Eviction>) {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = loop_ended(eviction) => {}
+    }
+}
+
+/// Run `step`, a part of the shutdown that can wait on the cache store. Once the
+/// eviction loop ended by itself, `step` has `limit` left; `None` says that it
+/// did not end in that time.
+async fn bound<T>(
+    eviction: Option<&mut Eviction>,
+    limit: Duration,
+    step: impl Future<Output = T>,
+) -> Option<T> {
+    let expired = async {
+        loop_ended(eviction).await;
+        tokio::time::sleep(limit).await;
+    };
+    tokio::select! {
+        biased;
+        done = step => Some(done),
+        () = expired => None,
+    }
+}
+
+/// How long each step of the shutdown may take over a dead cache store. A call
+/// into one can wait forever.
+const DEAD_STORE_CLOSE: Duration = Duration::from_secs(15);
+
+/// Stop the eviction loop, wait for its sweep to end, then run `close`, the
+/// cache's shutdown, so no release races the cache's last writes and those writes
+/// reach its database before the process exits.
+///
+/// # Errors
+///
+/// The eviction loop ended by itself: the cache store is dead, or the loop
+/// panicked. The store is shut down first, for at most `limit`.
 async fn close_cache(
-    eviction: Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>,
-    cache: Option<&CacheEngine>,
-) {
-    if let Some((stop, sweeping)) = eviction {
+    eviction: Option<Eviction>,
+    close: Option<impl Future<Output = decdn_cache::CacheResult<()>>>,
+    limit: Duration,
+) -> anyhow::Result<()> {
+    let mut swept = Ok(());
+    if let Some(Eviction { stop, sweeping }) = eviction {
         let _ = stop.send(());
-        if let Err(e) = sweeping.await {
-            tracing::warn!(error = %e, "the gateway cache's eviction loop did not end cleanly");
+        swept = match sweeping.await {
+            Ok(ended) => {
+                ended.context("the gateway's cache store is dead; start the gateway again")
+            }
+            Err(e) => Err(anyhow::Error::from(e).context(
+                "the gateway cache's eviction loop did not end cleanly; start the gateway again",
+            )),
+        };
+    }
+    if let Some(close) = close {
+        let closed = if swept.is_ok() {
+            close.await.map_err(anyhow::Error::from)
+        } else {
+            tokio::time::timeout(limit, close)
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|closed| closed.map_err(anyhow::Error::from))
+        };
+        if let Err(e) = closed {
+            tracing::warn!(
+                error = %format_args!("{e:#}"),
+                "the gateway cache did not shut down cleanly"
+            );
         }
     }
-    if let Some(engine) = cache
-        && let Err(e) = engine.shutdown().await
-    {
-        tracing::warn!(error = %e, "the gateway cache did not shut down cleanly");
-    }
+    swept
 }
 
 /// The cache directory under the gateway's data dir.
@@ -534,15 +633,14 @@ async fn open_cache(
 /// lets GC remove the blob, and GC that removes a blob under a fill loses the
 /// writes that follow. Concurrent pulls of one blob fill one cache entry, and
 /// each fetches the chunk groups missing when it plans its range, so two of
-/// them can each pay for the same chunk group. The loop stops at its next
-/// tick once the returned sender fires or drops; the returned task ends with
-/// it.
+/// them can each pay for the same chunk group. A cache store that is dead ends
+/// the loop, and the gateway with it ([`until_stopped`]).
 fn start_eviction(
     engine: &CacheEngine,
     metrics: &Arc<CacheMetrics>,
     cache_mb: u64,
     root: &Path,
-) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+) -> Eviction {
     use decdn_common::config as defaults;
     let (stop, stopped) = oneshot::channel();
     let params = decdn_cache::EvictionParams {
@@ -554,7 +652,7 @@ fn start_eviction(
         tick: Duration::from_secs(defaults::DEFAULT_EVICTION_TICK_SECS),
     };
     let dir = root.join(CACHE_DIR);
-    let sweeping = tokio::spawn(decdn_cache::eviction_driver::run(
+    let driver = decdn_cache::eviction_driver::run(
         engine.clone(),
         Arc::clone(metrics),
         params,
@@ -562,8 +660,15 @@ fn start_eviction(
         move || decdn_common::disk::statvfs_target(&dir).map(|space| space.avail),
         |_| {},
         stopped,
-    ));
-    (stop, sweeping)
+    );
+    let sweeping = tokio::spawn(async move {
+        let ended = driver.await;
+        if let Err(e) = &ended {
+            tracing::error!(error = %e.display_chain(), "the gateway's cache store is dead; stopping");
+        }
+        ended
+    });
+    Eviction { stop, sweeping }
 }
 
 /// Print where the gateway serves, and on loopback the command that shows
@@ -715,17 +820,14 @@ async fn serve_metrics(gateway: Arc<Gateway>, listener: TcpListener) {
     local_http::serve(&listener, answer, std::future::pending()).await;
 }
 
-/// Answer requests on `listener` until Ctrl-C.
-async fn serve(gateway: &Arc<Gateway>, listener: &TcpListener) {
+/// Answer requests on `listener` until `stop` resolves.
+async fn serve(gateway: &Arc<Gateway>, listener: &TcpListener, stop: impl Future<Output = ()>) {
     let gateway = Arc::clone(gateway);
     let answer = move |req| {
         let gateway = Arc::clone(&gateway);
         async move { gateway.handle(req).await }
     };
-    local_http::serve(listener, answer, async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await;
+    local_http::serve(listener, answer, stop).await;
 }
 
 /// The fetch flags the gateway pulls with. The gateway holds its own delegate

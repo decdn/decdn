@@ -1,5 +1,6 @@
 use super::{
-    FillError, FillSession, IROH_BLOCK_SIZE, ended_at_held_bytes_cap, is_unlanded, unlanded,
+    FillError, FillSession, IROH_BLOCK_SIZE, ended_at_held_bytes_cap, ended_on_low_disk,
+    is_unlanded, is_unlanded_by_siblings, unlanded,
 };
 use bao_tree::io::fsm::Outboard;
 use bao_tree::{BaoTree, blake3};
@@ -193,6 +194,34 @@ fn a_held_cap_end_is_found_through_its_wrappers() {
     let wrapped = anyhow::Error::new(read).context("serve read");
     assert!(wrapped.chain().any(ended_at_held_bytes_cap));
     assert!(wrapped.chain().any(is_unlanded));
+}
+
+/// A fill that a low disk ended is found the same way, and so is the store's own
+/// error. Neither a cap end nor another fault is one, not even one that names a
+/// full disk.
+#[test]
+fn a_low_disk_end_is_found_through_its_wrappers() {
+    let low = FillError::low_disk("free disk is low");
+    assert!(ended_on_low_disk(&low) && !ended_at_held_bytes_cap(&low));
+    let read = anyhow::Error::new(low.unlanded("content [0, +1024)")).context("serve read");
+    assert!(read.chain().any(ended_on_low_disk));
+    let store = crate::CacheError::Store(anyhow::Error::new(crate::error::LowDisk::default()));
+    let admit = anyhow::Error::new(store).context("admit");
+    assert!(admit.chain().any(ended_on_low_disk));
+
+    let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+    assert!(!ended_on_low_disk(&full));
+    assert!(!ended_on_low_disk(&FillError::new("upstream reset")));
+    assert!(!ended_on_low_disk(&FillError::held_bytes_cap("the cap")));
+}
+
+/// Only a read whose covering fills were all siblings names no cause.
+#[test]
+fn a_read_that_siblings_left_unlanded_names_no_cause() {
+    let own = FillError::new("upstream reset").unlanded("content [0, +1024)");
+    assert!(is_unlanded(&own) && !is_unlanded_by_siblings(&own));
+    let siblings = anyhow::Error::new(unlanded("no live fill")).context("serve read");
+    assert!(siblings.chain().any(is_unlanded_by_siblings));
 }
 
 /// A fault is no cap end, wrapped or not, and an unlanded read that names

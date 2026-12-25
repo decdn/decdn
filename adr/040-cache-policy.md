@@ -158,7 +158,7 @@ ADR.
 ```toml
 [cache]
 cache_size_mb    = 102400       # UPPER bound on the ceiling; free disk clamps it down (see § Free-disk-aware ceiling)
-disk_headroom_mb = 8192         # free disk kept on the cache_dir volume (default 8 GiB); 0 opts out
+disk_headroom_mb = 8192         # free disk kept on the cache_dir volume (default 8 GiB, never below 2 GiB)
 admission_policy = "always"     # "always" | "tinylfu"   (default "always")
 eviction_policy  = "lru"        # "lru"    | "tinylfu"   (default "lru")
 
@@ -205,7 +205,8 @@ The driver probes free disk once per tick with one `statvfs` call, beside the
 store walk it already runs. It then recomputes the effective ceiling:
 
 ```
-effective_cap = min(cache_size_mb, footprint + max(0, free_disk - disk_headroom_mb))
+effective_cap = min(cache_size_mb, footprint + max(0, free_disk - headroom))
+headroom      = max(disk_headroom_mb, 2 GiB)
 ```
 
 The cache may grow into whatever is free beyond the headroom. Below the
@@ -222,12 +223,76 @@ A `statvfs` failure disables the clamp for that tick. The configured
 driver logs the clamp transition and the probe-failure transition once each, not
 every tick.
 
-`disk_headroom_mb` defaults to 8192 (8 GiB). `0` opts out, leaving only
-`cache_size_mb`. Because reclaim is soft (tag-drop then GC), the driver defends
+`disk_headroom_mb` defaults to 8192 (8 GiB). A value below 2 GiB, `0` included,
+keeps 2 GiB: the driver always works towards the end of a low disk
+([§ Low disk](#low-disk)). Because reclaim is soft (tag-drop then GC), the driver defends
 the margin reactively, so a headroom smaller than one GC interval's writes can
 be crossed briefly under a heavy write burst. `decdn node doctor` reads the same
 free-disk helper to flag a budget or headroom that does not fit the volume
 before boot.
+
+### Low disk
+
+Eviction frees disk only after the next GC run. A volume can fill faster than
+that, and the cache is not its only writer. So the node also has a stop. The
+free disk of the `cache_dir` volume is **low** while it is below 2 GiB. The
+floor is a constant, not a config key.
+
+The node probes the free disk every second, and once before it starts to serve.
+A probe that fails counts as not low, and the node logs the fault once. A
+filesystem that reports no size fails the probe. A node
+that boots on a low disk starts.
+
+While the disk is low:
+
+- **Fills stop.** A running fill ends with a local store error after the leaf
+  that it stores. A new fill stores nothing. The bytes that landed stay valid.
+  The node announces them, and a later fill completes the blob. A stream that
+  waits for the fill gets the bytes that landed. The node then refuses the rest
+  with `NotFound`, and the requester asks another node.
+- **Misses are refused.** The node answers a miss with `NotFound`, before it
+  looks for a source. A miss that its own origin can fill is refused too,
+  whether or not the node holds an origin seat. The answer still names the
+  blocks that the node holds.
+- **Hits are served.**
+- **Pass-through goes on.** A running stream of an own-origin blob over the
+  `max_blob_size` cap does not end. The node stores no more of the blob. It
+  passes each later leaf from the origin to the stream.
+- **Eviction runs.** The free disk is below the headroom, so the ceiling is the
+  current footprint and the driver evicts.
+- **Stalled streams end.** An open stream pins its blob. Each second the node
+  ends the stream that has been stalled the longest, whether or not the node is
+  pressured ([ADR 005 § Stalled
+  streams](005-protocol.md#stalled-streams)).
+
+The flag clears at the first probe that reads 2 GiB or more. The disk that
+eviction releases returns only at the next GC run, so a node can stay low for one
+`gc_interval_sec`. The node reserves no disk for running fills: several of them can
+write between two probes, and the floor leaves room for that.
+
+### A dead store stops the node
+
+The cache store and the lane store each keep a database that refuses every write
+after the first one that fails. Only a new process opens it again. A node on a dead
+store cannot fill, evict or keep its voucher watermarks. So it shuts down in the
+normal order and exits with an error, and its supervisor restarts it.
+
+- **Cache store.** Each eviction tick lists the store. When the listing fails, the
+  driver asks the store to answer an empty request. A store that answers has an
+  entry that it cannot read. The driver counts the failure and skips the tick,
+  because a restart meets the same entry. A store that does not answer is dead.
+- **Lane store.** A background flush that fails in the storage finds the store
+  dead ([ADR 003 § Off-chain voucher state
+  persistence](003-payments.md#off-chain-voucher-state-persistence)).
+
+Once a store is reported dead, each step of the shutdown that waits on a store has
+a time limit of 15 s. A disk call that does not return then cannot hold the exit:
+the process leaves it behind. A final flush of the lane store that fails in the
+storage reports the store dead too, so the node exits with an error. The final
+redeem sweep waits at most 3 s for its own flush, then redeems from memory.
+
+`decdn gateway` runs the same eviction driver. When the driver ends by itself, the
+gateway stops in the same way: it closes its cache store and exits with an error.
 
 ### Pinning, durable operator-evict, and the open-stream pin stay engine-enforced
 
@@ -307,12 +372,16 @@ retention.
 ### Known limitations carried forward
 
 - A `gc_interval_sec` of zero disables periodic GC, so the size ceiling is
-  unenforceable and the boot path only warns.
-- The write path applies no disk-full backpressure. Footprint overshoot is
-  bounded only by the reactive eviction driver and the per-blob
-  `max_blob_size` limit. The free-disk-aware ceiling defends `disk_headroom_mb`
-  of the volume, but reactively: soft-evict plus GC lag means a heavy write
-  burst can cross the margin briefly before the driver claws it back.
+  unenforceable and the boot path only warns. A low disk then ends only when
+  an operator frees space.
+- The free-disk-aware ceiling defends `disk_headroom_mb` of the volume
+  reactively. Soft-evict plus GC lag means a heavy write burst can cross the
+  margin before the driver claws it back. The low-disk stop bounds the burst.
+- The low-disk stop does not bound other writers. A process that fills the
+  volume past the floor can still make a store write fail, and the node then
+  exits. A node that restarts on a full disk can fail to open its stores, and
+  exits again until space returns. A `cache_dir` on its own volume keeps other
+  writers and the node's payment stores out of this.
 - Segment membership lives in memory only. A restart loses it, so every
   cached blob is `Main` after a restart. Only fill admission assigns a
   segment, so a blob that a restart reset stays `Main` until it is evicted.

@@ -32,8 +32,8 @@ use std::time::Duration;
 use alloy::primitives::B256;
 use dashmap::DashMap;
 use decdn_protocol::CHUNK_BYTES;
+use tokio::sync::SetOnce;
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 
 /// How long a paid stream may wait on its client for each chunk of bytes it
 /// pays with, before it counts as stalled (ADR 005 § Stalled streams). It is
@@ -46,6 +46,18 @@ pub const STALL_GRACE: Duration = crate::dispatch::PREEMPT_GRACE;
 /// id, which keeps two streams of one instant apart.
 type WaitKey = (Instant, u64);
 
+/// Why the node ends a stalled stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndCause {
+    /// To make room for another stream.
+    Pressure,
+    /// For the blob that the stream pins, because free disk is low.
+    LowDisk,
+}
+
+/// Set once a stream must end, to the first cause.
+type EndSignal = SetOnce<EndCause>;
+
 /// Node-wide and per-client in-flight serve counts. Held in an `Arc` so a
 /// [`ShedSlot`] can outlive the borrow that created it.
 #[derive(Debug, Default)]
@@ -56,7 +68,7 @@ pub struct ShedState {
     next_slot: AtomicU64,
     /// The end signals of the streams that wait on their client now, the one
     /// that stalls first in front.
-    waiting: Mutex<BTreeMap<WaitKey, CancellationToken>>,
+    waiting: Mutex<BTreeMap<WaitKey, Arc<EndSignal>>>,
 }
 
 impl ShedState {
@@ -88,7 +100,7 @@ impl ShedState {
     }
 
     /// The streams that wait on their client now.
-    fn waiting(&self) -> MutexGuard<'_, BTreeMap<WaitKey, CancellationToken>> {
+    fn waiting(&self) -> MutexGuard<'_, BTreeMap<WaitKey, Arc<EndSignal>>> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -105,6 +117,19 @@ impl ShedState {
     /// ([`SlotWait::ended`]). Returns whether there was one. Each call takes
     /// another stream.
     pub fn end_longest_stalled(&self) -> bool {
+        self.end_first_stalled(EndCause::Pressure)
+    }
+
+    /// [`Self::end_longest_stalled`] on a node whose free disk is low, for the
+    /// blob that the stream pins ([`ShedSlot::ended_for_disk`]).
+    pub fn end_longest_stalled_for_disk(&self) -> bool {
+        self.end_first_stalled(EndCause::LowDisk)
+    }
+
+    /// Take the stream that has been stalled the longest out of the waiting ones
+    /// and tell it to end, in one step under the lock: a stream that was told to
+    /// end never waits again, so it has one cause.
+    fn end_first_stalled(&self, cause: EndCause) -> bool {
         let now = Instant::now();
         let mut waiting = self.waiting();
         let Some(first) = waiting.first_entry() else {
@@ -113,8 +138,7 @@ impl ShedState {
         if first.key().0 > now {
             return false;
         }
-        first.remove().cancel();
-        true
+        first.remove().set(cause).is_ok()
     }
 
     /// Increment both counters and hand back the RAII slot.
@@ -142,7 +166,7 @@ impl ShedState {
             node_wide: false,
             id: self.next_slot.fetch_add(1, Ordering::Relaxed),
             left: Duration::ZERO,
-            ended: CancellationToken::new(),
+            signal: Arc::default(),
         }
     }
 }
@@ -162,8 +186,8 @@ pub struct ShedSlot {
     /// How long the stream may still wait on its client before it stalls, at
     /// most [`STALL_GRACE`].
     left: Duration,
-    /// Set once the stream must end to make room for another.
-    ended: CancellationToken,
+    /// Set once the stream must end.
+    signal: Arc<EndSignal>,
 }
 
 impl ShedSlot {
@@ -181,10 +205,11 @@ impl ShedSlot {
     /// place.
     pub fn wait_on_client(&mut self) -> SlotWait<'_> {
         let stalls_at = Instant::now() + self.left;
-        if self.node_wide && !self.ended.is_cancelled() {
-            self.state
-                .waiting()
-                .insert((stalls_at, self.id), self.ended.clone());
+        if self.node_wide {
+            let mut waiting = self.state.waiting();
+            if !self.signal.initialized() {
+                waiting.insert((stalls_at, self.id), Arc::clone(&self.signal));
+            }
         }
         SlotWait {
             slot: self,
@@ -206,6 +231,13 @@ impl ShedSlot {
     pub const fn forfeit(&mut self) {
         self.left = Duration::ZERO;
     }
+
+    /// Whether the stream was told to end because the node's free disk is low
+    /// ([`ShedState::end_longest_stalled_for_disk`]).
+    #[must_use]
+    pub fn ended_for_disk(&self) -> bool {
+        self.signal.get() == Some(&EndCause::LowDisk)
+    }
 }
 
 /// One wait of a stream on its client, from [`ShedSlot::wait_on_client`].
@@ -224,9 +256,9 @@ impl SlotWait<'_> {
         self.stalls_at
     }
 
-    /// Resolve once the stream must end to make room for another.
+    /// Resolve once the stream must end.
     pub async fn ended(&self) {
-        self.slot.ended.cancelled().await;
+        self.slot.signal.wait().await;
     }
 }
 

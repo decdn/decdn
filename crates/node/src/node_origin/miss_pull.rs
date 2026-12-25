@@ -50,7 +50,7 @@ use decdn_client::{
 use decdn_reputation::Outcome;
 use iroh::{EndpointAddr, PublicKey};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::funder::{NodeFunder, settle_window};
 use super::pull_leg::{DownstreamWait, PrimedHandshake, PullLegTarget};
@@ -844,11 +844,19 @@ pub(crate) async fn run_pull_leg(
 }
 
 /// The fill error for a pull of `[offset, offset + len)` of `hash` that ended
-/// with `err`. A pull that ended at this node's cap on bytes held is the cap's
-/// fill error, so the serve leg delivers what landed and refuses the rest.
+/// with `err`. A pull that ended at this node's cap on bytes held, or because
+/// free disk is low, has its own fill error, so the serve leg delivers what
+/// landed and refuses the rest.
 fn fill_error(err: &anyhow::Error, hash: Hash, offset: u64, len: u64, holders: usize) -> FillError {
     if err.downcast_ref::<decdn_client::BlobTooLarge>().is_some() {
         return FillError::held_bytes_cap(format!("{err:#}"));
+    }
+    if err.chain().any(decdn_cache::ended_on_low_disk) {
+        info!(
+            %hash, offset, len,
+            "node-origin pull ended before the range was filled: free disk is low"
+        );
+        return FillError::low_disk(format!("node-origin pull: {err:#}"));
     }
     if err
         .downcast_ref::<decdn_client::NoAffordableSource>()

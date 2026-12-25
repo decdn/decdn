@@ -47,7 +47,7 @@ async fn admitting_cache(
 }
 
 /// A cache in `dir` holding `payloads`, inserted in order, and their hashes.
-async fn seeded_cache(
+pub(super) async fn seeded_cache(
     dir: &std::path::Path,
     payloads: &[Vec<u8>],
 ) -> anyhow::Result<(CacheEngine, Vec<Hash>)> {
@@ -325,7 +325,7 @@ async fn disk_clamp_drives_eviction_below_configured_size() -> anyhow::Result<()
         &policy,
         &on_release,
     )
-    .await;
+    .await?;
 
     let remaining = cache.eviction_candidates();
     assert!(
@@ -380,7 +380,7 @@ async fn restarted_over_limit_cache_evicts_without_traffic() -> anyhow::Result<(
         &policy,
         &on_release,
     )
-    .await;
+    .await?;
 
     anyhow::ensure!(
         metrics.evictions.get() > 0,

@@ -3265,8 +3265,13 @@ fn store_with_one_owed_lane() -> Result<(Arc<dyn PoolStateStore>, Address, U256)
     Ok((store, me, owed))
 }
 
-/// An in-memory lane store whose `flush` always fails.
-struct FailingFlushStore(decdn_incentive::MemoryPoolStateStore);
+/// An in-memory lane store whose `flush` always fails. With a receiver it first
+/// waits until the test drops the sender, as a write to a disk that does not
+/// answer.
+struct FailingFlushStore(
+    decdn_incentive::MemoryPoolStateStore,
+    Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+);
 
 impl PoolStateStore for FailingFlushStore {
     fn load_all(&self) -> Result<Vec<LaneState>, StoreError> {
@@ -3290,6 +3295,9 @@ impl PoolStateStore for FailingFlushStore {
     }
 
     fn flush(&self) -> Result<(), StoreError> {
+        if let Some(hung) = &self.1 {
+            let _ = hung.lock().map(|hung| hung.recv());
+        }
         Err(StoreError::Backend("flush refused".into()))
     }
 }
@@ -3390,16 +3398,33 @@ async fn shutdown_sweep_submits_redeem_many_for_an_unsettled_lane() -> Result<()
 /// at the floor.
 #[tokio::test]
 async fn shutdown_sweep_redeems_despite_a_failed_flush() -> Result<()> {
+    shutdown_sweep_redeems_past_a_flush(None).await
+}
+
+/// Nor a flush that does not end, as on a disk that does not answer: the sweep
+/// leaves it behind well inside the shutdown deadline.
+#[tokio::test]
+async fn shutdown_sweep_redeems_despite_a_flush_that_hangs() -> Result<()> {
+    let (_hold, hung) = std::sync::mpsc::channel();
+    shutdown_sweep_redeems_past_a_flush(Some(std::sync::Mutex::new(hung))).await
+}
+
+/// Shut a service down over one owed lane and a [`FailingFlushStore`] with
+/// `hangs`, and check that the lane's `redeemMany` was tried.
+async fn shutdown_sweep_redeems_past_a_flush(
+    hangs: Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+) -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     let store: Arc<dyn PoolStateStore> = Arc::new(FailingFlushStore(
         decdn_incentive::MemoryPoolStateStore::new(),
+        hangs,
     ));
     let (me, owed) = seed_one_owed_lane(store.as_ref())?;
     let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0)]]);
     asserter.push_failure(alloy_json_rpc::ErrorPayload::internal_error());
     let svc = shutdown_service(contract, store, me, owed, Arc::clone(&metrics));
 
-    svc.shutdown(Duration::from_secs(5)).await;
+    svc.shutdown(Duration::from_secs(15)).await;
 
     assert_eq!(
         asserter.read_q().len(),
@@ -4086,6 +4111,7 @@ async fn a_failed_strict_flush_skips_the_submit_without_a_chain_fault() -> Resul
     let metrics = Arc::new(Metrics::new());
     let store: Arc<dyn PoolStateStore> = Arc::new(FailingFlushStore(
         decdn_incentive::MemoryPoolStateStore::new(),
+        None,
     ));
     let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0)]]);
 
@@ -4251,6 +4277,7 @@ async fn a_capped_cycle_records_no_unpaid_money_as_paid() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     let store: Arc<dyn PoolStateStore> = Arc::new(FailingFlushStore(
         decdn_incentive::MemoryPoolStateStore::new(),
+        None,
     ));
     let mut plans = Vec::new();
     for signer in 50..53 {
@@ -4396,6 +4423,7 @@ async fn a_lane_on_an_unknown_open_pool_is_seeded_and_kept() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     let store: Arc<dyn PoolStateStore> = Arc::new(FailingFlushStore(
         decdn_incentive::MemoryPoolStateStore::new(),
+        None,
     ));
     let projection = PoolProjection::new();
     let (contract, asserter) = mocked_contract();
@@ -4453,6 +4481,7 @@ async fn a_faulted_pool_read_leaves_known_pools_to_redeem() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     let store: Arc<dyn PoolStateStore> = Arc::new(FailingFlushStore(
         decdn_incentive::MemoryPoolStateStore::new(),
+        None,
     ));
     let projection = PoolProjection::new();
     projection.record_read(PoolId::from([1u8; 32]), seed(u64::MAX, 0));
@@ -5078,6 +5107,7 @@ async fn a_failed_read_stays_a_chain_fault_past_a_failed_strict_flush() -> Resul
     let metrics = Arc::new(Metrics::new());
     let store: Arc<dyn PoolStateStore> = Arc::new(FailingFlushStore(
         decdn_incentive::MemoryPoolStateStore::new(),
+        None,
     ));
     // An empty queue fails the watermark read.
     let (contract, _asserter) = mocked_getwatermarks_pool(&[]);

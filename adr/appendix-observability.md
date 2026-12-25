@@ -41,7 +41,7 @@ The node exports every metric in Prometheus text format on `/metrics` at a confi
 
 ### Metric Registry
 
-The node exports far more series than this registry lists. The registry lists only the **required** (M-tier) metrics: notice-list compliance, delivery accountability, payment, and chain-read health. A node exports each of them from startup. The `adr_registry_names_are_exported` test in `crates/node/src/metrics/tests.rs` fails when a row names a series the node does not export. Every other series is recommended, and its doc comment in code is its definition.
+The node exports far more series than this registry lists. The registry lists only the **required** (M-tier) metrics: notice-list compliance, delivery accountability, cache disk, payment, and chain-read health. A node exports each of them from startup. The `adr_registry_names_are_exported` test in `crates/node/src/metrics/tests.rs` fails when a row names a series the node does not export. Every other series is recommended, and its doc comment in code is its definition.
 
 | Metric | Type | Tier | Status |
 |--------|------|------|--------|
@@ -51,6 +51,7 @@ The node exports far more series than this registry lists. The registry lists on
 | `decdn_bytes_served_total` | Counter | M | live |
 | `decdn_bytes_received_total` | Counter | M | live |
 | `decdn_cache_bytes` | Gauge | M | live |
+| `decdn_disk_low` | Gauge | M | live |
 | `decdn_serve_cache_hit_total` | Counter | M | live |
 | `decdn_serve_cache_miss_total` | Counter | M | live |
 | `decdn_open_collection_latency_seconds` | Histogram | M | live |
@@ -90,6 +91,8 @@ The node reads chain state with `eth_call` only, one refresh loop per projection
 | `(decdn_operator_registry_last_resync_timestamp_seconds > 0) and (time() - decdn_operator_registry_last_resync_timestamp_seconds > 15m)` | ✓ | sustained | No registry refresh succeeded in three intervals. The cached participating set can drift and mis-admit DHT `Store`s. Check the provider's `eth_call` path. |
 | `(decdn_origin_seat_last_reseed_timestamp_seconds > 0) and (time() - decdn_origin_seat_last_reseed_timestamp_seconds > 30m)` | ✓ | sustained | The seated-origin set is stale. If `decdn_origin_seat_reseed_failures_total` rises, the reads fail: fix the provider and do not restart (the boot read cannot finish). If the counter is flat, the loop stopped: restart the daemon. |
 | `(decdn_blacklist_watcher_last_tick_timestamp_seconds > 0) and (time() - decdn_blacklist_watcher_last_tick_timestamp_seconds > 3 × poll_interval)` | ✓ | sustained | No notice-list poll succeeded in three intervals. The node can serve content whose tag a followed list added since. Check the provider, then restart the daemon. |
+| `decdn_disk_low` | `== 1` for 10 m | — | The free disk of the cache volume is below 2 GiB. The node stores nothing and refuses every miss. `decdn_load_shed_refused_low_disk_total` counts the misses, and `decdn_serve_stream_midstream_low_disk_total` counts the streams whose fill stopped, and `decdn_serve_stream_low_disk_stalled_total` counts the stalled streams that it ends. Free disk space, or give `cache.cache_dir` its own volume. |
+| `increase(decdn_cache_size_measure_failures_total[15m])` | > 0 | > 0 sustained | The node cannot list its cache store, so it does not enforce the cache ceiling. The node keeps running, because one unreadable entry causes this. Read the `WARN` line for the cause. |
 | `decdn_blacklist_enforcement_failures_total` (rate) | > 0 | > 0 sustained | A listed blob is refused but stays on disk. Check disk health. |
 | `increase(decdn_blacklist_ledger_poll_failures_total[1h])` | > 0 | > 0 sustained | New takedowns wait. Check the provider's `eth_call` path and its `safe` block support. |
 | `increase(decdn_operator_registry_resync_failures_total[1h])` | > 0 | > 0 sustained | Registry refreshes fail. Check the provider's `eth_call` path. |

@@ -25,22 +25,34 @@ Companion assets (the four dashboards and the alert rules live in
 
 ## Disk full
 
-**Symptoms:** origin pull-through fails with I/O errors; cache writes blocked;
-new content cannot be admitted.
+**Symptoms:** the node refuses every cache miss with `NotFound` and still serves
+hits. The log has `free disk on the cache volume is low`. On a disk with no space
+at all, the node can exit, and a restart can fail to open its stores.
+
+The node stops storing while the cache volume has less than 2 GiB free
+([ADR 040 § Low disk](../adr/040-cache-policy.md#low-disk)). It keeps evicting,
+and it takes misses again by itself once 2 GiB are free. Allow one
+`cache.gc_interval_sec` (default 300 s) for evicted blobs to leave the disk.
 
 **Detect:**
 
+- `decdn_disk_low` is `1` while the free disk is low.
+  `decdn_load_shed_refused_low_disk_total` counts the refused misses,
+  `decdn_serve_stream_midstream_low_disk_total` counts the streams that ended
+  because their fill stopped, and
+  `decdn_serve_stream_low_disk_stalled_total` counts the stalled streams that the
+  node ended so that eviction can take their blobs.
 - `df -h $cache_dir` against the configured `cache.cache_dir` — the
   host-level ground truth.
 - In-node, `decdn_cache_bytes` (current on-disk footprint) against
-  `decdn_cache_size_limit_bytes` (the configured `cache.cache_size_mb`
-  ceiling) shows headroom, and `decdn_cache_gc_bytes_reclaimed_total` shows
+  `decdn_cache_size_limit_bytes` (`cache.cache_size_mb`, less what keeps
+  `cache.disk_headroom_mb` and never under 2 GiB free) shows headroom, and `decdn_cache_gc_bytes_reclaimed_total` shows
   eviction keeping up. That counter reads low: it misses blobs created and
   swept within one GC pass. A footprint pinned at the ceiling with reclaim
   flat means eviction is starved — confirm `cache.gc_interval_sec` is
   non-zero.
-- Existing alert `DecdnServeInternalErrorRate` will fire downstream once
-  origin writes start to fail, but it is not capacity-specific.
+- If the footprint is small and the disk is still low, another process fills the
+  volume. Give `cache.cache_dir` its own volume.
 
 **Remediate:**
 
@@ -59,6 +71,34 @@ new content cannot be admitted.
 3. If pruning manually, prefer evicting whole blob files — never truncate.
    Truncated bytes fail BLAKE3 verification on read, so the node cannot
    serve them.
+
+## A store is dead
+
+**Symptoms:** the node shuts down by itself and exits non-zero. The log has
+`a store is dead; the node must restart` with `store="cache store"` or
+`store="lane store"`, then `shutdown signal received` with `signal=store-failed`.
+
+A store refuses every write after the first one that fails, most often because the
+disk is full or faulty. Only a new process opens it again
+([ADR 040 § A dead store stops the node](../adr/040-cache-policy.md#a-dead-store-stops-the-node)).
+The shutdown still redeems from memory each lane that holds enough to redeem, for as
+long as the shutdown sweep runs (15 s, of which it waits at most 3 s for the flush of
+the lane store).
+
+`decdn gateway` exits in the same way when its cache store dies, with
+`the gateway's cache store is dead` in its last line.
+
+**Remediate:**
+
+1. Read the `error` field of that line. For a full disk, see
+   [Disk full](#disk-full). For an I/O error, check the disk.
+2. Let the supervisor restart the node, or start it by hand. A node that exits
+   again at once cannot open the store: the cause still stands.
+
+A node that only counts `decdn_cache_size_measure_failures_total` does not exit. One
+cache entry that it cannot read fails each listing, and the node then enforces no
+cache ceiling. The entry survives a restart: stop the node, move `cache.cache_dir`
+aside and start it on an empty cache.
 
 ## RPC unreachable
 

@@ -20,6 +20,25 @@ fn sample(pool_id_byte: u8, signer_byte: u8) -> LaneState {
 }
 
 #[test]
+fn only_a_failure_of_the_storage_is_a_storage_fault() {
+    for (err, fault) in [
+        (StoreError::Io(std::io::ErrorKind::StorageFull.into()), true),
+        (StoreError::Backend("commit".into()), true),
+        (StoreError::Codec("encode".into()), false),
+        (
+            StoreError::Corrupt {
+                pool_id: None,
+                detail: "row".into(),
+            },
+            false,
+        ),
+        (StoreError::Absent { path: "x".into() }, false),
+    ] {
+        assert_eq!(err.is_storage_fault(), fault, "{err}");
+    }
+}
+
+#[test]
 fn record_does_not_regress_the_registered_terms() -> Result<(), StoreError> {
     let store = MemoryPoolStateStore::new();
     let mut st = sample(1, 2);

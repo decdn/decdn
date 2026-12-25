@@ -373,9 +373,10 @@ pub struct CacheConfig {
     /// `cache_dir` volume, defended against *any* process, not just this cache
     /// (#1930). Absent => [`crate::config::DEFAULT_DISK_HEADROOM_MB`] (8192, 8
     /// GiB). Each tick the effective ceiling is
-    /// `footprint + max(0, free_disk - disk_headroom_mb)`, capped by
+    /// `footprint + max(0, free_disk - headroom)`, capped by
     /// [`Self::cache_size_mb`]; below the headroom the driver evicts to claw disk
-    /// back. `0` opts out of the disk clamp (only `cache_size_mb` binds). A slow
+    /// back. A value below 2 GiB, `0` included, keeps 2 GiB: below that much free
+    /// disk the node stores nothing and refuses cache misses. A slow
     /// soft-evict/GC cycle means the margin is defended reactively, so keep it
     /// comfortably above one GC interval's worth of writes.
     pub disk_headroom_mb: Option<u64>,

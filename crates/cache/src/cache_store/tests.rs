@@ -214,6 +214,41 @@ async fn a_fault_parked_after_the_last_byte_outranks_a_clean_admit() {
     assert_eq!(admitted.load(Ordering::SeqCst), 0);
 }
 
+/// A leg that this side's store cuts short still delivered the groups that
+/// landed, so the hook counts them.
+#[tokio::test]
+async fn a_leg_that_a_low_disk_ends_counts_what_landed() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(&dir).await;
+    let total = 4 * CHUNK_GROUP_BYTES;
+    let (root, _, range, wire) = wire(total, 0, total);
+    let admitted = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&admitted);
+    let store = CacheStore::new(engine.clone(), Hash::from_bytes(root), total).on_admitted(
+        Arc::new(move |bytes| {
+            counted.fetch_add(bytes, Ordering::SeqCst);
+        }),
+    );
+    let gets_low = |_| {
+        engine.set_low_disk(true);
+    };
+    let err = IngestStore::ingest_stream(
+        &store,
+        &range,
+        MemReader::new(wire),
+        Some(&gets_low),
+        total,
+        None,
+    )
+    .await
+    .err()
+    .expect("the store takes no more bytes");
+    assert!(err.chain().any(crate::ended_on_low_disk), "{err:#}");
+    let held = engine.present_ranges(Hash::from_bytes(root)).await.unwrap();
+    assert!(held.held_bytes() > 0 && held.held_bytes() < total);
+    assert_eq!(admitted.load(Ordering::SeqCst), held.held_bytes());
+}
+
 /// Bytes that do not verify, with no fault parked, are a `HashMismatch`.
 #[tokio::test]
 async fn corrupt_bytes_are_a_hash_mismatch() {

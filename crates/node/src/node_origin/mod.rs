@@ -2312,7 +2312,8 @@ const _: () = assert!(WEDGED_PROVIDER_SUPPRESSION_SECS > REFUSAL_SUPPRESSION_TTL
 ///
 /// A `NotFound` after delivered bytes is backpressure too: a loaded upstream ends
 /// a stalled stream with it to make room for another (ADR 005 § Stalled
-/// streams). A leg that ends in a refusal does not restore the pull's wait
+/// streams), and one whose disk is low ends a stream with it (ADR 040 § Low
+/// disk). A leg that ends in a refusal does not restore the pull's wait
 /// budget, whatever it delivered, so a source that serves some bytes and then
 /// refuses each time still leaves the pull.
 ///

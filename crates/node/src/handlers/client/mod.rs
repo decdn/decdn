@@ -598,8 +598,8 @@ enum ServeRejectReason {
     /// `NotFound` as no fault).
     LoadShedHit,
     /// A serve in the miss tier shed under node overload — concurrency pressure,
-    /// per-client fairness, egress saturation, or, on an origin-only node, a
-    /// spent presence-read budget. See [`Self::LoadShedHit`].
+    /// per-client fairness, egress saturation, a low free disk, or, on an
+    /// origin-only node, a spent presence-read budget. See [`Self::LoadShedHit`].
     LoadShedMiss,
     /// The requested range starts at or past the blob's proven size. Ships
     /// [`StreamError::Declined`] (ADR 005 §Open-time refusal classes).
@@ -2516,8 +2516,8 @@ enum VoucherStop {
     /// The node dropped the stream's lane, so it took no proof. Nothing was
     /// written.
     LaneDropped,
-    /// No proof came, and the stream must end to make room for another: it has
-    /// stalled on a pressured node. Nothing was written.
+    /// No proof came, and the stalled stream must end: to make room for another on
+    /// a pressured node, or because free disk is low. Nothing was written.
     Stalled,
 }
 
