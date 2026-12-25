@@ -199,8 +199,8 @@ pub struct ResolvedCache {
     pub cache_size_mb: u64,
     /// Free disk in megabytes the eviction driver keeps unused on the
     /// `cache_dir` volume, defended against any process (#1930). Default
-    /// [`crate::config::DEFAULT_DISK_HEADROOM_MB`]; `0` opts out of the disk
-    /// clamp so only [`Self::cache_size_mb`] binds.
+    /// [`crate::config::DEFAULT_DISK_HEADROOM_MB`]; a value below 2 GiB, `0`
+    /// included, keeps 2 GiB.
     pub disk_headroom_mb: u64,
     /// Cap on the bytes of one blob the node holds, in megabytes. The node
     /// serves a blob of any size from its own origin: past the cap it streams

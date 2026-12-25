@@ -734,6 +734,9 @@ struct Inner {
     /// Throughput floor, in bytes per second, that the rest of that budget
     /// scales with. `0` means no budget.
     origin_read_min_bps: AtomicU64,
+    /// Whether free disk on the store's volume is low
+    /// ([`CacheEngine::set_low_disk`]).
+    low_disk: AtomicBool,
 }
 
 // `PinnedHashes` and `PinDiff` moved to the `decdn-config-types` leaf
@@ -1061,7 +1064,8 @@ pub struct AdmitControl<'a> {
     /// fit, and every leaf after it, goes to the admit's session by
     /// [`crate::FillSession::pass_leaf`] instead of the store, with no proof
     /// node of its own. `None` stores every leaf. An admit with no session
-    /// stores every leaf too.
+    /// stores every leaf too. While free disk is low
+    /// ([`CacheEngine::set_low_disk`]) no leaf fits a budget.
     pub store_budget: Option<u64>,
 }
 
@@ -1093,10 +1097,15 @@ impl std::fmt::Debug for AdmitControl<'_> {
 
 /// Routes each verified item of one admit under [`AdmitControl::store_budget`]:
 /// into the store while the leaves fit, else to the admit's session.
+///
+/// Proof nodes go to the store only with the leaf they prove, budget or not: a
+/// node with no leaf makes no byte readable. An admit that ends early loses
+/// nothing by it, because every pull carries the whole proof of its own range.
 struct StoreRouter {
-    /// The leaf bytes the admit may store; `None` stores every item.
+    /// The leaf bytes the admit may store; `None` stores every leaf.
     budget: Option<u64>,
-    /// The proof nodes that wait for their leaf to decide where they go.
+    /// The proof nodes that wait for their leaf. An admit that ends before the
+    /// leaf drops them.
     waiting: Vec<BaoContentItem>,
     /// The leaf bytes stored so far.
     stored: u64,
@@ -1126,6 +1135,13 @@ impl StoreRouter {
         }
     }
 
+    /// Store no leaf from here on, and return whether the later leaves have a
+    /// session to go to instead. They have one under a budget only.
+    const fn pass_the_rest(&mut self) -> bool {
+        self.passing = self.budget.is_some();
+        self.passing
+    }
+
     /// The items to send to the store for `item`. A proof node waits for its
     /// leaf. A leaf that fits goes to the store with the nodes before it. A leaf
     /// that does not goes to `session`, which already holds those nodes.
@@ -1134,9 +1150,6 @@ impl StoreRouter {
         item: BaoContentItem,
         session: Option<&Arc<crate::FillSession>>,
     ) -> Vec<BaoContentItem> {
-        let Some(budget) = self.budget else {
-            return vec![item];
-        };
         match item {
             BaoContentItem::Parent(_) => {
                 self.waiting.push(item);
@@ -1144,7 +1157,10 @@ impl StoreRouter {
             }
             BaoContentItem::Leaf(leaf) => {
                 let len = u64::try_from(leaf.data.len()).unwrap_or(u64::MAX);
-                self.passing = self.passing || self.stored.saturating_add(len) > budget;
+                self.passing = self.passing
+                    || self
+                        .budget
+                        .is_some_and(|budget| self.stored.saturating_add(len) > budget);
                 if self.passing {
                     self.waiting.clear();
                     if let Some(session) = session {
@@ -1974,6 +1990,7 @@ impl CacheEngine {
                 size_proofs: SizeProofMemo::new(SIZE_PROOF_ENTRIES),
                 presence_flights: Flights::default(),
                 recency_seeded: AtomicBool::new(false),
+                low_disk: AtomicBool::new(false),
                 outboard_flights: Flights::default(),
                 origin_read_head_start_ms: AtomicU64::new(0),
                 origin_read_min_bps: AtomicU64::new(0),
@@ -2165,6 +2182,23 @@ impl CacheEngine {
             .await
             .map_or(0, |present| present.held_bytes());
         Some(cap.saturating_sub(held))
+    }
+
+    /// Record whether free disk on the store's volume is low, and return whether
+    /// that is a change. While it is low, no fill stores bytes: an admit ends
+    /// with [`CacheError::Store`], and an admit under a store budget hands its
+    /// leaves to its session ([`AdmitControl::store_budget`]). Reads, evictions
+    /// and garbage collection go on. The caller probes the disk; the engine
+    /// starts with the flag off.
+    pub fn set_low_disk(&self, low: bool) -> bool {
+        self.inner.low_disk.swap(low, Ordering::Relaxed) != low
+    }
+
+    /// Whether free disk on the store's volume is low
+    /// ([`Self::set_low_disk`]).
+    #[must_use]
+    pub fn is_low_disk(&self) -> bool {
+        self.inner.low_disk.load(Ordering::Relaxed)
     }
 
     /// Is `hash` currently pinned? Cheap O(1) lookup against the live set.
@@ -5077,13 +5111,17 @@ impl CacheEngine {
     /// not reach into the private store handle. Records recency, like every
     /// fill path, so the partial it leaves is an eviction candidate. An admit
     /// that completes a discovery block announces the hash on
-    /// [`Self::subscribe_inserts`].
+    /// [`Self::subscribe_inserts`]. It stores nothing while free disk is low
+    /// ([`Self::set_low_disk`]).
     pub async fn admit_bao(
         &self,
         hash: Hash,
         chunk_ranges: bao_tree::ChunkRanges,
         bao_bytes: bytes::Bytes,
     ) -> CacheResult<()> {
+        if self.is_low_disk() {
+            return Err(low_disk_fault());
+        }
         let imported = self
             .inner
             .store
@@ -5116,9 +5154,10 @@ impl CacheEngine {
     ///
     /// Drives `bao_tree`'s [`ResponseDecoder`] directly over the header-less wire
     /// (ADR 038 — the size is the trusted `total_bytes`, not an in-band prefix),
-    /// forwarding each decoded [`BaoContentItem`] to iroh-blobs' `import_bao`
-    /// handle. The decoder pulls one chunk at a time and the import channel
-    /// backpressures, so memory stays O(one item), not O(range size).
+    /// forwarding each leaf, with the proof nodes before it, to iroh-blobs'
+    /// `import_bao` handle. The decoder pulls one chunk at a time and the import
+    /// channel backpressures, so memory stays O(one leaf and its proof nodes), not
+    /// O(range size).
     ///
     /// When a serve leg shares this fill (`session`), the decoder's `Parent` items
     /// ARE the outboard proof nodes, so they are captured into the shared session
@@ -5133,12 +5172,15 @@ impl CacheEngine {
     ///
     /// - [`CacheError::VerifyFailed`] — the decoder rejected a chunk group or
     ///   parent hash against the root `hash`: the forwarded bytes are corrupt
-    ///   (a lying upstream). Nothing is admitted.
+    ///   (a lying upstream). The leaves verified before the fault stay in the
+    ///   store.
     /// - [`CacheError::Feed`] — a truncated or failed feed off `reader`, or a zero
     ///   `total_bytes` for a non-empty `hash`: the sender's fault (distinct from
     ///   corruption — see `classify_admit_decode_error`).
     /// - [`CacheError::Store`] — a fault of this node's store or its import
-    ///   channel.
+    ///   channel, or free disk that is low ([`Self::set_low_disk`]). A low disk
+    ///   ends the admit after the leaf that landed last, and the store keeps
+    ///   every leaf up to it.
     ///
     /// The `reader` is carried on BOTH result arms: `Ok(reader)` on success and
     /// `Err((reader, err))` on failure. The error arm hands it back so the
@@ -5196,6 +5238,7 @@ impl CacheEngine {
     ///
     /// As [`Self::admit_bao_stream`], plus [`CacheError::Internal`] for a
     /// controlled admit over more than one span, before any byte is read.
+    #[allow(clippy::too_many_lines)] // one decode pass, with every way it can end
     pub async fn admit_bao_stream_until<R>(
         &self,
         hash: Hash,
@@ -5227,6 +5270,11 @@ impl CacheEngine {
                 )),
             ));
         };
+        // A store budget binds only with a session to hand the leaves past it to.
+        let mut router = StoreRouter::new(control.store_budget.filter(|_| session.is_some()));
+        if self.is_low_disk() && !router.pass_the_rest() {
+            return Err((reader, low_disk_fault()));
+        }
         let tree = bao_tree::BaoTree::new(total_bytes, crate::range_pull::IROH_BLOCK_SIZE);
         let capture_into = session.cloned();
         let admitted = chunk_ranges.clone();
@@ -5256,8 +5304,6 @@ impl CacheEngine {
         let tx = handle.tx;
         let rx = handle.rx;
 
-        // A store budget binds only with a session to hand the leaves past it to.
-        let mut router = StoreRouter::new(control.store_budget.filter(|_| capture_into.is_some()));
         let driver = async move {
             let mut decoder = ResponseDecoder::new(hash.into(), chunk_ranges, tree, reader);
             let mut pairs = Vec::new();
@@ -5272,7 +5318,11 @@ impl CacheEngine {
                             // feed. Recover the reader and surface the decoder's
                             // `io::Error` for classification.
                             Err(e) => {
-                                break (rest.finish(), Err(std::io::Error::from(e)), false);
+                                break (
+                                    rest.finish(),
+                                    Err(std::io::Error::from(e)),
+                                    Ok(AdmitEnd::Drained),
+                                );
                             }
                         };
                         let leaf_end = StoreRouter::leaf_end(&item);
@@ -5296,7 +5346,7 @@ impl CacheEngine {
                         if !sent {
                             // The store import ended before this item landed — its
                             // result (awaited below) explains why. Recover the reader.
-                            break (rest.finish(), Ok(pairs), false);
+                            break (rest.finish(), Ok(pairs), Ok(AdmitEnd::Drained));
                         }
                         if let Some(end) = leaf_end {
                             verified_end = verified_end.max(end);
@@ -5312,30 +5362,39 @@ impl CacheEngine {
                                     .stop_at
                                     .is_some_and(|stop| verified_end >= stop.load(Ordering::SeqCst))
                             {
-                                break (rest.finish(), Ok(pairs), true);
+                                break (rest.finish(), Ok(pairs), Ok(AdmitEnd::Stopped));
+                            }
+                            // A low disk takes no leaf after this one: hand the
+                            // rest over, or stop where a lowered end would.
+                            if verified_end < ranges_end
+                                && self.is_low_disk()
+                                && !router.pass_the_rest()
+                            {
+                                break (rest.finish(), Ok(pairs), Err(low_disk_fault()));
                             }
                         }
                         decoder = rest;
                     }
-                    ResponseDecoderNext::Done(reader) => break (reader, Ok(pairs), false),
+                    ResponseDecoderNext::Done(reader) => {
+                        break (reader, Ok(pairs), Ok(AdmitEnd::Drained));
+                    }
                 }
             }
             // `tx` drops here, ending the fed item stream so the store finalizes.
         };
         // Await the store's result concurrently with the decode: the item channel is
         // bounded, so the store must drain it while the driver fills it.
-        let ((reader, decode_res, stopped), store_res) = tokio::join!(driver, rx);
+        let ((reader, decode_res, end), store_res) = tokio::join!(driver, rx);
 
         let finished = self
             .settle_admit(hash, total_bytes, decode_res, store_res, session)
             .await;
-        // On success and failure alike: the store keeps every item it verified
-        // before a fault, and a gap-fill retry admits only the missing ranges, so
+        // On success and failure alike: the store keeps every verified leaf
+        // within its budget, and a gap-fill retry admits only the missing ranges, so
         // a block this admit completed is announced here or not at all.
         self.announce_completed_blocks(hash, &admitted).await;
-        match finished {
-            Ok(()) if stopped => Ok((reader, AdmitEnd::Stopped)),
-            Ok(()) => Ok((reader, AdmitEnd::Drained)),
+        match finished.and(end) {
+            Ok(end) => Ok((reader, end)),
             Err(e) => Err((reader, e)),
         }
     }
@@ -5358,7 +5417,17 @@ impl CacheEngine {
         // truncated feed) and wins over the store side.
         let pairs = match decode_res {
             Ok(pairs) => pairs,
-            Err(io_err) => return Err(classify_admit_decode_error(hash, io_err)),
+            Err(io_err) => {
+                if let Ok(Err(e)) = store_res {
+                    let e = anyhow::Error::from(e);
+                    tracing::warn!(
+                        %hash,
+                        error = %format_args!("{e:#}"),
+                        "the store import failed too, behind a decode fault"
+                    );
+                }
+                return Err(classify_admit_decode_error(hash, io_err));
+            }
         };
         // Then the store's own result, or a dropped receiver (the store task died).
         match store_res {
@@ -5700,6 +5769,21 @@ impl CacheEngine {
             self.inner.metrics.as_deref(),
         )
         .await
+    }
+
+    /// Ask the store's metadata task for an answer to an empty request. The
+    /// store reaches its database only through that task, so a failure means
+    /// that it cannot list, fill or evict again in this process.
+    ///
+    /// # Errors
+    ///
+    /// [`CacheError::Store`] when the task is gone.
+    pub(crate) async fn check_store(&self) -> CacheResult<()> {
+        self.inner.store.sync_db().await.map_err(|e| {
+            CacheError::Store(
+                anyhow::Error::from(e).context("the blob store's metadata task has stopped"),
+            )
+        })
     }
 
     /// Total on-disk bytes across all blobs, the sum of
@@ -6187,6 +6271,12 @@ fn export_cut_short(err: &std::io::Error) -> bool {
     err.to_string() == EXPORT_CUT_SHORT
 }
 
+/// The fault of a fill that stores no more bytes because free disk is low
+/// ([`CacheEngine::set_low_disk`]).
+fn low_disk_fault() -> CacheError {
+    CacheError::Store(anyhow::Error::new(crate::error::LowDisk::default()))
+}
+
 /// Classify the `io::Error` [`CacheEngine::admit_bao_stream`]'s decoder surfaces. A
 /// genuine bao verify rejection (chunk-group or parent hash mismatch) is an
 /// `io::Error` of kind `InvalidData` (see `bao_tree::io::error::DecodeError`'s
@@ -6295,3 +6385,6 @@ mod presence_tests;
     clippy::cast_possible_truncation
 )] // tests; test blob bytes are `i % 251`
 mod meta_tests;
+
+#[cfg(test)]
+mod low_disk_tests;

@@ -1187,40 +1187,26 @@ impl PoolStateStore for PersistentPoolStateStore {
     fn flush(&self) -> Result<(), StoreError> {
         // Drain the work-list, deduplicating: a lane touched N times since the
         // last flush sits in the queue N times, but we re-read its slot once.
-        let mut drained: HashSet<LaneKey> = HashSet::new();
-        while let Some(key) = self.dirty.pop() {
-            drained.insert(key);
-        }
-        if drained.is_empty() {
+        // Every key goes back unless the commit succeeds.
+        let drained = Drained::take(&self.dirty);
+        if drained.keys.is_empty() {
             return Ok(());
         }
 
         let mut writes: Vec<(LaneKey, Vec<u8>)> = Vec::new();
         let mut tombstones: Vec<LaneKey> = Vec::new();
-        for key in &drained {
+        for key in &drained.keys {
             // Clone the slot out under the shard lock, then release it before
             // encoding so a concurrent `record` on this lane never waits on the
             // postcard encode.
             let slot = self.lanes.get(key).map(|entry| entry.value().clone());
             match slot {
                 Some(LaneSlot::Live(state)) => {
-                    match postcard::to_allocvec(&StoredLaneState::from(&state)) {
-                        Ok(encoded) => writes.push((*key, encoded)),
-                        Err(err) => {
-                            // Nothing has been committed yet, but the drain
-                            // already emptied these keys out of the work-list.
-                            // Re-push every drained key so the next flush retries
-                            // them — an early return here without the re-push
-                            // would leave the un-encoded lanes permanently
-                            // "clean" and never reach disk.
-                            for key in &drained {
-                                self.dirty.push(*key);
-                            }
-                            return Err(StoreError::Codec(format!(
-                                "postcard encode failed: {err}"
-                            )));
-                        }
-                    }
+                    let encoded =
+                        postcard::to_allocvec(&StoredLaneState::from(&state)).map_err(|err| {
+                            StoreError::Codec(format!("postcard encode failed: {err}"))
+                        })?;
+                    writes.push((*key, encoded));
                 }
                 Some(LaneSlot::Tombstoned) => tombstones.push(*key),
                 // Drained key with no slot: a `forget` re-pushed this key after a
@@ -1236,17 +1222,6 @@ impl PoolStateStore for PersistentPoolStateStore {
 
         // Fsynced commit with NO lane shard lock held.
         if let Err(err) = self.commit_snapshot(&snapshot) {
-            // The commit failed after the work-list was drained. Re-push the
-            // snapshotted keys so the next flush retries them (the background
-            // flusher logs "retrying next tick"). A concurrent `record`/`forget`
-            // that superseded a key in the meantime keeps its newer slot; the
-            // re-pushed key just re-reads whatever `lanes` now holds.
-            for (key, _) in &snapshot.writes {
-                self.dirty.push(*key);
-            }
-            for key in &snapshot.tombstones {
-                self.dirty.push(*key);
-            }
             tracing::warn!(
                 dirty_lanes = snapshot.writes.len() + snapshot.tombstones.len(),
                 error = %err,
@@ -1254,6 +1229,7 @@ impl PoolStateStore for PersistentPoolStateStore {
             );
             return Err(err);
         }
+        drained.committed();
 
         // Commit succeeded: reap tombstoned slots whose row is now gone. Guard
         // with `remove_if` so a `record` that resurrected the lane to `Live`
@@ -1263,6 +1239,37 @@ impl PoolStateStore for PersistentPoolStateStore {
                 .remove_if(key, |_, slot| matches!(slot, LaneSlot::Tombstoned));
         }
         Ok(())
+    }
+}
+
+/// The keys that one flush took out of the dirty work-list. They go back when
+/// this drops, so a flush that fails or panics loses no lane: a key left out of
+/// the list would read as clean and never reach disk. A concurrent
+/// `record`/`forget` that superseded a key in the meantime keeps its newer slot;
+/// the key just re-reads whatever `lanes` then holds.
+struct Drained<'a> {
+    dirty: &'a SegQueue<LaneKey>,
+    keys: HashSet<LaneKey>,
+}
+
+impl<'a> Drained<'a> {
+    /// Take every key out of `dirty`.
+    fn take(dirty: &'a SegQueue<LaneKey>) -> Self {
+        let keys = std::iter::from_fn(|| dirty.pop()).collect();
+        Self { dirty, keys }
+    }
+
+    /// The keys are on disk, so none goes back.
+    fn committed(mut self) {
+        self.keys.clear();
+    }
+}
+
+impl Drop for Drained<'_> {
+    fn drop(&mut self) {
+        for key in self.keys.drain() {
+            self.dirty.push(key);
+        }
     }
 }
 

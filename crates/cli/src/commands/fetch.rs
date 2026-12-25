@@ -11,8 +11,9 @@
 //! per holder (signing cumulative vouchers, resuming each lane's persisted
 //! watermark, verifying the `operator_sig` recovers to the provider, ADR 005 § Signer binding).
 //! Every byte is bao-verified; each lane's new watermark is persisted, and the
-//! file is promoted atomically. A holder that faults cools and returns; the
-//! command ends on done, a fault only the user can fix, or the stop policy.
+//! file is exported once every byte is verified. A holder that faults cools and
+//! returns; the command ends on done, a fault only the user can fix, or the stop
+//! policy.
 //!
 //! Pool lifecycle: the caller's live pool in the persistent
 //! [`decdn_incentive::buyer_pool_redb::RedbBuyerPoolStore`] is reused (the `(signer, provider)` lane watermark is
@@ -42,7 +43,7 @@ use alloy::primitives::U256;
 use anyhow::Context as _;
 use decdn_client::ProvenSize;
 use decdn_client::bundle::{BundleManifest, MalformedManifest};
-use decdn_client::buyer_pool::{OwnedPayer, UnconfirmedEscrows};
+use decdn_client::buyer_pool::{OwnedPayer, UnconfirmedEscrows, WalletShortfall};
 use decdn_client::funding::{PoolFunder, RunFunding, cached_pool_token, discovery_ctx};
 use decdn_client::lane_sources::{FaultContext, FirstLeg, LaneSources, discovery_span};
 use decdn_client::lanes::{LaneDeps, LanePayer, STALL_WINDOW, SettleOnDrop};
@@ -501,7 +502,8 @@ pub(crate) fn manifest_cap_mb(max_blob_mb: u64) -> u64 {
 
 /// `decdn get decdn:<hash>`: fetch the blob `uri` names over `cdn/client/v1`,
 /// auto-opening/reusing the caller's `PaymentPool` deposit, and write it
-/// atomically to `output` (or stream it to stdout when `output` is `-`). `config_path`
+/// to `output` once every byte is verified (or stream it to stdout when `output`
+/// is `-`). `config_path`
 /// (the global `--config`) supplies relays (#935), discovery (#936), and chain
 /// coordinates.
 ///
@@ -1267,6 +1269,12 @@ impl FetchHost {
         Arc::clone(&self.store)
     }
 
+    /// The queue every fetch on this host writes its lanes' watermarks
+    /// through.
+    pub(crate) const fn writes(&self) -> &OrderedWrites {
+        &self.writes
+    }
+
     /// The chain this host pays on, and its site.
     pub(crate) const fn chain(&self) -> &ResolvedChain {
         &self.chain
@@ -1619,6 +1627,10 @@ pub(crate) async fn fetch_on(
         args.unseal.is_none() || args.range.is_none(),
         "a sealed blob is fetched whole"
     );
+    // Before any node is asked, which can open a pool.
+    if !streams {
+        decdn_client::ranged_store::check_store_dir(&args.output).await?;
+    }
     // The holders to start from: the explicit `--node-id`, or auto-discovery.
     // A malformed `--node-id` ends the fetch here, before the keystore prompts
     // for a password; with no holder yet, the first open discovers them. The
@@ -2109,15 +2121,27 @@ pub(crate) fn annotate(err: anyhow::Error, at: &FaultContext) -> anyhow::Error {
     with_top_up_hint(err, at.pool_id)
 }
 
-/// Name the top-up command on a self-owned pool no provider's voucher fits.
+/// Name the top-up command on a self-owned pool no provider's voucher fits, and
+/// the working deposit, which a fetch restores the pool toward: one that is too
+/// small for the nodes leaves the next fetch short again. A wallet short of USDC
+/// ([`WalletShortfall`]) gets the command alone, because a larger working
+/// deposit needs more USDC.
 pub(crate) fn with_top_up_hint(err: anyhow::Error, pool_id: Option<PoolId>) -> anyhow::Error {
     if err.downcast_ref::<NoAffordableSource>().is_none() {
         return err;
     }
     let pool = pool_id.map_or_else(|| "<pool id>".to_string(), |id| id.to_string());
-    err.context(format!(
-        "top up with: decdn pool top-up --pool-id {pool} --amount-micro-usdc <MICRO_USDC>"
-    ))
+    let mut hint =
+        format!("top up with: decdn pool top-up --pool-id {pool} --amount-micro-usdc <MICRO_USDC>");
+    if err.downcast_ref::<WalletShortfall>().is_none() {
+        hint.push_str(
+            "; if fetches keep stopping here, raise `--working-deposit-micro-usdc` (or \
+             `blockchain.buyer_working_deposit_micro_usdc`), for example to 2000000 (2 USDC): it \
+             must be at least 1.25 times the sum of a node's reserve (1 USDC unless its operator \
+             changes it) and the price of one MiB",
+        );
+    }
+    err.context(hint)
 }
 
 /// [`annotate_cache_miss`] against the lane context `ctx`.

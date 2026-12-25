@@ -197,9 +197,9 @@ pub const fn inside_capability_expiry_margin(expiry: u64, margin_secs: u64, now:
 const MAX_REDEEM_INTERVAL_SECS: u64 = 6 * 60 * 60;
 /// Default pool-open and refill-target deposit every top-up restores the pool
 /// balance toward: 10 USDC (`10_000_000` `µUSDC`). ADR 003 § Deposit Economics
-/// recommends a 10 USDC practical minimum (gas overhead ~2.3%); it is a
-/// client-side recommendation, not an on-chain floor, so the resolved value is
-/// escrowed as configured (#744).
+/// gives the smallest deposit that suits a client. That is a recommendation,
+/// not an on-chain floor, so the resolved value is escrowed as configured
+/// (#744).
 ///
 /// `pub` so `decdn-cli`'s `--working-deposit-micro-usdc` resolution shares this
 /// single source of truth with the config resolver rather than duplicating it.
@@ -1704,7 +1704,7 @@ fn resolve_cache_into(
         .unwrap_or(DEFAULT_CACHE_SIZE_MB);
 
     // Free-disk headroom the eviction driver defends on the cache volume (#1930).
-    // No range check: `0` is the valid opt-out (only `cache_size_mb` binds), and
+    // No range check: the driver keeps at least 2 GiB free whatever this says, and
     // a headroom larger than the volume simply keeps the effective ceiling pinned
     // to the footprint — degenerate but safe, and `decdn node doctor` flags a
     // headroom that leaves the cache no room to grow.

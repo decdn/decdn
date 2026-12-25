@@ -288,6 +288,12 @@ pub struct BlockchainConfig {
     /// at the cost of more capital locked. Absent => default (10 USDC =
     /// `10_000_000`). Must be nonzero (the pool's `openPool` reverts on a zero
     /// deposit).
+    ///
+    /// Size a client's to at least 1.25 times what a node needs to serve, which
+    /// is the sum of its refundable floor `M` and the price of one chunk: a
+    /// client's recovery step tops up only a shortfall of at least a fifth of
+    /// this deposit (ADR 003 § Deposit Economics). The daemon's step tops up
+    /// any shortfall.
     pub buyer_working_deposit_micro_usdc: Option<u64>,
     /// Whether to issue an unlimited (max) USDC approval for the
     /// `PaymentPool` contract so the buyer path can join a pool (#744).
@@ -304,9 +310,9 @@ pub struct BlockchainConfig {
     /// function of the safety factor `k`, the price per bandwidth-time `ρ`, the
     /// aggregate bandwidth `B` the pool is defended against, and the detection
     /// delay `Δ`). The node stops serving a pool once its remaining on-chain
-    /// balance minus `M` can no longer cover the next credit window, so a buyer
-    /// that drains its pool balance cannot leave the node's already-delivered,
-    /// not-yet-redeemed bytes stranded. Absent => default (1 USDC =
+    /// balance minus `M` can no longer cover the next credit window, so the
+    /// reserve still pays the claims it has not redeemed. `M` reserves pool
+    /// balance only, not a signer's cap room, which every provider shares. Absent => default (1 USDC =
     /// `1_000_000` `µUSDC`), a conservative static value at the redeem-threshold
     /// scale; sizing this precisely per ADR 003 is governance/ops policy, not a
     /// build-time constant.
@@ -367,9 +373,10 @@ pub struct CacheConfig {
     /// `cache_dir` volume, defended against *any* process, not just this cache
     /// (#1930). Absent => [`crate::config::DEFAULT_DISK_HEADROOM_MB`] (8192, 8
     /// GiB). Each tick the effective ceiling is
-    /// `footprint + max(0, free_disk - disk_headroom_mb)`, capped by
+    /// `footprint + max(0, free_disk - headroom)`, capped by
     /// [`Self::cache_size_mb`]; below the headroom the driver evicts to claw disk
-    /// back. `0` opts out of the disk clamp (only `cache_size_mb` binds). A slow
+    /// back. A value below 2 GiB, `0` included, keeps 2 GiB: below that much free
+    /// disk the node stores nothing and refuses cache misses. A slow
     /// soft-evict/GC cycle means the margin is defended reactively, so keep it
     /// comfortably above one GC interval's worth of writes.
     pub disk_headroom_mb: Option<u64>,

@@ -176,7 +176,7 @@ impl ClientHandler {
     /// stream's own proofs claimed covers it, and reads the payer's proofs while
     /// the credit falls short. Returns how the stream ended: `Completed`, a
     /// mid-stream stop (a rejected voucher, a drained pool or signer cap, a
-    /// takedown, a spent proof budget, a stall on a pressured node), or `Refused`
+    /// takedown, a spent proof budget, a stall that the node ended), or `Refused`
     /// when the stream answered before admission and its admission refused at the
     /// payer's first proof.
     ///
@@ -430,7 +430,8 @@ impl ClientHandler {
                 )
                 .await?;
             if !written {
-                return Ok(Self::end_stalled_write(send, recv, hash, delivered));
+                let stop = guards.stalled();
+                return Ok(Self::end_stalled_write(send, recv, hash, delivered, stop));
             }
             guards.sent(len);
             if let Some(clock) = first_byte.take() {
@@ -475,7 +476,10 @@ impl ClientHandler {
             None => waits.time(Wait::Send, end).await.map(|()| true)?,
         };
         if !written {
-            return Ok(Self::end_stalled_write(send, recv, hash, delivered));
+            let stop = guards.map_or(super::outcome::ServeStop::Stalled, |guards| {
+                guards.stalled()
+            });
+            return Ok(Self::end_stalled_write(send, recv, hash, delivered, stop));
         }
         let _ = send.finish();
         // Drain the client's send half to its FIN before `recv` drops, so its

@@ -802,11 +802,40 @@ fn forget_tombstone_applies_on_flush() -> anyhow::Result<()> {
     let lane = mk_lane(2, 0xBB, 100_000);
     s.record(&lane)?;
     s.flush()?;
+    anyhow::ensure!(s.dirty.is_empty(), "a flushed lane is clean");
     s.forget(lane.key())?;
     s.flush()?;
+    anyhow::ensure!(s.dirty.is_empty(), "a flushed forget is clean");
     drop(s);
     let s2 = PersistentPoolStateStore::open(dir.path(), DEPLOYMENT)?;
     anyhow::ensure!(s2.load_all()?.is_empty(), "flushed forget survives reopen");
+    Ok(())
+}
+
+/// The keys a flush took out of the work-list go back unless the commit
+/// succeeded, also when the flush panics.
+#[test]
+fn drained_keys_go_back_unless_they_are_committed() -> anyhow::Result<()> {
+    let dirty = SegQueue::new();
+    let key = mk_lane(1, 0xAA, 10).key();
+    dirty.push(key);
+    dirty.push(key);
+
+    let panicked = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let drained = Drained::take(&dirty);
+                assert!(drained.keys.is_empty(), "the flush panics here");
+            })
+            .join()
+    });
+    anyhow::ensure!(
+        panicked.is_err() && dirty.len() == 1,
+        "the key is back, once"
+    );
+
+    Drained::take(&dirty).committed();
+    anyhow::ensure!(dirty.is_empty(), "a committed key does not go back");
     Ok(())
 }
 

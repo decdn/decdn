@@ -62,11 +62,12 @@ pays each pull with the first capability in that order that can pay, after
 the [scope](#scope) rule. A capability can pay when no funding stop retired
 it, when it is outside the expiry margin of the nodes
 ([ADR 003 § Revocation](003-payments.md#revocation)), and when its
-[size limits](#size-limits) let it pay for the request. A
-capability whose pull stops for funding before its first byte is retired,
-and the next one takes the request. A retired capability stays in the list,
-with `spent` true, until it expires. Thus an operator registers the next
-capability before the current one runs low, and the gateway does not stop.
+[size limits](#size-limits) let it pay for the request. When a pull stops
+for funding before its first byte, the next capability takes the request,
+and the gateway reads the chain. It drops a capability that the chain shows
+cannot pay. The list thus holds only capabilities that can pay, each with
+`spent` false. An operator registers the next capability before the current
+one runs low, and the gateway does not stop.
 
 These routes need no credential. Nothing they do spends money without a
 pool owner's signature. An operator who wants authentication puts a proxy
@@ -74,8 +75,42 @@ in front of the gateway. `GET /_capability` and [`/_status`](#state) carry
 public data: pools, caps, expiries and the spend of each key.
 
 The keys and the capabilities live in memory only. A restart drops all of
-them. The operator's controller then gets the new pending key and registers
-new capabilities.
+them. `decdn pool assign --gateway <URL>` funds a gateway from outside: it
+reads the pending key, signs a capability and its scope, and registers both.
+With `--watch` it keeps running, and it registers a new capability when one
+of these is true:
+
+- The gateway holds no capability that this process registered, as after a
+  restart.
+- The amount left under the caps of those that it holds is below
+  `--low-water-micro-usdc`. The spend comes from [`/_status`](#state).
+- Each one that it holds nears its expiry.
+
+One process funds one gateway under one set of terms. It signs with the key
+of the pool's owner or of an issuer, so the owner's key can stay offline.
+
+The command signs for the key that the gateway names, so that answer must
+come from the correct host. The URL is `https`, and the command verifies the
+certificate. It accepts plain `http` for a loopback IP address only. It
+refuses a redirect.
+
+A compromised gateway passes each of these checks. It can spend a
+capability, report that it holds none, and get the next one. **Thus under
+`--watch` a compromised gateway can take the whole pool, not one cap.** An
+operator uses one pool for each gateway, with only the balance that the
+operator accepts to lose there. `--metrics-listen` serves
+`decdn_gateway_keeper_registrations_total` with a `reason` label: `missing`,
+`low_water` or `expiry`. It counts each capability that the command sends,
+also when the gateway answers with an error, because the gateway can spend
+that capability. A compromised gateway and a restart loop both show as a
+high rate.
+
+A pool that cannot pay also shows as a high rate of `missing`. The gateway
+answers 422 when the pool is closing, when its deposit is spent, or when the
+issuer is revoked. The command then logs an error and tries again at each
+check, and `decdn_gateway_keeper_failures_total` rises at the same rate. A
+compromised gateway can send the same answer. Thus an operator reads the
+state of the pool on-chain to tell the two apart.
 
 ### Scope
 
@@ -741,7 +776,8 @@ an entry under a site's `/_decdn/` redirects to the site of that bundle.
 ## Cache-Control
 
 An answer with content (200 or 206, for `GET`, `HEAD` and a range) carries
-the `Cache-Control` of its URL form:
+the `Cache-Control` of its URL form. A bundle or an entry at a hash path
+carries it also on a redirect, and on an error of the fetch:
 
 | URL form | `Cache-Control` |
 |----------|-----------------|
@@ -750,8 +786,8 @@ the `Cache-Control` of its URL form:
 | HTML and CSS on a site host, and the list of a bundle with no `index.html` | None |
 | A path of a [routed host](#routed-hosts) that has a route | The route object's own header, unchanged. None when it has none. |
 | A path that a namespace's [pointer](#namespace-pointer) serves | None |
-| A bundle or an entry at `/<hash>/<path>` or `/_decdn/<hash>/<path>` | None |
-| A path of a site host on a loopback gateway | None |
+| A bundle or an entry at `/<hash>/<path>` or `/_decdn/<hash>/<path>` | `no-store`, also on a redirect and on an error of the fetch |
+| Any other path of a site host on a loopback gateway | None |
 
 The hash in the URL fixes the content of the first two forms, so the
 publisher sets nothing. A browser that holds such an answer keeps it after a
@@ -760,16 +796,26 @@ takedown.
 The gateway rewrites the `decdn:` URIs in the HTML and CSS of a site, and it
 writes the list of a bundle itself. The hash fixes the source bytes, but not
 this output. A browser that kept the output would not get a correction to it.
+The parser of one HTML page holds at most 8 MiB. It holds the tag that it
+reads and the elements that are still open. A page that needs more ends with an
+error. Two examples are an inline image of 8 MiB, and a page that omits the end
+tags of more than about 65,000 elements.
 
 The last two forms name a hash, but their answer also depends on who asks. A
 page's own request for `/_decdn/<hash>/<path>` gets the bytes, and a
-navigation gets a redirect to the bundle's own site. A browser that kept the
-bytes would open that page on the origin of the site that loaded it. A
-loopback gateway asks before a page on another site opens a site. A browser
+navigation gets a redirect to the bundle's own site. A cache that kept the
+bytes would answer the navigation with them, and the page would open on the
+origin of the site that loaded it. This is true of a browser, and of a proxy
+or a CDN in front of the gateway. Thus no cache keeps an answer of this form.
+The bundle's own `404.html` is an answer of this form too.
+
+A loopback gateway asks before a page on another site opens a site. A browser
 that kept the page would open it without the question.
 
-An error answer, a redirect and a `404.html` page carry none of these
-values. A [challenge](#challenge) answer carries `no-store`.
+Every other error answer, redirect and `404.html` page carries none of these
+values. This includes a request that the gateway refuses before it looks for the
+content, such as one with a malformed path. A [challenge](#challenge) answer
+carries `no-store`, and so does the page on which a loopback gateway asks.
 
 ## Cross-origin reads
 
@@ -866,6 +912,7 @@ other `Host` with 403, so a page that rebinds its name to the loopback
 address cannot read `/_status`. The series follow
 [Observability and Metrics § Naming Convention](appendix-observability.md#naming-convention).
 
+The gateway logs to stderr at `info` unless the operator sets another level.
 Each request that a capability can pay for writes one `info` log line when
 its body ends. The line holds the `decdn:` URI, the `Host`, what answered it
 (`cache` or `pull`), the status, the bytes delivered, the bytes the pull was
@@ -920,6 +967,6 @@ answers 403. A public gateway's `/_status` is readable by every origin.
   a gateway from outside, with capabilities, and the caps bound its spend.
 - A capability chosen per page or per host. The gateway pays every pull with
   the capabilities it holds, in the order of registration.
-- Keys that outlive a restart. The operator's controller provisions them
-  again.
+- Keys that outlive a restart. `decdn pool assign --gateway --watch` funds
+  the new key.
 - Authentication of the API. A proxy in front of the gateway gives it.

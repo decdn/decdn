@@ -119,9 +119,6 @@ mod sol_types {
             /// The address an operator migrated its registration to, or zero.
             function migratedTo(address operator) external view returns (address);
 
-            /// The message a new address signs to accept a migration.
-            function migrationDigest(address from, address newAddress) external view returns (bytes32);
-
             // -----------------------------------------------------------------
             // Node registry views
             // -----------------------------------------------------------------
@@ -219,7 +216,9 @@ mod sol_types {
             /// Move the caller's registration, node id, deposit and declaration
             /// to `newAddress` (`decdn node rotate-key --key eth`).
             /// `acceptance` is `newAddress`'s EIP-191 signature over
-            /// `migrationDigest(msg.sender, newAddress)`.
+            /// `keccak256(abi.encode(tag, chainId, registry, msg.sender,
+            /// newAddress, currentTermsHash))`, where `tag` is
+            /// `keccak256("decdn.OperatorRegistry.migrate")`.
             function migrate(address newAddress, bytes acceptance) external;
 
             /// (Re)publish the caller's packed `multiaddrs`.

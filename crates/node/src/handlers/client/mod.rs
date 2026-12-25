@@ -501,6 +501,17 @@ impl ClientHandler {
     }
 }
 
+/// Why capability intake returned no lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapabilityDrop {
+    /// No capability can register: none presented, malformed, an expiry of 0,
+    /// or signed by neither the pool owner nor an active issuer.
+    Unusable,
+    /// The issuer read faulted or found no read round in time, so nothing says
+    /// whether the capability can register.
+    IssuerUnconfirmed,
+}
+
 /// Server-side classification of a `serve_stream` refusal, used to pick the
 /// per-reason reject counter (#876). Finer-grained than the wire `StreamError`,
 /// which carries only the three open-time refusal classes (ADR 005 §Open-time
@@ -557,9 +568,17 @@ enum ServeRejectReason {
     /// whose signer has already drawn its full `cap` at other nodes — is
     /// uncashable here: the node would serve for vouchers it could never redeem.
     /// The owner raises the signer's cap or delegates a fresh capability. Ships
-    /// [`StreamError::Unfunded`] (see [`Self::wire_error`]): the gate keys on a
-    /// verified binding for a registered signer, so the requester is proven.
+    /// [`StreamError::Unfunded`] (see [`Self::wire_error`]): the gate runs only
+    /// for a requester that holds a lane here or presents a verified capability,
+    /// so the requester is proven.
     SignerCapExhausted,
+    /// The pool holds no registration for the request's voucher signer, and no
+    /// capability can register it: the request presents none this node can
+    /// register, or the lane keeps one whose issuer is no longer active. The
+    /// client needs a capability from the pool owner or an active issuer. Ships
+    /// [`StreamError::Unfunded`]: only a request on a lane this node holds gets
+    /// it, so the requester is proven.
+    SignerUnregistered,
     /// The request's voucher signer holds an on-chain registration at or past
     /// its expiry, or its lane's capability is inside this node's expiry margin
     /// (ADR 003 §Revocation). No voucher it signs can redeem in time, so the
@@ -579,8 +598,8 @@ enum ServeRejectReason {
     /// `NotFound` as no fault).
     LoadShedHit,
     /// A serve in the miss tier shed under node overload — concurrency pressure,
-    /// per-client fairness, egress saturation, or, on an origin-only node, a
-    /// spent presence-read budget. See [`Self::LoadShedHit`].
+    /// per-client fairness, egress saturation, a low free disk, or, on an
+    /// origin-only node, a spent presence-read budget. See [`Self::LoadShedHit`].
     LoadShedMiss,
     /// The requested range starts at or past the blob's proven size. Ships
     /// [`StreamError::Declined`] (ADR 005 §Open-time refusal classes).
@@ -645,13 +664,15 @@ impl ServeRejectReason {
     const fn wire_error(self) -> StreamError {
         match self {
             // "No at the current funding". Spoken only to a proven requester: the
-            // floor and signer gates run past the lane-ownership proof or key on a
-            // verified binding for a registered signer, and a closing pool names
-            // its audience in `proven`. That requester already reads the pool's
-            // `remaining` and its signer's `{cap, expiry, spent}`, so the class
-            // leaks it nothing (ADR 003 §Pool solvency).
+            // floor gate runs past the lane-ownership proof, the signer gates run
+            // for a requester that holds a lane or presents a verified capability,
+            // and a closing pool names its audience in `proven`. That requester
+            // already reads the pool's `remaining` and its signer's
+            // `{cap, expiry, spent}`, so the class leaks it nothing (ADR 003
+            // §Pool solvency).
             Self::InsufficientDeposit
             | Self::SignerCapExhausted
+            | Self::SignerUnregistered
             | Self::CapabilityExpired
             | Self::PoolClosing { proven: true } => StreamError::Unfunded,
             // "Not now": try other nodes, and this one may answer differently
@@ -1617,7 +1638,7 @@ impl ClientHandler {
 
     /// Verify a capability presented at session start (ADR 003 §Capability
     /// delegation) against the on-chain pool owner and its issuers, and return
-    /// the lane it authorizes, or `None` when the grant drops. The caller
+    /// the lane it authorizes, or why the grant drops. The caller
     /// registers the lane ([`Self::register_grant`]) once the request passes its
     /// funding gates, so the voucher path serves it and the redeemer can
     /// land it with the lane's next redemption. `signer` is the
@@ -1641,10 +1662,12 @@ impl ClientHandler {
     /// ([`Self::is_issuer`]). A signature of any other length drops.
     ///
     /// Each drop logs and counts on one `reason` of
-    /// `decdn_capability_intake_dropped_total`: to the client, a drop is an
-    /// unknown-lane refusal, the same as an ordinary miss. A peer can present a
+    /// `decdn_capability_intake_dropped_total`: to a client with no lane, a drop
+    /// is an unknown-lane refusal, the same as an ordinary miss. On a held lane
+    /// it refuses only an unregistered signer. A peer can present a
     /// wrong-owner grant at any rate, so that `warn!` line is throttled.
-    #[allow(clippy::cognitive_complexity)] // linear decode → recover → compare sequence.
+    // Linear decode → recover → compare sequence.
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     async fn verify_capability(
         &self,
         deployment: Deployment,
@@ -1653,9 +1676,11 @@ impl ClientHandler {
         pool_owner: Address,
         capability: &decdn_protocol::client::WireCapability,
         priority: crate::pool_view::ReadPriority,
-    ) -> Option<LaneState> {
+    ) -> Result<LaneState, CapabilityDrop> {
         use crate::metrics::CapabilityIntakeDropReason;
-        let route = self.pool_route(deployment)?;
+        let route = self
+            .pool_route(deployment)
+            .ok_or(CapabilityDrop::Unusable)?;
         let spending_cap = capability.spending_cap;
         let expiry = capability.expiry;
         // The on-chain `PaymentPool` reads an expiry of `0` as already expired
@@ -1667,7 +1692,7 @@ impl ClientHandler {
             tracing::debug!(%pool_id, %signer, "dropping capability: expiry 0 is never redeemable");
             self.metrics
                 .capability_intake_dropped(CapabilityIntakeDropReason::ExpiryZero);
-            return None;
+            return Err(CapabilityDrop::Unusable);
         }
         // Only the common EOA (65-byte) owner signature is recoverable off-chain;
         // a contract-wallet signature is dropped rather than persisted unverified.
@@ -1675,13 +1700,13 @@ impl ClientHandler {
             tracing::debug!(%pool_id, %signer, "dropping capability: owner signature is not a recoverable EOA signature");
             self.metrics
                 .capability_intake_dropped(CapabilityIntakeDropReason::NotEoaSignature);
-            return None;
+            return Err(CapabilityDrop::Unusable);
         };
         let Ok(signature) = alloy::primitives::Signature::from_raw(&sig_bytes) else {
             tracing::debug!(%pool_id, %signer, "dropping capability: malformed owner signature");
             self.metrics
                 .capability_intake_dropped(CapabilityIntakeDropReason::MalformedSignature);
-            return None;
+            return Err(CapabilityDrop::Unusable);
         };
         let grant = SignedCapability {
             capability: Capability {
@@ -1726,7 +1751,7 @@ impl ClientHandler {
                         }
                         self.metrics
                             .capability_intake_dropped(CapabilityIntakeDropReason::WrongOwner);
-                        return None;
+                        return Err(CapabilityDrop::Unusable);
                     }
                     None => {
                         tracing::debug!(
@@ -1738,7 +1763,7 @@ impl ClientHandler {
                         self.metrics.capability_intake_dropped(
                             CapabilityIntakeDropReason::IssuerUnconfirmed,
                         );
-                        return None;
+                        return Err(CapabilityDrop::IssuerUnconfirmed);
                     }
                 }
             }
@@ -1751,7 +1776,7 @@ impl ClientHandler {
                 );
                 self.metrics
                     .capability_intake_dropped(CapabilityIntakeDropReason::InvalidSignature);
-                return None;
+                return Err(CapabilityDrop::Unusable);
             }
         }
 
@@ -1782,7 +1807,32 @@ impl ClientHandler {
             decdn_incentive::LaneChain::NONE,
         );
         lane.owner_sig = Some(signature.as_bytes());
-        Some(lane)
+        Ok(lane)
+    }
+
+    /// Why the capability `lane` holds can no longer register its signer, or
+    /// `None` while it can. Checked like a presented one
+    /// ([`Self::verify_capability`]).
+    async fn held_capability_drop(
+        &self,
+        deployment: Deployment,
+        pool_id: B256,
+        signer: Address,
+        pool_owner: Address,
+        lane: &Arc<Mutex<LaneDeliveryState>>,
+        priority: crate::pool_view::ReadPriority,
+    ) -> Option<CapabilityDrop> {
+        let held = {
+            let lane = lane.lock().await;
+            decdn_protocol::client::WireCapability {
+                spending_cap: lane.state.cap.saturating_to(),
+                expiry: lane.state.expiry,
+                owner_signature: lane.state.owner_sig.map_or_else(Vec::new, Vec::from),
+            }
+        };
+        self.verify_capability(deployment, pool_id, signer, pool_owner, &held, priority)
+            .await
+            .err()
     }
 
     /// Whether `key` is an active issuer of `pool_id`: `Some(true)` when the
@@ -2466,8 +2516,8 @@ enum VoucherStop {
     /// The node dropped the stream's lane, so it took no proof. Nothing was
     /// written.
     LaneDropped,
-    /// No proof came, and the stream must end to make room for another: it has
-    /// stalled on a pressured node. Nothing was written.
+    /// No proof came, and the stalled stream must end: to make room for another on
+    /// a pressured node, or because free disk is low. Nothing was written.
     Stalled,
 }
 

@@ -11,6 +11,8 @@ use decdn_bao_range::{
 };
 
 use super::{BlobDir, ClientRangedStore, WriteGate, last_group, store_dir_for, whole};
+#[cfg(unix)]
+use super::{check_store_dir, clear_export_name};
 use crate::ProvenSize;
 use crate::source::IngestEnd;
 
@@ -263,6 +265,99 @@ async fn ingest_stream_fault_before_the_first_leaf_marks_nothing_present() -> an
     Ok(())
 }
 
+/// The tail of a blob of `1 << levels` chunk groups whose last group is zeroed,
+/// for a test that needs a large size without its bytes: the root, the size,
+/// and the header-less wire of that group, which is `levels` proof nodes and
+/// then the group. The proof names a placeholder hash for each subtree the tail
+/// does not touch, so only the tail verifies.
+fn sparse_tail(levels: u32) -> anyhow::Result<([u8; 32], u64, Bytes)> {
+    use bao_tree::blake3::{Hasher, hazmat};
+    let total = GROUP << levels;
+    let leaf = vec![0u8; usize::try_from(GROUP)?];
+    let mut right = hazmat::HasherExt::finalize_non_root(
+        hazmat::HasherExt::set_input_offset(&mut Hasher::new(), total - GROUP).update(&leaf),
+    );
+    let mut root = right;
+    let mut path = Vec::new();
+    for _ in 0..levels {
+        let left = [7u8; 32];
+        path.push([left, right].concat());
+        root = *hazmat::merge_subtrees_root(&left, &right, hazmat::Mode::Hash).as_bytes();
+        right = hazmat::merge_subtrees_non_root(&left, &right, hazmat::Mode::Hash);
+    }
+    path.reverse();
+    let mut wire = path.concat();
+    wire.extend_from_slice(&leaf);
+    Ok((root, total, Bytes::from(wire)))
+}
+
+/// Proof nodes reach the store only with the leaf they prove. A leg that ends
+/// between the two leaves no entry behind, and a later leg over the same range
+/// still lands it.
+#[tokio::test]
+async fn a_leg_that_ends_before_its_leaf_stores_nothing() -> anyhow::Result<()> {
+    // The last chunk group of a 16 GiB blob.
+    let (root, total, wire) = sparse_tail(20)?;
+    let range = decdn_bao_range::align_range(total - GROUP, GROUP, total)?;
+    let proof_len = 20 * 64;
+    let mut corrupt = wire.to_vec();
+    if let Some(last) = corrupt.last_mut() {
+        *last ^= 0xff;
+    }
+
+    for (what, body) in [
+        ("after the proof", wire.slice(..proof_len)),
+        ("inside the leaf", wire.slice(..proof_len + 1024)),
+        ("at a bad leaf", Bytes::from(corrupt)),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let store = ClientRangedStore::on_disk(dir.path(), root, total).await?;
+        let ended = store.ingest_stream(&range, body, None, total).await;
+        assert!(ended.is_err(), "{what}: the leg did not deliver its range");
+        let status = store.store.blobs().status(store.hash).await?;
+        assert_matches!(
+            status,
+            iroh_blobs::api::blobs::BlobStatus::NotFound,
+            "{what}: a proof with no leaf must not reach the store"
+        );
+
+        store
+            .ingest_stream(&range, wire.clone(), None, total)
+            .await?;
+        assert_eq!(&store.present_ranges().await?, range.chunk_ranges());
+        assert_eq!(store.proven(), Some(total));
+        store.close().await?;
+    }
+    Ok(())
+}
+
+/// A leg that ends on proof nodes keeps the leaves it verified before them.
+#[tokio::test]
+async fn a_leg_that_ends_on_proof_nodes_keeps_its_verified_prefix() -> anyhow::Result<()> {
+    let total = 8 * GROUP;
+    let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
+    let range = decdn_bao_range::align_range(0, 0, total)?;
+    // Six groups and the six nodes over them, then the node over the seventh.
+    // The first batch lands four groups, so the last one holds two and that
+    // node.
+    let cut = usize::try_from(6 * GROUP + 7 * 64)?;
+    let body = bao_for(root, &plaintext, outboard, &range)
+        .slice(8..)
+        .slice(..cut);
+    let store = fresh_store(root, total);
+
+    assert!(
+        store
+            .ingest_stream(&range, body, None, total)
+            .await
+            .is_err()
+    );
+    assert_eq!(store.present_byte_ranges(), vec![(0, 6 * GROUP)]);
+    let kept = usize::try_from(6 * GROUP)?;
+    assert_eq!(store.read(0, 6 * GROUP).await?, plaintext[..kept]);
+    Ok(())
+}
+
 /// A mid-range fault keeps every verified group before it: the store lands
 /// every batch it holds before it returns, and claims nothing past the fault.
 #[tokio::test]
@@ -439,7 +534,7 @@ async fn a_failed_write_ends_the_ingest() -> anyhow::Result<()> {
 
 /// Assert `err` judges as this side's fault, which ends the command and
 /// blames no source.
-fn assert_local_fault(err: &anyhow::Error) {
+pub(crate) fn assert_local_fault(err: &anyhow::Error) {
     assert_local_fault_of(err, crate::fault::FatalScope::Command);
 }
 
@@ -558,6 +653,222 @@ async fn a_read_only_export_dir_fails_finalize_as_a_local_disk_fault() -> anyhow
             "the backend error keeps its I/O source: {err:#}"
         );
         assert_local_fault_of(&err, crate::fault::FatalScope::Item);
+    }
+    Ok(())
+}
+
+/// Only what an export would write through goes before it: a link, a file with
+/// another name, and an earlier export that the store reads. Any other file
+/// stays for the export to replace, and a directory for it to fail on.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_export_clears_only_what_it_would_write_through() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("dest");
+    let other = tmp.path().join("other");
+    std::fs::write(&other, b"mine")?;
+
+    clear_export_name(&path, false).await?;
+    std::fs::write(&path, b"old")?;
+    clear_export_name(&path, false).await?;
+    anyhow::ensure!(path.exists(), "a file with one name stays");
+    clear_export_name(&path, true).await?;
+    anyhow::ensure!(!path.exists(), "an earlier export goes");
+
+    std::fs::hard_link(&other, &path)?;
+    clear_export_name(&path, false).await?;
+    anyhow::ensure!(!path.exists(), "a file with another name goes");
+    for target in [other.as_path(), tmp.path()] {
+        std::os::unix::fs::symlink(target, &path)?;
+        clear_export_name(&path, false).await?;
+        anyhow::ensure!(path.symlink_metadata().is_err(), "a link goes");
+    }
+    anyhow::ensure!(std::fs::read(&other)? == b"mine");
+
+    std::fs::create_dir(&path)?;
+    clear_export_name(&path, true).await?;
+    anyhow::ensure!(path.is_dir(), "a directory stays");
+    Ok(())
+}
+
+/// The check a download runs before it pays looks at the store beside its
+/// destination: a link there is refused, and an ordinary store or none is not.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_check_before_a_download_refuses_a_linked_store() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dest = tmp.path().join("model.bin");
+    check_store_dir(&dest).await?;
+    let store = store_dir_for(&dest)?;
+    BlobDir::open(&store).await?.shutdown().await?;
+    check_store_dir(&dest).await?;
+
+    std::fs::remove_dir_all(&store)?;
+    std::os::unix::fs::symlink(tmp.path(), &store)?;
+    let err = check_store_dir(&dest)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("a linked store must be refused"))?;
+    assert_local_fault(&err);
+    anyhow::ensure!(
+        err.to_string()
+            .contains(&format!("{} is a link", store.display())),
+        "{err}"
+    );
+    Ok(())
+}
+
+/// A link at the destination that cannot be removed stops the export, so a blob
+/// that is written in place does not go through it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_that_cannot_be_removed_stops_the_export() -> anyhow::Result<()> {
+    for len in [0, 1000] {
+        let tmp = tempfile::tempdir()?;
+        let out = tmp.path().join("out");
+        std::fs::create_dir(&out)?;
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, b"mine")?;
+        let dest = out.join("dest");
+        std::os::unix::fs::symlink(&victim, &dest)?;
+        let (root, plaintext, _) = synth_blob(len);
+        let total = u64::try_from(len)?;
+        let blob = fresh_store(root, total).exporting_to(dest.clone());
+        if len > 0 {
+            blob.admit_prefix(&plaintext, total).await?;
+        }
+
+        let Some(read_only) = ReadOnlyDir::new(&out)? else {
+            return Ok(());
+        };
+        let finalized = blob.finalize().await;
+        drop(read_only);
+        let err = finalized
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("{len} bytes: the export must fail"))?;
+        let err = anyhow::Error::from(err);
+        anyhow::ensure!(denies_permission(&err), "{len} bytes: {err:#}");
+        assert_local_fault_of(&err, crate::fault::FatalScope::Item);
+        anyhow::ensure!(
+            format!("{err:#}").contains(&dest.display().to_string()),
+            "the error names the link: {err:#}"
+        );
+        anyhow::ensure!(std::fs::read(&victim)? == b"mine", "{len} bytes");
+    }
+    Ok(())
+}
+
+/// A file at the destination stays until the blob is complete.
+#[tokio::test]
+async fn an_incomplete_blob_leaves_the_file_at_its_destination() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dest = tmp.path().join("dest");
+    std::fs::write(&dest, b"old")?;
+    let total = 1024 * KIB;
+    let (root, plaintext, _) = synth_blob(usize::try_from(total)?);
+    let blob = fresh_store(root, total).exporting_to(dest.clone());
+    blob.admit_prefix(&plaintext, 64 * KIB).await?;
+    assert_matches!(blob.finalize().await, Err(RangedStoreError::Incomplete));
+    anyhow::ensure!(std::fs::read(&dest)? == b"old");
+    Ok(())
+}
+
+/// An export replaces what sits at its destination and never writes through
+/// it: the file a link names keeps its content, also when the link dangles, and
+/// so does the other name of a hard link. The sizes take the three ways a blob
+/// is written: empty, from the store's database, and from its own file.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_export_replaces_a_link_at_its_destination() -> anyhow::Result<()> {
+    for len in [0, 1000, 1024 * 1024] {
+        let tmp = tempfile::tempdir()?;
+        let store = BlobDir::open(&tmp.path().join("store")).await?;
+        let (root, plaintext, _) = synth_blob(len);
+        let total = u64::try_from(len)?;
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, b"mine")?;
+        let missing = tmp.path().join("missing");
+
+        for kind in ["symlink", "dangling", "hard link", "file"] {
+            let dest = tmp.path().join(kind);
+            match kind {
+                "symlink" => std::os::unix::fs::symlink(&victim, &dest)?,
+                "dangling" => std::os::unix::fs::symlink(&missing, &dest)?,
+                "hard link" => std::fs::hard_link(&victim, &dest)?,
+                _ => std::fs::write(&dest, b"old")?,
+            }
+            let blob = store.blob(root, total, Some(dest.clone())).await?;
+            if len > 0 {
+                blob.admit_prefix(&plaintext, total).await?;
+            }
+            blob.finalize().await?;
+
+            let case = format!("{kind}, {len} bytes");
+            anyhow::ensure!(
+                std::fs::symlink_metadata(&dest)?.is_file(),
+                "{case}: a file"
+            );
+            anyhow::ensure!(std::fs::read(&dest)? == plaintext, "{case}: the blob");
+            anyhow::ensure!(std::fs::read(&victim)? == b"mine", "{case}: the other file");
+            anyhow::ensure!(!missing.exists(), "{case}: nothing at the link's target");
+        }
+        store.shutdown().await?;
+    }
+    Ok(())
+}
+
+/// A store directory opens only when it is the download's own: a link at the
+/// directory, at a directory or the database in it, or at a data file is
+/// refused, and what the link names keeps every file.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_store_with_a_link_in_it_does_not_open() -> anyhow::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let entry = |file: &str| format!("data/{}.{file}", "ab".repeat(32));
+    let files = ["data", "obao4", "sizes4", "bitfield"].map(entry);
+    let store_paths = ["", "data", "temp", "blobs.db"].into_iter();
+    for link in store_paths.chain(files.iter().map(String::as_str)) {
+        let tmp = tempfile::tempdir()?;
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other)?;
+        std::fs::write(other.join("mine"), b"mine")?;
+        let to_file = matches!(link, "blobs.db") || link.starts_with("data/");
+        let victim = if to_file {
+            other.join("mine")
+        } else {
+            other.clone()
+        };
+
+        let store = tmp.path().join("store");
+        let at = if link.is_empty() {
+            store.clone()
+        } else {
+            store.join(link)
+        };
+        std::fs::create_dir_all(at.parent().expect("a parent"))?;
+        symlink(&victim, &at)?;
+
+        let err = match BlobDir::open(&store).await {
+            Ok(dir) => {
+                dir.shutdown().await?;
+                anyhow::bail!("a link at store/{link} must be refused");
+            }
+            Err(err) => err,
+        };
+        anyhow::ensure!(
+            format!("{err:#}").contains(&format!("{} is a link", at.display())),
+            "store/{link}: {err:#}"
+        );
+        assert_local_fault(&err);
+        let kept: Vec<_> = std::fs::read_dir(&other)?
+            .map(|e| e.map(|e| e.file_name()))
+            .collect::<Result<_, _>>()?;
+        anyhow::ensure!(kept == ["mine"], "store/{link}: {kept:?}");
+        anyhow::ensure!(
+            std::fs::read(other.join("mine"))? == b"mine",
+            "store/{link}"
+        );
     }
     Ok(())
 }

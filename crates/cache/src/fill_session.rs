@@ -84,7 +84,18 @@ const CHUNK_BYTES: u64 = 1024;
 #[derive(Debug, Clone)]
 pub struct FillError {
     msg: String,
-    held_bytes_cap: bool,
+    kind: FillErrorKind,
+}
+
+/// Why a fill ended, where a serve that waits on it must know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FillErrorKind {
+    /// The node holds its cap's worth of the blob.
+    HeldBytesCap,
+    /// Free disk on the cache volume is low.
+    LowDisk,
+    /// Anything else.
+    Other,
 }
 
 impl FillError {
@@ -93,7 +104,18 @@ impl FillError {
     pub fn new(msg: impl Into<String>) -> Self {
         Self {
             msg: msg.into(),
-            held_bytes_cap: false,
+            kind: FillErrorKind::Other,
+        }
+    }
+
+    /// A fill that ended because free disk is low and the store takes no more
+    /// bytes. As for the cap ([`Self::held_bytes_cap`]), the node serves what it
+    /// holds and refuses the rest.
+    #[must_use]
+    pub fn low_disk(msg: impl Into<String>) -> Self {
+        Self {
+            msg: msg.into(),
+            kind: FillErrorKind::LowDisk,
         }
     }
 
@@ -105,19 +127,20 @@ impl FillError {
     pub fn held_bytes_cap(msg: impl Into<String>) -> Self {
         Self {
             msg: msg.into(),
-            held_bytes_cap: true,
+            kind: FillErrorKind::HeldBytesCap,
         }
     }
 
     /// Whether the fill ended at the cap on bytes held ([`Self::held_bytes_cap`]).
     #[must_use]
     pub const fn is_held_bytes_cap(&self) -> bool {
-        self.held_bytes_cap
+        matches!(self.kind, FillErrorKind::HeldBytesCap)
     }
 
     /// The I/O error a serve read raises for bytes this ended fill did not
     /// land, prefixed by `context`. The fill's error stays in the error's
-    /// source chain, so [`ended_at_held_bytes_cap`] finds it, and
+    /// source chain, so [`ended_at_held_bytes_cap`] and [`ended_on_low_disk`]
+    /// find it, and
     /// [`is_unlanded`] holds for it.
     #[must_use]
     pub fn unlanded(&self, context: impl Into<String>) -> io::Error {
@@ -181,6 +204,29 @@ pub fn ended_at_held_bytes_cap(err: &(dyn std::error::Error + 'static)) -> bool 
     chain_has(err, &|e| {
         e.downcast_ref::<FillError>()
             .is_some_and(FillError::is_held_bytes_cap)
+    })
+}
+
+/// Whether `err` or an error in its source chain, including the payload of an
+/// [`io::Error`], says that free disk on the cache volume is low: the store's own
+/// error, or a fill that ended with it ([`FillError::low_disk`]).
+#[must_use]
+pub fn ended_on_low_disk(err: &(dyn std::error::Error + 'static)) -> bool {
+    chain_has(err, &|e| {
+        e.is::<crate::error::LowDisk>()
+            || e.downcast_ref::<FillError>()
+                .is_some_and(|fill| fill.kind == FillErrorKind::LowDisk)
+    })
+}
+
+/// Whether `err` or an error in its source chain, including the payload of an
+/// [`io::Error`], is a serve read of bytes that only sibling fills covered, and
+/// none of them landed ([`unlanded`]). It names no cause.
+#[must_use]
+pub fn is_unlanded_by_siblings(err: &(dyn std::error::Error + 'static)) -> bool {
+    chain_has(err, &|e| {
+        e.downcast_ref::<Unlanded>()
+            .is_some_and(|read| read.cause.is_none())
     })
 }
 
@@ -617,8 +663,9 @@ pub struct FillSession {
     /// clean end, `Some(Err)` on a failure.
     ended: StdMutex<Option<Result<(), FillError>>>,
     /// The content frontier the downstream lane has paid for: the stream's
-    /// delivered wire plus the credit its lane holds, mapped into content. The
-    /// serve leg raises it before each frame it cuts ([`Self::advance_served`]);
+    /// delivered wire plus the credit its lane holds, mapped into content. For an
+    /// exclusive fill the serve leg counts only a fixed window of that credit. The
+    /// serve leg raises it before each frame it cuts ([`Self::extend_served_from`]);
     /// the pull leg's pacer (`CreditPacer`) reads it and draws only what the
     /// lane has paid for, plus a small pull-ahead bound, plus one bound to
     /// serve `serve_demand`. A cloneable handle, so a pull leg on its own
@@ -677,9 +724,10 @@ pub struct FillSession {
     exclusive: AtomicBool,
     /// The leaves an exclusive fill verified and did not store, because the
     /// node holds its cap on bytes of the blob. The serve leg takes each one as
-    /// it reads it ([`Self::take_passed`]). The pull leg runs at most its
-    /// pull-ahead bound past the serve leg's paid frontier, so few leaves wait
-    /// here at once.
+    /// it reads it ([`Self::take_passed`]). The serve leg bounds the leaves that
+    /// wait, with the frontier it publishes ([`Self::extend_served_from`]): it
+    /// keeps that frontier within a fixed window of what it has delivered, and the
+    /// pull leg runs at most its pull-ahead bound past it.
     passed: StdMutex<PassedLeaves>,
     /// Woken each time [`Self::pass_leaf`] hands over a leaf.
     passed_grew: Notify,
@@ -896,7 +944,8 @@ impl FillSession {
     }
 
     /// The current PAID content frontier (absolute): how far the observers of
-    /// this fill have paid, and therefore how far past it the pull may run.
+    /// this fill have paid, and for an exclusive fill at most a fixed window past
+    /// delivery. The pull runs at most its pull-ahead bound past it.
     #[must_use]
     pub fn served_paid(&self) -> u64 {
         self.served_paid.get()

@@ -449,13 +449,34 @@ fn a_short_top_up_from_another_wallet_is_refused() {
         let err = check_top_up_minimum(&p).unwrap_err().to_string();
         assert!(err.contains(&format!("{:#x}", p.operator)), "{err}");
         assert!(err.contains("99.5 TOKEN is too small"), "{err}");
-        assert!(err.contains("--epochs 1"), "names a way out: {err}");
-        assert!(err.contains("--amount 100`"), "names the minimum: {err}");
+        assert!(err.contains("`--amount 100`"), "names the minimum: {err}");
+        assert!(
+            err.contains("100 Mbps at 1 TOKEN per Mbps"),
+            "names what priced it: {err}"
+        );
+        assert!(!err.contains("--epochs"), "`--for` takes no epochs: {err}");
         assert!(!err.contains("base units"), "{err}");
 
         p.amount = base(100 * TOKEN);
         check_top_up_minimum(&p).unwrap();
     }
+}
+
+/// The `--amount` the refusal names is exact, so the same command with that
+/// amount passes.
+#[test]
+fn the_minimum_a_refusal_names_is_accepted() {
+    let mut p = top_up(base(TOKEN));
+    p.state.rate = base(TOKEN + 3);
+    let err = check_top_up_minimum(&p).unwrap_err().to_string();
+    let named = err
+        .split_once("`--amount ")
+        .and_then(|(_, rest)| rest.split_once('`'))
+        .unwrap()
+        .0;
+    p.amount = parse_token_amount(named).unwrap();
+    assert_eq!(p.amount, base(100 * (TOKEN + 3)), "{err}");
+    check_top_up_minimum(&p).unwrap();
 }
 
 /// The minimum guards a deposit only against other wallets: the operator adds

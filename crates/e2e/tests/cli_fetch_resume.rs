@@ -17,8 +17,10 @@
 //! These journeys build a real resumable state in it with
 //! [`ClientRangedStore::seed_download_prefix`] (the `test-util` fixture seam).
 //!
-//! Five journeys, sharing one node and one funded buyer:
+//! Six journeys, sharing one node and one funded buyer:
 //!
+//! 0. **A linked store.** A symbolic link at the store's path ends the fetch
+//!    before it opens a pool: the buyer's USDC does not move.
 //! 1. **Clean fetch.** Output matches the blob and the store is gone — a fetch
 //!    that leaves litter beside `--output` would be a regression users notice
 //!    immediately.
@@ -223,6 +225,30 @@ async fn run() -> anyhow::Result<()> {
         &keystore,
         &out_aligned,
     );
+
+    // ---- Journey 0: a linked store is refused before a pool opens ----
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(client_dir.path(), &partial).context("link the store")?;
+        let balance = chain.usdc_balance(buyer_addr).await?;
+        let refused =
+            tokio::process::Command::from(decdn_command(client_dir.path(), KEYSTORE_PASSWORD)?)
+                .arg("get")
+                .args(&args)
+                .output()
+                .await
+                .context("run a fetch with a linked store")?;
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        anyhow::ensure!(
+            !refused.status.success() && stderr.contains("is a link"),
+            "a linked store must be refused by name: {stderr}"
+        );
+        anyhow::ensure!(
+            chain.usdc_balance(buyer_addr).await? == balance,
+            "a refused fetch must not escrow USDC: {stderr}"
+        );
+        std::fs::remove_file(&partial).context("remove the link")?;
+    }
 
     // ---- Journey 1: a clean fetch ----
     //

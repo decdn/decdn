@@ -522,6 +522,100 @@ async fn an_export_that_fails_its_hash_fetches_again() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A run that exported its blob and ended before it removed its store leaves a
+/// store that reads the exported file. When that file changed since, the next
+/// run replaces it and fetches the blob again.
+#[tokio::test]
+async fn a_changed_export_that_the_store_still_reads_fetches_again() -> anyhow::Result<()> {
+    let blob = payload(2 * 1024 * 1024);
+    let total = u64::try_from(blob.len())?;
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("model.bin");
+    leave_exported_store(&blob, &dest).await?;
+    std::fs::write(&dest, b"changed")?;
+
+    let (probe, paths) = fetch_whole(&blob, &dest, total).await?;
+    anyhow::ensure!(paths == vec![dest.clone()], "the fetch exports");
+    anyhow::ensure!(std::fs::read(&dest)? == blob, "the file is the blob");
+    anyhow::ensure!(probe.opened_bytes() >= total, "the run fetched the blob");
+    anyhow::ensure!(!crate::ranged_store::store_dir_for(&dest)?.exists());
+    Ok(())
+}
+
+/// A run that exported its blob and ended before it removed its store leaves a
+/// store whose only copy is the exported file. The next run keeps that file and
+/// fetches nothing.
+#[tokio::test]
+async fn an_unchanged_export_that_the_store_still_reads_is_not_fetched_again() -> anyhow::Result<()>
+{
+    let blob = payload(2 * 1024 * 1024);
+    let total = u64::try_from(blob.len())?;
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("model.bin");
+    leave_exported_store(&blob, &dest).await?;
+
+    let (probe, _) = fetch_whole(&blob, &dest, total).await?;
+    anyhow::ensure!(std::fs::read(&dest)? == blob, "the file is the blob");
+    anyhow::ensure!(probe.opened_bytes() == 0, "nothing is fetched");
+    anyhow::ensure!(!crate::ranged_store::store_dir_for(&dest)?.exists());
+    Ok(())
+}
+
+/// In a caller's store, a fetch whose earlier export is unchanged keeps the
+/// file, and one whose export changed since ends with `StaleStoreEntry`: only a
+/// new store fetches that blob again.
+#[tokio::test]
+async fn an_earlier_export_in_a_callers_store_is_kept_or_stale() -> anyhow::Result<()> {
+    let blob = payload(2 * 1024 * 1024);
+    let dir = tempfile::tempdir()?;
+    let (dest, store_dir) = (dir.path().join("model.bin"), dir.path().join("store"));
+    let store = BlobDir::open(&store_dir).await?;
+    fetch_into(&store, &blob, &dest).await?;
+    fetch_into(&store, &blob, &dest).await?;
+    anyhow::ensure!(std::fs::read(&dest)? == blob, "the second fetch keeps it");
+    store.shutdown().await?;
+
+    std::fs::write(&dest, b"changed")?;
+    let store = BlobDir::open(&store_dir).await?;
+    let err = fetch_into(&store, &blob, &dest)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("a changed export must not land"))?;
+    anyhow::ensure!(
+        err.downcast_ref::<StaleStoreEntry>().is_some(),
+        "a changed export is stale: {err:#}"
+    );
+    store.shutdown().await
+}
+
+/// An export that fails for a reason of its own keeps the store: the bytes are
+/// paid for, and the next run exports them without a fetch. What stopped the
+/// export, a directory at the destination, keeps its files.
+#[tokio::test]
+async fn an_export_that_fails_keeps_the_store_for_the_next_run() -> anyhow::Result<()> {
+    let blob = payload(2 * 1024 * 1024);
+    let total = u64::try_from(blob.len())?;
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("model.bin");
+    std::fs::create_dir(&dest)?;
+    std::fs::write(dest.join("mine"), b"mine")?;
+
+    let Err(err) = fetch_whole(&blob, &dest, total).await else {
+        anyhow::bail!("a directory at the destination must fail the export");
+    };
+    anyhow::ensure!(
+        err.downcast_ref::<StaleStoreEntry>().is_none(),
+        "the store still holds the blob: {err:#}"
+    );
+    anyhow::ensure!(std::fs::read(dest.join("mine"))? == b"mine");
+
+    std::fs::remove_dir_all(&dest)?;
+    let (probe, _) = fetch_whole(&blob, &dest, total).await?;
+    anyhow::ensure!(probe.opened_bytes() == 0, "the store had every byte");
+    anyhow::ensure!(std::fs::read(&dest)? == blob, "the file is the blob");
+    Ok(())
+}
+
 /// The whole-file hash spans every read: a file several reads long that
 /// holds the blob matches, one with a byte changed in its last read does not,
 /// and a missing file holds nothing.

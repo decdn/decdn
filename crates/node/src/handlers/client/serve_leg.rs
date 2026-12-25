@@ -23,7 +23,9 @@
 //!   The pull leg's `CreditPacer` reads it, and draws only what the stream has
 //!   paid for, plus [`decdn_client::PULL_AHEAD_BYTES`]. The node's upstream
 //!   payment for a stream therefore never exceeds the stream's own payment, and
-//!   the pull draws nothing while the stream holds no credit.
+//!   the pull draws nothing while the stream holds no credit. A fill that hands
+//!   leaves over in memory (`FillSession::is_exclusive`) sees at most
+//!   [`PASS_THROUGH_WINDOW_BYTES`] of that credit.
 //! - **`serve_demand`** — the content end of the span this leg's encoder waits
 //!   on, for a leaf or a proof node the store does not hold yet, stood through the
 //!   leg's `DemandSlot` only while its frame producer has no encoded bytes left,
@@ -69,6 +71,43 @@ use super::{
 
 /// How often a frame wait parked on the pull re-checks for a takedown.
 const TAKEDOWN_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How far an exclusive fill's pull runs past what its serve leg has delivered,
+/// at most, however far ahead the client pays ([`pass_through_frontier`]).
+///
+/// An exclusive fill hands the leaves past the node's cap on bytes held to the
+/// serve leg in memory (`FillSession::pass_leaf`). This window, plus the pull's
+/// own allowance ([`decdn_client::PULL_AHEAD_BYTES`]), bounds the verified bytes
+/// of one stream that wait there.
+const PASS_THROUGH_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The step in which the pass-through window follows delivery: one origin read
+/// ([`decdn_cache::RANGE_PULL_WINDOW_BYTES`]). The pull draws as soon as its
+/// minimum draw is open, so a window that moved with each frame would split one
+/// origin read into several.
+const PASS_THROUGH_STEP_BYTES: u64 = decdn_cache::RANGE_PULL_WINDOW_BYTES;
+
+// The pull pauses while less than its minimum draw is open, and the window
+// trails delivery by up to one step. So the window holds both on top of the
+// largest frame and the pull's own allowance. Where the window sets the
+// frontier, the leg can then always cut its next frame from what the paused
+// pull landed, and neither leg waits on the other.
+const _: () = assert!(
+    PASS_THROUGH_WINDOW_BYTES
+        >= PASS_THROUGH_STEP_BYTES
+            + CHUNK_BYTES
+            + decdn_client::pacer::MIN_CREDIT_DRAW
+            + decdn_client::PULL_AHEAD_BYTES
+);
+
+/// The wire offset an exclusive fill's pull may run to, for a stream that has
+/// sent `delivered` bytes and paid up to `paid`: what it paid for, within
+/// [`PASS_THROUGH_WINDOW_BYTES`] of the last whole [`PASS_THROUGH_STEP_BYTES`]
+/// delivered. It never moves back, because neither input does.
+fn pass_through_frontier(delivered: u64, paid: u64) -> u64 {
+    let step = delivered.saturating_sub(delivered % PASS_THROUGH_STEP_BYTES);
+    paid.min(step.saturating_add(PASS_THROUGH_WINDOW_BYTES))
+}
 
 /// The downstream credit frontier a serve leg publishes to its pull leg.
 #[derive(Debug, Clone, Copy)]
@@ -408,6 +447,14 @@ impl ClientHandler {
         })
     }
 
+    /// Whether a frame read that failed with `e` waited on a fill that a low disk
+    /// stopped: this serve's own fill ([`decdn_cache::ended_on_low_disk`]), or,
+    /// while the disk is low, sibling fills that covered the bytes.
+    fn stopped_on_low_disk(&self, e: &anyhow::Error) -> bool {
+        e.chain().any(decdn_cache::ended_on_low_disk)
+            || (self.cache.is_low_disk() && e.chain().any(decdn_cache::is_unlanded_by_siblings))
+    }
+
     /// End the stream for a frame read of `hash` that failed with `e` before
     /// the leg sent any `ChunkData`. A fill fault there (a missing or broken
     /// origin object, an upstream that failed) is a refusal: the node writes
@@ -416,6 +463,10 @@ impl ClientHandler {
     /// caused ([`super::wire::is_peer_attributable`]: a client that left, a
     /// payment fault) or a fault after the first frame passes through
     /// unchanged.
+    ///
+    /// A fill that a low disk stopped ([`Self::stopped_on_low_disk`]) is no
+    /// fault: the node refuses the rest as it refuses a miss
+    /// ([`ServeRejectReason::LoadShedMiss`]), also after the first frame.
     ///
     /// The stream's credit returns to its lane only when the fill drew on this
     /// node's own origin ([`MissStream::return_credit`]). A fill from a peer can
@@ -431,22 +482,41 @@ impl ClientHandler {
         stream: &mut MissStream,
         guards: &mut SendGuards,
     ) -> anyhow::Result<ServeEnd> {
-        if delivered > 0 || super::wire::is_peer_attributable(&e) {
+        let low_disk = self.stopped_on_low_disk(&e);
+        if (delivered > 0 && !low_disk) || super::wire::is_peer_attributable(&e) {
             return Err(e);
         }
-        tracing::warn!(
-            %hash,
-            error = %format_args!("{e:#}"),
-            "fill faulted before the first chunk; refusing the stream"
-        );
-        if stream.fills_from_own_origin {
-            stream.return_credit(guards).await;
+        let reason = if low_disk {
+            tracing::info!(%hash, delivered, "free disk is low, so the fill ended; refusing the rest");
+            ServeRejectReason::LoadShedMiss
+        } else {
+            tracing::warn!(
+                %hash,
+                error = %format_args!("{e:#}"),
+                "fill faulted before the first chunk; refusing the stream"
+            );
+            ServeRejectReason::InternalError
+        };
+        if delivered == 0 {
+            if low_disk {
+                self.metrics.load_shed_refused_low_disk();
+            }
+            if stream.fills_from_own_origin {
+                stream.return_credit(guards).await;
+            }
         }
         let _wait = guards.wait_on_client();
-        self.write_midstream_refusal(send, ServeRejectReason::InternalError)
+        self.write_midstream_refusal(send, reason)
             .await
             .map_err(|write| write.context(format!("{e:#}")))?;
-        Ok(ServeEnd::Refused(ServeRejectReason::InternalError))
+        Ok(if delivered == 0 {
+            ServeEnd::Refused(reason)
+        } else {
+            ServeEnd::Stopped {
+                stop: ServeStop::LowDiskFill,
+                bytes: delivered,
+            }
+        })
     }
 
     /// [`Self::acquire_credit`], with the miss leg's client-abandon metering: a
@@ -621,8 +691,15 @@ impl ClientHandler {
                 wire_total.saturating_sub(delivered)
             };
             // The credit frontier the pull leg paces against: what this stream has
-            // sent plus what it has paid for and not yet received.
-            frontier.publish(&session, also_pace, delivered.saturating_add(credit));
+            // sent plus what it has paid for and not yet received. An exclusive
+            // fill also stays within one window of delivery.
+            let paid = delivered.saturating_add(credit);
+            let frontier_wire = if session.is_exclusive() {
+                pass_through_frontier(delivered, paid)
+            } else {
+                paid
+            };
+            frontier.publish(&session, also_pace, frontier_wire);
 
             // The next frame is cut to the stream's credit and to the
             // payment-chunk boundary ([`ClientHandler::frame_target`]), so the cut
@@ -719,7 +796,10 @@ impl ClientHandler {
                 .await
             {
                 Ok(true) => guards.sent(clen),
-                Ok(false) => return Ok(Self::end_stalled_write(send, recv, hash, delivered)),
+                Ok(false) => {
+                    let stop = guards.stalled();
+                    return Ok(Self::end_stalled_write(send, recv, hash, delivered, stop));
+                }
                 Err(e) => {
                     if super::wire::is_peer_attributable(&e) {
                         self.metrics.node_pull_through_client_abandoned();
@@ -746,7 +826,8 @@ impl ClientHandler {
             )
             .await?;
         if !written {
-            return Ok(Self::end_stalled_write(send, recv, hash, delivered));
+            let stop = guards.stalled();
+            return Ok(Self::end_stalled_write(send, recv, hash, delivered, stop));
         }
         let _ = send.finish();
         // Drain the client's send half to its FIN before `recv` drops, so its

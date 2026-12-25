@@ -165,6 +165,10 @@ fn voucher_reject_reason_is_exhaustive() {
             },
             VoucherRejectReason::BadPreimage,
         ),
+        (
+            PoolError::ClaimOverflow { got: U256::ZERO },
+            VoucherRejectReason::ClaimOverflow,
+        ),
     ];
     for (err, expected) in cases {
         assert_eq!(voucher_reject_reason(&err), expected, "{err:?}");

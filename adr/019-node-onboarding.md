@@ -81,7 +81,7 @@ Declared capacity is self-attested. No contract checks it against delivery. It b
 
 #### Step 2.2: Fund the deposit
 
-Call `TOKEN.approve(operatorRegistry, amount)`, then `OperatorRegistry.fund(operator, amount)` (`decdn node deposit fund [--epochs N | --amount X] [--for <ADDR>]`). The CLI approves only when the allowance is short. By default it funds 26 epochs: `26 × effectiveMbps(operator) × currentRate()`, all read on chain. `--amount` funds an exact TOKEN amount. `fund` is permissionless, so `--for` funds another operator's deposit from the signer's wallet ([ADR 042 § The deposit](042-participation-and-capacity-burn.md#the-deposit)). A fund from another wallet only adds to the deposit. It never starts a run. It must pay at least one epoch of that operator's burn, and the CLI refuses a smaller amount before it sends a transaction. The operator starts its run with `registerNode` (Step 2.3), with its own `fund`, or with `rejoin()`.
+Call `TOKEN.approve(operatorRegistry, amount)`, then `OperatorRegistry.fund(operator, amount)` (`decdn node deposit fund [--epochs N | --amount X | --for <ADDR> --amount X]`). The CLI approves only when the allowance is short. Without `--epochs`, `--amount` or `--for`, it funds 26 epochs of the signer's own burn: `26 × effectiveMbps(operator) × rate`, all read on chain. `rate` is the live rate `k × totalSupply / 1e18`, which prices the next epoch. `--amount` funds an exact TOKEN amount. `fund` is permissionless, so `--for` funds another operator's deposit from the signer's wallet ([ADR 042 § The deposit](042-participation-and-capacity-burn.md#the-deposit)). `--for` requires `--amount`: the payer names what it pays. With `--dry-run`, the CLI prints that operator's effective capacity and the live rate, and sends no transaction. A fund from another wallet only adds to the deposit. It never starts a run. It must pay at least one epoch of that operator's burn, and the CLI refuses a smaller amount before it sends a transaction. The operator starts its run with `registerNode` (Step 2.3), with its own `fund`, or with `rejoin()`.
 
 The deposit earns nothing and gives no vote. Each epoch the registry burns that epoch's charge from it. The operator withdraws the rest at any time with `decdn node deposit withdraw [--amount X] [--to <ADDR>]`, which withdraws the whole deposit by default.
 
@@ -153,13 +153,13 @@ The node reads all chain state by `eth_call`. It reads no event log. After boot,
 | Registry: participating set, `NodeId → operator` bindings, regions, multiaddrs | 5 minutes, and at each epoch boundary | `getParticipatingNodes`, paged, then `getNodeByAddress` and `nodeIdBoundEpoch` for each seated origin and for the own operator, when they have no run | Snapshot block |
 | Seated origins | 10 minutes | The full seat set | Snapshot block |
 | `ContentBlacklist` tag set | `content_blacklist_poll_interval_sec`, at most 5 minutes | `mutationCount`, own `regionHint`, then `getMutations` for new records | `safe` |
-| Payment pools with a live lane | 30 seconds | `getPool` and `getAuthorizations` | Head |
+| Payment pools with a live lane | 30 seconds | `getPoolsByIds` and `getAuthorizations` | Head |
 
 - A seat lookup that misses triggers a seat read before the interval ends. The trigger runs at most once a minute.
 - A seat read that finds a newly seated operator triggers a registry read before the interval ends. The trigger runs at most once a minute.
 - A failed refresh keeps the state that the node already holds. A failed registry read tries again after one minute, so a newly seated origin does not lose its early read. A failed registry read at an epoch boundary tries again after 10 seconds. Each other read tries again at its next interval.
-- A payment pool that the node sees for the first time at admission costs one `getPool` read. A read stays valid for 30 seconds. A pool with no live lane is not read again until a request names it.
-- The node learns its own redemptions from the receipts of its own `redeemMany` transactions. It reads `getWatermarks` before each redemption. It reads `getPool` before each redemption to learn whether the pool is closing. It records each sent transaction hash and reads the receipt again after a restart ([ADR 003 § Off-chain voucher state persistence](003-payments.md#off-chain-voucher-state-persistence)).
+- A payment pool that the node sees for the first time at admission costs one read, which the node batches with the reads of other requests. A read stays valid for 30 seconds. A pool with no live lane is not read again until a request names it.
+- The node learns its own redemptions from the receipts of its own `redeemMany` transactions. It reads `getWatermarks` before each redemption. Before each redemption it also reads each pool that it holds no fresh read of, with `getPoolsByIds`, to learn whether the pool is closing and what it can pay. It records each sent transaction hash and reads the receipt again after a restart ([ADR 003 § Off-chain voucher state persistence](003-payments.md#off-chain-voucher-state-persistence)).
 
 #### Step 3.3 — Configure local rate
 

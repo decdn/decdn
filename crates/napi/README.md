@@ -148,7 +148,7 @@ try {
 |---|---|
 | `NEW_CAPABILITY` | The capability is spent, expired or refused. Get a new one. |
 | `PUBLISHER_POOL` | The publisher's pool cannot pay. The publisher tops it up. |
-| `OWN_FUNDS` | The key lacks USDC or ETH, or the nodes refuse its pool. |
+| `OWN_FUNDS` | The key lacks USDC or ETH, or the nodes refuse its pool. The message says which. If the pool holds most of its deposit and the nodes still refuse it, set a larger `deposit`: more USDC in the wallet does not help. |
 | `NO_PROGRESS` | No byte arrived for 10 minutes, as when no node has the content. |
 | `DEPOSIT_UNCONFIRMED` | A deposit of the key's own USDC was sent and is not known to have arrived. The content can be in place. Start the download again with the same client: it waits up to a minute for that deposit. It deposits again only once that deposit has arrived or is lost, and otherwise fails the same way. A client opened anew does not know of the deposit. |
 | `KEY_IN_USE` | Another download or reader pays with the key of a swap. |

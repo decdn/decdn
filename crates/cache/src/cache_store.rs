@@ -72,11 +72,19 @@ impl CacheStore {
     }
 
     /// Hand `on_admitted` the content bytes each leg admitted, once the leg's
-    /// admit ends without a fault.
+    /// admit ends without a fault of the sender.
     #[must_use]
     pub fn on_admitted(mut self, on_admitted: OnAdmitted) -> Self {
         self.on_admitted = Some(on_admitted);
         self
+    }
+
+    /// Report the content bytes of a leg that starts at `start` and verified up
+    /// to `verified` ([`Self::on_admitted`]).
+    fn count_admitted(&self, verified: &AtomicU64, start: u64) {
+        if let Some(on_admitted) = &self.on_admitted {
+            on_admitted(verified.load(Ordering::Relaxed).saturating_sub(start));
+        }
     }
 
     /// The cache engine this store admits into.
@@ -216,16 +224,15 @@ impl IngestStore for CacheStore {
                     },
                 )
                 .await;
-            // Every group the admit verified is in the store now.
+            // Every group the admit verified is now in the store or handed to
+            // the serve leg.
             self.grew.notify_waiters();
             match admitted {
                 Ok((mut reader, end)) => {
                     if let Some(fault) = reader.take_fault() {
                         return Err(fault);
                     }
-                    if let Some(on_admitted) = &self.on_admitted {
-                        on_admitted(verified.load(Ordering::Relaxed).saturating_sub(start));
-                    }
+                    self.count_admitted(&verified, start);
                     let end = match end {
                         AdmitEnd::Drained => IngestEnd::Drained,
                         AdmitEnd::Stopped => IngestEnd::Stopped,
@@ -241,7 +248,12 @@ impl IngestStore for CacheStore {
                             reader.note_failed_delivery();
                             return Err(anyhow::Error::new(HashMismatch));
                         }
-                        IngestFault::Local => true,
+                        // The sender delivered the groups that landed before
+                        // this side's store failed.
+                        IngestFault::Local => {
+                            self.count_admitted(&verified, start);
+                            true
+                        }
                         IngestFault::Other => false,
                     };
                     let err = anyhow::Error::from(cache_err);

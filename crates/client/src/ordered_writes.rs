@@ -147,7 +147,7 @@ impl OrderedWrites {
     /// Wait until every write queued so far has run, so a store read that
     /// follows sees what they record. A write a dropped fetch queued without
     /// waiting counts too.
-    pub(crate) async fn landed(&self) {
+    pub async fn landed(&self) {
         // The barrier write cannot panic, so its receiver resolves once the
         // writes before it have run.
         let _ = self.queue_awaitable(|| ()).await;

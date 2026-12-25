@@ -438,19 +438,26 @@ pub(super) struct DownstreamWait {
     /// The session's downstream frontiers.
     watch: DownstreamWatch,
     /// Bumps `node_pull_through_window_paused` on each window-full pause — the pull
-    /// hit its ADR 037 window and is waiting for downstream payment to clear or a
-    /// serve leg to park at its frontier — and `node_pull_through_min_draw_waits` on
+    /// hit its ADR 037 window and is waiting for the downstream frontier to advance
+    /// (payment, or delivery for an exclusive fill) or a serve leg to park at its
+    /// frontier — and `node_pull_through_min_draw_waits` on
     /// each pause for the minimum draw. Records each pause's length in
     /// `node_pull_through_wait_seconds`, a cancelled pause included.
     metrics: Arc<crate::metrics::Metrics>,
     /// The pull's no-progress clock, held for each pause: a pull that waits on
     /// its downstream payer waits on no source.
     clock: Option<Arc<decdn_client::ProgressClock>>,
+    /// The fill is exclusive, so the pull also waits for its client to read.
+    exclusive: bool,
 }
 
 /// How long one window-paced pause runs before [`DownstreamWait`] logs a warning.
 /// The pause keeps waiting after the warning: a payer that stalls is the serve
 /// leg's to end, not the pull's.
+///
+/// An exclusive fill logs at debug level instead. Its frontier moves once per
+/// origin read delivered, so a healthy client that paid ahead and reads slowly
+/// holds the pull this long.
 ///
 /// The threshold exceeds the time a serve leg needs to notice a vanished payer.
 /// The serve leg of a payer that vanishes without a `CONNECTION_CLOSE` ends at the
@@ -485,6 +492,7 @@ impl DownstreamWait {
             watch: session.downstream_watch(),
             metrics,
             clock: None,
+            exclusive: session.is_exclusive(),
         }
     }
 
@@ -529,15 +537,27 @@ impl PacingWait for DownstreamWait {
                 .await
                 .is_err()
             {
-                warn!(
-                    hash = %self.hash,
-                    ?reason,
-                    served_paid = observed.served_paid,
-                    serve_demand = observed.serve_demand,
-                    waited_secs = PULL_WAIT_WARN_AFTER.as_secs(),
-                    "pull still paused on its downstream frontiers; a stalled payer or a \
-                     pacing regression holds it",
-                );
+                if self.exclusive {
+                    debug!(
+                        hash = %self.hash,
+                        ?reason,
+                        frontier = observed.served_paid,
+                        serve_demand = observed.serve_demand,
+                        waited_secs = PULL_WAIT_WARN_AFTER.as_secs(),
+                        "pull still paused on its delivery window; its client reads slowly \
+                         or stopped",
+                    );
+                } else {
+                    warn!(
+                        hash = %self.hash,
+                        ?reason,
+                        served_paid = observed.served_paid,
+                        serve_demand = observed.serve_demand,
+                        waited_secs = PULL_WAIT_WARN_AFTER.as_secs(),
+                        "pull still paused on its downstream frontiers; a stalled payer or a \
+                         pacing regression holds it",
+                    );
+                }
                 past.await;
             }
         })
@@ -1559,7 +1579,10 @@ pub(crate) async fn run_local_pull_leg(
     // An internal fault (an encode panic or a broken invariant) is a code bug, not
     // the origin's: say so, so the operator does not audit a healthy origin. A
     // clean leg that moved neither frontier gets its own counter and log for the
-    // same reason.
+    // same reason, and a leg that a low disk ended gets its own log.
+    let low_disk = result
+        .as_ref()
+        .is_err_and(|err| err.chain().any(decdn_cache::ended_on_low_disk));
     if !cancelled && let Err(err) = &result {
         if let Some(stuck) = err.downcast_ref::<LegNoProgress>() {
             // Not the origin's fault: the store or the bookkeeping ledger did not
@@ -1571,6 +1594,12 @@ pub(crate) async fn run_local_pull_leg(
                 %hash,
                 error = %format_args!("{err:#}"),
                 "own-origin pull leg failed on an internal fault (code bug), not the origin"
+            );
+        } else if low_disk {
+            metrics.node_pull_local_fault();
+            tracing::info!(
+                %hash,
+                "own-origin pull leg ended: free disk on the cache volume is low"
             );
         } else {
             metrics.node_pull_local_fault();
@@ -1585,7 +1614,14 @@ pub(crate) async fn run_local_pull_leg(
     // Record the terminal outcome so the serve leg can decide a gap it is waiting on
     // (`mark_ended` sets the outcome then wakes waiters). `anyhow::Error` is not
     // `Clone`, so flatten it into a `FillError` message.
-    session.mark_ended(result.map_err(|e| FillError::new(format!("{e:#}"))));
+    session.mark_ended(result.map_err(|e| {
+        let msg = format!("{e:#}");
+        if low_disk {
+            FillError::low_disk(msg)
+        } else {
+            FillError::new(msg)
+        }
+    }));
 }
 
 #[allow(

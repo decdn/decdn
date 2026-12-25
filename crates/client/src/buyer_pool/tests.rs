@@ -2,9 +2,9 @@ use super::{
     AllowanceShortfall, EscrowUnconfirmed, EscrowUntracked, LOW_WATER_DIVISOR, NonceFloor,
     OpenUnconfirmed, OwnedPayer, PaymentPool, TopUpUnconfirmed, UnconfirmedEscrows, approval_floor,
     approve_decision, ensure_allowance, escrowed_but_untracked, floored_nonce,
-    grade_deposit_credit, issue_self_capability, open_pool, pool_accepts_funds, refill_amount,
-    self_owned_lane_ctx, send_open_pool, send_top_up_at, top_up, top_up_unless_ended,
-    topped_up_from_receipt,
+    grade_deposit_credit, issue_self_capability, open_pool, pool_accepts_funds, recovery_amount,
+    refill_amount, self_owned_lane_ctx, send_open_pool, send_top_up_at, top_up,
+    top_up_unless_ended, topped_up_from_receipt,
 };
 use alloy::dyn_abi::Eip712Domain;
 use alloy::primitives::{Address, B256, Bytes, TxHash, U256};
@@ -1426,6 +1426,97 @@ fn refill_targets_working_deposit_not_initial_open_size() {
     let low_water = working / U256::from(LOW_WATER_DIVISOR);
     let add = refill_amount(deposit, prior, working, low_water);
     assert_eq!(add, working - (deposit - prior));
+}
+
+// ---- funding recovery decision ----------------------------------------
+
+#[test]
+fn recovery_amount_is_zero_below_a_fifth_of_the_working_deposit() {
+    let one = U256::from(1u64);
+    for shortfall in [U256::ZERO, one, low_water() - one] {
+        assert_eq!(
+            recovery_amount(target() - shortfall, U256::ZERO, target()),
+            U256::ZERO,
+            "a shortfall of {shortfall} sends nothing"
+        );
+    }
+    assert_eq!(
+        recovery_amount(target() * U256::from(2u64), U256::ZERO, target()),
+        U256::ZERO,
+        "a pool above its working deposit lacks nothing"
+    );
+}
+
+#[test]
+fn recovery_amount_restores_the_working_deposit_from_a_fifth_on() {
+    let one = U256::from(1u64);
+    for shortfall in [low_water(), low_water() + one, target() - one, target()] {
+        assert_eq!(
+            recovery_amount(target() - shortfall, U256::ZERO, target()),
+            shortfall,
+            "a shortfall of {shortfall} is topped up whole"
+        );
+    }
+}
+
+#[test]
+fn recovery_amount_always_covers_an_overdrawn_pool() {
+    let one = U256::from(1u64);
+    assert_eq!(
+        recovery_amount(U256::ZERO, one, target()),
+        target() + one,
+        "an overdrawn pool lacks its whole working deposit and the overdraft"
+    );
+    assert_eq!(
+        recovery_amount(U256::ZERO, U256::MAX, target()),
+        U256::MAX,
+        "the sum saturates"
+    );
+}
+
+/// A fifth of a working deposit below 5 base units rounds down to zero, so any
+/// shortfall is topped up, and a full pool still sends nothing.
+#[test]
+fn recovery_amount_tops_up_any_shortfall_of_a_tiny_working_deposit() {
+    let one = U256::from(1u64);
+    for working in 1..LOW_WATER_DIVISOR {
+        let working = U256::from(working);
+        assert_eq!(
+            recovery_amount(working, U256::ZERO, working),
+            U256::ZERO,
+            "a full pool at a working deposit of {working}"
+        );
+        assert_eq!(
+            recovery_amount(working - one, U256::ZERO, working),
+            one,
+            "one unit short at a working deposit of {working}"
+        );
+    }
+    let six = U256::from(LOW_WATER_DIVISOR + 1);
+    assert_eq!(
+        recovery_amount(six - one, U256::ZERO, six),
+        one,
+        "a fifth of 6 rounds down to 1"
+    );
+}
+
+/// The top-up minimum and the deposit sizing rule leave no gap: a working
+/// deposit of 1.25 times what a seller needs to serve (its floor and the price
+/// of one chunk) covers that need at every remaining deposit a recovery step
+/// tops up nothing at.
+#[test]
+fn a_pool_recovery_leaves_alone_covers_a_seller_within_the_sizing_rule() {
+    for need in 1..=200u64 {
+        // 1.25 times `need`, rounded up.
+        let working = (need * 5).div_ceil(4);
+        for remaining in 0..=working {
+            let added = recovery_amount(U256::from(remaining), U256::ZERO, U256::from(working));
+            assert!(
+                U256::from(remaining) + added >= U256::from(need),
+                "working {working}, remaining {remaining}, added {added}, need {need}"
+            );
+        }
+    }
 }
 
 /// Pins the wire between `top_up`'s error tagging and the node's

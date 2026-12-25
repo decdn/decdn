@@ -732,7 +732,7 @@ fn render_client_blockchain_section(chain: &known_chains::KnownChain) -> anyhow:
          rpc_url = \"{rpc}\"\n\
          chain_id = {chain_id}\n\
          # eth_keystore = \"~/.decdn/client/keystore.json\"   # defaults to <data_dir>/keystore.json\n\
-         # buyer_working_deposit_micro_usdc = 10000000  # deposit when OPENING a pool and refill target; must be > 0; default 10 USDC\n\
+         # buyer_working_deposit_micro_usdc = 10000000  # deposit when OPENING a pool and refill target; must be > 0; keep it at least 1.25 times (a node's refundable floor + the price of one chunk); default 10 USDC\n\
          # buyer_max_approve = false          # exact deposit-sized USDC approvals (client default); true opts into an unlimited standing approval\n\
          # --- Node registry and signing domain ---\n\
          operator_registry_address       = \"{operator_registry}\"\n\
@@ -924,7 +924,7 @@ const CLIENT_CONFIG: &str = r#"# deCDN client configuration — fetch-only consu
 # rpc_url = ""                       # REQUIRED: governance-chain JSON-RPC URL
 # chain_id = 421614                  # governance-chain EIP-712 chain id; default Arbitrum Sepolia
 # eth_keystore = "~/.decdn/client/keystore.json"   # defaults to <data_dir>/keystore.json; create with `decdn key-gen --output-dir ~/.decdn/client`
-# buyer_working_deposit_micro_usdc = 10000000  # deposit when OPENING a pool and refill target; must be > 0; default 10 USDC
+# buyer_working_deposit_micro_usdc = 10000000  # deposit when OPENING a pool and refill target; must be > 0; keep it at least 1.25 times (a node's refundable floor + the price of one chunk); default 10 USDC
 # buyer_max_approve = false          # exact deposit-sized USDC approvals (client default); true opts into an unlimited standing approval
 # One table per payment chain, after every other [blockchain] key. The client
 # opens its pool on a listed PaymentPool; the token is the pool's own usdc().
@@ -1020,7 +1020,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 [cache]
 # cache_dir = "~/.decdn/cache"
 # cache_size_mb = 102400                  # UPPER bound on the cache; the eviction driver clamps it down to keep disk_headroom_mb free on the volume (#1930). Set it large to let free disk size the cache.
-# disk_headroom_mb = 8192                  # free disk (MiB) the eviction driver keeps unused on the cache_dir volume, defended against ANY process (#1930); default 8 GiB. 0 opts out (only cache_size_mb binds)
+# disk_headroom_mb = 8192                  # free disk (MiB) the eviction driver keeps unused on the cache_dir volume, defended against ANY process (#1930); default 8 GiB. A value below 2 GiB, 0 included, keeps 2 GiB: below that the node stores nothing and refuses cache misses
 # max_blob_size_mb = 51200             # cap on the bytes of one blob held (an own-origin blob over it streams the rest from the origin unstored; a pull-through serves any offset while the bytes held fit); unset => 50 GB capped to cache_size_mb. Must be <= cache_size_mb; 0 = unlimited
 # max_rate_per_mb = 0                      # buyer-side per-MB rate ceiling for paid cache-miss pulls (USDC base units); 0 = unlimited (#1375). Refuses a provider quote above the lower of this and the rate the candidate quoted at discovery, before paying. A buyer-side ceiling only; the node never bounds its own sell rate
 # pinned_hashes = []                       # blob hashes (hex) exempted from LRU eviction (#276)

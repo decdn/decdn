@@ -1,3 +1,4 @@
+use alloy::primitives::{address, b256, bytes};
 use alloy::signers::local::PrivateKeySigner;
 
 use super::*;
@@ -222,24 +223,331 @@ fn dry_run_is_distinguishable_from_a_failed_send() {
     assert!(failed.contains("submitted=false dry_run=false"), "{failed}");
 }
 
-/// The registry's digest is already the EIP-191 eth-signed-message hash, so
-/// the acceptance is a raw signature over it: it must recover to the new key
-/// as a prehash, with no second EIP-191 wrap.
+/// The acceptance is a fixed vector made with Foundry, not with this crate:
+///
+/// ```bash
+/// TAG=$(cast keccak "decdn.OperatorRegistry.migrate")
+/// ENC=$(cast abi-encode "f(bytes32,uint256,address,address,address,bytes32)" \
+///     $TAG 421614 0x$(printf 'cb%.0s' {1..20}) 0x$(printf '0e%.0s' {1..20}) \
+///     0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A 0x$(printf '33%.0s' {1..32}))
+/// MSG=$(cast keccak $ENC)
+/// cast wallet sign --private-key 0x$(printf '11%.0s' {1..32}) $MSG
+/// ```
+///
+/// `OperatorRegistry` at that address, on that chain and with those terms
+/// accepts the signature: its `migrationDigest` is the EIP-191 hash of `MSG`.
 #[tokio::test]
-async fn the_acceptance_recovers_to_the_new_key_over_the_raw_digest() {
-    let signer = PrivateKeySigner::random();
-    let digest = B256::repeat_byte(0x42);
-    let acceptance = sign_acceptance(&signer, digest).await.unwrap();
-    assert_eq!(acceptance.len(), 65);
-    let sig = alloy::primitives::Signature::try_from(acceptance.as_ref()).unwrap();
+async fn the_acceptance_matches_the_registry_vector() {
+    let signer = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x11)).unwrap();
     assert_eq!(
-        sig.recover_address_from_prehash(&digest).unwrap(),
-        signer.address()
+        signer.address(),
+        address!("0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A")
     );
-    // A `sign_message` wrap would recover to a different address here.
-    assert_ne!(
-        sig.recover_address_from_msg(digest.as_slice()).ok(),
-        Some(signer.address())
+    let message = acceptance_message(
+        421_614,
+        Address::repeat_byte(0xCB),
+        Address::repeat_byte(0x0E),
+        signer.address(),
+        B256::repeat_byte(0x33),
+    );
+    assert_eq!(
+        message,
+        b256!("0x49feae212d2553016f0e8868828340854693967bf45d41179fc07162c2f12687")
+    );
+    assert_eq!(
+        sign_acceptance(&signer, message).await.unwrap(),
+        bytes!(
+            "0xea6e81135490d528f75dc5d378bf198e7f57fc119eeea4d94c17d710b10e3cdc"
+            "4f9a7b976936c920ff2997d2ebc9bcfb1dd7e5e4ea4ec35d7c3a7cd821aaa233"
+            "1b"
+        )
+    );
+}
+
+/// The new key signs a message built from the given chain id, the registry
+/// address, both addresses and the embedded terms. `migrate` makes one contract
+/// read, `currentTermsHash`, so the second scripted answer stays unread.
+#[tokio::test]
+async fn migrate_signs_only_the_message_it_computes() {
+    use alloy::sol_types::{SolCall, SolValue};
+    use decdn_incentive::test_rpc::{ScriptedRpc, mined_receipt};
+
+    let signer = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x11)).unwrap();
+    let mut plan = plan(Phase::Migrate);
+    plan.new_operator = signer.address();
+    let answer = B256::repeat_byte(0x42);
+    let rpc = ScriptedRpc::mined(mined_receipt(plan.registry, Vec::new())).answering_calls([
+        terms::terms_hash().abi_encode().into(),
+        answer.abi_encode().into(),
+    ]);
+    let registry = OperatorRegistry::new(plan.registry, rpc.clone().provider());
+    let mut tx = None;
+    migrate(&registry, 421_614, &plan, &signer, true, &mut tx)
+        .await
+        .unwrap();
+
+    let sent = rpc.sent_inputs();
+    assert_eq!(sent.len(), 1, "one transaction");
+    let call = OperatorRegistry::migrateCall::abi_decode(&sent[0]).unwrap();
+    assert_eq!(call.newAddress, plan.new_operator);
+    let message = acceptance_message(
+        421_614,
+        plan.registry,
+        plan.old_operator,
+        plan.new_operator,
+        terms::terms_hash(),
+    );
+    let sig = alloy::primitives::Signature::try_from(call.acceptance.as_ref()).unwrap();
+    assert_eq!(
+        sig.recover_address_from_msg(message).unwrap(),
+        signer.address(),
+        "the acceptance covers the computed message"
+    );
+    assert!(!rpc.calls_drained(), "one contract read");
+}
+
+/// `migrate` signs and sends nothing unless the embedded terms are the
+/// registry's current ones and the operator accepts them.
+#[tokio::test]
+async fn migrate_sends_nothing_without_accepted_current_terms() {
+    use alloy::sol_types::SolValue;
+    use decdn_incentive::test_rpc::{ScriptedRpc, mined_receipt};
+
+    let signer = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x11)).unwrap();
+    let mut plan = plan(Phase::Migrate);
+    plan.new_operator = signer.address();
+    for (current, accept) in [
+        (B256::repeat_byte(0x33), true),
+        (terms::terms_hash(), false),
+    ] {
+        let rpc = ScriptedRpc::mined(mined_receipt(plan.registry, Vec::new()))
+            .answering_calls([current.abi_encode().into()]);
+        let registry = OperatorRegistry::new(plan.registry, rpc.clone().provider());
+        let mut tx = None;
+        let err = migrate(&registry, 421_614, &plan, &signer, accept, &mut tx)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("operator terms"), "{err:#}");
+        assert!(rpc.sent_inputs().is_empty(), "nothing is sent");
+        assert!(tx.is_none());
+    }
+}
+
+/// An endpoint that answers every read a migration makes, with `chain_ids` as
+/// its successive `eth_chainId` answers (the last one repeats). It keeps each
+/// raw transaction and refuses it.
+struct Endpoint {
+    old_operator: Address,
+    chain_ids: std::sync::Mutex<Vec<u64>>,
+    methods: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    raw_txs: std::sync::Arc<std::sync::Mutex<Vec<Bytes>>>,
+}
+
+impl Endpoint {
+    fn call(&self, data: &[u8]) -> Vec<u8> {
+        use alloy::sol_types::SolCall as _;
+        use decdn_incentive::operator_registry::OperatorRegistry as R;
+        let (selector, args) = data.split_at(4);
+        if selector == R::getNodeByAddressCall::SELECTOR {
+            let old = args.ends_with(self.old_operator.as_slice());
+            return R::getNodeByAddressCall::abi_encode_returns(&R::NodeInfo {
+                nodeId: if old {
+                    B256::repeat_byte(0x1D)
+                } else {
+                    B256::ZERO
+                },
+                ethAddress: if old {
+                    self.old_operator
+                } else {
+                    Address::ZERO
+                },
+                active: old,
+                multiaddrs: Bytes::new(),
+                regionHint: String::new(),
+            });
+        }
+        if selector == R::currentTermsHashCall::SELECTOR {
+            return R::currentTermsHashCall::abi_encode_returns(&terms::terms_hash());
+        }
+        // Every other read is a word, or two, that is zero for a fresh target.
+        vec![0; 64]
+    }
+}
+
+impl wiremock::Respond for Endpoint {
+    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        let method = body["method"].as_str().unwrap();
+        self.methods.lock().unwrap().push(method.to_owned());
+        let result = match method {
+            "eth_chainId" => {
+                let mut ids = self.chain_ids.lock().unwrap();
+                let id = if ids.len() > 1 { ids.remove(0) } else { ids[0] };
+                serde_json::json!(format!("{id:#x}"))
+            }
+            "eth_call" => {
+                let call = &body["params"][0];
+                let data = call["input"].as_str().or(call["data"].as_str()).unwrap();
+                let answer = self.call(&alloy::hex::decode(data).unwrap());
+                serde_json::json!(alloy::hex::encode_prefixed(answer))
+            }
+            "eth_estimateGas" => serde_json::json!("0x5208"),
+            "eth_getTransactionCount" => serde_json::json!("0x0"),
+            "eth_feeHistory" => serde_json::json!({
+                "oldestBlock": "0x1",
+                "baseFeePerGas": ["0x1", "0x1"],
+                "gasUsedRatio": [0.5],
+                "reward": [["0x1"]],
+            }),
+            other => {
+                if other == "eth_sendRawTransaction" {
+                    let raw = body["params"][0].as_str().unwrap().parse().unwrap();
+                    self.raw_txs.lock().unwrap().push(raw);
+                }
+                return wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "error": {"code": -32000, "message": format!("{other} is refused")},
+                }));
+            }
+        };
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": body["id"],
+            "result": result,
+        }))
+    }
+}
+
+/// What a run of the command asked of its endpoint.
+struct Ran {
+    result: anyhow::Result<()>,
+    methods: Vec<String>,
+    raw_txs: Vec<Bytes>,
+    new_operator: Address,
+    old_operator: Address,
+}
+
+/// Run `rotate-key --key eth` for the configured chain 421614 against an
+/// endpoint that reports `chain_ids` in turn.
+async fn run_against(chain_ids: &[u64], extra: &[&str]) -> Ran {
+    use clap::Parser as _;
+    #[derive(clap::Parser)]
+    struct Command {
+        #[command(flatten)]
+        args: cli::RotateKeyArgs,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let password = dir.path().join("password");
+    std::fs::write(&password, "pw").unwrap();
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let mut operators = Vec::new();
+    for name in ["old", "new"] {
+        let home = dir.path().join(name);
+        decdn_common::identity::ensure_data_dir(&home).unwrap();
+        operators
+            .push(decdn_incentive::eth_identity::generate_and_persist(&home, "pw", false).unwrap());
+    }
+
+    let endpoint = Endpoint {
+        old_operator: operators[0],
+        chain_ids: std::sync::Mutex::new(chain_ids.to_vec()),
+        methods: std::sync::Arc::default(),
+        raw_txs: std::sync::Arc::default(),
+    };
+    let (methods, raw_txs) = (endpoint.methods.clone(), endpoint.raw_txs.clone());
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(endpoint)
+        .mount(&server)
+        .await;
+
+    let path = |p: &str| dir.path().join(p).display().to_string();
+    let (config, password) = (path("config.toml"), path("password"));
+    let (old, new) = (path("old/keystore.json"), path("new/keystore.json"));
+    let registry = format!("{REGISTRY:#x}");
+    let uri = server.uri();
+    let mut line = vec![
+        "rotate-key",
+        "--key",
+        "eth",
+        "--yes",
+        "--accept-terms",
+        "--config",
+        &config,
+        "--keystore-password-file",
+        &password,
+        "--keystore",
+        &old,
+        "--new-keystore",
+        &new,
+        "--rpc-url",
+        &uri,
+        "--chain-id",
+        "421614",
+        "--operator-registry-address",
+        &registry,
+    ];
+    line.extend_from_slice(extra);
+    let args = Command::try_parse_from(line).unwrap().args;
+    let result = run(&args, None).await;
+    let (methods, raw_txs) = (
+        methods.lock().unwrap().clone(),
+        raw_txs.lock().unwrap().clone(),
+    );
+    Ran {
+        result,
+        methods,
+        raw_txs,
+        old_operator: operators[0],
+        new_operator: operators[1],
+    }
+}
+
+const REGISTRY: Address = Address::repeat_byte(0xCB);
+
+/// An endpoint of another chain is refused before any other request, in a dry
+/// run too, and the error names both chain ids.
+#[tokio::test]
+async fn an_endpoint_of_another_chain_is_refused_first() {
+    for extra in [&["--dry-run"][..], &[]] {
+        let ran = run_against(&[42_161], extra).await;
+        let err = format!("{:#}", ran.result.unwrap_err());
+        assert!(err.contains("chain_id is 421614"), "{err}");
+        assert!(err.contains("serves chain 42161"), "{err}");
+        assert_eq!(ran.methods, ["eth_chainId"]);
+    }
+}
+
+/// The acceptance and the transaction carry the configured chain id, whatever
+/// the endpoint reports after the first check.
+#[tokio::test]
+async fn a_migration_signs_for_the_configured_chain() {
+    use alloy::consensus::{Transaction as _, TxEnvelope};
+    use alloy::eips::eip2718::Decodable2718 as _;
+    use alloy::sol_types::SolCall as _;
+
+    let ran = run_against(&[421_614, 42_161], &[]).await;
+    ran.result
+        .expect_err("the endpoint refuses the transaction");
+    assert_eq!(ran.raw_txs.len(), 1, "one transaction: {:?}", ran.methods);
+    let tx = TxEnvelope::decode_2718(&mut ran.raw_txs[0].as_ref()).unwrap();
+    assert_eq!(tx.chain_id(), Some(421_614));
+    let call = OperatorRegistry::migrateCall::abi_decode(tx.input()).unwrap();
+    assert_eq!(call.newAddress, ran.new_operator);
+    let message = acceptance_message(
+        421_614,
+        REGISTRY,
+        ran.old_operator,
+        ran.new_operator,
+        terms::terms_hash(),
+    );
+    let sig = alloy::primitives::Signature::try_from(call.acceptance.as_ref()).unwrap();
+    assert_eq!(
+        sig.recover_address_from_msg(message).unwrap(),
+        ran.new_operator
     );
 }
 

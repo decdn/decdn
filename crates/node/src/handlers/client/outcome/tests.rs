@@ -167,6 +167,7 @@ const fn refusal_is_listed(reason: ServeRejectReason) {
         | ServeRejectReason::InsufficientDeposit
         | ServeRejectReason::PoolUnconfirmed
         | ServeRejectReason::SignerCapExhausted
+        | ServeRejectReason::SignerUnregistered
         | ServeRejectReason::CapabilityExpired
         | ServeRejectReason::LoadShedHit
         | ServeRejectReason::LoadShedMiss
@@ -199,6 +200,7 @@ fn every_failed_end_counts_on_exactly_one_listed_reason() {
         ServeRejectReason::InsufficientDeposit,
         ServeRejectReason::PoolUnconfirmed,
         ServeRejectReason::SignerCapExhausted,
+        ServeRejectReason::SignerUnregistered,
         ServeRejectReason::CapabilityExpired,
         ServeRejectReason::LoadShedHit,
         ServeRejectReason::LoadShedMiss,
@@ -223,6 +225,8 @@ fn every_failed_end_counts_on_exactly_one_listed_reason() {
         ServeStop::ProofBudgetExhausted,
         ServeStop::BlobTooLarge,
         ServeStop::Stalled,
+        ServeStop::LowDiskStalled,
+        ServeStop::LowDiskFill,
     ];
     let resets = [
         ResetCause::StreamCapFull,

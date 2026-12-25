@@ -232,6 +232,11 @@ has a new hash, so it lands in its own directory; to update the old directory in
 `-o <the old bundle's directory>`: the pull replaces the files that changed and skips the
 rest. `--overwrite` fetches every file again.
 
+A blob URI replaces a file at `-o`, or a symbolic link there, once the blob is complete. The
+file such a link names stays as it is. `get` keeps a partial download in `<file>.decdn/`, or
+in `.decdn-partial/` inside a bundle's directory, and refuses one that is a symbolic link or
+that holds one. To keep partial downloads on another disk, put the output there.
+
 `get` opens an unpaid stream to participating nodes and pays on the one that holds the blob,
 nearest first, cancelling the rest. When none holds it, `get` tries
 participating non-holders nearest first. Each fills the miss from its own origin, or from a peer
@@ -268,8 +273,8 @@ and prints a go/no-go summary ([ADR 019](adr/019-node-onboarding.md)).
   ([ADR 042 § The burn](adr/042-participation-and-capacity-burn.md#the-burn),
   [§ The floor](adr/042-participation-and-capacity-burn.md#the-floor)). The node joins the
   DHT from the epoch after its deposit covers one epoch. `decdn node deposit fund
-  [--epochs N | --amount X] [--for <addr>]` tops it up (26 epochs by default, from any wallet;
-  a top-up from another wallet pays at least one epoch and never starts a run),
+  [--epochs N | --amount X]` tops it up (26 epochs by default). `--for <addr> --amount X` tops
+  up another operator from any wallet: it pays at least one epoch and never starts a run.
   `decdn node deposit withdraw [--amount X] [--to <addr>]` takes back what is not yet burned,
   and `decdn node declare --mbps <n>` changes the declared capacity from the next epoch.
   `--dry-run` prints the live amounts (it unlocks the keystore first). A deposit that runs out

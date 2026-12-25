@@ -415,14 +415,15 @@ impl ClientHandler {
             .await
     }
 
-    /// End a stalled stream in the middle of a write: reset it, because the
-    /// message can be partly on the wire. The client reads `RATE_LIMITED` as
-    /// this node shedding load, and asks another node.
+    /// End a stalled stream in the middle of a write, as `stop`: reset it,
+    /// because the message can be partly on the wire. The client reads
+    /// `RATE_LIMITED` as this node shedding load, and asks another node.
     pub(super) fn end_stalled_write(
         send: &mut SendStream,
         recv: &mut RecvStream,
         hash: Hash,
         bytes: u64,
+        stop: super::outcome::ServeStop,
     ) -> super::outcome::ServeEnd {
         tracing::debug!(
             %hash,
@@ -430,10 +431,7 @@ impl ClientHandler {
             "ended a stalled stream that waited in a write"
         );
         super::reset_stream(send, recv, APP_ERR_RATE_LIMITED);
-        super::outcome::ServeEnd::Stopped {
-            stop: super::outcome::ServeStop::Stalled,
-            bytes,
-        }
+        super::outcome::ServeEnd::Stopped { stop, bytes }
     }
 
     /// Write `error` as the stream's last message, named `what` in the logs,

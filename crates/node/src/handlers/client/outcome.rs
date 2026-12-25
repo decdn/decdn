@@ -90,6 +90,7 @@ pub(super) const fn refusal_reason(reason: ServeRejectReason) -> &'static str {
         ServeRejectReason::PoolUnconfirmed => "pool_unconfirmed",
         ServeRejectReason::PoolClosing { .. } => "pool_closing",
         ServeRejectReason::SignerCapExhausted => "signer_cap_exhausted",
+        ServeRejectReason::SignerUnregistered => "signer_unregistered",
         ServeRejectReason::CapabilityExpired => "capability_expired",
         ServeRejectReason::LoadShedHit => "load_shed_hit",
         ServeRejectReason::LoadShedMiss => "load_shed_miss",
@@ -133,6 +134,13 @@ pub(super) enum ServeStop {
     /// The client had stopped paying or reading, and a new stream took this
     /// one's place on a pressured node (ADR 005 § Stalled streams).
     Stalled,
+    /// The client had stopped paying or reading while the node's free disk was
+    /// low, and the stream pinned a blob (ADR 005 § Stalled streams).
+    LowDiskStalled,
+    /// The pull-through fill ended because free disk is low, so the rest of the
+    /// range cannot land here. The node sends a `NotFound` refusal, and the
+    /// requester asks another node.
+    LowDiskFill,
 }
 
 impl ServeStop {
@@ -149,6 +157,8 @@ impl ServeStop {
             Self::ProofBudgetExhausted => "proof_budget_exhausted",
             Self::BlobTooLarge => "blob_too_large",
             Self::Stalled => "stalled",
+            Self::LowDiskStalled => "low_disk_stalled",
+            Self::LowDiskFill => "low_disk_fill",
         }
     }
 }
@@ -184,6 +194,8 @@ impl ServeEnd {
                 ServeStop::ProofBudgetExhausted => metrics.serve_stream_proof_budget_exhausted(),
                 ServeStop::BlobTooLarge => metrics.serve_stream_midstream_blob_too_large(),
                 ServeStop::Stalled => metrics.serve_stream_midstream_stalled(),
+                ServeStop::LowDiskStalled => metrics.serve_stream_low_disk_stalled(),
+                ServeStop::LowDiskFill => metrics.serve_stream_midstream_low_disk(),
             },
             Self::Reset(cause) => match cause {
                 ResetCause::StreamCapFull => metrics.serve_stream_rejected_stream_cap_full(),
@@ -240,6 +252,9 @@ fn meter_refusal(metrics: &Metrics, reason: ServeRejectReason) {
         ServeRejectReason::PoolClosing { .. } => metrics.serve_stream_rejected_pool_closing(),
         ServeRejectReason::SignerCapExhausted => {
             metrics.serve_stream_rejected_signer_cap_exhausted();
+        }
+        ServeRejectReason::SignerUnregistered => {
+            metrics.serve_stream_rejected_signer_unregistered();
         }
         ServeRejectReason::CapabilityExpired => {
             metrics.serve_stream_rejected_capability_expired();

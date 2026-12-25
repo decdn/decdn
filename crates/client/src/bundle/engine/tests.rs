@@ -1801,6 +1801,46 @@ fn hash_file_matches_direct_blake3_of_file_contents() {
     assert_eq!(got, *blake3::hash(&data).as_bytes());
 }
 
+/// A link at the staging directory is refused: every export would follow it.
+#[cfg(unix)]
+#[test]
+fn staging_path_refuses_a_link_at_the_staging_directory() {
+    let (out, other) = (
+        tempfile::tempdir().expect("tmp"),
+        tempfile::tempdir().expect("tmp"),
+    );
+    std::os::unix::fs::symlink(other.path(), out.path().join(STAGING_DIR)).expect("symlink");
+    let err = staging_path(out.path(), [0xabu8; 32]).expect_err("a link is refused");
+    assert!(format!("{err:#}").contains("is a link"), "{err:#}");
+    assert!(ends_the_pull(&err), "every entry meets it: {err:#}");
+}
+
+/// A finished staging blob is taken only as a file of the pull's own. A link to
+/// a file that holds the blob is removed, because the move into place would
+/// hand the link to the user. So is a file that holds other bytes.
+#[cfg(unix)]
+#[tokio::test]
+async fn only_a_file_of_its_own_is_a_finished_staging_blob() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let hash = *blake3::hash(b"blob").as_bytes();
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::write(&elsewhere, b"blob").expect("write");
+    let staging = dir.path().join("staging");
+
+    std::os::unix::fs::symlink(&elsewhere, &staging).expect("symlink");
+    assert!(!finished_staging(&staging, hash).await.expect("a link"));
+    assert!(staging.symlink_metadata().is_err(), "the link is removed");
+    assert_eq!(std::fs::read(&elsewhere).expect("read"), b"blob");
+
+    std::fs::write(&staging, b"other").expect("write");
+    assert!(!finished_staging(&staging, hash).await.expect("other bytes"));
+    assert!(!staging.exists(), "other bytes are removed");
+
+    std::fs::write(&staging, b"blob").expect("write");
+    assert!(finished_staging(&staging, hash).await.expect("the blob"));
+    assert!(staging.exists());
+}
+
 #[test]
 fn staging_path_is_the_plain_hex_final_blob_not_a_partial() {
     let tmp = tempfile::tempdir().expect("tmp");
