@@ -9,6 +9,7 @@ skipped, so no docker is needed.
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import tempfile
@@ -16,6 +17,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+import yaml
 
 from test_sign_release_key_selection import Keyring
 
@@ -38,8 +40,43 @@ pytestmark = pytest.mark.skipif(
 # draft no longer carries. `release upload` refuses a signature file that does
 # not exist, as gh does, and logs each uploaded .minisig with its first line to
 # $GH_UPLOAD_LOG.
+#
+# `run list` answers with a run id, or with nothing when $GH_NO_RUN is set.
+# `run download` writes the run's copy of each named artifact into its own
+# directory, as gh does for two names or more, and skips a name it does not have
+# without a word. The run's copies equal the draft's files but for these cases:
+# $GH_DRAFT_SWAP replaces the draft's linux archive and its SHA256SUMS line
+# together, $GH_DRAFT_EDIT names one draft file that gains a trailing space,
+# $GH_RUN_LACKS names an artifact the run does not have, and
+# $GH_RUN_DOWNLOAD=fail fails the download.
 GH_SHIM = r"""#!/bin/sh
 printf '%s\n' "$*" >> "$GH_LOG"
+# Writes the release run's files for tag $2 into directory $1.
+stage() {
+  dir="$1"; tag="$2"; version="${tag#v}"
+  printf 'bytes' > "$dir/decdn-$version-x86_64-unknown-linux-gnu.tar.gz"
+  printf 'zip' > "$dir/decdn-$version-x86_64-pc-windows-msvc.zip"
+  sums "$dir" "$version"
+  zeros=$(printf '0%.0s' $(seq 64))
+  # The images are named after $DECDN_REPO, as release.yml pushes them.
+  repo="${DECDN_REPO:-decdn/decdn}"
+  echo "ghcr.io/$repo-node@sha256:$zeros" > "$dir/decdn-node-image-digest.txt"
+  echo "ghcr.io/$repo@sha256:$zeros" > "$dir/decdn-image-digest.txt"
+  for img in decdn-node decdn; do
+    echo '{}' > "$dir/$img-$version-sbom.spdx.json"
+  done
+  case "${GH_SOURCE_COMMIT-tag}" in
+    missing) ;;
+    tag) git rev-parse "refs/tags/$tag^{commit}" > "$dir/source-commit.txt" ;;
+    *) printf '%s\n' "$GH_SOURCE_COMMIT" > "$dir/source-commit.txt" ;;
+  esac
+}
+sums() {
+  (cd "$1" && sha256sum decdn-$2-x86_64-unknown-linux-gnu.tar.gz \
+    decdn-$2-x86_64-pc-windows-msvc.zip > SHA256SUMS)
+  [ -n "${GH_BLANK_LINE:-}" ] && echo >> "$1/SHA256SUMS"
+  return 0
+}
 case "$1 $2" in
   "auth status") exit 0 ;;
   "api repos"*)
@@ -47,30 +84,43 @@ case "$1 $2" in
   "release view")
     echo "${GH_IS_DRAFT:-true}" ;;
   "release download")
-    tag="$3"; version="${tag#v}"; dir=""
-    while [ $# -gt 0 ]; do [ "$1" = "--dir" ] && dir="$2"; shift; done
-    printf 'bytes' > "$dir/decdn-$version-x86_64-unknown-linux-gnu.tar.gz"
-    printf 'zip' > "$dir/decdn-$version-x86_64-pc-windows-msvc.zip"
-    (cd "$dir" && sha256sum decdn-$version-x86_64-unknown-linux-gnu.tar.gz \
-      decdn-$version-x86_64-pc-windows-msvc.zip > SHA256SUMS)
-    [ -n "${GH_BLANK_LINE:-}" ] && echo >> "$dir/SHA256SUMS"
-    if [ -n "${GH_RERUN:-}" ]; then
-      echo "signed-with:keyB" > "$dir/decdn-$version-x86_64-unknown-linux-gnu.tar.gz.minisig"
-      echo "signed-with:keyA" > "$dir/decdn-$version-aarch64-apple-darwin.tar.gz.minisig"
+    tag="$3"; out=""
+    while [ $# -gt 0 ]; do [ "$1" = "--dir" ] && out="$2"; shift; done
+    stage "$out" "$tag"
+    if [ -n "${GH_DRAFT_SWAP:-}" ]; then
+      printf 'other bytes' > "$out/decdn-$version-x86_64-unknown-linux-gnu.tar.gz"
+      sums "$out" "$version"
     fi
-    zeros=$(printf '0%.0s' $(seq 64))
-    # The images are named after $DECDN_REPO, as release.yml pushes them.
-    repo="${DECDN_REPO:-decdn/decdn}"
-    echo "ghcr.io/$repo-node@sha256:$zeros" > "$dir/decdn-node-image-digest.txt"
-    echo "ghcr.io/$repo@sha256:$zeros" > "$dir/decdn-image-digest.txt"
-    for img in decdn-node decdn; do
-      echo '{}' > "$dir/$img-$version-sbom.spdx.json"
+    [ -n "${GH_DRAFT_EDIT:-}" ] && printf ' ' >> "$out/$GH_DRAFT_EDIT"
+    if [ -n "${GH_RERUN:-}" ]; then
+      echo "signed-with:keyB" > "$out/decdn-$version-x86_64-unknown-linux-gnu.tar.gz.minisig"
+      echo "signed-with:keyA" > "$out/decdn-$version-aarch64-apple-darwin.tar.gz.minisig"
+    fi ;;
+  "run list")
+    [ -n "${GH_NO_RUN:-}" ] || echo 4242 ;;
+  "run download")
+    [ "${GH_RUN_DOWNLOAD:-}" = fail ] && { echo "gh shim: artifact expired" >&2; exit 1; }
+    out=""; names=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --dir) out="$2"; shift ;;
+        --name=*) names="$names ${1#--name=}" ;;
+      esac
+      shift
     done
-    case "${GH_SOURCE_COMMIT-tag}" in
-      missing) ;;
-      tag) git rev-parse "refs/tags/$tag^{commit}" > "$dir/source-commit.txt" ;;
-      *) printf '%s\n' "$GH_SOURCE_COMMIT" > "$dir/source-commit.txt" ;;
-    esac ;;
+    run=$(mktemp -d)
+    stage "$run" "$(git tag --points-at HEAD)"
+    for name in $names; do
+      [ "$name" = "${GH_RUN_LACKS:-}" ] && continue
+      mkdir -p "$out/$name"
+      case "$name" in
+        release-manifest) cp "$run/SHA256SUMS" "$run/source-commit.txt" "$out/$name/" ;;
+        image-*) cp "$run/${name#image-}-image-digest.txt" "$out/$name/" ;;
+        sbom-*) cp "$run/${name#sbom-}-$version-sbom.spdx.json" "$out/$name/" ;;
+        *) echo "gh shim: no artifact $name" >&2; exit 9 ;;
+      esac
+    done
+    rm -r "$run" ;;
   "release upload")
     for f in "$@"; do
       case "$f" in
@@ -580,6 +630,134 @@ def test_a_source_commit_with_a_second_line_is_refused(release):
 
     assert_nothing_signed(release, result)
     assert "source-commit.txt has more than one line" in result.stderr, output(result)
+
+
+def test_the_draft_is_compared_with_the_run_that_built_the_tag(release):
+    fpr = release.gen_key("Maintainer <me@decdn.org>", publish=True)
+    release.tag("v0.0.0", fpr)
+
+    result = release.publish("v0.0.0")
+
+    assert result.returncode == 0, output(result)
+    # The successful run of release.yml that the push of this tag started, at
+    # the commit the tag names. A run of another event, workflow, tag or commit
+    # vouches for nothing here.
+    lists = release.calls(release.gh_log, "run list")
+    assert len(lists) == 1, lists
+    words = f" {lists[0]} "
+    for want in (
+        "--repo decdn/decdn",
+        "--workflow release.yml",
+        "--event push",
+        "--branch v0.0.0",
+        f"--commit {head(release)}",
+        "--status success",
+    ):
+        assert f" {want} " in words, lists
+    # Only the small files: the archives are covered by SHA256SUMS.
+    downloads = release.calls(release.gh_log, "run download")
+    assert len(downloads) == 1 and downloads[0].startswith("run download 4242 "), downloads
+    assert re.findall(r"--name=(\S+)", downloads[0]) == [
+        "release-manifest",
+        "image-decdn-node",
+        "sbom-decdn-node",
+        "image-decdn",
+        "sbom-decdn",
+    ], downloads
+
+
+def test_a_tag_without_a_successful_run_is_refused(release):
+    fpr = release.gen_key("Maintainer <me@decdn.org>", publish=True)
+    release.tag("v0.0.0", fpr)
+
+    result = release.publish("v0.0.0", GH_NO_RUN="1")
+
+    assert_nothing_signed(release, result)
+    assert "no successful release.yml run" in result.stderr, output(result)
+    # Known before the draft's archives are downloaded.
+    assert not release.calls(release.gh_log, "release download")
+
+
+def test_an_archive_replaced_together_with_its_checksum_is_refused(release):
+    # The draft is consistent with itself, so only the run's copy tells.
+    fpr = release.gen_key("Maintainer <me@decdn.org>", publish=True)
+    release.tag("v0.0.0", fpr)
+
+    result = release.publish("v0.0.0", GH_DRAFT_SWAP="1")
+
+    assert_nothing_signed(release, result)
+    assert "the draft's SHA256SUMS is not the file release run 4242 built" in (
+        result.stderr
+    ), output(result)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "decdn-node-image-digest.txt",
+        "decdn-node-0.0.0-sbom.spdx.json",
+        "decdn-image-digest.txt",
+        "decdn-0.0.0-sbom.spdx.json",
+    ],
+)
+def test_a_signed_file_that_differs_from_the_runs_is_refused(release, name):
+    fpr = release.gen_key("Maintainer <me@decdn.org>", publish=True)
+    release.tag("v0.0.0", fpr)
+
+    result = release.publish("v0.0.0", GH_DRAFT_EDIT=name)
+
+    assert_nothing_signed(release, result)
+    assert f"the draft's {name} is not the file release run 4242 built" in result.stderr, output(
+        result
+    )
+
+
+@pytest.mark.parametrize(
+    ("artifact", "name"),
+    [
+        ("release-manifest", "SHA256SUMS"),
+        ("image-decdn", "decdn-image-digest.txt"),
+        ("sbom-decdn-node", "decdn-node-0.0.0-sbom.spdx.json"),
+    ],
+)
+def test_a_run_without_one_of_the_artifacts_is_refused(release, artifact, name):
+    # `gh run download` succeeds when at least one of the names it was given
+    # exists.
+    fpr = release.gen_key("Maintainer <me@decdn.org>", publish=True)
+    release.tag("v0.0.0", fpr)
+
+    result = release.publish("v0.0.0", GH_RUN_LACKS=artifact)
+
+    assert_nothing_signed(release, result)
+    assert f"release run 4242 has no {name} in its {artifact} artifact" in result.stderr, output(
+        result
+    )
+
+
+def test_a_failed_artifact_download_is_refused(release):
+    fpr = release.gen_key("Maintainer <me@decdn.org>", publish=True)
+    release.tag("v0.0.0", fpr)
+
+    result = release.publish("v0.0.0", GH_RUN_DOWNLOAD="fail")
+
+    assert_nothing_signed(release, result)
+    assert "could not download the artifacts of release run 4242" in result.stderr, output(result)
+
+
+def test_release_yml_uploads_the_artifacts_the_script_compares():
+    workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/release.yml").read_text())
+    uploads = {
+        step["with"]["name"]: step["with"]
+        for job in workflow["jobs"].values()
+        for step in job["steps"]
+        if step.get("uses", "").startswith("actions/upload-artifact@")
+    }
+    manifest = uploads["release-manifest"]
+    assert manifest["path"].split() == ["artifacts/SHA256SUMS", "artifacts/source-commit.txt"]
+    for name in ("release-manifest", "image-${{ matrix.target }}", "sbom-${{ matrix.target }}"):
+        assert uploads[name]["if-no-files-found"] == "error", name
+        # A re-run job leaves one artifact of each name, the newest.
+        assert uploads[name]["overwrite"] is True, name
 
 
 def test_a_failed_minisign_stops_before_any_upload(release):

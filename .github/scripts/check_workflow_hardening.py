@@ -6,10 +6,7 @@ action fetched from a moved tag, a tool installed at whatever version is
 newest, or a token left in `.git/config` for a later step to read, hands that
 token to code nobody reviewed. In `release.yml` that token can push an image
 tag (`packages: write`) or replace release assets (`contents: write`); in
-`ci.yml` it writes PR comments and code-quality results. The `clippy` cache
-is a further path from CI into the release: CI saves it on `main` only, with
-the Actions runtime token, which `permissions:` does not limit, and the
-release's `verify` restores it.
+`ci.yml` it writes PR comments and code-quality results.
 Six rules keep every token narrow and the code fixed:
 
 1. Every remote `uses:` names a full 40-hex commit SHA. A tag or branch can be
@@ -99,6 +96,7 @@ WRITE_JOBS: dict[str, dict[str, set[str]]] = {
     },
     ".github/workflows/sdk-contract.yml": {},
     ".github/workflows/security.yml": {},
+    ".github/workflows/semver.yml": {},
     ".github/workflows/toolchain-bump.yml": {},
     ".github/workflows/wheels.yml": {},
 }

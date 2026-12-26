@@ -190,10 +190,9 @@ image push (`docker`) is the one job that can write packages, and it runs the
 cannot write release contents. No checkout keeps its token, every action is
 pinned by commit SHA, and every image an action runs is pinned by digest.
 `cross`, `git-cliff` and `cargo-nextest` install at fixed versions with a
-checked download. The floating downloads are the `stable` toolchain and the
-newest cargo-semver-checks release, which cargo-semver-checks-action fetches on
-every run, under `verify`'s read-only token. The `packaging` CI job holds the pins, the checkouts and which job may
-write with `.github/scripts/check-workflow-hardening.sh`. The workflow:
+checked download, and no job restores a compiler or package cache. The
+`packaging` CI job holds the pins, the checkouts and which job may write with
+`.github/scripts/check-workflow-hardening.sh`. The workflow:
 
 1. rejects the tag unless it is strict semver (the trigger glob is looser than
    it looks — `v0$(whoami)` matches it);
@@ -205,10 +204,7 @@ write with `.github/scripts/check-workflow-hardening.sh`. The workflow:
 4. re-runs `cargo fmt`, `clippy` and the test suite; then
    `cargo publish --workspace --dry-run`, which packages and verify-builds
    every crate. That runs here, before the draft exists, because a packaging
-   error found during the real publish has no clean recovery. Then
-   `cargo semver-checks` against the previous tag — skipped for major bumps,
-   for minor bumps while the major is `0`, and for the first release (no prior
-   tag to diff against);
+   error found during the real publish has no clean recovery;
 5. creates the GitHub Release as a **draft**, with notes git-cliff generated in
    the job that runs steps 1–3;
 6. builds eleven archives (`decdn-node` on five targets, `decdn` on six: the
@@ -216,7 +212,8 @@ write with `.github/scripts/check-workflow-hardening.sh`. The workflow:
    a Linux target whose binaries need glibc newer than the 2.31 floor
    ([ADR 000](adr/000-language.md)). Once verification passes it uploads them
    with a `SHA256SUMS` manifest, asserting all eleven are present, and a
-   `source-commit.txt` naming the commit the run built;
+   `source-commit.txt` naming the commit the run built, and keeps both files as
+   its own `release-manifest` artifact;
 7. once the archives are uploaded, assembles two multi-arch images from the
    same Linux archives — `decdn-node` (the daemon, with the `decdn` CLI beside
    it) and `decdn` (the CLI only). It does not compile from source, so every
@@ -224,7 +221,14 @@ write with `.github/scripts/check-workflow-hardening.sh`. The workflow:
    manifest **untagged**, scans it for an SBOM in a separate job that cannot
    write, and attaches each image's SBOM (`<stage>-<version>-sbom.spdx.json`)
    and digest (`<stage>-image-digest.txt`), named after the image's
-   Dockerfile stage.
+   Dockerfile stage. The run keeps those files as artifacts too.
+
+The same tag push starts [`.github/workflows/semver.yml`](.github/workflows/semver.yml),
+which runs `cargo semver-checks` against the previous tag. It skips major bumps,
+minor bumps while the major is `0`, and the first release (no prior tag to diff
+against). It installs the `stable` toolchain and the newest cargo-semver-checks
+release on every run, so it stays out of the release run, and it does not stop a
+release.
 
 Draft assets need authentication to download, and no image tag exists yet, so
 nothing resolves by name until the release is signed. Each image manifest is
@@ -234,9 +238,12 @@ unsigned bytes.
 
 ## Signing and publishing
 
-Once the run is green:
+Once the run is green, look at the tag's `Semver` run too. If it failed, the
+release breaks a public API that its version number says it keeps: delete the
+draft and the tag, and cut the release with a breaking version bump.
 
 ```bash
+gh run list --workflow semver.yml --branch v0.1.2
 scripts/sign-release.sh v0.1.2
 ```
 
@@ -245,11 +252,15 @@ else your one secret key with a live `@decdn.org` uid that is in `KEYS`, else
 your one secret key that is in `KEYS` at all; two or more candidates are
 refused, not guessed between — and confirms `KEYS` publishes it and does not
 mark it revoked or expired; force-fetches tags and checks your local tag matches `origin`'s;
-verifies the tag signature; downloads the draft's assets; checks `SHA256SUMS`
-strictly against them **and** that every published archive appears in the
-manifest; checks that the draft's `source-commit.txt`, which the release run
-writes, names the commit the tag names, so a tag moved after its run filled the
-draft stops here; signs `SHA256SUMS`, `source-commit.txt` and each image's
+verifies the tag signature; finds the successful release run that the push of
+this tag started at this commit; downloads the draft's assets and the run's own
+copies of the files it is about to sign; checks that the draft's
+`source-commit.txt`, which the release run writes, names the commit the tag
+names, so a tag moved after its run filled the draft stops here; checks that
+`SHA256SUMS`, `source-commit.txt` and each image's digest file and SBOM equal
+the run's copies byte for byte, because a draft can be edited after the run
+fills it; checks `SHA256SUMS` strictly against the archives **and** that every
+published archive appears in the manifest; signs `SHA256SUMS`, `source-commit.txt` and each image's
 digest file and SBOM; verifies
 each signature against a keyring built only from `KEYS`; signs `SHA256SUMS` a
 second time with minisign and verifies that against the
@@ -785,6 +796,16 @@ one rewrites published history.
 Re-running the workflow on the same tag is also fine: the draft creation and
 both asset uploads are idempotent. It refuses to touch an already-published
 release.
+
+**The signing script finds no successful run, or no artifacts.** It compares the
+draft with the artifacts of the tag's release run, so that run must have
+finished without a failure, and GitHub deletes artifacts after 90 days. Re-run
+all of its jobs, then sign.
+
+**The signing script says the draft differs from the run.** Something other than
+the release run wrote to the draft. Do not sign it. Find out who changed the
+asset (the release's assets carry their uploader and time), then re-run all jobs
+to fill the draft again, or delete the draft and the tag and cut again.
 
 **The tag is pushed but the release was never published.** A public tag with no
 release behind it is the one state this flow leaves lying around. Either run the
