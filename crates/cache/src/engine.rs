@@ -3637,7 +3637,8 @@ impl CacheEngine {
     ///
     /// One admit fills a window, not a block, so most admits touch no fully
     /// present block and announce nothing. A front-to-back fill announces about
-    /// once per block, and the republisher publishes eagerly only once.
+    /// once per block, and the republisher publishes at once only until a peer
+    /// accepts the hash.
     ///
     /// Fails open: when the coverage query faults, it announces anyway. No
     /// later event may name this hash — a blob under 64 MiB has one block, and

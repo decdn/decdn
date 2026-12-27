@@ -11,7 +11,7 @@
 //!   routing table (the server-side `note_peer_seen`).
 //! - `bootstrap::bootstrap` seeds the requester's routing table from
 //!   the participating set AND populates it with the seed's closer-nodes.
-//! - `client::store` against a participating publisher's server lands a
+//! - `client::batch_store` against a participating publisher's server lands a
 //!   record in the server's `RecordStore`.
 
 #![allow(
@@ -160,6 +160,10 @@ impl ParticipatingSet for JoinableSet {
         } else {
             self.others.lock().unwrap().contains(node_id)
         }
+    }
+
+    fn is_operator_node(&self, _: &alloy::primitives::Address, _: &NodeId) -> bool {
+        false
     }
 
     fn active_nodes(&self) -> Vec<NodeId> {
@@ -439,33 +443,43 @@ async fn bootstrap_refuses_a_lapsed_id_a_responder_names() -> anyhow::Result<()>
     Ok(())
 }
 
+/// Send `server` a batch of one record that covers one block of `hash`, from a
+/// client the server's participating set holds. Returns the ack's
+/// verdict.
+async fn store_one(
+    server: &TestServer,
+    client_sk: SecretKey,
+    hash: ContentHash,
+    attestation: decdn_protocol::dht::OriginAttestation,
+) -> anyhow::Result<bool> {
+    let holder = NodeId::from_bytes(*client_sk.public().as_bytes());
+    let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
+    let ack = client::batch_store(
+        &dht_conns(&client_ep),
+        EndpointAddr::new(server.id).with_ip_addr(server.addr),
+        vec![(hash, Coverage::full(1), attestation)],
+        holder,
+    )
+    .await?;
+    client_ep.close().await;
+    assert_eq!(ack.results.len(), 1, "one verdict per hash");
+    Ok(ack.results[0])
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn client_store_lands_record_at_server() -> anyhow::Result<()> {
-    // Server admits the client as a participating publisher; client.store
-    // should successfully insert into the server's RecordStore.
     let client_sk = fresh_key();
     let client_id = client_sk.public();
-    let mut participating = HashSet::new();
-    participating.insert(*client_id.as_bytes());
-    let server = spin_up_server(participating).await?;
-
-    let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-    let target = EndpointAddr::new(server.id).with_ip_addr(server.addr);
+    let server = spin_up_server(HashSet::from([*client_id.as_bytes()])).await?;
     let hash = ContentHash::from_bytes([0x77u8; 32]);
-    let ack = client::store(
-        &dht_conns(&client_ep),
-        target,
+    let accepted = store_one(
+        &server,
+        client_sk,
         hash,
-        NodeId::from_bytes(*client_id.as_bytes()),
-        Coverage::full(1),
         test_support::attest(*hash.as_bytes()),
     )
     .await?;
-    assert!(
-        ack.accepted,
-        "participating publisher's Store must be accepted"
-    );
-    assert_eq!(ack.hash, hash);
+    assert!(accepted, "a participating publisher's record is accepted");
 
     // Server's RecordStore now has the record.
     {
@@ -477,7 +491,6 @@ async fn client_store_lands_record_at_server() -> anyhow::Result<()> {
         assert_eq!(r.len(), 1);
     }
 
-    client_ep.close().await;
     server.endpoint.close().await;
     server.accept_task.abort();
     Ok(())
@@ -489,26 +502,13 @@ async fn client_store_lands_record_at_server() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn client_store_with_an_unverified_attestation_is_refused() -> anyhow::Result<()> {
     let client_sk = fresh_key();
-    let client_id = client_sk.public();
-    let server = spin_up_server(HashSet::from([*client_id.as_bytes()])).await?;
-
-    let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-    let target = EndpointAddr::new(server.id).with_ip_addr(server.addr);
+    let server = spin_up_server(HashSet::from([*client_sk.public().as_bytes()])).await?;
     let hash = ContentHash::from_bytes([0x78u8; 32]);
-    let ack = client::store(
-        &dht_conns(&client_ep),
-        target,
-        hash,
-        NodeId::from_bytes(*client_id.as_bytes()),
-        Coverage::full(1),
-        // A seated origin's signature, but over another hash.
-        test_support::attest([0x79u8; 32]),
-    )
-    .await?;
-    assert!(!ack.accepted, "an unverified attestation must be refused");
+    // A seated origin's signature, but over another hash.
+    let accepted = store_one(&server, client_sk, hash, test_support::attest([0x79u8; 32])).await?;
+    assert!(!accepted, "an unverified attestation must be refused");
     assert_eq!(server.records.lock().unwrap().len(), 0);
 
-    client_ep.close().await;
     server.endpoint.close().await;
     server.accept_task.abort();
     Ok(())
@@ -520,29 +520,16 @@ async fn client_store_with_an_unverified_attestation_is_refused() -> anyhow::Res
 #[tokio::test(flavor = "multi_thread")]
 async fn client_store_with_an_expired_attestation_is_refused() -> anyhow::Result<()> {
     let client_sk = fresh_key();
-    let client_id = client_sk.public();
-    let server = spin_up_server(HashSet::from([*client_id.as_bytes()])).await?;
-
-    let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-    let target = EndpointAddr::new(server.id).with_ip_addr(server.addr);
+    let server = spin_up_server(HashSet::from([*client_sk.public().as_bytes()])).await?;
     let hash = [0x7Au8; 32];
     // Signed by the seated origin for this hash, a full lifetime ago.
     let lifetime_us = u64::from(decdn_protocol::DEFAULT_ATTESTATION_TTL_SEC) * 1_000_000;
     let now_us = decdn_node::handlers::timestamp_skew::now_us();
     let expired = test_support::attest_at(hash, now_us.saturating_sub(lifetime_us + 1_000_000));
-    let ack = client::store(
-        &dht_conns(&client_ep),
-        target,
-        ContentHash::from_bytes(hash),
-        NodeId::from_bytes(*client_id.as_bytes()),
-        Coverage::full(1),
-        expired,
-    )
-    .await?;
-    assert!(!ack.accepted, "an expired attestation must be refused");
+    let accepted = store_one(&server, client_sk, ContentHash::from_bytes(hash), expired).await?;
+    assert!(!accepted, "an expired attestation must be refused");
     assert_eq!(server.records.lock().unwrap().len(), 0);
 
-    client_ep.close().await;
     server.endpoint.close().await;
     server.accept_task.abort();
     Ok(())
@@ -550,18 +537,14 @@ async fn client_store_with_an_expired_attestation_is_refused() -> anyhow::Result
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_republish_publishes_immediately_on_cache_insert() -> anyhow::Result<()> {
-    // ADR 022 §STORE Flow steps 2-3: a freshly cached blob MUST be
-    // published to the K+3 closest peers *immediately*, then
-    // scheduled for next republish 30-50 min later. The previous
-    // implementation scheduled with the steady-state window from the
-    // start, so a blob wasn't discoverable for up to 50 minutes —
-    // this test is the regression guard.
+    // ADR 022 §STORE Flow "Drain cycle": a freshly cached blob goes into the
+    // next drain cycle. On the steady-state window alone it would not be
+    // discoverable for up to 50 minutes.
     use decdn_node::dht::{RepublishScheduler, publish::run_republish};
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
 
-    // Server S in `participating` so the publish-driven `Store` from the
-    // republish task lands successfully.
+    // The server's participating set holds the publisher, so its records land.
     let publisher_sk = fresh_key();
     let publisher_id = publisher_sk.public();
     let mut participating = HashSet::new();
@@ -604,6 +587,8 @@ async fn run_republish_publishes_immediately_on_cache_insert() -> anyhow::Result
     // A node publishes a hash only while it holds a live attestation for it.
     let attestations = test_support::self_signing();
     assert!(attestations.keep(*hash.as_bytes(), test_support::attest(*hash.as_bytes())));
+    let absent = iroh_blobs::Hash::from_bytes([0xA5u8; 32]);
+    assert!(attestations.keep(*absent.as_bytes(), test_support::attest(*absent.as_bytes())));
     let scheduler = Arc::new(RepublishScheduler::new());
     let (inserts_tx, inserts_rx) = broadcast::channel::<iroh_blobs::Hash>(16);
     let stop = CancellationToken::new();
@@ -626,11 +611,10 @@ async fn run_republish_publishes_immediately_on_cache_insert() -> anyhow::Result
 
     // An event for a hash that covers no block sends nothing: a record with
     // empty coverage advertises nothing a requester can fetch. The loop
-    // handles events in order, so it has handled this one by the time the
-    // held blob's record lands below.
-    let absent = iroh_blobs::Hash::from_bytes([0xA5u8; 32]);
+    // handles events in order, so this one is in the same cycle as the held
+    // blob's record or in an earlier one.
     inserts_tx.send(absent).unwrap();
-    // The held blob MUST reach the server immediately.
+    // The held blob MUST reach the server with the next cycle.
     inserts_tx.send(hash).unwrap();
 
     // Poll the server's record store with a generous timeout — the
@@ -667,7 +651,7 @@ async fn run_republish_publishes_immediately_on_cache_insert() -> anyhow::Result
 
     assert!(
         got_record,
-        "republish task must send `Store` immediately on cache-insert; \
+        "the republish task must publish a cache insert with its next cycle; \
          server's RecordStore should hold the publisher's record within \
          10 s but did not"
     );
@@ -898,9 +882,9 @@ async fn a_self_lookup_that_reaches_no_peer_runs_again() -> anyhow::Result<()> {
 }
 
 /// #3212: a node that does not participate keeps its held hashes scheduled
-/// and sends no `Store`. Once it joins, a cache insert publishes again.
+/// and sends no record. Once it joins, a cache insert publishes again.
 #[tokio::test(flavor = "multi_thread")]
-async fn run_republish_of_a_non_participant_sends_no_store() -> anyhow::Result<()> {
+async fn run_republish_of_a_non_participant_sends_no_record() -> anyhow::Result<()> {
     use decdn_node::dht::{RepublishScheduler, publish::run_republish};
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
@@ -960,9 +944,20 @@ async fn run_republish_of_a_non_participant_sends_no_store() -> anyhow::Result<(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let content = ContentHash::from_bytes(*hash.as_bytes());
+    assert_eq!(scheduler.len(), 2, "both hashes are scheduled");
+    // Neither goes ahead of its steady-state due time. A probe that does shows
+    // that a cycle ran: the cache does not hold it, so the cycle drops it. It
+    // would drop the marker too.
+    scheduler.schedule_first(ContentHash::from_bytes([0xA7u8; 32]));
+    for _ in 0..200 {
+        if scheduler.len() < 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(scheduler.len(), 2, "both hashes stay scheduled");
     assert!(!scheduler.is_announced(&content));
-    assert_eq!(server.records.lock().unwrap().len(), 0, "no Store landed");
+    assert_eq!(server.records.lock().unwrap().len(), 0, "no record landed");
     assert_eq!(
         server.accepted(),
         1,
@@ -1000,8 +995,8 @@ async fn run_republish_of_a_non_participant_sends_no_store() -> anyhow::Result<(
 ///
 /// No server, and no peers in the routing table: the sweep's contract is what
 /// reaches the *scheduler*. Publishing to peers is the tick path's job;
-/// `run_republish_publishes_immediately_on_cache_insert` above covers the
-/// eager per-insert publish.
+/// `run_republish_publishes_immediately_on_cache_insert` above covers a cache
+/// event's publish.
 #[tokio::test(flavor = "multi_thread")]
 async fn run_republish_lag_sweeps_the_cache_back_into_the_scheduler() -> anyhow::Result<()> {
     use decdn_node::dht::{RepublishScheduler, publish::run_republish};
@@ -1384,6 +1379,7 @@ struct Publisher {
     ep: Endpoint,
     holder: NodeId,
     cache: decdn_cache::CacheEngine,
+    scheduler: Arc<decdn_node::dht::RepublishScheduler>,
     attestations: Arc<decdn_node::attestations::Attestations>,
     stop: tokio_util::sync::CancellationToken,
     task: tokio::task::JoinHandle<()>,
@@ -1446,6 +1442,7 @@ impl Publisher {
             ep,
             holder,
             cache,
+            scheduler,
             attestations,
             stop,
             task,
@@ -1493,9 +1490,22 @@ impl Publisher {
         None
     }
 
+    /// Poll for up to 10 s until the scheduler marks `hash` announced: the
+    /// server's record lands before the publisher reads the ack.
+    async fn await_announced(&self, hash: iroh_blobs::Hash) {
+        let content = ContentHash::from_bytes(*hash.as_bytes());
+        for _ in 0..200 {
+            if self.scheduler.is_announced(&content) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("an accepted record must mark its hash announced");
+    }
+
     /// Admit a whole small blob and wait for its record. The loop handles
-    /// events one at a time and awaits each eager publish, so once this record
-    /// lands every earlier event has been handled.
+    /// events in order, so a hash an earlier event put first is in the same
+    /// batch as this one or in an earlier batch.
     async fn barrier(&self) {
         let total = 4 * decdn_bao_range::CHUNK_GROUP_BYTES;
         let (root, plaintext, outboard) = synth_blob(usize::try_from(total).unwrap(), 1);
@@ -1522,7 +1532,7 @@ impl Publisher {
 /// (ADR 022 § Range-keyed partial-holder discovery), and must not re-publish on every later block.
 ///
 /// Drives the real chain — `CacheEngine::admit_bao` → `subscribe_inserts` →
-/// `run_republish` → `Store` → the server's `RecordStore` — with no pull-through
+/// `run_republish` → `BatchStore` → the server's `RecordStore` — with no pull-through
 /// anywhere, which is the shape of a serve-miss-only node.
 #[tokio::test(flavor = "multi_thread")]
 async fn run_republish_publishes_a_ranged_partial_once_its_first_block_verifies()
@@ -1539,9 +1549,10 @@ async fn run_republish_publishes_a_ranged_partial_once_its_first_block_verifies(
         .expect("a ranged admit that verifies block 0 must publish a provider record");
     assert!(coverage.covers(0), "the record advertises block 0");
     assert!(!coverage.covers(1), "block 1 is not held yet");
+    p.await_announced(blob.hash()).await;
 
     // Completing block 1 announces the hash again. It was already published,
-    // so no second `Store` goes out: the wider coverage waits for the cycle.
+    // so no second record goes out: the wider coverage waits for its due time.
     blob.admit(&p.cache, block, blob.total - block).await;
     assert!(p.cache.coverage(blob.hash()).await?.covers(1));
     p.barrier().await;

@@ -3,8 +3,10 @@ use alloy::primitives::{B256, Bytes, U64};
 use alloy::providers::ProviderBuilder;
 use alloy::providers::mock::Asserter;
 use alloy::sol_types::SolCall;
+use decdn_incentive::test_rpc::ScriptedRpc;
 
-use crate::chain_events::boot_retry::BOOT_CHAIN_RETRY_BUDGET;
+use crate::chain_events::boot_retry::{BOOT_CHAIN_RETRY_BUDGET, is_permanent_boot_error};
+use crate::chain_events::test_support::bounded;
 
 fn nid(byte: u8) -> NodeId {
     NodeId::from_bytes([byte; 32])
@@ -314,6 +316,13 @@ async fn a_refresh_replaces_every_projection() {
     sync.refresh().await;
     assert!(!handles.participating_set.is_active(&nid(1)));
     assert!(handles.participating_set.is_active(&nid(3)));
+    let is_node = |id| {
+        handles
+            .participating_set
+            .is_operator_node(&addr(id), &nid(id))
+    };
+    assert!(!is_node(1));
+    assert!(is_node(3));
     assert_eq!(handles.operator_to_node.read().unwrap().len(), 1);
     assert_eq!(
         handles.operator_to_node.read().unwrap().get(&addr(3)),
@@ -523,26 +532,30 @@ async fn a_page_fills_the_participation_map() {
     assert_eq!(snap.operator_to_node.len(), 2);
 }
 
-/// Push the empty page that ends the list.
-fn push_empty_page(asserter: &Asserter) {
+/// The empty page that ends the list.
+fn empty_page() -> Bytes {
     let empty: (
         Vec<OperatorRegistry::NodeInfo>,
         Vec<bool>,
         Vec<u64>,
         Vec<u64>,
     ) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    asserter.push_success(&Bytes::from(
-        OperatorRegistry::getParticipatingNodesCall::abi_encode_returns_tuple(&empty),
-    ));
+    OperatorRegistry::getParticipatingNodesCall::abi_encode_returns_tuple(&empty).into()
 }
 
-/// Push the answers to one by-address registration read.
-fn push_registration(asserter: &Asserter, node: &OperatorRegistry::NodeInfo, bound_epoch: u64) {
+/// Push the [`empty_page`].
+fn push_empty_page(asserter: &Asserter) {
+    asserter.push_success(&empty_page());
+}
+
+/// Push the answer to one by-address batch read.
+fn push_registrations(
+    asserter: &Asserter,
+    nodes: Vec<OperatorRegistry::NodeInfo>,
+    bound_epoch: Vec<u64>,
+) {
     asserter.push_success(&Bytes::from(
-        OperatorRegistry::getNodeByAddressCall::abi_encode_returns(node),
-    ));
-    asserter.push_success(&Bytes::from(
-        OperatorRegistry::nodeIdBoundEpochCall::abi_encode_returns(&bound_epoch),
+        OperatorRegistry::getNodesByAddressCall::abi_encode_returns_tuple(&(nodes, bound_epoch)),
     ));
 }
 
@@ -565,7 +578,7 @@ async fn snapshot_with_by_address(
         ));
     }
     if let Some((node, bound_epoch)) = registration {
-        push_registration(&asserter, &node, bound_epoch);
+        push_registrations(&asserter, vec![node], vec![bound_epoch]);
     }
     let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
     let snap = bootstrap_registry(
@@ -628,7 +641,7 @@ async fn a_seated_origin_that_left_the_registry_is_dropped() {
 async fn every_snapshot_read_pins_one_block() {
     let asserter = Asserter::new();
     push_empty_page(&asserter);
-    push_registration(&asserter, &row(9, 9, "", Bytes::new()), 4);
+    push_registrations(&asserter, vec![row(9, 9, "", Bytes::new())], vec![4]);
     let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
     bootstrap_registry(
         &OperatorRegistry::new(Address::repeat_byte(0x11), provider),
@@ -642,7 +655,7 @@ async fn every_snapshot_read_pins_one_block() {
         .iter()
         .map(|r| format!("{r:?}"))
         .collect();
-    assert_eq!(calls.len(), 3);
+    assert_eq!(calls.len(), 2);
     for call in calls {
         assert!(call.contains("0x2a"), "{call}");
     }
@@ -656,7 +669,6 @@ async fn a_failed_by_address_read_fails_the_snapshot() {
     let asserter = Asserter::new();
     push_empty_page(&asserter);
     asserter.push_failure_msg("upstream down");
-    asserter.push_failure_msg("upstream down");
     let provider = ProviderBuilder::new().connect_mocked_client(asserter);
     let err = bootstrap_registry(
         &OperatorRegistry::new(Address::repeat_byte(0x11), provider),
@@ -666,9 +678,78 @@ async fn a_failed_by_address_read_fails_the_snapshot() {
     .await
     .unwrap_err();
     assert!(
-        format!("{err:#}").contains(&format!("read the registration of {}", addr(9))),
+        format!("{err:#}").contains("read the registrations of 1 operators"),
         "{err:#}"
     );
+}
+
+/// A by-address read that gets no answer fails the snapshot at the per-call
+/// bound.
+#[tokio::test(start_paused = true)]
+async fn a_by_address_read_with_no_answer_times_out() {
+    let rpc = ScriptedRpc::parked_send().answering_calls([empty_page()]);
+    let registry = OperatorRegistry::new(Address::repeat_byte(0x11), rpc.provider());
+    let by_address = [addr(9)];
+    let read = bootstrap_registry(&registry, &by_address, BlockId::latest());
+    let err = bounded("the by-address read", read).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("getNodesByAddress timed out"),
+        "{err:#}"
+    );
+}
+
+/// A by-address answer shorter than the batch, in either array, fails the
+/// snapshot instead of dropping a seated origin, and a boot read does not
+/// retry it.
+#[tokio::test]
+async fn a_short_by_address_answer_fails_the_snapshot() {
+    let node = || row(9, 9, "", Bytes::new());
+    for (nodes, bound) in [(vec![node()], vec![4, 4]), (vec![node(), node()], vec![4])] {
+        let asserter = Asserter::new();
+        push_empty_page(&asserter);
+        push_registrations(&asserter, nodes, bound);
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter);
+        let err = bootstrap_registry(
+            &OperatorRegistry::new(Address::repeat_byte(0x11), provider),
+            &[addr(8), addr(9)],
+            BlockId::latest(),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("for 2 operators"), "{err:#}");
+        assert!(is_permanent_boot_error(&err), "{err:#}");
+    }
+}
+
+/// The by-address reads go out in batches of at most [`PAGE_SIZE`] operators,
+/// and every batch lands in the snapshot.
+#[tokio::test]
+async fn the_by_address_reads_go_out_in_batches() {
+    let operators: Vec<Address> = (0..=PAGE_SIZE)
+        .map(|i| Address::left_padding_from(&(i + 1).to_be_bytes()))
+        .collect();
+    let rows: Vec<_> = operators
+        .iter()
+        .map(|&op| OperatorRegistry::NodeInfo {
+            ethAddress: op,
+            ..row(9, 9, "", Bytes::new())
+        })
+        .collect();
+    let asserter = Asserter::new();
+    push_empty_page(&asserter);
+    for batch in rows.chunks(PAGE_SIZE) {
+        push_registrations(&asserter, batch.to_vec(), vec![4; batch.len()]);
+    }
+    let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+    let snap = bootstrap_registry(
+        &OperatorRegistry::new(Address::repeat_byte(0x11), provider),
+        &operators,
+        BlockId::latest(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(asserter.take_requests().len(), 3);
+    assert_eq!(snap.participation.len(), PAGE_SIZE + 1);
 }
 
 /// An origin that also has a run is in the pages, so it costs no second read,
@@ -694,7 +775,7 @@ async fn the_boot_snapshot_reads_the_own_operator_with_no_run() {
     asserter.push_success(&U64::from(1_000));
     asserter.push_success(&Bytes::from_static(&[0x60]));
     push_empty_page(&asserter);
-    push_registration(&asserter, &row(2, 2, "", Bytes::new()), 6);
+    push_registrations(&asserter, vec![row(2, 2, "", Bytes::new())], vec![6]);
     let metrics = Arc::new(Metrics::new());
     // It holds no seat, so only the own-operator read can bring it in.
     let seats = Arc::new(SeatedOriginSet::new());

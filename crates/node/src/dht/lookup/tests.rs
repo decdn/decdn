@@ -75,17 +75,18 @@ fn lookup_state_pick_returns_closest_alpha_marks_queried() {
         alpha: nz(2),
         k: nz(20),
         round_timeout: Duration::from_secs(1),
+        final_batch: true,
     };
     let mut state = LookupState::new(&routing, &AllParticipating, &target, nid(0xFF), cfg);
     state.add_candidate(nid(0x10));
     state.add_candidate(nid(0x02));
     state.add_candidate(nid(0x40));
 
-    let first = state.pick_round_batch();
+    let first = state.pick_round_batch(2);
     assert_eq!(first, vec![nid(0x02), nid(0x10)]);
-    let second = state.pick_round_batch();
+    let second = state.pick_round_batch(2);
     assert_eq!(second, vec![nid(0x40)]);
-    let third = state.pick_round_batch();
+    let third = state.pick_round_batch(2);
     assert!(third.is_empty());
 }
 
@@ -98,7 +99,7 @@ fn lookup_state_add_candidate_tracks_strictly_closer() {
 
     // best_queried_distance starts at 0xFF…FF, so any peer wins.
     assert!(state.add_candidate(nid(0x80)));
-    let _ = state.pick_round_batch();
+    let _ = state.pick_round_batch(DEFAULT_ALPHA.get());
     assert!(state.add_candidate(nid(0x40)));
     // 0xC0 is further than 0x80, so not strictly closer.
     assert!(!state.add_candidate(nid(0xC0)));
@@ -133,6 +134,7 @@ fn into_randomised_providers_truncates_to_k_and_shuffles() {
             alpha: nz(3),
             k: nz(10),
             round_timeout: Duration::from_secs(1),
+            final_batch: true,
         };
         let mut state = LookupState::new(&routing, &AllParticipating, &h(0), nid(0xFF), cfg);
         for &p in &canonical {
@@ -361,6 +363,7 @@ fn have_enough_providers_is_inclusive_at_k() {
         alpha: nz(3),
         k: nz(2),
         round_timeout: Duration::from_secs(1),
+        final_batch: true,
     };
     let mut state = LookupState::new(&routing, &AllParticipating, &h(0), nid(0xFF), cfg);
     assert!(!state.have_enough_providers());
@@ -417,7 +420,7 @@ fn lookup_state_skips_cooling_peers_from_the_seed_and_from_responses() {
         LookupConfig::default(),
     );
     assert_eq!(
-        state.pick_round_batch(),
+        state.pick_round_batch(DEFAULT_ALPHA.get()),
         vec![nid(0x10)],
         "the seed leaves out the cooling peer, closest or not"
     );
@@ -425,7 +428,7 @@ fn lookup_state_skips_cooling_peers_from_the_seed_and_from_responses() {
         !state.add_candidate(nid(0x02)),
         "a closer_nodes entry naming the cooling peer is not a candidate"
     );
-    assert!(state.pick_round_batch().is_empty());
+    assert!(state.pick_round_batch(DEFAULT_ALPHA.get()).is_empty());
     assert_eq!(state.cooling_skipped, 2);
 }
 
@@ -455,7 +458,7 @@ fn lookup_state_seed_is_the_nearest_peers_that_are_not_cooling() {
     );
     let mut state = LookupState::new(&routing, &AllParticipating, &target, nid(0xFF), cfg);
     assert_eq!(
-        state.pick_round_batch(),
+        state.pick_round_batch(DEFAULT_ALPHA.get()),
         vec![live],
         "the live peer seeds the lookup although twelve cooling peers are nearer"
     );
@@ -481,7 +484,7 @@ fn lookup_state_rejects_a_cooling_referral_that_is_not_in_the_table() {
         nid(0xFF),
         LookupConfig::default(),
     );
-    assert_eq!(state.pick_round_batch(), vec![nid(0x10)]);
+    assert_eq!(state.pick_round_batch(DEFAULT_ALPHA.get()), vec![nid(0x10)]);
     assert!(!state.add_candidate(nid(0x02)));
     assert_eq!(state.cooling_skipped, 1);
 }
@@ -507,6 +510,28 @@ fn lookup_state_seeds_a_peer_whose_cooldown_lapsed() {
         nid(0xFF),
         LookupConfig::default(),
     );
-    assert_eq!(state.pick_round_batch(), vec![nid(0x02)]);
+    assert_eq!(state.pick_round_batch(DEFAULT_ALPHA.get()), vec![nid(0x02)]);
     assert_eq!(state.cooling_skipped, 0);
+}
+
+/// The first round and the final batch together ask the whole seed, so a
+/// converged lookup reaches every candidate the routing table gave it.
+#[test]
+fn the_final_batch_and_the_first_round_cover_the_seed() {
+    let routing = Arc::new(Mutex::new(RoutingTable::new(nid(0xFF))));
+    for b in 1u8..=20 {
+        routing.lock().expect("fresh mutex").insert(nid(b));
+    }
+    let mut state = LookupState::new(
+        &routing,
+        &AllParticipating,
+        &h(0),
+        nid(0xFF),
+        LookupConfig::default(),
+    );
+    let alpha = DEFAULT_ALPHA.get();
+    assert_eq!(state.pick_round_batch(alpha).len(), alpha);
+    let last = state.pick_round_batch(alpha * FINAL_BATCH_ROUNDS);
+    assert_eq!(last, (4u8..=12).map(nid).collect::<Vec<_>>());
+    assert!(state.candidates.is_empty());
 }

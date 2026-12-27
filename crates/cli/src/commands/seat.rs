@@ -26,7 +26,7 @@ use anyhow::Context;
 use decdn_common::config::types::OriginConfig;
 use decdn_common::config::{FileConfig, ResolvedConfig};
 use decdn_incentive::operator_registry::OperatorRegistry;
-use decdn_incentive::origin_assignment::OriginAssignment;
+use decdn_incentive::origin_assignment::{ASSIGNED_ORIGINS_PAGE, OriginAssignment};
 use serde::Serialize;
 
 use crate::commands::chain_ctx;
@@ -343,16 +343,14 @@ pub(crate) async fn read<P: Provider>(
     })
 }
 
-/// Namespaces read per `assignedNamespaces` page.
-const SEAT_PAGE: u64 = 256;
-
 /// The namespaces whose `OriginAssignment` set holds `operator`, ascending.
-/// Every page and every `getOrigins` reads at one block, since a seat change
-/// reorders the namespace list.
+/// Every page reads at one block, since a seat change reorders the namespace
+/// list.
 ///
 /// # Errors
 ///
-/// Any read fails, or a page ends the list below the count.
+/// Any read fails, a page ends the list below the count, or a page does not
+/// answer one origin list for each namespace.
 pub(crate) async fn read_seated<P: Provider>(
     assignment: &OriginAssignment::OriginAssignmentInstance<P>,
     operator: Address,
@@ -376,29 +374,26 @@ pub(crate) async fn read_seated<P: Provider>(
     let mut offset = 0u64;
     while offset < count {
         let page = assignment
-            .assignedNamespaces(U256::from(offset), U256::from(SEAT_PAGE))
+            .assignedOrigins(U256::from(offset), U256::from(ASSIGNED_ORIGINS_PAGE))
             .block(block)
             .call()
             .await
             .with_context(|| {
-                format!("failed to read assignedNamespaces(offset={offset}) from {at}")
+                format!("failed to read assignedOrigins(offset={offset}) from {at}")
             })?;
+        let len = page.namespaceIds.len();
         anyhow::ensure!(
-            !page.is_empty(),
-            "assignedNamespaces(offset={offset}) at {at} ended below the count {count}"
+            page.origins.len() == len,
+            "assignedOrigins(offset={offset}) at {at} returned {len} namespaces with {} origin \
+             lists",
+            page.origins.len()
         );
-        offset = offset.saturating_add(page.len() as u64);
-        let holders =
-            futures_util::future::try_join_all(page.iter().map(|&namespace| async move {
-                assignment
-                    .getOrigins(namespace)
-                    .block(block)
-                    .call()
-                    .await
-                    .with_context(|| format!("failed to read getOrigins({namespace}) from {at}"))
-            }))
-            .await?;
-        for (namespace, origins) in page.iter().zip(holders) {
+        anyhow::ensure!(
+            len != 0,
+            "assignedOrigins(offset={offset}) at {at} ended below the count {count}"
+        );
+        offset = offset.saturating_add(len as u64);
+        for (namespace, origins) in page.namespaceIds.iter().zip(&page.origins) {
             if origins.contains(&operator) {
                 // `createNamespace` mints `uint64` ids.
                 seated.push(namespace.saturating_to::<u64>());

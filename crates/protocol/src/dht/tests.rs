@@ -60,22 +60,6 @@ fn sample_find_value_response() -> FindValueResponse {
     }
 }
 
-fn sample_store_request() -> StoreRequest {
-    StoreRequest {
-        hash: ch(0x66),
-        holder: nid(0x77),
-        coverage: Coverage::full(1),
-        attestation: att(),
-    }
-}
-
-fn sample_store_ack() -> StoreAck {
-    StoreAck {
-        hash: ch(0x66),
-        accepted: true,
-    }
-}
-
 fn sample_find_node_request() -> FindNodeRequest {
     FindNodeRequest {
         target: nid(0x88),
@@ -127,8 +111,8 @@ fn dht_message_find_value_response_discriminant_is_one() -> Result<(), postcard:
 }
 
 #[test]
-fn dht_message_store_discriminant_is_two() -> Result<(), postcard::Error> {
-    let msg = DhtMessage::Store(sample_store_request());
+fn dht_message_batch_store_discriminant_is_two() -> Result<(), postcard::Error> {
+    let msg = DhtMessage::BatchStore(sample_batch_store_request());
     let bytes = postcard::to_allocvec(&msg)?;
     assert_eq!(bytes.first().copied(), Some(2u8));
     let decoded: DhtMessage = postcard::from_bytes(&bytes)?;
@@ -137,8 +121,8 @@ fn dht_message_store_discriminant_is_two() -> Result<(), postcard::Error> {
 }
 
 #[test]
-fn dht_message_store_ack_discriminant_is_three() -> Result<(), postcard::Error> {
-    let msg = DhtMessage::StoreAck(sample_store_ack());
+fn dht_message_batch_store_ack_discriminant_is_three() -> Result<(), postcard::Error> {
+    let msg = DhtMessage::BatchStoreAck(sample_batch_store_ack());
     let bytes = postcard::to_allocvec(&msg)?;
     assert_eq!(bytes.first().copied(), Some(3u8));
     let decoded: DhtMessage = postcard::from_bytes(&bytes)?;
@@ -147,8 +131,8 @@ fn dht_message_store_ack_discriminant_is_three() -> Result<(), postcard::Error> 
 }
 
 #[test]
-fn dht_message_batch_store_discriminant_is_four() -> Result<(), postcard::Error> {
-    let msg = DhtMessage::BatchStore(sample_batch_store_request());
+fn dht_message_find_node_discriminant_is_four() -> Result<(), postcard::Error> {
+    let msg = DhtMessage::FindNode(sample_find_node_request());
     let bytes = postcard::to_allocvec(&msg)?;
     assert_eq!(bytes.first().copied(), Some(4u8));
     let decoded: DhtMessage = postcard::from_bytes(&bytes)?;
@@ -157,30 +141,10 @@ fn dht_message_batch_store_discriminant_is_four() -> Result<(), postcard::Error>
 }
 
 #[test]
-fn dht_message_batch_store_ack_discriminant_is_five() -> Result<(), postcard::Error> {
-    let msg = DhtMessage::BatchStoreAck(sample_batch_store_ack());
-    let bytes = postcard::to_allocvec(&msg)?;
-    assert_eq!(bytes.first().copied(), Some(5u8));
-    let decoded: DhtMessage = postcard::from_bytes(&bytes)?;
-    assert_eq!(decoded, msg);
-    Ok(())
-}
-
-#[test]
-fn dht_message_find_node_discriminant_is_six() -> Result<(), postcard::Error> {
-    let msg = DhtMessage::FindNode(sample_find_node_request());
-    let bytes = postcard::to_allocvec(&msg)?;
-    assert_eq!(bytes.first().copied(), Some(6u8));
-    let decoded: DhtMessage = postcard::from_bytes(&bytes)?;
-    assert_eq!(decoded, msg);
-    Ok(())
-}
-
-#[test]
-fn dht_message_find_node_response_discriminant_is_seven() -> Result<(), postcard::Error> {
+fn dht_message_find_node_response_discriminant_is_five() -> Result<(), postcard::Error> {
     let msg = DhtMessage::FindNodeResponse(sample_find_node_response());
     let bytes = postcard::to_allocvec(&msg)?;
-    assert_eq!(bytes.first().copied(), Some(7u8));
+    assert_eq!(bytes.first().copied(), Some(5u8));
     let decoded: DhtMessage = postcard::from_bytes(&bytes)?;
     assert_eq!(decoded, msg);
     Ok(())
@@ -192,7 +156,7 @@ fn dht_message_find_node_response_discriminant_is_seven() -> Result<(), postcard
 #[test]
 fn dht_message_variant_count_matches_discriminants() -> Result<(), postcard::Error> {
     use crate::framing::TopLevelEnum;
-    assert_eq!(DhtMessage::VARIANT_COUNT, 8);
+    assert_eq!(DhtMessage::VARIANT_COUNT, 6);
     // The last declared variant (`FindNodeResponse`) must encode to
     // discriminant VARIANT_COUNT - 1. Compare against postcard's own varint
     // encoding of that index (not `bytes.first()`) so the pin survives a
@@ -206,10 +170,10 @@ fn dht_message_variant_count_matches_discriminants() -> Result<(), postcard::Err
 
 #[test]
 fn dht_message_unknown_discriminant_is_flagged_unsupported() {
-    // Discriminant 8 is the first index past the known set → UNSUPPORTED.
-    assert!(crate::is_unknown_variant::<DhtMessage>(&[8u8, 0, 0]));
-    // A known in-range discriminant (7) with a bad payload stays MALFORMED.
-    assert!(!crate::is_unknown_variant::<DhtMessage>(&[7u8, 0xFF]));
+    // Discriminant 6 is the first index past the known set → UNSUPPORTED.
+    assert!(crate::is_unknown_variant::<DhtMessage>(&[6u8, 0, 0]));
+    // A known in-range discriminant (5) with a bad payload stays MALFORMED.
+    assert!(!crate::is_unknown_variant::<DhtMessage>(&[5u8, 0xFF]));
 }
 
 /// A `Coverage` at its 200-byte wire cap: the widest bitmap a peer may send.
@@ -258,16 +222,6 @@ fn dht_frame_ceiling_holds_the_largest_message() -> Result<(), postcard::Error> 
 
     let others = [
         DhtMessage::FindValue(sample_find_value_request()),
-        DhtMessage::Store(StoreRequest {
-            hash: ch(0x01),
-            holder: nid(0x02),
-            coverage: widest_coverage(),
-            attestation: widest_att(),
-        }),
-        DhtMessage::StoreAck(StoreAck {
-            hash: ch(0x03),
-            accepted: true,
-        }),
         DhtMessage::BatchStoreAck(BatchStoreAck {
             results: vec![true; MAX_BATCH_STORE_HASHES],
         }),

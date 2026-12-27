@@ -190,7 +190,7 @@ boot chain reads retry. The RPC preflight's own retries show only in its
   5-minute `getParticipatingNodes` refresh fails. One snapshot feeds both the
   participating set and the `NodeId → operator` bindings, so while it fails:
   - The cached participating set drifts from chain state and mis-admits
-    DHT `Store`s.
+    DHT records.
   - The bindings of operators that join, and of newly seated origins, are
     missed, so this node does not find them as providers and rejects the
     origins' records.
@@ -679,7 +679,7 @@ counts; see
 
 **Symptoms:** none directly visible. The node keeps serving, discovering and
 settling normally while the cached participating set drifts from chain state,
-gating DHT `Store` admission on stale membership. Records of a newly seated
+gating DHT record admission on stale membership. Records of a newly seated
 origin also stay invalid here, even with a healthy seat set, until a registry
 read learns the origin's registration.
 
@@ -709,7 +709,7 @@ and is the fallback if the provider is healthy and the gauge stays stale.
 **Symptoms:** none directly visible. The node keeps serving while its
 seated-origin set drifts from chain state. DHT records of an origin that lost
 its seat stay valid here. Records of a newly seated origin stay invalid: this
-node rejects their `Store`s (`decdn_dht_store_rejected_unattested_total`) and
+node rejects their records (`decdn_dht_store_rejected_unattested_total`) and
 drops them from its lookups (`decdn_dht_lookup_provider_unattested_total`), so
 that origin's content is not discoverable through it.
 

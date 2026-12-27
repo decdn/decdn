@@ -14,6 +14,9 @@
 //! 4. Convergence — an empty routing table returns an empty result
 //!    without panicking.
 //!
+//! They also cover the final batch of a lookup that converges with no
+//! provider, and the records the requester itself stores.
+//!
 //! Filter 1 (XOR-closer) is exercised by a dedicated unit test in
 //! `dht::lookup::tests`; testing it end-to-end would require a custom
 //! handler that emits dishonest `closer_nodes`, which is more
@@ -40,7 +43,7 @@ use decdn_node::dht::{
 };
 
 /// [`decdn_node::dht::find_providers`] checking attestations against the
-/// fixture origin, keeping only the providers.
+/// fixture origin, with no record of its own, keeping only the providers.
 #[allow(clippy::too_many_arguments)]
 async fn find_providers(
     conns: &decdn_client::Connections,
@@ -58,6 +61,7 @@ async fn find_providers(
         participating_set,
         &test_support::verifier(),
         neg,
+        &Mutex::new(RecordStore::new(RecordStoreConfig::default())),
         requester,
         target,
         cfg,
@@ -255,6 +259,17 @@ fn lookup_cfg_for_test() -> LookupConfig {
 }
 
 fn insert_record(records: &Mutex<RecordStore>, hash: [u8; 32], holder: [u8; 32]) {
+    insert_record_aged(records, hash, holder, attested(hash), Duration::ZERO);
+}
+
+/// Insert a record that `holder` published `age` ago under `attested`.
+fn insert_record_aged(
+    records: &Mutex<RecordStore>,
+    hash: [u8; 32],
+    holder: [u8; 32],
+    attested: AttestedBy,
+    age: Duration,
+) {
     let mut guard = records.lock().expect("record store mutex poisoned");
     // `receive_us` anchored to now so the record's `now + TTL`
     // expiry is comfortably in the future when the handler queries.
@@ -263,12 +278,13 @@ fn insert_record(records: &Mutex<RecordStore>, hash: [u8; 32], holder: [u8; 32])
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_micros()),
     )
-    .unwrap_or(u64::MAX);
+    .unwrap_or(u64::MAX)
+    .saturating_sub(u64::try_from(age.as_micros()).unwrap());
     let outcome = guard.insert_at(
         NodeId::from_bytes(holder),
         ContentHash::from_bytes(hash),
         Coverage::full(1),
-        attested(hash),
+        attested,
         receive_us,
         |_, _| true,
     );
@@ -694,4 +710,283 @@ async fn find_providers_stops_at_the_round_ceiling_even_while_still_finding_clos
     )
     .await?;
     Ok(())
+}
+
+/// Servers that name no closer node, sorted nearest to `target` first, and a
+/// client whose routing table holds all of them. A lookup converges after its
+/// first round.
+struct Flat {
+    servers: Vec<TestServer>,
+    client: LookupClient,
+}
+
+/// A lookup client: its endpoint, routing table and view of the participating
+/// set.
+struct LookupClient {
+    ep: Endpoint,
+    id: NodeId,
+    routing: Arc<Mutex<RoutingTable>>,
+    participating: Arc<dyn ParticipatingSet>,
+    neg: NegativeCandidateCache,
+    own: Mutex<RecordStore>,
+    metrics: Metrics,
+}
+
+impl LookupClient {
+    /// A client that knows the path of each of `servers`, holds the ids
+    /// `known` in its table, and counts `servers` and `others` as
+    /// participating.
+    async fn new(
+        servers: &[TestServer],
+        known: &[NodeId],
+        others: &[NodeId],
+    ) -> anyhow::Result<Self> {
+        let sk = fresh_key();
+        let id = NodeId::from_bytes(*sk.public().as_bytes());
+        let (ep, _) = local_endpoint(sk, vec![]).await?;
+        let mut participating: HashSet<NodeId> = others.iter().copied().collect();
+        for server in servers {
+            prime_iroh_cache(&ep, id.as_bytes(), server).await?;
+            participating.insert(server.node());
+        }
+        let mut table = RoutingTable::new(id);
+        for peer in known {
+            table.insert(*peer);
+        }
+        Ok(Self {
+            ep,
+            id,
+            routing: Arc::new(Mutex::new(table)),
+            participating: Arc::new(ConfigParticipatingSet::new(participating)),
+            neg: NegativeCandidateCache::new(),
+            own: Mutex::new(RecordStore::new(RecordStoreConfig::default())),
+            metrics: Metrics::new(),
+        })
+    }
+
+    /// The ids of the providers a lookup for `target` returns, sorted.
+    async fn find(&self, target: [u8; 32], cfg: LookupConfig) -> Vec<NodeId> {
+        let mut found: Vec<NodeId> = decdn_node::dht::find_providers(
+            &support::dht_conns(&self.ep),
+            &self.routing,
+            &self.participating,
+            &test_support::verifier(),
+            &self.neg,
+            &self.own,
+            self.id,
+            ContentHash::from_bytes(target),
+            cfg,
+            Some(&self.metrics),
+        )
+        .await
+        .providers
+        .into_iter()
+        .map(|(node, _)| node)
+        .collect();
+        found.sort_unstable();
+        found
+    }
+
+    /// Whether no lookup so far was cut off by the round ceiling.
+    fn never_hit_the_round_ceiling(&self) -> bool {
+        let text = self.metrics.encode().unwrap();
+        text.contains("decdn_dht_lookup_round_ceiling_total 0")
+    }
+}
+
+impl TestServer {
+    fn node(&self) -> NodeId {
+        NodeId::from_bytes(*self.id.as_bytes())
+    }
+}
+
+/// `n` servers with empty routing tables, sorted nearest to `target` first.
+/// Each counts every other as participating.
+async fn servers_by_distance(n: usize, target: &[u8; 32]) -> anyhow::Result<Vec<TestServer>> {
+    let keys: Vec<SecretKey> = (0..n).map(|_| fresh_key()).collect();
+    let ids: HashSet<[u8; 32]> = keys.iter().map(|k| *k.public().as_bytes()).collect();
+    let mut servers = Vec::with_capacity(n);
+    for key in keys {
+        servers.push(spin_up_server_with_key(key, ids.clone()).await?);
+    }
+    servers.sort_by_key(|s| xor_distance(s.id.as_bytes(), target));
+    Ok(servers)
+}
+
+async fn tear_down(servers: Vec<TestServer>, client: LookupClient) -> anyhow::Result<()> {
+    client.ep.close().await;
+    for server in servers {
+        let (task, ep) = server.into_teardown_parts();
+        shutdown([task], [&ep]).await?;
+    }
+    Ok(())
+}
+
+impl Flat {
+    async fn new(n: usize, target: &[u8; 32]) -> anyhow::Result<Self> {
+        let servers = servers_by_distance(n, target).await?;
+        let known: Vec<NodeId> = servers.iter().map(TestServer::node).collect();
+        let client = LookupClient::new(&servers, &known, &[]).await?;
+        Ok(Self { servers, client })
+    }
+}
+
+/// A record goes to more peers than a round asks. When the nearest three hold
+/// none, the lookup still reaches a holder's record at the twelfth-nearest
+/// peer, and asks no peer past it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_the_nearest_peers_cannot_answer_asks_one_final_batch() -> anyhow::Result<()> {
+    let target = [0x3B; 32];
+    let Flat { servers, client } = Flat::new(13, &target).await?;
+
+    insert_record(&servers[12].records, target, *servers[12].id.as_bytes());
+    assert_eq!(
+        client.find(target, lookup_cfg_for_test()).await,
+        vec![],
+        "the thirteenth-nearest peer is not asked"
+    );
+
+    insert_record(&servers[11].records, target, *servers[11].id.as_bytes());
+    let without = LookupConfig {
+        final_batch: false,
+        ..lookup_cfg_for_test()
+    };
+    assert_eq!(
+        client.find(target, without).await,
+        vec![],
+        "with the final batch off, a converged lookup stops"
+    );
+    assert_eq!(
+        client.find(target, lookup_cfg_for_test()).await,
+        vec![servers[11].node()]
+    );
+    assert!(client.never_hit_the_round_ceiling());
+
+    tear_down(servers, client).await
+}
+
+/// A lookup that has a provider does not widen its search.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_with_a_provider_asks_no_final_batch() -> anyhow::Result<()> {
+    let target = [0x3C; 32];
+    let Flat { servers, client } = Flat::new(5, &target).await?;
+    insert_record(&servers[0].records, target, *servers[0].id.as_bytes());
+    insert_record(&servers[4].records, target, *servers[4].id.as_bytes());
+
+    assert_eq!(
+        client.find(target, lookup_cfg_for_test()).await,
+        vec![servers[0].node()]
+    );
+
+    tear_down(servers, client).await
+}
+
+/// The final batch ends the lookup: a closer node it names is not asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_final_batch_ends_the_lookup() -> anyhow::Result<()> {
+    let target = [0x3D; 32];
+    let servers = servers_by_distance(5, &target).await?;
+    // The client does not know the nearest server, which has the record. Only
+    // the farthest one, which the final batch asks, names it.
+    let known: Vec<NodeId> = servers[1..].iter().map(TestServer::node).collect();
+    let client = LookupClient::new(&servers, &known, &[]).await?;
+    servers[4].routing.lock().unwrap().insert(servers[0].node());
+    insert_record(&servers[0].records, target, *servers[0].id.as_bytes());
+
+    assert_eq!(client.find(target, lookup_cfg_for_test()).await, vec![]);
+    assert!(client.never_hit_the_round_ceiling());
+
+    tear_down(servers, client).await
+}
+
+/// The final batch is one of the lookup's [`MAX_LOOKUP_ROUNDS`] rounds: a walk
+/// that converges in the last round asks nobody else, and one that converges a
+/// round earlier still runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_final_batch_stays_within_the_round_ceiling() -> anyhow::Result<()> {
+    let target = [0x3E; 32];
+    let hops = usize::try_from(MAX_LOOKUP_ROUNDS)?;
+    let servers = servers_by_distance(hops + 1, &target).await?;
+    // The farthest server has the record. The others form a chain toward the
+    // target, and each names the next.
+    let holder = servers[hops].node();
+    insert_record(&servers[hops].records, target, *holder.as_bytes());
+    for i in 1..hops {
+        servers[i]
+            .routing
+            .lock()
+            .unwrap()
+            .insert(servers[i - 1].node());
+    }
+    let one_at_a_time = LookupConfig {
+        alpha: std::num::NonZeroUsize::MIN,
+        ..lookup_cfg_for_test()
+    };
+
+    let whole_chain = LookupClient::new(&servers, &[servers[hops - 1].node(), holder], &[]).await?;
+    assert_eq!(whole_chain.find(target, one_at_a_time).await, vec![]);
+    assert!(whole_chain.never_hit_the_round_ceiling());
+    whole_chain.ep.close().await;
+
+    let one_hop_less =
+        LookupClient::new(&servers, &[servers[hops - 2].node(), holder], &[]).await?;
+    assert_eq!(one_hop_less.find(target, one_at_a_time).await, vec![holder]);
+    assert!(one_hop_less.never_hit_the_round_ceiling());
+
+    tear_down(servers, one_hop_less).await
+}
+
+/// A node that stores records for the hash finds their holders with no peer to
+/// ask, and only through the filters a peer's answer passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_starts_from_the_requesters_own_records() -> anyhow::Result<()> {
+    let target = [0x3F; 32];
+    let id = |b: u8| [b; 32];
+    let node = |b: u8| NodeId::from_bytes(id(b));
+    let (live, expired, outsider, refused, unattested) = (1, 2, 3, 4, 5);
+    let client = LookupClient::new(
+        &[],
+        &[],
+        &[node(live), node(expired), node(refused), node(unattested)],
+    )
+    .await?;
+    let insert = |holder: [u8; 32], attested: AttestedBy, age: Duration| {
+        insert_record_aged(&client.own, target, holder, attested, age);
+    };
+    insert(id(expired), attested(target), Duration::from_hours(2));
+    insert(id(outsider), attested(target), Duration::ZERO);
+    insert(id(refused), attested(target), Duration::ZERO);
+    client
+        .neg
+        .record_failure(node(refused), ContentHash::from_bytes(target));
+    // An attestation for another hash does not vouch for this one.
+    insert(id(unattested), attested([0x40; 32]), Duration::ZERO);
+    insert(*client.id.as_bytes(), attested(target), Duration::ZERO);
+    assert_eq!(client.find(target, lookup_cfg_for_test()).await, vec![]);
+
+    insert(id(live), attested(target), Duration::ZERO);
+    assert_eq!(
+        client.find(target, lookup_cfg_for_test()).await,
+        vec![node(live)]
+    );
+
+    tear_down(vec![], client).await
+}
+
+/// The requester's own records add to the network's answer, they do not
+/// replace it.
+#[tokio::test(flavor = "multi_thread")]
+async fn own_records_do_not_stop_the_network_rounds() -> anyhow::Result<()> {
+    let target = [0x41; 32];
+    let servers = servers_by_distance(1, &target).await?;
+    let own = NodeId::from_bytes([0x01; 32]);
+    let client = LookupClient::new(&servers, &[servers[0].node()], &[own]).await?;
+    insert_record(&client.own, target, *own.as_bytes());
+    insert_record(&servers[0].records, target, *servers[0].id.as_bytes());
+
+    let mut both = vec![own, servers[0].node()];
+    both.sort_unstable();
+    assert_eq!(client.find(target, lookup_cfg_for_test()).await, both);
+
+    tear_down(servers, client).await
 }

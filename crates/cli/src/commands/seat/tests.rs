@@ -1,3 +1,8 @@
+use alloy::primitives::{Bytes, U64};
+use alloy::providers::ProviderBuilder;
+use alloy::providers::mock::Asserter;
+use alloy::sol_types::SolCall;
+
 use super::*;
 
 const TOKEN: u128 = 1_000_000_000_000_000_000;
@@ -355,4 +360,70 @@ fn one_line_joins_the_causes() {
         "{}",
         one_line(&secret)
     );
+}
+
+/// Push the answers to the head read and the `assignedNamespaceCount` read.
+fn push_head_and_count(asserter: &Asserter, count: u64) {
+    asserter.push_success(&U64::from(0x2a));
+    asserter.push_success(&Bytes::from(
+        OriginAssignment::assignedNamespaceCountCall::abi_encode_returns(&U256::from(count)),
+    ));
+}
+
+/// Push the answer to one `assignedOrigins` read.
+fn push_page(asserter: &Asserter, namespaces: &[u64], origins: Vec<Vec<Address>>) {
+    let ids: Vec<U256> = namespaces.iter().copied().map(U256::from).collect();
+    asserter.push_success(&Bytes::from(
+        OriginAssignment::assignedOriginsCall::abi_encode_returns_tuple(&(ids, origins)),
+    ));
+}
+
+/// [`read_seated`] of operator 1 over the answers `asserter` holds.
+async fn seated_of_one(asserter: &Asserter) -> anyhow::Result<Vec<u64>> {
+    let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+    let assignment = OriginAssignment::new(Address::repeat_byte(0x22), provider);
+    read_seated(&assignment, Address::repeat_byte(1)).await
+}
+
+/// The seat read pages the namespaces with their origins, one call a page at
+/// one block, and returns those that seat the operator, ascending.
+#[tokio::test]
+async fn the_seat_read_takes_one_call_a_page_at_one_block() {
+    let op = Address::repeat_byte;
+    let asserter = Asserter::new();
+    push_head_and_count(&asserter, 4);
+    push_page(
+        &asserter,
+        &[9, 5, 6],
+        vec![vec![op(2), op(1)], vec![op(2)], Vec::new()],
+    );
+    push_page(&asserter, &[3], vec![vec![op(1)]]);
+
+    assert_eq!(seated_of_one(&asserter).await.unwrap(), vec![3, 9]);
+
+    let calls = asserter.take_requests();
+    assert_eq!(calls.len(), 4, "the head, the count, then one call a page");
+    for call in calls.iter().skip(1).map(|r| format!("{r:?}")) {
+        assert!(call.contains("0x2a"), "{call}");
+    }
+}
+
+/// A page with a missing origin list, and a page that ends the list below the
+/// count, each fail the seat read instead of hiding a seat.
+#[tokio::test]
+async fn a_short_page_fails_the_seat_read() {
+    for (namespaces, origins, want) in [
+        (
+            vec![5, 6],
+            vec![vec![Address::repeat_byte(2)]],
+            "1 origin lists",
+        ),
+        (Vec::new(), Vec::new(), "ended below the count 2"),
+    ] {
+        let asserter = Asserter::new();
+        push_head_and_count(&asserter, 2);
+        push_page(&asserter, &namespaces, origins);
+        let err = seated_of_one(&asserter).await.unwrap_err();
+        assert!(format!("{err:#}").contains(want), "{err:#}");
+    }
 }

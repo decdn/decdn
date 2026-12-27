@@ -993,7 +993,7 @@ async fn build_chain_and_handlers(
     // Chain-backed participating set. Bootstrap failure is fatal on a
     // deterministic fault or once its retries are exhausted (see the boot
     // budget below): an
-    // empty set silently rejects every inbound `Store`, and once the
+    // empty set silently rejects every inbound record, and once the
     // iterative `FindValue` lookup filter exists it would drop every
     // responder. The DHT handler below shares the same `Arc`.
     let rpc_url: HttpUrl = cfg.blockchain.rpc_url.parse().with_context(|| {
@@ -1788,7 +1788,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     // entries — they keep counting against the publisher's per-publisher quota
     // and against the global cap until this sweep fires. Without it a node that
     // publishes a one-shot blob can exhaust its 200-record quota and reject
-    // every future `Store`. The sweep is `O(expired × log N)` over the global
+    // every future record. The sweep is `O(expired × log N)` over the global
     // LRU (front-walk in `RecordStore::gc`); default 60s is well below the
     // 1-hour record TTL.
     let record_store_gc_stop_tx = {
@@ -2197,6 +2197,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     let eth_signer_for_buyer = Arc::clone(&infra.eth_signer);
     let node_origin_opt = infra.node_origin.clone();
     let dht_routing_c = Arc::clone(&ch.dht_routing);
+    let dht_records_c = Arc::clone(&ch.record_store);
     let dht_conns_c = infra.dht_conns.clone();
     let pull_conns_c = infra.pull_conns.clone();
     let participating_set_c = Arc::clone(&ch.participating_set);
@@ -2260,6 +2261,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
                 connections: pull_conns_c,
                 dht_connections: dht_conns_c,
                 routing_table: dht_routing_c,
+                record_store: dht_records_c,
                 participating_set: participating_set_c,
                 attestations: attestations_c,
                 // FIND_VALUE directory reads: the last-resort fallback when
@@ -2808,7 +2810,7 @@ async fn shutdown<P: Provider + Clone + 'static>(
     close_router(router, deadline).await;
     // The governance-chain refresh loops stop here, once, after
     // `router.shutdown` deliberately: the registry's cached participating set
-    // gates DHT `Store` admission, so freezing it before the drain would miss
+    // gates DHT `BatchStore` admission, so freezing it before the drain would miss
     // a membership change for exactly the requests still in flight. The loops
     // end at their next await once cancelled.
     chain_sync_stop.cancel();

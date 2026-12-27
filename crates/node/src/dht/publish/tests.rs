@@ -83,38 +83,54 @@ fn a_planned_cycle_reaches_exactly_the_lookahead_window() {
 }
 
 #[test]
-fn a_planned_cycle_takes_no_lookahead_right_after_another_cycle() {
-    // The cap bounds one cycle, not two a second apart: a look-ahead
-    // batch right behind a cycle that emptied a receiver's bucket would
-    // have its tail refused.
+fn a_planned_cycle_waits_out_the_spacing_after_another_cycle() {
+    // The cap bounds one cycle, not two a second apart: a batch right behind
+    // one that emptied a receiver's bucket would have its tail refused.
     let routing = table_of(&[0x10]);
     let s = RepublishScheduler::new();
     let t0: u64 = 1_000_000_000;
-    let spacing = micros(LOOKAHEAD_MIN_SPACING);
+    let second = 1_000_000;
+    let mut last = None;
+    let cycle =
+        |at: u64, last: &mut Option<u64>| plan_cycle(&s, &routing, &AllParticipating, at, last).0;
+    assert!(cycle(t0, &mut last).is_empty());
+    assert_eq!(last, None, "an empty cycle holds back no later one");
+
     place(&s, h(1), t0);
-    place(&s, h(2), t0 + 1_000_000);
-    place(&s, h(3), t0 + 1_000_001);
-    // Due only after the third cycle, so only the look-ahead takes them.
-    let t3 = t0 + 1_000_000 + spacing;
-    place(&s, h(4), t3 + 10);
-    place(&s, h(5), t3 + 11);
-    let mut last = Some(t0 - 1);
-    assert_eq!(
-        plan_cycle(&s, &routing, &AllParticipating, t0, &mut last).0,
-        vec![h(1)],
-        "a cycle 1 µs after the last one takes only its due record"
-    );
-    assert_eq!(last, Some(t0), "a non-empty cycle moves the mark");
-    assert_eq!(
-        plan_cycle(&s, &routing, &AllParticipating, t0 + 1_000_000, &mut last).0,
-        vec![h(2)],
-        "1 s later: still too close, due records only"
+    place(&s, h(2), t0 + second);
+    assert_eq!(cycle(t0 + second, &mut last), vec![h(1), h(2)]);
+    assert_eq!(last, Some(t0 + second));
+
+    place(&s, h(3), t0);
+    assert!(
+        cycle(t0 + 2 * second, &mut last).is_empty(),
+        "1 s after a cycle, an overdue record waits"
     );
     assert_eq!(
-        plan_cycle(&s, &routing, &AllParticipating, t3, &mut last).0,
-        vec![h(3), h(4), h(5)],
-        "a full spacing later the look-ahead runs again"
+        last,
+        Some(t0 + second),
+        "a held-back tick does not move the mark"
     );
+    assert_eq!(
+        cycle(t0 + 3 * second - 20_000, &mut last),
+        vec![h(3)],
+        "a tick 20 ms short of 2 s runs the cycle"
+    );
+}
+
+#[test]
+fn a_clock_that_steps_back_does_not_hold_the_next_cycle() {
+    let routing = table_of(&[0x10]);
+    let s = RepublishScheduler::new();
+    let now: u64 = 1_000_000_000;
+    place(&s, h(1), now);
+    // The previous cycle ran before the wall clock stepped back an hour.
+    let mut last = Some(now + 3_600_000_000);
+    assert_eq!(
+        plan_cycle(&s, &routing, &AllParticipating, now, &mut last).0,
+        vec![h(1)]
+    );
+    assert_eq!(last, Some(now), "the spacing counts from the new clock");
 }
 
 #[test]
@@ -129,11 +145,41 @@ fn a_due_set_of_only_tombstones_does_not_unlock_the_lookahead() {
 }
 
 #[test]
-fn the_receiver_cap_fits_the_default_per_peer_burst() {
-    // A full look-ahead batch must fit the burst a receiver on the
-    // ADR 022 defaults grants one publisher.
-    let burst = crate::dht::rate_limit::DhtRateLimitConfig::default().per_peer_burst;
-    assert!(LOOKAHEAD_RECEIVER_CAP < usize::try_from(burst).unwrap());
+fn a_full_cycle_fits_the_default_per_peer_limit() {
+    // On the ADR 022 defaults, a full batch fits the burst a receiver grants
+    // one publisher, and the refill between two cycles covers the next one.
+    let limit = crate::dht::rate_limit::DhtRateLimitConfig::default();
+    assert!(RECEIVER_CYCLE_CAP < usize::try_from(limit.per_peer_burst).unwrap());
+    let gap = CYCLE_MIN_SPACING.saturating_sub(CYCLE_SPACING_TOLERANCE);
+    let cap = f64::from(u32::try_from(RECEIVER_CYCLE_CAP).unwrap());
+    assert!(limit.per_peer_rate_per_sec * gap.as_secs_f64() >= cap);
+}
+
+/// A hash put first drains before every overdue record, whatever its hash
+/// order, and goes back to a normal due time afterwards.
+#[test]
+fn schedule_first_drains_ahead_of_an_overdue_record() {
+    let s = RepublishScheduler::new();
+    let now = now_us();
+    place(&s, h(1), now - 3_600_000_000);
+    s.schedule_steady(h(9));
+    s.schedule_first(h(9));
+    assert_eq!(s.len(), 2, "the first slot supersedes the steady due time");
+    assert_eq!(s.drain_due(now), vec![h(9), h(1)]);
+    assert!(s.is_empty());
+}
+
+/// A ranged fill names its hash once per completed block. The hash holds one
+/// entry until a cycle takes it.
+#[test]
+fn schedule_first_of_a_waiting_hash_adds_no_entry() {
+    let s = RepublishScheduler::new();
+    s.schedule_first(h(1));
+    s.schedule_first(h(1));
+    assert_eq!(s.heap.lock().unwrap().len(), 1);
+    assert_eq!(s.drain_due(now_us()), vec![h(1)]);
+    s.schedule_first(h(1));
+    assert_eq!(s.drain_due(now_us()), vec![h(1)], "a later event counts");
 }
 
 #[test]
@@ -188,7 +234,7 @@ fn place(s: &RepublishScheduler, hash: ContentHash, due_us: u64) {
 /// A budget where every hash has the one receiver `nid(0x99)` — the
 /// N ≤ K+3 shape, where every hash goes to every peer.
 fn one_receiver(budget: &mut ReceiverBudget) -> impl FnMut(&ContentHash, bool) -> bool + '_ {
-    |hash, mandatory| budget.admit(*hash, &[nid(0x99)], mandatory)
+    |hash, due| budget.admit(*hash, &[nid(0x99)], due)
 }
 
 #[test]
@@ -246,20 +292,46 @@ fn lookahead_stops_at_the_receiver_cap_and_leaves_the_rest_scheduled() {
 }
 
 #[test]
-fn due_records_past_the_cap_still_drain_but_take_no_lookahead() {
+fn due_records_past_the_cap_wait_for_the_next_cycle() {
+    let routing = table_of(&[0x10]);
     let s = RepublishScheduler::new();
     let now: u64 = 1_000_000_000;
     for b in 0u8..40 {
-        place(&s, h(b), now.saturating_sub(u64::from(b)));
+        place(&s, h(b), now - 100 + u64::from(b));
     }
-    place(&s, h(200), now + 1);
+    let mut last = None;
+    let (first, budget) = plan_cycle(&s, &routing, &AllParticipating, now, &mut last);
+    assert_eq!(first, (0u8..32).map(h).collect::<Vec<_>>());
+    let groups = budget.into_groups(&first.iter().copied().collect());
+    assert_eq!(groups[&nid(0x10)], first, "the batch is what drained");
+    assert_eq!(s.len(), 8, "the rest stay scheduled");
+
+    let next = now + micros(CYCLE_MIN_SPACING);
+    let (second, _) = plan_cycle(&s, &routing, &AllParticipating, next, &mut last);
+    assert_eq!(second, (32u8..40).map(h).collect::<Vec<_>>());
+}
+
+/// The first refusal ends the cycle, so a later record for a receiver with
+/// room does not overtake the refused one.
+#[test]
+fn a_refused_due_record_ends_the_cycle_and_heads_the_next_one() {
+    let s = RepublishScheduler::new();
+    let now: u64 = 1_000_000_000;
+    for b in 0u8..=40 {
+        place(&s, h(b), now - 100 + u64::from(b));
+    }
+    // Every record goes to one receiver, but the last goes to another.
+    let receiver = |hash: &ContentHash| nid(if *hash == h(40) { 0xB } else { 0xA });
     let mut budget = ReceiverBudget::default();
-    assert_eq!(
-        s.drain_cycle(now, now + 10, one_receiver(&mut budget))
-            .len(),
-        40
-    );
-    assert_eq!(s.len(), 1, "the look-ahead record waits for its due time");
+    let first = s.drain_cycle(now, now, |hash, due| {
+        budget.admit(*hash, &[receiver(hash)], due)
+    });
+    assert_eq!(first, (0u8..32).map(h).collect::<Vec<_>>());
+    let mut budget = ReceiverBudget::default();
+    let second = s.drain_cycle(now, now, |hash, due| {
+        budget.admit(*hash, &[receiver(hash)], due)
+    });
+    assert_eq!(second, (32u8..=40).map(h).collect::<Vec<_>>());
 }
 
 #[test]
@@ -282,7 +354,7 @@ fn a_tombstone_in_the_lookahead_window_is_skipped_and_not_charged() {
 #[test]
 fn receiver_budget_caps_each_receiver_independently() {
     let mut budget = ReceiverBudget::default();
-    for b in 0..LOOKAHEAD_RECEIVER_CAP {
+    for b in 0..RECEIVER_CYCLE_CAP {
         assert!(budget.admit(h(u8::try_from(b).unwrap()), &[nid(0xA)], false));
     }
     assert!(!budget.admit(h(0xE0), &[nid(0xA)], false), "A is full");
@@ -295,11 +367,11 @@ fn receiver_budget_caps_each_receiver_independently() {
         "B still has room"
     );
     assert!(
-        budget.admit(h(0xE3), &[nid(0xA)], true),
-        "a due record ignores the cap"
+        !budget.admit(h(0xE3), &[nid(0xA)], true),
+        "the cap holds for a due record too"
     );
     let groups = budget.into_groups(&(0u8..=0xFF).map(h).collect());
-    assert_eq!(groups[&nid(0xA)].len(), LOOKAHEAD_RECEIVER_CAP + 1);
+    assert_eq!(groups[&nid(0xA)].len(), RECEIVER_CYCLE_CAP);
     assert_eq!(
         groups[&nid(0xB)],
         vec![h(0xE2)],
@@ -308,7 +380,7 @@ fn receiver_budget_caps_each_receiver_independently() {
 }
 
 #[test]
-fn receiver_budget_refuses_lookahead_with_no_receivers() {
+fn receiver_budget_admits_only_a_due_hash_with_no_receivers() {
     let mut budget = ReceiverBudget::default();
     assert!(!budget.admit(h(1), &[], false));
     assert!(budget.admit(h(2), &[], true));
@@ -1037,8 +1109,8 @@ fn schedule_steady_if_absent_schedules_a_hash_once() {
     );
 }
 
-/// A seed schedules without announcing, so the eager publish on the hash's
-/// first completed block still fires. `unschedule` clears the mark, so a
+/// A seed schedules without announcing, so the hash's first completed block
+/// still publishes at once. `unschedule` clears the mark, so a
 /// hash that is dropped and later refilled announces again.
 #[test]
 fn announced_mark_is_independent_of_scheduling() {
@@ -1053,35 +1125,12 @@ fn announced_mark_is_independent_of_scheduling() {
     assert!(!s.is_announced(&h(1)), "unschedule clears the mark");
 }
 
-/// A batch counts a hash as announced only where a peer accepted it and its
-/// entry advertised at least one block. A rejected entry, or an accepted
-/// one with empty coverage, leaves the hash eligible for the eager retry.
+/// A peer accepts a hash only where its ack answers `true`: a refused hash, and
+/// one the ack does not answer, are not accepted.
 #[test]
-fn announced_in_batch_keeps_accepted_entries_with_coverage() {
-    let covered = Coverage::from_block_indices(1, [0u32].into_iter());
-    let att = crate::dht::attestation::test_support::attest([0; 32]);
-    let entries = vec![
-        (h(1), covered.clone(), att.clone()),
-        (h(2), covered, att.clone()),
-        (h(3), Coverage::empty(), att),
-    ];
-
-    let announced = announced_in_batch(&entries, &[true, false, true]);
-
-    assert_eq!(announced.collect::<Vec<_>>(), vec![h(1)]);
-}
-
-/// An ack that answers fewer entries than the batch sent credits none of
-/// the unanswered ones.
-#[test]
-fn announced_in_batch_ignores_entries_the_ack_did_not_answer() {
-    let covered = Coverage::from_block_indices(1, [0u32].into_iter());
-    let att = crate::dht::attestation::test_support::attest([0; 32]);
-    let entries = vec![(h(1), covered.clone(), att.clone()), (h(2), covered, att)];
-
-    let announced = announced_in_batch(&entries, &[true]);
-
-    assert_eq!(announced.collect::<Vec<_>>(), vec![h(1)]);
+fn accepted_in_batch_keeps_only_the_accepted_hashes() {
+    let accepted = accepted_in_batch(vec![h(1), h(2), h(3), h(4)], &[true, false, true]);
+    assert_eq!(accepted, vec![h(1), h(3)]);
 }
 
 #[test]
@@ -1602,6 +1651,10 @@ impl ParticipatingSet for Joinable {
         *node_id != self.own || self.joined.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    fn is_operator_node(&self, _: &alloy::primitives::Address, _: &NodeId) -> bool {
+        false
+    }
+
     // The drain path reads only `is_active`.
     fn active_nodes(&self) -> Vec<NodeId> {
         Vec::new()
@@ -1773,4 +1826,357 @@ fn plan_now_is_empty(s: &RepublishScheduler) -> bool {
         .unwrap()
         .values()
         .all(|&due_us| due_us > now)
+}
+
+/// The `(hash, coverage)` pairs of one `BatchStore`.
+type Batch = Vec<(ContentHash, Coverage)>;
+
+/// A bare `cdn/dht/v1` peer that keeps every record a `BatchStore` carries, in
+/// arrival order, and every batch's size.
+struct RecordingPeer {
+    ep: iroh::Endpoint,
+    addr: std::net::SocketAddr,
+    /// Streams the peer accepted.
+    streams: Arc<std::sync::atomic::AtomicUsize>,
+    batches: Arc<Mutex<Vec<Batch>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RecordingPeer {
+    /// Start a peer. With `answers`, it admits every record; without, it reads
+    /// each request and never replies.
+    async fn start(answers: bool) -> anyhow::Result<Self> {
+        let (ep, addr) = loopback_endpoint(
+            iroh::SecretKey::generate(),
+            vec![decdn_protocol::ALPN_DHT.to_vec()],
+        )
+        .await?;
+        let streams = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let task = {
+            let (ep, streams, batches) = (ep.clone(), Arc::clone(&streams), Arc::clone(&batches));
+            tokio::spawn(async move {
+                while let Some(incoming) = ep.accept().await {
+                    let Ok(conn) = incoming.await else { continue };
+                    let (streams, batches) = (Arc::clone(&streams), Arc::clone(&batches));
+                    tokio::spawn(async move {
+                        while let Ok((send, recv)) = conn.accept_bi().await {
+                            streams.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            tokio::spawn(Self::serve(send, recv, answers, Arc::clone(&batches)));
+                        }
+                    });
+                }
+            })
+        };
+        Ok(Self {
+            ep,
+            addr,
+            streams,
+            batches,
+            task,
+        })
+    }
+
+    async fn serve(
+        mut send: iroh::endpoint::SendStream,
+        mut recv: iroh::endpoint::RecvStream,
+        answers: bool,
+        batches: Arc<Mutex<Vec<Batch>>>,
+    ) {
+        let frame = decdn_protocol::read_frame(&mut recv, decdn_protocol::MAX_DHT_FRAME)
+            .await
+            .unwrap();
+        let (msg, _) =
+            decdn_protocol::decode_message::<decdn_protocol::DhtMessage>(&frame).unwrap();
+        if let decdn_protocol::DhtMessage::BatchStore(req) = msg {
+            let results = vec![true; req.entries.len()];
+            batches
+                .lock()
+                .unwrap()
+                .push(req.entries.into_iter().map(|(h, c, _)| (h, c)).collect());
+            if answers {
+                let ack =
+                    decdn_protocol::DhtMessage::BatchStoreAck(decdn_protocol::BatchStoreAck {
+                        results,
+                    });
+                let payload = decdn_protocol::encode_message(&ack).unwrap();
+                decdn_protocol::write_frame(&mut send, &payload)
+                    .await
+                    .unwrap();
+                send.finish().unwrap();
+                return;
+            }
+        }
+        // Hold the stream open, so the requester waits out its own timeout.
+        std::future::pending::<()>().await;
+    }
+
+    fn id(&self) -> NodeId {
+        NodeId::from_bytes(*self.ep.id().as_bytes())
+    }
+
+    fn batches(&self) -> Vec<Batch> {
+        self.batches.lock().unwrap().clone()
+    }
+
+    /// The coverage this peer holds for `hash`, once a batch carried it.
+    fn coverage_of(&self, hash: &ContentHash) -> Option<Coverage> {
+        self.batches()
+            .into_iter()
+            .flatten()
+            .find(|(h, _)| h == hash)
+            .map(|(_, coverage)| coverage)
+    }
+
+    async fn stop(self) {
+        self.task.abort();
+        self.ep.close().await;
+    }
+}
+
+/// A publisher's endpoint that knows the path of each of `peers`, so a dial by
+/// id alone resolves: loopback has no discovery.
+async fn publisher_endpoint(peers: &[&RecordingPeer]) -> anyhow::Result<iroh::Endpoint> {
+    let (ep, _) = loopback_endpoint(iroh::SecretKey::generate(), vec![]).await?;
+    for peer in peers {
+        let addr = EndpointAddr::new(peer.ep.id()).with_ip_addr(peer.addr);
+        ep.connect(addr, decdn_protocol::ALPN_DHT)
+            .await?
+            .close(0u32.into(), b"path learned");
+    }
+    Ok(ep)
+}
+
+fn dht_conns(ep: &iroh::Endpoint) -> Connections {
+    Connections::with_options(ep.clone(), decdn_protocol::ALPN_DHT, None, None)
+}
+
+/// An attestation store with a live attestation for each of `hashes`.
+fn attesting(hashes: &[ContentHash]) -> Arc<Attestations> {
+    let attestations = crate::dht::attestation::test_support::self_signing();
+    for hash in hashes {
+        let attestation = crate::dht::attestation::test_support::attest(*hash.as_bytes());
+        assert!(attestations.keep(*hash.as_bytes(), attestation));
+    }
+    attestations
+}
+
+/// The real [`run_republish`] loop of a participating node over `cache`, with
+/// `peers` as its whole routing table.
+struct Loop {
+    ep: iroh::Endpoint,
+    /// Kept open: a closed channel ends the loop.
+    _inserts: broadcast::Sender<iroh_blobs::Hash>,
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Loop {
+    /// Start the loop once `seed` has filled the scheduler and queued insert
+    /// events. Every hash of `attested` has a live attestation.
+    async fn start(
+        cache: &decdn_cache::CacheEngine,
+        peers: &[&RecordingPeer],
+        attested: &[ContentHash],
+        seed: impl FnOnce(&RepublishScheduler, &broadcast::Sender<iroh_blobs::Hash>),
+    ) -> anyhow::Result<Self> {
+        let ep = publisher_endpoint(peers).await?;
+        let self_id = ep.id();
+        let mut table = RoutingTable::new(NodeId::from_bytes(*self_id.as_bytes()));
+        for peer in peers {
+            table.insert(peer.id());
+        }
+        let attestations = attesting(attested);
+        let scheduler = Arc::new(RepublishScheduler::new());
+        let (inserts, inserts_rx) = broadcast::channel(1024);
+        seed(&scheduler, &inserts);
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(run_republish(
+            dht_conns(&ep),
+            self_id,
+            Arc::new(Mutex::new(table)),
+            Arc::new(AllParticipating),
+            scheduler,
+            cache.clone(),
+            attestations,
+            true,
+            Arc::new(crate::metrics::Metrics::new()),
+            inserts_rx,
+            stop.clone(),
+        ));
+        Ok(Self {
+            ep,
+            _inserts: inserts,
+            stop,
+            task,
+        })
+    }
+
+    async fn stop(self) {
+        self.stop.cancel();
+        let _ = self.task.await;
+        self.ep.close().await;
+    }
+}
+
+/// Poll `done` for up to 30 s.
+async fn eventually(done: impl Fn() -> bool) -> bool {
+    for _ in 0..600 {
+        if done() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// Insert `n` distinct blobs into `cache`, and return their hashes.
+async fn insert_blobs(
+    cache: &decdn_cache::CacheEngine,
+    n: usize,
+) -> anyhow::Result<Vec<ContentHash>> {
+    let mut hashes = Vec::with_capacity(n);
+    for i in 0..n {
+        let hash = cache.insert_blob(format!("blob-{i}").into_bytes()).await?;
+        hashes.push(ContentHash::from_bytes(*hash.as_bytes()));
+    }
+    Ok(hashes)
+}
+
+/// A receiver that accepts each stream and never answers holds a request for
+/// the whole [`client::DHT_CLIENT_TIMEOUT`]. With such a receiver, and 40 new
+/// hashes to announce, an overdue record still reaches a live receiver within
+/// seconds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_receiver_does_not_delay_an_overdue_record() -> anyhow::Result<()> {
+    let silent = RecordingPeer::start(false).await?;
+    let live = RecordingPeer::start(true).await?;
+    let cache_dir = tempfile::tempdir()?;
+    let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
+    let hashes = insert_blobs(&cache, 41).await?;
+    let (overdue, inserted) = hashes.split_first().unwrap();
+
+    let publisher = Loop::start(&cache, &[&silent, &live], &hashes, |scheduler, inserts| {
+        place(scheduler, *overdue, now_us() - micros(COLD_START_MAX));
+        for hash in inserted {
+            inserts
+                .send(iroh_blobs::Hash::from_bytes(*hash.as_bytes()))
+                .unwrap();
+        }
+    })
+    .await?;
+
+    assert!(
+        eventually(|| live.coverage_of(overdue).is_some()).await,
+        "the overdue record must reach the live receiver"
+    );
+    assert!(
+        silent.streams.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "the silent receiver was asked too"
+    );
+    assert!(
+        live.batches().iter().all(|b| b.len() <= RECEIVER_CYCLE_CAP),
+        "every cycle keeps to the cap"
+    );
+
+    publisher.stop().await;
+    silent.stop().await;
+    live.stop().await;
+    Ok(())
+}
+
+/// A new hash does not wait behind a backlog of overdue records: it is in the
+/// first batch a receiver gets.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inserted_hash_goes_ahead_of_an_overdue_backlog() -> anyhow::Result<()> {
+    let live = RecordingPeer::start(true).await?;
+    let cache_dir = tempfile::tempdir()?;
+    let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
+    let hashes = insert_blobs(&cache, RECEIVER_CYCLE_CAP + 2).await?;
+    let (inserted, overdue) = hashes.split_first().unwrap();
+
+    let publisher = Loop::start(&cache, &[&live], &hashes, |scheduler, inserts| {
+        for hash in overdue {
+            place(scheduler, *hash, now_us() - micros(COLD_START_MAX));
+        }
+        inserts
+            .send(iroh_blobs::Hash::from_bytes(*inserted.as_bytes()))
+            .unwrap();
+    })
+    .await?;
+
+    assert!(eventually(|| !live.batches().is_empty()).await);
+    let first = live.batches().swap_remove(0);
+    assert_eq!(first.len(), RECEIVER_CYCLE_CAP);
+    assert!(
+        first.iter().any(|(hash, _)| hash == inserted),
+        "the new hash is in the first batch"
+    );
+
+    publisher.stop().await;
+    live.stop().await;
+    Ok(())
+}
+
+/// A hash the node serves no block of leaves the batch, and a set of only such
+/// hashes sends nothing: the record would advertise nothing a requester can
+/// fetch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_leaves_out_a_hash_with_empty_coverage() -> anyhow::Result<()> {
+    let live = RecordingPeer::start(true).await?;
+    let ep = publisher_endpoint(&[&live]).await?;
+    let own = NodeId::from_bytes(*ep.id().as_bytes());
+    let cache_dir = tempfile::tempdir()?;
+    let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
+    let held = insert_blobs(&cache, 1).await?[0];
+    let absent = h(0xA5);
+    let attestations = attesting(&[held, absent]);
+    let publish = |hashes: Vec<ContentHash>| {
+        let groups = HashMap::from([(live.id(), hashes)]);
+        let (conns, cache, attestations) = (dht_conns(&ep), &cache, &attestations);
+        async move { publish_batch(&conns, own, cache, attestations, groups).await }
+    };
+
+    let outcome = publish(vec![absent]).await;
+    assert_eq!(outcome.accepted, 0);
+    assert!(live.batches().is_empty(), "no block to advertise, no batch");
+
+    let outcome = publish(vec![absent, held]).await;
+    assert_eq!(outcome.accepted, 1);
+    assert_eq!(outcome.announced, HashSet::from([held]));
+    assert_eq!(live.batches(), vec![vec![(held, Coverage::full(1))]]);
+
+    ep.close().await;
+    live.stop().await;
+    Ok(())
+}
+
+/// Content the node's own origin holds is advertised without a cached copy:
+/// the node serves every block of it, so its record covers every block.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_origin_held_hash_publishes_full_coverage() -> anyhow::Result<()> {
+    let live = RecordingPeer::start(true).await?;
+    let ep = publisher_endpoint(&[&live]).await?;
+    let own = NodeId::from_bytes(*ep.id().as_bytes());
+    let cache_dir = tempfile::tempdir()?;
+    let cache = decdn_cache::CacheEngine::open(
+        cache_dir.path(),
+        vec![stub_origin(b"publish-origin-only", true)],
+        16,
+    )
+    .await?;
+    cache.rescan_origins().await;
+    let origin_only = decdn_cache::Hash::new(b"publish-origin-only");
+    assert!(!cache.has(origin_only).await?, "not in the store");
+    let hash = ContentHash::from_bytes(*origin_only.as_bytes());
+
+    let groups = HashMap::from([(live.id(), vec![hash])]);
+    let outcome = publish_batch(&dht_conns(&ep), own, &cache, &attesting(&[hash]), groups).await;
+
+    assert_eq!(outcome.announced, HashSet::from([hash]));
+    assert_eq!(live.coverage_of(&hash), Some(Coverage::full(1)));
+
+    ep.close().await;
+    live.stop().await;
+    Ok(())
 }

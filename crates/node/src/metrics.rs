@@ -670,19 +670,19 @@ pub struct DecdnMetrics {
     /// failures without scraping debug-level logs. Operator-visible name:
     /// `decdn_dht_requests_failed_total`.
     pub dht_requests_failed: Counter,
-    /// `Store` rejected because `holder != authenticated NodeId` (ADR
+    /// Record rejected because `holder != authenticated NodeId` (ADR
     /// 022 §STORE Flow line 140). This is the lying-`holder` attack
     /// signal — a non-zero value means at least one peer is trying to
     /// publish records on behalf of someone else's `NodeId`. Operator-
     /// visible name: `decdn_dht_store_rejected_holder_mismatch_total`.
     pub dht_store_rejected_holder_mismatch: Counter,
-    /// `Store` rejected because the holder is not in the participating
+    /// Record rejected because the holder is not in the participating
     /// set (ADR 022 §STORE Flow line 140). Sustained growth from many
     /// distinct holders without matching `decdn_dht_store_accepted`
     /// growth is a Sybil-attempt indicator. Operator-visible name:
     /// `decdn_dht_store_rejected_non_participating_total`.
     pub dht_store_rejected_non_participating: Counter,
-    /// `Store` rejected because its origin attestation does not recover to a
+    /// Record rejected because its origin attestation does not recover to a
     /// seated origin (ADR 022 § Origin Attestation): a holder advertising
     /// content no vetted origin served, or a record whose origin lost its
     /// seat. An attestation that is not live or carries a TTL out of bounds
@@ -714,12 +714,12 @@ pub struct DecdnMetrics {
     /// with a stale timestamp means the refresh loop stopped. Operator-visible
     /// name: `decdn_origin_seat_reseed_failures_total`.
     pub origin_seat_reseed_failures: Counter,
-    /// `Store` rejected because the publisher is at the per-publisher
+    /// Record rejected because the publisher is at the per-publisher
     /// quota (ADR 022 §Content Records and TTL — 200-record hard cap).
     /// Normal load shouldn't trip this. Operator-visible name:
     /// `decdn_dht_store_rejected_quota_total`.
     pub dht_store_rejected_quota: Counter,
-    /// `Store` admitted to the record store (newly inserted OR
+    /// Record admitted to the record store (newly inserted OR
     /// refreshed). Pair with the three `dht_store_rejected_*` counters
     /// to compute admission rate. Operator-visible name:
     /// `decdn_dht_store_accepted_total`.
@@ -735,7 +735,7 @@ pub struct DecdnMetrics {
     /// Hashes in a `BatchStore` acked `false` purely because the
     /// two-stage rate-limit budget was exhausted before reaching them
     /// (the `n - k` tail, ADR 022 § DHT Rate Limiting) — NOT
-    /// counted as a per-hash `Store` rejection because they were never
+    /// counted as a per-hash rejection because they were never
     /// processed. Sustained growth means publishers are sending batches
     /// larger than the per-peer burst allows in one window; the publisher
     /// retries the tail. Operator-visible name:
@@ -1046,7 +1046,7 @@ pub struct DecdnMetrics {
     pub settlement_ledger_skipped_rows: Counter,
     /// `decdn_operator_registry_resync_failures_total`: registry re-reads
     /// (`getParticipatingNodes` and the by-address rows) that could not read chain state and kept the
-    /// projections they already had. The participating set gates DHT `Store`
+    /// projections they already had. The participating set gates DHT `BatchStore`
     /// admission, so a persistently failing re-read leaves it stale. Pairs
     /// with the liveness gauge below. Field has no `_total` suffix because the
     /// `OpenMetrics` encoder appends it.
@@ -3612,15 +3612,15 @@ recorders! {
     /// timeout, etc).
     dht_request_failed => dht_requests_failed.inc();
 
-    /// Record a `Store` rejected by the `holder != authenticated NodeId`
+    /// Count a record rejected by the `holder != authenticated NodeId`
     /// check (ADR 022 §STORE Flow line 140 — lying-holder attack).
     dht_store_rejected_holder_mismatch => dht_store_rejected_holder_mismatch.inc();
 
-    /// Record a `Store` rejected by the participating-set filter (ADR 022
+    /// Count a record rejected by the participating-set filter (ADR 022
     /// §STORE Flow line 140 — non-participating publisher).
     dht_store_rejected_non_participating => dht_store_rejected_non_participating.inc();
 
-    /// Record a `Store` whose origin attestation is not valid (ADR 022
+    /// Count a record whose origin attestation is not valid (ADR 022
     /// § Origin Attestation).
     dht_store_rejected_unattested => dht_store_rejected_unattested.inc();
 
@@ -3634,11 +3634,11 @@ recorders! {
     /// the `warn!` in [`crate::origin_seat_watcher`].
     origin_seat_reseed_failure => origin_seat_reseed_failures.inc();
 
-    /// Record a `Store` rejected by the per-publisher quota (ADR 022
+    /// Count a record rejected by the per-publisher quota (ADR 022
     /// §Content Records and TTL — 200-record hard cap).
     dht_store_rejected_quota => dht_store_rejected_quota.inc();
 
-    /// Record a `Store` admitted to the record store (newly inserted or
+    /// Count a record admitted to the record store (newly inserted or
     /// refreshed).
     dht_store_accepted => dht_store_accepted.inc();
 

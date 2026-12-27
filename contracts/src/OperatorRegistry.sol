@@ -814,6 +814,23 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         return _nodes[ethAddress];
     }
 
+    /// @notice The rows of `operators`, in input order: `nodes[i]` equals
+    ///         `getNodeByAddress(operators[i])` and `boundEpoch[i]` equals
+    ///         `nodeIdBoundEpoch(operators[i])`. An address that never
+    ///         registered reads as the zero record.
+    function getNodesByAddress(address[] memory operators)
+        public
+        view
+        returns (NodeInfo[] memory nodes, uint64[] memory boundEpoch)
+    {
+        nodes = new NodeInfo[](operators.length);
+        boundEpoch = new uint64[](operators.length);
+        for (uint256 i = 0; i < operators.length; i++) {
+            nodes[i] = _nodes[operators[i]];
+            boundEpoch[i] = nodeIdBoundEpoch[operators[i]];
+        }
+    }
+
     /// @notice How many operators `getParticipatingNodes` pages.
     function getParticipatingNodeCount() external view returns (uint256) {
         return _running.length();
@@ -826,7 +843,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     ///         holds every participating operator, plus runs that start next
     ///         epoch and lapsed runs that nobody has settled; `active` tells
     ///         them apart. A registration with no run, such as an origin's, is
-    ///         not listed: read it with `getNodeByAddress`.
+    ///         not listed: read it with `getNodesByAddress`.
     /// @dev    Order is NOT stable across mutations (swap-and-pop on removal),
     ///         so page every offset at one pinned block.
     function getParticipatingNodes(uint256 offset, uint256 limit)
@@ -836,17 +853,16 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     {
         uint256 len = _running.length();
         uint256 size = offset >= len ? 0 : Math.min(limit, len - offset);
-        page = new NodeInfo[](size);
+        address[] memory operators = new address[](size);
         active = new bool[](size);
         since = new uint64[](size);
-        boundEpoch = new uint64[](size);
         for (uint256 i = 0; i < size; i++) {
             address operator = _running.at(offset + i);
-            page[i] = _nodes[operator];
+            operators[i] = operator;
             active[i] = isActive(operator);
             since[i] = _participatingSince(operator);
-            boundEpoch[i] = nodeIdBoundEpoch[operator];
         }
+        (page, boundEpoch) = getNodesByAddress(operators);
     }
 
     // -----------------------------------------------------------------

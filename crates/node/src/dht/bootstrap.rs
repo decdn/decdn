@@ -272,7 +272,7 @@ pub async fn self_lookup(
 /// such failure is a warning and later ones are debug lines, so an
 /// unreachable seed set does not flood the log. A node that leaves the set
 /// and joins again runs the self-lookup again. Each change of participation
-/// is logged, because it starts or stops the node's `Store` and
+/// is logged, because it starts or stops the node's `BatchStore` and
 /// bucket-refresh traffic.
 //
 // Flat per-tick state machine: leave, join, then lookup.

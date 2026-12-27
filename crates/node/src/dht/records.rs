@@ -1,6 +1,6 @@
 //! Receiver-side DHT record store (ADR 022 §Content Records and TTL).
 //!
-//! When a publisher P sends `StoreRequest { hash: H, holder: P }` and the
+//! When a publisher P sends a `BatchStore` entry for hash H and the
 //! handler admits it (rate limit + `holder == authenticated NodeId` +
 //! `ParticipatingSet::is_active(holder)` all pass), the record `(H, P)` is
 //! inserted here with `expiry_us = receive_us + ttl_us` and counted
@@ -10,7 +10,7 @@
 //!
 //! | Limit | Default | Behaviour at cap |
 //! |-------|---------|-------------------|
-//! | Per-publisher records | 100,000 | Hard reject — `StoreAck { accepted: false }` |
+//! | Per-publisher records | 100,000 | Hard reject — `false` in the `BatchStoreAck` |
 //! | Per-hash providers | 50 | Evict oldest holder for that hash |
 //! | Per-node global records | 1,000,000 | Evict globally-oldest record (only when inserting publisher is below per-publisher cap) |
 //! | Record TTL | 1 hour | Receiver-anchored; refreshed on re-publish |
@@ -74,7 +74,7 @@ pub enum InsertOutcome {
 }
 
 impl InsertOutcome {
-    /// Whether this outcome should map to `StoreAck { accepted: true }`.
+    /// Whether this outcome maps to `true` in the `BatchStoreAck`.
     #[must_use]
     pub const fn accepted(self) -> bool {
         matches!(self, Self::Inserted | Self::Refreshed)

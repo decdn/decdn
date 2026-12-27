@@ -3,10 +3,6 @@
 //! Request handling:
 //!
 //! - `FindNode` honored against the in-memory routing table.
-//! - `Store` admission runs the full ADR 022 pipeline: holder ==
-//!   authenticated `NodeId`, participating-set filter, origin attestation
-//!   (ADR 022 § Origin Attestation), per-publisher quota (200), global LRU
-//!   (100k), per-hash provider cap (50), receiver-anchored TTL (1 h).
 //! - `FindValue` consults the record store + the routing table. Its
 //!   `providers` leave out a record whose attestation expired or whose
 //!   attesting origin lost its seat in the attested namespace;
@@ -22,8 +18,10 @@
 //!   closes the stream with `MALFORMED_MESSAGE`), two-stage rate-limit
 //!   accounting (stage 1 charged the inbound frame in `serve`; stage 2
 //!   charges up to `n-1` more, partially admitting the batch under
-//!   budget), then per-hash insert sharing one receiver-anchored
-//!   `receive_us`. The reply is a `BatchStoreAck` with one bool per
+//!   budget), then the participating-set filter, and per hash the origin
+//!   attestation (ADR 022 § Origin Attestation) and an insert under the
+//!   record store's caps, sharing one receiver-anchored `receive_us`
+//!   (1 h TTL). The reply is a `BatchStoreAck` with one bool per
 //!   request hash, in request order. An oversize batch
 //!   (> `MAX_BATCH_STORE_HASHES`) is rejected at wire decode with
 //!   `MALFORMED_MESSAGE`.
@@ -137,13 +135,13 @@ pub struct DhtHandler {
     /// critical section is microseconds long (one `HashMap` mutation +
     /// two index updates) with no awaits.
     records: Arc<Mutex<RecordStore>>,
-    /// Cached participating set consulted on every `Store` admission
+    /// Cached participating set consulted on every `BatchStore` admission
     /// (ADR 022 §STORE Flow line 140). `Arc<dyn ParticipatingSet>` so the
     /// handler is indifferent to the source: the daemon injects the
     /// chain-backed projection of `OperatorRegistry`, tests inject an
     /// in-memory set.
     participating_set: Arc<dyn ParticipatingSet>,
-    /// Checks each record's origin attestation on `Store` admission and
+    /// Checks each record's origin attestation on `BatchStore` admission and
     /// re-checks its liveness and the signer's seat on every `FindValue`
     /// answer (ADR 022
     /// § Origin Attestation).
@@ -452,7 +450,7 @@ impl DhtHandler {
     /// Read one framed `DhtMessage`, dispatch on variant, write the
     /// response frame back. Each stream carries exactly one
     /// request/response pair. The authenticated `peer_node_id` is
-    /// threaded in so `Store` / `BatchStore` admission can compare the
+    /// threaded in so `BatchStore` admission can compare the
     /// wire-level `holder` against the QUIC-bound identity, and the
     /// `BatchStore` stage-2 rate-limit accounting keys on it. Returns whether
     /// a response frame went out.
@@ -538,9 +536,6 @@ impl DhtHandler {
             DhtServerRequest::FindValue(req) => {
                 wire::DhtMessage::FindValueResponse(self.handle_find_value(req))
             }
-            DhtServerRequest::Store(req) => {
-                wire::DhtMessage::StoreAck(self.handle_store(peer, req))
-            }
             DhtServerRequest::BatchStore(req) => {
                 wire::DhtMessage::BatchStoreAck(self.handle_batch_store(peer, req)?)
             }
@@ -549,15 +544,13 @@ impl DhtHandler {
 
     /// `BatchStore` admission (ADR 022 § STORE Flow (Cache Event → DHT Publish)
     /// and § DHT Rate Limiting, #648). A single batch-level decision followed by
-    /// per-hash admission identical to `n` separate `Store`s:
+    /// per-hash admission:
     ///
     /// 1. **Holder check (once).** `holder == authenticated NodeId`. On
     ///    mismatch the whole batch is rejected with `MALFORMED_MESSAGE`
     ///    (`Err(0x03)`) — a stream-close-without-ack — because a batch
     ///    claiming an identity the connection can't prove is malformed
-    ///    (this is stricter than the per-hash `Store` path, which acks
-    ///    `accepted: false`; see ADR 022 § STORE Flow (Cache Event → DHT
-    ///    Publish)).
+    ///    (ADR 022 § STORE Flow (Cache Event → DHT Publish)).
     /// 2. **Stage-2 rate limit.** Stage 1 already charged the inbound
     ///    frame in [`Self::serve`]; here we charge up to `n - 1` more
     ///    tokens via [`DhtRateLimiter::admit_batch_extra`]. The first
@@ -570,8 +563,9 @@ impl DhtHandler {
     ///    whole batch (ADR 022 §Content Records and TTL — a batch must
     ///    not have internally inconsistent TTLs).
     //
-    // Linear admission sequence; same cognitive-complexity rationale as
-    // `handle_store`.
+    // Linear admission sequence (holder check → rate limit → participation
+    // filter → attestation → insert). Splitting would scatter the ADR 022
+    // §STORE Flow rule order across helpers.
     #[allow(clippy::cognitive_complexity)]
     fn handle_batch_store(
         &self,
@@ -614,9 +608,10 @@ impl DhtHandler {
         // arrival timestamp for the whole batch.
         let active = self.participating_set.is_active(&req.holder);
         if !active {
-            // Mirrors `handle_store` step 2's counter, once per rejected
-            // hash so the per-hash dashboards see the same volume a
-            // non-participating publisher's `n` separate `Store`s would produce.
+            // Once per rejected hash, so the counter reads in records like
+            // the other per-hash outcomes. A sustained rate without matching
+            // `dht_store_accepted` growth signals a publisher rotating fresh
+            // NodeIds to spam records.
             for _ in 0..k {
                 self.metrics.dht_store_rejected_non_participating();
             }
@@ -738,120 +733,6 @@ impl DhtHandler {
             })
     }
 
-    /// `Store` admission (ADR 022 §STORE Flow):
-    /// 1. `holder == authenticated NodeId` (caller invariant; rejects with
-    ///    `accepted: false` on mismatch, never inserts).
-    /// 2. `ParticipatingSet::is_active(holder)` (caller's cached set).
-    /// 3. The origin attestation is live and recovers to an origin seated in
-    ///    its namespace (ADR 022 § Origin Attestation); a re-publish of the
-    ///    same attestation reuses the stored signer.
-    /// 4. Record-store insert under per-publisher quota + global LRU +
-    ///    per-hash provider cap. The store returns whether the record
-    ///    was newly inserted, refreshed, or hard-rejected at the
-    ///    publisher cap — all of which map to `accepted` (refresh +
-    ///    new) or `not accepted` (cap) on the wire.
-    // Linear admission sequence (auth check → participation filter → insert →
-    // counter bump per outcome). Splitting would scatter the ADR 022
-    // §STORE Flow rule order across helpers.
-    #[allow(clippy::cognitive_complexity)]
-    fn handle_store(&self, peer: AuthenticatedNodeId, req: wire::StoreRequest) -> wire::StoreAck {
-        // Step 1: holder must equal the QUIC-bound peer NodeId.
-        // ADR 022 §STORE Flow line 140: "The receiving node MUST reject
-        // any record whose `holder` does not equal the authenticated
-        // NodeId of the inbound QUIC connection." Bump a dedicated
-        // counter so the lying-`holder` attack rate is visible on the
-        // scrape without `RUST_LOG=debug`. `peer.node_id()` is the explicit
-        // assertion that the comparison is against the authenticated identity.
-        if req.holder != peer.node_id() {
-            self.metrics.dht_store_rejected_holder_mismatch();
-            tracing::debug!(
-                holder = ?req.holder,
-                peer = %peer.node_id(),
-                "dht Store rejected: holder != authenticated NodeId"
-            );
-            return wire::StoreAck {
-                hash: req.hash,
-                accepted: false,
-            };
-        }
-
-        // Step 2: participating-set filter. A sustained non-zero rate on
-        // this counter without matching `dht_store_accepted` growth
-        // signals a Sybil-attempt — an attacker rotating fresh NodeIds
-        // to spam records.
-        if !self.participating_set.is_active(&req.holder) {
-            self.metrics.dht_store_rejected_non_participating();
-            tracing::debug!(
-                holder = ?req.holder,
-                "dht Store rejected: holder not in participating set"
-            );
-            return wire::StoreAck {
-                hash: req.hash,
-                accepted: false,
-            };
-        }
-
-        // Step 3: origin attestation (ADR 022 § Origin Attestation). The
-        // record must carry a live attestation from an origin that holds a
-        // seat in the attested namespace now.
-        let known = self
-            .known_signers(
-                req.holder,
-                &[(req.hash, req.coverage.clone(), req.attestation.clone())],
-            )
-            .pop()
-            .flatten();
-        let Some(attested) = self.attested_by(req.hash, &req.attestation, known) else {
-            self.metrics.dht_store_rejected_unattested();
-            tracing::debug!(
-                holder = ?req.holder,
-                hash = %req.hash,
-                "dht Store rejected: origin attestation is not valid"
-            );
-            return wire::StoreAck {
-                hash: req.hash,
-                accepted: false,
-            };
-        };
-
-        // Step 4: receiver-anchored insert with all the cap rules.
-        let now_us = now_us();
-        let outcome = if let Ok(mut store) = self.records.lock() {
-            Some(store.insert_at(
-                req.holder,
-                req.hash,
-                req.coverage,
-                attested,
-                now_us,
-                |a, s| self.verifier.still_valid(a, s, now_us),
-            ))
-        } else {
-            // Poisoned record-store mutex: respond `accepted: false`
-            // so the publisher backs off rather than retrying into a
-            // node whose admission path is broken.
-            tracing::error!("dht Store: record-store mutex poisoned; rejecting publish");
-            None
-        };
-        let accepted = match outcome {
-            Some(o) if o.accepted() => {
-                self.metrics.dht_store_accepted();
-                true
-            }
-            Some(crate::dht::InsertOutcome::RejectedQuotaExceeded) => {
-                self.metrics.dht_store_rejected_quota();
-                false
-            }
-            // None = poisoned mutex; already logged above. No counter
-            // for this path — it should fire 0 times in a healthy node
-            // and the error log is the operator-actionable signal.
-            _ => false,
-        };
-        wire::StoreAck {
-            hash: req.hash,
-            accepted,
-        }
-    }
-
     /// `FindValue` flow (ADR 022 §FIND\_VALUE Flow, responder side):
     /// the responder returns its known holders for `hash` plus the
     /// K-closest participating peers from the routing table. Per the
@@ -952,7 +833,6 @@ struct DhtReadError {
 enum DhtServerRequest {
     FindNode(wire::FindNodeRequest),
     FindValue(wire::FindValueRequest),
-    Store(wire::StoreRequest),
     BatchStore(wire::BatchStoreRequest),
 }
 
@@ -1010,19 +890,7 @@ async fn read_dht_request(
                 app_code,
             })
         }
-        Ok((msg, tail)) => {
-            // A `Store` carries an extension; parsing it here is what makes the
-            // seam real rather than a reserved name. Every other request leaves an
-            // empty remainder, which reads back as the default.
-            if matches!(msg, wire::DhtMessage::Store(_))
-                && let Err(e) = wire::parse_store_request_ext(tail)
-            {
-                reset(send, recv, APP_ERR_MALFORMED_MESSAGE);
-                return Err(DhtReadError {
-                    err: anyhow::anyhow!("dht store extension decode failed: {e}"),
-                    app_code: APP_ERR_MALFORMED_MESSAGE,
-                });
-            }
+        Ok((msg, _tail)) => {
             // Narrow the full wire enum down to the handler-supported
             // request set. Response variants on a server-accepted stream
             // close with `APP_ERR_UNSUPPORTED_MESSAGE`: the handler is a
@@ -1035,11 +903,9 @@ async fn read_dht_request(
             match msg {
                 wire::DhtMessage::FindNode(req) => Ok(DhtServerRequest::FindNode(req)),
                 wire::DhtMessage::FindValue(req) => Ok(DhtServerRequest::FindValue(req)),
-                wire::DhtMessage::Store(req) => Ok(DhtServerRequest::Store(req)),
                 wire::DhtMessage::BatchStore(req) => Ok(DhtServerRequest::BatchStore(req)),
                 wire::DhtMessage::FindNodeResponse(_)
                 | wire::DhtMessage::FindValueResponse(_)
-                | wire::DhtMessage::StoreAck(_)
                 | wire::DhtMessage::BatchStoreAck(_) => {
                     reset(send, recv, APP_ERR_UNSUPPORTED_MESSAGE);
                     Err(DhtReadError {

@@ -137,7 +137,7 @@ The foundation installs one policy at genesis and swaps it at any time with `set
 | `suspendNamespace(namespaceId, noticeDigest)` | `EMERGENCY_ROLE` | Suspends the namespace for one term, once per namespace ([§ Namespace suspension](#namespace-suspension)). |
 | `liftSuspension(namespaceId)` | `FOUNDATION_ROLE` or `EMERGENCY_ROLE` | Ends a live suspension. The one use stays spent. |
 | `getOrigins`, `isAuthorizedOrigin` | Anyone | The seated set. Empty or false for namespace 0 and while the namespace is suspended. |
-| `assignedNamespaceCount`, `assignedNamespaces(offset, limit)` | Anyone | Enumerates the namespaces with origins, so a directory needs no event replay. A reader pages at one pinned block. |
+| `assignedNamespaceCount`, `assignedOrigins(offset, limit)` | Anyone | Enumerates the namespaces with seats, each with its `getOrigins` answer, so a directory needs no event replay and no call for each namespace. A reader pages at one pinned block. |
 | `isVettedPublisher(publisher)` | Anyone | Passthrough to the installed policy. |
 
 An off-chain consumer treats each seat event as a signal to re-read `getOrigins(namespaceId)`, not as a delta to apply ([ADR 022 § FIND_VALUE Flow](022-content-discovery.md#find_value-flow-cache-miss--dht-lookup)). The vetting lifecycle emits from the installed policy.
