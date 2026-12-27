@@ -99,6 +99,138 @@ impl crate::SourceProvider for ScriptedDiscovery {
     }
 }
 
+/// Static lanes whose holders answer late: each of `late` joins after its own
+/// delay. Discovery finds nothing.
+struct LateAnswers {
+    lanes: StaticSources<ScriptedSource>,
+    late: Mutex<Option<Vec<(Duration, crate::Holder)>>>,
+    discoveries: AtomicU32,
+}
+
+impl LateAnswers {
+    fn new(lanes: StaticSources<ScriptedSource>, late: Vec<(Duration, crate::Holder)>) -> Self {
+        Self {
+            lanes,
+            late: Mutex::new(Some(late)),
+            discoveries: AtomicU32::new(0),
+        }
+    }
+}
+
+impl crate::SourceProvider for LateAnswers {
+    type Source = ScriptedSource;
+
+    fn discover(&self, _hash: [u8; 32]) -> crate::SourceFuture<'_, Vec<crate::Holder>> {
+        self.discoveries.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn arrivals(&self) -> Option<crate::SourceStream<'_, crate::Holder>> {
+        use futures_util::StreamExt as _;
+        let late = self.late.lock().unwrap().take()?;
+        Some(Box::pin(futures_util::stream::iter(late).then(
+            |(after, holder)| async move {
+                tokio::time::sleep(after).await;
+                holder
+            },
+        )))
+    }
+
+    fn connect<'a>(
+        &'a self,
+        holder: &'a crate::Holder,
+        ended: &'a tokio_util::sync::CancellationToken,
+    ) -> crate::SourceFuture<'a, StreamCandidate<ScriptedSource>> {
+        self.lanes.connect(holder, ended)
+    }
+}
+
+/// The first holder of `holders`, and the rest.
+fn first_and_rest(holders: Vec<crate::Holder>) -> (crate::Holder, Vec<crate::Holder>) {
+    let mut holders = holders.into_iter();
+    (holders.next().unwrap(), holders.collect())
+}
+
+/// The only known holder declines the open while another node's answer is
+/// still on its way: the open waits for it, asks for no discovery meanwhile,
+/// and the late holder answers.
+#[tokio::test(start_paused = true)]
+async fn a_late_holder_answers_after_the_only_holder_declines() -> anyhow::Result<()> {
+    let lanes = StaticSources::new(vec![lane(0xA1), lane(0xB2)])?;
+    let (sole, late) = first_and_rest(lanes.holders());
+    let late = late
+        .into_iter()
+        .map(|holder| (Duration::from_secs(2), holder))
+        .collect();
+    let provider = LateAnswers::new(lanes, late);
+    let mut set = SourceSet::new(&provider, [0; 32], Arc::default(), vec![sole]);
+    let (answered, ()) = open_first(&mut set, &policy(None), |lane| async move {
+        if provider_of(&lane) == A {
+            return Err(rejected(VoucherRejectReason::BadSignature));
+        }
+        Ok(())
+    })
+    .await?;
+    assert_eq!(answered, B);
+    assert_eq!(provider.discoveries.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+/// Every known holder declined the open and the pending answers bring no
+/// other: the open ends once they have all come in, and not before.
+#[tokio::test(start_paused = true)]
+async fn a_declined_open_ends_once_the_answers_are_in() -> anyhow::Result<()> {
+    let lanes = StaticSources::new(vec![lane(0xA1)])?;
+    let (sole, _) = first_and_rest(lanes.holders());
+    let provider = LateAnswers::new(lanes, vec![(Duration::from_secs(3), sole.clone())]);
+    let mut set = SourceSet::new(&provider, [0; 32], Arc::default(), vec![sole]);
+    let started = tokio::time::Instant::now();
+    let err = open_first(&mut set, &policy(None), |_lane| async {
+        Err::<(), _>(rejected(VoucherRejectReason::BadSignature))
+    })
+    .await
+    .err()
+    .ok_or_else(|| anyhow::anyhow!("no node serves"))?;
+    assert!(
+        err.downcast_ref::<crate::NoNodeWillServe>().is_some(),
+        "{err:#}"
+    );
+    assert_eq!(started.elapsed(), Duration::from_secs(3));
+    Ok(())
+}
+
+/// The nearer of two sources is a standby: the holder is asked first, and the
+/// standby answers once the holder declines.
+#[tokio::test(start_paused = true)]
+async fn a_standby_answers_after_the_only_holder_declines() -> anyhow::Result<()> {
+    let sources = StaticSources::new(vec![lane(0xA1), lane(0xB2)])?;
+    let holders = sources
+        .holders()
+        .into_iter()
+        .map(|holder| crate::Holder {
+            rank: if holder.provider == A { 9.0 } else { 1.0 },
+            standby: holder.provider == B,
+            ..holder
+        })
+        .collect();
+    let mut set = SourceSet::new(&sources, [0; 32], Arc::default(), holders);
+    let asked = Mutex::new(Vec::new());
+    let (answered, ()) = open_first(&mut set, &policy(None), |lane| {
+        let provider = provider_of(&lane);
+        asked.lock().unwrap().push(provider);
+        async move {
+            if provider == A {
+                return Err(rejected(VoucherRejectReason::BadSignature));
+            }
+            Ok(())
+        }
+    })
+    .await?;
+    assert_eq!(answered, B);
+    assert_eq!(*asked.lock().unwrap(), vec![A, B]);
+    Ok(())
+}
+
 /// A fetch that starts with no holder at all discovers until one appears.
 #[tokio::test(start_paused = true)]
 async fn an_empty_set_discovers_until_a_holder_appears() -> anyhow::Result<()> {
@@ -756,6 +888,7 @@ async fn a_swap_inside_the_wait_resumes_the_first_open() -> anyhow::Result<()> {
             coverage: None,
             rank: 0.0,
             discovered_holder: true,
+            standby: false,
         };
         let mut set = SourceSet::new(&sources, [0; 32], Arc::default(), vec![holder]);
         let (funder, gate) = (FakeFunder::new(Recovery::Unavailable), RecoveryGate::new());
@@ -869,6 +1002,7 @@ async fn a_refusal_of_the_old_credential_after_a_swap_is_not_charged() -> anyhow
             coverage: None,
             rank,
             discovered_holder: true,
+            standby: false,
         });
         let mut set = SourceSet::new(&sources, [0; 32], Arc::default(), holders.to_vec());
         let (funder, gate) = (FakeFunder::new(Recovery::Unavailable), RecoveryGate::new());

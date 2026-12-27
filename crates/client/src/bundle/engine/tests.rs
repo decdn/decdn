@@ -3541,3 +3541,19 @@ fn a_manifest_fetch_runs_under_the_manifest_cap() {
     assert_eq!(manifest_cap_bytes(0), manifest_cap);
     assert_eq!(manifest_cap_bytes(1 << 20), 1 << 20);
 }
+
+/// An entry whose every holder is paid through another pool waits for that
+/// pool's pass: a standby on this pass's pool does not count as a holder.
+#[test]
+fn a_standby_is_no_payable_holder() {
+    let holder = |standby: bool| crate::Holder {
+        provider: Address::repeat_byte(1),
+        coverage: None,
+        rank: 1.0,
+        discovered_holder: !standby,
+        standby,
+    };
+    assert!(super::lacks_a_holder(&[]));
+    assert!(super::lacks_a_holder(&[holder(true), holder(true)]));
+    assert!(!super::lacks_a_holder(&[holder(true), holder(false)]));
+}

@@ -663,6 +663,7 @@ pub decdn_client::source_set::Holder::coverage: core::option::Option<decdn_proto
 pub decdn_client::source_set::Holder::discovered_holder: bool
 pub decdn_client::source_set::Holder::provider: alloy_primitives::bits::address::Address
 pub decdn_client::source_set::Holder::rank: f64
+pub decdn_client::source_set::Holder::standby: bool
 pub struct decdn_client::source_set::NoAffordableSource
 pub decdn_client::source_set::NoAffordableSource::deposit: alloy_primitives::aliases::U256
 #[non_exhaustive] pub struct decdn_client::source_set::NoNodeWillServe
@@ -894,6 +895,7 @@ pub decdn_client::Holder::coverage: core::option::Option<decdn_protocol::coverag
 pub decdn_client::Holder::discovered_holder: bool
 pub decdn_client::Holder::provider: alloy_primitives::bits::address::Address
 pub decdn_client::Holder::rank: f64
+pub decdn_client::Holder::standby: bool
 pub struct decdn_client::LiveReader<S>
 impl<S: decdn_bao_range::ingest::StreamStore> core::fmt::Debug for decdn_client::streamer::LiveReader<S>
 pub fn decdn_client::streamer::LiveReader<S>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result

@@ -419,10 +419,14 @@ pub const DEFAULT_NODE_PULL_TIMEOUT_SEC: u64 = 20;
 /// a total miss: 169 s at defaults.
 pub const DEFAULT_NODE_PULL_STALL_WINDOW_SEC: u64 = 20;
 /// Default minimum sustained upstream throughput (bytes/sec) over
-/// [`DEFAULT_NODE_PULL_STALL_WINDOW_SEC`] (#1797). At ~40× a 100 B/s drip and far below any
-/// honest link, it catches a slow-drip wedge without tripping on a genuinely slow client.
+/// [`DEFAULT_NODE_PULL_STALL_WINDOW_SEC`] (#1797): 64 KiB/s. An upstream must deliver
+/// 1.25 MiB in each window, or end its request, so a source that trickles bytes is dropped
+/// and the pull resumes from another source at the last verified byte. A slow downstream
+/// client does not trip it: the pull waits for that client between upstream requests, and
+/// each request starts a new window. For a read from the node's own origin, it bounds a
+/// 4 MiB data window at 84 s.
 /// `0` disables the throughput test and leaves pure idle detection (one byte per window).
-pub const DEFAULT_NODE_PULL_MIN_THROUGHPUT_BPS: u64 = 4096;
+pub const DEFAULT_NODE_PULL_MIN_THROUGHPUT_BPS: u64 = 64 * 1024;
 
 /// Default serve-path wire-frame target (ADR 005 §`cdn/client/v1`): 1 MiB, matching
 /// the payment quantum so a well-funded stream sends about one frame per priced

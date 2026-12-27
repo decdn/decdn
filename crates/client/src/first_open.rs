@@ -28,15 +28,17 @@ use crate::fault::{Fault, classify};
 use crate::ledgers::LaneLedgers;
 use crate::recovery::{RecoveryGate, SwapStep, after_step};
 use crate::scheduler::{
-    Connecting, connect_future, drain_builds, fold_late_escrow, key_spend, sleep_until_opt,
+    Connecting, connect_future, drain_builds, fold_late_escrow, key_spend, next_opt,
+    sleep_until_opt,
 };
-use crate::source::{Funder, SourceFuture};
+use crate::source::{Funder, SourceFuture, SourceStream};
 use crate::source_set::{BUILD_RETRY_BASE, Holder, NoAffordableSource, SourceProvider, SourceSet};
 use crate::stop::StopPolicy;
 use crate::streamer::StreamCandidate;
 
 /// Run `open` on one source of `sources` at a time, nearest first, until one
-/// answers, and return that source's provider and answer.
+/// answers, and return that source's provider and answer. A standby
+/// ([`Holder::standby`]) is tried only when no other source can be.
 ///
 /// Each source's lane is built through [`SourceProvider::connect`] on first
 /// use and stays cached in `sources`. A build error is chain-side: it backs
@@ -47,8 +49,10 @@ use crate::streamer::StreamCandidate;
 /// retry wait (`BUILD_RETRY_BASE`).
 /// When no source can start, discovery runs, with backoff, beside the open: a
 /// source whose cooldown ends while a discovery is in flight is tried at once.
-/// A set that starts with no holder at all discovers until one appears. An
-/// answer counts as progress: it clears the source's absent mark and ticks
+/// A set that starts with no holder at all discovers until one appears. A
+/// holder the provider pushes ([`SourceProvider::arrivals`]) joins the set as
+/// it comes. While more can come, no discovery runs and the set is not
+/// exhausted. An answer counts as progress: it clears the source's absent mark and ticks
 /// the stop policy's clock.
 ///
 /// A source refusing the open for the deposit (`Unfunded`) is parked until
@@ -174,6 +178,7 @@ where
     let mut opening: Option<(Address, u64, Pin<Box<Fut>>)> = None;
     let attempt = |provider, generation, lane| Some((provider, generation, Box::pin(open(lane))));
     let mut discovering: Option<SourceFuture<'p, Vec<Holder>>> = None;
+    let mut arrivals: Option<SourceStream<'p, Holder>> = sources.provider().arrivals();
     loop {
         // A halt starts nothing more, so no lane build starts after it.
         stop.ensure_running()?;
@@ -182,21 +187,24 @@ where
         // Before the pick: a swap clears what the sources refused, and nothing
         // else wakes the loop to pick them again.
         delegate.follow_swap(sources);
-        if connecting.is_none() && opening.is_none() {
-            let busy: HashSet<Address> = held_off.keys().copied().collect();
-            if let Some(holder) = sources.next_to_start(now, deposit, &busy) {
-                match sources.cached_lane(holder.provider) {
-                    Some(lane) => {
-                        deposit = deposit.max(lane_deposit(&lane));
-                        opening = attempt(holder.provider, delegate.generation_seen, lane);
-                    }
-                    None => *connecting = Some(connect_future(sources.provider(), holder, ended)),
+        if connecting.is_none()
+            && opening.is_none()
+            && let Some(holder) = next_source(sources, now, deposit, &held_off)
+        {
+            match sources.cached_lane(holder.provider) {
+                Some(lane) => {
+                    deposit = deposit.max(lane_deposit(&lane));
+                    opening = attempt(holder.provider, delegate.generation_seen, lane);
                 }
+                None => *connecting = Some(connect_future(sources.provider(), holder, ended)),
             }
         }
         let attempting = connecting.is_some() || opening.is_some();
+        // While answers can still arrive, they are what a discovery would
+        // wait for.
+        let all_answered = discovering.is_none() && arrivals.is_none();
         if !attempting
-            && discovering.is_none()
+            && all_answered
             && let Some(err) = sources.exhausted(deposit, false)
         {
             if err.downcast_ref::<NoAffordableSource>().is_none() {
@@ -210,16 +218,11 @@ where
             }
             continue;
         }
-        if discovering.is_none()
-            && sources.wants_discovery(now, deposit, usize::from(attempting), false)
-        {
+        if all_answered && sources.wants_discovery(now, deposit, usize::from(attempting), false) {
             discovering = Some(sources.provider().discover(sources.hash()));
         }
-        let wake = sources
-            .next_wake(now)
-            .into_iter()
-            .chain(held_off.values().copied())
-            .min();
+        let holds = held_off.values().copied();
+        let wake = sources.next_wake(now).into_iter().chain(holds).min();
 
         tokio::select! {
             biased;
@@ -267,12 +270,32 @@ where
             found = poll_some(discovering.as_mut()), if discovering.is_some() => {
                 discovering = None;
                 sources.discovery_done(found, Instant::now(), deposit);
+                arrivals = sources.provider().arrivals();
             }
+            arrived = next_opt(&mut arrivals), if arrivals.is_some() => match arrived {
+                Some(holder) => sources.holders_arrived(vec![holder]),
+                None => arrivals = None,
+            },
             () = sleep_until_opt(wake) => {}
             gave_up = stop.expired() => return Err(anyhow::Error::new(gave_up)),
             halted = stop.halted() => return Err(anyhow::Error::new(halted)),
         }
     }
+}
+
+/// The source to try next: the nearest ordinary one that can start and is not
+/// in `held_off`, or a standby when no ordinary one is left to wait for
+/// ([`SourceSet::next_standby`]).
+fn next_source<P: SourceProvider>(
+    sources: &SourceSet<'_, P>,
+    now: Instant,
+    deposit: U256,
+    held_off: &HashMap<Address, Instant>,
+) -> Option<Holder> {
+    let held_off: HashSet<Address> = held_off.keys().copied().collect();
+    sources
+        .next_to_start(now, deposit, &held_off)
+        .or_else(|| sources.next_standby(now, deposit, &held_off, |_| true))
 }
 
 /// The first open's recovery step for a pool owner at the exhausted set

@@ -910,6 +910,11 @@ impl PullRun {
     }
 }
 
+/// Whether `holders` has no source but standbys ([`crate::Holder::standby`]).
+fn lacks_a_holder(holders: &[crate::Holder]) -> bool {
+    holders.iter().all(|h| h.standby)
+}
+
 /// The pool replacement that ended `run`, when a funding recovery step opened
 /// a new pool and the pass was not interrupted: the one the rest runs again
 /// against. Any other replacement runs nothing again: a sibling entry's step
@@ -1861,14 +1866,15 @@ impl<P: Provider + Clone> PullCtx<P> {
     ///
     /// # Errors
     ///
-    /// Every holder takes another pool ([`Self::routed_elsewhere`]).
+    /// Every holder takes another pool ([`Self::routed_elsewhere`]): a standby
+    /// ([`crate::Holder::standby`]) is no holder.
     fn payable_holders(
         &self,
         sources: &LaneSources<'_, P>,
         targets: &ResolvedTargets,
     ) -> anyhow::Result<Vec<crate::Holder>> {
         let holders = sources.holders_from(targets);
-        if holders.is_empty() && self.routed_elsewhere(targets) {
+        if lacks_a_holder(&holders) && self.routed_elsewhere(targets) {
             return Err(anyhow!(
                 "every holder of this entry takes payment through another pool; that pool's \
                  pass fetches it"

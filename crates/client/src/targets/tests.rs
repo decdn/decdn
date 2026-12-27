@@ -1570,7 +1570,7 @@ async fn a_not_found_with_held_blocks_is_a_partial_holder() -> anyhow::Result<()
     let holders = crate::lane_sources::holders_from(
         &targets,
         &std::collections::HashSet::new(),
-        &mut std::collections::HashMap::new(),
+        &mut crate::lane_sources::Nodes::default(),
     );
     let partial_holder = holders
         .iter()
@@ -1618,7 +1618,7 @@ async fn an_answer_names_the_provider_its_lane_pays() -> anyhow::Result<()> {
     let holders = crate::lane_sources::holders_from(
         &targets,
         &std::collections::HashSet::new(),
-        &mut std::collections::HashMap::new(),
+        &mut crate::lane_sources::Nodes::default(),
     );
     let providers: Vec<_> = holders.iter().map(|h| h.provider).collect();
     assert_eq!(providers, vec![node.operator_address()]);
@@ -1689,7 +1689,7 @@ async fn two_nodes_of_one_operator_leave_one_lane() -> anyhow::Result<()> {
         .collect();
     assert_eq!(answered.len(), 2, "both nodes answered: {answered:?}");
     assert!(answered.iter().all(|&(_, op)| op == operator.address()));
-    let mut nodes = std::collections::HashMap::new();
+    let mut nodes = crate::lane_sources::Nodes::default();
     let holders =
         crate::lane_sources::holders_from(&targets, &std::collections::HashSet::new(), &mut nodes);
     let providers: Vec<_> = holders.iter().map(|h| h.provider).collect();
@@ -1702,4 +1702,45 @@ async fn two_nodes_of_one_operator_leave_one_lane() -> anyhow::Result<()> {
     drop(targets);
     client.close().await;
     Ok(())
+}
+
+/// Beside a holder, each non-holder that warming does not pick stands by,
+/// nearest first, with no region hint and with its registry addresses. The
+/// order itself has the holder and the picked proxy alone.
+#[test]
+fn failover_order_keeps_the_other_non_holders_as_standbys() {
+    let packed = Bytes::from_static(b"addresses");
+    let node = |byte: u8, rtt_ms: f64| discovery::WarmingCandidate {
+        node_id: node_key(byte),
+        operator: Address::repeat_byte(byte),
+        rtt_ms,
+        multiaddrs: packed.clone(),
+        payment_pools: None,
+    };
+    let pool = [node(21, 300.0), node(22, 90.0), node(23, 190.0)];
+    let ids = |nodes: &[NodeCandidate]| nodes.iter().map(|c| c.node_id).collect::<Vec<_>>();
+
+    let warm = super::failover_order(&[holder(10, 200.0)], &pool, warming_params(true));
+    assert_eq!(ids(&warm.order), vec![node_key(22), node_key(10)]);
+    assert_eq!(ids(&warm.standbys), vec![node_key(23), node_key(21)]);
+    assert!(
+        warm.standbys
+            .iter()
+            .all(|c| c.region_hint.is_none() && c.multiaddrs == packed)
+    );
+
+    let off = super::failover_order(&[holder(10, 200.0)], &pool, warming_params(false));
+    assert_eq!(ids(&off.order), vec![node_key(10)]);
+    assert_eq!(
+        ids(&off.standbys),
+        vec![node_key(22), node_key(23), node_key(21)]
+    );
+
+    let cold = super::failover_order(&[], &pool, warming_params(true));
+    assert_eq!(
+        cold.order.len(),
+        3,
+        "every non-holder is an ordinary source"
+    );
+    assert!(cold.standbys.is_empty());
 }

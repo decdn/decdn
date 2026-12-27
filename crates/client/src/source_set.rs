@@ -13,6 +13,10 @@
 //! priced out (funding needed), or every one says it does not hold the blob,
 //! declined it, or is barred from the only work left (not-found).
 //!
+//! A node that answered discovery with `NotFound` while another node holds the
+//! blob is a standby ([`Holder::standby`]): a source that starts only when no
+//! holder can.
+//!
 //! The state is synchronous. The acquire loop runs the `connect` and `discover`
 //! futures itself, so lanes keep streaming while a lane builds or discovery
 //! runs.
@@ -70,6 +74,14 @@ pub struct Holder {
     /// [`ABSENT_AFTER_NOT_FOUND`] such answers with no verified byte between
     /// them.
     pub discovered_holder: bool,
+    /// Whether the provider is a standby: a node that lacks the blob, known
+    /// beside a node that holds it. It serves by pull-through, which makes
+    /// one more copy, so it starts only when no other source runs, builds, or
+    /// can start, one standby at a time. Once started it is paid as any
+    /// source is. A later answer that makes the provider an ordinary source
+    /// replaces its standby record, and a standby record never replaces an
+    /// ordinary one.
+    pub standby: bool,
 }
 
 /// The range a lane held when it faulted ([`SourceSet::record_fault`]).
@@ -149,9 +161,11 @@ pub trait SourceProvider: Send + Sync {
     fn discover(&self, hash: [u8; 32]) -> SourceFuture<'_, Vec<Holder>>;
 
     /// Holders found after the set started, pushed as they are found. The
-    /// stream ends when no more will come. The acquire loop takes it once,
-    /// when it starts, and asks for no discovery while it is open. `None`,
-    /// the default, is a provider with nothing to push.
+    /// stream ends when no more will come. The first open and the acquire loop
+    /// each take it when they start and after each discovery. While it is
+    /// open, they ask for no discovery and end no fetch as exhausted. A
+    /// stream dropped before its end leaves the holders still to come for the
+    /// next call. `None`, the default, is a provider with nothing to push.
     fn arrivals(&self) -> Option<SourceStream<'_, Holder>> {
         None
     }
@@ -587,8 +601,9 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
         self.holders.iter().find(|h| h.provider == provider)
     }
 
-    /// The nearest source that may start now and is not already `running`. A
-    /// source that declined this fetch never starts again.
+    /// The nearest source that may start now and is not already `running`,
+    /// standbys left out ([`Self::next_standby`]). A source that declined this
+    /// fetch never starts again.
     #[must_use]
     pub fn next_to_start(
         &self,
@@ -596,9 +611,48 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
         deposit: U256,
         running: &HashSet<Address>,
     ) -> Option<Holder> {
+        self.nearest(false, now, deposit, running)
+    }
+
+    /// The nearest standby ([`Holder::standby`]) that may start now and is not
+    /// in `held_off`, or `None` while another source comes before every
+    /// standby: one that has work (`has_work`), did not leave the fetch, and
+    /// does not cool after a fault. So a source that waits to build or start
+    /// its lane again comes first, and so does one that waits for a higher
+    /// deposit or for the node to see one. The caller asks only while no
+    /// source runs or builds.
+    pub(crate) fn next_standby(
+        &self,
+        now: Instant,
+        deposit: U256,
+        held_off: &HashSet<Address>,
+        has_work: impl Fn(&Holder) -> bool,
+    ) -> Option<Holder> {
+        let comes_first = |h: &Holder| {
+            !h.standby
+                && !self.left_fetch(h.provider)
+                && !self.health.cools(h.provider, now)
+                && has_work(h)
+        };
+        if self.holders.iter().any(comes_first) {
+            return None;
+        }
+        self.nearest(true, now, deposit, held_off)
+    }
+
+    /// The nearest source that may start now and is not `busy`: a standby
+    /// when `standby`, else an ordinary source.
+    fn nearest(
+        &self,
+        standby: bool,
+        now: Instant,
+        deposit: U256,
+        busy: &HashSet<Address>,
+    ) -> Option<Holder> {
         self.holders
             .iter()
-            .filter(|h| !running.contains(&h.provider))
+            .filter(|h| h.standby == standby)
+            .filter(|h| !busy.contains(&h.provider))
             .filter(|h| !self.declined.contains(&h.provider))
             .filter(|h| !self.dropped.contains(&h.provider))
             .filter(|h| {
@@ -939,9 +993,9 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             .iter()
             .filter_map(|h| match self.health.health(h.provider) {
                 crate::health::Health::Unaffordable { at_deposit } => Some(at_deposit),
-                crate::health::Health::Healthy { .. } | crate::health::Health::Cooling { .. } => {
-                    None
-                }
+                crate::health::Health::Healthy { .. }
+                | crate::health::Health::Cooling { .. }
+                | crate::health::Health::Held { .. } => None,
             })
             .fold(deposit, U256::max)
     }
@@ -1312,7 +1366,10 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     /// unanimous set always gets one fresh look before it stops; once looked
     /// at, the normal backoff applies. Otherwise (not unanimous), a discovery
     /// runs when no source is running and none can start, or a missing range
-    /// has no usable holder, and the backoff allows it.
+    /// has no usable holder, and the backoff allows it. A standby that can
+    /// start is a source that can start. With no source running, a set whose
+    /// ordinary sources all wait on the deposit is unanimous too: the funding
+    /// recovery step comes before any standby.
     #[must_use]
     pub fn wants_discovery(
         &self,
@@ -1321,14 +1378,19 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
         running: usize,
         uncovered: bool,
     ) -> bool {
-        let unanimous = self.all_excluded(deposit, false) || self.all_item_marked(false);
+        let unanimous = self.all_excluded(deposit, false)
+            || self.all_item_marked(false)
+            || (running == 0 && self.top_up_first(deposit, false));
         if unanimous {
             if self.looked_at != Some((deposit, self.mark_epoch)) {
                 return true;
             }
             return self.discovery.is_none_or(|b| now >= b.next_at);
         }
-        let starved = running == 0 && self.next_to_start(now, deposit, &HashSet::new()).is_none();
+        let none = HashSet::new();
+        let starved = running == 0
+            && self.next_to_start(now, deposit, &none).is_none()
+            && self.next_standby(now, deposit, &none, |_| true).is_none();
         if !(starved || uncovered) {
             return false;
         }
@@ -1337,10 +1399,10 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
 
     /// Record a discovery's result. New holders join; known ones update their
     /// coverage and RTT. An error keeps every known holder and backs off.
-    /// Bringing in at least one genuinely new provider resets the backoff, so
-    /// the set looks again soon rather than waiting out the doubled wait; any
-    /// other outcome (an error, or a discovery that found nothing new) doubles
-    /// it as usual.
+    /// Bringing in at least one genuinely new ordinary source resets the
+    /// backoff, so the set looks again soon rather than waiting out the doubled
+    /// wait; any other outcome (an error, or a discovery that found nothing new
+    /// but standbys) doubles it as usual.
     pub fn discovery_done(
         &mut self,
         found: anyhow::Result<Vec<Holder>>,
@@ -1350,9 +1412,7 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
         match found {
             Ok(holders) => {
                 let brought_new = holders.iter().any(|h| {
-                    self.holders
-                        .iter()
-                        .all(|known| known.provider != h.provider)
+                    !h.standby && self.holder(h.provider).is_none_or(|known| known.standby)
                 });
                 self.merge(holders);
                 self.discovered_at = Some((deposit, self.mark_epoch));
@@ -1412,9 +1472,10 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     ///    with no fresh discovery.
     /// 2. After a discovery at this deposit and mark epoch, every known source
     ///    is priced out or can serve none of the work left, with at least one
-    ///    priced out: [`NoAffordableSource`]. The caller runs its funding
-    ///    recovery step ([`crate::RecoveryGate::step`]) before it ends the fetch
-    ///    "funding needed".
+    ///    priced out: [`NoAffordableSource`]. Standbys do not count while the
+    ///    other sources are so ([`Self::top_up_first`]). The caller runs its
+    ///    funding recovery step ([`crate::RecoveryGate::step`]) before it ends
+    ///    the fetch "funding needed".
     /// 3. After such a discovery, every known source can serve none of the
     ///    work left: [`NoSourceHasBlob`], not-found.
     ///
@@ -1432,7 +1493,9 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
         if self.holders.is_empty() || self.discovered_at != Some((deposit, self.mark_epoch)) {
             return None;
         }
-        if self.all_excluded(deposit, only_uncovered_left) {
+        if self.top_up_first(deposit, only_uncovered_left)
+            || self.all_excluded(deposit, only_uncovered_left)
+        {
             return Some(anyhow::Error::new(NoAffordableSource { deposit }));
         }
         if self.all_item_marked(only_uncovered_left) {
@@ -1473,15 +1536,29 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     /// [`Self::all_item_marked`] instead, so this is the affordability verdict
     /// even when it is mixed with absence marks.
     fn all_excluded(&self, deposit: U256, only_uncovered_left: bool) -> bool {
-        !self.holders.is_empty()
-            && self.holders.iter().any(|h| {
-                self.is_unaffordable(h.provider, deposit)
-                    && !self.cannot_serve(h.provider, only_uncovered_left)
-            })
-            && self.holders.iter().all(|h| {
-                self.cannot_serve(h.provider, only_uncovered_left)
-                    || self.is_unaffordable(h.provider, deposit)
-            })
+        self.excluded(self.holders.iter(), deposit, only_uncovered_left)
+    }
+
+    /// [`Self::all_excluded`] over the ordinary sources alone: a higher deposit
+    /// brings one back, so the funding recovery step comes before any standby
+    /// ([`Holder::standby`]).
+    fn top_up_first(&self, deposit: U256, only_uncovered_left: bool) -> bool {
+        let ordinary = self.holders.iter().filter(|h| !h.standby);
+        self.excluded(ordinary, deposit, only_uncovered_left)
+    }
+
+    /// Whether each of `sources` is priced out at `deposit` or can serve none
+    /// of the work left, with at least one priced out that could serve it.
+    fn excluded<'h>(
+        &self,
+        mut sources: impl Iterator<Item = &'h Holder> + Clone,
+        deposit: U256,
+        only_uncovered_left: bool,
+    ) -> bool {
+        let useless = |h: &Holder| self.cannot_serve(h.provider, only_uncovered_left);
+        let priced_out = |h: &Holder| self.is_unaffordable(h.provider, deposit);
+        sources.clone().any(|h| priced_out(h) && !useless(h))
+            && sources.all(|h| useless(h) || priced_out(h))
     }
 
     /// Whether `provider` left this fetch whatever work is left: it says the
@@ -1533,8 +1610,14 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     ///
     /// A discovery answer that reports a holder as whole replaces its partial record, so
     /// it also ends every block drop and count of covered refusals it had.
+    ///
+    /// A standby ([`Holder::standby`]) never replaces an ordinary source.
     fn merge(&mut self, holders: Vec<Holder>) {
         for mut holder in holders {
+            let known = self.holder(holder.provider);
+            if holder.standby && known.is_some_and(|known| !known.standby) {
+                continue;
+            }
             if holder.coverage.is_none() {
                 let provider = holder.provider;
                 self.stale_blocks.remove(&provider);
@@ -1650,6 +1733,7 @@ impl<S> StaticSources<S> {
                 coverage: candidate.coverage.clone(),
                 rank: f64::from(u32::try_from(rank).unwrap_or(u32::MAX)),
                 discovered_holder: true,
+                standby: false,
             });
             anyhow::ensure!(
                 lanes.insert(provider, candidate).is_none(),

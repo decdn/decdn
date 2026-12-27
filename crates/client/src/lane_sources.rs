@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 
 use alloy::dyn_abi::Eip712Domain;
 use alloy::primitives::Address;
@@ -34,7 +35,7 @@ use crate::stream_cap::LaneStreamCap;
 use crate::streamer::stream_pacer;
 use crate::targets::{
     Answer, LateOpens, OpenOpts, OpenOutcome, OpenSpec, OpenedSlot, ResolvedTargets, cancel_all,
-    now_secs, open_pinned, resolve_target_node, spawn_harvest,
+    now_secs, open_pinned, pull_through_node, resolve_target_node, spawn_harvest,
 };
 use crate::{
     CredentialSlot, Holder, LaneLease, LaneLedgers, OpenedStream, PeerHealth, PeerSource,
@@ -241,8 +242,8 @@ pub struct LaneSources<'a, P> {
     /// share it, and so does every entry of a bundle pull and a pass that runs
     /// again against a replaced pool.
     recovery: &'a Arc<RecoveryGate>,
-    /// Every holder's node, keyed by its on-chain provider address.
-    nodes: Mutex<HashMap<Address, NodeCandidate>>,
+    /// Every source's node.
+    nodes: Mutex<Nodes>,
     /// The streams discovery left open on the holders, keyed by node
     /// ([`ResolvedTargets::opened`]), until [`Self::first_claim`] adopts one
     /// and cancels the rest. A stream still held when the sources drop is
@@ -259,8 +260,8 @@ pub struct LaneSources<'a, P> {
     /// ([`ResolvedTargets::size_hint`]): the fetch's first size.
     size_hint: Mutex<Option<crate::ProvenSize>>,
     /// The pending opens of the latest round the holders came from
-    /// ([`ResolvedTargets::late`]), until [`SourceProvider::arrivals`] takes
-    /// them.
+    /// ([`ResolvedTargets::late`]), until [`SourceProvider::arrivals`] has
+    /// read the last answer.
     late: Mutex<Option<LateOpens>>,
     /// Every verified answer of the fetch's rounds, with the connection it
     /// came on, until the fetch files them in the peer store once its lanes
@@ -309,7 +310,7 @@ where
             ledgers,
             lane_cap,
             recovery,
-            nodes: Mutex::new(HashMap::new()),
+            nodes: Mutex::default(),
             opened: OpenedSlot::default(),
             peer_store: crate::PeerStore::open(&deps.site.data_dir),
             handles: Mutex::new(Vec::new()),
@@ -338,6 +339,7 @@ where
     /// ([`Self::file_answers`]). Each holder's verified quote in `targets` is
     /// its first quote in the fetch, unless it has one ([`RateCeiling`]).
     /// Each registry row an answer refuted gets a failure in the peer store.
+    /// The nodes that stand by come last ([`Holder::standby`]).
     pub fn holders_from(&self, targets: &ResolvedTargets) -> Vec<Holder> {
         if let Some(hint) = targets.size_hint {
             *self
@@ -346,7 +348,7 @@ where
                 .unwrap_or_else(PoisonError::into_inner) = Some(hint);
         }
         if let Some(late) = targets.late.take() {
-            *self.late.lock().unwrap_or_else(PoisonError::into_inner) = Some(late);
+            *self.lock_late() = Some(late);
         }
         self.answers
             .lock()
@@ -371,7 +373,7 @@ where
                     let hint = nodes
                         .get(&holder.provider)
                         .and_then(|node| targets.pool_hints.get(&node.node_id));
-                    self.pays(holder.provider, hint.map(Vec::as_slice))
+                    self.pays(holder, hint.map(Vec::as_slice))
                 })
                 .collect()
         };
@@ -409,30 +411,35 @@ where
         .await
     }
 
-    /// Whether this pass pays the node at `provider`, whose discovery answer
-    /// gave `hint` ([`crate::pool_route::PoolPasses::admits`]).
-    fn pays(&self, provider: Address, hint: Option<&[decdn_protocol::PoolAccount]>) -> bool {
-        self.deps
-            .passes
-            .admits(self.deps.pool.deployment, provider, hint)
+    /// Whether this pass pays `holder`, whose discovery answer gave `hint`
+    /// ([`crate::pool_route::PoolPasses::admits`]). A standby routed to another
+    /// pool is left out and asks for no pass of its own.
+    fn pays(&self, holder: &Holder, hint: Option<&[decdn_protocol::PoolAccount]>) -> bool {
+        let (passes, pass) = (self.deps.passes, self.deps.pool.deployment);
+        if holder.standby {
+            return passes.route().choose(hint) == Some(pass);
+        }
+        passes.admits(pass, holder.provider, hint)
     }
 
-    /// The [`Holder`] for a late `join` ([`admit_late`]), counted as joined.
-    /// `None` when the join's operator is already in the set, or when this
-    /// pass does not pay it.
+    /// The [`Holder`] for a late `join` ([`admit_late`]). Each one but a
+    /// standby counts as joined. `None` when the join's operator is already in
+    /// the set, or when this pass does not pay it.
     fn register_late(&self, join: LateJoin) -> Option<Holder> {
         let (quote, hint) = match &join {
             LateJoin::Holder(holder) => (Some(holder.rate_per_mb), holder.payment_pools.clone()),
-            LateJoin::Proxy(proxy) => (None, proxy.payment_pools.clone()),
+            LateJoin::Proxy(node) | LateJoin::Standby(node) => (None, node.payment_pools.clone()),
         };
         let holder = admit_late(&mut self.lock_nodes(), join)?;
-        if !self.pays(holder.provider, hint.as_deref()) {
+        if !self.pays(&holder, hint.as_deref()) {
             return None;
         }
         if let Some(rate_per_mb) = quote {
             self.rate_ceiling(holder.provider).note_quote(rate_per_mb);
         }
-        if let Some(marks) = self.deps.marks {
+        if let Some(marks) = self.deps.marks
+            && !holder.standby
+        {
             marks.holder_joined();
         }
         Some(holder)
@@ -875,7 +882,42 @@ where
         self.deps.writes.queue(move || event.write(&store));
     }
 
-    fn lock_nodes(&self) -> std::sync::MutexGuard<'_, HashMap<Address, NodeCandidate>> {
+    fn lock_late(&self) -> std::sync::MutexGuard<'_, Option<LateOpens>> {
+        self.late.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The next holder among the late answers ([`SourceProvider::arrivals`]).
+    /// The pending opens stay in [`Self::late`] until the last one has
+    /// answered, so a reader that stops early leaves the rest for the next.
+    fn poll_late(&self, cx: &mut Context<'_>) -> Poll<Option<Holder>> {
+        let mut slot = self.lock_late();
+        while let Some(late) = slot.as_mut() {
+            let Some((outcome, conn)) = std::task::ready!(late.tail.as_mut().poll_next(cx)) else {
+                *slot = None;
+                break;
+            };
+            if let Some(operator) = outcome.refuted() {
+                self.file(PeerEvent::Failure {
+                    operator,
+                    at_secs: now_secs(),
+                });
+            }
+            if let Some(sample) = outcome.sample() {
+                self.answers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((sample, conn));
+            }
+            let joined = late_join(outcome, &mut late.best_holder_rtt_ms, late.warming)
+                .and_then(|join| self.register_late(join));
+            if joined.is_some() {
+                return Poll::Ready(joined);
+            }
+        }
+        Poll::Ready(None)
+    }
+
+    fn lock_nodes(&self) -> std::sync::MutexGuard<'_, Nodes> {
         self.nodes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -1033,9 +1075,8 @@ where
             if let Some(pinned) = self.discovery.pinned {
                 let known = self
                     .lock_nodes()
-                    .values()
-                    .find(|n| n.node_id == pinned.node_id)
-                    .map_or(Address::ZERO, |n| n.operator);
+                    .operator_of(pinned.node_id)
+                    .unwrap_or(Address::ZERO);
                 let ctx = self.discovery_ctx().await?;
                 let open = OpenOpts {
                     marks: None,
@@ -1092,46 +1133,15 @@ where
     }
 
     /// The late answers of the latest round the holders came from, each
-    /// decided as it arrives: each holder, and each non-holder the warming
-    /// rule picks ([`late_join`]). Every verified answer is kept for the peer
-    /// store ([`Self::file_answers`]), and a refuted registry row gets a
-    /// failure there.
+    /// decided as it arrives: each holder, and each non-holder, as a warming
+    /// proxy or as a standby ([`late_join`]). Every verified answer is kept
+    /// for the peer store ([`Self::file_answers`]), and a refuted registry row
+    /// gets a failure there.
     fn arrivals(&self) -> Option<SourceStream<'_, Holder>> {
-        use futures_util::StreamExt as _;
-        let LateOpens {
-            tail,
-            best_holder_rtt_ms,
-            warming,
-        } = self
-            .late
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()?;
-        Some(Box::pin(futures_util::stream::unfold(
-            (tail, best_holder_rtt_ms),
-            move |(mut tail, mut best)| async move {
-                while let Some((outcome, conn)) = tail.next().await {
-                    if let Some(operator) = outcome.refuted() {
-                        self.file(PeerEvent::Failure {
-                            operator,
-                            at_secs: now_secs(),
-                        });
-                    }
-                    if let Some(sample) = outcome.sample() {
-                        self.answers
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .push((sample, conn));
-                    }
-                    if let Some(holder) = late_join(outcome, &mut best, warming)
-                        .and_then(|join| self.register_late(join))
-                    {
-                        return Some((holder, (tail, best)));
-                    }
-                }
-                None
-            },
-        )))
+        self.lock_late().as_ref()?;
+        Some(Box::pin(futures_util::stream::poll_fn(|cx| {
+            self.poll_late(cx)
+        })))
     }
 
     fn connect<'b>(
@@ -1221,19 +1231,73 @@ impl PeerEvent {
     }
 }
 
+/// The nodes of a fetch's sources, keyed by the on-chain provider address each
+/// one's answer recovered to: one node per operator.
+#[derive(Debug, Default)]
+pub(crate) struct Nodes {
+    /// The ordinary sources' nodes.
+    sources: HashMap<Address, NodeCandidate>,
+    /// The standbys' nodes ([`Holder::standby`]). An operator in `sources`
+    /// has none.
+    standbys: HashMap<Address, NodeCandidate>,
+}
+
+impl Nodes {
+    /// `provider`'s node.
+    pub(crate) fn get(&self, provider: &Address) -> Option<&NodeCandidate> {
+        self.sources
+            .get(provider)
+            .or_else(|| self.standbys.get(provider))
+    }
+
+    /// The operator the node `node_id` answered for.
+    fn operator_of(&self, node_id: iroh::PublicKey) -> Option<Address> {
+        self.sources
+            .values()
+            .chain(self.standbys.values())
+            .find(|n| n.node_id == node_id)
+            .map(|n| n.operator)
+    }
+
+    /// Index `node` as its operator's ordinary source, in place of the
+    /// operator's earlier node, standby or not.
+    pub(crate) fn insert(&mut self, node: NodeCandidate) {
+        self.standbys.remove(&node.operator);
+        self.sources.insert(node.operator, node);
+    }
+
+    /// Index `node` as its operator's standby, unless the operator has an
+    /// ordinary source. Returns whether it is one.
+    fn insert_standby(&mut self, node: NodeCandidate) -> bool {
+        let stands_by = !self.sources.contains_key(&node.operator);
+        if stands_by {
+            self.standbys.insert(node.operator, node);
+        }
+        stands_by
+    }
+
+    /// Forget `provider`'s node.
+    fn remove(&mut self, provider: &Address) {
+        self.sources.remove(provider);
+        self.standbys.remove(provider);
+    }
+}
+
 /// A late answer that joins the running fetch.
 pub(crate) enum LateJoin {
     /// A verified holder.
     Holder(crate::discovery::DiscoveredHolder),
     /// A verified non-holder the warming rule picks as a proxy.
     Proxy(crate::discovery::WarmingCandidate),
+    /// Any other verified non-holder.
+    Standby(crate::discovery::WarmingCandidate),
 }
 
 /// Whether a late `outcome` joins the running fetch. A verified holder
 /// always joins and lowers `best_holder_rtt_ms`. A verified non-holder joins
 /// as a proxy when the warming rule
 /// ([`crate::discovery::proxy_warming_order`]) picks it against the best
-/// holder known so far. Nothing else joins.
+/// holder known so far, and as a standby otherwise. Nothing else joins.
 pub(crate) fn late_join(
     outcome: OpenOutcome,
     best_holder_rtt_ms: &mut f64,
@@ -1253,7 +1317,11 @@ pub(crate) fn late_join(
                     std::slice::from_ref(&candidate),
                 )
                 .is_empty();
-            picked.then_some(LateJoin::Proxy(candidate))
+            Some(if picked {
+                LateJoin::Proxy(candidate)
+            } else {
+                LateJoin::Standby(candidate)
+            })
         }
         OpenOutcome::Unreachable
         | OpenOutcome::RateLimited
@@ -1269,43 +1337,38 @@ pub(crate) fn late_join(
 /// The [`Holder`] for a late `join`, its node indexed in `nodes` for
 /// `connect`, or `None` when `nodes` already has a node of the operator the
 /// join's answer recovered to: one node per operator, and the node the set
-/// already has answered first, as in [`holders_from`]. A holder carries its
-/// answered coverage; a warming proxy carries none and is not a discovered
-/// holder.
-pub(crate) fn admit_late(
-    nodes: &mut HashMap<Address, NodeCandidate>,
-    join: LateJoin,
-) -> Option<Holder> {
-    let (candidate, holder) = match join {
-        LateJoin::Holder(discovered) => {
-            let holder = Holder {
-                provider: discovered.candidate.operator,
-                coverage: Some(discovered.coverage),
-                rank: discovered.rtt_ms,
-                discovered_holder: true,
-            };
-            (discovered.candidate, holder)
-        }
-        LateJoin::Proxy(proxy) => {
-            let holder = Holder {
-                provider: proxy.operator,
-                coverage: None,
-                rank: proxy.rtt_ms,
-                discovered_holder: false,
-            };
-            let candidate = NodeCandidate {
-                node_id: proxy.node_id,
-                operator: proxy.operator,
-                region_hint: None,
-                multiaddrs: proxy.multiaddrs,
-            };
-            (candidate, holder)
+/// already has answered first, as in [`holders_from`]. A standby's node gives
+/// way to a holder or a proxy of its operator. A holder carries its answered
+/// coverage; a warming proxy and a standby carry none and are not discovered
+/// holders.
+pub(crate) fn admit_late(nodes: &mut Nodes, join: LateJoin) -> Option<Holder> {
+    let standby = matches!(join, LateJoin::Standby(_));
+    let (candidate, coverage, rank) = match join {
+        LateJoin::Holder(holder) => (holder.candidate, Some(holder.coverage), holder.rtt_ms),
+        LateJoin::Proxy(node) | LateJoin::Standby(node) => {
+            (pull_through_node(&node), None, node.rtt_ms)
         }
     };
-    if nodes.contains_key(&candidate.operator) {
+    let holder = Holder {
+        provider: candidate.operator,
+        discovered_holder: coverage.is_some(),
+        coverage,
+        rank,
+        standby,
+    };
+    let known = if standby {
+        nodes.get(&holder.provider)
+    } else {
+        nodes.sources.get(&holder.provider)
+    };
+    if known.is_some() {
         return None;
     }
-    nodes.insert(candidate.operator, candidate);
+    if standby {
+        nodes.insert_standby(candidate);
+    } else {
+        nodes.insert(candidate);
+    }
     Some(holder)
 }
 
@@ -1331,10 +1394,14 @@ pub(crate) fn admit_late(
 /// holder: the RTT of a discovered holder with no stream is raised above the
 /// highest RTT in `served`. A proxy-warming target keeps its RTT, so the
 /// nearer proxy still leads (ADR 037). That is the only ranking a holder gets.
+///
+/// The nodes that stand by follow, each a [`Holder::standby`] at its RTT. An
+/// operator with a holder, from this resolve or an earlier one, has no
+/// standby.
 pub(crate) fn holders_from(
     targets: &ResolvedTargets,
     served: &std::collections::HashSet<iroh::PublicKey>,
-    nodes: &mut HashMap<Address, NodeCandidate>,
+    nodes: &mut Nodes,
 ) -> Vec<Holder> {
     let rtt: HashMap<_, f64> = targets
         .samples
@@ -1374,8 +1441,21 @@ pub(crate) fn holders_from(
             discovered_holder: targets.pinned || coverage.is_some(),
             coverage,
             rank: rtt_ms,
+            standby: false,
         });
-        nodes.insert(candidate.operator, candidate.clone());
+        nodes.insert(candidate.clone());
+    }
+    for (rank, node) in targets.standbys.iter().enumerate() {
+        if holders.iter().all(|h| h.provider != node.operator) && nodes.insert_standby(node.clone())
+        {
+            holders.push(Holder {
+                provider: node.operator,
+                coverage: None,
+                rank: rtt_of(rank, node),
+                discovered_holder: false,
+                standby: true,
+            });
+        }
     }
     holders
 }

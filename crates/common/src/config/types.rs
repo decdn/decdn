@@ -651,7 +651,7 @@ pub struct CacheConfig {
     pub node_pull_stall_window_sec: Option<u64>,
     /// Minimum sustained upstream throughput in bytes per second over
     /// [`Self::node_pull_stall_window_sec`] (#1797). Absent =>
-    /// [`crate::config::DEFAULT_NODE_PULL_MIN_THROUGHPUT_BPS`] (4096). A stream whose
+    /// [`crate::config::DEFAULT_NODE_PULL_MIN_THROUGHPUT_BPS`] (65536). A stream whose
     /// throughput stays below this floor for a full window is abandoned — catching both a
     /// wedged upstream (throughput to zero) and a slow drip (a trickle that never trips a
     /// bare idle timeout). `0` disables the throughput test and leaves pure idle detection:
