@@ -35,28 +35,47 @@ async fn capture_then_load_round_trips_each_internal_node() {
 }
 
 #[tokio::test]
-async fn outboard_buffer_is_allocated_lazily_on_first_capture() {
-    // A freshly built session (as `make_session` builds one under the global
-    // registry lock) must allocate no outboard buffer — the MB-scale zeroing
-    // is deferred to the first capture, off that lock.
-    let session = FillSession::new(h(0xDD), TOTAL);
-    assert!(
-        session.outboard().state.lock().unwrap().bytes.is_empty(),
-        "construction allocates no outboard buffer under the registry lock"
-    );
+async fn a_captured_pair_loads_at_any_blob_size() {
+    let total = 1u64 << 58;
+    let session = FillSession::new(h(0xDD), total);
+    let mut reader = session.outboard_reader();
+    let root = BaoTree::new(total, IROH_BLOCK_SIZE)
+        .pre_order_nodes_iter()
+        .next()
+        .expect("a tree has a root");
+    let pair = (h(1), h(2));
+    session.capture(root, pair);
+    assert_eq!(reader.load(root).await.unwrap(), Some(pair));
+}
 
-    // The first capture sizes the buffer to the full pre-order outboard.
+#[test]
+fn only_captured_pairs_are_held() {
+    let session = FillSession::new(h(0xDD), TOTAL);
+    let held = || session.outboard().pairs.lock().unwrap().len();
+    assert_eq!(held(), 0, "a fresh session holds no pair");
+
     let tree = BaoTree::new(TOTAL, IROH_BLOCK_SIZE);
     let node = tree
         .pre_order_nodes_iter()
         .find(|n| tree.pre_order_offset(*n).is_some())
         .expect("an interior node exists");
     session.capture(node, (h(1), h(2)));
-    assert_eq!(
-        session.outboard().state.lock().unwrap().bytes.len() as u64,
-        tree.outboard_size(),
-        "the first capture sizes the buffer to the whole outboard"
-    );
+    assert_eq!(held(), 1, "one capture holds one pair");
+    session.capture(node, (h(1), h(2)));
+    assert_eq!(held(), 1, "a re-captured node is held once");
+}
+
+#[test]
+fn a_captured_leaf_is_not_held() {
+    let small = 4 * 1024;
+    let session = FillSession::new(h(0xDE), small);
+    let leaf = BaoTree::new(small, IROH_BLOCK_SIZE)
+        .pre_order_nodes_iter()
+        .next()
+        .expect("a tree has a root");
+    session.capture(leaf, (h(1), h(2)));
+    session.capture_many([(leaf, (h(1), h(2)))]);
+    assert!(session.outboard().pairs.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
