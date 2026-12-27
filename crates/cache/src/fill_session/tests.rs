@@ -9,8 +9,8 @@ fn h(byte: u8) -> blake3::Hash {
     blake3::Hash::from([byte; 32])
 }
 
-/// A blob spanning several chunk groups, so the tree has interior nodes with
-/// real pre-order offsets to save and read back.
+/// A blob spanning several chunk groups, so the tree has interior nodes with hash
+/// pairs to save and read back.
 const TOTAL: u64 = 5 * 16 * 1024 + 321;
 
 #[tokio::test]
@@ -34,18 +34,33 @@ async fn capture_then_load_round_trips_each_internal_node() {
     }
 }
 
+/// The node at the right edge has the highest pre-order offset, so a store sized by
+/// offset fails here.
 #[tokio::test]
 async fn a_captured_pair_loads_at_any_blob_size() {
     let total = 1u64 << 58;
     let session = FillSession::new(h(0xDD), total);
     let mut reader = session.outboard_reader();
-    let root = BaoTree::new(total, IROH_BLOCK_SIZE)
+    let tree = BaoTree::new(total, IROH_BLOCK_SIZE);
+    let root = tree
         .pre_order_nodes_iter()
         .next()
         .expect("a tree has a root");
-    let pair = (h(1), h(2));
-    session.capture(root, pair);
-    assert_eq!(reader.load(root).await.unwrap(), Some(pair));
+    let mut edge = root;
+    while let Some(child) = edge
+        .right_child()
+        .filter(|n| tree.pre_order_offset(*n).is_some())
+    {
+        edge = child;
+    }
+    assert_ne!(edge, root, "the tree has an interior node below the root");
+
+    let pairs = [(root, (h(1), h(2))), (edge, (h(3), h(4)))];
+    session.capture_many(pairs);
+    for (node, pair) in pairs {
+        assert_eq!(reader.load(node).await.unwrap(), Some(pair));
+    }
+    assert_eq!(session.outboard().pairs.lock().unwrap().len(), 2);
 }
 
 #[test]
@@ -57,7 +72,8 @@ fn only_captured_pairs_are_held() {
     let tree = BaoTree::new(TOTAL, IROH_BLOCK_SIZE);
     let node = tree
         .pre_order_nodes_iter()
-        .find(|n| tree.pre_order_offset(*n).is_some())
+        .filter(|n| tree.pre_order_offset(*n).is_some())
+        .last()
         .expect("an interior node exists");
     session.capture(node, (h(1), h(2)));
     assert_eq!(held(), 1, "one capture holds one pair");
@@ -119,6 +135,32 @@ async fn load_awaits_then_resolves_on_capture_many() {
         "load must park until the node is captured"
     );
     session.capture_many([(node, pair)]);
+    assert_eq!(load.await.unwrap().unwrap(), Some(pair));
+}
+
+#[tokio::test]
+async fn a_batch_that_ends_in_a_leaf_wakes_a_parked_reader() {
+    // An odd number of chunk groups, so the last node is a leaf with no hash pair.
+    let total = 5 * 16 * 1024;
+    let session = FillSession::new(h(0xCE), total);
+    let mut reader = session.outboard_reader();
+    let tree = BaoTree::new(total, IROH_BLOCK_SIZE);
+    let (interior, leaves): (Vec<_>, Vec<_>) = tree
+        .pre_order_nodes_iter()
+        .partition(|n| tree.pre_order_offset(*n).is_some());
+    let node = *interior.first().expect("an interior node exists");
+    let leaf = *leaves.first().expect("a leaf node exists");
+    let pair = (h(7), h(9));
+
+    let load = tokio::spawn(async move { reader.load(node).await });
+    tokio::task::yield_now().await;
+    assert!(
+        !load.is_finished(),
+        "load must park until the node is captured"
+    );
+    session.capture_many([(node, pair), (leaf, (h(1), h(2)))]);
+    tokio::task::yield_now().await;
+    assert!(load.is_finished(), "the stored pair wakes the reader");
     assert_eq!(load.await.unwrap().unwrap(), Some(pair));
 }
 

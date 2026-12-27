@@ -16,11 +16,11 @@
 //!
 //! So the cache keeps its own copy, captured as each range admits (the pull leg
 //! already receives those exact proof nodes in the verified upstream bao it ingests,
-//! and the cache's `admit_bao_stream` captures them via [`FillSession::capture`] into
-//! a map from tree node to pair). The serve leg reads them through a [`SessionOutboardReader`],
-//! whose [`Outboard::load`] AWAITS a node that has not been captured yet — racing the
-//! registry-wide fill liveness so a fill that dies (or a genuinely missing node after
-//! a clean pull) fails the serve rather than hanging.
+//! and the cache's `admit_bao_stream` captures them via [`FillSession::capture_many`]
+//! into a map from tree node to pair). The serve leg reads them through a
+//! [`SessionOutboardReader`], whose [`Outboard::load`] AWAITS a node that has not been
+//! captured yet — racing the registry-wide fill liveness so a fill that dies (or a
+//! genuinely missing node after a clean pull) fails the serve rather than hanging.
 //!
 //! # The outboard is per-HASH, shared by every fill of that hash
 //!
@@ -67,8 +67,9 @@ use crate::error::{CacheResult, ErrorChain};
 
 /// iroh-blobs' block size — 16 KiB chunk groups (`2^4` 1 KiB chunks). Identical by
 /// construction to `decdn_bao_range::IROH_BLOCK_SIZE` and
-/// `iroh_blobs::store::IROH_BLOCK_SIZE`; the tree geometry (and thus every node
-/// offset) must match the store's, since the captured hashes are the store's.
+/// `iroh_blobs::store::IROH_BLOCK_SIZE`; the tree geometry (and thus which
+/// nodes carry a hash pair) must match the store's, since the captured hashes are the
+/// store's.
 const IROH_BLOCK_SIZE: BlockSize = BlockSize::from_chunk_log(4);
 
 /// Bytes per bao chunk (the `ChunkNum` unit). `ChunkNum(n)` starts at `n * 1024`.
@@ -264,8 +265,8 @@ fn chain_has(
 /// every session for the hash references it, which is what makes partial-overlap
 /// proof-sourcing free: pull A (admitting `attach`) and pull B (admitting
 /// `remainder`) capture into the same map, and a serve leg for `R = attach ∪
-/// remainder` reads every node either supplied. It holds only the pairs captured so
-/// far, so its memory follows the data received, not the blob's size.
+/// remainder` reads every node either supplied. Its memory follows
+/// the pairs captured so far, not the blob's size.
 #[derive(Debug)]
 pub struct HashOutboard {
     tree: BaoTree,
@@ -274,8 +275,8 @@ pub struct HashOutboard {
     /// grows in small steps, so no capture stalls on a rehash of every pair. The
     /// lock is never held across an await.
     pairs: StdMutex<BTreeMap<TreeNode, (blake3::Hash, blake3::Hash)>>,
-    /// Notified after every [`Self::capture`] so a parked [`Outboard::load`]
-    /// re-checks. Runtime-agnostic, so it crosses the pull/serve runtimes safely.
+    /// Notified once per [`Self::capture_many`] that stores a pair, so a parked
+    /// [`Outboard::load`] re-checks. Runtime-agnostic, so it crosses the pull/serve runtimes safely.
     captured: Notify,
     /// Notified when ANY session for this hash ends or is cancelled, so a parked
     /// reader re-checks [`FillRegistry::range_still_live`] and fails a range no live
@@ -297,60 +298,33 @@ impl HashOutboard {
         })
     }
 
-    /// Write one internal node's `(left, right)` hash pair into `pairs`, returning
-    /// whether it was stored. `false` for a leaf, which has no hash pair: the caller
-    /// must NOT wake readers on its behalf. Idempotent: re-saving a node (a
-    /// re-admitted range) overwrites with the same pair. Does NOT notify; the caller
-    /// wakes parked readers once the batch is in, so an N-node admit fires `captured`
-    /// a single time rather than N.
-    fn write_pair(
-        &self,
-        pairs: &mut BTreeMap<TreeNode, (blake3::Hash, blake3::Hash)>,
-        node: TreeNode,
-        pair: (blake3::Hash, blake3::Hash),
-    ) -> bool {
-        if self.tree.pre_order_offset(node).is_none() {
-            return false;
-        }
-        pairs.insert(node, pair);
-        true
-    }
-
-    /// Capture one internal node's `(left, right)` hash pair, then wake parked
-    /// readers. A `node` with no outboard slot (a leaf) is ignored and does not notify.
-    fn capture(&self, node: TreeNode, pair: (blake3::Hash, blake3::Hash)) {
-        let wrote = {
-            let mut held = self.pairs.lock().unwrap_or_else(PoisonError::into_inner);
-            self.write_pair(&mut held, node, pair)
-        };
-        if wrote {
-            self.captured.notify_waiters();
-        }
-    }
-
-    /// Capture a batch of node pairs under one lock acquisition, then fire
-    /// `captured` exactly once. A serve leg parked on any of these nodes reads them
-    /// all back the same as a per-node [`Self::capture`] loop would, but every parked
-    /// reader wakes once per batch instead of once per node. The admit path hands
-    /// each leaf's run of proof nodes here just before the leaf. Leaves are ignored;
-    /// the notify fires only if at least one internal node was written.
+    /// Capture a batch of `(left, right)` hash pairs under one lock acquisition, then
+    /// fire `captured` once, so every parked reader wakes once per batch instead of
+    /// once per node. The admit path hands each leaf's run of proof nodes here just
+    /// before the leaf. The caller passes only verified nodes of this blob's tree.
+    /// Leaves have no hash pair and are ignored; the notify fires only if at least one
+    /// internal node was stored. Idempotent: a re-captured node (a re-admitted range)
+    /// overwrites with the same pair.
     fn capture_many(
         &self,
         pairs: impl IntoIterator<Item = (TreeNode, (blake3::Hash, blake3::Hash))>,
     ) {
-        let wrote = {
+        let mut stored = false;
+        {
             let mut held = self.pairs.lock().unwrap_or_else(PoisonError::into_inner);
-            pairs.into_iter().fold(false, |acc, (node, pair)| {
-                self.write_pair(&mut held, node, pair) || acc
-            })
-        };
-        if wrote {
+            for (node, pair) in pairs {
+                if self.tree.pre_order_offset(node).is_some() {
+                    held.insert(node, pair);
+                    stored = true;
+                }
+            }
+        }
+        if stored {
             self.captured.notify_waiters();
         }
     }
 
-    /// Read `node`'s captured pair, or `None` if not captured yet. Never holds the
-    /// lock across an await.
+    /// Read `node`'s captured pair, or `None` if not captured yet.
     fn try_load(&self, node: TreeNode) -> Option<(blake3::Hash, blake3::Hash)> {
         self.pairs
             .lock()
@@ -573,7 +547,7 @@ struct PassedLeaves {
 /// One in-flight fill of a `total_bytes`-byte blob rooted at `root`.
 ///
 /// Holds a reference to the per-hash [`HashOutboard`] (captured by the cache admit
-/// path via [`Self::capture`], read by [`SessionOutboardReader`]), the pull's
+/// path via [`Self::capture_many`], read by [`SessionOutboardReader`]), the pull's
 /// terminal outcome ([`Self::mark_ended`] / [`Self::outcome`]), the ranges this fill
 /// covers ([`Self::set_covered`]), and the shared downstream frontiers the pull
 /// leg paces against ([`Self::served_frontier`] / [`Self::serve_demand`], awaited
@@ -1036,11 +1010,11 @@ impl FillSession {
     }
 
     /// Capture one internal node's `(left, right)` hash pair into the per-hash
-    /// outboard. Idempotent; a leaf (no outboard slot) is ignored. Every
-    /// `admit_bao_stream` for the hash, from any pull or source, calls this — so the
-    /// one shared map accumulates the whole tree's proof.
+    /// outboard. Idempotent; a leaf (no hash pair) is ignored. The admit
+    /// path captures through [`Self::capture_many`], which wakes parked readers once
+    /// per batch.
     pub fn capture(&self, node: TreeNode, pair: (blake3::Hash, blake3::Hash)) {
-        self.outboard().capture(node, pair);
+        self.capture_many([(node, pair)]);
     }
 
     /// Capture a batch of node pairs into the per-hash outboard in one shot, waking
@@ -1648,8 +1622,8 @@ impl FillRegistry {
     ///   an overlap a live sibling also covers.
     ///
     /// `make_session` runs under the lock only on an owning branch (never
-    /// built-and-dropped on a pure attach); it does no await (a std lock) and only
-    /// allocates, so holding the lock across it is safe.
+    /// built-and-dropped on a pure attach); it does no await (a std lock) and must
+    /// stay cheap at any blob size, because every other hash's claim waits on this lock.
     pub fn claim(
         self: &Arc<Self>,
         hash: Hash,
