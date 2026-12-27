@@ -18,16 +18,16 @@
 //!
 //! A known host is one whose answer names a namespace, and is fresh or expired
 //! less than [`STALE_SECS`] ago. The first request after the expiry refreshes
-//! it and waits for the answer; others get the expired answer meanwhile. A
+//! the answer and waits for it; others get the expired answer meanwhile. A
 //! refresh comes out of a budget per minute of its own
 //! ([`REFRESHES_PER_MINUTE`]); a lookup of any other name comes out of
 //! [`LOOKUPS_PER_MINUTE`]. So a flood of made-up `Host` values costs the
 //! resolver a bounded load, and takes no refresh from a host that works.
 //!
 //! A changed or removed record takes effect at the first refresh after the
-//! expiry that reads it: DNS resolvers, this gateway's own included, can answer
-//! with the old record until its TTL ends. While refreshes fail, or their budget is spent, the expired answer
-//! serves for up to [`STALE_SECS`].
+//! expiry that reads it. DNS resolvers, this gateway's own included, can
+//! answer with the old record until its TTL ends. While refreshes fail, or
+//! their budget is spent, the expired answer serves for up to [`STALE_SECS`].
 
 use std::collections::HashMap;
 use std::fmt;
@@ -50,8 +50,8 @@ const NAMESPACE_KEY: &str = "ns=";
 const ROUTES_KEY: &str = "routes=";
 /// The seconds an answer that names a namespace is fresh.
 pub(super) const NAMED_SECS: u64 = 300;
-/// The seconds an answer that names no namespace is kept, and a failed lookup
-/// of a name with no answer that can serve.
+/// The seconds an answer that names no namespace is kept. A failed lookup
+/// counts as one when the name has no earlier answer that can still serve.
 pub(super) const UNNAMED_SECS: u64 = 60;
 /// The seconds past its expiry that an answer that names a namespace can
 /// still serve, while its refresh runs, fails or has no budget.
@@ -168,8 +168,9 @@ enum Next {
     /// Answer with this record.
     Serve(Option<HostRecord>),
     /// Look the known host up. Its refresh is paid for and holds the lease.
-    /// This record, the expired answer's, still serves if the refresh gives
-    /// none.
+    /// This record, the expired answer's, serves only if the refresh task
+    /// itself fails: a failed lookup falls back in [`fail`], and one that
+    /// finds no namespace unnames the host.
     Refresh(Option<HostRecord>),
     /// Look the name up, out of the budget for names that are not known hosts.
     LookUp,
@@ -180,10 +181,43 @@ enum Next {
 pub(super) struct CustomHosts {
     lookup: Arc<dyn Lookup>,
     known: Arc<Cache>,
-    budget: Mutex<Lookups>,
-    refreshes: Mutex<Lookups>,
-    /// The minute of the last warning that `refreshes` is spent.
+    budget: Budget,
+    refreshes: Budget,
+}
+
+/// DNS lookups per minute, with one warning in each minute that spends them.
+struct Budget {
+    per_minute: u32,
+    lookups: Mutex<Lookups>,
+    /// The minute of the last warning.
     warned: AtomicU64,
+    /// The warning.
+    spent: &'static str,
+}
+
+impl Budget {
+    fn new(per_minute: u32, spent: &'static str) -> Self {
+        Self {
+            per_minute,
+            lookups: Mutex::default(),
+            warned: AtomicU64::new(0),
+            spent,
+        }
+    }
+
+    /// Take one lookup at `now`, or the seconds until one is free again.
+    fn take(&self, now: u64) -> Result<(), u64> {
+        let taken = self
+            .lookups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(self.per_minute, now);
+        let minute = now / 60;
+        if taken.is_err() && self.warned.swap(minute, Ordering::Relaxed) != minute {
+            tracing::warn!(per_minute = self.per_minute, "{}", self.spent);
+        }
+        taken
+    }
 }
 
 impl fmt::Debug for CustomHosts {
@@ -199,9 +233,14 @@ impl CustomHosts {
         Self {
             lookup,
             known: Arc::default(),
-            budget: Mutex::new(Lookups::default()),
-            refreshes: Mutex::new(Lookups::default()),
-            warned: AtomicU64::new(0),
+            budget: Budget::new(
+                LOOKUPS_PER_MINUTE,
+                "lookups of unknown hosts for this minute are spent; answering them 429",
+            ),
+            refreshes: Budget::new(
+                REFRESHES_PER_MINUTE,
+                "custom host refreshes for this minute are spent; serving expired answers",
+            ),
         }
     }
 
@@ -225,7 +264,7 @@ impl CustomHosts {
                 expired
             }),
             Next::LookUp => {
-                if let Err(retry) = take(&self.budget, LOOKUPS_PER_MINUTE, now) {
+                if let Err(retry) = self.budget.take(now) {
                     return Resolved::Busy(retry);
                 }
                 answer().await
@@ -246,14 +285,8 @@ impl CustomHosts {
         if now < known.refresh_at {
             return Next::Serve(record);
         }
-        if let Err(retry) = take(&self.refreshes, REFRESHES_PER_MINUTE, now) {
+        if let Err(retry) = self.refreshes.take(now) {
             known.refresh_at = now.saturating_add(retry);
-            let minute = now / 60;
-            if self.warned.swap(minute, Ordering::Relaxed) != minute {
-                tracing::warn!(
-                    "custom host refreshes for this minute are spent; serving expired answers"
-                );
-            }
             return Next::Serve(record);
         }
         known.refresh_at = now.saturating_add(REFRESH_LEASE_SECS);
@@ -261,13 +294,9 @@ impl CustomHosts {
     }
 }
 
-/// Take one lookup of `per_minute` from `budget` at `now`, or the seconds
-/// until one is free again.
-fn take(budget: &Mutex<Lookups>, per_minute: u32, now: u64) -> Result<(), u64> {
-    budget
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take(per_minute, now)
+/// Whether the last answer kept for `name` names a namespace, however old.
+fn was_named(hosts: &HashMap<String, Known>, name: &str) -> bool {
+    hosts.get(name).is_some_and(|k| k.record.is_some())
 }
 
 /// What `txt`, the lookup of `name`'s record, names. Keeps the answer in
@@ -283,6 +312,14 @@ async fn look_up(txt: TxtFuture, known: Arc<Cache>, name: String, now: u64) -> O
         Ok(records) => {
             let record = named(&records);
             let mut hosts = known.lock().unwrap_or_else(PoisonError::into_inner);
+            if record.is_none() && was_named(&hosts, &name) {
+                // The count tells a deleted record from one with a mistake.
+                tracing::info!(
+                    host = %name,
+                    records = records.len(),
+                    "custom host no longer names a namespace in DNS; refusing it"
+                );
+            }
             remember(&mut hosts, name, record.clone(), now);
             record
         }
@@ -308,7 +345,15 @@ fn fail(known: &Cache, name: String, error: &anyhow::Error, now: u64) -> Option<
     if held.is_some() {
         tracing::warn!(host = %name, %error, "custom host lookup failed; serving its last answer");
     } else {
-        tracing::debug!(host = %name, %error, "custom host lookup failed");
+        if was_named(&hosts, &name) {
+            tracing::warn!(
+                host = %name,
+                %error,
+                "custom host lookup failed and its last answer is too old to serve; refusing it"
+            );
+        } else {
+            tracing::debug!(host = %name, %error, "custom host lookup failed");
+        }
         remember(&mut hosts, name, None, now);
     }
     held

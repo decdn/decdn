@@ -4785,7 +4785,8 @@ async fn an_unknown_host_past_the_lookup_budget_gets_429() {
             }
         }
         let spent = spent.unwrap();
-        assert!(spent.header(header::RETRY_AFTER).is_some(), "{by_host}");
+        let retry: u64 = spent.header(header::RETRY_AFTER).unwrap().parse().unwrap();
+        assert!((1..=60).contains(&retry), "{by_host}: {retry}");
     }
     let named = request(&gateway, "decdn.test", known, &[]).await;
     assert_eq!(named.status, StatusCode::OK, "{}", named.body);

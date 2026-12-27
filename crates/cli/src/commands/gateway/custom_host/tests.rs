@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use iroh::dns::NameserverConfig;
 
 use super::*;
+use crate::logging::test_support::CapturedLog;
 
 /// A minute boundary, so a test's lookups share one budget minute.
 const NOW: u64 = 4_000_000_020;
@@ -177,6 +178,24 @@ async fn a_host_with_no_record_is_kept_unnamed_for_less_time() {
 }
 
 #[tokio::test]
+async fn a_failed_lookup_is_kept_as_unnamed() {
+    let names =
+        Turns::of(|_| Box::pin(async { Err(anyhow::anyhow!("the nameserver does not answer")) }));
+    let hosts = CustomHosts::new(names.clone());
+    for (now, lookups) in [
+        (NOW, 1),
+        (NOW + UNNAMED_SECS - 1, 1),
+        (NOW + UNNAMED_SECS, 2),
+    ] {
+        assert_eq!(
+            hosts.resolve("www.example.com", now).await,
+            Resolved::Unnamed
+        );
+        assert_eq!(names.lookups.load(Ordering::SeqCst), lookups);
+    }
+}
+
+#[tokio::test]
 async fn a_name_that_cannot_be_looked_up_costs_no_lookup() {
     let names = Names::of(&[]);
     let hosts = CustomHosts::new(names.clone());
@@ -230,9 +249,15 @@ impl Lookup for Turns {
     }
 }
 
-/// Spend `budget`'s `per_minute` lookups for the minute of `now`.
-fn spend(budget: &Mutex<Lookups>, per_minute: u32, now: u64) {
-    while take(budget, per_minute, now).is_ok() {}
+/// Poll `request` once: it starts its lookup, and has no answer yet.
+fn start(request: Pin<&mut impl Future<Output = Resolved>>) {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(request.poll(&mut cx).is_pending());
+}
+
+/// Spend `budget`'s lookups for the minute of `now`.
+fn spend(budget: &Budget, now: u64) {
+    while budget.take(now).is_ok() {}
 }
 
 #[tokio::test]
@@ -263,14 +288,14 @@ async fn a_known_host_serves_its_expired_answer_when_refreshes_are_spent() {
     assert_eq!(hosts.resolve("www.example.com", NOW).await, www(54));
     let expired = NOW + NAMED_SECS;
     for now in [expired, expired + STALE_SECS - 1] {
-        spend(&hosts.refreshes, REFRESHES_PER_MINUTE, now);
+        spend(&hosts.refreshes, now);
         assert_eq!(hosts.resolve("www.example.com", now).await, www(54));
         assert_eq!(names.lookups.load(Ordering::SeqCst), 1, "no lookup");
     }
     // Past its stale time it is unknown: the refreshes, whole again in this
     // minute, are not for it.
     let gone = expired + STALE_SECS;
-    spend(&hosts.budget, LOOKUPS_PER_MINUTE, gone);
+    spend(&hosts.budget, gone);
     assert_eq!(
         hosts.resolve("www.example.com", gone).await,
         Resolved::Busy(60)
@@ -294,15 +319,14 @@ async fn one_refresh_runs_at_a_time_for_a_host() {
     assert_eq!(hosts.resolve("www.example.com", NOW).await, www(54));
     let expired = NOW + NAMED_SECS;
     let mut refresh = Box::pin(hosts.resolve("www.example.com", expired));
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    assert!(refresh.as_mut().poll(&mut cx).is_pending());
+    start(refresh.as_mut());
     assert_eq!(names.lookups.load(Ordering::SeqCst), 2);
 
     let leased = expired + REFRESH_LEASE_SECS - 1;
     assert_eq!(hosts.resolve("www.example.com", leased).await, www(54));
     assert_eq!(names.lookups.load(Ordering::SeqCst), 2, "no second refresh");
 
-    // A refresh that never answers holds the host only for its lease.
+    // A refresh with no result yet holds the host only for its lease.
     drop(refresh);
     assert_eq!(hosts.resolve("www.example.com", leased + 1).await, www(55));
     assert_eq!(names.lookups.load(Ordering::SeqCst), 3);
@@ -323,8 +347,7 @@ async fn a_refresh_outlives_the_request_that_started_it() {
     assert_eq!(hosts.resolve("www.example.com", NOW).await, www(54));
     let expired = NOW + NAMED_SECS;
     let mut refresh = Box::pin(hosts.resolve("www.example.com", expired));
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    assert!(refresh.as_mut().poll(&mut cx).is_pending());
+    start(refresh.as_mut());
     // The client disconnects.
     drop(refresh);
     for _ in 0..5 {
@@ -348,7 +371,7 @@ async fn a_host_refreshes_once_the_budget_is_whole_again() {
     let hosts = CustomHosts::new(names.clone());
     assert_eq!(hosts.resolve("www.example.com", NOW).await, www(54));
     let expired = NOW + NAMED_SECS;
-    spend(&hosts.refreshes, REFRESHES_PER_MINUTE, expired);
+    spend(&hosts.refreshes, expired);
     assert_eq!(
         hosts.resolve("www.example.com", expired + 15).await,
         www(54)
@@ -383,8 +406,7 @@ async fn an_answer_from_the_cache_spends_no_refresh() {
         NOW,
     );
     let mut refresh = Box::pin(hosts.resolve("www.example.com", expired));
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    assert!(refresh.as_mut().poll(&mut cx).is_pending());
+    start(refresh.as_mut());
     // One host is fresh, and the other's refresh runs.
     for _ in 0..=REFRESHES_PER_MINUTE {
         hosts.resolve("fresh.example.com", expired).await;
@@ -401,7 +423,7 @@ async fn an_expired_unnamed_answer_takes_no_refresh() {
     let unnamed = hosts.resolve("missing.example.com", NOW).await;
     assert_eq!(unnamed, Resolved::Unnamed);
     let expired = NOW + UNNAMED_SECS;
-    spend(&hosts.budget, LOOKUPS_PER_MINUTE, expired);
+    spend(&hosts.budget, expired);
     assert_eq!(
         hosts.resolve("missing.example.com", expired).await,
         Resolved::Busy(60)
@@ -472,24 +494,98 @@ async fn a_refresh_that_panics_serves_the_expired_answer() {
 #[tokio::test(start_paused = true)]
 async fn a_failed_lookup_does_not_replace_another_requests_answer() {
     // The first lookup never answers.
-    let hosts = CustomHosts::new(Turns::of(|n| {
+    let names = Turns::of(|n| {
         Box::pin(async move {
             if n == 0 {
                 std::future::pending::<()>().await;
             }
             Ok(vec!["ns=54".to_owned()])
         })
-    }));
+    });
+    let hosts = CustomHosts::new(names.clone());
     let answers = tokio::join!(
         hosts.resolve("www.example.com", NOW),
         hosts.resolve("www.example.com", NOW)
     );
     assert_eq!(answers, (www(54), www(54)));
-    assert_eq!(hosts.resolve("www.example.com", NOW + 4).await, www(54));
+    let fresh = NOW + NAMED_SECS - 1;
+    assert_eq!(hosts.resolve("www.example.com", fresh).await, www(54));
+    assert_eq!(names.lookups.load(Ordering::SeqCst), 2, "still fresh");
 }
 
-/// A nameserver that answers every query with `rcode` and no records.
-async fn nameserver(rcode: u8) -> std::net::SocketAddr {
+/// The lines of `log` that hold `text`.
+fn lines(log: &CapturedLog, text: &str) -> Vec<String> {
+    let held = log.text();
+    let found = held.lines().filter(|line| line.contains(text));
+    found.map(str::to_owned).collect()
+}
+
+#[tokio::test]
+async fn a_warning_tells_when_a_failing_host_stops_serving() {
+    let log = CapturedLog::default();
+    let _guard = log.install();
+    let hosts = CustomHosts::new(Turns::of(|n| {
+        Box::pin(async move {
+            anyhow::ensure!(n == 0, "the nameserver does not answer");
+            Ok(vec!["ns=54".to_owned()])
+        })
+    }));
+    let gone = NOW + NAMED_SECS + STALE_SECS;
+    for now in [NOW, gone, gone + UNNAMED_SECS] {
+        hosts.resolve("www.example.com", now).await;
+    }
+    hosts.resolve("stranger.example.com", NOW).await;
+    let stopped = lines(&log, "too old to serve");
+    assert_eq!(stopped.len(), 1, "once for each outage: {stopped:?}");
+    assert!(stopped[0].contains(" WARN "), "{stopped:?}");
+    assert!(stopped[0].contains("www.example.com"), "{stopped:?}");
+}
+
+#[tokio::test]
+async fn a_log_line_tells_when_a_host_loses_its_record() {
+    let log = CapturedLog::default();
+    let _guard = log.install();
+    let hosts = CustomHosts::new(Turns::of(|n| {
+        Box::pin(async move { Ok(vec![if n == 0 { "ns=54" } else { "ns=x" }.to_owned()]) })
+    }));
+    for now in [NOW, NOW + NAMED_SECS, NOW + NAMED_SECS + UNNAMED_SECS] {
+        hosts.resolve("www.example.com", now).await;
+    }
+    hosts.resolve("stranger.example.com", NOW).await;
+    let lost = lines(&log, "no longer names a namespace");
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert!(lost[0].contains(" INFO "), "{lost:?}");
+    assert!(lost[0].contains("www.example.com"), "{lost:?}");
+    assert!(lost[0].contains("records=1"), "{lost:?}");
+}
+
+#[tokio::test]
+async fn a_spent_budget_warns_once_a_minute() {
+    let log = CapturedLog::default();
+    let _guard = log.install();
+    let hosts = CustomHosts::new(Names::of(&[
+        ("a.example.com", &["ns=1"]),
+        ("b.example.com", &["ns=2"]),
+    ]));
+    hosts.resolve("a.example.com", NOW).await;
+    hosts.resolve("b.example.com", NOW).await;
+    for now in [NOW + NAMED_SECS, NOW + NAMED_SECS + 60] {
+        spend(&hosts.budget, now);
+        spend(&hosts.refreshes, now);
+        for host in ["a", "b", "c", "d"] {
+            hosts.resolve(&format!("{host}.example.com"), now).await;
+        }
+    }
+    for text in ["custom host refreshes", "lookups of unknown hosts"] {
+        let spent = lines(&log, text);
+        assert_eq!(spent.len(), 2, "one for each minute: {spent:?}");
+        assert!(spent[0].contains(" WARN "), "{spent:?}");
+    }
+}
+
+/// A nameserver that answers every query with `rcode`, and one TXT record
+/// made of `strings` when there are any.
+async fn nameserver(rcode: u8, strings: &'static [&'static str]) -> std::net::SocketAddr {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     tokio::spawn(async move {
@@ -501,8 +597,19 @@ async fn nameserver(rcode: u8) -> std::net::SocketAddr {
             let mut answer = buf[..12 + name + 1 + 4].to_vec();
             answer[2] |= 0x80;
             answer[3] = 0x80 | rcode;
-            // One question and no records of any kind.
+            // One question, and no records of any kind yet.
             answer[4..12].copy_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+            if !strings.is_empty() {
+                answer[7] = 1;
+                let data: Vec<u8> = strings
+                    .iter()
+                    .flat_map(|s| std::iter::once(u8::try_from(s.len()).unwrap()).chain(s.bytes()))
+                    .collect();
+                // The question's name, type TXT, class IN, a TTL of 60 seconds.
+                answer.extend([0xc0, 12, 0, 16, 0, 1, 0, 0, 0, 60]);
+                answer.extend(u16::try_from(data.len()).unwrap().to_be_bytes());
+                answer.extend(data);
+            }
             socket.send_to(&answer, from).await.unwrap();
         }
     });
@@ -510,12 +617,12 @@ async fn nameserver(rcode: u8) -> std::net::SocketAddr {
 }
 
 #[tokio::test]
-async fn dns_tells_a_missing_record_from_a_fault() {
+async fn dns_tells_a_record_from_none_and_from_a_fault() {
     const NO_ERROR: u8 = 0;
     const SERVER_FAILURE: u8 = 2;
     const NAME_ERROR: u8 = 3;
-    let txt = async |rcode| {
-        let addr = nameserver(rcode).await;
+    let txt = async |rcode, strings| {
+        let addr = nameserver(rcode, strings).await;
         let server = NameserverConfig::udp(addr.ip()).with_port(addr.port());
         // Without this, a server failure goes on to public resolvers.
         let resolver = iroh::dns::DnsResolver::builder()
@@ -524,54 +631,57 @@ async fn dns_tells_a_missing_record_from_a_fault() {
             .build();
         Dns(resolver).txt("_decdn.www.example.com".to_owned()).await
     };
-    assert_eq!(txt(NO_ERROR).await.unwrap(), Vec::<String>::new());
-    assert_eq!(txt(NAME_ERROR).await.unwrap(), Vec::<String>::new());
-    assert!(txt(SERVER_FAILURE).await.is_err());
+    assert_eq!(
+        txt(NO_ERROR, &["ns=54 routes=", "https://routes.example.net"])
+            .await
+            .unwrap(),
+        ["ns=54 routes=https://routes.example.net"],
+        "a record's strings are joined"
+    );
+    assert_eq!(txt(NO_ERROR, &[]).await.unwrap(), Vec::<String>::new());
+    assert_eq!(txt(NAME_ERROR, &[]).await.unwrap(), Vec::<String>::new());
+    assert!(txt(SERVER_FAILURE, &[]).await.is_err());
 }
 
 #[tokio::test]
 async fn a_full_cache_drops_answers_that_cannot_serve_first() {
     let hosts = CustomHosts::new(Names::of(&[]));
-    let kept = |name: &str| hosts.known.lock().unwrap().contains_key(name);
+    let kept = |name: &str| {
+        let known = hosts.known.lock().unwrap();
+        known.get(name).map(|k| k.record.clone())
+    };
+    let keep = |name: &str, record, now| {
+        remember(
+            &mut hosts.known.lock().unwrap(),
+            name.to_owned(),
+            record,
+            now,
+        );
+    };
     let later = NOW + UNNAMED_SECS;
     // At `later`, one named answer is in the last second of its stale time
     // and one is just past it.
     let stale = later - NAMED_SECS - STALE_SECS + 1;
-    remember(
-        &mut hosts.known.lock().unwrap(),
-        "stale.example.com".into(),
-        Some(ns(5)),
-        stale,
-    );
-    remember(
-        &mut hosts.known.lock().unwrap(),
-        "gone.example.com".into(),
-        Some(ns(6)),
-        stale - 1,
-    );
+    keep("stale.example.com", Some(ns(5)), stale);
+    keep("gone.example.com", Some(ns(6)), stale - 1);
     for n in 2..MAX_HOSTS {
-        remember(
-            &mut hosts.known.lock().unwrap(),
-            format!("h{n}.example.com"),
-            None,
-            NOW,
-        );
+        keep(&format!("h{n}.example.com"), None, NOW);
     }
-    remember(
-        &mut hosts.known.lock().unwrap(),
-        "new.example.com".into(),
-        Some(ns(7)),
-        NOW,
+    keep("new.example.com", Some(ns(7)), NOW);
+    assert_eq!(
+        kept("new.example.com"),
+        None,
+        "every answer can still serve"
     );
-    assert!(!kept("new.example.com"), "every answer can still serve");
-    remember(
-        &mut hosts.known.lock().unwrap(),
-        "new.example.com".into(),
-        Some(ns(7)),
-        later,
+    keep("stale.example.com", Some(ns(8)), stale);
+    assert_eq!(
+        kept("stale.example.com"),
+        Some(Some(ns(8))),
+        "a full cache replaces a held name's answer"
     );
-    assert!(kept("new.example.com"));
-    assert!(kept("stale.example.com"), "it can still serve");
-    assert!(!kept("gone.example.com"));
+    keep("new.example.com", Some(ns(7)), later);
+    assert_eq!(kept("new.example.com"), Some(Some(ns(7))));
+    assert!(kept("stale.example.com").is_some(), "it can still serve");
+    assert_eq!(kept("gone.example.com"), None);
     assert_eq!(hosts.known.lock().unwrap().len(), 2);
 }
