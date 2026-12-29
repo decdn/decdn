@@ -315,9 +315,13 @@ job (path-filtered to `contracts/**`) regenerates the snapshot under `FOUNDRY_PR
 contract change moves gas, regenerate the committed snapshot in the **same PR**:
 
 ```bash
-cd contracts && FOUNDRY_PROFILE=ci forge snapshot --snap .gas-snapshot
+cd contracts && FOUNDRY_PROFILE=ci forge snapshot --force --snap .gas-snapshot
 git add .gas-snapshot
 ```
+
+Use the pinned Foundry version, and keep `--force`: `via_ir` output varies with the set of files
+one compiler run takes, so an incremental build gives different gas for some tests. CI builds the
+whole tree for the same reason.
 
 The gate compares only the deterministic (non-fuzz) entries — lines containing `runs:`
 (fuzz mean/median, invariant call counts) are stripped before the diff. Foundry's fuzz μ/~ gas
