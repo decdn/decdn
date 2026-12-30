@@ -271,8 +271,8 @@ fn with_coverage(mut c: Candidate, coverage: Coverage) -> Candidate {
 /// than being dropped or averaged during ranking.
 #[test]
 fn rank_candidates_carries_each_candidates_fresh_open_coverage() {
-    let block0 = Coverage::from_block_indices(2, [0].into_iter());
-    let block1 = Coverage::from_block_indices(2, [1].into_iter());
+    let block0 = Coverage::from_ranges(Some(0..1));
+    let block1 = Coverage::from_ranges(Some(1..2));
     // Distinct scores so ordering is deterministic without the tie-breaker.
     let holder0 = with_coverage(make_candidate(1, 100, 10, 1.0), block0.clone());
     let holder1 = with_coverage(make_candidate(2, 200, 10, 1.0), block1.clone());

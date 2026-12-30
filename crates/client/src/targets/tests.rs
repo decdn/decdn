@@ -944,9 +944,9 @@ fn failover_order_empty_when_no_holder_and_no_non_holder() {
 #[test]
 fn failover_order_coverage_by_node_carries_each_holders_real_coverage() {
     let mut h1 = holder(1, 100.0);
-    h1.coverage = decdn_protocol::Coverage::from_block_indices(2, [0].into_iter());
+    h1.coverage = decdn_protocol::Coverage::from_ranges(Some(0..1));
     let mut h2 = holder(2, 200.0);
-    h2.coverage = decdn_protocol::Coverage::from_block_indices(2, [1].into_iter());
+    h2.coverage = decdn_protocol::Coverage::from_ranges(Some(1..2));
 
     let out = super::failover_order(&[h1.clone(), h2.clone()], &[], warming_params(false));
 
@@ -1492,7 +1492,7 @@ async fn a_not_found_with_held_blocks_is_a_partial_holder() -> anyhow::Result<()
     use crate::opened::fake_node::{Answer, FakeNode};
     let blob = served_blob();
     let hash = *blake3::hash(&blob).as_bytes();
-    let held = decdn_protocol::Coverage::from_block_indices(4, [0, 1].into_iter());
+    let held = decdn_protocol::Coverage::from_ranges(Some(0..2));
     let full = FakeNode::spawn(
         Answer::Serve {
             blob: blob.clone(),

@@ -112,9 +112,9 @@ pub struct CachedCandidate {
 // The guard against retaining signed statements is the exhaustive struct
 // literal at the single write site (no `..`, so any new field must be populated
 // there — sending the author back to the module doc). `CachedCandidate` does not
-// derive `Copy`: `Coverage` wraps a `Vec<u8>`, which cannot be `Copy`. A
+// derive `Copy`: `Coverage` wraps a `Vec`, which cannot be `Copy`. A
 // footprint-ceiling `size_of` assert would only ever bound the fixed head, not
-// the heap the coverage bitmap owns, so this struct carries none. A
+// the heap the coverage ranges own, so this struct carries none. A
 // `Signature`/`StreamResponse` field is still caught at the write site, which is
 // where the invariant actually lives.
 
@@ -207,8 +207,8 @@ impl CandidateCache {
     /// rebuilds `Candidate`s from this, which means an `await` on `region_of(..)`
     /// per provider, and holding a `std::sync::Mutex` guard across an await is
     /// exactly the hazard `clippy::await_holding_lock` exists for. At ≤10 small
-    /// providers — each a triple plus a coverage bitmap sized to the blob's
-    /// block count — the clone is not worth arguing about.
+    /// providers — each a triple plus a coverage of at most
+    /// [`decdn_protocol::coverage::MAX_COVERAGE_RANGES`] ranges — the clone is not worth arguing about.
     #[must_use]
     pub fn get(&self, hash: &Hash) -> Option<Vec<CachedCandidate>> {
         let now = Instant::now();

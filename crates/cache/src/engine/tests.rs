@@ -4412,6 +4412,62 @@ async fn admit_bao_stream_rejects_corrupt_bao() {
 
 // -- coverage: cached-block derivation (#1506) --
 
+/// `covered_blocks` against each block taken alone: a block is covered when no
+/// chunk of it is missing. Every pair of present ranges with ends at, or one
+/// chunk off, a block bound or the blob's end.
+#[test]
+fn covered_blocks_are_the_blocks_with_no_missing_chunk() {
+    let per = chunks_per_block();
+    let span = |start: u64, end: u64| {
+        ChunkRanges::from(bao_tree::ChunkNum(start)..bao_tree::ChunkNum(end))
+    };
+    for total_chunks in [per, 3 * per, 3 * per + 7] {
+        // A last chunk of one byte.
+        let size = (total_chunks - 1) * BAO_CHUNK_BYTES + 1;
+        let blocks = decdn_protocol::num_blocks(size);
+        let mut bounds: Vec<u64> = (0..=blocks)
+            .flat_map(|b| [(b * per).saturating_sub(1), b * per, b * per + 1])
+            .chain([total_chunks - 1, total_chunks])
+            .filter(|&chunk| chunk <= total_chunks)
+            .collect();
+        bounds.sort_unstable();
+        bounds.dedup();
+        for (i, &a) in bounds.iter().enumerate() {
+            for (j, &b) in bounds.iter().enumerate().skip(i) {
+                for &c in bounds.iter().skip(j) {
+                    let present = span(a, b) | span(c, total_chunks);
+                    let want = (0..blocks).filter(|&block| {
+                        let end = ((block + 1) * per).min(total_chunks);
+                        (span(block * per, end) - &present).is_empty()
+                    });
+                    assert_eq!(
+                        covered_blocks(size, &present),
+                        decdn_protocol::Coverage::from_ranges(want.map(|b| b..b + 1)),
+                        "{total_chunks} chunks, present {present:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The derivation reads the present ranges, so a blob of 2^38 blocks costs what
+/// a small one does.
+#[test]
+fn covered_blocks_of_a_huge_blob_are_a_few_ranges() {
+    let per = chunks_per_block();
+    let blocks = decdn_protocol::num_blocks(u64::MAX);
+    assert_eq!(
+        covered_blocks(u64::MAX, &ChunkRanges::all()),
+        decdn_protocol::Coverage::full(blocks)
+    );
+    let hole = ChunkRanges::from(bao_tree::ChunkNum(5 * per)..bao_tree::ChunkNum(5 * per + 1));
+    assert_eq!(
+        covered_blocks(u64::MAX, &(ChunkRanges::all() - hole)).ranges(),
+        [0..5, 6..blocks]
+    );
+}
+
 #[tokio::test]
 async fn coverage_of_absent_hash_is_empty() {
     let tmp = tempfile::tempdir().unwrap();

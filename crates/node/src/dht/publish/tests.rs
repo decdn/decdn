@@ -1780,28 +1780,35 @@ fn entry_ordering_is_due_us_first() {
     assert!(b < a);
 }
 
-/// A blob with more discovery blocks than a coverage bitmap names on the wire
-/// still publishes a record that decodes: its coverage is cut to the first
-/// `MAX_COVERAGE_BLOCKS` blocks. Tiny blocks stand in for a blob past 100 GiB.
+/// A partial holder of more runs of blocks than a record names publishes its
+/// largest runs, in a record that decodes. Every run it names is one it holds.
 #[tokio::test]
-async fn an_oversized_blobs_record_coverage_is_cut_for_the_wire() -> anyhow::Result<()> {
-    let _blocks = decdn_protocol::override_discovery_block_bytes_for_test(1024);
-    let blocks = decdn_protocol::coverage::MAX_COVERAGE_BLOCKS + 8;
-    let payload: &'static [u8] =
-        Box::leak(vec![0x5Au8; usize::try_from(blocks)? * 1024].into_boxed_slice());
-    let hash = decdn_cache::Hash::new(payload);
-    let tmp = tempfile::tempdir()?;
-    let cache =
-        decdn_cache::CacheEngine::open(tmp.path(), vec![stub_origin(payload, true)], 16).await?;
-    cache.insert_blob(payload.to_vec()).await?;
+async fn a_fragmented_holders_record_names_its_largest_runs() -> anyhow::Result<()> {
+    let group = decdn_bao_range::CHUNK_GROUP_BYTES;
+    let _blocks = decdn_protocol::override_discovery_block_bytes_for_test(group);
+    // Runs of one block, then as many of two as a record names, each with a
+    // hole after it.
+    let max = u64::try_from(decdn_protocol::coverage::MAX_COVERAGE_RANGES)?;
+    let small = (0..4).map(|i| 2 * i..2 * i + 1);
+    let large = (0..max).map(|i| 8 + 3 * i..10 + 3 * i);
+    let held: Vec<std::ops::Range<u64>> = small.chain(large.clone()).collect();
+    let total = (8 + 3 * max) * group;
+    let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
+    let hash = decdn_cache::Hash::from(root);
 
-    let coverage = fetch_coverage(&cache, ContentHash::from_bytes(*hash.as_bytes())).await;
-    assert!(coverage.covers(0), "the held blob is advertised");
-    assert!(coverage.covers(decdn_protocol::coverage::MAX_COVERAGE_BLOCKS - 1));
-    assert!(
-        !coverage.covers(decdn_protocol::coverage::MAX_COVERAGE_BLOCKS),
-        "a block past the wire bound is left out"
-    );
+    let tmp = tempfile::tempdir()?;
+    let cache = decdn_cache::CacheEngine::open(tmp.path(), vec![], 16).await?;
+    for run in &held {
+        let (off, len) = (run.start * group, (run.end - run.start) * group);
+        let (_, ranges, bao) = bao_for(root, &plaintext, outboard.clone(), off, len, total);
+        cache.admit_bao(hash, ranges, bao).await?;
+    }
+    let proof = decdn_bao_range::encode_outboard(plaintext.as_slice(), total)?.size_proof;
+    anyhow::ensure!(cache.keep_size_proof(hash, total, &proof).await);
+    assert_eq!(cache.coverage(hash).await?.ranges(), held);
+
+    let coverage = fetch_coverage(&cache, ContentHash::from_bytes(root)).await;
+    assert_eq!(coverage.ranges(), large.collect::<Vec<_>>());
     let wire = postcard::to_allocvec(&coverage)?;
     let decoded: Coverage = postcard::from_bytes(&wire)?;
     assert_eq!(decoded, coverage, "the record's coverage decodes");

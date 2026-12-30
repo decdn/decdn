@@ -1,15 +1,17 @@
 //! Coverage-map helpers and the acquire loop's planner over them (#1506).
 //!
-//! The planner walks the [`decdn_protocol::Coverage`] discovery bitmaps of
-//! the lanes against a byte-range gap and SPREADS it across every lane that
-//! covers it, so all lanes run concurrently (`spread_segments`).
+//! The planner walks the [`decdn_protocol::Coverage`] of the lanes against a
+//! byte-range gap and SPREADS it across every lane that covers it, so all
+//! lanes run concurrently (`spread_segments`). It works on ranges of discovery
+//! blocks, so its cost tracks the number of ranges, never the size of the blob.
 //!
 //! The caller's ranking (`rank`) is passed in as source indices, best first;
 //! the planner breaks ties by it and ranks nothing on its own.
 
 use bao_tree::{ChunkNum, ChunkRanges};
 use decdn_protocol::{Coverage, discovery_block_bytes, num_blocks};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::ops::Range;
 
 /// Bao chunk size in bytes — the [`ChunkNum`] unit, fixed by `bao-tree`.
 const BAO_CHUNK_BYTES: u64 = 1024;
@@ -33,7 +35,7 @@ pub(crate) struct SourceCoverage {
     /// The caller's opaque handle for this source — a position in its own
     /// candidate list. This module carries it through untouched.
     pub(crate) source_ix: usize,
-    /// The discovery-block bitmap this source advertises.
+    /// The discovery blocks this source advertises.
     pub(crate) coverage: Coverage,
 }
 
@@ -56,9 +58,11 @@ pub(crate) struct CoveredRun {
     pub(crate) source_ix: usize,
 }
 
-/// The byte-offset start of discovery block `block`.
-fn block_offset(block: u32) -> u64 {
-    u64::from(block) * discovery_block_bytes()
+/// The byte-offset start of discovery block `block`, or `u64::MAX` for a block
+/// that starts past it.
+#[allow(clippy::missing_const_for_fn)] // see `chunks_per_block`
+fn block_offset(block: u64) -> u64 {
+    block.saturating_mul(discovery_block_bytes())
 }
 
 /// The tight byte extent of `gap` within `[lo, hi)`: the lowest missing byte at or
@@ -86,53 +90,40 @@ fn gap_extent(gap: &ChunkRanges, lo: u64, hi: u64) -> Option<(u64, u64)> {
     (end > start).then_some((start, end))
 }
 
-/// The discovery blocks, below `blocks`, that `gap` can touch: from the block
-/// of its first chunk through the block of its last. A planner walks only
-/// these, so its work tracks the gap, never the size of the blob. An
+/// The discovery blocks, below `blocks`, that `gap` has a chunk in. An
 /// open-ended gap runs to `blocks`.
-fn touched_blocks(gap: &ChunkRanges, blocks: u32) -> std::ops::Range<u32> {
-    let bounds = gap.boundaries();
-    let Some(first) = bounds.first() else {
-        return 0..0;
-    };
+fn touched_blocks(gap: &ChunkRanges, blocks: u64) -> Coverage {
     let per = chunks_per_block();
-    let lo = u32::try_from(first.0 / per).unwrap_or(u32::MAX).min(blocks);
-    let hi = match bounds.last() {
-        Some(end) if bounds.len().is_multiple_of(2) => {
-            u32::try_from(end.0.div_ceil(per)).unwrap_or(u32::MAX)
-        }
-        _ => blocks,
-    };
-    lo..hi.min(blocks)
+    Coverage::from_ranges(gap.boundaries().chunks(2).filter_map(|bounds| {
+        let start = bounds.first()?.0 / per;
+        let end = bounds.get(1).map_or(blocks, |end| end.0.div_ceil(per));
+        Some(start..end.min(blocks))
+    }))
 }
 
-/// The chunk-range span of discovery block `block`: `block * 65536` through
-/// `(block + 1) * 65536`, exclusive, in [`ChunkNum`] units.
-fn block_chunks(block: u32) -> ChunkRanges {
+/// The chunk-range span of discovery blocks `blocks`: `start * 65536` through
+/// `end * 65536`, exclusive, in [`ChunkNum`] units.
+fn block_chunks(blocks: &Range<u64>) -> ChunkRanges {
     let per = chunks_per_block();
-    let start = u64::from(block) * per;
-    let end = start + per;
-    ChunkRanges::from(ChunkNum(start)..ChunkNum(end))
+    let chunk = |block: u64| ChunkNum(block.saturating_mul(per));
+    ChunkRanges::from(chunk(blocks.start)..chunk(blocks.end))
 }
 
-/// Build the [`CoveredRun`] spanning discovery blocks `[start_block,
-/// last_block]` inclusive, CLAMPED to the byte extent `gap` actually misses
-/// inside that block span (#1506). A block span the gap covers in full yields
-/// the whole block span (its end clamped to `total_bytes`); one the gap touches
-/// only partially yields exactly the in-gap slice. Every block in `[start_block,
-/// last_block]` intersects the gap by construction, so the extent is non-empty;
-/// the whole block span is a defensive fallback that never triggers.
+/// Build the [`CoveredRun`] spanning discovery blocks `blocks`, CLAMPED to the
+/// byte extent `gap` actually misses inside that block span (#1506). A block
+/// span the gap covers in full yields the whole block span (its end clamped to
+/// `total_bytes`); one the gap touches only partially yields exactly the in-gap
+/// slice. Every block in `blocks` intersects the gap by construction, so the
+/// extent is non-empty; the whole block span is a defensive fallback that never
+/// triggers.
 fn run_from(
     source_ix: usize,
-    start_block: u32,
-    last_block: u32,
+    blocks: &Range<u64>,
     total_bytes: u64,
     gap: &ChunkRanges,
 ) -> CoveredRun {
-    let block_lo = block_offset(start_block);
-    let block_hi = block_offset(last_block)
-        .saturating_add(discovery_block_bytes())
-        .min(total_bytes);
+    let block_lo = block_offset(blocks.start);
+    let block_hi = block_offset(blocks.end).min(total_bytes);
     let (offset, end) = gap_extent(gap, block_lo, block_hi).unwrap_or((block_lo, block_hi));
     CoveredRun {
         offset,
@@ -155,17 +146,8 @@ pub(crate) fn covers_byte_range(
     len: u64,
     total_bytes: u64,
 ) -> bool {
-    if len == 0 {
-        return true;
-    }
     let end = start.saturating_add(len).min(total_bytes);
-    if end <= start {
-        return true;
-    }
-    let block_bytes = discovery_block_bytes();
-    let first_block = u32::try_from(start / block_bytes).unwrap_or(u32::MAX);
-    let last_block = u32::try_from((end - 1) / block_bytes).unwrap_or(u32::MAX);
-    (first_block..=last_block).all(|b| coverage.covers(b))
+    end <= start || coverage.covers_byte_range(start, end)
 }
 
 /// The start of the longest suffix of the byte range `[start, start + len)`
@@ -189,16 +171,8 @@ pub(crate) fn covered_suffix_start(
     if end <= start {
         return Some(start);
     }
-    let block_bytes = discovery_block_bytes();
-    let first_block = u32::try_from(start / block_bytes).unwrap_or(u32::MAX);
-    let mut block = u32::try_from((end - 1) / block_bytes).unwrap_or(u32::MAX);
-    if !coverage.covers(block) {
-        return None;
-    }
-    while block > first_block && coverage.covers(block - 1) {
-        block -= 1;
-    }
-    Some(u64::from(block).saturating_mul(block_bytes).max(start))
+    let held = coverage.range_at((end - 1) / discovery_block_bytes())?;
+    Some(block_offset(held.start).max(start))
 }
 
 /// The chunks of `chunks` that lie in discovery blocks `coverage` holds.
@@ -208,8 +182,9 @@ pub(crate) fn covered_part(
     total_bytes: u64,
 ) -> ChunkRanges {
     let mut held = ChunkRanges::empty();
-    for block in touched_blocks(chunks, num_blocks(total_bytes)).filter(|&b| coverage.covers(b)) {
-        held |= block_chunks(block);
+    let touched = touched_blocks(chunks, num_blocks(total_bytes));
+    for blocks in coverage.intersection(&touched).ranges() {
+        held |= block_chunks(blocks);
     }
     chunks & &held
 }
@@ -227,15 +202,15 @@ pub(crate) fn covered_part(
 /// it, or its share is full — the block goes to whichever candidate currently
 /// holds the fewest assigned blocks (spreading the load), tied-broken by `rank`.
 /// A block only one source covers always lands on that source, whatever its share.
-/// A block no source covers contributes its gap-intersecting chunks to
-/// `uncovered`. Each run is clamped to the bytes the gap misses inside its
-/// block span.
+/// Where every candidate's share is full, the blocks left are split evenly
+/// between the candidates. A block no source covers contributes its
+/// gap-intersecting chunks to `uncovered`. Each run is clamped to the bytes the
+/// gap misses inside its block span.
 ///
-/// The share cap is what turns the old block-by-block round-robin — which
-/// fragmented a whole-blob fan-out across N full holders into one single-block
-/// run per block (then `blocks × N` scheduler segments) — into ~N contiguous runs,
-/// one span per holder. A gap smaller than the source count still spreads across
-/// as many lanes as it has blocks.
+/// The share cap gives a whole-blob fan-out across N full holders ~N contiguous
+/// runs, one span per holder. A gap smaller than the source count still spreads
+/// across as many lanes as it has blocks. The walk steps over spans of blocks
+/// with the same candidates, not over single blocks.
 #[must_use]
 pub(crate) fn spread_segments(
     gap: &ChunkRanges,
@@ -245,24 +220,30 @@ pub(crate) fn spread_segments(
 ) -> (Vec<CoveredRun>, ChunkRanges) {
     let touched = touched_blocks(gap, num_blocks(total_bytes));
     let mut uncovered = ChunkRanges::empty();
-    let mut candidates_by_block: Vec<(u32, Vec<usize>)> = Vec::new();
-    let mut is_uncovered: HashSet<u32> = HashSet::new();
+    let mut candidates_by_span: Vec<(Range<u64>, Vec<usize>)> = Vec::new();
 
-    for block in touched.clone() {
-        let chunks = block_chunks(block);
-        if !gap.intersects(&chunks) {
+    // Cut the touched blocks wherever a coverage starts or ends: every block of
+    // a span between two cuts has the same candidates.
+    let mut cuts: Vec<u64> = std::iter::once(&touched)
+        .chain(sources.iter().map(|s| &s.coverage))
+        .flat_map(Coverage::ranges)
+        .flat_map(|r| [r.start, r.end])
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    for (&start, &end) in cuts.iter().zip(cuts.iter().skip(1)) {
+        if !touched.covers(start) {
             continue;
         }
         let candidates: Vec<usize> = sources
             .iter()
-            .filter(|s| s.coverage.covers(block))
+            .filter(|s| s.coverage.covers(start))
             .map(|s| s.source_ix)
             .collect();
         if candidates.is_empty() {
-            uncovered |= &chunks & gap;
-            is_uncovered.insert(block);
+            uncovered |= &block_chunks(&(start..end)) & gap;
         } else {
-            candidates_by_block.push((block, candidates));
+            candidates_by_span.push((start..end, candidates));
         }
     }
 
@@ -271,64 +252,66 @@ pub(crate) fn spread_segments(
     // on to a fresh source; keeping it as the sticky bound is what produces
     // contiguous multi-block runs (one span per source) instead of a round-robin
     // fragment per block.
-    let n_sources = sources.len().max(1);
-    let target_share = candidates_by_block.len().div_ceil(n_sources).max(1);
+    let n_sources = u64::try_from(sources.len()).unwrap_or(u64::MAX).max(1);
+    let covered_blocks: u64 = candidates_by_span
+        .iter()
+        .map(|(s, _)| s.end - s.start)
+        .sum();
+    let target_share = covered_blocks.div_ceil(n_sources).max(1);
     // `rank` lists source indices best-first; invert it once so the tie-break in
     // the assignment loop below reads a source's rank position in O(1) instead of
-    // scanning `rank` per candidate per block.
+    // scanning `rank` per candidate per span.
     let rank_pos_by_source: HashMap<usize, usize> = rank
         .iter()
         .enumerate()
         .map(|(pos, &src)| (src, pos))
         .collect();
-    let mut assigned_count: HashMap<usize, usize> = HashMap::new();
-    let mut assignment: HashMap<u32, usize> = HashMap::new();
-    let mut current: Option<usize> = None;
-    for (block, candidates) in &candidates_by_block {
-        let stick = current.filter(|src| {
-            candidates.contains(src) && assigned_count.get(src).copied().unwrap_or(0) < target_share
-        });
-        let chosen = stick.or_else(|| {
-            candidates.iter().copied().min_by_key(|src| {
-                let load = assigned_count.get(src).copied().unwrap_or(0);
-                let rank_pos = rank_pos_by_source.get(src).copied().unwrap_or(usize::MAX);
-                (load, rank_pos)
-            })
-        });
-        if let Some(src) = chosen {
-            assignment.insert(*block, src);
-            *assigned_count.entry(src).or_insert(0) += 1;
-            current = Some(src);
+    let mut assigned_count: HashMap<usize, u64> = HashMap::new();
+    // Contiguous blocks on one source, in offset order.
+    let mut assigned: Vec<(usize, Range<u64>)> = Vec::new();
+    for (mut span, candidates) in candidates_by_span {
+        // What one candidate takes of this span once all of them hold their
+        // share: an even part of the blocks left, so the span ends in at most
+        // one more run per candidate.
+        let mut over_share = None;
+        while !span.is_empty() {
+            let load = |src: &usize| assigned_count.get(src).copied().unwrap_or(0);
+            let stick = assigned
+                .last()
+                .map(|&(src, _)| src)
+                .filter(|src| candidates.contains(src) && load(src) < target_share);
+            let chosen = stick.or_else(|| {
+                candidates.iter().copied().min_by_key(|src| {
+                    let rank_pos = rank_pos_by_source.get(src).copied().unwrap_or(usize::MAX);
+                    (load(src), rank_pos)
+                })
+            });
+            let Some(src) = chosen else { break };
+            let left = span.end - span.start;
+            let room = target_share.saturating_sub(load(&src));
+            let take = if room > 0 {
+                room.min(left)
+            } else {
+                let n_candidates = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
+                *over_share.get_or_insert(left.div_ceil(n_candidates))
+            }
+            .min(left);
+            let taken = span.start..span.start + take;
+            span.start = taken.end;
+            *assigned_count.entry(src).or_insert(0) += take;
+            match assigned.last_mut() {
+                Some((last_src, run)) if *last_src == src && run.end == taken.start => {
+                    run.end = taken.end;
+                }
+                _ => assigned.push((src, taken)),
+            }
         }
     }
 
-    let mut runs = Vec::new();
-    let mut current: Option<(usize, u32, u32)> = None;
-    for block in touched {
-        if let Some(&src) = assignment.get(&block) {
-            current = match current {
-                Some((cur_src, start, last))
-                    if cur_src == src && last.checked_add(1) == Some(block) =>
-                {
-                    Some((cur_src, start, block))
-                }
-                Some((cur_src, start, last)) => {
-                    runs.push(run_from(cur_src, start, last, total_bytes, gap));
-                    Some((src, block, block))
-                }
-                None => Some((src, block, block)),
-            };
-        } else if is_uncovered.contains(&block)
-            && let Some((cur_src, start, last)) = current.take()
-        {
-            runs.push(run_from(cur_src, start, last, total_bytes, gap));
-        }
-        // else: block does not intersect `gap` — leave `current` untouched.
-    }
-    if let Some((cur_src, start, last)) = current.take() {
-        runs.push(run_from(cur_src, start, last, total_bytes, gap));
-    }
-
+    let runs = assigned
+        .iter()
+        .map(|(src, blocks)| run_from(*src, blocks, total_bytes, gap))
+        .collect();
     (runs, uncovered)
 }
 

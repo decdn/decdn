@@ -5,7 +5,7 @@
 
 ## Context
 
-Content discovery answers: "which nodes currently hold blob H, and which byte ranges of it?" The answer drives both client→node delivery (client picks a node to stream from) and node→node pull-through (a node with a cache miss finds a provider to pull from). A holder that has only some ranges is serving supply too: disjoint ranges compose a blob from several partial holders, so discovery carries a coarse coverage bitmap, not a possession bool alone.
+Content discovery answers: "which nodes currently hold blob H, and which byte ranges of it?" The answer drives both client→node delivery (client picks a node to stream from) and node→node pull-through (a node with a cache miss finds a provider to pull from). A holder that has only some ranges is serving supply too: disjoint ranges compose a blob from several partial holders, so discovery carries coarse coverage ranges, not a possession bool alone.
 
 A **Kademlia-based content DHT** has the right properties for an incentive-driven CDN:
 
@@ -46,9 +46,9 @@ struct FindValueRequest {
     requester: NodeId,    // caller's NodeId (for routing table update)
 }
 
-/// Bit i set: the sender serves 64 MiB block i of the blob (ADR 005 § Coverage consistency).
+/// The 64 MiB blocks of the blob that the sender serves (ADR 005 § Coverage consistency).
 struct Coverage {
-    blocks: Vec<u8>,         // bit-packed, little-endian block index; at most 200 bytes
+    ranges: Vec<(u64, u64)>, // (start, end) block indices, end exclusive; at most 16 ranges
 }
 
 /// A seated origin's signed statement that it serves a hash in a namespace
@@ -126,7 +126,7 @@ Content records are stored in-memory at the K nodes closest to the hash in keysp
 | Record TTL | 1 hour | Bounds stale record lifetime after eviction |
 | Re-publish interval | jittered, mean 40 min, range [30 min, 50 min]; a record may go up to 5 min early to batch with others | Re-published while blob is held, before TTL expiry; jitter spreads the targeted-DoS cost on the receiver set across a 20-minute window per record |
 | Max providers per hash | 50 | Well above useful redundancy; bounds record size |
-| Max records per node | 1,000,000 | ~450 MB memory at max record size; typical records carry far smaller bitmaps |
+| Max records per node | 1,000,000 | ~500 MB memory at max record size; typical records carry one range |
 | Max records per publisher (per receiver) | 100,000 | Above the chunk count of a large bundle, so an honest heavy-caching publisher is never rejected |
 
 **Per-publisher quota and eviction.** The two caps compose as follows:
@@ -207,7 +207,7 @@ A refresh runs only while the node holds the blob. When the held attestation exp
 When a node verifies its first 64 MiB block of blob H (on any verified partial, not only on `Complete`), or its origin-held list names H, and the node holds a live, valid origin attestation for H:
 
 1. Identify the K+3 closest nodes to H from the local routing table. The three positions beyond K are overflow targets: an attacker who forces record expiry by suppressing receivers must take down K+3 hosts rather than K.
-2. Send each of them the entry `(H, coverage, attestation)` in a `BatchStoreRequest` with `holder: self.node_id`. `coverage` is the bitmap of the blocks of H that the holder serves now, and `attestation` is the origin attestation that the holder stores for H. A holder that serves no block of H sends no entry for it.
+2. Send each of them the entry `(H, coverage, attestation)` in a `BatchStoreRequest` with `holder: self.node_id`. `coverage` names the blocks of H that the holder serves now, and `attestation` is the origin attestation that the holder stores for H. A holder that serves no block of H sends no entry for it.
 3. Schedule the next re-publish at `T + uniform(30 min, 50 min)`, where `T` is the time the publisher last sent this record. The jitter is drawn independently per record, so the next re-publish window for a hash is not predictable from outside the publisher.
 
 **Re-publish.** Re-publish repeats steps 1-3 with a fresh draw. A missed slot (for example, local downtime) fires at the next scheduler tick and is not back-filled. Each re-publish carries the attestation that the holder holds at that time. A holder whose attestation expired publishes nothing for the hash. A publisher may send a record up to 5 minutes before its drawn time to batch it with other records for the same receiver. While the publisher has no backlog, the refresh gap of a record therefore stays between 25 and 50 minutes, inside the 1-hour TTL.
@@ -225,9 +225,9 @@ The first due record that has a full receiver ends the cycle. That record and ea
 
 **Batched STORE.** `BatchStoreRequest { entries, holder }` is the only message that publishes a record. A publisher with one record for a receiver sends a batch of one entry. The receiver checks `holder == authenticated QUIC NodeId` once for the batch and applies the other admission rules per hash: the per-publisher quota with two-tier eviction, the participating-operator check, the origin attestation check and the rate limit. The reply is `BatchStoreAck { results }` with per-hash outcomes in request order. Receiver-anchored TTL uses one `receive_us` for the batch.
 
-A batch holds at most 192 entries. A full entry is at most 347 bytes: a hash, a coverage bitmap of at most 200 bytes and an attestation of at most 113 bytes on the wire. A full batch is therefore at most 66,659 bytes, inside `MAX_DHT_FRAME`. A receiver closes the stream of a batch with more than 192 entries with `MALFORMED_MESSAGE`. One publisher sends one receiver at most 32 entries in a batch (see **Drain cycle** above).
+A batch holds at most 192 entries. A full entry is at most 338 bytes: a hash, a coverage of at most 193 bytes and an attestation of at most 113 bytes on the wire. A full batch is therefore at most 64,931 bytes, inside `MAX_DHT_FRAME`. A receiver closes the stream of a batch with more than 192 entries with `MALFORMED_MESSAGE`. One publisher sends one receiver at most 32 entries in a batch (see **Drain cycle** above).
 
-The coverage bitmap is bounded at 200 bytes at decode: 1,600 blocks, a 100 GiB blob. A longer bitmap names more blocks than any advertisable blob spans and is rejected as `MALFORMED_MESSAGE`. A larger blob is published as a bundle of smaller whole-file blobs. The bound is on representation, not on serving: a node may hold and serve a larger blob, but it cannot advertise partial coverage for it. The bitmap carries no block count, so a receiver clamps bit interpretation to the blob's own block count at query time and ignores spurious high bits.
+A coverage is a sorted list of block ranges. A whole blob is one range at any size, so a node can advertise a blob of any size, in whole or in part. The list has at most 16 ranges. Each range starts after the end of the range before it, with at least one block between them, and no range is empty. No range ends past block 2^38, the block count of the largest blob that a 64-bit size can state. A full list is therefore at most 193 bytes. The receiver rejects a list that breaks one of these rules as `MALFORMED_MESSAGE`. A holder that has more than 16 ranges of blocks advertises the 16 largest. It then claims less than it holds, which is safe: a requester can miss a range, but it does not ask for a block that the holder does not have. The list carries no block count, so a receiver ignores the blocks past the end of the blob.
 
 The receiving node MUST reject a batch whose `holder` does not equal the authenticated NodeId of the inbound QUIC connection. It closes the stream of that batch with `MALFORMED_MESSAGE`. iroh's QUIC handshake authenticates the connection against that key, so the equality check binds the record to its holder without a per-record signature. This holds because only the holder publishes its records, directly to the K-closest nodes. The receiver MUST also verify that `holder` is in its cached participating set for the current epoch ([ADR 019](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow)), and reject every record of a publisher outside it: each result in the `BatchStoreAck` is `false`. An address that claims a NodeId without its key cannot open a connection as that NodeId, so it cannot store under it. The receiver MUST also verify the record's origin attestation ([§ Origin Attestation](#origin-attestation)) and reject a record with an invalid attestation. The attestation is a seated origin's statement about the hash, so it stays valid when a holder other than the origin carries it. Receivers do **not** verify that the holder has the blob or that its `coverage` is accurate: that is the discovery open's job. A false STORE fails at the discovery open, and an inflated `coverage` wastes one requester's open, a reputation matter ([ADR 008](008-reputation.md#adr-008-reputation-system)). "Publisher" in this ADR means a node that publishes a DHT record. It is distinct from the on-chain content publisher ([ADR 002 § Publisher Identity and Namespaces](002-content-addressing.md#publisher-identity-and-namespaces)).
 

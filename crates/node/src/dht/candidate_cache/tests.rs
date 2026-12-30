@@ -15,7 +15,7 @@ fn p(byte: u8) -> CachedCandidate {
         rtt_ms: u32::from(byte),
         // A distinct one-block coverage per provider, so a round-trip that
         // dropped or aliased the field fails the `PartialEq` assertions.
-        coverage: Coverage::from_block_indices(8, std::iter::once(u32::from(byte % 8))),
+        coverage: Coverage::from_ranges(Some(u64::from(byte)..u64::from(byte) + 1)),
         total_bytes_hint: Some(u64::from(byte)),
     }
 }

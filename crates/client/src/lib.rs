@@ -266,6 +266,7 @@ pub(crate) mod rate_limited;
 /// The funding recovery step at the exhausted candidate set (ADR 003 § Funding
 /// recovery): the per-fetch [`recovery::RecoveryGate`] and its progress rule.
 pub mod recovery;
+mod refused_blocks;
 mod scheduler;
 // Docs live in `quote.rs` as `//!`, for the same reason as `sink` below.
 pub mod quote;

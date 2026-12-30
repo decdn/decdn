@@ -722,11 +722,10 @@ async fn a_discovered_holder_saying_not_found_is_never_absent() {
 }
 
 /// A discovered holder of `blocks` of a four-block blob only.
-fn partial(provider: Address, rtt_ms: f64, blocks: &[u32]) -> Holder {
+fn partial(provider: Address, rtt_ms: f64, blocks: &[u64]) -> Holder {
     Holder {
-        coverage: Some(decdn_protocol::Coverage::from_block_indices(
-            4,
-            blocks.iter().copied(),
+        coverage: Some(decdn_protocol::Coverage::from_ranges(
+            blocks.iter().map(|&b| b..b + 1),
         )),
         ..holder(provider, rtt_ms)
     }
@@ -852,8 +851,40 @@ async fn three_covered_refusals_drop_the_block_from_a_partial_holders_coverage()
     assert!(covers(&set, A, 1), "the count restarted with the drop");
 }
 
+/// An answer's coverage may name blocks past the blob's end. Once the size is
+/// proven, every coverage in the set ends there, known and joining later, so a
+/// claim past the end never reads as a wider one that lifts a bar.
+#[tokio::test(start_paused = true)]
+async fn a_coverage_past_the_blobs_end_is_cut_at_the_proven_size() {
+    let p = provider(vec![]);
+    let past_end = |end: u64| Holder {
+        coverage: Some(decdn_protocol::Coverage::from_ranges([0..1, 3..end])),
+        ..holder(A, 10.0)
+    };
+    let mut set = SourceSet::new(&p, [0; 32], Arc::default(), vec![past_end(1 << 38)]);
+    set.clip_coverage(4);
+    let ranges = |set: &SourceSet<'_, FakeProvider>| {
+        set.holder(A)
+            .and_then(|h| h.coverage.as_ref())
+            .map(|c| c.ranges().to_vec())
+    };
+    assert_eq!(ranges(&set), Some(vec![0..1, 3..4]));
+
+    say_not_found_in(
+        &mut set,
+        A,
+        block1(true),
+        super::ABSENT_AFTER_NOT_FOUND,
+        Instant::now(),
+    );
+    assert!(set.no_pull_through(A));
+    set.merge(vec![past_end(1 << 30)]);
+    assert_eq!(ranges(&set), Some(vec![0..1, 3..4]));
+    assert!(set.no_pull_through(A), "no block of the blob is new");
+}
+
 /// Whether `provider`'s coverage in `set` holds `block`.
-fn covers<P: SourceProvider>(set: &SourceSet<'_, P>, provider: Address, block: u32) -> bool {
+fn covers<P: SourceProvider>(set: &SourceSet<'_, P>, provider: Address, block: u64) -> bool {
     set.holder(provider)
         .and_then(|h| h.coverage.as_ref())
         .is_some_and(|c| c.covers(block))

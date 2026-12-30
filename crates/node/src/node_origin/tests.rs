@@ -811,7 +811,7 @@ fn holder(coverage: Coverage, total_bytes_hint: Option<u64>) -> Candidate {
 fn coverage_spans_needs_every_block_from_a_sized_holder() {
     let hash = [7u8; 32];
     let size = 3 * decdn_protocol::DISCOVERY_BLOCK_BYTES;
-    let blocks = |set: &[u32]| Coverage::from_block_indices(3, set.iter().copied());
+    let blocks = |set: &[u64]| Coverage::from_ranges(set.iter().map(|&b| b..b + 1));
 
     assert!(
         coverage_spans(hash, &[holder(Coverage::full(3), Some(size))]),
@@ -863,7 +863,7 @@ fn coverage_spans_needs_every_block_from_a_sized_holder() {
         !coverage_spans(hash, &[]),
         "an empty candidate set spans nothing"
     );
-    // A two-block holder whose wire bitmap also sets bit 2 claims nothing
+    // A two-block holder whose wire coverage also names block 2 claims nothing
     // past its own size, so a third block stays uncovered.
     let spurious = holder(
         Coverage::full(3),
@@ -871,8 +871,32 @@ fn coverage_spans_needs_every_block_from_a_sized_holder() {
     );
     assert!(
         !coverage_spans(hash, &[spurious, holder(blocks(&[0]), Some(size))]),
-        "a coverage bit past the holder's own block count does not count"
+        "a block past the holder's own block count does not count"
     );
+}
+
+/// Partial holders of a blob of any size span it together, and one block that
+/// none of them holds leaves the union open.
+#[test]
+fn partial_holders_span_a_huge_blob() {
+    let hash = [7u8; 32];
+    for size in [200u64 << 30, 1 << 58, u64::MAX] {
+        let blocks = decdn_protocol::num_blocks(size);
+        let part = |range| Coverage::from_ranges(Some(range));
+        let head = holder(part(0..blocks / 2), Some(size));
+        assert!(coverage_spans(
+            hash,
+            &[head.clone(), holder(part(blocks / 2..blocks), None)]
+        ));
+        assert!(!coverage_spans(
+            hash,
+            &[head.clone(), holder(part(blocks / 2 + 1..blocks), None)]
+        ));
+        assert!(
+            !coverage_spans(hash, &[head, holder(part(0..blocks), None)]),
+            "a refusal that claims every block counts none of them"
+        );
+    }
 }
 
 /// A refusal of a span to the end states no size, so its receiver cannot judge
@@ -883,13 +907,8 @@ fn coverage_spans_needs_every_block_from_a_sized_holder() {
 fn a_refusal_that_claims_every_block_does_not_close_the_union() {
     let hash = [7u8; 32];
     let size = 3 * decdn_protocol::DISCOVERY_BLOCK_BYTES;
-    let blocks = |set: &[u32]| Coverage::from_block_indices(3, set.iter().copied());
-    let liar = || {
-        holder(
-            Coverage::full(decdn_protocol::coverage::MAX_COVERAGE_BLOCKS),
-            None,
-        )
-    };
+    let blocks = |set: &[u64]| Coverage::from_ranges(set.iter().map(|&b| b..b + 1));
+    let liar = || holder(Coverage::full(decdn_protocol::num_blocks(u64::MAX)), None);
 
     assert!(
         !coverage_spans(hash, &[holder(blocks(&[0]), Some(size)), liar()]),

@@ -3653,21 +3653,14 @@ fn a_returned_credit_prices_to_what_its_proofs_claimed() {
     }
 }
 
-/// A blob past `MAX_DISCOVERABLE_BLOB_BYTES` is served with a coverage the
-/// payer decodes: `full_coverage` cuts the bitmap at the wire bound, and the
-/// served answer still agrees with the signed body for any span.
+/// A blob of any size is served with a coverage of one range, and the served
+/// answer agrees with the signed body for any span.
 #[test]
-fn full_coverage_of_a_blob_past_the_wire_bound_decodes() -> anyhow::Result<()> {
-    use decdn_protocol::coverage::{MAX_COVERAGE_BYTES, MAX_DISCOVERABLE_BLOB_BYTES};
-
-    let size = 10 * MAX_DISCOVERABLE_BLOB_BYTES;
+fn full_coverage_of_a_huge_blob_is_one_range() -> anyhow::Result<()> {
+    let size = 1 << 58;
     let coverage = super::fill::full_coverage(size);
+    anyhow::ensure!(coverage.ranges().len() == 1);
     let encoded = postcard::to_allocvec(&coverage)?;
-    anyhow::ensure!(
-        encoded.len() <= MAX_COVERAGE_BYTES + 2,
-        "{} B",
-        encoded.len()
-    );
     let decoded: decdn_protocol::Coverage = postcard::from_bytes(&encoded)?;
     let ext = decdn_protocol::client::StreamResponseExt::served(
         decdn_protocol::SizeProof::new(size, Vec::new())?,

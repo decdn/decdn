@@ -1354,7 +1354,7 @@ fn plan_cycle(
 /// operator-evict already removed.
 ///
 /// Origin-held counts, not just the local store. `CacheEngine::coverage`
-/// derives its bitmap from cached blocks only, but a discovery open answers
+/// derives its ranges from cached blocks only, but a discovery open answers
 /// origin-held content as held (the serve path's own-origin tier) — so a
 /// filesystem or pinned-origin hash that was never imported would be
 /// answered as held at open time and yet dropped here at its first due time,
@@ -1404,9 +1404,8 @@ async fn cache_still_holds(cache: &decdn_cache::CacheEngine, hash: &ContentHash)
 /// blocking on it; the hash stays scheduled and retries next cycle via the
 /// `cache_still_holds` due-time gate. Coverage the node cannot size under a
 /// size proof is no coverage: the node serves no blob it cannot prove the
-/// size of (ADR 005 § Bounded byte ranges), so it advertises none. The
-/// coverage is cut for the wire ([`Coverage::for_wire`]), so the record of a
-/// blob past `MAX_DISCOVERABLE_BLOB_BYTES` still decodes.
+/// size of (ADR 005 § Bounded byte ranges), so it advertises none. A record
+/// names the largest runs of blocks the node holds ([`Coverage::advertised`]).
 ///
 /// A hash in the origin-held index covers every block, cached or not: the node
 /// serves any block of it from its own origin (ADR 005 § Coverage
@@ -1414,8 +1413,7 @@ async fn cache_still_holds(cache: &decdn_cache::CacheEngine, hash: &ContentHash)
 async fn fetch_coverage(cache: &decdn_cache::CacheEngine, hash: ContentHash) -> Coverage {
     let h = iroh_blobs::Hash::from_bytes(*hash.as_bytes());
     if let Some(size) = cache.origin_held_size(h) {
-        let blocks = decdn_protocol::num_blocks(size);
-        return Coverage::for_wire(blocks, 0..blocks);
+        return Coverage::full(decdn_protocol::num_blocks(size));
     }
     match cache.coverage_sized(h).await {
         Ok((coverage, Some(size))) => {
@@ -1427,7 +1425,7 @@ async fn fetch_coverage(cache: &decdn_cache::CacheEngine, hash: ContentHash) -> 
                 );
                 return Coverage::empty();
             }
-            Coverage::for_wire(decdn_protocol::num_blocks(size), coverage.covered_blocks())
+            coverage.advertised(None)
         }
         Ok(_) => Coverage::empty(),
         Err(err) => {

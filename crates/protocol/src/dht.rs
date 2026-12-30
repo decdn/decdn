@@ -49,8 +49,8 @@ use crate::identity::{ContentHash, NodeId};
 use crate::message::OPERATOR_SIG_LEN;
 
 /// Wire-level maximum number of providers a [`FindValueResponse`] may carry
-/// (ADR 022 §Content Records and TTL). With 200-byte coverage bitmaps and full
-/// origin attestations it bounds a full response to the 18,025 bytes in
+/// (ADR 022 §Content Records and TTL). With 193-byte coverages and full
+/// origin attestations it bounds a full response to the 17,575 bytes in
 /// ADR 022 §DHT Bandwidth Analysis, inside [`MAX_DHT_FRAME`].
 ///
 /// Enforced at the wire boundary by `deserialize_providers`; oversize values
@@ -78,9 +78,9 @@ pub const MAX_BATCH_STORE_HASHES: usize = 192;
 /// Every DHT read passes this to [`crate::read_frame`], for requests and
 /// responses alike. The largest legitimate message is a full
 /// [`BatchStoreRequest`]: [`MAX_BATCH_STORE_HASHES`] entries, each a 32-byte
-/// hash, a [`Coverage`] of up to 202 bytes and an [`OriginAttestation`] of up
-/// to 113 bytes, plus the holder — 66,659 bytes. The largest response is a full
-/// [`FindValueResponse`] at 18,025 bytes. The
+/// hash, a [`Coverage`] of up to 193 bytes and an [`OriginAttestation`] of up
+/// to 113 bytes, plus the holder — 64,931 bytes. The largest response is a full
+/// [`FindValueResponse`] at 17,575 bytes. The
 /// `dht_frame_ceiling_holds_the_largest_message` test pins the margin.
 pub const MAX_DHT_FRAME: u32 = 72 * 1024;
 
@@ -328,7 +328,7 @@ pub struct Provider {
 /// in XOR keyspace, used by the requester to continue iterative lookup.
 ///
 /// Responders MUST NOT emit more than [`MAX_PROVIDERS_PER_HASH`] providers or
-/// more than [`MAX_CLOSER_NODES`] closer nodes — the 18,025-byte worst case in
+/// more than [`MAX_CLOSER_NODES`] closer nodes — the 17,575-byte worst case in
 /// ADR 022 §DHT Bandwidth Analysis, and so [`MAX_DHT_FRAME`], depend on these
 /// bounds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -3313,9 +3313,10 @@ async fn answer_open(
             .min(total_bytes)
     };
     let span = decdn_protocol::coverage::byte_range_blocks(req.byte_offset, end);
-    let covers = span.clone().all(|block| {
-        u32::try_from(block).is_ok_and(|block| block < blocks && coverage.covers(block))
-    }) && (total_bytes == 0 || !span.is_empty());
+    let covers = span
+        .clone()
+        .all(|block| block < blocks && coverage.covers(block))
+        && (total_bytes == 0 || !span.is_empty());
     let (resp, mut resp_ext) = signed_response(
         req,
         eth,
@@ -14567,7 +14568,7 @@ async fn spawn_partial_holder(
     tokio::task::JoinHandle<()>,
     Arc<MemoryPoolStateStore>,
 )> {
-    let blocks: Vec<u32> = coverage.covered_blocks().collect();
+    let blocks: Vec<u64> = coverage.ranges().iter().cloned().flatten().collect();
     let (id, addr, eth, ep, task, store, _metrics) = spawn_block_holder_refusing(
         payload,
         ab_pool_id,
@@ -14587,7 +14588,7 @@ async fn spawn_block_holder(
     payload: &[u8],
     ab_pool_id: B256,
     s_buyer_addr: Address,
-    blocks: &[u32],
+    blocks: &[u64],
 ) -> Result<(
     iroh::PublicKey,
     std::net::SocketAddr,
@@ -14606,7 +14607,7 @@ async fn spawn_block_holder_refusing(
     payload: &[u8],
     ab_pool_id: B256,
     s_buyer_addr: Address,
-    blocks: &[u32],
+    blocks: &[u64],
     refuse_client_streams: usize,
 ) -> Result<(
     iroh::PublicKey,
@@ -14630,12 +14631,15 @@ async fn spawn_block_holder_refusing(
     let cache_tmp = tempfile::tempdir()?;
     let cache = CacheEngine::open(cache_tmp.path(), vec![], 16).await?;
     std::mem::forget(cache_tmp);
-    for &b in blocks {
-        let start = u64::from(b)
+    let coverage = Coverage::from_ranges(blocks.iter().map(|&b| b..b + 1));
+    for run in coverage.ranges() {
+        let start = run
+            .start
             .checked_mul(block)
             .filter(|&start| start < total)
-            .ok_or_else(|| anyhow::anyhow!("block {b} lies past the {total}-byte blob"))?;
-        let aligned = decdn_cache::range_pull::align_range(start, block.min(total - start), total)?;
+            .ok_or_else(|| anyhow::anyhow!("blocks {run:?} lie past the {total}-byte blob"))?;
+        let len = (run.end * block).min(total) - start;
+        let aligned = decdn_cache::range_pull::align_range(start, len, total)?;
         let data = payload
             .get(usize::try_from(aligned.fetch_start())?..usize::try_from(aligned.fetch_end())?)
             .ok_or_else(|| anyhow::anyhow!("held block out of bounds"))?;
@@ -14656,8 +14660,6 @@ async fn spawn_block_holder_refusing(
         cache.keep_size_proof(hash, total, &proof).await,
         "the holder must keep the blob's size proof"
     );
-    let coverage =
-        Coverage::from_block_indices(decdn_protocol::num_blocks(total), blocks.iter().copied());
     spawn_holder_on(
         cache,
         payload,
@@ -14965,7 +14967,7 @@ async fn a_spent_presence_budget_still_relays_from_a_holder() -> Result<()> {
         &payload,
         ab_pool_id,
         s_buyer.address(),
-        Coverage::from_block_indices(1, [0].into_iter()),
+        Coverage::from_ranges(Some(0..1)),
         0,
     )
     .await?;
@@ -15052,7 +15054,7 @@ async fn two_partial_holders_assemble_over_the_real_paid_path() -> Result<()> {
         &payload,
         ab_pool_id,
         s_buyer.address(),
-        Coverage::from_block_indices(2, [0].into_iter()),
+        Coverage::from_ranges(Some(0..1)),
         0,
     )
     .await?;
@@ -15060,7 +15062,7 @@ async fn two_partial_holders_assemble_over_the_real_paid_path() -> Result<()> {
         &payload,
         ab_pool_id,
         s_buyer.address(),
-        Coverage::from_block_indices(2, [1].into_iter()),
+        Coverage::from_ranges(Some(1..2)),
         0,
     )
     .await?;
@@ -15171,6 +15173,106 @@ async fn two_partial_holders_assemble_over_the_real_paid_path() -> Result<()> {
         counter_value(&s_metrics, "node_pull_leg_no_progress_total")? == 0,
         "no clean leg may stall a healthy two-holder assembly"
     );
+
+    shutdown([task_s, task_a, task_b], [&leaf_ep, &ep_s, &ep_a, &ep_b]).await?;
+    Ok(())
+}
+
+/// A blob of 2,000 discovery blocks, as a 125 GiB blob has at the 64 MiB
+/// block, assembles from two partial holders that each hold one half, and each
+/// is paid. Tiny blocks stand in for the size.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_partial_holders_assemble_a_blob_of_thousands_of_blocks() -> Result<()> {
+    let block: u64 = 16 * 1024;
+    let _block_guard = decdn_protocol::override_discovery_block_bytes_for_test(block);
+    let (half, blocks) = (1_000, 2_000);
+    let total_bytes = blocks * block;
+    let payload: Vec<u8> = (0..usize::try_from(total_bytes)?)
+        .map(|i| u8::try_from(i % 251).unwrap_or(0))
+        .collect();
+    let hash = support::register_payload(&payload);
+
+    let ab_pool_id = B256::repeat_byte(0xA1);
+    let s_buyer = Arc::new(PrivateKeySigner::random());
+    let holder = |held| {
+        let coverage = Coverage::from_ranges(Some(held));
+        spawn_partial_holder(&payload, ab_pool_id, s_buyer.address(), coverage, 0)
+    };
+    let (a_id, a_addr, a_eth, ep_a, task_a, store_a) = holder(0..half).await?;
+    let (b_id, b_addr, b_eth, ep_b, task_b, store_b) = holder(half..blocks).await?;
+    let providers = vec![
+        DhtNodeId::from_bytes(*a_id.as_bytes()),
+        DhtNodeId::from_bytes(*b_id.as_bytes()),
+    ];
+    // Recent answers of both, so the order of the holders is fixed: the one of
+    // the first half ranks first. They span the blob only together.
+    let candidate_cache = CandidateCache::new();
+    let answered = |(node_id, operator, rtt_ms, held)| CachedCandidate {
+        node_id: DhtNodeId::from_bytes(node_id),
+        operator,
+        rate_per_mb: RATE,
+        rtt_ms,
+        coverage: Coverage::from_ranges(Some(held)),
+        total_bytes_hint: Some(total_bytes),
+    };
+    candidate_cache.insert(
+        ContentHash::from_bytes(*hash.as_bytes()),
+        vec![
+            answered((*a_id.as_bytes(), a_eth, 1, 0..half)),
+            answered((*b_id.as_bytes(), b_eth, 500, half..blocks)),
+        ],
+    );
+
+    let leaf_eth = Arc::new(PrivateKeySigner::random());
+    let leaf_pool_id = B256::repeat_byte(0x1F);
+    let (handler_s, s_target, ep_s, _recorded, cache_s, s_operator, _s_metrics, _) =
+        build_serving_node(
+            ab_pool_id,
+            &s_buyer,
+            FixtureDiscovery::directory_only(providers, U256::ZERO),
+            candidate_cache,
+            &[(a_id, a_addr), (b_id, b_addr)],
+            &[(leaf_pool_id, leaf_eth.address())],
+            U256::from(DEPOSIT_MICRO_USDC),
+        )
+        .await?;
+    let task_s = spawn_server(ep_s.clone(), handler_s);
+
+    let leaf_sk = fresh_key();
+    let leaf_node_id = B256::from(*leaf_sk.public().as_bytes());
+    let (leaf_ep, _) = local_endpoint(leaf_sk, vec![]).await?;
+    let outcome = leaf_paced_pull(
+        &leaf_ep,
+        s_target,
+        leaf_node_id,
+        &leaf_eth,
+        s_operator,
+        leaf_pool_id,
+        hash,
+        RATE,
+        None,
+    )
+    .await?;
+    anyhow::ensure!(outcome.completed && outcome.hash_ok, "the leaf got no blob");
+    anyhow::ensure!(outcome.received == total_bytes);
+    anyhow::ensure!(cache_s.has(hash).await?, "S keeps the assembled blob");
+
+    for (name, store, provider) in [("A", &store_a, a_eth), ("B", &store_b, b_eth)] {
+        let lane = LaneKey {
+            pool_id: ab_pool_id,
+            signer: s_buyer.address(),
+            provider,
+        };
+        let paid = store
+            .get(lane)?
+            .ok_or_else(|| anyhow::anyhow!("holder {name} lane vanished"))?
+            .owed();
+        let floor = decdn_incentive::min_payment(half * block, RATE);
+        anyhow::ensure!(
+            paid >= floor,
+            "holder {name} serves its half and is paid for it: {paid} of {floor}"
+        );
+    }
 
     shutdown([task_s, task_a, task_b], [&leaf_ep, &ep_s, &ep_a, &ep_b]).await?;
     Ok(())
@@ -15358,7 +15460,7 @@ async fn serve_miss_discovery_case(case: DiscoveryCase, byte_len: u64) -> Result
     let spans = support::capture_spans();
     let (_block_guard, payload, hash) = two_block_blob()?;
     let total_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
-    let partial = Coverage::from_block_indices(2, [0].into_iter());
+    let partial = Coverage::from_ranges(Some(0..1));
 
     let ab_pool_id = B256::repeat_byte(0xA3);
     let s_buyer = Arc::new(PrivateKeySigner::random());
@@ -15858,7 +15960,7 @@ async fn no_covering_candidate_with_end_past_the_blob_refuses_before_any_chunk()
 /// candidate cache lists `first` ahead of the full holder O.
 struct HolderPull {
     /// Blocks the first-ranked holder holds and advertises.
-    first_blocks: &'static [u32],
+    first_blocks: &'static [u64],
     /// How many `cdn/client/v1` streams the full holder O answers with a
     /// signed `NotFound` before it serves.
     full_holder_refusals: usize,
@@ -15913,7 +16015,7 @@ async fn holder_pull_case(case: HolderPull) -> Result<FirstHolderSeen> {
     .await?;
     let f_dht = DhtNodeId::from_bytes(*f_id.as_bytes());
     let o_dht = DhtNodeId::from_bytes(*o_id.as_bytes());
-    let first_coverage = Coverage::from_block_indices(2, case.first_blocks.iter().copied());
+    let first_coverage = Coverage::from_ranges(case.first_blocks.iter().map(|&b| b..b + 1));
     let opened = |node_id: DhtNodeId, coverage: Coverage, rtt_ms: u32| CachedCandidate {
         node_id,
         // The operator the node's earlier answer recovered to.
@@ -16301,7 +16403,7 @@ async fn sole_coverer_refusal_is_retried(leaves: usize) -> Result<()> {
         &payload,
         ab_pool_id,
         s_buyer.address(),
-        Coverage::from_block_indices(2, [0].into_iter()),
+        Coverage::from_ranges(Some(0..1)),
         0,
     )
     .await?;
@@ -16309,7 +16411,7 @@ async fn sole_coverer_refusal_is_retried(leaves: usize) -> Result<()> {
         &payload,
         ab_pool_id,
         s_buyer.address(),
-        Coverage::from_block_indices(2, [1].into_iter()),
+        Coverage::from_ranges(Some(1..2)),
         2,
     )
     .await?;
@@ -16454,7 +16556,7 @@ async fn a_sole_coverer_that_never_stops_refusing_is_dropped() -> Result<()> {
         &payload,
         ab_pool_id,
         s_buyer.address(),
-        Coverage::from_block_indices(2, [0].into_iter()),
+        Coverage::from_ranges(Some(0..1)),
         0,
     )
     .await?;
@@ -16462,7 +16564,7 @@ async fn a_sole_coverer_that_never_stops_refusing_is_dropped() -> Result<()> {
         &payload,
         ab_pool_id,
         s_buyer.address(),
-        Coverage::from_block_indices(2, [1].into_iter()),
+        Coverage::from_ranges(Some(1..2)),
         usize::MAX,
     )
     .await?;
