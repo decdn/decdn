@@ -45,7 +45,7 @@ Before any on-chain or protocol activity:
 6. **Configure origin backend (optional).** If the node will act as an origin-backed
    node (serving specific content from S3/R2/B2/NFS/local disk), configure backend
    credentials and content set before proceeding. An origin registers in
-   `OperatorRegistry` with no deposit and never participates
+   `OperatorRegistry` with no deposit, and participation is optional for it
    ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins)). Cache-only
    serving is permissionless at the protocol layer: any node may serve cached blobs and
    pass them on for payment, while it holds a live origin attestation for each blob. An origin node
@@ -118,7 +118,7 @@ The node snapshots its followed regional lists as [ADR 011 § Enumerating the de
 
 Query `OperatorRegistry.getParticipatingNodes(offset=0, limit=100)` to bootstrap the local node view. For PoC (tens of nodes) a single call suffices; for larger networks, paginate until the list ends. The list holds only operators with a run. Each page carries `active[i] = isActive(operator)`, the operator's participation in the current epoch, plus `since[i] = participatingSince(operator)` and `boundEpoch[i] = nodeIdBoundEpoch(operator)` for the node's own admission policy.
 
-An origin has no run, so the list does not hold it. At the same block, the node reads `getNodeByAddress` and `nodeIdBoundEpoch` for each seated origin and for its own operator, when the list does not hold them. Thus the origin-seat snapshot comes before the registry snapshot.
+The list does not hold an origin that has no run. At the same block, the node reads the rows of the seated origins and of its own operator, when the list does not hold them. One `getNodesByAddress` call reads up to 100 rows. Thus the origin-seat snapshot comes before the registry snapshot.
 
 This registry snapshot is the initial node view. The node projects participation per epoch from it: a run starts, and a lapse takes effect, only at an epoch boundary, and the node reads the set again at each boundary. A run that its operator ends within an epoch (`deregisterNode`, `migrate` or a `withdraw` that leaves the deposit short) leaves the view at the next periodic read ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates)). The node keeps the view fresh by reading the snapshot again ([§ Chain state reads](#chain-state-reads)).
 
@@ -150,7 +150,7 @@ The node reads all chain state by `eth_call`. It reads no event log. After boot,
 
 | State | Interval | Read | Block |
 |-------|----------|------|-------|
-| Registry: participating set, `NodeId → operator` bindings, regions, multiaddrs | 5 minutes, and at each epoch boundary | `getParticipatingNodes`, paged, then `getNodeByAddress` and `nodeIdBoundEpoch` for each seated origin and for the own operator, when they have no run | Snapshot block |
+| Registry: participating set, `NodeId → operator` bindings, regions, multiaddrs | 5 minutes, and at each epoch boundary | `getParticipatingNodes`, paged, then `getNodesByAddress`, in batches, for the seated origins and the own operator, when they have no run | Snapshot block |
 | Seated origins | 10 minutes | The full seat set | Snapshot block |
 | `ContentBlacklist` tag set | `content_blacklist_poll_interval_sec`, at most 5 minutes | `mutationCount`, own `regionHint`, then `getMutations` for new records | `safe` |
 | Payment pools with a live lane | 30 seconds | `getPoolsByIds` and `getAuthorizations` | Head |

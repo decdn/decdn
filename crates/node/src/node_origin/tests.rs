@@ -6,7 +6,7 @@ use decdn_protocol::{Coverage, VoucherRejectReason};
 /// as participating; its pull leg finds no candidate and misses cleanly.
 #[test]
 fn an_unprovisioned_origin_knows_no_participant() {
-    assert!(!NodeOrigin::new().is_participating([4u8; 32]));
+    assert!(!NodeOrigin::new().is_participating(&Address::repeat_byte(4), [4u8; 32]));
 }
 
 /// The wedge is a FIXED [`WEDGED_PROVIDER_SUPPRESSION_SECS`] window measured from the

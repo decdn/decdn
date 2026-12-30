@@ -66,7 +66,7 @@ Participation comes in runs. A run is a sequence of consecutive epochs. It start
 - **Exit.** `deregisterNode` ends the run. It emits `Left(operator, epoch)`.
 - **`migrate`.** The run moves to the new address ([§ Migrate](#migrate)).
 
-The registry views are listed in [ADR 016 § Contract: OperatorRegistry](016-contract-interactions.md#contract-operatorregistry). `isParticipating(op, e)` reads false for epochs before the current run and projects epochs after the current one at the current rate. `participatingSince(op)` returns the first epoch of the current run, or 0 when there is none. `isActive(op)` is `isParticipating(op, currentEpoch)`. An origin is registered and never participates.
+The registry views are listed in [ADR 016 § Contract: OperatorRegistry](016-contract-interactions.md#contract-operatorregistry). `isParticipating(op, e)` reads false for epochs before the current run and projects epochs after the current one at the current rate. `participatingSince(op)` returns the first epoch of the current run, or 0 when there is none. `isActive(op)` is `isParticipating(op, currentEpoch)`. An origin with no run is registered and does not participate ([§ Origins](#origins)).
 
 The charge for an epoch is made at its start. A run therefore starts, and a lapse takes effect, only at an epoch boundary. A run can also end within an epoch. `deregisterNode`, a `migrate` (for the old address) and a `withdraw` that leaves a started run short of the next epoch each end participation in the same call. The operator then loses participation and weight for the rest of that epoch, although the epoch is paid.
 
@@ -162,13 +162,13 @@ An operator's cost per Mbps per epoch in USDC is `k × totalSupply × price`. Go
 
 ### Origins
 
-An origin registers and claims its NodeId with `registerNode`, like any operator ([ADR 016 § Node registry](016-contract-interactions.md#node-registry)). Registration needs no deposit. An origin never funds a deposit, never participates and never burns.
+An origin registers and claims its NodeId with `registerNode`, like any operator ([ADR 016 § Node registry](016-contract-interactions.md#node-registry)). Registration needs no deposit. Participation is optional for an origin. An origin that does not participate burns nothing.
 
 - A vetted publisher seats the origin in `OriginAssignment` for its own namespaces. `addOrigin` and `pruneInactiveOrigin` check `isRegistered` ([ADR 011 § Contract: OriginAssignment](011-content-takedown.md#contract-originassignment)).
-- An origin signs origin attestations for the namespaces that seat it, appears in their origin directory and serves their content. Nodes pay it like any node ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)). A client asks and pays it directly only when no participating node serves the content ([ADR 012 § Origin fallback](012-client.md#origin-fallback)), so participation is what brings an operator client traffic.
-- `getParticipatingNodes` does not list an origin, because registration is free. Nodes read the row of each seated origin by its address ([ADR 019 § Chain state reads](019-node-onboarding.md#chain-state-reads)).
-- An origin holds no routing-table slot, is not a STORE holder and holds no vote weight.
-- An origin that does not participate sends no DHT upkeep traffic: no self-lookup, no `Store` and no bucket refresh. It still looks up content on a cache miss. It starts the upkeep traffic when it participates, and stops it when it leaves the set ([ADR 022 § Bootstrap](022-content-discovery.md#bootstrap)).
+- An origin signs origin attestations for the namespaces that seat it, appears in their origin directory and serves their content. Nodes pay it like any node ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)). A client asks and pays an origin that does not participate only when no participating node serves the content ([ADR 012 § Origin fallback](012-client.md#origin-fallback)).
+- `getParticipatingNodes` lists an origin only while the origin participates. Nodes read the row of each seated origin by its address ([ADR 019 § Chain state reads](019-node-onboarding.md#chain-state-reads)).
+- An origin that does not participate holds no routing-table slot, is not a STORE holder and holds no vote weight.
+- An origin that does not participate sends no DHT upkeep traffic: no self-lookup, no `BatchStore` and no bucket refresh. It still looks up content on a cache miss. It starts the upkeep traffic when it participates, and stops it when it leaves the set ([ADR 022 § Bootstrap](022-content-discovery.md#bootstrap)).
 - One node can have both roles. An origin that funds its own deposit participates like any operator and keeps its seats. A `fund` from another caller never makes a registered origin participate. A deposit that covers one epoch when the origin registers starts a run, whoever funded it. The origin ends that run when it withdraws the deposit.
 
 ### What participation gates

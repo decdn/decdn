@@ -714,7 +714,7 @@ enum MissPath {
     /// This node runs no network miss path: no pull-through is wired.
     NoPullThrough,
     /// The requester is a participating operator, so this node runs no network miss
-    /// path for it (ADR 005 § Discovery opens).
+    /// path for it (ADR 005 § Pull-through).
     ParticipatingRequester,
     /// The pull leg opened, but its ranked candidates do not cover part of the
     /// range this node does not hold (#2195).

@@ -5,8 +5,8 @@
 //! `contracts/src/OriginAssignment.sol`. Only the read path, the writes the
 //! CLI submits (the publisher's `addOrigin` / `removeOrigin`, and the
 //! operator's `pruneInactiveOrigin`), and the membership-mutating events are
-//! mirrored. The node reads seats by `eth_call` only (`getOrigins`,
-//! `assignedNamespaces`) and reads no event log.
+//! mirrored. The node reads seats by `eth_call` only (`assignedOrigins`) and
+//! reads no event log.
 //!
 //! The contract has two planes. Whether a **publisher wallet** may seat origins
 //! is decided by a swappable `IVettingPolicy` (governance re-points it with
@@ -60,18 +60,18 @@ mod sol_types {
             /// How many namespaces currently have a non-empty authorized set.
             function assignedNamespaceCount() external view returns (uint256);
 
-            /// A page of the namespaces that currently have origins. Membership
-            /// within a namespace was always readable via `getOrigins`; this is
-            /// the key set, whose absence was the sole reason a bootstrap had to
-            /// replay the seating events from the deploy block.
+            /// A page of the namespaces that currently have seats, with
+            /// `origins[i] == getOrigins(namespaceIds[i])`, so a suspended
+            /// namespace is listed with no origins. Ask for at most
+            /// `ASSIGNED_ORIGINS_PAGE` at once.
             ///
             /// Order is NOT stable across mutations (swap-and-pop removal), so
             /// every page and the count it is checked against MUST be read at one
             /// pinned block height.
-            function assignedNamespaces(uint256 offset, uint256 limit)
+            function assignedOrigins(uint256 offset, uint256 limit)
                 external
                 view
-                returns (uint256[] memory);
+                returns (uint256[] memory namespaceIds, address[][] memory origins);
 
             /// Whether the installed policy vets `publisher` to seat origins for
             /// its own namespaces. `addOrigin` reverts `PublisherNotVetted` while
@@ -183,3 +183,8 @@ mod sol_types {
 }
 
 pub use sol_types::{ManualVettingPolicy, OriginAssignment};
+
+/// Namespaces to read per `assignedOrigins` page. A full page of namespaces at
+/// the origin cap costs about 8.5M gas, inside the gas limit an RPC provider
+/// sets on one `eth_call`. `contracts/test/OriginAssignment.t.sol` measures it.
+pub const ASSIGNED_ORIGINS_PAGE: u64 = 256;

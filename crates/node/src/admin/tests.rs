@@ -109,6 +109,51 @@ async fn health_returns_hex_node_id_and_nondecreasing_uptime() {
     );
 }
 
+/// `registry_active` asks about this node's own operator. The same `NodeId`
+/// claimed by another participating operator says nothing about this node, and
+/// neither does a participation this node's operator holds under another
+/// `NodeId`.
+#[tokio::test]
+async fn health_reports_registry_active_for_the_own_operator_only() {
+    use crate::dht::ConfigParticipatingSet;
+    use crate::dht::routing::NodeId;
+
+    let own = Address::repeat_byte(0x01);
+    let other = Address::repeat_byte(0x02);
+    // `state_with` builds a node whose id is all zeros.
+    let this_node = NodeId::from_bytes([0; 32]);
+    let other_node = NodeId::from_bytes([7; 32]);
+    for (operator, node, expected) in [
+        (own, this_node, true),
+        (other, this_node, false),
+        (own, other_node, false),
+    ] {
+        let set =
+            ConfigParticipatingSet::new([node].into()).with_operators([(operator, node)].into());
+        let (state, _tmp) = state_with().await;
+        let rpc = AdminRpcImpl::new(
+            state
+                .with_participating_set(Arc::new(set))
+                .with_operator_address(own),
+        );
+        assert_eq!(
+            rpc.health().await.expect("health ok").registry_active,
+            expected,
+            "{operator} participates with {node}"
+        );
+    }
+
+    // With no operator address or no set, nothing confirms a registration.
+    let set =
+        ConfigParticipatingSet::new([this_node].into()).with_operators([(own, this_node)].into());
+    let (state, _tmp) = state_with().await;
+    let rpc = AdminRpcImpl::new(state.with_participating_set(Arc::new(set)));
+    assert!(!rpc.health().await.expect("health ok").registry_active);
+    let (state, _tmp) = state_with().await;
+    let rpc = AdminRpcImpl::new(state.with_operator_address(own));
+    assert!(!rpc.health().await.expect("health ok").registry_active);
+}
+
 /// Evict round-trip: `admin_v1_evict` of a hex hash that's been pulled
 /// into the cache returns `was_present: true` and a subsequent fill fails
 /// with `NotFound`. Without this, a regression that no-op'd

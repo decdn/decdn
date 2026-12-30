@@ -422,7 +422,7 @@ fn refresh_does_not_count_against_quota() {
     );
 }
 
-/// ADR 022 §Content Records and TTL line 122: `expiry_us =
+/// ADR 022 §Content Records and TTL: `expiry_us =
 /// receive_us + record_ttl_us`. A previous implementation mixed a
 /// monotonic insert counter into `receive_us`, which made TTL drift
 /// forward with insert volume. This test pins the no-drift

@@ -37,7 +37,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::admin;
-use crate::dht::{DhtRateLimiter, ParticipatingSet, RecordStore, RecordStoreConfig};
+use crate::dht::{DhtRateLimiter, ParticipatingSet};
 use crate::dispatch::ConnectionLimiter;
 use crate::handlers::client::{ClientHandler, ClientProtocol, MAX_CLIENT_STREAMS};
 use crate::handlers::dht::DhtHandler;
@@ -902,7 +902,6 @@ struct ChainHandlers<P: Provider + Clone + 'static> {
     chain_sync_tasks: Vec<tokio::task::JoinHandle<()>>,
     serve_rate_limiter: Arc<crate::handlers::serve_rate_limit::ServeRateLimiter>,
     dht_rate_limiter: Arc<DhtRateLimiter>,
-    record_store: Arc<std::sync::Mutex<RecordStore>>,
     origin_directory: Arc<dyn crate::dht::origin::OriginDirectory>,
     /// The origin attestations this node holds (ADR 022 § Origin
     /// Attestation), shared by the republisher, the serve path and the pull
@@ -993,7 +992,7 @@ async fn build_chain_and_handlers(
     // Chain-backed participating set. Bootstrap failure is fatal on a
     // deterministic fault or once its retries are exhausted (see the boot
     // budget below): an
-    // empty set silently rejects every inbound `Store`, and once the
+    // empty set silently rejects every inbound record, and once the
     // iterative `FindValue` lookup filter exists it would drop every
     // responder. The DHT handler below shares the same `Arc`.
     let rpc_url: HttpUrl = cfg.blockchain.rpc_url.parse().with_context(|| {
@@ -1107,8 +1106,8 @@ async fn build_chain_and_handlers(
     // against it directly.
     let operator_to_node = Arc::clone(&registry.operator_to_node);
     // The registrations the origin directory and the attestation check share:
-    // every operator with a run, plus the seated origins (they register with
-    // no deposit and never participate).
+    // every operator with a run, plus the seated origins (they need no
+    // run to register).
     let registered_operators =
         crate::dht::attestation::RegisteredOperators::new(Arc::clone(&operator_to_node));
     // Registry multiaddrs as an endpoint address lookup
@@ -1162,14 +1161,6 @@ async fn build_chain_and_handlers(
         &cfg.dht,
         Arc::clone(&infra.node_metrics),
     ));
-    // Record store sized from the ADR 022 defaults; per-publisher /
-    // global / per-hash caps are pinned by the protocol and only the
-    // TTL field is plausibly operator-tunable, but no knob is exposed
-    // yet — operators with non-default needs should file a follow-up
-    // rather than tune in TOML.
-    let record_store = Arc::new(std::sync::Mutex::new(RecordStore::new(
-        RecordStoreConfig::default(),
-    )));
     // Origin directory for the node-origin FIND_VALUE reads — the last-resort
     // fallback when the DHT returns no providers, and the supplement when a ranged
     // pull's discovered holders do not span the blob (ADR 022 §FIND_VALUE Flow; #912,
@@ -1208,7 +1199,6 @@ async fn build_chain_and_handlers(
         Arc::clone(&infra.node_metrics),
         Arc::clone(&participating_set),
         attestation_verifier,
-        Arc::clone(&record_store),
     ));
 
     // The DHT handler builds its own routing table internally; grab a
@@ -1590,7 +1580,7 @@ async fn build_chain_and_handlers(
         // this node's key.
         tracing::warn!(
             node_id = %infra.secret_key.public(),
-            "dht: this node's NodeId does not participate; it sends no Store, self-lookup or \
+            "dht: this node's NodeId does not participate; it sends no BatchStore, self-lookup or \
              bucket refresh until it does"
         );
     }
@@ -1614,7 +1604,6 @@ async fn build_chain_and_handlers(
         chain_sync_tasks,
         serve_rate_limiter,
         dht_rate_limiter,
-        record_store,
         origin_directory,
         attestations,
         dht_handler,
@@ -1786,13 +1775,13 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     // `RecordStore::providers_at` lazily scrubs expired records for the hash it
     // is queried about, but a hash nobody queries again keeps its expired
     // entries — they keep counting against the publisher's per-publisher quota
-    // and against the global cap until this sweep fires. Without it a node that
-    // publishes a one-shot blob can exhaust its 200-record quota and reject
-    // every future `Store`. The sweep is `O(expired × log N)` over the global
+    // and against the global cap until this sweep fires. Without it a publisher
+    // of many one-shot blobs can fill its quota with expired records, and each
+    // new record of it is rejected. The sweep is `O(expired × log N)` over the global
     // LRU (front-walk in `RecordStore::gc`); default 60s is well below the
     // 1-hour record TTL.
     let record_store_gc_stop_tx = {
-        let records = Arc::clone(&ch.record_store);
+        let records = ch.dht_handler.record_store();
         spawn_periodic(
             &mut tasks,
             "record_store_gc",
@@ -2197,6 +2186,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     let eth_signer_for_buyer = Arc::clone(&infra.eth_signer);
     let node_origin_opt = infra.node_origin.clone();
     let dht_routing_c = Arc::clone(&ch.dht_routing);
+    let dht_records_c = ch.dht_handler.record_store();
     let dht_conns_c = infra.dht_conns.clone();
     let pull_conns_c = infra.pull_conns.clone();
     let participating_set_c = Arc::clone(&ch.participating_set);
@@ -2260,6 +2250,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
                 connections: pull_conns_c,
                 dht_connections: dht_conns_c,
                 routing_table: dht_routing_c,
+                record_store: dht_records_c,
                 participating_set: participating_set_c,
                 attestations: attestations_c,
                 // FIND_VALUE directory reads: the last-resort fallback when
@@ -2339,7 +2330,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         .with_dht(admin::DhtStatusHandles {
             routing: Arc::clone(&ch.dht_routing),
             participating_set: Arc::clone(&ch.participating_set),
-            record_store: Arc::clone(&ch.record_store),
+            record_store: ch.dht_handler.record_store(),
             republish: Arc::clone(&republish_scheduler),
             refresh_clock: Arc::clone(&bucket_refresh_clock),
             refresh_interval: crate::dht::bucket_refresh::BUCKET_REFRESH_TICK,
@@ -2808,7 +2799,7 @@ async fn shutdown<P: Provider + Clone + 'static>(
     close_router(router, deadline).await;
     // The governance-chain refresh loops stop here, once, after
     // `router.shutdown` deliberately: the registry's cached participating set
-    // gates DHT `Store` admission, so freezing it before the drain would miss
+    // gates DHT `BatchStore` admission, so freezing it before the drain would miss
     // a membership change for exactly the requests still in flight. The loops
     // end at their next await once cancelled.
     chain_sync_stop.cancel();

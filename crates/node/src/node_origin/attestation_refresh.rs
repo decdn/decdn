@@ -243,8 +243,11 @@ async fn freshest_in_dht(
         &deps.participating_set,
         deps.attestations.verifier(),
         &deps.negative_cache,
+        &deps.record_store,
         deps.self_id,
         DhtHash::from_bytes(hash),
+        // No final batch: the task repeats its lookups, and a refresh asks an
+        // origin next, so neither widens a search that found nothing.
         deps.config.lookup,
         Some(&deps.metrics),
     )

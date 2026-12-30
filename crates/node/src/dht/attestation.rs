@@ -8,8 +8,8 @@
 //! - the operator is in the node's current registered set: the
 //!   `OperatorRegistry` snapshot, which reads each seated origin's
 //!   registration by address, binds it to a `NodeId`. Registration is the
-//!   whole test. An origin registers with no deposit and never participates,
-//!   so the participating set does not gate an attestation. A seat outlives
+//!   whole test. Participation is optional for an origin, so the
+//!   participating set does not gate an attestation. A seat outlives
 //!   its operator's registration until someone prunes it, so the seat alone
 //!   does not admit;
 //! - this node's deny-set does not name the operator;
