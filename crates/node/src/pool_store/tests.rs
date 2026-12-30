@@ -34,7 +34,6 @@ fn sample(byte: u8) -> LaneState {
         U256::from(10_000_000u64),
         1_900_000_000 + u64::from(byte),
         U256::from(byte) * U256::from(1_000u64),
-        U256::from(byte) * U256::from(1_024u64),
         Some([byte; 65]),
         LaneChain::NONE,
     )
@@ -56,7 +55,6 @@ fn mk_lane(pool_byte: u8, signer_byte: u8, cap: u64) -> LaneState {
         U256::from(cap),
         1_900_000_000,
         U256::from(1_234u64),
-        U256::from(4_096u64),
         Some([0xABu8; 65]),
         LaneChain::NONE,
     )
@@ -192,7 +190,6 @@ fn lanes_sharing_a_pool_are_distinct_rows() -> anyhow::Result<()> {
         base.cap,
         base.expiry,
         base.last_amount(),
-        base.last_bytes_delivered(),
         base.last_signature().copied(),
         LaneChain::NONE,
     );
@@ -423,7 +420,6 @@ fn another_deployment_keeps_its_own_seller_rows_beside_the_first() -> anyhow::Re
             U256::from(7_777u64),
             2_000_000_000,
             U256::from(55u64),
-            U256::from(66u64),
             None,
             LaneChain::NONE,
         );
@@ -466,7 +462,6 @@ fn live_views_of_two_deployments_share_the_files_and_stay_apart() -> anyhow::Res
         U256::from(7_777u64),
         2_000_000_000,
         U256::from(55u64),
-        U256::from(66u64),
         None,
         LaneChain::NONE,
     );
@@ -954,9 +949,9 @@ fn flush_when_clean_is_noop_ok() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A lane whose `last_bytes_delivered` watermark is `bytes`, so a test can
+/// A lane whose `last_amount` watermark is `amount`, so a test can
 /// advance one lane across rounds and check which value reached disk.
-fn lane_at(pool_byte: u8, signer_byte: u8, bytes: u64) -> LaneState {
+fn lane_at(pool_byte: u8, signer_byte: u8, amount: u64) -> LaneState {
     let mut pool = [0u8; 32];
     pool[31] = pool_byte;
     let mut signer = [0u8; 20];
@@ -967,8 +962,7 @@ fn lane_at(pool_byte: u8, signer_byte: u8, bytes: u64) -> LaneState {
         address!("00000000000000000000000000000000000000de"),
         U256::from(1_000_000u64),
         1_900_000_000,
-        U256::from(bytes),
-        U256::from(bytes),
+        U256::from(amount),
         Some([signer_byte; 65]),
         LaneChain::NONE,
     )
@@ -1022,7 +1016,7 @@ fn monotonic_remark_after_flush_reaches_disk() -> anyhow::Result<()> {
     anyhow::ensure!(all.len() == 1);
     let only = all.first().ok_or_else(|| anyhow::anyhow!("missing [0]"))?;
     anyhow::ensure!(
-        only.last_bytes_delivered() == U256::from(5_000u64),
+        only.last_amount() == U256::from(5_000u64),
         "the newer watermark, marked after the first flush, must reach disk"
     );
     Ok(())
@@ -1092,7 +1086,7 @@ fn concurrent_records_during_flush_are_not_lost() -> anyhow::Result<()> {
     anyhow::ensure!(all.len() == usize::from(LANES), "every lane persisted");
     for lane in all {
         anyhow::ensure!(
-            lane.last_bytes_delivered() == U256::from(ROUNDS * 4_096),
+            lane.last_amount() == U256::from(ROUNDS * 4_096),
             "each lane must hold its final (highest) watermark, none lost"
         );
     }

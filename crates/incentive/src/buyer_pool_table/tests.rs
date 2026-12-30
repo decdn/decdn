@@ -566,9 +566,9 @@ fn advance_progress_cannot_regress_committed_watermark() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A `BytesRegression` rebase anchor is behind the record on amount and
-/// ahead of it on bytes. The rebase overwrites the record with it all the
-/// same and advances to the totals.
+/// The byte count is the payer's own statistic, so an anchor behind the record
+/// on amount can count more bytes. The rebase overwrites the record with it all
+/// the same and advances to the totals.
 #[test]
 fn rebase_progress_takes_an_anchor_ahead_on_bytes() -> anyhow::Result<()> {
     let (_d, db) = db()?;

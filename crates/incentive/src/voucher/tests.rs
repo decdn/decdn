@@ -8,7 +8,6 @@ fn sample_voucher() -> Voucher {
         signer: address!("00000000000000000000000000000000000000a1"),
         provider: address!("00000000000000000000000000000000000000b2"),
         amount: U256::from(10_000_000u64), // 10 USDC at 6 decimals
-        bytes_delivered: U256::from(1_048_576u64), // 1 MB
         chain_root: B256::repeat_byte(0xA7),
         chunk_price: U256::from(10u64), // one chunk == one MB at 10 µUSDC/MB
     }
@@ -154,15 +153,13 @@ fn tampered_amount_rejected() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The signature names the signer and covers no byte count, so neither field
-/// changes the digest.
+/// The signature names the signer, so the field does not change the digest.
 #[test]
-fn signer_and_bytes_delivered_are_not_signed() {
+fn the_signer_field_is_not_signed() {
     let domain = sample_domain();
     let voucher = sample_voucher();
     let other = Voucher {
         signer: address!("000000000000000000000000000000000000dead"),
-        bytes_delivered: U256::ZERO,
         ..voucher.clone()
     };
     assert_eq!(voucher.signing_hash(&domain), other.signing_hash(&domain));
@@ -238,7 +235,6 @@ fn fixed_vector_recovers_expected_signer() -> anyhow::Result<()> {
         signer: address,
         provider: address!("00000000000000000000000000000000000000b2"),
         amount: U256::from(1_000_000u64),
-        bytes_delivered: U256::from(1_048_576u64),
         chain_root: B256::ZERO,
         chunk_price: U256::ZERO,
     };

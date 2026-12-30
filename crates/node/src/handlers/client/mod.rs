@@ -47,7 +47,7 @@ use alloy::primitives::{Address, B256, U256};
 use alloy::signers::local::PrivateKeySigner;
 use dashmap::DashMap;
 use decdn_cache::{CHUNK_GROUP_BYTES, CacheEngine, Hash};
-use decdn_incentive::rate::{RateError, min_payment, verify_rate};
+use decdn_incentive::rate::min_payment;
 use decdn_incentive::store::{PoolStateStore, StoreError};
 use decdn_incentive::{
     Capability, Deployment, LaneKey, LaneState, SignedCapability, SignedVoucher, StreamSigData,
@@ -279,24 +279,21 @@ impl LaneId {
 /// it.
 pub type PoolKey = (Deployment, B256);
 
-/// Per-lane delivery state: the validated voucher watermark, the lane-wide
-/// cumulative bytes its claim covers, and the bytes of that
-/// payment the lane's streams have claimed (ADR 003 § Credit Window).
+/// Per-lane delivery state: the validated voucher watermark, and how much of
+/// the money it is owed the lane's streams have claimed (ADR 003 § Credit
+/// Window).
 ///
-/// Credit belongs to a stream. Each proof claims a share of the lane's payment
-/// for the stream that carries it, and [`Self::claim`] grants it only out of
-/// the paid bytes no stream has claimed. So the sum of every stream's credit
-/// never exceeds what the lane paid, however the payer splits it and in
-/// whatever order sibling streams' proofs arrive.
+/// Credit belongs to a stream. Each proof assigns some bytes to the stream that
+/// carries it. The node prices them at the stream's quoted rate and claims that
+/// cost out of the lane's money no stream has claimed. So the cost of every
+/// stream's credit never exceeds what the lane paid, however the payer splits
+/// it and in whatever order sibling streams' proofs arrive.
 #[derive(Debug)]
 struct LaneDeliveryState {
     state: LaneState,
-    /// Lane-wide cumulative bytes the lane's claim covers: the signed bytes
-    /// extended by the chunks the chain has proved.
-    paid_bytes: U256,
-    /// The bytes of [`Self::paid_bytes`] that streams have claimed. In memory
-    /// only: a lane this process loads starts with every paid byte claimed,
-    /// so no stream draws a payment made before the load.
+    /// The part of [`LaneState::owed`] that streams have claimed, in token base
+    /// units. In memory only: a lane this process loads starts with all of it
+    /// claimed, so no stream draws a payment made before the load.
     claimed: U256,
     /// Wall-clock (Unix milliseconds) of the last accepted voucher on this lane,
     /// or `0` when this process has accepted none since it hydrated the lane
@@ -316,46 +313,39 @@ struct LaneDeliveryState {
 
 impl LaneDeliveryState {
     /// The delivery state for a lane this process loads or registers at
-    /// `registered_at`. Every byte the lane has paid so far counts as claimed:
-    /// credit lives with the streams that claimed it, and those streams did
-    /// not survive the load.
+    /// `registered_at`. All the money the lane has paid so far counts as
+    /// claimed: credit lives with the streams that claimed it, and those streams
+    /// did not survive the load.
     fn hydrated(state: LaneState, registered_at: u64) -> Self {
-        let paid_bytes = state.owed_bytes();
+        let claimed = state.owed();
         Self {
             state,
-            paid_bytes,
-            claimed: paid_bytes,
+            claimed,
             last_voucher_at: AtomicU64::new(0),
             registered_at,
         }
     }
 
-    /// The paid bytes no stream has claimed yet.
-    fn unclaimed(&self) -> u64 {
-        u64::try_from(self.paid_bytes.saturating_sub(self.claimed)).unwrap_or(u64::MAX)
+    /// Whether a proof that brings the lane to `next` leaves `cost` that no
+    /// stream has claimed. A proof replayed on another stream, or a share the
+    /// payer overstates, finds less.
+    fn covers(&self, next: &LaneState, cost: U256) -> bool {
+        next.owed().saturating_sub(self.claimed) >= cost
     }
 
-    /// Whether a proof that brings the lane's paid bytes to `paid_bytes` finds
-    /// its whole `share` of them unclaimed. A proof replayed on another stream,
-    /// or a share the payer overstates, finds less.
-    fn covers_share(&self, paid_bytes: U256, share: u64) -> bool {
-        paid_bytes.saturating_sub(self.claimed) >= U256::from(share)
+    /// Take the lane to `next`, a successor that [`Self::covers`] `cost`, and
+    /// claim that cost for the stream whose proof brought it there.
+    const fn commit(&mut self, next: LaneState, cost: U256) {
+        self.state = next;
+        self.claimed = self.claimed.saturating_add(cost);
     }
 
-    /// Claim up to `want` bytes of the lane's payment for one stream, and
-    /// return the bytes granted: never more than [`Self::unclaimed`].
-    fn claim(&mut self, want: u64) -> u64 {
-        let granted = want.min(self.unclaimed());
-        self.claimed = self.claimed.saturating_add(U256::from(granted));
-        granted
-    }
-
-    /// Return `bytes` that [`Self::claim`] granted to a stream the node refuses
-    /// before any `ChunkData`. The payer takes such a refusal as one of its
-    /// proof and rewinds it, so the proof it sends again on its next stream must
-    /// find these bytes unclaimed.
-    fn unclaim(&mut self, bytes: u64) {
-        self.claimed = self.claimed.saturating_sub(U256::from(bytes));
+    /// Return a `cost` claimed for a stream the node refuses before any
+    /// `ChunkData`. The payer takes such a refusal as one of its proof and
+    /// rewinds it, so the proof it sends again on its next stream must find this
+    /// money unclaimed.
+    const fn unclaim(&mut self, cost: U256) {
+        self.claimed = self.claimed.saturating_sub(cost);
     }
 }
 
@@ -430,7 +420,6 @@ impl LaneActivityClock {
                 U256::MAX,
                 u64::MAX,
                 U256::ZERO,
-                U256::ZERO,
                 None,
                 decdn_incentive::LaneChain::NONE,
             );
@@ -438,7 +427,6 @@ impl LaneActivityClock {
                 key,
                 Arc::new(Mutex::new(LaneDeliveryState {
                     state,
-                    paid_bytes: U256::ZERO,
                     claimed: U256::ZERO,
                     last_voucher_at: AtomicU64::new(now),
                     registered_at: 0,
@@ -1802,7 +1790,6 @@ impl ClientHandler {
             U256::from(spending_cap),
             expiry,
             U256::ZERO,
-            U256::ZERO,
             None,
             decdn_incentive::LaneChain::NONE,
         );
@@ -2507,7 +2494,7 @@ impl ClientHandler {
 enum VoucherStop {
     /// Verified and advanced in memory; keep serving. `credited_bytes` is the
     /// wire bytes the proof credited to the stream that carried it: the share
-    /// it claims, within what the lane has paid and no stream has claimed. A
+    /// it assigns, whose cost the lane has paid and no other stream claimed. A
     /// proof that claims nothing, such as an anchor voucher, credits zero.
     Continue { credited_bytes: u64 },
     /// Rejected — the reject frame was written and the stream finishes cleanly;

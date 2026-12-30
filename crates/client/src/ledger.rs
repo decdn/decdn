@@ -20,13 +20,15 @@ use tokio::sync::Mutex;
 use crate::payer_window::NodeTrust;
 use crate::receipt::LaneEvidence;
 
-/// A lane's cumulative voucher state: the absolute totals carried by the most
-/// recent voucher. Both advance monotonically over the lane's lifetime. There
-/// is no nonce — `amount` is the sole monotone ordering and replay key (ADR 005
-/// § Client identity binding).
+/// A lane's cumulative voucher state. There is no nonce — `amount` is the sole
+/// monotone ordering and replay key (ADR 005 § Client identity binding).
+///
+/// Only `amount` is shared with the node: it is what a voucher signs and what a
+/// [`WatermarkBundle`] states. `bytes` is this client's own count of what it
+/// paid for. It feeds reports and receipts, and no payment decision reads it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cumulative {
-    /// Cumulative lane bytes paid for.
+    /// Lane bytes this client's records count as paid for.
     pub bytes: U256,
     /// Cumulative lane amount paid (token base units).
     pub amount: U256,
@@ -43,15 +45,6 @@ impl Cumulative {
         }
     }
 
-    /// Componentwise minimum.
-    #[must_use]
-    fn min_componentwise(self, other: Self) -> Self {
-        Self {
-            bytes: self.bytes.min(other.bytes),
-            amount: self.amount.min(other.amount),
-        }
-    }
-
     /// Componentwise saturating difference — what is left of an accrual once a
     /// voucher has folded part of it.
     #[must_use]
@@ -63,45 +56,39 @@ impl Cumulative {
     }
 }
 
-impl From<&WatermarkBundle> for Cumulative {
-    /// Decode a wallet-less resume bundle (issue #1481) into the full lane claim
-    /// it represents, in the shape [`PoolLedger`] tracks.
-    ///
-    /// **This folds the chain half.** A bundle reports two things: the signed
-    /// anchor the node last accepted, and the frontier its chain has proved on
-    /// top of that anchor. Decoding only the anchor would throw away
-    /// `verified_index` chunks the node already holds preimages for — and the
-    /// resuming signer would then re-sign from the anchor, open a fresh root
-    /// beside a frontier the node is still metering, and watch every reveal that
-    /// followed fold nothing (the node keeps the old root: a chain with reveals
-    /// under it is worth more than the anchor a lagging voucher offers for it).
-    /// So the fold is not an optimisation; it is what makes a resume converge.
-    ///
-    /// It is the same fold a rollover performs — `amount + verified_index ×
-    /// chunk_price`, `bytes + verified_index × CHUNK_BYTES` — and the node's
-    /// `watermark_bundle_for_reject` documents it as the signer's side of the
-    /// bargain (ADR 005 § `VoucherRejected` semantics). A bundle carrying no chain
-    /// (`verified_index == 0`, the sealed or never-metered case) folds nothing
-    /// and decodes to the anchor alone.
-    ///
-    /// Infallible: the fold is computed in `U256`, so the `u64` inputs cannot
-    /// overflow it and a caller can re-seed from a bundle without a `Result`.
-    ///
-    /// It is also unauthenticated, and deliberately so — this is arithmetic, not
-    /// a trust boundary. `verified_index` is a number the node writes and no
-    /// signature covers, so a bundle reaches this conversion only through
-    /// `resumable_watermark`, which proves the anchor against the client's own
-    /// signature and the frontier against the bundle's `tip` before any of it
-    /// becomes money. Do not fold a bundle that has not been through that gate.
-    fn from(bundle: &WatermarkBundle) -> Self {
-        let proved = U256::from(bundle.verified_index);
-        Self {
-            bytes: U256::from(bundle.bytes_delivered)
-                .saturating_add(proved.saturating_mul(U256::from(CHUNK_BYTES))),
-            amount: U256::from(bundle.amount)
-                .saturating_add(proved.saturating_mul(U256::from(bundle.chunk_price))),
-        }
-    }
+/// Decode a wallet-less resume bundle (issue #1481) into the full cumulative
+/// amount it claims, the watermark a [`PoolLedger`] heals to.
+///
+/// **This folds the chain half.** A bundle reports two things: the signed
+/// anchor the node last accepted, and the frontier its chain has proved on
+/// top of that anchor. Decoding only the anchor would throw away
+/// `verified_index` chunks the node already holds preimages for — and the
+/// resuming signer would then re-sign from the anchor, open a fresh root
+/// beside a frontier the node is still metering, and watch every reveal that
+/// followed fold nothing (the node keeps the old root: a chain with reveals
+/// under it is worth more than the anchor a lagging voucher offers for it).
+/// So the fold is not an optimisation; it is what makes a resume converge.
+///
+/// It is the same fold a rollover performs — `amount + verified_index ×
+/// chunk_price` — and the node's `watermark_bundle_for_reject` documents it as
+/// the signer's side of the bargain (ADR 005 § `VoucherRejected` semantics). A
+/// bundle carrying no chain (`verified_index == 0`, the sealed or never-metered
+/// case) folds nothing and decodes to the anchor alone.
+///
+/// Infallible: the fold is computed in `U256`, so the `u64` inputs cannot
+/// overflow it and a caller can re-seed from a bundle without a `Result`.
+///
+/// It is also unauthenticated, and deliberately so — this is arithmetic, not
+/// a trust boundary. `verified_index` is a number the node writes and no
+/// signature covers, so a bundle reaches this conversion only through
+/// `resumable_watermark`, which proves the anchor against the client's own
+/// signature and the frontier against the bundle's `tip` before any of it
+/// becomes money. Do not fold a bundle that has not been through that gate.
+#[must_use]
+pub(crate) fn bundle_claim(bundle: &WatermarkBundle) -> U256 {
+    U256::from(bundle.amount).saturating_add(
+        U256::from(bundle.verified_index).saturating_mul(U256::from(bundle.chunk_price)),
+    )
 }
 
 /// Compute the next voucher's absolute totals from the live cumulative and the
@@ -241,11 +228,10 @@ struct Pipeline {
     /// [`PoolLedger::issue`], a matching [`PoolLedger::confirm_armed_stamped`] or
     /// [`PoolLedger::resolve_reject`], or a [`PoolLedger::reseed`].
     armed: Option<Armed>,
-    /// How many times a rebase has moved this ledger to a node's watermark
-    /// behind it on `amount`. Every voucher is stamped with the generation it
-    /// was signed under (`StreamProof::Voucher`), so an `Underpaid` or
-    /// `BytesRegression` rejection of a voucher signed before the latest
-    /// rebase is recognisably stale.
+    /// How many times a reseed or a rebase has moved this ledger to a node's
+    /// watermark. Every voucher is stamped with the generation it was signed
+    /// under (`StreamProof::Voucher`), so an `Underpaid` rejection of a voucher
+    /// signed before the latest move is recognisably stale.
     generation: u64,
     /// The watermark the latest rebase moved to, until the
     /// caller records it ([`PoolLedger::take_unsaved_rebase`]). A monotone
@@ -258,7 +244,7 @@ struct Pipeline {
     /// take the same rejection with the same bundle. The first heals the lane,
     /// and this lets the rest see that it did, so they leave alone the chain
     /// the healed lane opened next.
-    healed_from: Option<Cumulative>,
+    healed_from: Option<U256>,
     /// The lane claim that this ledger's own proofs grow from: the seed, moved
     /// by every reseed and rebase ([`Pipeline::heal`]). [`PoolLedger::paid_bytes`]
     /// is the committed claim above it in bytes, and a pull receipt's prior
@@ -267,8 +253,8 @@ struct Pipeline {
 }
 
 impl Pipeline {
-    /// Move the committed watermark to the node's watermark `cum`, and move
-    /// [`Self::baseline`] so that [`PoolLedger::paid_bytes`] stays what this
+    /// Move the committed watermark to `to`, whose amount is the node's, and
+    /// move [`Self::baseline`] so that the amount above it stays what this
     /// ledger added to the claim the node can redeem.
     ///
     /// A watermark above ours carries payment this ledger did not make, so
@@ -279,22 +265,21 @@ impl Pipeline {
     /// them again, and they count as its payment, so the baseline falls to
     /// the watermark.
     ///
-    /// The two axes move by the same rule, each on its own.
-    fn heal(&mut self, cum: Cumulative) {
-        let from = self.committed.plus(self.accrued);
-        let moved = |baseline: U256, from: U256, to: U256| {
-            if to >= from {
-                baseline.saturating_add(to.saturating_sub(from))
-            } else {
-                baseline.min(to)
-            }
+    /// The node states no bytes, so the baseline's own count stays: a jump up
+    /// leaves [`PoolLedger::paid_bytes`] alone, and a move down passes a `to`
+    /// that counts fewer bytes.
+    fn heal(&mut self, to: Cumulative) {
+        let from = self.committed.plus(self.accrued).amount;
+        self.baseline.amount = if to.amount >= from {
+            self.baseline
+                .amount
+                .saturating_add(to.amount.saturating_sub(from))
+        } else {
+            self.baseline.amount.min(to.amount)
         };
-        self.baseline = Cumulative {
-            bytes: moved(self.baseline.bytes, from.bytes, cum.bytes),
-            amount: moved(self.baseline.amount, from.amount, cum.amount),
-        };
-        self.overwrite(cum);
-        self.healed_from = Some(cum);
+        self.overwrite(to);
+        self.healed_from = Some(to.amount);
+        self.generation = self.generation.saturating_add(1);
     }
 
     /// Overwrite the committed watermark with `cum` and clear everything that
@@ -396,11 +381,11 @@ pub enum Rebase {
         /// The committed-plus-accrued watermark the ledger held before.
         from: Cumulative,
     },
-    /// The rejected voucher was signed before the latest rebase, so its
-    /// rejection says nothing about the healed anchor. Nothing moved.
+    /// The rejected voucher was signed before the latest reseed or rebase, so
+    /// its rejection says nothing about the healed anchor. Nothing moved.
     Stale,
     /// The watermark is not one this rebase moves to (see
-    /// [`PoolLedger::rebase`] and the `BytesRegression` heal). Nothing moved.
+    /// [`PoolLedger::rebase`]). Nothing moved.
     Refused,
 }
 
@@ -679,12 +664,12 @@ impl PoolLedger {
         self.trust().note_verified(n);
     }
 
-    /// The least claim a rebase may leave the ledger at: the bytes this lane
-    /// verified and their price, each byte at the rate of the stream that
-    /// verified it. A later stream's rate never prices an earlier byte. A
-    /// lane's cumulative claim covers every byte it ever verified, so a
-    /// watermark below this would have the payer pay again for delivered
-    /// bytes.
+    /// What this lane verified: its bytes, and their price, each byte at the
+    /// rate of the stream that verified it. A later stream's rate never prices
+    /// an earlier byte. The price is the least amount a rebase may leave the
+    /// ledger at: a lane's cumulative claim covers every byte it ever
+    /// verified, so a watermark below it would have the payer pay again for
+    /// delivered bytes.
     fn verified_floor(&self) -> Cumulative {
         let verified = *self
             .lane_verified
@@ -793,16 +778,14 @@ impl PoolLedger {
         pipeline.committed.plus(pipeline.accrued)
     }
 
-    /// The lane bytes this ledger paid for since its seed: how far it grew
-    /// the cumulative claim the node can redeem. Each voucher and hash-chain
-    /// reveal adds the bytes it pays for, and a rejection of that same proof
-    /// takes them back. Content delivered
+    /// The lane bytes this ledger paid for since its seed. Each voucher and
+    /// hash-chain reveal adds the bytes it pays for, and a rejection of that
+    /// same proof takes them back. Content delivered
     /// twice is paid for twice and counts twice.
     ///
     /// A [`Self::reseed`] jump is payment this ledger did not make, so it
-    /// does not count. A rebase drops claims the node never accepted, so they
-    /// do not count either; claims below the seed that this ledger signs
-    /// again after a rebase do count.
+    /// does not count. A rebase drops claims the node never accepted, so the
+    /// count falls to the bytes this lane verified.
     ///
     /// An armed voucher whose send did not confirm counts only once a later
     /// voucher builds on it, a `StreamEnd` confirms it, or a retired chain's
@@ -887,8 +870,7 @@ impl PoolLedger {
     }
 
     /// [`Self::issue`], also returning the ledger generation the voucher was
-    /// signed under. Read under the issuance lock, which [`Self::rebase`] also
-    /// takes, so the generation cannot move between signing and reporting it.
+    /// signed under, read together with the frontier it builds on.
     ///
     /// # Errors
     ///
@@ -912,9 +894,9 @@ impl PoolLedger {
         // recording it. Build on the SETTLEMENT frontier, not the anchor alone:
         // a voucher already on the wire must be exceeded, or we re-sign a
         // cumulative the upstream may hold.
-        let (frontier, accrued) = {
+        let (frontier, accrued, generation) = {
             let pipeline = self.pipeline();
-            (pipeline.settlement(), pipeline.accrued)
+            (pipeline.settlement(), pipeline.accrued, pipeline.generation)
         };
 
         // **A voucher that folds must also roll.** Signing the accrued frontier
@@ -947,7 +929,7 @@ impl PoolLedger {
         // into the signed anchor, so it resets to zero — and the previous pair
         // is remembered so a later `resolve_reject` can un-commit exactly this
         // voucher, both halves together.
-        let generation = {
+        {
             let mut pipeline = self.pipeline();
             pipeline.prev = Some(pipeline.committed);
             pipeline.prev_accrued = pipeline.accrued;
@@ -957,8 +939,7 @@ impl PoolLedger {
             pipeline.last_proof = Some(LastProof::Voucher {
                 amount: next.amount,
             });
-            pipeline.generation
-        };
+        }
         Ok((next, generation))
     }
 
@@ -996,8 +977,8 @@ impl PoolLedger {
     /// a sibling's voucher replaced it. The ledger is then left untouched, and
     /// [`Self::settlement`] still settles high on whatever is armed.
     ///
-    /// A [`Self::rebase`] clears the armed voucher, so one that is still armed
-    /// here was signed under the current generation.
+    /// A [`Self::reseed`] or a [`Self::rebase`] clears the armed voucher, so one
+    /// that is still armed here was signed under the current generation.
     pub(crate) async fn confirm_armed_stamped(&self, amount: U256) -> Option<(Cumulative, u64)> {
         let _issuing = self.issuance.lock().await;
         let mut pipeline = self.pipeline();
@@ -1179,8 +1160,7 @@ impl PoolLedger {
         self.under_deadline(exchange(released)).await?;
 
         // The reveal is out. Advance the lane's worth by exactly one chunk on
-        // both axes — the node credits the same, because it derives both from
-        // the same two protocol constants rather than from anything on the wire.
+        // both axes — the node credits the same one chunk to this stream.
         {
             let mut slot = self.epoch();
             if let Some(live) = slot.as_mut() {
@@ -1203,40 +1183,41 @@ impl PoolLedger {
         Ok(Metered::Released(released))
     }
 
-    /// Wallet-less self-heal (issue #1481): overwrite the committed watermark to `cum` — typically
-    /// [`Cumulative::from`] a [`WatermarkBundle`] the node attached to a watermark-gated rejection
-    /// — and clear the rewind + armed state, since the node has just told us its authoritative
-    /// watermark. The next [`Self::issue`] builds on `cum`, matching what the node will accept
-    /// next.
+    /// Wallet-less self-heal (issue #1481): overwrite the committed amount with `amount` — the
+    /// claim of a [`WatermarkBundle`] the node attached to a watermark-gated rejection
+    /// (`bundle_claim`) — and clear the rewind + armed state, since the node has just told us its
+    /// authoritative watermark. The next [`Self::issue`] builds on `amount`, matching what the
+    /// node will accept next. The byte count keeps what this client paid for.
     ///
     /// This is a hard overwrite, not a monotonic bump: the caller's prior local
     /// state was wrong (a wallet-less client has no reliable on-chain source for
     /// its watermark until settlement), so the bundle — signer-verified by the
     /// node before it was sent, and re-verified against the client's own key by
     /// `resumable_watermark` before it reaches here — is authoritative. Callers
-    /// MUST only pass a cumulative sourced from such a bundle.
+    /// MUST only pass an amount sourced from such a bundle.
     ///
-    /// Returns `false` — leaving the ledger untouched — if `cum` does not ADVANCE past
-    /// [`Self::committed`]'s `amount` (the anchor plus the accrual). Reseeding heals a watermark
+    /// Returns `false` — leaving the ledger untouched — if `amount` does not ADVANCE past
+    /// [`Self::committed`]'s (the anchor plus the accrual). Reseeding heals a watermark
     /// that has fallen BEHIND what the node holds; a bundle at or behind `committed` proves
     /// nothing, and applying it would REGRESS the watermark and re-sign a spent amount. Guarded
     /// here rather than only at the call sites because monotonicity is the ledger's invariant to
     /// keep.
     #[must_use]
     #[doc(hidden)]
-    pub fn reseed(&self, cum: Cumulative) -> bool {
+    pub fn reseed(&self, amount: U256) -> bool {
         {
             let mut pipeline = self.pipeline();
-            if cum.amount <= pipeline.committed.plus(pipeline.accrued).amount {
+            let from = pipeline.committed.plus(pipeline.accrued);
+            if amount <= from.amount {
                 return false;
             }
-            pipeline.heal(cum);
+            pipeline.heal(Cumulative { amount, ..from });
         }
         self.retire_chain();
         true
     }
 
-    /// Move the committed watermark DOWN to `cum` — the node's last-accepted
+    /// Move the committed amount DOWN to `amount` — the node's last-accepted
     /// watermark from a [`WatermarkBundle`] on an `Underpaid` rejection.
     ///
     /// An `Underpaid` rejection says this ledger has run AHEAD of the node: it
@@ -1252,12 +1233,11 @@ impl PoolLedger {
     /// never make the payer pay more than it has already signed for.
     ///
     /// `proof_generation` is the generation the rejected voucher was signed
-    /// under. A voucher signed before the latest rebase draws a stale `Underpaid`
-    /// — it measured its span from the anchor this ledger has already left — so
-    /// that rejection is [`Rebase::Stale`] and moves nothing. Rebasing on it
-    /// would re-sign amounts the node has since accepted from the healed anchor,
-    /// with different bytes, which the node refuses as a `BytesRegression`. A
-    /// rejection of a voucher from the current generation
+    /// under. A voucher signed before the latest reseed or rebase draws a stale
+    /// `Underpaid` — it measured its span from the anchor this ledger has
+    /// already left — so that rejection is [`Rebase::Stale`] and moves nothing.
+    /// Rebasing on it would re-sign amounts the node has since accepted from the
+    /// healed anchor. A rejection of a voucher from the current generation
     /// is a fresh divergence, and rebases again. `None` means the generation is
     /// unknown, and counts as current.
     ///
@@ -1265,59 +1245,14 @@ impl PoolLedger {
     /// send in flight completes first, and nothing signed from the old anchor
     /// can commit over the new one.
     ///
-    /// Returns [`Rebase::Refused`] — leaving the ledger untouched — when `cum`
-    /// is ahead of the committed watermark's `amount` (that is
-    /// [`Self::reseed`]'s case) or equal to the committed watermark (an echo).
-    /// A `cum` equal on `amount` but behind on `bytes` rebases.
+    /// The byte count falls with it, to the bytes this lane verified: the
+    /// dropped claims paid for bytes that never came.
+    ///
+    /// Returns [`Rebase::Refused`] — leaving the ledger untouched — when
+    /// `amount` is ahead of the committed one (that is [`Self::reseed`]'s case)
+    /// or equal to it (an echo, which proves nothing).
     #[doc(hidden)]
-    pub async fn rebase(&self, cum: Cumulative, proof_generation: Option<u64>) -> Rebase {
-        // A watermark ahead on `amount` is `reseed`'s case, and one equal to
-        // ours is an echo that proves nothing. Anything else is the node's
-        // accepted state behind ours — including one equal on `amount` but
-        // behind on `bytes`, which still makes every span we sign underpay.
-        self.rebase_if(cum, proof_generation, |from| {
-            cum.amount <= from.amount && cum != from
-        })
-        .await
-    }
-
-    /// Move the committed watermark to `cum` — the node's last-accepted
-    /// watermark from a [`WatermarkBundle`] on a `BytesRegression` or an
-    /// `AmountRegression` — when
-    /// `cum` is at or behind the ledger on `amount` and ahead of it on
-    /// `bytes`.
-    ///
-    /// That shape says the lane resumed from a lower anchor than the node
-    /// holds, and priced its spans from there: its `amount` passed the node's
-    /// anchor while its bytes still trailed it. The rebase is safe for the
-    /// payer for the reason [`Self::rebase`] gives: `cum` is a voucher the
-    /// payer signed.
-    ///
-    /// The bytes test runs under the issuance lock, beside the generation
-    /// test, so a sibling voucher that commits past `cum` while this call
-    /// waits makes it [`Rebase::Refused`] instead of moving the ledger below
-    /// a voucher the node accepted.
-    pub(crate) async fn rebase_ahead_on_bytes(
-        &self,
-        cum: Cumulative,
-        proof_generation: Option<u64>,
-    ) -> Rebase {
-        self.rebase_if(cum, proof_generation, |from| {
-            cum.amount <= from.amount && cum.bytes > from.bytes
-        })
-        .await
-    }
-
-    /// The shared body of [`Self::rebase`] and [`Self::rebase_ahead_on_bytes`]:
-    /// under the issuance lock, refuse a stale generation, then move to `cum`
-    /// when `admits` accepts the committed-plus-accrued watermark it would
-    /// leave.
-    async fn rebase_if(
-        &self,
-        cum: Cumulative,
-        proof_generation: Option<u64>,
-        admits: impl FnOnce(Cumulative) -> bool,
-    ) -> Rebase {
+    pub async fn rebase(&self, amount: U256, proof_generation: Option<u64>) -> Rebase {
         let _issuing = self.issuance.lock().await;
         let from = {
             let mut pipeline = self.pipeline();
@@ -1325,21 +1260,24 @@ impl PoolLedger {
                 return Rebase::Stale;
             }
             let from = pipeline.committed.plus(pipeline.accrued);
-            if !admits(from) {
+            if amount >= from.amount {
                 return Rebase::Refused;
             }
             // The node's watermark never moves the ledger below what this lane
             // has verified: price times the verified bytes. A node that states
             // an older watermark of ours cannot make the payer pay again for
             // bytes it already delivered.
-            let floor = self.verified_floor().min_componentwise(from);
-            let cum = Cumulative {
-                bytes: cum.bytes.max(floor.bytes),
-                amount: cum.amount.max(floor.amount),
+            let floor = self.verified_floor();
+            let to = Cumulative {
+                bytes: pipeline
+                    .baseline
+                    .bytes
+                    .saturating_add(floor.bytes)
+                    .min(from.bytes),
+                amount: amount.max(floor.amount.min(from.amount)),
             };
-            pipeline.heal(cum);
-            pipeline.generation = pipeline.generation.saturating_add(1);
-            pipeline.unsaved_rebase = Some(cum);
+            pipeline.heal(to);
+            pipeline.unsaved_rebase = Some(to);
             from
         };
         self.retire_chain();
@@ -1347,7 +1285,7 @@ impl PoolLedger {
     }
 
     /// The generation vouchers are currently signed under: how many times
-    /// a rebase has moved this ledger to a node's watermark.
+    /// a reseed or a rebase has moved this ledger to a node's watermark.
     #[must_use]
     #[doc(hidden)]
     pub fn generation(&self) -> u64 {
@@ -1363,9 +1301,10 @@ impl PoolLedger {
         self.pipeline().unsaved_rebase.take()
     }
 
-    /// Retire a live chain the node refused to adopt, after an `UnderFold`
-    /// rejection whose `bundle` our ledger already covers on both axes. Returns
-    /// the retired root, or `None` when nothing moved.
+    /// Retire a live chain the node refused to adopt, after a rejection of a
+    /// trailing proof (`UnderFold` or `AmountRegression`) whose claim, `bundle`,
+    /// our ledger already covers. Returns the retired root, or `None` when
+    /// nothing moved.
     ///
     /// A payer that resumes below the node's live claim opens a fresh root, and
     /// the node refuses it `UnderFold`. The rejection lands after the stream has
@@ -1394,15 +1333,12 @@ impl PoolLedger {
     /// its next reveal, as after a reseed.
     ///
     /// Holds the issuance lock, so no proof is mid-send across the fold.
-    pub(crate) async fn retire_unadopted_chain(&self, bundle: Cumulative) -> Option<B256> {
+    pub(crate) async fn retire_unadopted_chain(&self, bundle: U256) -> Option<B256> {
         let _issuing = self.issuance.lock().await;
         let root = self.chain_root()?;
         {
             let mut pipeline = self.pipeline();
-            if pipeline
-                .healed_from
-                .is_some_and(|h| h.amount >= bundle.amount && h.bytes >= bundle.bytes)
-            {
+            if pipeline.healed_from.is_some_and(|h| h >= bundle) {
                 return None;
             }
             let settlement = pipeline.settlement();
@@ -1416,7 +1352,7 @@ impl PoolLedger {
     /// Drop the live chain after an overwrite of the committed watermark.
     fn retire_chain(&self) {
         // Retire the live chain, for the same reason a folding voucher must roll:
-        // `cum` came from a bundle and therefore already folds that bundle's
+        // the amount came from a bundle and therefore already folds that bundle's
         // `verified_index` into its amount. Keeping the epoch would leave the next
         // voucher re-committing a root whose frontier the new anchor has absorbed,
         // and the node would count those chunks twice — once in the amount, once

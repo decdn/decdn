@@ -2,9 +2,9 @@
 //! state machine.
 //!
 //! The protocol crate ([`decdn_protocol::Voucher`]) is crypto-free: a wire
-//! voucher carries `{signature, amount, bytes_delivered, chain_root,
-//! chunk_price}`, with `amount` and `bytes_delivered` as `u64` cumulative
-//! totals. The signature covers `amount`, `chain_root` and `chunk_price`, and
+//! voucher carries `{signature, amount, chain_root, chunk_price,
+//! stream_bytes}`, with `amount` as a `u64` cumulative total. The signature
+//! covers `amount`, `chain_root` and `chunk_price`, and
 //! the lane's `pool_id` and `provider`, which are **not** on the wire (ADR 005
 //! § Client identity binding), nor is the lane's `signer`. They come from
 //! stream context: `pool_id` from the signed `StreamRequest`, `signer` the
@@ -32,7 +32,7 @@ use crate::voucher::{SignedVoucher, Voucher};
 /// `pool_id`, `signer`, and `provider` are not carried on the wire — the node
 /// supplies `pool_id` from the originating `StreamRequest`, `signer` from the
 /// registered capability, and `provider` from its own identity. `amount`,
-/// `bytes_delivered`, `chain_root` and `chunk_price` ride the wire.
+/// `chain_root` and `chunk_price` ride the wire.
 ///
 /// # Errors
 ///
@@ -56,7 +56,6 @@ pub fn wire_voucher_to_signed(
             signer,
             provider,
             amount: U256::from(wire.amount),
-            bytes_delivered: U256::from(wire.bytes_delivered),
             chain_root: B256::from(wire.chain_root),
             chunk_price: U256::from(wire.chunk_price),
         },
@@ -71,20 +70,16 @@ pub fn wire_voucher_to_signed(
 ///
 /// # Errors
 ///
-/// Returns [`WireVoucherError::ValueExceedsWireWidth`] if `amount`,
-/// `bytes_delivered` or `chunk_price` exceeds `u64::MAX`; it is refused rather
-/// than truncated.
+/// Returns [`WireVoucherError::ValueExceedsWireWidth`] if `amount` or
+/// `chunk_price` exceeds `u64::MAX`; it is refused rather than truncated.
 pub fn signed_to_wire_voucher(signed: &SignedVoucher) -> Result<WireVoucher, WireVoucherError> {
     let amount = u64::try_from(signed.voucher.amount)
-        .map_err(|_| WireVoucherError::ValueExceedsWireWidth)?;
-    let bytes_delivered = u64::try_from(signed.voucher.bytes_delivered)
         .map_err(|_| WireVoucherError::ValueExceedsWireWidth)?;
     let chunk_price = u64::try_from(signed.voucher.chunk_price)
         .map_err(|_| WireVoucherError::ValueExceedsWireWidth)?;
     Ok(WireVoucher {
         signature: signed.signature.as_bytes().to_vec(),
         amount,
-        bytes_delivered,
         chain_root: signed.voucher.chain_root.into(),
         chunk_price,
         stream_bytes: 0,
@@ -111,10 +106,8 @@ pub const fn voucher_reject_reason(err: &PoolError) -> VoucherRejectReason {
     match err {
         PoolError::AmountRegression { .. } => VoucherRejectReason::AmountRegression,
         PoolError::UnderFold { .. } => VoucherRejectReason::UnderFold,
-        PoolError::BytesRegression { .. } => VoucherRejectReason::BytesRegression,
         PoolError::CapExceeded { .. } => VoucherRejectReason::SpendingCapExhausted,
         PoolError::BadPreimage { .. } => VoucherRejectReason::BadPreimage,
-        PoolError::ClaimOverflow { .. } => VoucherRejectReason::ClaimOverflow,
     }
 }
 
@@ -124,9 +117,9 @@ pub enum WireVoucherError {
     /// `wire.signature` is not a well-formed 65-byte secp256k1 signature.
     #[error("wire voucher signature is malformed or wrong length")]
     BadSignature,
-    /// A cumulative amount or byte count exceeds the `u64` wire width. It is
-    /// refused rather than truncated.
-    #[error("voucher amount or bytes_delivered exceeds the u64 wire width")]
+    /// The cumulative amount or the chunk price exceeds the `u64` wire width.
+    /// It is refused rather than truncated.
+    #[error("voucher amount or chunk_price exceeds the u64 wire width")]
     ValueExceedsWireWidth,
 }
 

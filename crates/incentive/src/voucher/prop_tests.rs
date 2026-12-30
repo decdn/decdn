@@ -43,21 +43,17 @@ fn any_voucher() -> impl Strategy<Value = Voucher> {
         any_address(),
         any_address(),
         any_u256(),
-        any_u256(),
         any_b256(),
         any_u256(),
     )
         .prop_map(
-            |(pool_id, signer, provider, amount, bytes_delivered, chain_root, chunk_price)| {
-                Voucher {
-                    pool_id,
-                    signer,
-                    provider,
-                    amount,
-                    bytes_delivered,
-                    chain_root,
-                    chunk_price,
-                }
+            |(pool_id, signer, provider, amount, chain_root, chunk_price)| Voucher {
+                pool_id,
+                signer,
+                provider,
+                amount,
+                chain_root,
+                chunk_price,
             },
         )
 }

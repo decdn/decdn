@@ -565,19 +565,12 @@ fn a_bundle_decodes_with_its_proved_frontier_folded_in() {
         tip: [0x9Bu8; 32],
         chunk_price: 10,
         amount: 50,
-        bytes_delivered: 5_000,
         last_signature: vec![0xCDu8; 65],
     };
-    let cum = Cumulative::from(&bundle);
     assert_eq!(
-        cum.amount,
+        bundle_claim(&bundle),
         U256::from(80u64),
         "50 anchored + 3 chunks proved at 10 each"
-    );
-    assert_eq!(
-        cum.bytes,
-        U256::from(5_000u64) + U256::from(3u64) * U256::from(CHUNK_BYTES),
-        "the byte axis folds the same three chunks"
     );
 }
 
@@ -602,10 +595,9 @@ async fn reseeding_retires_the_chain_whose_frontier_it_folded() -> anyhow::Resul
         tip: [0x9Bu8; 32],
         chunk_price: 10,
         amount: 500,
-        bytes_delivered: 5_000,
         last_signature: vec![0xCDu8; 65],
     };
-    assert!(ledger.reseed(Cumulative::from(&bundle)));
+    assert!(ledger.reseed(bundle_claim(&bundle)));
     assert_eq!(
         ledger.chain_root(),
         None,
@@ -630,7 +622,7 @@ async fn reseeding_retires_the_chain_whose_frontier_it_folded() -> anyhow::Resul
 async fn refused_root_state(
     reveals: u8,
     frontier: u8,
-) -> anyhow::Result<(PoolLedger, B256, Cumulative, Cumulative)> {
+) -> anyhow::Result<(PoolLedger, B256, U256, Cumulative)> {
     let anchor = Cumulative {
         bytes: U256::from(3 * CHUNK_BYTES),
         amount: U256::from(300u64),
@@ -654,10 +646,7 @@ async fn refused_root_state(
         .ok_or_else(|| anyhow::anyhow!("at least one reveal"))?;
     let last = last.ok_or_else(|| anyhow::anyhow!("at least one reveal"))?;
     assert!(ledger.resolve_reject(reveal_proof(last)?));
-    let bundle = Cumulative {
-        bytes: anchor.bytes + U256::from(u64::from(frontier) * CHUNK_BYTES),
-        amount: anchor.amount + chunk * U256::from(frontier),
-    };
+    let bundle = anchor.amount + chunk * U256::from(frontier);
     let settled = ledger.settlement();
     Ok((ledger, refused, bundle, settled))
 }
@@ -680,10 +669,7 @@ fn under_fold() -> anyhow::Error {
 #[tokio::test]
 async fn an_under_fold_the_ledger_covers_retires_the_refused_root() -> anyhow::Result<()> {
     let (ledger, refused, bundle, settled) = refused_root_state(4, 2).await?;
-    assert!(
-        settled.amount > bundle.amount,
-        "the ledger is past the bundle"
-    );
+    assert!(settled.amount > bundle, "the ledger is past the bundle");
     assert!(!ledger.reseed(bundle), "a covered bundle does not reseed");
 
     let err = under_fold();
@@ -702,7 +688,7 @@ async fn an_under_fold_the_ledger_covers_retires_the_refused_root() -> anyhow::R
         })
         .await?;
     let commit = commit.ok_or_else(|| anyhow::anyhow!("issue never reached the send"))?;
-    assert!(opened.amount >= bundle.amount && opened.bytes >= bundle.bytes);
+    assert!(opened.amount >= bundle);
     assert_eq!(opened, settled, "the Open signs the whole fold");
     assert_ne!(commit.chain_root, refused, "the Open names a fresh root");
     assert_ne!(commit.chain_root, B256::ZERO, "the Open is not sealed");
@@ -727,7 +713,10 @@ async fn an_under_fold_the_ledger_covers_retires_the_refused_root() -> anyhow::R
 #[tokio::test]
 async fn an_under_fold_at_the_ledger_retires_the_refused_root_once() -> anyhow::Result<()> {
     let (ledger, _refused, bundle, settled) = refused_root_state(3, 2).await?;
-    assert_eq!(settled, bundle, "the ledger sits exactly at the bundle");
+    assert_eq!(
+        settled.amount, bundle,
+        "the ledger sits exactly at the bundle"
+    );
     assert_eq!(
         crate::heal_watermark_desync(&under_fold(), bundle, &ledger).await,
         Some(crate::Healed::Stale)
@@ -750,21 +739,18 @@ async fn an_under_fold_at_the_ledger_retires_the_refused_root_once() -> anyhow::
 
 /// Issue #1481: a wallet-less client cannot reconstruct its watermark from
 /// chain, so a gated rejection carries the node's true watermark back in a
-/// (nonce-free) `WatermarkBundle`. `Cumulative::from` must decode it losslessly.
+/// (nonce-free) `WatermarkBundle`. `bundle_claim` must decode it losslessly.
 #[test]
-fn cumulative_from_bundle_is_lossless() {
+fn bundle_claim_is_lossless() {
     let bundle = WatermarkBundle {
         chain_root: [0u8; 32],
         verified_index: 0,
         tip: [0u8; 32],
         chunk_price: 0,
         amount: u64::MAX,
-        bytes_delivered: 1_048_576u64,
         last_signature: vec![0xABu8; 65],
     };
-    let cum = Cumulative::from(&bundle);
-    assert_eq!(cum.amount, U256::from(u64::MAX));
-    assert_eq!(cum.bytes, U256::from(1_048_576u64));
+    assert_eq!(bundle_claim(&bundle), U256::from(u64::MAX));
 }
 
 /// The self-heal itself: an `AmountRegression` rejection with an authenticated
@@ -786,7 +772,6 @@ async fn an_amount_regression_rejection_with_a_bundle_self_heals() -> anyhow::Re
         tip: [0u8; 32],
         chunk_price: 0,
         amount: 50u64,
-        bytes_delivered: 5000u64,
         last_signature: vec![0xCDu8; 65],
     };
 
@@ -800,7 +785,7 @@ async fn an_amount_regression_rejection_with_a_bundle_self_heals() -> anyhow::Re
 
     // Self-heal: re-seed to the node's authenticated watermark.
     assert!(
-        ledger.reseed(Cumulative::from(&bundle)),
+        ledger.reseed(bundle_claim(&bundle)),
         "a bundle ahead of committed must be applied"
     );
     assert_eq!(
@@ -812,7 +797,7 @@ async fn an_amount_regression_rejection_with_a_bundle_self_heals() -> anyhow::Re
     let issued = ledger
         .issue(100, 10, EpochAction::Keep, |_next, _chain| async { Ok(()) })
         .await?;
-    assert_eq!(issued.bytes, U256::from(5100u64)); // bundle.bytes_delivered + 100
+    assert_eq!(issued.bytes, U256::from(1100u64)); // the ledger's own count + 100
     assert_eq!(issued.amount, U256::from(51u64)); // bundle.amount + ceil(100*10/MiB)
     Ok(())
 }
@@ -835,21 +820,13 @@ async fn reseed_refuses_a_bundle_that_does_not_advance_the_watermark() -> anyhow
     let after_issue = ledger.committed();
 
     // The exhausted-lane echo: same amount we already hold.
-    let echo = Cumulative {
-        bytes: after_issue.bytes,
-        amount: after_issue.amount,
-    };
     assert!(
-        !ledger.reseed(echo),
+        !ledger.reseed(after_issue.amount),
         "a bundle at the committed watermark proves nothing and must be refused"
     );
     // And the strictly-behind case must not rewind us either.
-    let behind = Cumulative {
-        bytes: U256::from(2000u64),
-        amount: U256::from(20u64),
-    };
     assert!(
-        !ledger.reseed(behind),
+        !ledger.reseed(U256::from(20u64)),
         "a bundle behind committed must be refused"
     );
     assert_eq!(
@@ -876,15 +853,15 @@ async fn rebase_moves_the_watermark_down_to_the_nodes() -> anyhow::Result<()> {
     let before = ledger.settlement();
 
     let node = Cumulative {
-        bytes: U256::from(5_000u64),
         amount: U256::from(60u64),
+        ..before
     };
     assert_eq!(
-        ledger.rebase(node, Some(0)).await,
+        ledger.rebase(node.amount, Some(0)).await,
         Rebase::Rebased { from: before }
     );
     assert_eq!(ledger.generation(), 1);
-    assert_eq!(ledger.committed(), node);
+    assert_eq!(ledger.committed(), node, "only the amount is the node's");
     assert_eq!(
         ledger.settlement(),
         node,
@@ -899,7 +876,6 @@ async fn rebase_moves_the_watermark_down_to_the_nodes() -> anyhow::Result<()> {
         generation, 1,
         "vouchers after the rebase carry the new generation"
     );
-    assert_eq!(next.bytes, U256::from(6_000u64));
     assert_eq!(next.amount, node.amount + min_payment_for(1_000, 10));
     Ok(())
 }
@@ -914,33 +890,27 @@ async fn rebase_skips_stale_rejections_and_heals_fresh_ones() -> anyhow::Result<
         amount: U256::from(90u64),
     };
     let ledger = PoolLedger::new(seed);
-    assert_eq!(ledger.rebase(seed, None).await, Rebase::Refused, "an echo");
-    let ahead = Cumulative {
-        bytes: U256::from(10_000u64),
-        amount: U256::from(100u64),
-    };
     assert_eq!(
-        ledger.rebase(ahead, None).await,
+        ledger.rebase(seed.amount, None).await,
+        Rebase::Refused,
+        "an echo"
+    );
+    assert_eq!(
+        ledger.rebase(U256::from(100u64), None).await,
         Rebase::Refused,
         "reseed's case"
     );
     assert_eq!(ledger.generation(), 0);
     assert_eq!(ledger.committed(), seed);
 
-    let node = Cumulative {
-        bytes: U256::from(5_000u64),
-        amount: U256::from(60u64),
-    };
+    let node = U256::from(60u64);
     assert_matches!(ledger.rebase(node, Some(0)).await, Rebase::Rebased { .. });
     let healed = ledger
         .issue(1_000, 10, EpochAction::Keep, |_n, _c| async { Ok(()) })
         .await?;
 
     // A sibling's voucher signed under generation 0 is stale.
-    let stale = Cumulative {
-        bytes: U256::from(4_000u64),
-        amount: U256::from(50u64),
-    };
+    let stale = U256::from(50u64);
     assert_eq!(ledger.rebase(stale, Some(0)).await, Rebase::Stale);
     assert_eq!(
         ledger.committed(),
@@ -951,31 +921,29 @@ async fn rebase_skips_stale_rejections_and_heals_fresh_ones() -> anyhow::Result<
     // A voucher signed under generation 1 that still underpays is a fresh
     // divergence, and heals again.
     assert_matches!(ledger.rebase(stale, Some(1)).await, Rebase::Rebased { .. });
-    assert_eq!(ledger.committed(), stale);
+    assert_eq!(ledger.committed().amount, stale);
     assert_eq!(ledger.generation(), 2);
     Ok(())
 }
 
-/// A node watermark equal on `amount` but behind on `bytes` is still behind:
-/// every span signed from ours looks short to the node. It rebases, and the
-/// next voucher signs above that amount, so no equal-amount divergence
-/// follows.
+/// Two streams of a payer that trails the node draw `Underpaid` for vouchers
+/// signed from the same low ledger. The first rejection reseeds it, and the lane
+/// pays on. The second is about the ledger the reseed left, so it moves nothing:
+/// a rebase to its watermark would drop a voucher the node has since taken.
 #[tokio::test]
-async fn rebase_heals_a_watermark_behind_only_on_bytes() -> anyhow::Result<()> {
-    let ledger = PoolLedger::new(Cumulative {
-        bytes: U256::from(9_000u64),
-        amount: U256::from(90u64),
-    });
-    let node = Cumulative {
-        bytes: U256::from(5_000u64),
-        amount: U256::from(90u64),
-    };
-    assert_matches!(ledger.rebase(node, None).await, Rebase::Rebased { .. });
-    assert_eq!(ledger.committed(), node);
-    let next = ledger
+async fn an_underpaid_from_before_a_reseed_moves_nothing() -> anyhow::Result<()> {
+    let ledger = PoolLedger::new(Cumulative::default());
+    let (_low, signed_under) = ledger
+        .issue_stamped(1_000, 10, EpochAction::Keep, |_n, _c| async { Ok(()) })
+        .await?;
+    let node = U256::from(60u64);
+    assert!(ledger.reseed(node));
+    let paid = ledger
         .issue(1_000, 10, EpochAction::Keep, |_n, _c| async { Ok(()) })
         .await?;
-    assert!(next.amount > node.amount);
+    assert!(paid.amount > node);
+    assert_eq!(ledger.rebase(node, Some(signed_under)).await, Rebase::Stale);
+    assert_eq!(ledger.committed(), paid);
     Ok(())
 }
 
@@ -1003,10 +971,7 @@ async fn rebase_waits_for_an_in_flight_voucher() -> anyhow::Result<()> {
     };
     entered.await?;
 
-    let node = Cumulative {
-        bytes: U256::from(5_000u64),
-        amount: U256::from(60u64),
-    };
+    let node = U256::from(60u64);
     let rebase = {
         let ledger = std::sync::Arc::clone(&ledger);
         tokio::spawn(async move { ledger.rebase(node, None).await })
@@ -1017,9 +982,9 @@ async fn rebase_waits_for_an_in_flight_voucher() -> anyhow::Result<()> {
     let _ = release.send(());
     let stale = sender.await??;
     assert_matches!(rebase.await?, Rebase::Rebased { .. });
-    assert!(stale.amount > node.amount);
+    assert!(stale.amount > node);
     assert_eq!(
-        ledger.committed(),
+        ledger.committed().amount,
         node,
         "the healed anchor holds; the in-flight voucher did not commit over it"
     );
@@ -1035,12 +1000,12 @@ async fn the_unsaved_rebase_is_taken_once() {
         amount: U256::from(90u64),
     });
     assert_eq!(ledger.take_unsaved_rebase(), None);
-    let node = Cumulative {
-        bytes: U256::from(5_000u64),
-        amount: U256::from(60u64),
-    };
+    let node = U256::from(60u64);
     assert_matches!(ledger.rebase(node, None).await, Rebase::Rebased { .. });
-    assert_eq!(ledger.take_unsaved_rebase(), Some(node));
+    assert_eq!(
+        ledger.take_unsaved_rebase().map(|anchor| anchor.amount),
+        Some(node)
+    );
     assert_eq!(ledger.take_unsaved_rebase(), None);
 }
 
@@ -1229,11 +1194,7 @@ async fn paid_bytes_leaves_out_a_reseed_jump() -> anyhow::Result<()> {
     ledger
         .issue(1_000, 10, EpochAction::Keep, |_n, _c| async { Ok(()) })
         .await?;
-    let node = Cumulative {
-        bytes: U256::from(9_000u64),
-        amount: U256::from(90u64),
-    };
-    assert!(ledger.reseed(node));
+    assert!(ledger.reseed(U256::from(90u64)));
     assert_eq!(ledger.paid_bytes(), U256::from(1_000u64));
     ledger
         .issue(500, 10, EpochAction::Keep, |_n, _c| async { Ok(()) })
@@ -1252,11 +1213,10 @@ async fn paid_bytes_leaves_out_a_rebase_drop() -> anyhow::Result<()> {
         amount: U256::from(80u64),
     };
     let ledger = PoolLedger::new(seed);
-    let node = Cumulative {
-        bytes: U256::from(5_000u64),
-        amount: U256::from(50u64),
-    };
-    assert_matches!(ledger.rebase(node, Some(0)).await, Rebase::Rebased { .. });
+    assert_matches!(
+        ledger.rebase(U256::from(50u64), Some(0)).await,
+        Rebase::Rebased { .. }
+    );
     assert_eq!(ledger.paid_bytes(), U256::ZERO);
     ledger
         .issue(2_000, 10, EpochAction::Keep, |_n, _c| async { Ok(()) })
@@ -1265,9 +1225,9 @@ async fn paid_bytes_leaves_out_a_rebase_drop() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A rebase below the bytes this ledger already paid drops the claims the
-/// node never accepted, whatever the seed. The bytes signed again after it
-/// count, so the figure ends at the claim the node can redeem.
+/// A rebase below what this ledger already paid drops the claims the node never
+/// accepted, whatever the seed: the count falls to the bytes the lane verified.
+/// The bytes signed again after it count once.
 #[tokio::test]
 async fn paid_bytes_after_a_rebase_below_the_run_is_seed_independent() -> anyhow::Result<()> {
     for seed_bytes in [0u64, 8_000] {
@@ -1280,17 +1240,15 @@ async fn paid_bytes_after_a_rebase_below_the_run_is_seed_independent() -> anyhow
             .issue(1_000, 10, EpochAction::Keep, |_n, _c| async { Ok(()) })
             .await?;
         assert_eq!(ledger.paid_bytes(), U256::from(1_000u64));
-        // Behind on bytes, not ahead on amount: the node's accepted state
-        // below ours, which is the rebase case.
-        let node = Cumulative {
-            bytes: U256::from(seed_bytes + 200),
-            amount: seed.amount,
-        };
-        assert_matches!(ledger.rebase(node, Some(0)).await, Rebase::Rebased { .. });
+        ledger.note_verified(200, 0);
+        assert_matches!(
+            ledger.rebase(seed.amount, Some(0)).await,
+            Rebase::Rebased { .. }
+        );
         assert_eq!(
             ledger.paid_bytes(),
             U256::from(200u64),
-            "seed {seed_bytes}: only the claim the node holds counts"
+            "seed {seed_bytes}: only the verified bytes count"
         );
         ledger
             .issue(800, 10, EpochAction::Keep, |_n, _c| async { Ok(()) })
@@ -1392,11 +1350,10 @@ async fn a_rebase_never_moves_below_the_price_of_verified_bytes() -> anyhow::Res
     ledger.note_verified(4 * MIB, 10);
     let paid = ledger.committed();
 
-    let stale = Cumulative {
-        bytes: U256::from(MIB),
-        amount: U256::from(10u64),
-    };
-    assert_matches!(ledger.rebase(stale, Some(0)).await, Rebase::Rebased { .. });
+    assert_matches!(
+        ledger.rebase(U256::from(10u64), Some(0)).await,
+        Rebase::Rebased { .. }
+    );
     let floor = ledger.committed();
     assert_eq!(floor.bytes, U256::from(4 * MIB), "bytes keep the floor");
     assert_eq!(floor.amount, U256::from(40u64), "price of 4 MiB verified");
@@ -1423,11 +1380,10 @@ async fn the_verified_floor_prices_each_stream_at_its_own_rate() -> anyhow::Resu
     let paid = ledger.committed();
     assert_eq!(paid.amount, U256::from(70u64));
 
-    let stale = Cumulative {
-        bytes: U256::from(MIB),
-        amount: U256::from(10u64),
-    };
-    assert_matches!(ledger.rebase(stale, Some(0)).await, Rebase::Rebased { .. });
+    assert_matches!(
+        ledger.rebase(U256::from(10u64), Some(0)).await,
+        Rebase::Rebased { .. }
+    );
     let floor = ledger.committed();
     assert_eq!(floor.bytes, U256::from(5 * MIB));
     assert_eq!(

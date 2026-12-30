@@ -19,9 +19,9 @@ use super::credit::SendGuards;
 use super::proof_wait::ChunkProofs;
 use super::{
     Arc, B256, BufferedProofReader, CHUNK_BYTES, ClientHandler, Connection, LaneDeliveryState,
-    LaneId, LaneKey, LaneState, Mutex, Ordering, Proof, RateError, RecvStream, SendStream,
-    SignedVoucher, U256, VoucherRejectReason, VoucherStop, WatermarkBundle, verify_rate,
-    voucher_reject_reason, wire_voucher_to_signed,
+    LaneId, LaneKey, LaneState, Mutex, Ordering, Proof, RecvStream, SendStream, SignedVoucher,
+    U256, VoucherRejectReason, VoucherStop, WatermarkBundle, min_payment, voucher_reject_reason,
+    wire_voucher_to_signed,
 };
 use decdn_incentive::{PoolError, VoucherError};
 
@@ -56,36 +56,13 @@ impl StreamAnchor {
     }
 }
 
-/// A voucher that passed the node-side verify half, carrying the advanced
-/// candidate state and its cumulative byte watermark.
-#[derive(Debug)]
-struct VerifiedVoucher {
-    next_state: LaneState,
-    new_bytes: U256,
-}
-
-/// Why the node-side verify half rejected or bailed on a voucher. The optional
-/// [`WatermarkBundle`] rides the wallet-less-resume path (#1481 §5).
-#[derive(Debug)]
-enum VerifyStop {
-    /// Reject cleanly with this wire reason, then finish the stream (#751).
-    /// The optional [`WatermarkBundle`] rides the wallet-less-resume path
-    /// (#1481 §5): it is `Some` only for a watermark-gated reason
-    /// ([`VoucherRejectReason::is_watermark_gated`]) whose rejected voucher
-    /// recovers to the lane's pinned `signer`, and carries the node's true
-    /// watermark so the payer can re-seed (or, on `Underpaid`, rebase) and
-    /// resume. Every other reason carries `None`.
-    Reject(VoucherRejectReason, Option<WatermarkBundle>),
-    /// Fail the stream with no wire reason, and delivery simply stops: a voucher
-    /// that fails the rate check with zero bytes or an overflow, or a broken node
-    /// invariant.
-    ///
-    /// The error carries its own attribution: a client-attributable stop is
-    /// marked [`ClientPaymentFault`](super::wire::ClientPaymentFault), and a
-    /// node-invariant stop carries no marker so the dispatch sink logs it at
-    /// `error!`.
-    Bail(anyhow::Error),
-}
+/// Why the node-side verify half rejected a voucher: the wire reason the stream
+/// finishes with (#751), and the [`WatermarkBundle`] of the wallet-less-resume
+/// path (#1481 §5). The bundle is `Some` only for a watermark-gated reason
+/// ([`VoucherRejectReason::is_watermark_gated`]) whose rejected voucher recovers
+/// to the lane's pinned `signer`, and carries the node's true watermark so the
+/// payer can re-seed and resume.
+type Rejection = (VoucherRejectReason, Option<WatermarkBundle>);
 
 /// Whether a voucher's signed `chunk_price` is the price this node quoted
 /// (ADR 003 §Chunk Cadence).
@@ -117,12 +94,11 @@ fn chunk_price_matches_quote(wire: &decdn_protocol::client::Voucher, rate_per_mb
 ///
 /// Each rejection ends a paid stream and counts once on
 /// `decdn_serve_stream_voucher_rejected_total`, which has no reason split. This
-/// line, with [`log_rate_check_reject`], gives the cause of every count at the
-/// level nodes run at.
+/// line gives the cause of every count at the level nodes run at.
 ///
 /// `with_watermark` is true only for a watermark-gated reason
 /// ([`VoucherRejectReason::is_watermark_gated`]) on a lane that holds a prior
-/// signature. The payer then rebases from the bundle: a bundle-carrying
+/// signature. The payer then re-seeds from the bundle: a bundle-carrying
 /// `AmountRegression`, for example, is a payer whose ledger trails the node's.
 /// `BadSignature` and `WrongSigner` are payer faults and never carry a bundle.
 fn log_proof_reject(
@@ -137,25 +113,6 @@ fn log_proof_reject(
         pool_id = %lane_key.pool_id,
         signer = %lane_key.signer,
         with_watermark,
-        "rejecting a payment proof"
-    );
-}
-
-/// Log a voucher that fails the rate check with zero bytes or an overflow, at
-/// `info!` and under the same message as [`log_proof_reject`].
-///
-/// This stop writes no reject frame: the stream ends as a
-/// [`ClientPaymentFault`](super::wire::ClientPaymentFault) bail. The dispatch
-/// sink still counts it on `decdn_serve_stream_voucher_rejected_total`, so it
-/// logs here with `reason=RateCheck` to keep a cause beside every count.
-fn log_rate_check_reject(lane_key: &LaneKey, error: &anyhow::Error) {
-    tracing::info!(
-        proof = "voucher",
-        reason = tracing::field::display("RateCheck"),
-        pool_id = %lane_key.pool_id,
-        signer = %lane_key.signer,
-        with_watermark = false,
-        %error,
         "rejecting a payment proof"
     );
 }
@@ -259,7 +216,7 @@ impl ClientHandler {
             Proof::Voucher(wire) => wire,
             Proof::Preimage(preimage) => {
                 return self
-                    .commit_one_preimage(send, anchor, lane_key, lane, preimage)
+                    .commit_one_preimage(send, anchor, lane_key, lane, rate_per_mb, preimage)
                     .await;
             }
         };
@@ -353,43 +310,19 @@ impl ClientHandler {
                 .await;
         }
 
-        let verified =
-            match Self::verify_voucher(&guard.state, guard.paid_bytes, &signed, &wire, rate_per_mb)
-            {
-                Ok(v) => v,
-                Err(VerifyStop::Reject(reason, bundle)) => {
-                    drop(guard);
-                    return self
-                        .reject_proof(send, "voucher", &lane_key, reason, bundle)
-                        .await;
-                }
-                Err(VerifyStop::Bail(e)) => {
-                    drop(guard);
-                    if e.is::<super::wire::ClientPaymentFault>() {
-                        log_rate_check_reject(&lane_key, &e);
-                    }
-                    return Err(e);
-                }
-            };
-
-        // An honest payer's voucher always finds its whole share in the paid
-        // bytes no stream has claimed: an advancing one pays those bytes
-        // itself, and the sibling voucher that overtook a stale one settled
-        // them and claimed only its own share. One that finds less comes from a
-        // payer whose ledger trails the node's: a restarted payer, or one that
-        // rewound a voucher whose credit this node kept. No further proof is
-        // coming, so reject it with the watermark bundle, taking nothing: the
-        // payer reseeds and resumes rather than wait out the proof timeout (ADR
-        // 003 § Credit Window). A voucher that claims no share, as a root
-        // voucher does, passes.
-        if !guard.covers_share(verified.new_bytes, wire.stream_bytes) {
-            let reason = VoucherRejectReason::AmountRegression;
-            let bundle = Self::watermark_bundle_for_reject(reason, &guard.state);
-            drop(guard);
-            return self
-                .reject_proof(send, "voucher", &lane_key, reason, bundle)
-                .await;
-        }
+        // The stream's credit is the bytes the voucher assigns to it
+        // (`stream_bytes`), at this stream's quoted rate (ADR 003 § Credit
+        // Window). The payer rounds each span up the same way.
+        let cost = min_payment(wire.stream_bytes, rate_per_mb);
+        let next = match Self::verify_voucher(&guard, &signed, cost) {
+            Ok(next) => next,
+            Err((reason, bundle)) => {
+                drop(guard);
+                return self
+                    .reject_proof(send, "voucher", &lane_key, reason, bundle)
+                    .await;
+            }
+        };
 
         // Advance in-memory, then record to the buffered store (a cheap map write;
         // durability is the background flush's job). A poisoned store mutex is the
@@ -397,10 +330,8 @@ impl ClientHandler {
         // MOVES into the lane and `record` borrows it from there, so this proof
         // clones `LaneState` once (inside the store) rather than twice — the
         // remaining clone is the store's own and is the buffer resharding's to
-        // remove (issue #1792 item 3; `verified.new_bytes` is `Copy`, so the
-        // partial move leaves it readable below).
-        guard.state = verified.next_state;
-        guard.paid_bytes = verified.new_bytes;
+        // remove (issue #1792 item 3).
+        guard.commit(next, cost);
         // This stream now knows which chain the payer is metering against, so a
         // bare reveal arriving on it afterwards is placeable. A sealed voucher
         // clears the anchor instead — it opens no chain to reveal against.
@@ -418,16 +349,14 @@ impl ClientHandler {
         guard
             .last_voucher_at
             .store(self.coarse_clock.unix_millis(), Ordering::Relaxed);
-        // The stream's credit is the share of the lane's payment the voucher
-        // assigns to it (`stream_bytes`), which the check above found
-        // unclaimed (ADR 003 § Credit Window).
-        let credited_bytes = guard.claim(wire.stream_bytes);
         drop(guard);
         self.metrics.voucher_received();
 
         // (3) Post-acceptance bookkeeping (best-effort, off the durability path).
         self.hint_redeem(lane_key);
-        Ok(VoucherStop::Continue { credited_bytes })
+        Ok(VoucherStop::Continue {
+            credited_bytes: wire.stream_bytes,
+        })
     }
 
     /// Log a rejected payment proof, write the `VoucherRejected` frame, and
@@ -475,6 +404,7 @@ impl ClientHandler {
         anchor: &mut StreamAnchor,
         lane_key: LaneId,
         lane: &Arc<Mutex<LaneDeliveryState>>,
+        rate_per_mb: u64,
         preimage: decdn_protocol::client::ChunkPreimage,
     ) -> anyhow::Result<VoucherStop> {
         // Index 0 names the root and resolves to the voucher's own `amount`, so
@@ -582,37 +512,36 @@ impl ClientHandler {
             }
         };
 
-        // A stale reveal — at or below the frontier, or naming a superseded
-        // epoch — advances the lane's paid bytes by nothing, so nothing is
-        // recorded and no redeem hint fires. For an honest payer the lane
-        // already holds the money it names, because a concurrent same-lane
-        // sibling raced the shared chain index ahead, or a sibling's rollover
-        // voucher folded this very reveal into the watermark. So it claims its
-        // one chunk for this stream from the paid bytes no stream has claimed.
-        // One that finds less than its chunk there comes from a payer whose
-        // ledger trails the node's: reject it with the watermark bundle at once
-        // and let the payer reseed rather than wait out the proof timeout (ADR
-        // 003 § Credit Window). An advancing reveal pays its own chunk, so it
-        // always finds it.
-        if !applied.advanced() {
-            if !guard.covers_share(guard.paid_bytes, CHUNK_BYTES) {
-                let reason = VoucherRejectReason::AmountRegression;
-                let bundle = Self::watermark_bundle_for_reject(reason, &guard.state);
-                drop(guard);
-                return self
-                    .reject_proof(send, "reveal", &lane_key, reason, bundle)
-                    .await;
-            }
-            let credited_bytes = guard.claim(CHUNK_BYTES);
+        // Each reveal pays one chunk to the stream that carries it, whatever
+        // order sibling streams' reveals arrive in (ADR 003 § Credit Window). An
+        // advancing reveal pays its own chunk. A stale one — at or below the
+        // frontier, or naming a superseded epoch — adds no money, but for an
+        // honest payer the lane already holds the money it names, because a
+        // concurrent same-lane sibling raced the shared chain index ahead, or a
+        // sibling's rollover voucher folded this very reveal into the
+        // watermark. One that finds less than a chunk's price unclaimed comes
+        // from a payer whose ledger trails the node's: reject it with the
+        // watermark bundle at once and let the payer reseed rather than wait out
+        // the proof timeout.
+        let cost = min_payment(CHUNK_BYTES, rate_per_mb);
+        if !guard.covers(&next_state, cost) {
+            let reason = VoucherRejectReason::AmountRegression;
+            let bundle = Self::watermark_bundle_for_reject(reason, &guard.state);
             drop(guard);
-            return Ok(VoucherStop::Continue { credited_bytes });
+            return self
+                .reject_proof(send, "reveal", &lane_key, reason, bundle)
+                .await;
         }
-
-        let owed_bytes = next_state.owed_bytes();
         // The candidate MOVES into the lane, so this reveal clones `LaneState`
         // only inside the store's `record` (issue #1792 item 3).
-        guard.state = next_state;
-        guard.paid_bytes = owed_bytes;
+        guard.commit(next_state, cost);
+        // A stale reveal leaves the lane's money where it was, so nothing is
+        // recorded and no redeem hint fires.
+        if !applied.advanced() {
+            return Ok(VoucherStop::Continue {
+                credited_bytes: CHUNK_BYTES,
+            });
+        }
         if let Err(e) = self.record_lane(lane_key.deployment, &guard.state) {
             drop(guard);
             return Err(anyhow::anyhow!("lane store record failed: {e}"));
@@ -620,164 +549,77 @@ impl ClientHandler {
         guard
             .last_voucher_at
             .store(self.coarse_clock.unix_millis(), Ordering::Relaxed);
-        // Each reveal pays one chunk to the stream that carries it, whatever
-        // order sibling streams' reveals arrive in (ADR 003 § Credit Window).
-        let credited_bytes = guard.claim(CHUNK_BYTES);
         drop(guard);
         self.metrics.preimage_reveal_received();
 
         // Post-acceptance bookkeeping, off the durability path.
         self.hint_redeem(lane_key);
-        Ok(VoucherStop::Continue { credited_bytes })
+        Ok(VoucherStop::Continue {
+            credited_bytes: CHUNK_BYTES,
+        })
     }
 
     /// The node-side, watermark-dependent verify half for ONE voucher whose
     /// signature the caller ALREADY verified against the lane's pinned `signer`
     /// outside the per-lane lock (#1735). Evaluated against the current lane
-    /// watermark (`state` / `cumulative_bytes`) with no durable side effect.
-    /// `bytes_delivered` is self-describing: it comes straight off the wire, so
-    /// verification does not depend on the order same-lane streams settle in.
-    /// `advance_presigned` runs first (amount/bytes monotonicity against the live
-    /// watermark); the per-span **advertised-rate** check then runs on the advance
-    /// path against the aggregate span (`applied.amount_delta()` /
-    /// `applied.bytes_delta()`), which is order-independent because it is measured
-    /// against the lane watermark, and rejects an underpayment as
-    /// [`VoucherRejectReason::Underpaid`] carrying the lane's last-accepted
-    /// watermark, so a payer whose local watermark diverged can rebase to it.
-    /// Delivery stops either way. There is no cumulative rate-floor check.
+    /// with no side effect; returns the successor the caller commits.
+    ///
+    /// Two checks run, both on money. `advance_presigned` holds the lane's
+    /// amount monotone and folded. Then the lane must hold `cost`, the price of
+    /// the bytes the voucher assigns to its stream, that no stream has claimed.
+    /// That is the advertised-rate check (ADR 003 §Chunk Cadence), and it does
+    /// not depend on the order same-lane streams settle in.
+    ///
+    /// An honest payer's voucher always finds its cost: an advancing one pays it
+    /// itself, and the sibling voucher that overtook a stale one settled it and
+    /// claimed only its own. One that finds less comes from a payer whose ledger
+    /// trails the node's: a restarted payer, or one that rewound a voucher whose
+    /// credit this node kept. No further proof is coming, so the voucher is
+    /// rejected with the watermark bundle, taking nothing, and the payer reseeds
+    /// and resumes rather than wait out the proof timeout (ADR 003 § Credit
+    /// Window). The reason is [`VoucherRejectReason::Underpaid`] when the voucher
+    /// advances the lane, and [`VoucherRejectReason::AmountRegression`] when it
+    /// does not. A voucher that assigns no bytes, as a root voucher does, costs
+    /// nothing and passes.
     fn verify_voucher(
-        state: &LaneState,
-        cumulative_bytes: U256,
+        lane: &LaneDeliveryState,
         signed: &SignedVoucher,
-        wire: &decdn_protocol::client::Voucher,
-        rate_per_mb: u64,
-    ) -> Result<VerifiedVoucher, VerifyStop> {
-        // Self-describing: the voucher's cumulative bytes come from the WIRE
-        // (`decdn_protocol::client::Voucher::bytes_delivered`), so verification does
-        // not depend on the order same-lane streams settle in.
-        let new_bytes = U256::from(wire.bytes_delivered);
-
-        // `signed` is the reconstruction of `wire` (the caller builds it via
-        // `wire_voucher_to_signed`). `advance_presigned` reads `signed.*` while the
-        // rate/floor checks below read `wire.*`, so the two MUST agree — a mismatch
-        // would verify inconsistent values. Cheap invariant guard for tests/debug.
-        debug_assert_eq!(
-            signed.voucher.amount,
-            U256::from(wire.amount),
-            "verify_voucher: signed/wire amount must match"
-        );
-        debug_assert_eq!(
-            signed.voucher.bytes_delivered, new_bytes,
-            "verify_voucher: signed/wire bytes_delivered must match"
-        );
-
-        // `advance_presigned` re-checks the amount/bytes monotonicity guards
-        // against the LIVE watermark and returns the advanced candidate. It skips
-        // the signature (already verified by the caller) and touches no store.
-        match state.advance_presigned(signed) {
-            Ok((next_state, applied)) => {
-                // ADVANCE: this voucher raises the lane watermark. Rate-check the
-                // aggregate span it covers (`applied.*_delta()` is measured against
-                // the lane watermark, so it is order-independent).
-                //
-                // A lane with no paid bytes takes money that names none. A payer
-                // that lost its records restores the lane's paid amount from the
-                // chain, which holds no byte count, so against a node that lost
-                // the lane too its opening voucher states that amount over zero
-                // bytes. It credits nothing, and the bytes that follow are priced
-                // above it.
-                let prepaid = applied.bytes_delta().is_zero() && state.owed_bytes().is_zero();
-                let rate = if prepaid {
-                    Ok(())
-                } else {
-                    verify_rate(applied.amount_delta(), applied.bytes_delta(), rate_per_mb)
-                };
-                // Advertised-rate check (ADR 003 §Chunk Cadence). Match every
-                // `RateError` arm (#845) so a future variant is a build failure here.
-                match rate {
-                    Ok(()) => {}
-                    Err(RateError::Underpayment { .. }) => {
-                        // `state` is the pre-advance lane, so the bundle reports the
-                        // last voucher this node ACCEPTED. An honest payer only gets
-                        // here when its own watermark diverged from ours; the bundle
-                        // is what lets it rebase instead of wedging the lane.
-                        let reason = VoucherRejectReason::Underpaid;
-                        return Err(VerifyStop::Reject(
-                            reason,
-                            Self::watermark_bundle_for_reject(reason, state),
-                        ));
-                    }
-                    Err(e @ (RateError::ZeroBytes | RateError::Overflow)) => {
-                        return Err(VerifyStop::Bail(
-                            anyhow::Error::new(super::wire::ClientPaymentFault)
-                                .context(format!("voucher fails rate check: {e}")),
-                        ));
-                    }
-                }
-
-                // No cumulative-rate floor check here. The advertised-rate check
-                // above protects this node's per-delta revenue at its own quote.
-                // The byte watermark this voucher settles is the CHAIN-EXTENDED
-                // one: a rollover voucher's own `bytes_delivered` already folds
-                // the retired chain in, but a voucher that merely re-asserts the
-                // live root leaves the frontier's reveals on top of it. Reading
-                // the signed half alone would leave the node's credit accounting
-                // a whole chain behind the money it is owed.
-                let new_bytes = next_state.owed_bytes().max(new_bytes);
-                Ok(VerifiedVoucher {
-                    next_state,
-                    new_bytes,
-                })
-            }
-            Err(PoolError::AmountRegression { last, .. }) => {
-                // A voucher at-or-below the lane's SIGNED watermark: a concurrent
-                // same-lane sibling already settled this cumulative. Treat it as
-                // ALREADY-SATISFIED: do not advance the watermark. It credits
-                // nothing. The one exception here is a DIVERGENT voucher at the SAME amount
-                // claiming DIFFERENT bytes — the same money for more bytes or for
-                // fewer (#1699 rule 4). A payer that holds the node's watermark
-                // never signs one. One whose ledger trails the node's does: it
-                // rewound a voucher the node holds, then bought other bytes at the
-                // same price. The bundle moves it to the signed watermark. A
-                // voucher with fewer bytes cannot adopt a new root either, so it
-                // would anchor its stream to a chain the lane never took.
-                //
-                // A rollover that falls short of the live chain's claim is not this
-                // arm, even at exactly the signed watermark: the lane returns
-                // `UnderFold`, and the catch-all below rejects it with the bundle
-                // stating the fold owed.
-                let amount = U256::from(wire.amount);
-                if amount == last && new_bytes != state.last_bytes_delivered() {
-                    let reason = VoucherRejectReason::BytesRegression;
-                    return Err(VerifyStop::Reject(
-                        reason,
-                        Self::watermark_bundle_for_reject(reason, state),
-                    ));
-                }
-                // Already-satisfied on the money axis — but the voucher may
-                // still be this lane's FIRST root voucher, whose `amount` is the
-                // cumulative the lane already holds because nothing has been
-                // metered yet. Install the chain it names, or the reveals that
-                // follow would fold nothing.
-                let next_state = state.adopt_chain(signed).unwrap_or_else(|| state.clone());
-                Ok(VerifiedVoucher {
-                    next_state,
-                    new_bytes: cumulative_bytes,
-                })
-            }
+        cost: U256,
+    ) -> Result<LaneState, Rejection> {
+        let state = &lane.state;
+        // `state` is the pre-advance lane, so the bundle reports the last
+        // voucher this node ACCEPTED. The pinned-signer gate is already enforced
+        // by the caller's lock-free `verify_signer` (#1735).
+        let reject = |reason| (reason, Self::watermark_bundle_for_reject(reason, state));
+        let (next, short) = match state.advance_presigned(signed) {
+            Ok(next) => (next, VoucherRejectReason::Underpaid),
+            // A voucher at-or-below the lane's SIGNED watermark: a concurrent
+            // same-lane sibling already settled this cumulative, so it advances
+            // nothing. It may still be this lane's FIRST root voucher, whose
+            // `amount` is the cumulative the lane already holds because nothing
+            // has been metered yet. Install the chain it names, or the reveals
+            // that follow would fold nothing.
+            //
+            // A rollover that falls short of the live chain's claim is not this
+            // arm, even at exactly the signed watermark: the lane returns
+            // `UnderFold`, and the last arm rejects it with the bundle stating
+            // the fold owed.
+            Err(PoolError::AmountRegression { .. }) => (
+                state.adopt_chain(signed).unwrap_or_else(|| state.clone()),
+                VoucherRejectReason::AmountRegression,
+            ),
             Err(e) => {
                 let reason = voucher_reject_reason(&e);
-                // The wire reason drops the lane's detail (for an `UnderFold`, the
-                // axis and the shortfall), so record it here.
+                // The wire reason drops the lane's detail (for an `UnderFold`,
+                // the shortfall), so record it here.
                 tracing::debug!(error = %e, ?reason, "voucher fails lane validation");
-                // Wallet-less resume (#1481 §5): for a watermark-gated reason,
-                // attach the node's true watermark so an authorized funder can
-                // reseed and resume. The pinned-signer gate is already enforced
-                // by the caller's lock-free `verify_signer` (#1735).
-                let bundle = Self::watermark_bundle_for_reject(reason, state);
-                Err(VerifyStop::Reject(reason, bundle))
+                return Err(reject(reason));
             }
+        };
+        if !lane.covers(&next, cost) {
+            return Err(reject(short));
         }
+        Ok(next)
     }
 
     /// Build the wallet-less-resume [`WatermarkBundle`] for a rejected voucher
@@ -797,7 +639,7 @@ impl ClientHandler {
     /// and never reaches here, so re-recovering under the lock would only re-do
     /// the `ecrecover` in the critical section this method must stay out of.
     ///
-    /// The watermark reported is `state`'s last-accepted amount / bytes, read
+    /// The watermark reported is `state`'s last-accepted amount, read
     /// while still holding the per-lane guard, before the caller swaps in the
     /// newly verified state.
     pub(super) fn watermark_bundle_for_reject(
@@ -811,7 +653,6 @@ impl ClientHandler {
         let chain = state.chain();
         Some(WatermarkBundle {
             amount: u64::try_from(state.last_amount()).ok()?,
-            bytes_delivered: u64::try_from(state.last_bytes_delivered()).ok()?,
             // The chain half of the watermark. Without it a re-seeding signer
             // would drop the frontier: it would re-sign from `amount` alone and
             // discard `verified_index` chunks the node has already proved. With

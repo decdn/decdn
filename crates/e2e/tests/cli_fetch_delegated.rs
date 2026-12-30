@@ -874,7 +874,6 @@ async fn run_raise(narrow: NarrowCapability) -> anyhow::Result<()> {
             signer: delegate_addr,
             provider: chain.admin_addr(),
             amount: U256::ZERO,
-            bytes_delivered: U256::ZERO,
             chain_root: B256::ZERO,
             chunk_price: U256::ZERO,
         }

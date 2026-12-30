@@ -1090,11 +1090,7 @@ impl BlobSource for FaultingOpens {
 
 /// An `Underpaid` rejection carrying the node's watermark `(amount, bytes)`,
 /// signed by `ctx`'s own key, for a voucher signed under `proof_generation`.
-fn underpaid(
-    ctx: &PoolContext,
-    watermark: (u64, u64),
-    proof_generation: Option<u64>,
-) -> anyhow::Error {
+fn underpaid(ctx: &PoolContext, watermark: u64, proof_generation: Option<u64>) -> anyhow::Error {
     rejected_with_bundle(
         VoucherRejectReason::Underpaid,
         ctx,
@@ -1103,12 +1099,12 @@ fn underpaid(
     )
 }
 
-/// A `reason` rejection carrying the node's watermark `(amount, bytes)`,
+/// A `reason` rejection carrying the node's watermark `amount`,
 /// signed by `ctx`'s own key, for a voucher signed under `proof_generation`.
 fn rejected_with_bundle(
     reason: VoucherRejectReason,
     ctx: &PoolContext,
-    (amount, bytes): (u64, u64),
+    amount: u64,
     proof_generation: Option<u64>,
 ) -> anyhow::Error {
     let signed = decdn_incentive::Voucher {
@@ -1116,7 +1112,6 @@ fn rejected_with_bundle(
         signer: ctx.client_signer.address(),
         provider: ctx.provider,
         amount: U256::from(amount),
-        bytes_delivered: U256::from(bytes),
         chain_root: B256::ZERO,
         chunk_price: U256::ZERO,
     }
@@ -1126,7 +1121,6 @@ fn rejected_with_bundle(
         reason,
         bundle: Some(decdn_protocol::client::WatermarkBundle {
             amount,
-            bytes_delivered: bytes,
             chain_root: [0u8; 32],
             verified_index: 0,
             tip: [0u8; 32],
@@ -1186,7 +1180,7 @@ async fn drive_through_faults(
 async fn an_underpaid_rejection_rebases_the_ledger_and_the_fetch_completes() {
     let ledger = ledger_ahead_of_the_node();
     let (result, store, _) = drive_through_faults(healthy_ctx(), &ledger, |ctx| {
-        vec![underpaid(ctx, (60, 5_000), Some(0))]
+        vec![underpaid(ctx, 60, Some(0))]
     })
     .await;
     result.expect("the rebased lane completes the fetch");
@@ -1200,31 +1194,22 @@ async fn an_underpaid_rejection_rebases_the_ledger_and_the_fetch_completes() {
     );
 }
 
-/// A lane seeded below the node's anchor draws a `BytesRegression` whose
-/// bundle, signed by our own key, is behind on amount and ahead on bytes.
-/// The driver rebases the ledger to it and completes the fetch, instead of
-/// ending the command.
+/// A lane that trails the node draws an `Underpaid` whose bundle, signed by our
+/// own key, is ahead of it. The driver reseeds the ledger to it and completes
+/// the fetch.
 #[tokio::test]
-async fn a_bytes_regression_ahead_on_bytes_rebases_and_the_fetch_completes() {
+async fn an_underpaid_ahead_of_the_ledger_reseeds_and_the_fetch_completes() {
     let ledger = ledger_ahead_of_the_node();
     let (result, store, opens) = drive_through_faults(healthy_ctx(), &ledger, |ctx| {
-        let mut err = underpaid(ctx, (80, 12_000), Some(0));
-        if let Some(rejected) = err.downcast_mut::<UpstreamVoucherRejected>() {
-            rejected.reason = VoucherRejectReason::BytesRegression;
-        }
-        vec![err]
+        vec![underpaid(ctx, 120, Some(0))]
     })
     .await;
-    result.expect("the rebased lane completes the fetch");
+    result.expect("the reseeded lane completes the fetch");
 
     assert!(store.is_complete().await.expect("is_complete"));
     assert_eq!(opens, 2, "the faulted open plus the healthy one");
-    assert_eq!(ledger.generation(), 1, "the ledger rebased once");
-    let committed = ledger.committed();
-    assert!(
-        committed.bytes > U256::from(12_000u64) && committed.amount > U256::from(80u64),
-        "the healed ledger builds on the node's anchor: {committed:?}"
-    );
+    assert_eq!(ledger.generation(), 1, "the ledger healed once");
+    assert!(ledger.committed().amount > U256::from(120u64));
 }
 
 /// A second `Underpaid` for a voucher signed before the rebase — a sibling's
@@ -1234,10 +1219,7 @@ async fn a_bytes_regression_ahead_on_bytes_rebases_and_the_fetch_completes() {
 async fn a_stale_underpaid_after_a_rebase_retries_without_rebasing() {
     let ledger = ledger_ahead_of_the_node();
     let (result, store, opens) = drive_through_faults(healthy_ctx(), &ledger, |ctx| {
-        vec![
-            underpaid(ctx, (60, 5_000), Some(0)),
-            underpaid(ctx, (55, 4_500), Some(0)),
-        ]
+        vec![underpaid(ctx, 60, Some(0)), underpaid(ctx, 55, Some(0))]
     })
     .await;
     result.expect("the stale rejection retries and the fetch completes");
@@ -1262,9 +1244,7 @@ async fn a_stale_underpaid_after_a_rebase_retries_without_rebasing() {
 async fn repeated_underpaid_rejections_are_bounded() {
     let ledger = ledger_ahead_of_the_node();
     let (result, _store, opens) = drive_through_faults(healthy_ctx(), &ledger, |ctx| {
-        (0..8)
-            .map(|_| underpaid(ctx, (60, 5_000), Some(0)))
-            .collect()
+        (0..8).map(|_| underpaid(ctx, 60, Some(0))).collect()
     })
     .await;
     let err = result.expect_err("an endless stream of rejections must end the fetch");
@@ -1286,29 +1266,23 @@ async fn repeated_underpaid_rejections_are_bounded() {
     );
 }
 
-/// Repeated `BytesRegression` rejections are bounded by
-/// `MAX_RESUME_ATTEMPTS`. The first bundle rebases the ledger and the rest
+/// Repeated `AmountRegression` rejections are bounded by
+/// `MAX_RESUME_ATTEMPTS`. The first bundle reseeds the ledger and the rest
 /// are stale, so every one healed it: the last one carries
 /// [`crate::HealExhausted`] and cools only this source.
 #[tokio::test]
-async fn repeated_bytes_regression_rejections_are_bounded_and_scoped() {
+async fn repeated_amount_regression_rejections_are_bounded_and_scoped() {
     let ledger = ledger_ahead_of_the_node();
     let (result, _store, opens) = drive_through_faults(healthy_ctx(), &ledger, |ctx| {
         (0..8)
-            .map(|_| {
-                let mut err = underpaid(ctx, (80, 12_000), Some(0));
-                if let Some(rejected) = err.downcast_mut::<UpstreamVoucherRejected>() {
-                    rejected.reason = VoucherRejectReason::BytesRegression;
-                }
-                err
-            })
+            .map(|_| rejected_with_bundle(VoucherRejectReason::AmountRegression, ctx, 120, Some(0)))
             .collect()
     })
     .await;
     let err = result.expect_err("an endless stream of rejections must end the fetch");
     assert!(
         err.downcast_ref::<UpstreamVoucherRejected>()
-            .is_some_and(|r| r.reason == VoucherRejectReason::BytesRegression),
+            .is_some_and(|r| r.reason == VoucherRejectReason::AmountRegression),
         "the terminal error is the rejection itself: {err:#}"
     );
     assert!(
@@ -1316,7 +1290,7 @@ async fn repeated_bytes_regression_rejections_are_bounded_and_scoped() {
         "a healed rejection past the budget carries the marker: {err:#}"
     );
     assert_eq!(crate::classify(&err), crate::Fault::Source);
-    assert_eq!(ledger.generation(), 1, "only the first bundle rebased");
+    assert_eq!(ledger.generation(), 1, "only the first bundle reseeded");
     let budget = usize::try_from(crate::MAX_RESUME_ATTEMPTS).unwrap_or(usize::MAX);
     assert_eq!(
         opens,
@@ -1336,7 +1310,7 @@ async fn a_non_lane_rejection_past_the_budget_is_never_scoped_to_the_source() {
     let (result, _store, opens) = drive_through_faults(healthy_ctx(), &ledger, |ctx| {
         (0..8u64)
             .map(|i| {
-                let mut err = underpaid(ctx, (100_000 + i * 1_000, 50_000 + i * 1_000), None);
+                let mut err = underpaid(ctx, 100_000 + i * 1_000, None);
                 if let Some(rejected) = err.downcast_mut::<UpstreamVoucherRejected>() {
                     rejected.reason = reason;
                 }
@@ -1370,9 +1344,7 @@ async fn a_non_lane_rejection_past_the_budget_is_never_scoped_to_the_source() {
 
 /// A voucher rejection that no heal takes ends the drive on the first open
 /// and acts as `Declined` from its source (ADR 005): an `Underpaid` with no
-/// bundle has no watermark to rebase to, a `BytesRegression` with no bundle
-/// is a single-signer fault, and a bundle whose unsigned byte count no lane
-/// reaches is not evidence.
+/// bundle has no watermark to heal from, and nor has an `AmountRegression`.
 #[tokio::test]
 async fn a_rejection_no_heal_takes_declines_its_source() {
     fn bare(reason: VoucherRejectReason) -> anyhow::Error {
@@ -1382,27 +1354,16 @@ async fn a_rejection_no_heal_takes_declines_its_source() {
             proof_generation: None,
         })
     }
-    type MakeFault = fn(&PoolContext) -> anyhow::Error;
-    let cases: [(&str, MakeFault); 3] = [
-        ("underpaid without a bundle", |_| {
-            bare(VoucherRejectReason::Underpaid)
-        }),
-        ("bytes regression", |_| {
-            bare(VoucherRejectReason::BytesRegression)
-        }),
-        ("a bundle with an implausible byte count", |ctx| {
-            rejected_with_bundle(
-                VoucherRejectReason::BytesRegression,
-                ctx,
-                (90, u64::MAX),
-                None,
-            )
-        }),
-    ];
-    for (name, fault) in cases {
+    for (name, reason) in [
+        ("underpaid without a bundle", VoucherRejectReason::Underpaid),
+        (
+            "amount regression without a bundle",
+            VoucherRejectReason::AmountRegression,
+        ),
+    ] {
         let ledger = ledger_ahead_of_the_node();
         let (result, _store, opens) =
-            drive_through_faults(healthy_ctx(), &ledger, |ctx| vec![fault(ctx)]).await;
+            drive_through_faults(healthy_ctx(), &ledger, |_ctx| vec![bare(reason)]).await;
         let err = result.expect_err(name);
         assert!(
             err.downcast_ref::<UpstreamVoucherRejected>().is_some(),
@@ -1423,29 +1384,6 @@ async fn a_rejection_no_heal_takes_declines_its_source() {
         );
         assert_eq!(opens, 1, "{name}: no retry");
     }
-}
-
-/// A payer that restored its lane from the chain holds the paid amount over zero
-/// bytes. The node's `UnderFold` on the byte axis costs it one reopen, and the
-/// blob lands.
-#[tokio::test]
-async fn a_chain_seeded_lane_heals_a_bytes_only_under_fold_and_completes() {
-    let ledger = Arc::new(PoolLedger::new(crate::Cumulative {
-        bytes: U256::ZERO,
-        amount: U256::from(90u64),
-    }));
-    let (result, _store, opens) = drive_through_faults(healthy_ctx(), &ledger, |ctx| {
-        vec![rejected_with_bundle(
-            VoucherRejectReason::UnderFold,
-            ctx,
-            (90, 9_000),
-            None,
-        )]
-    })
-    .await;
-    result.expect("the rebased lane completes the drive");
-    assert_eq!(opens, 2, "one reopen after the heal");
-    assert_eq!(ledger.generation(), 1, "the bundle rebased the ledger");
 }
 
 /// A lane never adds funds: a mid-stream `SpendingCapExhausted` on an
@@ -2856,10 +2794,8 @@ async fn resume_after_a_funding_stop(
 #[tokio::test(start_paused = true)]
 async fn a_rebase_resumes_at_the_delivered_frontier() {
     let ledger = ledger_ahead_of_the_node();
-    let (source, delivered, _whole_wire) = resume_after_a_funding_stop(&ledger, |ctx, _wire| {
-        vec![underpaid(ctx, (60, 5_000), Some(0))]
-    })
-    .await;
+    let (source, delivered, _whole_wire) =
+        resume_after_a_funding_stop(&ledger, |ctx, _wire| vec![underpaid(ctx, 60, Some(0))]).await;
 
     assert_eq!(ledger.generation(), 1, "the ledger rebased down once");
     let opened = source.opened_ranges();
@@ -3101,8 +3037,8 @@ async fn a_streamed_drive_adopts_a_pull_primed_at_its_first_leg() {
 }
 
 /// The `UnderFold | AmountRegression` arm of the watermark heal: an
-/// `AmountRegression` rejection whose bundle the ledger already covers on both
-/// axes resolves as a retry ([`crate::Healed::Stale`]) WITHOUT moving the
+/// `AmountRegression` rejection whose bundle the ledger already covers
+/// resolves as a retry ([`crate::Healed::Stale`]) WITHOUT moving the
 /// ledger — and retires the live chain the node never adopted, so the retry
 /// opens a fresh root instead of re-anchoring under the refused one and
 /// drawing the same rejection again.
@@ -3126,12 +3062,7 @@ async fn an_amount_regression_bundle_behind_the_ledger_retires_the_unadopted_cha
     let root = ledger.chain_root().expect("a live chain is metered");
     let committed = ledger.committed();
     // The node's bundle sits one chunk BEHIND the ledger's committed watermark.
-    let chunk = decdn_protocol::client::CHUNK_BYTES;
-    let bundle = Cumulative {
-        bytes: committed.bytes - U256::from(chunk),
-        amount: committed.amount - U256::from(10u64),
-    };
-    assert!(bundle.amount < committed.amount && bundle.bytes < committed.bytes);
+    let bundle = committed.amount - U256::from(10u64);
 
     let err = anyhow::Error::new(UpstreamVoucherRejected {
         reason: VoucherRejectReason::AmountRegression,

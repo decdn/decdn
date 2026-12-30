@@ -3,7 +3,7 @@
 //! Implements [`PoolStateStore`] against a set of `redb` database files under
 //! `<data_dir>`, one file per durable write family:
 //!
-//! - `lanes.redb` — seller lane frontier (`lane_state_v2`). Each record also
+//! - `lanes.redb` — seller lane frontier (`lane_state_v3`). Each record also
 //!   carries its lane's owner-signed capability material (`owner_sig`), so the
 //!   redeemer's registration payload lands in the same durable write as the
 //!   frontier it backs.
@@ -57,7 +57,7 @@
 //!
 //! See [`decdn_incentive::store`] for the trait contract and
 //! [ADR 003 §Off-chain voucher state persistence] for the protocol rule
-//! this implements: a node MUST advance `(last_amount, last_bytes_delivered)`
+//! this implements: a node MUST advance `last_amount` and the chain frontier
 //! for the lane before it continues delivery, and mirror the advance to disk on
 //! a background timer. Without the on-disk mirror a restart re-opens the lane at
 //! amount zero and a client can replay a previously-accepted voucher for a
@@ -160,7 +160,7 @@ const SANE_TRAILER_MAX_BYTES: usize = 256;
 /// `[u8; 100]`), so one deployment's lanes are one contiguous key range.
 /// Value: postcard-encoded [`StoredLaneState`] (variable length).
 const LANE_TABLE: TableDefinition<'_, &[u8; LANE_KEY_LEN], &[u8]> =
-    TableDefinition::new("lane_state_v2");
+    TableDefinition::new("lane_state_v3");
 
 /// redb table holding the settlement ledger (#2598): one row per `redeemMany`
 /// that paid, decoded from its receipt and read by `admin_v1_earnings`.
@@ -390,7 +390,6 @@ fn lane_key_range(deployment: Deployment) -> ([u8; LANE_KEY_LEN], [u8; LANE_KEY_
 struct StoredLaneState {
     schema_version: u32,
     last_amount: [u8; 32],
-    last_bytes_delivered: [u8; 32],
     signature: Vec<u8>,
     cap: [u8; 32],
     expiry: u64,
@@ -438,7 +437,6 @@ impl From<&LaneState> for StoredLaneState {
         Self {
             schema_version: SUPPORTED_SCHEMA_VERSION,
             last_amount: state.last_amount().to_be_bytes(),
-            last_bytes_delivered: state.last_bytes_delivered().to_be_bytes(),
             signature: state.last_signature().map_or_else(Vec::new, |s| s.to_vec()),
             cap: state.cap.to_be_bytes(),
             expiry: state.expiry,
@@ -503,7 +501,6 @@ impl StoredLaneState {
             U256::from_be_bytes(self.cap),
             self.expiry,
             U256::from_be_bytes(self.last_amount),
-            U256::from_be_bytes(self.last_bytes_delivered),
             last_signature,
             LaneChain {
                 chain_root: B256::from(self.chain_root),
@@ -1380,7 +1377,7 @@ impl PoolStoreFiles {
 /// [`BuyerPoolStore`] adapter over the shared [`PoolStoreFiles`].
 ///
 /// Holds an `Arc` to the same files the seller views use. The seller's
-/// `lane_state_v2` table and the buyer pool table sit in separate redb files
+/// `lane_state_v3` table and the buyer pool table sit in separate redb files
 /// (`lanes.redb` and `buyer.redb`), so neither family's commit waits on the
 /// other's writer slot. Hand this to the buyer service as
 /// `Arc<dyn BuyerPoolStore>`.

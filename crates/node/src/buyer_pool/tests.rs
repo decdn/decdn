@@ -1070,55 +1070,6 @@ async fn record_progress_overwrites_down_only_with_a_rebase_anchor() {
     );
 }
 
-/// A `BytesRegression` rebase anchor is behind the record on amount and
-/// ahead of it on bytes. The rebase write still overwrites the record with
-/// it and advances to the totals, so the next run resumes in step with the
-/// node instead of from the stale seed.
-#[tokio::test]
-async fn record_progress_takes_a_rebase_anchor_ahead_on_bytes() {
-    let owner = Address::repeat_byte(1);
-    let signer = Arc::new(PrivateKeySigner::random());
-    let pool_id = PoolId::from([0x5A; 32]);
-    let provider = Address::repeat_byte(0xB0);
-    let lane = LaneKey {
-        pool_id,
-        signer: signer.address(),
-        provider,
-    };
-    let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
-    let mut state = BuyerPoolState::new(
-        pool_id,
-        DEPLOYMENT,
-        owner,
-        Address::repeat_byte(2),
-        U256::from(10_000_000u64),
-    );
-    state
-        .advance_lane(lane, U256::from(5_000u64), U256::from(90u64))
-        .expect("seed the lane");
-    store.record(&state).expect("record the pool");
-    let svc = mocked_service(Vec::new(), Arc::clone(&store), Arc::clone(&signer), owner);
-
-    let anchor = BuyerLaneProgress {
-        last_amount: U256::from(80u64),
-        last_bytes: U256::from(9_000u64),
-    };
-    let totals = BuyerLaneProgress {
-        last_amount: U256::from(100u64),
-        last_bytes: U256::from(9_500u64),
-    };
-    svc.record_progress(provider, pool_id, ProgressWrite::Rebase { anchor, totals })
-        .expect("the rebase write lands");
-    assert_eq!(
-        store
-            .get_by_owner(DEPLOYMENT, owner)
-            .expect("read")
-            .and_then(|s| s.lane_progress(lane)),
-        Some(totals),
-        "overwritten with the anchor, then advanced to the totals"
-    );
-}
-
 /// The pull hot path reads the row keyed by its own deployment, so a row of
 /// another deployment under the same owner never answers it.
 #[tokio::test]

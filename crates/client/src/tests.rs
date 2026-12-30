@@ -4,10 +4,10 @@ use decdn_bao_range::{IROH_BLOCK_SIZE, align_range, encode_verified_range};
 use bytes::Bytes;
 
 use super::{
-    ChainCommit, Cumulative, Fault, HashMismatch, Healed, LocalPullFault, MAX_BUNDLE_BYTES,
-    PoolContext, PoolLedger, U256, UpstreamVoucherRejected, Voucher, VoucherRejectReason,
-    WatermarkBundle, aligned_wire_len, classify, decode_to_vec, heal_watermark_desync,
-    rejection_watermark, resumable_watermark, sign_wire_voucher,
+    ChainCommit, Cumulative, Fault, HashMismatch, Healed, LocalPullFault, PoolContext, PoolLedger,
+    U256, UpstreamVoucherRejected, Voucher, VoucherRejectReason, WatermarkBundle, aligned_wire_len,
+    classify, decode_to_vec, heal_watermark_desync, rejection_watermark, resumable_watermark,
+    sign_wire_voucher,
 };
 use std::assert_matches;
 
@@ -304,7 +304,7 @@ fn resume_test_ctx(
 }
 
 /// Build a `WatermarkBundle` whose `last_signature` is `signer`'s real EIP-712 voucher
-/// signature over `(pool_id, signer, provider, amount, bytes_delivered)` — i.e. a
+/// signature over `(pool_id, signer, provider, amount)` and a sealed chain — i.e. a
 /// genuinely-signed bundle, the shape a caller must construct one from.
 fn signed_bundle(
     pool_id: alloy::primitives::B256,
@@ -312,10 +312,9 @@ fn signed_bundle(
     signer: &alloy::signers::local::PrivateKeySigner,
     domain: &alloy::dyn_abi::Eip712Domain,
     amount: U256,
-    bytes_delivered: U256,
 ) -> anyhow::Result<WatermarkBundle> {
     // A SEALED watermark: zero root, zero price. The bundle's authentication
-    // gate recovers `last_signature` over the full seven-field voucher, so
+    // gate recovers `last_signature` over the full voucher, so
     // the chain half has to be exactly what was signed — building the bundle
     // and the signature from one shape is what keeps that honest.
     let voucher_signature = Voucher {
@@ -323,7 +322,6 @@ fn signed_bundle(
         signer: signer.address(),
         provider,
         amount,
-        bytes_delivered,
         chain_root: alloy::primitives::B256::ZERO,
         chunk_price: U256::ZERO,
     }
@@ -331,7 +329,6 @@ fn signed_bundle(
     .map_err(|e| anyhow::anyhow!("voucher signing failed: {e}"))?;
     Ok(WatermarkBundle {
         amount: u64::try_from(amount)?,
-        bytes_delivered: u64::try_from(bytes_delivered)?,
         chain_root: [0u8; 32],
         verified_index: 0,
         tip: [0u8; 32],
@@ -340,7 +337,7 @@ fn signed_bundle(
     })
 }
 
-/// A metered bundle: the same seven-field voucher, but committing a real chain root and
+/// A metered bundle: the same voucher, but committing a real chain root and
 /// echoing the frontier the node claims under it. `released` is the depth the client
 /// actually gave the node; `claimed` is the depth the node reports. An honest node sets
 /// them equal.
@@ -355,13 +352,11 @@ fn metered_bundle(
 ) -> anyhow::Result<WatermarkBundle> {
     let chain_root = decdn_incentive::chain::root_from_seed(seed);
     let amount = U256::from(500u64);
-    let bytes_delivered = U256::from(4096u64);
     let voucher_signature = Voucher {
         pool_id,
         signer: signer.address(),
         provider,
         amount,
-        bytes_delivered,
         chain_root,
         chunk_price: U256::from(10u64),
     }
@@ -369,7 +364,6 @@ fn metered_bundle(
     .map_err(|e| anyhow::anyhow!("voucher signing failed: {e}"))?;
     Ok(WatermarkBundle {
         amount: u64::try_from(amount)?,
-        bytes_delivered: u64::try_from(bytes_delivered)?,
         chain_root: chain_root.into(),
         verified_index: claimed,
         // The deepest preimage the node was actually handed. It cannot fabricate a deeper
@@ -449,13 +443,13 @@ fn resumable_watermark_accepts_a_frontier_the_tip_proves() -> anyhow::Result<()>
     let got = resumable_watermark(&err, &ctx)
         .ok_or_else(|| anyhow::anyhow!("a genuinely proved frontier must be resumable"))?;
     // 500 + 3 × 10: the anchor plus the three chunks the tip proves.
-    anyhow::ensure!(Cumulative::from(got).amount == U256::from(530u64));
+    anyhow::ensure!(super::ledger::bundle_claim(got) == U256::from(530u64));
     Ok(())
 }
 
 /// The security property this module exists to guard (post-review-round-2, #1481 §5): a
-/// mid-stream `StreamError` carries no signature of its own, so `WatermarkBundle.amount`/
-/// `nonce`/`bytes_delivered` are otherwise attacker-controllable by the upstream node.
+/// mid-stream `StreamError` carries no signature of its own, so `WatermarkBundle.amount`
+/// is otherwise attacker-controllable by the upstream node.
 /// `resumable_watermark` MUST refuse to reseed the ledger from a bundle whose
 /// `last_signature` does not recover to THIS client's own `ctx.client_signer` — otherwise a
 /// malicious/buggy upstream could hand back an inflated watermark and have this client sign
@@ -481,7 +475,6 @@ fn resumable_watermark_rejects_a_bundle_not_signed_by_our_own_key() -> anyhow::R
         &attacker_signer,
         &domain,
         U256::from(1_000_000u64), // an inflated amount our ledger never earned
-        U256::from(4096u64),
     )?;
     let err = anyhow::Error::new(UpstreamVoucherRejected {
         reason: VoucherRejectReason::AmountRegression,
@@ -499,7 +492,7 @@ fn resumable_watermark_rejects_a_bundle_not_signed_by_our_own_key() -> anyhow::R
 /// The companion attack shape: the SAME rejected-voucher signature bytes replayed
 /// alongside a TAMPERED `amount` field. Recovery is over the whole tuple, so any field
 /// mismatch (not just a wrong key) must also fail the check — `last_signature` binds the
-/// exact `(amount, nonce, bytes_delivered)` triple, not just "some voucher we once signed".
+/// exact `amount`, not just "some voucher we once signed".
 #[test]
 fn resumable_watermark_rejects_a_bundle_with_a_tampered_amount() -> anyhow::Result<()> {
     use alloy::primitives::{Address, B256};
@@ -514,14 +507,7 @@ fn resumable_watermark_rejects_a_bundle_with_a_tampered_amount() -> anyhow::Resu
     // Genuinely our own signature — but over amount 100, not the 1_000_000 the bundle
     // claims. A node that recorded 100 and echoes 1_000_000 (bug or malice) must not
     // slip through just because SOME real signature accompanies it.
-    let mut bundle = signed_bundle(
-        pool_id,
-        token,
-        &our_signer,
-        &domain,
-        U256::from(100u64),
-        U256::from(4096u64),
-    )?;
+    let mut bundle = signed_bundle(pool_id, token, &our_signer, &domain, U256::from(100u64))?;
     bundle.amount = 1_000_000u64;
     let err = anyhow::Error::new(UpstreamVoucherRejected {
         reason: VoucherRejectReason::AmountRegression,
@@ -550,15 +536,7 @@ fn resumable_watermark_accepts_a_bundle_genuinely_signed_by_our_own_key() -> any
     let our_signer = std::sync::Arc::new(PrivateKeySigner::random());
     let ctx = resume_test_ctx(pool_id, token, &our_signer, &domain);
 
-    let bundle = signed_bundle(
-        pool_id,
-        token,
-        &our_signer,
-        &domain,
-        U256::from(500u64),
-        U256::from(4096u64),
-    )?;
-    let expected_bytes = bundle.bytes_delivered;
+    let bundle = signed_bundle(pool_id, token, &our_signer, &domain, U256::from(500u64))?;
     let err = anyhow::Error::new(UpstreamVoucherRejected {
         reason: VoucherRejectReason::AmountRegression,
         bundle: Some(bundle),
@@ -570,17 +548,17 @@ fn resumable_watermark_accepts_a_bundle_genuinely_signed_by_our_own_key() -> any
             "a bundle genuinely signed by our own key over the claimed tuple must resolve"
         )
     })?;
-    assert_eq!(got.bytes_delivered, expected_bytes);
+    assert_eq!(got.amount, 500);
     Ok(())
 }
 
 /// Build an `UpstreamVoucherRejected` carrying a bundle genuinely signed by
-/// `signer` at `(amount, bytes)`, for a voucher signed under `proof_generation`.
+/// `signer` at `amount`, for a voucher signed under `proof_generation`.
 fn rejected_with_bundle(
     reason: VoucherRejectReason,
     ctx: &PoolContext,
     signer: &alloy::signers::local::PrivateKeySigner,
-    (amount, bytes): (u64, u64),
+    amount: u64,
     proof_generation: Option<u64>,
 ) -> anyhow::Result<anyhow::Error> {
     let bundle = signed_bundle(
@@ -589,7 +567,6 @@ fn rejected_with_bundle(
         signer,
         &ctx.voucher_domain,
         U256::from(amount),
-        U256::from(bytes),
     )?;
     Ok(anyhow::Error::new(UpstreamVoucherRejected {
         reason,
@@ -631,29 +608,11 @@ async fn heal_rebases_on_an_underpaid_bundle_behind_the_ledger() -> anyhow::Resu
         bytes: U256::from(9_000u64),
         amount: U256::from(90u64),
     });
-    let err = rejected_with_bundle(
-        VoucherRejectReason::Underpaid,
-        &ctx,
-        &signer,
-        (60, 5_000),
-        Some(0),
-    )?;
+    let err = rejected_with_bundle(VoucherRejectReason::Underpaid, &ctx, &signer, 60, Some(0))?;
     assert_eq!(heal(&err, &ctx, &ledger).await, Some(Healed::Rebased));
-    assert_eq!(
-        ledger.committed(),
-        Cumulative {
-            bytes: U256::from(5_000u64),
-            amount: U256::from(60u64),
-        }
-    );
+    assert_eq!(ledger.committed().amount, U256::from(60u64));
 
-    let stale = rejected_with_bundle(
-        VoucherRejectReason::Underpaid,
-        &ctx,
-        &signer,
-        (50, 4_000),
-        Some(0),
-    )?;
+    let stale = rejected_with_bundle(VoucherRejectReason::Underpaid, &ctx, &signer, 50, Some(0))?;
     assert_eq!(heal(&stale, &ctx, &ledger).await, Some(Healed::Stale));
     assert_eq!(ledger.committed().amount, U256::from(60u64));
     Ok(())
@@ -674,7 +633,7 @@ async fn an_amount_regression_behind_the_ledger_retries_without_a_rebase() -> an
         VoucherRejectReason::AmountRegression,
         &ctx,
         &signer,
-        (60, 5_000),
+        60,
         Some(0),
     )?;
     assert_eq!(heal(&err, &ctx, &ledger).await, Some(Healed::Stale));
@@ -692,13 +651,7 @@ async fn heal_reseeds_on_an_under_fold_bundle_ahead_of_the_ledger() -> anyhow::R
         bytes: U256::from(5_000u64),
         amount: U256::from(60u64),
     });
-    let err = rejected_with_bundle(
-        VoucherRejectReason::UnderFold,
-        &ctx,
-        &signer,
-        (90, 9_000),
-        Some(0),
-    )?;
+    let err = rejected_with_bundle(VoucherRejectReason::UnderFold, &ctx, &signer, 90, Some(0))?;
     assert_eq!(heal(&err, &ctx, &ledger).await, Some(Healed::Reseeded));
     assert_eq!(ledger.committed().amount, U256::from(90u64));
     Ok(())
@@ -714,29 +667,11 @@ async fn a_sibling_under_fold_after_the_reseed_is_stale() -> anyhow::Result<()> 
         bytes: U256::from(5_000u64),
         amount: U256::from(60u64),
     });
-    let first = rejected_with_bundle(
-        VoucherRejectReason::UnderFold,
-        &ctx,
-        &signer,
-        (90, 9_000),
-        Some(0),
-    )?;
-    let second = rejected_with_bundle(
-        VoucherRejectReason::UnderFold,
-        &ctx,
-        &signer,
-        (90, 9_000),
-        Some(0),
-    )?;
+    let first = rejected_with_bundle(VoucherRejectReason::UnderFold, &ctx, &signer, 90, Some(0))?;
+    let second = rejected_with_bundle(VoucherRejectReason::UnderFold, &ctx, &signer, 90, Some(0))?;
     assert_eq!(heal(&first, &ctx, &ledger).await, Some(Healed::Reseeded));
     assert_eq!(heal(&second, &ctx, &ledger).await, Some(Healed::Stale));
-    assert_eq!(
-        ledger.committed(),
-        Cumulative {
-            bytes: U256::from(9_000u64),
-            amount: U256::from(90u64),
-        }
-    );
+    assert_eq!(ledger.committed().amount, U256::from(90u64));
     Ok(())
 }
 
@@ -753,7 +688,7 @@ async fn a_sibling_amount_regression_after_the_reseed_is_stale() -> anyhow::Resu
             VoucherRejectReason::AmountRegression,
             &ctx,
             &signer,
-            (90, 9_000),
+            90,
             None,
         )
     };
@@ -762,76 +697,32 @@ async fn a_sibling_amount_regression_after_the_reseed_is_stale() -> anyhow::Resu
         Some(Healed::Reseeded)
     );
     assert_eq!(heal(&rejected()?, &ctx, &ledger).await, Some(Healed::Stale));
-    assert_eq!(
-        ledger.committed(),
-        Cumulative {
-            bytes: U256::from(9_000u64),
-            amount: U256::from(90u64),
-        }
-    );
+    assert_eq!(ledger.committed().amount, U256::from(90u64));
     Ok(())
 }
 
-/// A payer that lost its records seeds its lane from the chain: the paid
-/// amount over zero bytes. A node whose lane is a zero anchor with every reveal
-/// redeemed refuses its first voucher `UnderFold` on bytes alone. The folded
-/// bundle is the payer's own claim, so the ledger rebases to it.
+/// Streams of a payer that trails the node draw `Underpaid` for vouchers signed
+/// from the same low ledger. The first heal reseeds. The rest are about the
+/// ledger the reseed left, so they retry: a rebase would drop the vouchers the
+/// healed lane has paid since.
 #[tokio::test]
-async fn heal_rebases_a_chain_seeded_ledger_on_a_bytes_only_under_fold() -> anyhow::Result<()> {
+async fn a_sibling_underpaid_after_the_reseed_is_stale() -> anyhow::Result<()> {
     let (ctx, signer) = heal_test_ctx();
-    let ledger = PoolLedger::new(Cumulative {
-        bytes: U256::ZERO,
-        amount: U256::from(90u64),
-    });
-    let err = rejected_with_bundle(
-        VoucherRejectReason::UnderFold,
-        &ctx,
-        &signer,
-        (90, 9_000),
-        Some(0),
-    )?;
-    let claim = Cumulative {
-        bytes: U256::from(9_000u64),
-        amount: U256::from(90u64),
-    };
-    assert_eq!(heal(&err, &ctx, &ledger).await, Some(Healed::Rebased));
-    assert_eq!(ledger.committed(), claim);
-    assert_eq!(ledger.generation(), 1);
-    assert_eq!(ledger.take_unsaved_rebase(), Some(claim));
-    Ok(())
-}
-
-/// No signature covers a bundle's byte count, so a node can state any. One
-/// that leaves no room on the wire for the lane's next bytes is refused, and
-/// the ledger does not move. The highest count accepted still leaves half the
-/// range.
-#[tokio::test]
-async fn a_bundle_with_an_implausible_byte_count_heals_nothing() -> anyhow::Result<()> {
-    let (ctx, signer) = heal_test_ctx();
-    let seed = Cumulative {
-        bytes: U256::from(5_000u64),
-        amount: U256::from(90u64),
-    };
-    let ledger = PoolLedger::new(seed);
-    let rejected = |bytes| {
-        rejected_with_bundle(
-            VoucherRejectReason::BytesRegression,
-            &ctx,
-            &signer,
-            (90, bytes),
-            Some(0),
-        )
-    };
-    for bytes in [u64::MAX, MAX_BUNDLE_BYTES + 1] {
-        let err = rejected(bytes)?;
-        assert_eq!(heal(&err, &ctx, &ledger).await, None, "{bytes} bytes");
-        assert_eq!(ledger.committed(), seed);
-        assert_matches!(classify(&err), Fault::Source);
-    }
+    let ledger = PoolLedger::new(Cumulative::default());
+    let rejected =
+        || rejected_with_bundle(VoucherRejectReason::Underpaid, &ctx, &signer, 90, Some(0));
     assert_eq!(
-        heal(&rejected(MAX_BUNDLE_BYTES)?, &ctx, &ledger).await,
-        Some(Healed::Rebased)
+        heal(&rejected()?, &ctx, &ledger).await,
+        Some(Healed::Reseeded)
     );
+    assert_eq!(heal(&rejected()?, &ctx, &ledger).await, Some(Healed::Stale));
+    let paid = ledger
+        .issue(1 << 20, 10, super::EpochAction::Keep, |_n, _c| async {
+            Ok(())
+        })
+        .await?;
+    assert_eq!(heal(&rejected()?, &ctx, &ledger).await, Some(Healed::Stale));
+    assert_eq!(ledger.committed(), paid);
     Ok(())
 }
 
@@ -841,131 +732,28 @@ async fn a_bundle_with_an_implausible_byte_count_heals_nothing() -> anyhow::Resu
 fn a_voucher_past_the_wire_width_faults_its_source_alone() {
     let (ctx, _signer) = heal_test_ctx();
     let past = Cumulative {
-        bytes: U256::from(u64::MAX) + U256::from(1u64),
-        amount: U256::from(90u64),
+        bytes: U256::ZERO,
+        amount: U256::from(u64::MAX) + U256::from(1u64),
     };
     let signed = sign_wire_voucher(&ctx, past, ChainCommit::SEALED, 0);
     assert_matches!(signed.as_ref().map_err(classify), Err(Fault::Source));
 }
 
-/// Small vouchers in flight after the payer rewound one the node kept: each
-/// rounds its amount up, so the ledger's amount passes the node's anchor while
-/// its bytes still trail it, and the node rejects the first `AmountRegression`.
-/// The bundle is our own voucher, so the ledger rebases to it, as it does for a
-/// `BytesRegression`, and a sibling's rejection then retries.
+/// An `AmountRegression` whose bundle the ledger covers says the rejected proof
+/// trailed the ledger, for example a sibling voucher committed past the node's
+/// anchor first. The pull retries from the ledger, which signs at or above the
+/// anchor, and nothing moves.
 #[tokio::test]
-async fn heal_rebases_on_an_amount_regression_bundle_ahead_on_bytes() -> anyhow::Result<()> {
-    let (ctx, signer) = heal_test_ctx();
-    let ledger = PoolLedger::new(Cumulative {
-        bytes: U256::from(40_000u64),
-        amount: U256::from(4u64),
-    });
-    let rejected = || {
-        rejected_with_bundle(
-            VoucherRejectReason::AmountRegression,
-            &ctx,
-            &signer,
-            (3, 300_000),
-            Some(0),
-        )
-    };
-    let anchor = Cumulative {
-        bytes: U256::from(300_000u64),
-        amount: U256::from(3u64),
-    };
-    assert_eq!(
-        heal(&rejected()?, &ctx, &ledger).await,
-        Some(Healed::Rebased)
-    );
-    assert_eq!(ledger.committed(), anchor);
-    assert_eq!(ledger.generation(), 1);
-    assert_eq!(heal(&rejected()?, &ctx, &ledger).await, Some(Healed::Stale));
-    assert_eq!(ledger.committed(), anchor);
-    Ok(())
-}
-
-/// A lane seeded below the node's anchor prices its spans from another base,
-/// so its amount passes the anchor while its bytes still trail it, and the
-/// node rejects `BytesRegression`. The bundle is our own voucher, behind on
-/// amount and ahead on bytes: the ledger rebases to it, and hands the
-/// anchor to the next persist once.
-#[tokio::test]
-async fn heal_rebases_on_a_bytes_regression_bundle_ahead_on_bytes() -> anyhow::Result<()> {
-    let (ctx, signer) = heal_test_ctx();
-    let ledger = PoolLedger::new(Cumulative {
-        bytes: U256::from(5_000u64),
-        amount: U256::from(90u64),
-    });
-    let err = rejected_with_bundle(
-        VoucherRejectReason::BytesRegression,
-        &ctx,
-        &signer,
-        (80, 9_000),
-        Some(0),
-    )?;
-    let anchor = Cumulative {
-        bytes: U256::from(9_000u64),
-        amount: U256::from(80u64),
-    };
-    assert_eq!(heal(&err, &ctx, &ledger).await, Some(Healed::Rebased));
-    assert_eq!(ledger.committed(), anchor);
-    assert_eq!(ledger.generation(), 1);
-    assert_eq!(ledger.take_unsaved_rebase(), Some(anchor));
-    Ok(())
-}
-
-/// Concurrent streams on one lane take the same `BytesRegression` with the
-/// same bundle. The first heal rebases. The rest find the ledger already
-/// at that bundle and retry, whether or not the rejection names the
-/// generation its voucher was signed under.
-#[tokio::test]
-async fn a_sibling_bytes_regression_after_the_rebase_is_stale() -> anyhow::Result<()> {
-    let (ctx, signer) = heal_test_ctx();
-    let ledger = PoolLedger::new(Cumulative {
-        bytes: U256::from(5_000u64),
-        amount: U256::from(90u64),
-    });
-    let rejected = |generation| {
-        rejected_with_bundle(
-            VoucherRejectReason::BytesRegression,
-            &ctx,
-            &signer,
-            (80, 9_000),
-            generation,
-        )
-    };
-    assert_eq!(
-        heal(&rejected(Some(0))?, &ctx, &ledger).await,
-        Some(Healed::Rebased)
-    );
-    assert_eq!(
-        heal(&rejected(Some(0))?, &ctx, &ledger).await,
-        Some(Healed::Stale)
-    );
-    assert_eq!(
-        heal(&rejected(None)?, &ctx, &ledger).await,
-        Some(Healed::Stale)
-    );
-    assert_eq!(ledger.generation(), 1);
-    Ok(())
-}
-
-/// A `BytesRegression` whose bundle the ledger covers on both axes says the
-/// rejected voucher trailed the ledger, for example a sibling voucher
-/// committed past the node's anchor first. The pull retries from the
-/// ledger, which signs at or above the anchor, and nothing moves. A bundle
-/// equal to the ledger on bytes is not ahead of it and does not rebase.
-#[tokio::test]
-async fn a_bytes_regression_the_ledger_covers_retries_without_a_rebase() -> anyhow::Result<()> {
+async fn an_amount_regression_the_ledger_covers_retries_without_a_rebase() -> anyhow::Result<()> {
     let (ctx, signer) = heal_test_ctx();
     let seed = Cumulative {
         bytes: U256::from(9_000u64),
         amount: U256::from(90u64),
     };
-    for bundle in [(80, 5_000), (80, 9_000)] {
+    for bundle in [80, 90] {
         let ledger = PoolLedger::new(seed);
         let err = rejected_with_bundle(
-            VoucherRejectReason::BytesRegression,
+            VoucherRejectReason::AmountRegression,
             &ctx,
             &signer,
             bundle,
@@ -974,73 +762,20 @@ async fn a_bytes_regression_the_ledger_covers_retries_without_a_rebase() -> anyh
         assert_eq!(
             heal(&err, &ctx, &ledger).await,
             Some(Healed::Stale),
-            "{bundle:?}"
+            "{bundle}"
         );
-        assert_eq!(ledger.committed(), seed, "{bundle:?}");
-        assert_eq!(ledger.generation(), 0, "{bundle:?}");
-        assert_eq!(ledger.take_unsaved_rebase(), None, "{bundle:?}");
+        assert_eq!(ledger.committed(), seed, "{bundle}");
+        assert_eq!(ledger.generation(), 0, "{bundle}");
+        assert_eq!(ledger.take_unsaved_rebase(), None, "{bundle}");
     }
     Ok(())
 }
 
-/// A `BytesRegression` for a voucher signed before the latest rebase is
-/// stale even when its bundle is ahead of the ledger on bytes: it measured
-/// its span from the anchor the ledger has left. One from the current
-/// generation rebases again.
-#[tokio::test]
-async fn a_bytes_regression_from_an_earlier_generation_is_stale() -> anyhow::Result<()> {
-    let (ctx, signer) = heal_test_ctx();
-    let ledger = PoolLedger::new(Cumulative {
-        bytes: U256::from(5_000u64),
-        amount: U256::from(90u64),
-    });
-    let rejected = |bundle, generation| {
-        rejected_with_bundle(
-            VoucherRejectReason::BytesRegression,
-            &ctx,
-            &signer,
-            bundle,
-            generation,
-        )
-    };
-    assert_eq!(
-        heal(&rejected((80, 9_000), Some(0))?, &ctx, &ledger).await,
-        Some(Healed::Rebased)
-    );
-    // The healed lane pays on.
-    let progressed = Cumulative {
-        bytes: U256::from(9_500u64),
-        amount: U256::from(100u64),
-    };
-    assert!(ledger.reseed(progressed));
-
-    assert_eq!(
-        heal(&rejected((95, 9_800), Some(0))?, &ctx, &ledger).await,
-        Some(Healed::Stale)
-    );
-    assert_eq!(ledger.committed(), progressed);
-    assert_eq!(ledger.generation(), 1);
-
-    assert_eq!(
-        heal(&rejected((95, 9_800), Some(1))?, &ctx, &ledger).await,
-        Some(Healed::Rebased)
-    );
-    assert_eq!(ledger.generation(), 2);
-    assert_eq!(
-        ledger.committed(),
-        Cumulative {
-            bytes: U256::from(9_800u64),
-            amount: U256::from(95u64),
-        }
-    );
-    Ok(())
-}
-
-/// A bundle not signed by our own key heals nothing, on `Underpaid` or on a
-/// `BytesRegression` ahead of us on bytes: a node cannot move the payer's
+/// A bundle not signed by our own key heals nothing, on `Underpaid` behind us or
+/// on an `AmountRegression` ahead of us: a node cannot move the payer's
 /// ledger to a watermark it never signed.
 #[tokio::test]
-async fn heal_refuses_a_rebase_bundle_we_did_not_sign() -> anyhow::Result<()> {
+async fn heal_refuses_a_bundle_we_did_not_sign() -> anyhow::Result<()> {
     let (ctx, _signer) = heal_test_ctx();
     let stranger = alloy::signers::local::PrivateKeySigner::random();
     let seed = Cumulative {
@@ -1048,8 +783,8 @@ async fn heal_refuses_a_rebase_bundle_we_did_not_sign() -> anyhow::Result<()> {
         amount: U256::from(90u64),
     };
     for (reason, bundle) in [
-        (VoucherRejectReason::Underpaid, (60, 5_000)),
-        (VoucherRejectReason::BytesRegression, (80, 12_000)),
+        (VoucherRejectReason::Underpaid, 60),
+        (VoucherRejectReason::AmountRegression, 120),
     ] {
         let ledger = PoolLedger::new(seed);
         let err = rejected_with_bundle(reason, &ctx, &stranger, bundle, Some(0))?;

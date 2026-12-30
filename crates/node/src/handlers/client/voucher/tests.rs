@@ -2,101 +2,84 @@ use std::sync::Arc;
 
 use alloy::primitives::{Address, B256, U256};
 use alloy::signers::local::PrivateKeySigner;
-use decdn_incentive::store::PoolStateStore;
-use decdn_incentive::{LaneKey, LaneState};
-use tokio::sync::Mutex;
+use decdn_incentive::chain::CHUNK_BYTES;
+use decdn_incentive::{LaneChain, LaneKey, LaneState, SignedVoucher, min_payment};
+use decdn_protocol::client::{VoucherRejectReason, WatermarkBundle};
 
-use super::super::{LaneDeliveryState, handler_over_store};
-use crate::metrics::Metrics;
+use super::super::LaneDeliveryState;
 use std::assert_matches;
 
+/// The rate every lane here is quoted, in token base units per MiB.
+const RATE_PER_MB: u64 = 1_000_000;
+
+fn domain() -> alloy::sol_types::Eip712Domain {
+    alloy::sol_types::eip712_domain! { name: "t", version: "1", }
+}
+
+/// A lane of a fresh key at `amount`, holding a signature once it was paid.
+fn lane_at(signer: Address, amount: U256) -> LaneState {
+    LaneState::hydrate(
+        B256::repeat_byte(0x21),
+        signer,
+        Address::repeat_byte(0x55),
+        U256::MAX,
+        u64::MAX,
+        amount,
+        (!amount.is_zero()).then_some([9u8; 65]),
+        LaneChain::NONE,
+    )
+}
+
+/// A voucher on `lane` for `amount` that commits `chain_root` at `chunk_price`,
+/// signed by `key`.
+fn voucher(
+    lane: &LaneState,
+    key: &PrivateKeySigner,
+    amount: U256,
+    chain_root: B256,
+    chunk_price: U256,
+) -> SignedVoucher {
+    let lane_key = lane.key();
+    decdn_incentive::Voucher {
+        pool_id: lane_key.pool_id,
+        signer: lane_key.signer,
+        provider: lane_key.provider,
+        amount,
+        chain_root,
+        chunk_price,
+    }
+    .sign(key, &domain())
+    .expect("sign voucher")
+}
+
+/// Verify a sealed voucher for `amount` whose stream share is `share` bytes.
+fn verify_sealed(
+    lane: &LaneDeliveryState,
+    key: &PrivateKeySigner,
+    amount: U256,
+    share: u64,
+) -> Result<LaneState, super::Rejection> {
+    super::ClientHandler::verify_voucher(
+        lane,
+        &voucher(&lane.state, key, amount, B256::ZERO, U256::ZERO),
+        min_payment(share, RATE_PER_MB),
+    )
+}
+
 /// A well-formed voucher verifies against a fresh lane and advances the
-/// candidate state to the voucher's cumulative amount/bytes — the pure,
+/// candidate state to the voucher's cumulative amount — the pure,
 /// no-I/O half of [`super::ClientHandler::commit_one_proof`]. The
 /// read→verify→record path over real streams (durability included) is
 /// covered end to end by the `client_loopback` integration family.
-#[tokio::test]
-async fn verify_voucher_advances_candidate() {
-    let metrics = Arc::new(Metrics::new());
-    let store =
-        Arc::new(decdn_incentive::store::MemoryPoolStateStore::new()) as Arc<dyn PoolStateStore>;
-    let (handler, _dir) = handler_over_store(&metrics, store).await;
-
-    // `handler_over_store` builds all three EIP-712 domains from this literal,
-    // so the voucher signer must sign over the same one.
-    let domain = alloy::sol_types::eip712_domain! { name: "t", version: "1", };
-    let signer_key = PrivateKeySigner::random();
-    let signer = signer_key.address();
-    let pool_id = B256::repeat_byte(0x21);
-    let provider = Address::repeat_byte(0x55);
-
-    // Seed a fresh lane at a zero watermark with an ample cap.
-    let lane_key = LaneKey {
-        pool_id,
-        signer,
-        provider,
-    };
-    let seed = LaneState::hydrate(
-        pool_id,
-        signer,
-        provider,
-        U256::MAX,
-        u64::MAX,
-        U256::ZERO,
-        U256::ZERO,
-        None,
-        decdn_incentive::LaneChain::NONE,
-    );
-    let lane = Arc::new(Mutex::new(LaneDeliveryState::hydrated(seed, 0)));
-    handler.lanes.insert(
-        crate::handlers::client::LaneId {
-            deployment: crate::handlers::client::TEST_DEPLOYMENT,
-            key: lane_key,
-        },
-        Arc::clone(&lane),
-    );
-
-    // A cumulative voucher paying exactly one MB from zero, signed by the
-    // lane's pinned signer over the lane context.
-    let rate_per_mb = 1_000_000u64;
-    let delta = decdn_incentive::rate::BYTES_PER_MB;
-    let new_bytes = U256::from(delta);
-    let amount = decdn_incentive::min_payment(delta, rate_per_mb);
-    let signed_voucher = decdn_incentive::Voucher {
-        pool_id,
-        signer,
-        provider,
-        amount,
-        bytes_delivered: new_bytes,
-        chain_root: B256::ZERO,
-        chunk_price: U256::ZERO,
-    }
-    .sign(&signer_key, &domain)
-    .expect("sign voucher");
-    let wire = decdn_protocol::client::Voucher {
-        signature: signed_voucher.signature.as_bytes().to_vec(),
-        amount: u64::try_from(amount).expect("amount fits u64 in this test"),
-        bytes_delivered: u64::try_from(new_bytes).expect("bytes fit u64 in this test"),
-        chain_root: [0u8; 32],
-        chunk_price: 0,
-        stream_bytes: 0,
-    };
-
-    let snapshot = lane.lock().await.state.clone();
-    let verified = super::ClientHandler::verify_voucher(
-        &snapshot,
-        U256::ZERO,
-        &signed_voucher,
-        &wire,
-        rate_per_mb,
-    )
-    .expect("a well-formed voucher verifies against a fresh lane");
+#[test]
+fn verify_voucher_advances_candidate() {
+    let key = PrivateKeySigner::random();
+    let lane = LaneDeliveryState::hydrated(lane_at(key.address(), U256::ZERO), 0);
+    let amount = min_payment(CHUNK_BYTES, RATE_PER_MB);
+    let next = verify_sealed(&lane, &key, amount, CHUNK_BYTES)
+        .expect("a well-formed voucher verifies against a fresh lane");
     assert_eq!(
-        verified.new_bytes, new_bytes,
-        "the candidate advances to the voucher's cumulative bytes"
-    );
-    assert_eq!(
-        verified.next_state.last_amount(),
+        next.last_amount(),
         amount,
         "the candidate advances to the voucher's cumulative amount"
     );
@@ -105,322 +88,174 @@ async fn verify_voucher_advances_candidate() {
 /// A voucher at-or-below the lane watermark — a concurrent sibling raced ahead
 /// — is already satisfied: `verify_voucher` returns Ok WITHOUT advancing the
 /// candidate watermark. It must NOT reject (that would kill an honest lagging
-/// stream, #1699).
+/// stream, #1699). It claims its own share of the money the sibling's voucher
+/// paid.
 #[test]
 fn stale_voucher_is_benign_and_does_not_regress_watermark() {
-    use alloy::primitives::B256;
-    use alloy::signers::local::PrivateKeySigner;
+    let key = PrivateKeySigner::random();
+    let chunk = min_payment(CHUNK_BYTES, RATE_PER_MB);
+    let mut lane = LaneDeliveryState::hydrated(lane_at(key.address(), U256::ZERO), 0);
 
-    let domain = alloy::sol_types::eip712_domain! { name: "t", version: "1", };
-    let signer_key = PrivateKeySigner::random();
-    let signer = signer_key.address();
-    let pool_id = B256::repeat_byte(0x21);
-    let provider = Address::repeat_byte(0x55);
+    // A sibling's voucher settles two chunks and claims one.
+    let high = chunk * U256::from(2u64);
+    let next = verify_sealed(&lane, &key, high, CHUNK_BYTES).expect("the sibling's voucher");
+    lane.commit(next, chunk);
 
-    let rate_per_mb = 1_000_000u64;
-    // Seed the lane already advanced to 2 MB (a sibling settled it).
-    let two_mb = decdn_incentive::rate::BYTES_PER_MB * 2;
-    let high_amount = decdn_incentive::min_payment(two_mb, rate_per_mb);
-    let seed = LaneState::hydrate(
-        pool_id,
-        signer,
-        provider,
-        U256::MAX,
-        u64::MAX,
-        high_amount,
-        U256::from(two_mb),
-        Some([9u8; 65]),
-        decdn_incentive::LaneChain::NONE,
-    );
-
-    // A LOWER cumulative voucher: 1 MB. Signed correctly by the lane signer.
-    let one_mb = decdn_incentive::rate::BYTES_PER_MB;
-    let low_amount = decdn_incentive::min_payment(one_mb, rate_per_mb);
-    let signed_low = decdn_incentive::Voucher {
-        pool_id,
-        signer,
-        provider,
-        amount: low_amount,
-        bytes_delivered: U256::from(one_mb),
-        chain_root: B256::ZERO,
-        chunk_price: U256::ZERO,
-    }
-    .sign(&signer_key, &domain)
-    .expect("sign low voucher");
-    let wire = decdn_protocol::client::Voucher {
-        signature: signed_low.signature.as_bytes().to_vec(),
-        amount: u64::try_from(low_amount).expect("amount fits u64 in this test"),
-        bytes_delivered: one_mb,
-        chain_root: [0u8; 32],
-        chunk_price: 0,
-        stream_bytes: 0,
-    };
-
-    // verify against the high watermark; the sibling's watermark already
-    // covers this stream's delivered.
-    let verified = super::ClientHandler::verify_voucher(
-        &seed,
-        U256::from(two_mb),
-        &signed_low,
-        &wire,
-        rate_per_mb,
-    )
-    .expect("a superseded but well-signed voucher is benign, not a reject");
+    let next = verify_sealed(&lane, &key, chunk, CHUNK_BYTES)
+        .expect("a superseded but well-signed voucher is benign, not a reject");
     assert_eq!(
-        verified.new_bytes,
-        U256::from(two_mb),
-        "the candidate watermark must NOT regress to the stale voucher"
-    );
-    assert_eq!(
-        verified.next_state.last_amount(),
-        high_amount,
+        next.last_amount(),
+        high,
         "the candidate amount must stay at the sibling-settled watermark"
     );
-}
+    lane.commit(next, chunk);
 
-/// The single-signer guard (#1699 rule 4): a voucher at the SAME amount but a
-/// HIGHER `bytes_delivered` — same money, more bytes claimed — is a divergent
-/// fault, not a benign supersede.
-#[test]
-fn divergent_voucher_at_equal_amount_is_rejected() {
-    use alloy::primitives::B256;
-    use alloy::signers::local::PrivateKeySigner;
-
-    let domain = alloy::sol_types::eip712_domain! { name: "t", version: "1", };
-    let signer_key = PrivateKeySigner::random();
-    let signer = signer_key.address();
-    let pool_id = B256::repeat_byte(0x21);
-    let provider = Address::repeat_byte(0x55);
-
-    let rate_per_mb = 1_000_000u64;
-    let one_mb = decdn_incentive::rate::BYTES_PER_MB;
-    let amount = decdn_incentive::min_payment(one_mb, rate_per_mb);
-    // Seed at (amount, 1 MB).
-    let seed = LaneState::hydrate(
-        pool_id,
-        signer,
-        provider,
-        U256::MAX,
-        u64::MAX,
-        amount,
-        U256::from(one_mb),
-        Some([9u8; 65]),
-        decdn_incentive::LaneChain::NONE,
-    );
-    // Same amount, but claims 2 MB of bytes.
-    let two_mb = one_mb * 2;
-    let divergent_voucher = decdn_incentive::Voucher {
-        pool_id,
-        signer,
-        provider,
-        amount,
-        bytes_delivered: U256::from(two_mb),
-        chain_root: B256::ZERO,
-        chunk_price: U256::ZERO,
-    }
-    .sign(&signer_key, &domain)
-    .expect("sign divergent voucher");
-    let wire = decdn_protocol::client::Voucher {
-        signature: divergent_voucher.signature.as_bytes().to_vec(),
-        amount: u64::try_from(amount).expect("amount fits u64 in this test"),
-        bytes_delivered: two_mb,
-        chain_root: [0u8; 32],
-        chunk_price: 0,
-        stream_bytes: 0,
-    };
-
-    let err = super::ClientHandler::verify_voucher(
-        &seed,
-        U256::from(one_mb),
-        &divergent_voucher,
-        &wire,
-        rate_per_mb,
-    )
-    .expect_err("a divergent equal-amount voucher must be rejected");
-    match err {
-        super::VerifyStop::Reject(reason, bundle) => {
-            assert_eq!(
-                reason,
-                decdn_protocol::client::VoucherRejectReason::BytesRegression,
-                "divergent equal-amount voucher rejects as BytesRegression"
-            );
-            let bundle = bundle.expect("a payer whose ledger trails reseeds from the watermark");
-            assert_eq!(bundle.bytes_delivered, one_mb);
-        }
-        super::VerifyStop::Bail(e) => panic!("expected a Reject, got Bail({e})"),
-    }
-}
-
-/// The divergence rule binds both directions (#2173): a voucher at the SAME
-/// amount signing FEWER bytes is the same money for a different byte count,
-/// and is rejected `BytesRegression`. On a chain with nothing proved, the
-/// live claim is the anchor, so this is not an under-fold. Swallowing it
-/// would anchor its stream to a root it cannot install, and every reveal
-/// after it would fold nothing.
-#[test]
-fn a_voucher_at_the_amount_with_fewer_bytes_is_rejected() {
-    let lane = LiveChainLane::proved_to(0);
-    let verified = lane.verify(
-        B256::repeat_byte(0x6E),
-        lane.price,
-        lane.anchor_amount,
-        lane.anchor_bytes - 1,
-    );
-    let Err(super::VerifyStop::Reject(reason, _)) = verified else {
-        panic!("expected a BytesRegression Reject");
-    };
-    assert_eq!(
-        reason,
-        decdn_protocol::client::VoucherRejectReason::BytesRegression
+    // Both chunks are claimed, so the same voucher buys nothing twice.
+    assert_matches!(
+        verify_sealed(&lane, &key, chunk, CHUNK_BYTES),
+        Err((VoucherRejectReason::AmountRegression, Some(_)))
     );
 }
 
-/// A voucher past the signed anchor on amount but short of it on bytes —
-/// a payer that resumed below the node's anchor and priced its spans from
-/// there — rejects `BytesRegression` WITH the watermark bundle. The bundle
-/// is the anchor the payer rebases to (ADR 005); without it the payer's
-/// lane would have no way back.
+/// A voucher that repeats the lane's amount but assigns bytes to its stream
+/// finds no money unclaimed. It is a payer whose ledger trails the node's, so
+/// the rejection carries the watermark it reseeds from.
 #[test]
-fn a_voucher_past_the_amount_but_short_on_bytes_carries_the_anchor() {
-    let lane = LiveChainLane::proved_to(0);
-    let verified = lane.verify(
-        B256::ZERO,
-        U256::ZERO,
-        lane.anchor_amount + lane.price,
-        lane.anchor_bytes - decdn_incentive::chain::CHUNK_BYTES,
-    );
-    let Err(super::VerifyStop::Reject(reason, bundle)) = verified else {
-        panic!("expected a BytesRegression Reject");
+fn a_voucher_at_the_watermark_that_assigns_bytes_is_rejected_with_the_bundle() {
+    let key = PrivateKeySigner::random();
+    let amount = min_payment(CHUNK_BYTES, RATE_PER_MB);
+    let lane = LaneDeliveryState::hydrated(lane_at(key.address(), amount), 0);
+
+    let Err((reason, bundle)) = verify_sealed(&lane, &key, amount, 1) else {
+        panic!("a spent watermark pays for nothing new");
     };
-    assert_eq!(
-        reason,
-        decdn_protocol::client::VoucherRejectReason::BytesRegression
+    assert_eq!(reason, VoucherRejectReason::AmountRegression);
+    let bundle = bundle.expect("a payer whose ledger trails reseeds from the watermark");
+    assert_eq!(U256::from(bundle.amount), amount);
+
+    // The same voucher with no share is a sibling's re-send, and passes.
+    verify_sealed(&lane, &key, amount, 0).expect("a voucher that assigns nothing is benign");
+}
+
+/// An advancing voucher that leaves less unclaimed money than its share costs
+/// is `Underpaid`, with the bundle once the lane holds a voucher to echo. The
+/// price rounds up to the next base unit, as the payer's does.
+#[test]
+fn an_advancing_voucher_must_leave_the_price_of_its_share_unclaimed() {
+    let key = PrivateKeySigner::random();
+    let share = CHUNK_BYTES + 1;
+    let price = min_payment(share, RATE_PER_MB);
+    let one = U256::from(1u64);
+
+    let fresh = LaneDeliveryState::hydrated(lane_at(key.address(), U256::ZERO), 0);
+    assert_matches!(
+        verify_sealed(&fresh, &key, price - one, share),
+        Err((VoucherRejectReason::Underpaid, None))
     );
-    let bundle = bundle.expect("a lane-level BytesRegression carries the watermark bundle");
+    verify_sealed(&fresh, &key, price, share).expect("the exact price verifies");
+
+    let anchor = min_payment(5 * CHUNK_BYTES, RATE_PER_MB);
+    let paid = LaneDeliveryState::hydrated(lane_at(key.address(), anchor), 0);
+    let Err((reason, bundle)) = verify_sealed(&paid, &key, anchor + price - one, share) else {
+        panic!("one base unit short must be rejected");
+    };
+    assert_eq!(reason, VoucherRejectReason::Underpaid);
     assert_eq!(
-        U256::from(bundle.amount),
-        lane.anchor_amount,
-        "the bundle states the signed anchor"
+        U256::from(bundle.expect("the lane holds a voucher to echo").amount),
+        anchor,
+        "the bundle states the lane before the rejected voucher"
     );
-    assert_eq!(bundle.bytes_delivered, lane.anchor_bytes);
+    verify_sealed(&paid, &key, anchor + price, share).expect("the exact price verifies");
+}
+
+/// A payer that lost its records restores its lane from the amount the chain
+/// paid. Against a node that lost the lane too, its opening voucher states that
+/// amount and assigns no bytes. The node takes it as the lane's anchor, and each
+/// span that follows is priced above it.
+#[test]
+fn an_empty_lane_takes_the_chain_restored_anchor() {
+    let key = PrivateKeySigner::random();
+    let chunk = min_payment(CHUNK_BYTES, RATE_PER_MB);
+    let anchor = chunk * U256::from(5u64);
+    let root = B256::repeat_byte(0x6E);
+    let mut lane = LaneDeliveryState::hydrated(lane_at(key.address(), U256::ZERO), 0);
+
+    let opening = voucher(&lane.state, &key, anchor, root, chunk);
+    let next = super::ClientHandler::verify_voucher(&lane, &opening, U256::ZERO)
+        .expect("an empty lane takes the restored anchor");
+    assert_eq!(next.last_amount(), anchor);
+    assert_eq!(next.chain().chain_root, root);
+    lane.commit(next, U256::ZERO);
+
+    let next = verify_sealed(&lane, &key, anchor + chunk, CHUNK_BYTES)
+        .expect("a full-price span verifies above the anchor");
+    assert_eq!(next.last_amount(), anchor + chunk);
 }
 
 /// A lane holding a live chain: a signed anchor at 5 chunks plus 9 chunks
 /// proved on top of it, and the key that signs its vouchers (#2167).
 struct LiveChainLane {
-    signer_key: alloy::signers::local::PrivateKeySigner,
-    domain: alloy::sol_types::Eip712Domain,
-    rate_per_mb: u64,
+    key: PrivateKeySigner,
     price: U256,
     anchor_amount: U256,
-    anchor_bytes: u64,
-    state: LaneState,
+    lane: LaneDeliveryState,
 }
 
 impl LiveChainLane {
     const VERIFIED_INDEX: u8 = 9;
 
     fn new() -> Self {
-        Self::proved_to(Self::VERIFIED_INDEX)
-    }
+        use decdn_incentive::chain::{preimage_at, root_from_seed};
 
-    /// The same lane with `verified_index` chunks proved on its chain.
-    fn proved_to(verified_index: u8) -> Self {
-        use decdn_incentive::chain::{CHUNK_BYTES, preimage_at, root_from_seed};
-
-        let signer_key = alloy::signers::local::PrivateKeySigner::random();
-        let rate_per_mb = 1_000_000u64;
-        let price = decdn_incentive::min_payment(CHUNK_BYTES, rate_per_mb);
+        let key = PrivateKeySigner::random();
+        let price = min_payment(CHUNK_BYTES, RATE_PER_MB);
         let anchor_amount = price * U256::from(5u64);
-        let anchor_bytes = 5 * CHUNK_BYTES;
         let chain_seed = B256::repeat_byte(0x5E);
         let state = LaneState::hydrate(
             B256::repeat_byte(0x21),
-            signer_key.address(),
+            key.address(),
             Address::repeat_byte(0x55),
             U256::MAX,
             u64::MAX,
             anchor_amount,
-            U256::from(anchor_bytes),
             Some([9u8; 65]),
-            decdn_incentive::LaneChain {
+            LaneChain {
                 chain_root: root_from_seed(chain_seed),
                 chunk_price: price,
-                verified_index,
-                tip: preimage_at(chain_seed, verified_index),
+                verified_index: Self::VERIFIED_INDEX,
+                tip: preimage_at(chain_seed, Self::VERIFIED_INDEX),
             },
         );
         Self {
-            signer_key,
-            domain: alloy::sol_types::eip712_domain! { name: "t", version: "1", },
-            rate_per_mb,
+            key,
             price,
             anchor_amount,
-            anchor_bytes,
-            state,
+            lane: LaneDeliveryState::hydrated(state, 0),
         }
     }
 
-    /// Verify a voucher at `amount` / `bytes` under `chain_root`, priced at
-    /// `chunk_price`, against this lane.
+    /// Verify a voucher at `amount` under `chain_root`, priced at
+    /// `chunk_price`, that assigns no bytes to its stream.
     fn verify(
         &self,
         chain_root: B256,
         chunk_price: U256,
         amount: U256,
-        bytes: u64,
-    ) -> Result<super::VerifiedVoucher, super::VerifyStop> {
-        let key = self.state.key();
-        let voucher = decdn_incentive::Voucher {
-            pool_id: key.pool_id,
-            signer: key.signer,
-            provider: key.provider,
-            amount,
-            bytes_delivered: U256::from(bytes),
-            chain_root,
-            chunk_price,
-        }
-        .sign(&self.signer_key, &self.domain)
-        .expect("sign voucher");
-        let wire = decdn_protocol::client::Voucher {
-            signature: voucher.signature.as_bytes().to_vec(),
-            amount: u64::try_from(amount).expect("amount fits u64 in this test"),
-            bytes_delivered: bytes,
-            chain_root: chain_root.into(),
-            chunk_price: u64::try_from(chunk_price).expect("price fits u64 in this test"),
-            stream_bytes: 0,
-        };
+    ) -> Result<LaneState, super::Rejection> {
         super::ClientHandler::verify_voucher(
-            &self.state,
-            self.state.owed_bytes(),
-            &voucher,
-            &wire,
-            self.rate_per_mb,
+            &self.lane,
+            &voucher(&self.lane.state, &self.key, amount, chain_root, chunk_price),
+            U256::ZERO,
         )
-    }
-
-    /// Verify a sealed voucher (`chain_root = 0`, so a rollover against the
-    /// live root) at `amount` / `bytes`.
-    fn verify_sealed(
-        &self,
-        amount: U256,
-        bytes: u64,
-    ) -> Result<super::VerifiedVoucher, super::VerifyStop> {
-        self.verify(B256::ZERO, U256::ZERO, amount, bytes)
     }
 }
 
 /// Unwrap an `UnderFold` rejection and return the bundle it carries.
-fn expect_under_fold(
-    verified: Result<super::VerifiedVoucher, super::VerifyStop>,
-) -> decdn_protocol::client::WatermarkBundle {
-    let Err(super::VerifyStop::Reject(reason, bundle)) = verified else {
-        panic!("expected an under-fold Reject");
+fn expect_under_fold(verified: Result<LaneState, super::Rejection>) -> WatermarkBundle {
+    let Err((reason, bundle)) = verified else {
+        panic!("expected an under-fold rejection");
     };
-    assert_eq!(
-        reason,
-        decdn_protocol::client::VoucherRejectReason::UnderFold
-    );
+    assert_eq!(reason, VoucherRejectReason::UnderFold);
     bundle.expect("the rejection carries the resume bundle")
 }
 
@@ -432,22 +267,20 @@ fn expect_under_fold(
 /// payer has to fold.
 #[test]
 fn an_under_folding_voucher_is_rejected_with_the_resume_bundle() {
-    use decdn_incentive::chain::CHUNK_BYTES;
-
     let lane = LiveChainLane::new();
-    let chain = lane.state.chain();
+    let chain = lane.lane.state.chain();
 
     // Folds 2 of the 9 proved chunks: above the anchor, short of the claim.
-    let bundle = expect_under_fold(lane.verify_sealed(
+    let bundle = expect_under_fold(lane.verify(
+        B256::ZERO,
+        U256::ZERO,
         lane.anchor_amount + lane.price * U256::from(2u64),
-        lane.anchor_bytes + 2 * CHUNK_BYTES,
     ));
     assert_eq!(
         U256::from(bundle.amount),
         lane.anchor_amount,
         "the bundle echoes the signed anchor"
     );
-    assert_eq!(bundle.bytes_delivered, lane.anchor_bytes);
     assert_eq!(
         bundle.verified_index,
         LiveChainLane::VERIFIED_INDEX,
@@ -468,100 +301,21 @@ fn an_under_folding_voucher_is_rejected_with_the_resume_bundle() {
 #[test]
 fn a_voucher_at_the_anchor_is_an_under_fold_only_under_a_fresh_root() {
     let lane = LiveChainLane::new();
-    let live_root = lane.state.chain().chain_root;
+    let live_root = lane.lane.state.chain().chain_root;
 
     for (root, price, what) in [
         (live_root, lane.price, "a re-send of the live root voucher"),
         (B256::ZERO, U256::ZERO, "a late sealed close"),
     ] {
-        let verified = lane
-            .verify(root, price, lane.anchor_amount, lane.anchor_bytes)
+        let next = lane
+            .verify(root, price, lane.anchor_amount)
             .unwrap_or_else(|_| panic!("{what} at the anchor is benign"));
-        assert_eq!(
-            verified.next_state, lane.state,
-            "{what} leaves the lane untouched"
-        );
-        assert_eq!(verified.new_bytes, lane.state.owed_bytes());
+        assert_eq!(next, lane.lane.state, "{what} leaves the lane untouched");
     }
 
-    let bundle = expect_under_fold(lane.verify(
-        B256::repeat_byte(0x6E),
-        lane.price,
-        lane.anchor_amount,
-        lane.anchor_bytes,
-    ));
+    let bundle =
+        expect_under_fold(lane.verify(B256::repeat_byte(0x6E), lane.price, lane.anchor_amount));
     assert_eq!(bundle.verified_index, LiveChainLane::VERIFIED_INDEX);
-}
-
-/// The fold binds the byte axis too: a rollover that pays the whole live
-/// claim but signs only the anchor's bytes is refused `UnderFold` with the
-/// bundle, the same as one short on the amount.
-#[test]
-fn a_rollover_short_on_bytes_is_rejected_with_the_resume_bundle() {
-    let lane = LiveChainLane::new();
-    let bundle = expect_under_fold(lane.verify_sealed(
-        lane.anchor_amount + lane.price * U256::from(LiveChainLane::VERIFIED_INDEX),
-        lane.anchor_bytes,
-    ));
-    assert_eq!(bundle.verified_index, LiveChainLane::VERIFIED_INDEX);
-}
-
-/// A payer and a node that both lost a lane start from the chain's paid amount
-/// and from nothing. The payer's opening voucher states that amount over zero
-/// bytes: the node takes it as the lane's anchor and credits no byte. On a lane
-/// that holds paid bytes, money that adds none still fails the rate check.
-#[test]
-fn an_empty_lane_takes_a_prepaid_anchor_and_a_paid_one_does_not() {
-    let mut lane = LiveChainLane::proved_to(0);
-    let root = B256::repeat_byte(0x6E);
-
-    let refused = lane.verify(
-        root,
-        lane.price,
-        lane.anchor_amount + lane.price,
-        lane.anchor_bytes,
-    );
-    assert!(
-        matches!(refused, Err(super::VerifyStop::Bail(_))),
-        "a lane with paid bytes refuses a voucher that adds none"
-    );
-
-    let key = lane.state.key();
-    lane.state = LaneState::hydrate(
-        key.pool_id,
-        key.signer,
-        key.provider,
-        U256::MAX,
-        u64::MAX,
-        U256::ZERO,
-        U256::ZERO,
-        None,
-        decdn_incentive::LaneChain::NONE,
-    );
-    let verified = lane
-        .verify(root, lane.price, lane.anchor_amount, 0)
-        .unwrap_or_else(|_| panic!("an empty lane takes the prepaid anchor"));
-    assert_eq!(verified.new_bytes, U256::ZERO, "it credits no byte");
-    assert_eq!(verified.next_state.last_amount(), lane.anchor_amount);
-    assert_eq!(verified.next_state.chain().chain_root, root);
-
-    // The next span is priced above the anchor.
-    lane.state = verified.next_state;
-    let chunk = decdn_incentive::chain::CHUNK_BYTES;
-    let paid = lane
-        .verify_sealed(lane.anchor_amount + lane.price, chunk)
-        .unwrap_or_else(|_| panic!("a full-price span verifies on the prepaid lane"));
-    assert_eq!(paid.new_bytes, U256::from(chunk));
-    assert!(
-        matches!(
-            lane.verify_sealed(lane.anchor_amount + U256::from(1u64), chunk),
-            Err(super::VerifyStop::Reject(
-                decdn_protocol::client::VoucherRejectReason::Underpaid,
-                Some(_)
-            ))
-        ),
-        "the anchor pays for none of the bytes that follow it"
-    );
 }
 
 /// #1735: signature validity is hoisted OUT of the per-lane lock. A voucher
@@ -573,51 +327,26 @@ fn an_empty_lane_takes_a_prepaid_anchor_and_a_paid_one_does_not() {
 /// advance.
 #[test]
 fn wrong_signer_is_rejected_without_the_lane_lock() {
-    use alloy::primitives::{Address, B256, U256};
-    use alloy::signers::local::PrivateKeySigner;
-
-    let domain = alloy::sol_types::eip712_domain! { name: "t", version: "1", };
-    let pinned_key = PrivateKeySigner::random();
-    let pinned_signer = pinned_key.address();
-    let wrong_key = PrivateKeySigner::random();
-    let pool_id = B256::repeat_byte(0x21);
-    let provider = Address::repeat_byte(0x55);
-
-    // A fresh lane pinned to `pinned_signer` at a zero watermark.
-    let seed = LaneState::hydrate(
-        pool_id,
-        pinned_signer,
-        provider,
-        U256::MAX,
-        u64::MAX,
-        U256::ZERO,
-        U256::ZERO,
-        None,
-        decdn_incentive::LaneChain::NONE,
-    );
+    // A fresh lane pinned to one key at a zero watermark.
+    let pinned = PrivateKeySigner::random().address();
+    let seed = lane_at(pinned, U256::ZERO);
 
     // A well-formed, monotone voucher — but SIGNED BY THE WRONG KEY. Its
     // `signer` field still names the pinned signer; only the signature is
-    // forged, so recovery lands on `wrong_key`'s address.
-    let rate_per_mb = 1_000_000u64;
-    let one_mb = decdn_incentive::rate::BYTES_PER_MB;
-    let amount = decdn_incentive::min_payment(one_mb, rate_per_mb);
-    let forged = decdn_incentive::Voucher {
-        pool_id,
-        signer: pinned_signer,
-        provider,
+    // forged, so recovery lands on the wrong key's address.
+    let amount = min_payment(CHUNK_BYTES, RATE_PER_MB);
+    let forged = voucher(
+        &seed,
+        &PrivateKeySigner::random(),
         amount,
-        bytes_delivered: U256::from(one_mb),
-        chain_root: B256::ZERO,
-        chunk_price: U256::ZERO,
-    }
-    .sign(&wrong_key, &domain)
-    .expect("sign with the wrong key");
+        B256::ZERO,
+        U256::ZERO,
+    );
 
     // OUTSIDE the lock: the signature recovery rejects it as WrongSigner. This
     // is the reject the handler performs before ever taking the guard.
     let err = forged
-        .verify_signer(pinned_signer, &domain)
+        .verify_signer(pinned, &domain())
         .expect_err("a wrong-key voucher must fail signature recovery");
     assert_matches!(
         err,
@@ -629,12 +358,12 @@ fn wrong_signer_is_rejected_without_the_lane_lock() {
     // signature — it advances the same forged voucher against the live
     // watermark. The safety of moving recovery out rests on this: the accept
     // decision is fully made by the lock-free recovery above.
-    let (next, _applied) = seed
+    let next = seed
         .advance_presigned(&forged)
         .expect("advance_presigned ignores the signature and advances");
     assert_eq!(
-        next.last_bytes_delivered(),
-        U256::from(one_mb),
+        next.last_amount(),
+        amount,
         "advance_presigned advanced the watermark without inspecting the signature"
     );
 }
@@ -647,56 +376,22 @@ fn wrong_signer_is_rejected_without_the_lane_lock() {
 /// rather than a second advance that would lose the first's update.
 #[test]
 fn concurrent_advances_recheck_the_live_watermark_no_lost_update() {
-    use alloy::primitives::{Address, B256, U256};
-    use alloy::signers::local::PrivateKeySigner;
-
-    let domain = alloy::sol_types::eip712_domain! { name: "t", version: "1", };
-    let signer_key = PrivateKeySigner::random();
-    let signer = signer_key.address();
-    let pool_id = B256::repeat_byte(0x21);
-    let provider = Address::repeat_byte(0x55);
-
-    let rate_per_mb = 1_000_000u64;
-    let one_mb = decdn_incentive::rate::BYTES_PER_MB;
-    let two_mb = one_mb * 2;
+    let key = PrivateKeySigner::random();
+    let chunk = min_payment(CHUNK_BYTES, RATE_PER_MB);
 
     // Both streams see the same zero-watermark snapshot when they recover.
-    let snapshot = LaneState::hydrate(
-        pool_id,
-        signer,
-        provider,
-        U256::MAX,
-        u64::MAX,
-        U256::ZERO,
-        U256::ZERO,
-        None,
-        decdn_incentive::LaneChain::NONE,
-    );
+    let snapshot = lane_at(key.address(), U256::ZERO);
+    let mk = |amount| voucher(&snapshot, &key, amount, B256::ZERO, U256::ZERO);
+    let voucher_hi = mk(chunk * U256::from(2u64)); // the winner
+    let voucher_lo = mk(chunk); // the straggler: recovered against zero too
 
-    let mk = |bytes: u64| {
-        let amount = decdn_incentive::min_payment(bytes, rate_per_mb);
-        decdn_incentive::Voucher {
-            pool_id,
-            signer,
-            provider,
-            amount,
-            bytes_delivered: U256::from(bytes),
-            chain_root: B256::ZERO,
-            chunk_price: U256::ZERO,
-        }
-        .sign(&signer_key, &domain)
-        .expect("sign voucher")
-    };
-    let voucher_hi = mk(two_mb); // the winner: advances to 2 MB
-    let voucher_lo = mk(one_mb); // the straggler: recovered against zero too
-
-    // First stream advances the live watermark to 2 MB.
-    let (after_hi, _) = snapshot
+    // First stream advances the live watermark.
+    let after_hi = snapshot
         .advance_presigned(&voucher_hi)
         .expect("the higher cumulative voucher advances from zero");
-    assert_eq!(after_hi.last_bytes_delivered(), U256::from(two_mb));
+    assert_eq!(after_hi.last_amount(), chunk * U256::from(2u64));
 
-    // Second stream re-checks against the LIVE (2 MB) watermark — NOT its own
+    // Second stream re-checks against the LIVE watermark — NOT its own
     // zero snapshot — so its lower cumulative is a regression, not an advance.
     // Advancing it against the stale snapshot would regress the watermark and
     // lose the first stream's update.
@@ -767,11 +462,9 @@ fn reject_line(log_fn: impl FnOnce(&LaneKey)) -> String {
 /// A proof rejection counts on `decdn_serve_stream_voucher_rejected_total`,
 /// and the counter has no reason split. The line must reach an INFO node
 /// with the cause: the proof kind, the reason, the lane, and whether the
-/// payer got a watermark to rebase from (#2342).
+/// payer got a watermark to resume from (#2342).
 #[test]
 fn a_proof_rejection_logs_one_info_line_with_reason_lane_and_bundle_flag() {
-    use decdn_protocol::client::VoucherRejectReason;
-
     let line = reject_line(|lane| {
         super::log_proof_reject("voucher", lane, VoucherRejectReason::AmountRegression, true);
     });
@@ -796,23 +489,4 @@ fn a_proof_rejection_logs_one_info_line_with_reason_lane_and_bundle_flag() {
     assert!(line.contains("proof=\"reveal\""), "{line}");
     assert!(line.contains("reason=BadSignature"), "{line}");
     assert!(line.contains("with_watermark=false"), "{line}");
-}
-
-/// A rate-check bail writes no reject frame but still counts on
-/// `decdn_serve_stream_voucher_rejected_total`, so it logs under the same
-/// message with `reason=RateCheck` and the error (#2342).
-#[test]
-fn a_rate_check_bail_logs_one_info_line_under_the_reject_message() {
-    let error = anyhow::Error::new(crate::handlers::client::wire::ClientPaymentFault)
-        .context("voucher fails rate check: zero bytes");
-    let line = reject_line(|lane| super::log_rate_check_reject(lane, &error));
-    assert!(line.contains(" INFO "), "{line}");
-    assert!(line.contains("rejecting a payment proof"), "{line}");
-    assert!(line.contains("proof=\"voucher\""), "{line}");
-    assert!(line.contains("reason=RateCheck"), "{line}");
-    assert!(line.contains("with_watermark=false"), "{line}");
-    assert!(
-        line.contains("error=voucher fails rate check: zero bytes"),
-        "{line}"
-    );
 }

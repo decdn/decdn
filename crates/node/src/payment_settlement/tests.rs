@@ -3845,7 +3845,6 @@ fn owed_lane(signer: u8, owed: u64) -> LaneState {
         U256::from(10_000_000u64),
         u64::MAX,
         U256::from(owed),
-        U256::from(1_048_576u64),
         Some(sig_with_v(0)),
         decdn_incentive::LaneChain::NONE,
     );
@@ -5648,7 +5647,6 @@ fn signed_lane_state(pool: u8, signer: u8, provider: u8, owner_sig: Option<[u8; 
         U256::from(10_000_000u64),
         1_800_000_000,
         U256::from(1_000u64),
-        U256::from(1_048_576u64),
         Some(sig_with_v(0)),
         decdn_incentive::LaneChain::NONE,
     );

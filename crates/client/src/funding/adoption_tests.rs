@@ -1368,10 +1368,7 @@ fn run_funding_follows_each_lanes_largest_ledger() {
     let lane = lane_key(id, owner, PROVIDER);
     let paid = ledger_at(0);
     funding.join_lane(lane, spend(1_000, 0, false, false), &paid);
-    assert!(paid.reseed(Cumulative {
-        bytes: U256::from(300_000u64),
-        amount: U256::from(300u64),
-    }));
+    assert!(paid.reseed(U256::from(300u64)));
     assert_eq!(funding.pool_spent(), Some(U256::from(1_300u64)));
 
     funding.join_lane(lane, spend(1_000, 0, false, false), &ledger_at(0));

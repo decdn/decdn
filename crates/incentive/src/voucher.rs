@@ -2,8 +2,7 @@
 //!
 //! Vouchers are off-chain signed messages a client (payer) issues to a node
 //! (provider) as content is delivered. Each voucher signs a cumulative
-//! `amount` of `USDC` base units (`µUSDC`) and travels with an unsigned
-//! cumulative `bytes_delivered` count, scoped to a `(pool_id, signer,
+//! `amount` of `USDC` base units (`µUSDC`), scoped to a `(pool_id, signer,
 //! provider)` lane. The delivering node holds the latest voucher and redeems it
 //! on-chain against the pool.
 //!
@@ -29,9 +28,9 @@
 //!         bytes32 chainRoot,uint256 chunkPrice)
 //! ```
 //!
-//! The type names no signer: the signature recovers it. It signs no byte
-//! count: only the money settles on-chain, and the node checks the count
-//! against its own price before it accepts the voucher.
+//! The type names no signer: the signature recovers it. It holds no byte
+//! count: the node prices the bytes it sends at its own quote and draws that
+//! cost from the money the lane has paid.
 //!
 //! There is no nonce: `amount` is the sole monotone ordering and replay key —
 //! a voucher whose `amount` is no greater than the highest already accepted is
@@ -97,9 +96,9 @@ pub fn voucher_domain(chain_id: u64, verifying_contract: Address) -> Eip712Domai
 
 /// A payment voucher in its unsigned form.
 ///
-/// All amounts are cumulative across the lane's lifetime — a voucher with
+/// The amount is cumulative across the lane's lifetime — a voucher with
 /// `amount = 100` does not mean "pay 100 more" but "the total claimable on
-/// this lane is 100." `bytes_delivered` is cumulative likewise.
+/// this lane is 100."
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Voucher {
     /// The pool this voucher draws from — the on-chain `PaymentPool` deposit id.
@@ -114,10 +113,6 @@ pub struct Voucher {
     /// Cumulative payment in token base units (`µUSDC` for `USDC`). The
     /// settlement anchor a hash chain extends.
     pub amount: U256,
-    /// Cumulative bytes delivered against this lane, as the payer counts them.
-    /// Not a signed field: the node prices the voucher by it, and no contract
-    /// reads it.
-    pub bytes_delivered: U256,
     /// Head of the hash chain this voucher opens —
     /// [`crate::chain::root_from_seed`] of the payer's per-lane seed. Zero
     /// **seals** the voucher at exactly `amount`: nothing hashes to zero, so no

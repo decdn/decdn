@@ -578,12 +578,12 @@ pub(super) fn chunk_frame_bufs(frame: &FrameChunks) -> anyhow::Result<Vec<Bytes>
 }
 
 /// Whether a finished serve stream's error is the peer's doing rather than this
-/// node's — a [`PeerFault`] or a [`ClientPaymentFault`].
+/// node's — a [`PeerFault`].
 ///
 /// The dispatch sink's node-fault classifier: a `false` here is what routes an
 /// error to `error!` and the node-fault counter.
 pub(super) fn is_peer_attributable(e: &anyhow::Error) -> bool {
-    e.is::<PeerFault>() || e.is::<ClientPaymentFault>()
+    e.is::<PeerFault>()
 }
 
 /// Record `detail` as the `error` field of the current `serve_stream` span.
@@ -748,27 +748,6 @@ impl std::fmt::Display for PeerFault {
 }
 
 impl std::error::Error for PeerFault {}
-
-/// Marker for a serve-stream error that is a client-attributable payment fault:
-/// a voucher that fails the advertised-rate check with zero bytes or an overflow.
-/// An underpaying voucher is not here: it is a clean `Underpaid` wire reject. The
-/// dispatch sink counts it as a rejected voucher.
-///
-/// The dispatch sink files an unmarked error under "node-side fault" at
-/// `error!`. A client's payment fault is neither a node bug nor a disconnect, and
-/// under a misbehaving client it is noisy, so it carries its own marker and lands
-/// at `debug!`. Attach it with [`anyhow::Error::context`] and recover it with
-/// `anyhow::Error::is`. It marks only the client-attributable stops.
-#[derive(Debug)]
-pub(super) struct ClientPaymentFault;
-
-impl std::fmt::Display for ClientPaymentFault {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("client payment fault")
-    }
-}
-
-impl std::error::Error for ClientPaymentFault {}
 
 /// Marker for a serve-stream error that ended after at least one voucher
 /// credited bytes on the stream.

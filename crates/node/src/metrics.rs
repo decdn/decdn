@@ -2139,8 +2139,8 @@ pub struct DecdnMetrics {
     /// `decdn_serve_stream_voucher_rejected_total`: paying `cdn/client/v1`
     /// streams the node stopped because it rejected a voucher or a chunk
     /// preimage: for example a wrong pool or signer, a bad signature, an
-    /// underpayment, a regression, an expired capability, or a voucher that fails
-    /// the rate check. Counted for both the cache-hit and the miss serve loop; on
+    /// underpayment, a regression, or an expired capability. Counted for both
+    /// the cache-hit and the miss serve loop; on
     /// the miss loop the same exit also counts on
     /// `decdn_node_pull_through_client_abandoned_total`. A rejection counts here
     /// even when the peer leaves before it reads the reject frame.

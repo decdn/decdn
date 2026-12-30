@@ -336,9 +336,7 @@ impl ClientHandler {
     /// framing fault — is the operator's only signal that a delivery was
     /// abandoned, since the client only ever sees a short stream. It logs at
     /// `error!` and bumps `decdn_serve_stream_node_fault_total`, so the rate is
-    /// alertable rather than only greppable. A client payment fault
-    /// ([`ClientPaymentFault`](super::wire::ClientPaymentFault)) is a rejected
-    /// voucher and bumps `decdn_serve_stream_voucher_rejected_total`. A
+    /// alertable rather than only greppable. A
     /// peer-attributable error ([`PeerFault`](super::wire::PeerFault)) is a peer
     /// that left or broke the protocol: `decdn_serve_stream_client_abandoned_total`
     /// when the serve loop tagged it [`PaidProgress`](super::wire::PaidProgress),

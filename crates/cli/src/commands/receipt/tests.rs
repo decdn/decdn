@@ -18,7 +18,6 @@ fn proof(claim: u64, bytes: u64) -> ReceiptProof {
     ReceiptProof {
         voucher: ReceiptVoucher {
             amount: claim,
-            bytes_delivered: bytes,
             chain_root: B256::ZERO,
             chunk_price: 0,
             signature: Bytes::new(),

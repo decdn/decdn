@@ -432,9 +432,9 @@ pub decdn_client::receipt::ContentKind::Blob
 pub decdn_client::receipt::ContentKind::Bundle
 #[non_exhaustive] pub enum decdn_client::receipt::ReceiptFault
 pub decdn_client::receipt::ReceiptFault::Claim
-pub decdn_client::receipt::ReceiptFault::Claim::proved: core::option::Option<decdn_client::receipt::ReceiptAmount>
+pub decdn_client::receipt::ReceiptFault::Claim::proved: core::option::Option<u64>
 pub decdn_client::receipt::ReceiptFault::Claim::provider: alloy_primitives::bits::address::Address
-pub decdn_client::receipt::ReceiptFault::Claim::stated: decdn_client::receipt::ReceiptAmount
+pub decdn_client::receipt::ReceiptFault::Claim::stated: u64
 pub decdn_client::receipt::ReceiptFault::ClaimBelowPrior
 pub decdn_client::receipt::ReceiptFault::ClaimBelowPrior::provider: alloy_primitives::bits::address::Address
 pub decdn_client::receipt::ReceiptFault::ResponseHash
@@ -542,12 +542,11 @@ pub decdn_client::receipt::ReceiptSummary::settled_lanes: usize
 pub decdn_client::receipt::ReceiptSummary::unproved_lanes: usize
 pub struct decdn_client::receipt::ReceiptVoucher
 pub decdn_client::receipt::ReceiptVoucher::amount: u64
-pub decdn_client::receipt::ReceiptVoucher::bytes_delivered: u64
 pub decdn_client::receipt::ReceiptVoucher::chain_root: alloy_primitives::aliases::B256
 pub decdn_client::receipt::ReceiptVoucher::chunk_price: u64
 pub decdn_client::receipt::ReceiptVoucher::signature: alloy_primitives::bytes_::Bytes
 impl decdn_client::receipt::ReceiptVoucher
-pub fn decdn_client::receipt::ReceiptVoucher::claim(&self, u8) -> core::option::Option<decdn_client::receipt::ReceiptAmount>
+pub fn decdn_client::receipt::ReceiptVoucher::claim(&self, u8) -> core::option::Option<u64>
 impl core::convert::From<&decdn_protocol::client::Voucher> for decdn_client::receipt::ReceiptVoucher
 pub fn decdn_client::receipt::ReceiptVoucher::from(&decdn_protocol::client::Voucher) -> Self
 pub struct decdn_client::receipt::ReceiptWindow
@@ -862,8 +861,6 @@ pub fn decdn_client::credential::CredentialSlot::with_swap_wait(self, core::time
 pub struct decdn_client::Cumulative
 pub decdn_client::Cumulative::amount: alloy_primitives::aliases::U256
 pub decdn_client::Cumulative::bytes: alloy_primitives::aliases::U256
-impl core::convert::From<&decdn_protocol::client::WatermarkBundle> for decdn_client::Cumulative
-pub fn decdn_client::Cumulative::from(&decdn_protocol::client::WatermarkBundle) -> Self
 impl core::convert::TryFrom<decdn_client::Cumulative> for decdn_client::receipt::ReceiptAmount
 pub type decdn_client::receipt::ReceiptAmount::Error = ruint::from::FromUintError<u64>
 pub fn decdn_client::receipt::ReceiptAmount::try_from(decdn_client::Cumulative) -> core::result::Result<Self, Self::Error>

@@ -51,7 +51,6 @@ fn make_state(pool_id: B256, signer: &PrivateKeySigner) -> LaneState {
         U256::from(10_000_000u64), // 10 USDC cap
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     )
@@ -62,14 +61,12 @@ fn signed_voucher(
     domain: &Eip712Domain,
     pool_id: B256,
     amount: u64,
-    bytes_delivered: u64,
 ) -> anyhow::Result<SignedVoucher> {
     let v = Voucher {
         pool_id,
         signer: signer.address(),
         provider: PROVIDER,
         amount: U256::from(amount),
-        bytes_delivered: U256::from(bytes_delivered),
         chain_root: B256::ZERO,
         chunk_price: U256::ZERO,
     };
@@ -83,7 +80,7 @@ fn accept(
     signed: &SignedVoucher,
     store: &dyn PoolStateStore,
 ) -> anyhow::Result<()> {
-    let (next, _) = state.advance_presigned(signed)?;
+    let next = state.advance_presigned(signed)?;
     store.record(&next)?;
     *state = next;
     Ok(())
@@ -124,7 +121,7 @@ fn replay_after_restart_is_rejected() -> anyhow::Result<()> {
     {
         let store = PersistentPoolStateStore::open(dir.path(), DEPLOYMENT)?;
         let mut state = make_state(POOL_ID, &signer);
-        let v5 = signed_voucher(&signer, &domain, POOL_ID, 5_000, 5_000_000)?;
+        let v5 = signed_voucher(&signer, &domain, POOL_ID, 5_000)?;
         accept(&mut state, &v5, &store)?;
         anyhow::ensure!(state.last_amount() == U256::from(5_000u64));
         // The lane store buffers `record` in memory; flush explicitly so the
@@ -144,7 +141,7 @@ fn replay_after_restart_is_rejected() -> anyhow::Result<()> {
         state.last_amount(),
     );
 
-    let v3 = signed_voucher(&signer, &domain, POOL_ID, 3_000, 3_000_000)?;
+    let v3 = signed_voucher(&signer, &domain, POOL_ID, 3_000)?;
     let err = state
         .advance_presigned(&v3)
         .err()
@@ -171,7 +168,7 @@ fn replay_same_nonce_after_restart_is_rejected() -> anyhow::Result<()> {
     {
         let store = PersistentPoolStateStore::open(dir.path(), DEPLOYMENT)?;
         let mut state = make_state(POOL_ID, &signer);
-        let v5 = signed_voucher(&signer, &domain, POOL_ID, 5_000, 5_000_000)?;
+        let v5 = signed_voucher(&signer, &domain, POOL_ID, 5_000)?;
         accept(&mut state, &v5, &store)?;
         // The lane store buffers `record` in memory; flush explicitly so the
         // restart this test simulates below observes a durable write.
@@ -180,7 +177,7 @@ fn replay_same_nonce_after_restart_is_rejected() -> anyhow::Result<()> {
 
     let store = PersistentPoolStateStore::open(dir.path(), DEPLOYMENT)?;
     let state = hydrate(&store, POOL_ID, &signer)?;
-    let v5_replay = signed_voucher(&signer, &domain, POOL_ID, 5_000, 5_000_000)?;
+    let v5_replay = signed_voucher(&signer, &domain, POOL_ID, 5_000)?;
     let err = state
         .advance_presigned(&v5_replay)
         .err()
@@ -204,7 +201,7 @@ fn forward_progress_after_restart_is_accepted() -> anyhow::Result<()> {
     {
         let store = PersistentPoolStateStore::open(dir.path(), DEPLOYMENT)?;
         let mut state = make_state(POOL_ID, &signer);
-        let v5 = signed_voucher(&signer, &domain, POOL_ID, 5_000, 5_000_000)?;
+        let v5 = signed_voucher(&signer, &domain, POOL_ID, 5_000)?;
         accept(&mut state, &v5, &store)?;
         // The lane store buffers `record` in memory; flush explicitly so the
         // restart this test simulates below observes a durable write.
@@ -213,10 +210,9 @@ fn forward_progress_after_restart_is_accepted() -> anyhow::Result<()> {
 
     let store = PersistentPoolStateStore::open(dir.path(), DEPLOYMENT)?;
     let mut state = hydrate(&store, POOL_ID, &signer)?;
-    let v6 = signed_voucher(&signer, &domain, POOL_ID, 6_000, 6_000_000)?;
+    let v6 = signed_voucher(&signer, &domain, POOL_ID, 6_000)?;
     accept(&mut state, &v6, &store)?;
     anyhow::ensure!(state.last_amount() == U256::from(6_000u64));
-    anyhow::ensure!(state.last_bytes_delivered() == U256::from(6_000_000u64));
     Ok(())
 }
 
@@ -447,7 +443,6 @@ async fn concurrent_vouchers_across_distinct_lanes() -> anyhow::Result<()> {
         cap,
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     );
@@ -457,7 +452,6 @@ async fn concurrent_vouchers_across_distinct_lanes() -> anyhow::Result<()> {
         PROVIDER,
         cap,
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -482,7 +476,6 @@ async fn concurrent_vouchers_across_distinct_lanes() -> anyhow::Result<()> {
                     signer: addr_a,
                     provider: PROVIDER,
                     amount: U256::from(i) * U256::from(100u64),
-                    bytes_delivered: U256::from(i) * U256::from(1_024u64),
                     chain_root: B256::ZERO,
                     chunk_price: U256::ZERO,
                 }
@@ -503,7 +496,6 @@ async fn concurrent_vouchers_across_distinct_lanes() -> anyhow::Result<()> {
                     signer: addr_b,
                     provider: PROVIDER,
                     amount: U256::from(i) * U256::from(200u64),
-                    bytes_delivered: U256::from(i) * U256::from(2_048u64),
                     chain_root: B256::ZERO,
                     chunk_price: U256::ZERO,
                 }
@@ -580,7 +572,6 @@ fn truncated_file_refuses_to_start() -> anyhow::Result<()> {
             PROVIDER,
             U256::from(1_000_000u64),
             u64::MAX,
-            U256::ZERO,
             U256::ZERO,
             None,
             decdn_incentive::LaneChain::NONE,

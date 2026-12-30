@@ -309,7 +309,6 @@ fn rejected(reason: VoucherRejectReason, bundle: bool) -> anyhow::Error {
         reason,
         bundle: bundle.then(|| decdn_protocol::client::WatermarkBundle {
             amount: 0,
-            bytes_delivered: 0,
             chain_root: [0; 32],
             verified_index: 0,
             tip: [0; 32],

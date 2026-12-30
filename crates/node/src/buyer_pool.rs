@@ -1665,15 +1665,13 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
     /// ([`Self::seed_slots`]). They share one watermark read, a zero read
     /// included, so a burst of first pulls costs one `getWatermark`.
     ///
-    /// The chain's watermark counts *redeemed* vouchers only, and holds no byte
-    /// count, so the lane seeds at zero bytes. A provider that holds a voucher
-    /// is ahead of the seed on bytes, and on amount by at most its own
-    /// redemption threshold. Its rejections of this node's vouchers below that
-    /// anchor carry the anchor, and so does the `BytesRegression` it returns
-    /// when the ledger reaches the anchor on amount while it still trails on
-    /// bytes. The pull moves the lane's ledger to that
-    /// anchor and resumes (ADR 005, `BytesRegression`). The anchor is a voucher
-    /// this node signed, so the move never pays more than the node signed for.
+    /// The chain's watermark counts *redeemed* vouchers only. A provider that
+    /// holds a later voucher is ahead of the seed by at most its own redemption
+    /// threshold. Its rejections of this node's vouchers below that anchor carry
+    /// the anchor. The pull moves the lane's ledger to that anchor and resumes
+    /// (ADR 005, `AmountRegression`). The anchor is a voucher this node signed,
+    /// so the move never pays more than the node signed for. The chain holds no
+    /// byte count, so the lane's own byte statistic starts at zero.
     ///
     /// **A failed read refuses the pull.** Resuming the lane from zero is not a
     /// recoverable degradation: the first pull persists its own progress on every

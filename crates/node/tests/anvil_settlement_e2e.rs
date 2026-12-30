@@ -998,7 +998,6 @@ async fn run_e2e() -> anyhow::Result<()> {
         "the node never read the signer's registration"
     );
     let second_ctx = PoolContext {
-        prior_bytes_delivered: lane_after_first.owed_bytes(),
         prior_amount: lane_after_first.owed(),
         capability: None,
         ..ctx.clone()

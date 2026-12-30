@@ -91,14 +91,13 @@ impl LaneEvidence {
     /// the lane holds and never more. `None` when no kept voucher signs the
     /// anchor, or the claim does not fit the wire width.
     fn proof_for(&self, frontier: ProvedFrontier) -> Option<ReceiptProof> {
-        let amount = u64::try_from(frontier.anchor.amount).ok()?;
-        let bytes = u64::try_from(frontier.anchor.bytes).ok()?;
+        let anchor = ReceiptAmount::try_from(frontier.anchor).ok()?;
         let inner = self.inner();
         let mut signing = inner
             .signed
             .iter()
             .rev()
-            .filter(|v| v.amount == amount && v.bytes_delivered == bytes);
+            .filter(|v| v.amount == anchor.amount);
         let (voucher, reveal) = match frontier.reveal {
             Some(reveal) => {
                 let root: [u8; 32] = reveal.chain_root.into();
@@ -116,7 +115,13 @@ impl LaneEvidence {
             None => (signing.next()?, None),
         };
         let voucher = ReceiptVoucher::from(voucher);
-        let claim = voucher.claim(reveal.map_or(0, |r| r.index))?;
+        let index = reveal.map_or(0, |r| r.index);
+        let claim = ReceiptAmount {
+            amount: voucher.claim(index)?,
+            bytes: anchor
+                .bytes
+                .checked_add(u64::from(index).checked_mul(CHUNK_BYTES)?)?,
+        };
         Some(ReceiptProof {
             voucher,
             reveal,
@@ -493,9 +498,10 @@ pub struct ReceiptProof {
     pub voucher: ReceiptVoucher,
     /// The deepest preimage released under `voucher`'s chain, if any.
     pub reveal: Option<ReceiptReveal>,
-    /// `voucher.claim(reveal.index)`: stored for readers that do not compute
-    /// the redemption formula; [`PullReceipt::verify`] computes it again. The
-    /// signature and the reveal prove its amount. Its bytes are client-stated.
+    /// The claim. Its amount is `voucher.claim(reveal.index)`, stored for
+    /// readers that do not compute the redemption formula;
+    /// [`PullReceipt::verify`] computes it again. Its bytes are what the client
+    /// counts the lane as paid for. They are client-stated.
     pub claim: ReceiptAmount,
 }
 
@@ -567,9 +573,6 @@ impl ReceiptResponse {
 pub struct ReceiptVoucher {
     /// Cumulative amount, in token base units.
     pub amount: u64,
-    /// Cumulative bytes, as the client counts them. `signature` does not cover
-    /// them.
-    pub bytes_delivered: u64,
     /// The hash chain the voucher opens, or zero when it seals.
     pub chain_root: B256,
     /// What one chunk adds over `amount`.
@@ -582,7 +585,6 @@ impl From<&WireVoucher> for ReceiptVoucher {
     fn from(v: &WireVoucher) -> Self {
         Self {
             amount: v.amount,
-            bytes_delivered: v.bytes_delivered,
             chain_root: B256::from(v.chain_root),
             chunk_price: v.chunk_price,
             signature: Bytes::copy_from_slice(&v.signature),
@@ -595,7 +597,6 @@ impl ReceiptVoucher {
         WireVoucher {
             signature: self.signature.to_vec(),
             amount: self.amount,
-            bytes_delivered: self.bytes_delivered,
             chain_root: self.chain_root.into(),
             chunk_price: self.chunk_price,
             // The stream share is an unsigned delivery hint, not part of the
@@ -604,20 +605,13 @@ impl ReceiptVoucher {
         }
     }
 
-    /// The claim this voucher proves with `index` chunks revealed past it:
-    /// `amount + index × chunk_price` over `bytes_delivered + index ×
-    /// CHUNK_BYTES`, the redemption formula. `None` past `u64`.
+    /// The amount this voucher proves with `index` chunks revealed past it:
+    /// `amount + index × chunk_price`, the redemption formula. `None` past
+    /// `u64`.
     #[must_use]
-    pub fn claim(&self, index: u8) -> Option<ReceiptAmount> {
-        let steps = u64::from(index);
-        Some(ReceiptAmount {
-            amount: self
-                .amount
-                .checked_add(steps.checked_mul(self.chunk_price)?)?,
-            bytes: self
-                .bytes_delivered
-                .checked_add(steps.checked_mul(CHUNK_BYTES)?)?,
-        })
+    pub fn claim(&self, index: u8) -> Option<u64> {
+        self.amount
+            .checked_add(u64::from(index).checked_mul(self.chunk_price)?)
     }
 }
 
@@ -727,14 +721,14 @@ pub enum ReceiptFault {
         /// The node.
         provider: Address,
     },
-    /// The stated claim is not what the voucher and reveal prove.
+    /// The stated claim's amount is not what the voucher and reveal prove.
     Claim {
         /// The node.
         provider: Address,
-        /// The claim the receipt states.
-        stated: ReceiptAmount,
-        /// The claim the voucher and reveal prove, or `None` past `u64`.
-        proved: Option<ReceiptAmount>,
+        /// The amount the receipt states.
+        stated: u64,
+        /// The amount the voucher and reveal prove, or `None` past `u64`.
+        proved: Option<u64>,
     },
     /// The claim sits below the prior watermark it is said to extend, on
     /// either axis.
@@ -793,9 +787,8 @@ impl std::fmt::Display for ReceiptFault {
             } => match proved {
                 Some(proved) => write!(
                     f,
-                    "node {provider}: claim {} µUSDC / {} B differs from the {} µUSDC / {} B the \
-                     voucher proves",
-                    stated.amount, stated.bytes, proved.amount, proved.bytes
+                    "node {provider}: claim {stated} µUSDC differs from the {proved} µUSDC the \
+                     voucher proves"
                 ),
                 None => write!(
                     f,
@@ -875,12 +868,12 @@ impl PullReceipt {
     /// response covers has the size the response signed, that a complete
     /// receipt lists no unlanded hash, every voucher (signed by the lane's
     /// signer), every reveal (hashes forward to its voucher's root), and that
-    /// each stated claim is the one its voucher and reveal give and does not
-    /// sit below the prior. The namespace, the window, the prior itself and
+    /// each stated claim's amount is the one its voucher and reveal give and the
+    /// claim does not sit below the prior. The namespace, the window, the prior itself and
     /// the size of an entry no response covers are client-stated and are not
     /// checked; nor is a settlement, which `decdn receipt settle` reads from
-    /// the chain. The paid bytes are client-stated too: the claim has to match
-    /// the voucher's byte count, which no signature covers.
+    /// the chain. The paid bytes are client-stated too: no voucher carries
+    /// them.
     #[must_use]
     pub fn verify(&self) -> Vec<ReceiptFault> {
         let stream_dom =
@@ -982,10 +975,10 @@ fn verify_payment(lane: &ReceiptLane, voucher_dom: &Eip712Domain) -> Vec<Receipt
         }
     };
     let proved = v.claim(index);
-    if proved != Some(proof.claim) {
+    if proved != Some(proof.claim.amount) {
         faults.push(ReceiptFault::Claim {
             provider,
-            stated: proof.claim,
+            stated: proof.claim.amount,
             proved,
         });
     }
