@@ -3,19 +3,16 @@
 //!
 //! The protocol crate ([`decdn_protocol::Voucher`]) is crypto-free: a wire
 //! voucher carries `{signature, amount, bytes_delivered, chain_root,
-//! chunk_price}`, with `amount` and
-//! `bytes_delivered` as `u64` cumulative totals matching the contract's
-//! on-chain `uint64` storage. Validating it against a lane requires the full
-//! EIP-712 typed data `{pool_id, signer, provider, amount, bytes_delivered,
-//! chain_root, chunk_price}`
-//! — and `pool_id`, `signer`, and `provider` are **not** on the wire (ADR 005
-//! § Client identity binding). They come from stream context: `pool_id` from the
-//! signed `StreamRequest`, `signer` the capability key, and `provider` this
-//! node. [`wire_voucher_to_signed`] reconstructs the [`SignedVoucher`] from a
-//! wire voucher plus that context, widening `u64 → U256` (infallible);
-//! [`signed_to_wire_voucher`] is the requester-side inverse, narrowing
-//! `U256 → u64` (fallible — a value above the on-chain `uint64` cap is
-//! refused, never truncated).
+//! chunk_price}`, with `amount` and `bytes_delivered` as `u64` cumulative
+//! totals. The signature covers `amount`, `chain_root` and `chunk_price`, and
+//! the lane's `pool_id` and `provider`, which are **not** on the wire (ADR 005
+//! § Client identity binding), nor is the lane's `signer`. They come from
+//! stream context: `pool_id` from the signed `StreamRequest`, `signer` the
+//! capability key, and `provider` this node. [`wire_voucher_to_signed`]
+//! reconstructs the [`SignedVoucher`] from a wire voucher plus that context,
+//! widening `u64 → U256` (infallible); [`signed_to_wire_voucher`] is the
+//! requester-side inverse, narrowing `U256 → u64` (fallible — a value above the
+//! wire width is refused, never truncated).
 //!
 //! [`voucher_reject_reason`] maps an off-chain [`PoolError`] to the wire
 //! [`VoucherRejectReason`] a node returns mid-stream. It is exhaustive with no
@@ -75,9 +72,7 @@ pub fn wire_voucher_to_signed(
 /// # Errors
 ///
 /// Returns [`WireVoucherError::ValueExceedsWireWidth`] if `amount`,
-/// `bytes_delivered` or `chunk_price` exceeds `u64::MAX` — the on-chain pool
-/// caps all three at `uint64` (`chunk_price` rides inside the packed
-/// `chainMeter` word), so such a voucher is unredeemable; it is refused rather
+/// `bytes_delivered` or `chunk_price` exceeds `u64::MAX`; it is refused rather
 /// than truncated.
 pub fn signed_to_wire_voucher(signed: &SignedVoucher) -> Result<WireVoucher, WireVoucherError> {
     let amount = u64::try_from(signed.voucher.amount)
@@ -129,9 +124,8 @@ pub enum WireVoucherError {
     /// `wire.signature` is not a well-formed 65-byte secp256k1 signature.
     #[error("wire voucher signature is malformed or wrong length")]
     BadSignature,
-    /// A cumulative amount or byte count exceeds the `u64` wire width. The
-    /// on-chain pool caps both at `uint64`, so such a voucher is unredeemable;
-    /// it is refused rather than truncated.
+    /// A cumulative amount or byte count exceeds the `u64` wire width. It is
+    /// refused rather than truncated.
     #[error("voucher amount or bytes_delivered exceeds the u64 wire width")]
     ValueExceedsWireWidth,
 }

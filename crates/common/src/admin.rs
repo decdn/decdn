@@ -587,10 +587,6 @@ pub struct EarningsPeriod {
     /// share: each settlement's net scaled by `10000 / operatorBps`, rounded
     /// up. `gross − net` is the protocol share the pool holds until a sweep.
     pub gross_micro_usdc: u64,
-    /// Bytes the settlements paid for: the sum of the `bytesPaid` of the
-    /// operator's `PoolRedeemed` lanes. Bytes served but not yet redeemed are
-    /// not in this figure.
-    pub bytes_settled: u64,
     /// How many `redeemMany` transactions landed in the period.
     pub settlements: u64,
 }

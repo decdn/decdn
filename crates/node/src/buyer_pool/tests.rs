@@ -1251,7 +1251,7 @@ async fn a_replacement_open_runs_past_the_closed_pool_it_replaces() {
 ///
 /// `PoolLedger` signs `prior + accrued`, so resuming from zero would put
 /// every cumulative at or below the contract's watermark, where
-/// `_applyVoucher` pays nothing — the node would stream real bytes and buy
+/// `redeemMany` pays nothing — the node would stream real bytes and buy
 /// none of them (#2072).
 #[tokio::test]
 async fn a_lane_with_no_local_record_resumes_from_the_chain_watermark() {
@@ -1272,17 +1272,8 @@ async fn a_lane_with_no_local_record_resumes_from_the_chain_watermark() {
     );
     store.record(&adopted).unwrap();
 
-    // `getWatermark(...)` returns one `Lane`; the struct is a static tuple,
-    // so its `SolValue` encoding equals the single-struct return.
     let service = mocked_service(
-        vec![
-            PaymentPool::Lane {
-                amount: 191_205,
-                bytesDelivered: 4_096,
-            }
-            .abi_encode()
-            .into(),
-        ],
+        vec![191_205u64.abi_encode().into()],
         Arc::clone(&store),
         Arc::clone(&signer),
         owner,
@@ -1299,7 +1290,11 @@ async fn a_lane_with_no_local_record_resumes_from_the_chain_watermark() {
     };
     let progress = seeded.lane_progress(lane).expect("lane seeded");
     assert_eq!(progress.last_amount, U256::from(191_205u64));
-    assert_eq!(progress.last_bytes, U256::from(4_096u64));
+    assert_eq!(
+        progress.last_bytes,
+        U256::ZERO,
+        "the chain holds no byte count"
+    );
     // And it is durable, so the next pull does not re-read the chain.
     assert!(
         store
@@ -1318,7 +1313,7 @@ async fn a_lane_with_no_local_record_resumes_from_the_chain_watermark() {
 /// with the last of them.
 #[tokio::test]
 async fn concurrent_reseeds_of_one_lane_read_the_chain_once() {
-    concurrent_reseeds_read_the_chain_once(191_205, 4_096).await;
+    concurrent_reseeds_read_the_chain_once(191_205).await;
 }
 
 /// A zero watermark persists nothing, so the row cannot stop the next
@@ -1327,10 +1322,10 @@ async fn concurrent_reseeds_of_one_lane_read_the_chain_once() {
 /// and both resume the lane from zero.
 #[tokio::test]
 async fn concurrent_reseeds_of_a_zero_watermark_read_the_chain_once() {
-    concurrent_reseeds_read_the_chain_once(0, 0).await;
+    concurrent_reseeds_read_the_chain_once(0).await;
 }
 
-async fn concurrent_reseeds_read_the_chain_once(amount: u64, bytes: u64) {
+async fn concurrent_reseeds_read_the_chain_once(amount: u64) {
     use alloy::sol_types::SolValue;
 
     let owner = Address::repeat_byte(1);
@@ -1348,14 +1343,7 @@ async fn concurrent_reseeds_read_the_chain_once(amount: u64, bytes: u64) {
     );
     store.record(&adopted).unwrap();
     let service = mocked_service(
-        vec![
-            PaymentPool::Lane {
-                amount,
-                bytesDelivered: bytes,
-            }
-            .abi_encode()
-            .into(),
-        ],
+        vec![amount.abi_encode().into()],
         Arc::clone(&store),
         Arc::clone(&signer),
         owner,
@@ -1380,7 +1368,7 @@ async fn concurrent_reseeds_read_the_chain_once(amount: u64, bytes: u64) {
     );
     for seeded in [first, second] {
         let seeded = seeded.expect("both seeds succeed on one chain read");
-        if amount == 0 && bytes == 0 {
+        if amount == 0 {
             assert_eq!(
                 seeded.lane_progress(lane),
                 None,
@@ -1389,7 +1377,7 @@ async fn concurrent_reseeds_read_the_chain_once(amount: u64, bytes: u64) {
         } else {
             let progress = seeded.lane_progress(lane).expect("lane seeded");
             assert_eq!(progress.last_amount, U256::from(amount));
-            assert_eq!(progress.last_bytes, U256::from(bytes));
+            assert_eq!(progress.last_bytes, U256::ZERO);
         }
     }
     drop(turn);
@@ -1424,14 +1412,7 @@ async fn a_lane_seeded_on_an_adopted_row_counts_its_watermark_once() {
     );
     store.record(&adopted).unwrap();
     let service = mocked_service(
-        vec![
-            PaymentPool::Lane {
-                amount: 1_000_000,
-                bytesDelivered: 4_096,
-            }
-            .abi_encode()
-            .into(),
-        ],
+        vec![1_000_000u64.abi_encode().into()],
         Arc::clone(&store),
         Arc::clone(&signer),
         owner,
@@ -1472,14 +1453,7 @@ async fn a_lane_with_local_progress_is_not_re_read_from_the_chain() {
     let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
     store.record(&state).unwrap();
     let service = mocked_service(
-        vec![
-            PaymentPool::Lane {
-                amount: 999_999,
-                bytesDelivered: 999_999,
-            }
-            .abi_encode()
-            .into(),
-        ],
+        vec![999_999u64.abi_encode().into()],
         Arc::clone(&store),
         Arc::clone(&signer),
         owner,
@@ -1513,14 +1487,7 @@ async fn a_never_paid_lane_is_left_at_zero() {
     let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
     store.record(&state).unwrap();
     let service = mocked_service(
-        vec![
-            PaymentPool::Lane {
-                amount: 0,
-                bytesDelivered: 0,
-            }
-            .abi_encode()
-            .into(),
-        ],
+        vec![0u64.abi_encode().into()],
         Arc::clone(&store),
         Arc::clone(&signer),
         owner,
@@ -1667,10 +1634,7 @@ async fn seed_against(
     let inner = MemoryBuyerPoolStore::new();
     inner.record(&state).unwrap();
     let store: Arc<dyn BuyerPoolStore> = Arc::new(WriteOnlyFault(inner, answer));
-    let watermark = PaymentPool::Lane {
-        amount: 191_205,
-        bytesDelivered: 4_096,
-    };
+    let watermark = 191_205u64;
     let service = mocked_service(vec![watermark.abi_encode().into()], store, signer(), owner);
     let result = service
         .reseed_lane_from_chain(state, Address::repeat_byte(3))

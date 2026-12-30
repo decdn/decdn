@@ -55,7 +55,7 @@
 use std::str::FromStr;
 use std::time::Duration;
 
-use alloy::primitives::{Address, B256, U256};
+use alloy::primitives::{Address, B256, Signature, U256};
 use alloy::providers::Provider;
 use alloy::rpc::types::eth::Filter;
 use alloy::sol_types::SolEvent;
@@ -71,7 +71,8 @@ use decdn_e2e::poll;
 use decdn_incentive::buyer_pool::BuyerPoolStore;
 use decdn_incentive::buyer_pool_redb::RedbBuyerPoolStore;
 use decdn_incentive::eth_identity;
-use decdn_incentive::{CapabilityGrant, Deployment, voucher_domain};
+use decdn_incentive::payment_pool::{pack_terms, unpack_settled_lane};
+use decdn_incentive::{CapabilityGrant, Deployment, Voucher, voucher_domain};
 
 const MIB: usize = 1024 * 1024;
 /// Owner pool deposit: 10 USDC (ADR 003 recommended minimum).
@@ -316,10 +317,8 @@ async fn run() -> anyhow::Result<()> {
     )
     .await?;
     anyhow::ensure!(
-        lane.amount > 0 && lane.bytesDelivered > 0,
-        "the delegate's lane must have advanced (amount={}, bytesDelivered={})",
-        lane.amount,
-        lane.bytesDelivered
+        lane > 0,
+        "the delegate's lane must have advanced (paid={lane})"
     );
 
     // The delegate recorded the lane in its own store, so a later fetch resumes
@@ -347,12 +346,8 @@ async fn run() -> anyhow::Result<()> {
         "the delegate lane names provider {provider}, expected the operator {operator}"
     );
     anyhow::ensure!(
-        progress.last_amount >= U256::from(lane.amount)
-            && progress.last_bytes >= U256::from(lane.bytesDelivered),
-        "the delegate recorded {progress:?}, below the redeemed lane (amount={}, \
-         bytesDelivered={})",
-        lane.amount,
-        lane.bytesDelivered
+        progress.last_amount >= U256::from(lane) && !progress.last_bytes.is_zero(),
+        "the delegate recorded {progress:?}, below the redeemed lane (paid={lane})"
     );
 
     // A `PoolRedeemed` event names the DELEGATE as the signer (not the owner).
@@ -375,7 +370,9 @@ async fn run() -> anyhow::Result<()> {
                 PaymentPool::PoolRedeemed::decode_log_data(&log.inner.data).is_ok_and(|e| {
                     e.poolId == pool_id
                         && e.provider == operator
-                        && e.lanes.iter().any(|lane| lane.signer == delegate_addr)
+                        && e.lanes
+                            .iter()
+                            .any(|&lane| unpack_settled_lane(lane).0 == delegate_addr)
                 })
             })
             .then_some(()))
@@ -402,10 +399,8 @@ async fn run() -> anyhow::Result<()> {
         e2e_assert::read_watermark(chain.admin(), payment_pool, pool_id, owner_addr, operator)
             .await?;
     anyhow::ensure!(
-        owner_lane.amount == 0 && owner_lane.bytesDelivered == 0,
-        "the owner must hold no voucher lane on its own pool (amount={}, bytesDelivered={})",
-        owner_lane.amount,
-        owner_lane.bytesDelivered
+        owner_lane == 0,
+        "the owner must hold no voucher lane on its own pool (paid={owner_lane})"
     );
 
     // The delegate could not (and did not) top up: the deposit is exactly what the
@@ -869,24 +864,44 @@ async fn run_raise(narrow: NarrowCapability) -> anyhow::Result<()> {
         .context("the node's redemptions must spend capability A's cap on-chain")?;
     } else {
         // Register the delegate with capability A. `redeemMany` is permissionless and
-        // a batch with a capability and no vouchers only registers, so the admin key
-        // stands in for the owner landing the narrow capability ahead of the node.
+        // a zero voucher pays nothing while its capability still registers, so the
+        // admin key stands in for another payee landing the narrow capability ahead
+        // of the node.
+        let delegate = eth_identity::load_signer(&delegate_keystore, KEYSTORE_PASSWORD)
+            .context("load the delegate signer")?;
+        let zero = Voucher {
+            pool_id,
+            signer: delegate_addr,
+            provider: chain.admin_addr(),
+            amount: U256::ZERO,
+            bytes_delivered: U256::ZERO,
+            chain_root: B256::ZERO,
+            chunk_price: U256::ZERO,
+        }
+        .sign(&delegate, &voucher_domain(chain.chain_id(), payment_pool))
+        .context("sign the zero voucher")?;
+        let compact = |signature: &Signature| {
+            let pair = signature.as_erc2098();
+            let (r, vs) = pair.split_at(32);
+            (B256::from_slice(r), B256::from_slice(vs))
+        };
+        let (cap_r, cap_vs) = compact(&grant_a.owner_signature);
+        let (r, vs) = compact(&zero.signature);
         let pool_contract = PaymentPool::new(payment_pool, chain.admin());
         let receipt = pool_contract
             .redeemMany(vec![PaymentPool::PoolBatch {
                 poolId: pool_id,
-                capabilities: vec![{
-                    let compact = grant_a.owner_signature.as_erc2098();
-                    let (r, vs) = compact.split_at(32);
-                    PaymentPool::CapabilityReg {
-                        signer: delegate_addr,
-                        spendingCap: grant_a.spending_cap,
-                        expiry: grant_a.expiry,
-                        r: B256::from_slice(r),
-                        vs: B256::from_slice(vs),
-                    }
+                capabilities: vec![PaymentPool::CapabilityReg {
+                    terms: pack_terms(grant_a.spending_cap, grant_a.expiry),
+                    r: cap_r,
+                    vs: cap_vs,
                 }],
-                vouchers: vec![],
+                vouchers: vec![PaymentPool::LaneVoucher {
+                    claim: U256::ZERO,
+                    r,
+                    vs,
+                    preimage: B256::ZERO,
+                }],
             }])
             .send()
             .await
@@ -943,8 +958,8 @@ async fn run_raise(narrow: NarrowCapability) -> anyhow::Result<()> {
             operator,
         )
         .await?;
-        let tail = owed.saturating_sub(lane.amount);
-        Ok((lane.amount > registered.cap && tail < REDEEM_THRESHOLD_MICRO_USDC).then_some(()))
+        let tail = owed.saturating_sub(lane);
+        Ok((lane > registered.cap && tail < REDEEM_THRESHOLD_MICRO_USDC).then_some(()))
     })
     .await?;
     if settled.is_none() {
@@ -958,11 +973,10 @@ async fn run_raise(narrow: NarrowCapability) -> anyhow::Result<()> {
         )
         .await?;
         anyhow::bail!(
-            "the chain pays {} µUSDC on the delegate's lane but the node is owed {owed} µUSDC; \
+            "the chain pays {lane} µUSDC on the delegate's lane but the node is owed {owed} µUSDC; \
              every payment the node accepted must redeem on-chain, but for a tail below the \
              {REDEEM_THRESHOLD_MICRO_USDC} µUSDC redeem threshold, and past capability A's cap \
              of {} µUSDC",
-            lane.amount,
             registered.cap
         );
     }

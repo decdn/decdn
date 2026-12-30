@@ -364,7 +364,7 @@ impl Funder for NoFunding {
 }
 
 /// The lane's cumulative `(bytes, amount)` already paid: the store's record, or
-/// the chain's watermark for a lane the store has never seen.
+/// the chain's paid amount, over zero bytes, for a lane the store has never seen.
 ///
 /// Never resume a lane below the chain watermark. A voucher at or below it
 /// redeems nothing, so the provider streams bytes it can never cash.
@@ -376,15 +376,12 @@ async fn prior_payment<P: Provider + Clone>(
     if let Some(progress) = pool.lane_progress(lane) {
         return Ok((progress.last_bytes, progress.last_amount));
     }
-    let onchain = contract
+    let paid = contract
         .getWatermark(lane.pool_id, lane.signer, lane.provider)
         .call()
         .await
         .context("read the lane's on-chain watermark")?;
-    Ok((
-        U256::from(onchain.bytesDelivered),
-        U256::from(onchain.amount),
-    ))
+    Ok((U256::ZERO, U256::from(paid)))
 }
 
 /// The node's iroh address, with its registry-published direct addresses as

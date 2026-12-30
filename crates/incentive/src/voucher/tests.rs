@@ -154,20 +154,18 @@ fn tampered_amount_rejected() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The signature names the signer and covers no byte count, so neither field
+/// changes the digest.
 #[test]
-fn tampered_signer_rejected() -> anyhow::Result<()> {
-    let signer = PrivateKeySigner::random();
+fn signer_and_bytes_delivered_are_not_signed() {
     let domain = sample_domain();
-    let mut signed = sample_voucher().sign(&signer, &domain)?;
-
-    signed.voucher.signer = address!("000000000000000000000000000000000000dead");
-
-    let err = err_of(signed.verify_signer(signer.address(), &domain))?;
-    anyhow::ensure!(
-        matches!(err, VoucherError::WrongSigner { .. }),
-        "expected WrongSigner, got: {err:?}"
-    );
-    Ok(())
+    let voucher = sample_voucher();
+    let other = Voucher {
+        signer: address!("000000000000000000000000000000000000dead"),
+        bytes_delivered: U256::ZERO,
+        ..voucher.clone()
+    };
+    assert_eq!(voucher.signing_hash(&domain), other.signing_hash(&domain));
 }
 
 #[test]
@@ -177,22 +175,6 @@ fn tampered_provider_rejected() -> anyhow::Result<()> {
     let mut signed = sample_voucher().sign(&signer, &domain)?;
 
     signed.voucher.provider = address!("000000000000000000000000000000000000beef");
-
-    let err = err_of(signed.verify_signer(signer.address(), &domain))?;
-    anyhow::ensure!(
-        matches!(err, VoucherError::WrongSigner { .. }),
-        "expected WrongSigner, got: {err:?}"
-    );
-    Ok(())
-}
-
-#[test]
-fn tampered_bytes_delivered_rejected() -> anyhow::Result<()> {
-    let signer = PrivateKeySigner::random();
-    let domain = sample_domain();
-    let mut signed = sample_voucher().sign(&signer, &domain)?;
-
-    signed.voucher.bytes_delivered += U256::from(1u64);
 
     let err = err_of(signed.verify_signer(signer.address(), &domain))?;
     anyhow::ensure!(
@@ -228,7 +210,7 @@ fn voucher_type_hash_matches_adr_003() -> anyhow::Result<()> {
     // Canonical EIP-712 type-string per ADR 003 §EIP-712 Voucher
     // Signature. Single space between Solidity type and field name; no
     // other whitespace; fields in declaration order.
-    let canonical: &[u8] = b"Voucher(bytes32 poolId,address signer,address provider,uint256 amount,uint256 bytesDelivered,bytes32 chainRoot,uint256 chunkPrice)";
+    let canonical: &[u8] = b"Voucher(bytes32 poolId,address provider,uint256 amount,bytes32 chainRoot,uint256 chunkPrice)";
     let expected = keccak256(canonical);
     let actual = VoucherSol::eip712_type_hash(&sample_voucher().to_sol());
     anyhow::ensure!(
@@ -267,7 +249,7 @@ fn fixed_vector_recovers_expected_signer() -> anyhow::Result<()> {
 
     assert_eq!(
         voucher.signing_hash(&domain),
-        b256!("6938812b524d31ba801b47009f0fc86dd1dd805b3f96a945825afce593b6198c")
+        b256!("5f5ea4bfabecb3ee729e7e92ffc3fdb72c599e3f27b1254bad19d5c19d17c72f")
     );
     let signed = voucher.sign(&signer, &domain)?;
     let recovered = signed.recover_signer(&domain)?;

@@ -310,7 +310,6 @@ export interface EarningsPeriod {
   from_unix: number;
   net_micro_usdc: number;
   gross_micro_usdc: number;
-  bytes_settled: number;
   settlements: number;
 }
 

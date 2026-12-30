@@ -1,10 +1,11 @@
 //! EIP-712 payment vouchers for the `PaymentPool` contract.
 //!
 //! Vouchers are off-chain signed messages a client (payer) issues to a node
-//! (provider) as content is delivered. Each voucher carries a cumulative
-//! `amount` of `USDC` base units (`µUSDC`) and a cumulative `bytes_delivered`
-//! count, scoped to a `(pool_id, signer, provider)` lane. The delivering node
-//! holds the latest voucher and redeems it on-chain against the pool.
+//! (provider) as content is delivered. Each voucher signs a cumulative
+//! `amount` of `USDC` base units (`µUSDC`) and travels with an unsigned
+//! cumulative `bytes_delivered` count, scoped to a `(pool_id, signer,
+//! provider)` lane. The delivering node holds the latest voucher and redeems it
+//! on-chain against the pool.
 //!
 //! The signed payload follows ADR 003 §EIP-712 Voucher Signature exactly so
 //! that an off-chain Rust signature byte-matches what the on-chain
@@ -24,10 +25,13 @@
 //! # Voucher type
 //!
 //! ```text
-//! Voucher(bytes32 poolId,address signer,address provider,
-//!         uint256 amount,uint256 bytesDelivered,
+//! Voucher(bytes32 poolId,address provider,uint256 amount,
 //!         bytes32 chainRoot,uint256 chunkPrice)
 //! ```
+//!
+//! The type names no signer: the signature recovers it. It signs no byte
+//! count: only the money settles on-chain, and the node checks the count
+//! against its own price before it accepts the voucher.
 //!
 //! There is no nonce: `amount` is the sole monotone ordering and replay key —
 //! a voucher whose `amount` is no greater than the highest already accepted is
@@ -69,10 +73,8 @@ mod sol_types {
         #[allow(non_snake_case, missing_debug_implementations)]
         struct Voucher {
             bytes32 poolId;
-            address signer;
             address provider;
             uint256 amount;
-            uint256 bytesDelivered;
             bytes32 chainRoot;
             uint256 chunkPrice;
         }
@@ -103,7 +105,8 @@ pub struct Voucher {
     /// The pool this voucher draws from — the on-chain `PaymentPool` deposit id.
     pub pool_id: B256,
     /// The address whose EIP-712 signature authorizes this voucher (the
-    /// capability signer the pool owner delegated spend to).
+    /// capability signer the pool owner delegated spend to). Not a signed field:
+    /// the signature recovers it.
     pub signer: Address,
     /// The provider node this voucher pays — a capability voucher is scoped to
     /// one provider and is invalid if redeemed against another.
@@ -111,7 +114,9 @@ pub struct Voucher {
     /// Cumulative payment in token base units (`µUSDC` for `USDC`). The
     /// settlement anchor a hash chain extends.
     pub amount: U256,
-    /// Cumulative bytes delivered against this lane.
+    /// Cumulative bytes delivered against this lane, as the payer counts them.
+    /// Not a signed field: the node prices the voucher by it, and no contract
+    /// reads it.
     pub bytes_delivered: U256,
     /// Head of the hash chain this voucher opens —
     /// [`crate::chain::root_from_seed`] of the payer's per-lane seed. Zero
@@ -128,10 +133,8 @@ impl Voucher {
     const fn to_sol(&self) -> VoucherSol {
         VoucherSol {
             poolId: self.pool_id,
-            signer: self.signer,
             provider: self.provider,
             amount: self.amount,
-            bytesDelivered: self.bytes_delivered,
             chainRoot: self.chain_root,
             chunkPrice: self.chunk_price,
         }
@@ -245,14 +248,12 @@ mod tests;
 
 /// Property-based tests for the EIP-712 voucher core (#740). The example-based
 /// `tests` module above pins fixed vectors and single-field tamper cases with
-/// small values; these sweep the full `U256` keyspace for `amount` /
-/// `bytes_delivered` with the dangerous boundaries (`0`, `u64::MAX`,
-/// `U256::MAX`) heavily over-sampled (see [`any_u256`]), to catch any silent
-/// truncation or accept-invalid path before mainnet. We trust `alloy` for the
-/// EIP-712
-/// primitive and assert the invariants the protocol depends on: sign→recover is
-/// total over that range, the digest is deterministic and covers every field,
-/// and the domain is binding.
+/// small values; these sweep the full `U256` keyspace for `amount` with the
+/// dangerous boundaries (`0`, `u64::MAX`, `U256::MAX`) heavily over-sampled (see
+/// [`any_u256`]), to catch any silent truncation or accept-invalid path before
+/// mainnet. We trust `alloy` for the EIP-712 primitive and assert the invariants
+/// the protocol depends on: sign→recover is total over that range, the digest is
+/// deterministic and covers every signed field, and the domain is binding.
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,

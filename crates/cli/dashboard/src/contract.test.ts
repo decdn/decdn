@@ -357,7 +357,6 @@ const PERIOD: Keys<EarningsPeriod> = {
   from_unix: true,
   net_micro_usdc: true,
   gross_micro_usdc: true,
-  bytes_settled: true,
   settlements: true,
 };
 const LAST_SETTLEMENT: Keys<LastSettlement> = {

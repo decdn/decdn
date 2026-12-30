@@ -120,7 +120,7 @@ const TOPUP_NONCE_LOST_BACKOFF: Duration = Duration::from_millis(250);
 /// A lane's seed queue: the lock the streams seeding one lane take in turn, and
 /// the watermark read the first of them made, for the lane it read. The rest
 /// reuse that read, so the chain is asked once per queue.
-type SeedSlot = Arc<tokio::sync::Mutex<Option<(LaneKey, PaymentPool::Lane)>>>;
+type SeedSlot = Arc<tokio::sync::Mutex<Option<(LaneKey, u64)>>>;
 
 /// One stream's hold on a lane's [`SeedSlot`]. Dropping it removes the slot
 /// from the map when no other stream holds the slot, so a lane that has
@@ -1650,7 +1650,7 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
     /// `prior + accrued`. A lane the node has paid on before therefore has to
     /// resume from what that lane was already paid, and the buyer store is the
     /// only thing that remembers it. Resuming a known lane from zero signs
-    /// cumulatives at or below the contract's watermark, which `_applyVoucher`
+    /// cumulatives at or below the contract's watermark, which `redeemMany`
     /// treats as transient-empty and pays nothing for — the node would stream
     /// real bytes and buy none of them.
     ///
@@ -1665,12 +1665,13 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
     /// ([`Self::seed_slots`]). They share one watermark read, a zero read
     /// included, so a burst of first pulls costs one `getWatermark`.
     ///
-    /// The chain's watermark counts *redeemed* vouchers only. A provider still
-    /// holding an unredeemed voucher is ahead of it by at most its own
+    /// The chain's watermark counts *redeemed* vouchers only, and holds no byte
+    /// count, so the lane seeds at zero bytes. A provider that holds a voucher
+    /// is ahead of the seed on bytes, and on amount by at most its own
     /// redemption threshold. Its rejections of this node's vouchers below that
     /// anchor carry the anchor, and so does the `BytesRegression` it returns
-    /// when the ledger, priced from the lower seed, passes the anchor on amount
-    /// while it still trails on bytes. The pull moves the lane's ledger to that
+    /// when the ledger reaches the anchor on amount while it still trails on
+    /// bytes. The pull moves the lane's ledger to that
     /// anchor and resumes (ADR 005, `BytesRegression`). The anchor is a voucher
     /// this node signed, so the move never pays more than the node signed for.
     ///
@@ -1719,17 +1720,17 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
         }
         // A zero read persists nothing, so the row cannot tell the next stream
         // in the queue that the chain was already asked; the slot does.
-        let onchain = if let Some((_, onchain)) = shared_read
+        let paid = if let Some((_, paid)) = shared_read
             .as_ref()
             .filter(|(read_for, _)| *read_for == lane)
         {
-            onchain.clone()
+            *paid
         } else {
-            let onchain = self.read_watermark(lane).await?;
-            *shared_read = Some((lane, onchain.clone()));
-            onchain
+            let paid = self.read_watermark(lane).await?;
+            *shared_read = Some((lane, paid));
+            paid
         };
-        if onchain.amount == 0 && onchain.bytesDelivered == 0 {
+        if paid == 0 {
             // The chain has never paid this lane, so zero is the right resume
             // point. A provider holding vouchers below its own redemption
             // threshold also reads zero here; its rejections carry its anchor,
@@ -1740,8 +1741,8 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
             );
             return Ok(state);
         }
-        self.persist_lane_seed(lane, &onchain)?;
-        Ok(self.pin_seeded_state(state, lane, &onchain))
+        self.persist_lane_seed(lane, paid)?;
+        Ok(self.pin_seeded_state(state, lane, paid))
     }
 
     /// This stream's place in `lane`'s seed queue: the lane's [`SeedSlot`],
@@ -1763,12 +1764,12 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
     /// # Errors
     ///
     /// The read failed or timed out; see [`Self::unread_watermark`].
-    async fn read_watermark(&self, lane: LaneKey) -> Result<PaymentPool::Lane> {
+    async fn read_watermark(&self, lane: LaneKey) -> Result<u64> {
         let call = self
             .contract
             .getWatermark(lane.pool_id, lane.signer, lane.provider);
         match tokio::time::timeout(WATERMARK_READ_TIMEOUT, call.call()).await {
-            Ok(Ok(onchain)) => Ok(onchain),
+            Ok(Ok(paid)) => Ok(paid),
             Ok(Err(err)) => {
                 let shown = sanitize_error_sources(&err);
                 Err(self.unread_watermark(lane, &shown, anyhow::Error::new(err)))
@@ -1831,12 +1832,7 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
     /// pinning zero priors against a committed watermark would sign cumulatives
     /// the contract pays nothing for — and then persist that regression on the
     /// way out, where it reads as ordinary shared-ledger race noise.
-    fn pin_seeded_state(
-        &self,
-        state: BuyerPoolState,
-        lane: LaneKey,
-        onchain: &PaymentPool::Lane,
-    ) -> BuyerPoolState {
+    fn pin_seeded_state(&self, state: BuyerPoolState, lane: LaneKey, paid: u64) -> BuyerPoolState {
         match self.store.get_by_owner(self.deployment, self.owner) {
             Ok(Some(seeded)) => seeded,
             Ok(None) => {
@@ -1845,7 +1841,7 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
                     "the buyer pool row vanished between persisting a lane seed and \
                      re-reading it; pinning the seed from memory"
                 );
-                Self::apply_seed_in_memory(state, lane, onchain)
+                Self::apply_seed_in_memory(state, lane, paid)
             }
             Err(err) => {
                 warn!(
@@ -1854,7 +1850,7 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
                     "could not re-read the buyer pool after seeding a lane; pinning the \
                      seed from memory"
                 );
-                Self::apply_seed_in_memory(state, lane, onchain)
+                Self::apply_seed_in_memory(state, lane, paid)
             }
         }
     }
@@ -1863,16 +1859,8 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
     /// carries it even when the store cannot be re-read. Monotone via
     /// [`BuyerPoolState::seed_lane`]; a snapshot already ahead keeps its own
     /// watermark.
-    fn apply_seed_in_memory(
-        mut state: BuyerPoolState,
-        lane: LaneKey,
-        onchain: &PaymentPool::Lane,
-    ) -> BuyerPoolState {
-        if let Err(err) = state.seed_lane(
-            lane,
-            U256::from(onchain.bytesDelivered),
-            U256::from(onchain.amount),
-        ) {
+    fn apply_seed_in_memory(mut state: BuyerPoolState, lane: LaneKey, paid: u64) -> BuyerPoolState {
+        if let Err(err) = state.seed_lane(lane, U256::ZERO, U256::from(paid)) {
             debug!(error = %err, "in-memory lane seed did not advance the snapshot");
         }
         state
@@ -1896,21 +1884,20 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
     // One flat arm per store outcome, each with its own log line; splitting the
     // match would scatter one decision.
     #[allow(clippy::cognitive_complexity)]
-    fn persist_lane_seed(&self, lane: LaneKey, onchain: &PaymentPool::Lane) -> Result<()> {
+    fn persist_lane_seed(&self, lane: LaneKey, paid: u64) -> Result<()> {
         match self.store.seed_progress(
             self.deployment,
             self.owner,
             lane.pool_id,
             lane,
-            U256::from(onchain.bytesDelivered),
-            U256::from(onchain.amount),
+            U256::ZERO,
+            U256::from(paid),
         ) {
             Ok(AdvanceOutcome::Advanced) => {
                 info!(
                     pool_id = %lane.pool_id,
                     provider_addr = %lane.provider,
-                    amount = onchain.amount,
-                    bytes = onchain.bytesDelivered,
+                    amount = paid,
                     "seeded a lane from its on-chain watermark; this node had no local record \
                      of having paid on it"
                 );

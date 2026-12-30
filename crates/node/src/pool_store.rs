@@ -8,9 +8,9 @@
 //!   redeemer's registration payload lands in the same durable write as the
 //!   frontier it backs.
 //! - `settle.redb` — the settlement
-//!   ledger (`settlement_ledger_v2`): one row per landed `redeemMany`, read by
+//!   ledger (`settlement_ledger_v3`): one row per landed `redeemMany`, read by
 //!   `admin_v1_earnings`, with the time the ledger started recording
-//!   (`settlement_ledger_start_v1`), and the `redeemMany` hashes sent and not
+//!   (`settlement_ledger_start_v2`), and the `redeemMany` hashes sent and not
 //!   yet decoded (`sent_redeem_v1`).
 //! - `buyer.redb` — the buyer pool state and its owner index.
 //!
@@ -171,7 +171,7 @@ const LANE_TABLE: TableDefinition<'_, &[u8; LANE_KEY_LEN], &[u8]> =
 /// is chain order within each deployment. Value: postcard-encoded
 /// [`StoredSettlement`].
 const SETTLEMENT_LEDGER_TABLE: TableDefinition<'_, &[u8; SETTLEMENT_KEY_LEN], &[u8]> =
-    TableDefinition::new("settlement_ledger_v2");
+    TableDefinition::new("settlement_ledger_v3");
 
 /// redb table holding the time [`SETTLEMENT_LEDGER_TABLE`] started recording:
 /// the open of `settle.redb` that found no stamp (see
@@ -182,7 +182,7 @@ const SETTLEMENT_LEDGER_TABLE: TableDefinition<'_, &[u8; SETTLEMENT_KEY_LEN], &[
 ///
 /// One row, key [`SETTLEMENT_LEDGER_START_KEY`], value Unix seconds.
 const SETTLEMENT_LEDGER_START_TABLE: TableDefinition<'_, &str, u64> =
-    TableDefinition::new("settlement_ledger_start_v1");
+    TableDefinition::new("settlement_ledger_start_v2");
 
 /// The one key of [`SETTLEMENT_LEDGER_START_TABLE`].
 const SETTLEMENT_LEDGER_START_KEY: &str = "started_at";
@@ -241,7 +241,6 @@ struct StoredSettlement {
     landed_at_unix: u64,
     gross_micro_usdc: u64,
     net_micro_usdc: u64,
-    bytes_delivered: u64,
     operator: [u8; 20],
 }
 
@@ -253,7 +252,6 @@ impl StoredSettlement {
             landed_at_unix: row.landed_at_unix,
             gross_micro_usdc: row.gross_micro_usdc,
             net_micro_usdc: row.net_micro_usdc,
-            bytes_delivered: row.bytes_delivered,
             operator: row.operator.into(),
         }
     }
@@ -278,7 +276,6 @@ impl StoredSettlement {
             landed_at_unix: self.landed_at_unix,
             gross_micro_usdc: self.gross_micro_usdc,
             net_micro_usdc: self.net_micro_usdc,
-            bytes_delivered: self.bytes_delivered,
             operator: Address::from(self.operator),
         })
     }

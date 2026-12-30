@@ -19,9 +19,10 @@
 //!     The outcome (the size proof or the refusal class) is unsigned.
 //!   - `Voucher.signature` — an EIP-712 secp256k1 voucher signature; the wire
 //!     carries `{signature, amount, bytes_delivered, chain_root, chunk_price}`
-//!     and the receiver reconstructs the full typed data `{poolId, signer,
-//!     provider, amount, bytesDelivered, chainRoot, chunkPrice}` from stream
-//!     context (ADR 005 § Client identity binding, `decdn_incentive::Voucher`).
+//!     and the receiver reconstructs the full typed data `{poolId, provider,
+//!     amount, chainRoot, chunkPrice}` from stream context (ADR 005 § Client
+//!     identity binding, `decdn_incentive::Voucher`). `bytes_delivered` is
+//!     unsigned.
 //!
 //! # Signed and unsigned fields (ADR 005 § Signed and unsigned fields)
 //!
@@ -341,9 +342,8 @@ impl ClientBinding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireCapability {
     /// Maximum cumulative amount the signer may spend against the pool under
-    /// this grant. A `u64`, matching the `PaymentPool.spendingCap` on-chain
-    /// storage/calldata width exactly — the node zero-extends it to a `uint256`
-    /// word when it reconstructs the EIP-712 capability digest (just as it does
+    /// this grant. The node zero-extends it to a `uint256` word when it
+    /// reconstructs the EIP-712 capability digest (just as it does
     /// [`Voucher::amount`]).
     pub spending_cap: u64,
     /// Unix-seconds expiry. After it, vouchers under this capability are no
@@ -1097,16 +1097,16 @@ pub(crate) const fn chunk_frame_postcard_len(payload_len: usize) -> usize {
 ///
 /// The wire carries `{signature, amount, bytes_delivered, chain_root,
 /// chunk_price}`; the receiver reconstructs the full EIP-712 typed data
-/// `{poolId, signer, provider, amount, bytesDelivered, chainRoot, chunkPrice}`
-/// from stream context (`poolId`/`signer`/`provider` fixed for the stream) plus
-/// the self-described fields. There is no nonce: `amount` is the sole ordering
-/// and replay key — a voucher whose `amount` is no greater than the highest
-/// accepted is stale. `bytes_delivered` is an additional signed, monotone
-/// cumulative that must not regress below the highest accepted; it is what the
-/// node verifies against (rather than reconstructing) so same-lane vouchers
-/// settle independent of arrival order. Both are `u64` cumulative totals
-/// matching the contract's on-chain `uint64` `Lane`/`LaneVoucher` storage; the
-/// node zero-extends them to `uint256` to reconstruct the EIP-712 signature.
+/// `{poolId, provider, amount, chainRoot, chunkPrice}` from stream context
+/// (`poolId`/`provider` fixed for the stream) plus the self-described fields,
+/// and requires the signature to recover to the stream's `signer`. There is no
+/// nonce: `amount` is the sole ordering and replay key — a voucher whose
+/// `amount` is no greater than the highest accepted is stale.
+/// `bytes_delivered` is an unsigned, monotone cumulative that must not regress
+/// below the highest accepted; it is what the node prices the voucher by
+/// (rather than reconstructing) so same-lane vouchers settle independent of
+/// arrival order. Both are `u64` cumulative totals; the node zero-extends
+/// `amount` to `uint256` to reconstruct the EIP-712 signature.
 ///
 /// `amount` is the **settlement anchor**, and `chain_root` heads the optional
 /// hash chain that advances it between signatures (ADR 003 §Hash-chain metering
@@ -1118,9 +1118,11 @@ pub struct Voucher {
     pub signature: Vec<u8>,
     /// Cumulative payment in token base units.
     pub amount: u64,
-    /// Cumulative bytes delivered. Signed by the client and transmitted so
-    /// the node verifies against exactly what was signed, independent of
-    /// same-lane stream ordering.
+    /// Cumulative bytes delivered, as the client counts them. Unsigned:
+    /// transmitted so the node prices the voucher independent of same-lane
+    /// stream ordering. A count above what the amount pays for is rejected
+    /// [`VoucherRejectReason::Underpaid`], and one below it overpays, so a
+    /// false value costs only the payer.
     pub bytes_delivered: u64,
     /// Head of the hash chain this voucher opens: `keccak^MAX_CHAIN_LENGTH` of
     /// the payer's per-lane seed. All-zero **seals** the voucher at exactly
@@ -1220,8 +1222,7 @@ impl ChunkPreimage {
 /// The node's true watermark for a pool capability, echoed back on a gated
 /// [`StreamError::VoucherRejected`] so a wallet-less client can self-heal
 /// (issue #1481). `amount`/`bytes_delivered` mirror the seller-side
-/// `PoolState::last_*` fields as `u64` cumulative totals, for the same reason
-/// as [`Voucher`] — matching the contract's on-chain `uint64` storage.
+/// `LaneState::last_*` fields as `u64` cumulative totals, as in [`Voucher`].
 /// `last_signature` is the node's stored last-accepted **client** signature
 /// (`r‖s‖v`, exactly [`VOUCHER_SIG_LEN`]) — not a node signature over this
 /// bundle — so the client can confirm which of its own vouchers the node
@@ -1231,6 +1232,8 @@ pub struct WatermarkBundle {
     /// Cumulative amount of the node's last-accepted voucher.
     pub amount: u64,
     /// Cumulative bytes delivered as of the node's last-accepted voucher.
+    /// `last_signature` does not cover it. A false value moves no money: the
+    /// client prices each voucher from the new bytes it receives.
     pub bytes_delivered: u64,
     /// Root the lane is currently metering against; all-zero when the lane
     /// holds no live chain.
@@ -1434,9 +1437,8 @@ pub enum VoucherRejectReason {
     /// A released [`ChunkPreimage`] does not hash to the stream's deepest
     /// verified preimage in `index − verified` steps (ADR 003 §Concurrent
     /// Streams, Rule 2). A payer bug — a wrong seed, a wrong chain, or a
-    /// mis-derived index. On-chain the same mismatch reverts `BadPreimage`,
-    /// which is caller error and not transient state, so this is terminal and
-    /// carries **no** watermark bundle: a preimage has no signature of its own,
+    /// mis-derived index. On-chain the same mismatch recovers an unregistered
+    /// key, so the claim never pays. This is terminal and carries **no** watermark bundle: a preimage has no signature of its own,
     /// and a payment watermark cannot repair a hash-chain mismatch.
     BadPreimage,
     /// A [`ChunkPreimage`] arrived with `index == 0`, which never travels the
@@ -1499,8 +1501,7 @@ pub enum VoucherRejectReason {
     /// `PoolError::UnderFold`.
     UnderFold,
     /// The lane's claimed bytes, the voucher's `bytes_delivered` plus the chunks
-    /// the live chain proved, do not fit `uint64`. On-chain the same claim is
-    /// rejected `ClaimOverflow`, so it can never pay. A payer bug: no lane
+    /// the live chain proved, do not fit the wire's `u64`. A payer bug: no lane
     /// delivers that many bytes. Byte counts are cumulative, so no later proof
     /// on the lane helps, and the reject carries no watermark bundle.
     /// `PoolError::ClaimOverflow`.

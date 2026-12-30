@@ -161,7 +161,6 @@ mod settlement_ledger {
             landed_at_unix: 1_700_000_000 + block,
             gross_micro_usdc: 1_000,
             net_micro_usdc: 600,
-            bytes_delivered: 2_048,
             operator: alloy::primitives::Address::repeat_byte(0x0E),
         }
     }

@@ -21,9 +21,7 @@ contract PaymentPoolInterfaceFreezeTest is Test {
         assertEq(
             p.redeemMany.selector,
             bytes4(
-                keccak256(
-                    "redeemMany((bytes32,(address,uint64,uint64,bytes32,bytes32)[],(address,uint64,uint64,bytes32,bytes32,bytes32,bytes32,uint256)[])[])"
-                )
+                keccak256("redeemMany((bytes32,(uint256,bytes32,bytes32)[],(uint256,bytes32,bytes32,bytes32)[])[])")
             ),
             "redeemMany"
         );

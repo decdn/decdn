@@ -129,37 +129,36 @@ const MIN_RECEIPT_POLL_INTERVAL_MS: u64 = 250;
 pub const DEFAULT_GET_LOGS_MAX_BLOCK_SPAN: u64 = 10_000;
 
 /// Default accrued-claim redemption threshold: 0.05 USDC (`50_000` `µUSDC`).
-/// One first-time `redeemMany` lane costs ~64.6k gas, about $0.004 on
+/// One first-time `redeemMany` lane costs ~36.1k gas, about $0.0022 on
 /// Arbitrum One at its 0.02 gwei minimum base fee and $3,000 ETH, so 0.05 USDC
-/// keeps a lane's gas under 8% of what it redeems and still above its gas in a
+/// keeps a lane's gas under 5% of what it redeems and still above its gas in a
 /// 10x fee spike, while a lane that ends below the threshold leaves at most
 /// 0.05 USDC unredeemed.
 const DEFAULT_REDEEM_THRESHOLD_MICRO_USDC: u64 = 50_000;
 /// Default idle-lane redemption floor of a payment chain: 0.02 USDC (`20_000`
 /// `µUSDC`). An idle lane at or above it redeems even when its chunk stays
-/// below the threshold. That is about five times one first-time lane's gas on
+/// below the threshold. That is about nine times one first-time lane's gas on
 /// Arbitrum One at its 0.02 gwei minimum base fee and $3,000 ETH. One lane plus
-/// a `redeemMany`'s fixed gas costs less than two lanes (~124k gas, about
-/// $0.0074), so an idle lane that redeems alone pays for its whole transaction
-/// out of the operator's 90% share, with room for a 2.4x rise in the gas cost.
+/// a `redeemMany`'s fixed gas costs ~94k gas, about $0.0057, so an idle lane
+/// that redeems alone pays for its whole transaction out of the operator's 90%
+/// share, with room for a 3x rise in the gas cost.
 pub const DEFAULT_REDEEM_IDLE_FLOOR_MICRO_USDC: u64 = 20_000;
 /// Default redemption chunk size: 300 vouchers per `redeemMany` transaction.
 /// The benchmarks in `contracts/test/PaymentPool.t.sol` pin the full
-/// transaction gas of one more lane, calldata included: ~22.6k when the lane
-/// redeemed before (`test_redeemMany_gas_returningLane`), ~39.7k when it is new
-/// and its signer is registered (`test_redeemMany_gas_newLane`), and ~64.6k
+/// transaction gas of one more lane, calldata included: ~13.2k when the lane
+/// redeemed before (`test_redeemMany_gas_returningLane`), ~35.9k when its signer
+/// already paid another node (`test_redeemMany_gas_laterLane`), and ~36.1k
 /// when its signer is first-time and registers in the same call
 /// (`test_redeemMany_gas_firstTimeLane`). A high-fan-out node serving one-time
-/// payers hits the first-time case on every lane, so ~64.6k is the sizing
+/// payers hits the first-time case on every lane, so ~36.1k is the sizing
 /// figure. Registration cost is bounded: the contract verifies a capability
 /// with one `ecrecover` over a static compact pair and at most one issuer
 /// read, so no unbounded signature verification enters a `redeemMany`. Against
 /// Arbitrum One's block gas limit (~32M gas, an external reference — confirm
 /// live via `eth_getBlockByNumber` before a deploy decision), 300 first-time
-/// lanes cost ~19M gas: they fit a full block (the first-time ceiling is ~495
-/// lanes) but exceed a conservative half-block budget (~247 lanes). The
-/// reactive halve-retry in `submit_chunk` splits any chunk that a live block
-/// still rejects, so 300 stays safe with that backstop.
+/// lanes cost ~11M gas: they fit a conservative half-block budget (~440 lanes).
+/// The reactive halve-retry in `submit_chunk` splits any chunk that a live
+/// block still rejects.
 const DEFAULT_REDEEM_MAX_VOUCHERS_PER_TX: u64 = 300;
 /// Default redeemer self-tick interval: 300s (5 min). Kept well below the
 /// hourly expiry sweep so accrued earnings are withdrawn promptly without

@@ -124,7 +124,7 @@ fn an_unknown_chain_needs_from_block() {
     assert!(err.to_string().contains("--pool"), "{err}");
 }
 
-fn row(pool_byte: u8, block: u64, net: u64, gross: u64, bytes: u64) -> SettlementRecord {
+fn row(pool_byte: u8, block: u64, net: u64, gross: u64) -> SettlementRecord {
     SettlementRecord {
         deployment: decdn_incentive::Deployment {
             chain_id: 1,
@@ -136,19 +136,17 @@ fn row(pool_byte: u8, block: u64, net: u64, gross: u64, bytes: u64) -> Settlemen
         landed_at_unix: 0,
         gross_micro_usdc: gross,
         net_micro_usdc: net,
-        bytes_delivered: bytes,
         operator: OPERATOR,
     }
 }
 
-/// Each pool reports its own net, gross and bytes and its pending protocol
-/// share; the period totals span every pool; the last settlement is the
+/// Each pool reports its own net and gross and its pending protocol share; the period totals span every pool; the last settlement is the
 /// latest by block time across chains.
 #[test]
 fn aggregate_splits_per_pool_and_sums_the_totals() {
-    let mut a_last = row(0xA, 3, 60, 100, 4_096);
+    let mut a_last = row(0xA, 3, 60, 100);
     a_last.landed_at_unix = 1_000;
-    let mut b_last = row(0xB, 9, 6, 10, 512);
+    let mut b_last = row(0xB, 9, 6, 10);
     b_last.landed_at_unix = 2_000;
     let share = ProtocolShare {
         pending_micro_usdc: 44,
@@ -157,7 +155,7 @@ fn aggregate_splits_per_pool_and_sums_the_totals() {
         PoolScan {
             pool: "eip155:1:0x0a".to_owned(),
             from_unix: 500,
-            rows: vec![row(0xA, 1, 30, 50, 1_024), a_last],
+            rows: vec![row(0xA, 1, 30, 50), a_last],
             in_day: 1,
             in_week: 2,
             in_since: 0,
@@ -188,7 +186,6 @@ fn aggregate_splits_per_pool_and_sums_the_totals() {
                 p.pool.as_str(),
                 p.settled.net_micro_usdc,
                 p.settled.gross_micro_usdc,
-                p.settled.bytes_settled,
                 p.settled.settlements,
                 p.protocol_share.clone(),
             )
@@ -197,8 +194,8 @@ fn aggregate_splits_per_pool_and_sums_the_totals() {
     assert_eq!(
         pools,
         vec![
-            ("eip155:1:0x0a", 90, 150, 5_120, 2, Some(share)),
-            ("eip155:2:0x0b", 6, 10, 512, 1, None),
+            ("eip155:1:0x0a", 90, 150, 2, Some(share)),
+            ("eip155:2:0x0b", 6, 10, 1, None),
         ]
     );
     assert_eq!(resp.covered_from_unix, 500);

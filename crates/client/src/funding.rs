@@ -1275,11 +1275,12 @@ where
     Ok(Some(state))
 }
 
-/// The on-chain `(bytes, amount)` watermark for `lane` — what a lane with no
-/// local record resumes from.
+/// The `(bytes, amount)` watermark a lane with no local record resumes from: the
+/// chain's paid amount for `lane`, over zero bytes, for which the chain keeps no
+/// count.
 ///
-/// It reflects redeemed vouchers only, so a provider still holding one it has
-/// not redeemed is ahead of it. That gap repairs itself inside the fetch: the
+/// It reflects redeemed vouchers only, so a provider that holds a voucher is
+/// ahead of it. That gap repairs itself inside the fetch: the
 /// provider answers the first stale proof that its lane headroom cannot pay
 /// with that watermark (the wallet-less resume, #1946), and the driver reseeds
 /// from it — unless the resume budget is spent, where the fetch fails. Resuming below the chain
@@ -1292,7 +1293,7 @@ async fn lane_watermark<P>(
 where
     P: alloy::providers::Provider + Clone,
 {
-    let onchain = contract
+    let paid = contract
         .getWatermark(lane.pool_id, lane.signer, lane.provider)
         .call()
         .await
@@ -1300,10 +1301,7 @@ where
             "could not read this lane's on-chain watermark, so refusing to resume it from zero, \
              where it would stream bytes the provider cannot cash",
         )?;
-    Ok((
-        U256::from(onchain.bytesDelivered),
-        U256::from(onchain.amount),
-    ))
+    Ok((U256::ZERO, U256::from(paid)))
 }
 
 /// The pool this buy reuses, if any, and what that pool has already paid out

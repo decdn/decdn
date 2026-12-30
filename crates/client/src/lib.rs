@@ -2044,9 +2044,8 @@ pub const MAX_RESUME_ATTEMPTS: u32 = 3;
 /// `bundle.bytes_delivered` is deliberately NOT used as the retry's wire
 /// `byte_offset`, even though that is what makes a `WatermarkBundle` look
 /// resumable at a glance. The two are different axes: `bytes_delivered` is
-/// the LANE's cumulative payment counter (used to reconstruct each
-/// voucher's EIP-712 `bytesDelivered`, ADR 005 — [`Voucher`] carries no such
-/// field on the wire), not a position within THIS blob's byte range. A
+/// the LANE's cumulative payment counter, not a position within THIS blob's
+/// byte range. A
 /// lane can pay for many blobs; jumping the wire offset ahead to the
 /// lane's cumulative would, for a caller that requested `byte_offset == 0`,
 /// silently return a TRUNCATED tail instead of the full blob the caller is
@@ -2367,6 +2366,10 @@ where
 /// the accepted signature together and only after verifying the signature against the lane's pinned
 /// capability `signer`. A signature that does not recover to `expected` is treated as a hostile or
 /// corrupt echo, never as evidence.
+///
+/// The signature covers the money and not `bytes_delivered`. An echoed byte count is the node's
+/// word, and it moves no money: every span is priced from the bytes this client newly received
+/// ([`ledger::PoolLedger::issue`]), never from the cumulative count.
 ///
 /// Callers MUST verify over the exact tuple they are about to adopt as their new committed baseline
 /// — never a tuple derived from it — so there is no window in which the proof covers one state and

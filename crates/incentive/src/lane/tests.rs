@@ -20,6 +20,29 @@ fn hydrate_seeds_registered_until_zero() {
     assert_eq!(st.registered_until, 0, "hydrate seeds unknown");
 }
 
+/// Terms wider than the contract stores are registered once the chain holds
+/// the largest it stores. Otherwise a self-funded lane, whose capability signs
+/// `u64::MAX` for both, would attach it to every redemption.
+#[test]
+fn terms_past_the_stored_width_count_as_registered() {
+    let mut st = LaneState::hydrate(
+        POOL_ID,
+        Address::repeat_byte(1),
+        PROVIDER,
+        U256::from(u64::MAX),
+        u64::MAX,
+        U256::ZERO,
+        U256::ZERO,
+        None,
+        LaneChain::NONE,
+    );
+    assert!(!st.terms_registered());
+    (st.registered_cap, st.registered_until) = (MAX_REGISTERED_CAP, MAX_REGISTERED_EXPIRY);
+    assert!(st.terms_registered());
+    st.registered_cap -= 1;
+    assert!(!st.terms_registered());
+}
+
 /// A lane takes a capability whole, and only one that lowers neither of its
 /// terms. Its voucher frontier and what it knows of the chain never move.
 #[test]

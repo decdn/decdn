@@ -4,7 +4,7 @@ use decdn_client::receipt::{
     ContentKind, PullReceipt, ReceiptAmount, ReceiptChain, ReceiptContent, ReceiptEntry,
     ReceiptLane, ReceiptProof, ReceiptSettlement, ReceiptVoucher, ReceiptWindow,
 };
-use decdn_incentive::payment_pool::PaymentPool;
+use decdn_incentive::payment_pool::{PaymentPool, pack_settled_lane};
 
 use super::*;
 
@@ -447,11 +447,7 @@ fn redemption_in(
         event: PaymentPool::PoolRedeemed {
             poolId: pool,
             provider,
-            lanes: vec![PaymentPool::LaneSettled {
-                signer,
-                newPaidCumulative: paid,
-                bytesPaid: 0,
-            }],
+            lanes: vec![pack_settled_lane(signer, paid)],
         },
     }
 }

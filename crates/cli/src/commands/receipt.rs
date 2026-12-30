@@ -28,7 +28,7 @@ use decdn_common::cli::{
     GetArgs, ReceiptArgs, ReceiptCommand, ReceiptSettleArgs, ReceiptVerifyArgs,
 };
 use decdn_incentive::log_scan::{ScanEvent, scan_logs};
-use decdn_incentive::payment_pool::PaymentPool;
+use decdn_incentive::payment_pool::{PaymentPool, unpack_settled_lane};
 
 use super::bundle_pull::human_bytes;
 use super::chain_ctx;
@@ -714,8 +714,9 @@ pub(crate) fn apply_redemptions(receipt: &mut PullReceipt, redemptions: &[Redemp
             if r.event.poolId != lane.pool_id || r.event.provider != lane.provider {
                 continue;
             }
-            for settled in r.event.lanes.iter().filter(|s| s.signer == lane.signer) {
-                let paid = settled.newPaidCumulative;
+            let settled = r.event.lanes.iter().copied().map(unpack_settled_lane);
+            for (_, paid) in settled.filter(|(signer, _)| *signer == lane.signer) {
+                let paid = u64::try_from(paid).unwrap_or(u64::MAX);
                 let higher = lane.settlement.is_none_or(|s| paid > s.new_paid_cumulative);
                 if lane.is_settled() || paid <= lane.prior.amount || !higher {
                     continue;

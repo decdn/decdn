@@ -515,7 +515,6 @@ fn ledger_rows_of_two_deployments_do_not_collide() -> anyhow::Result<()> {
         landed_at_unix: 1,
         gross_micro_usdc: 10,
         net_micro_usdc: 6,
-        bytes_delivered: 100,
         operator: Address::repeat_byte(0x0E),
     };
     store.record_settlement(&row(DEPLOYMENT, 0xA))?;
@@ -1114,7 +1113,6 @@ mod settlement_ledger {
             landed_at_unix: 1_700_000_000 + block,
             gross_micro_usdc: 1_000 + block,
             net_micro_usdc: 600 + block,
-            bytes_delivered: 4_096 * block,
             operator: alloy::primitives::Address::repeat_byte(0xEE),
         }
     }

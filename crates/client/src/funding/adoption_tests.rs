@@ -38,13 +38,8 @@ fn still_open(owner: Address) -> Bytes {
     pool(owner, WORKING, 0).abi_encode().into()
 }
 
-fn lane(amount: u64, bytes: u64) -> Bytes {
-    PaymentPool::Lane {
-        amount,
-        bytesDelivered: bytes,
-    }
-    .abi_encode()
-    .into()
+fn lane(amount: u64) -> Bytes {
+    amount.abi_encode().into()
 }
 
 /// Run `open_or_reuse_pool` with its `eth_call`s answered in order from
@@ -152,7 +147,7 @@ async fn a_lost_row_adopts_the_live_pool_and_resumes_from_the_chain_watermark() 
             Some(pool(owner, 10_000_000, 10_000_000).abi_encode().into()),
             Some(pool(owner, 10_000_000, 1_106_908).abi_encode().into()),
             Some(TOKEN.abi_encode().into()),
-            Some(lane(1_106_908, 1_106_908_000)),
+            Some(lane(1_106_908)),
         ],
         &funding,
     )
@@ -168,7 +163,7 @@ async fn a_lost_row_adopts_the_live_pool_and_resumes_from_the_chain_watermark() 
     );
     assert_eq!(
         (ctx.prior_bytes_delivered, ctx.prior_amount),
-        (U256::from(1_106_908_000u64), U256::from(1_106_908u64)),
+        (U256::ZERO, U256::from(1_106_908u64)),
         "the lane resumes from the chain watermark; from zero, every voucher at or \
          below it would redeem nothing"
     );
@@ -267,7 +262,7 @@ async fn a_refused_open_still_reuses_a_tracked_pool() {
         &store,
         &signer,
         (ChainAdoption::Allowed, PoolOpen::Refused),
-        vec![Some(still_open(signer.address())), Some(lane(0, 0))],
+        vec![Some(still_open(signer.address())), Some(lane(0))],
         &RunFunding::default(),
     )
     .await;
@@ -294,7 +289,7 @@ async fn a_refused_open_still_adopts_a_live_pool() {
             Some(vec![id].abi_encode().into()),
             Some(pool(owner, WORKING, 0).abi_encode().into()),
             Some(TOKEN.abi_encode().into()),
-            Some(lane(0, 0)),
+            Some(lane(0)),
         ],
         &RunFunding::default(),
     )
@@ -334,7 +329,7 @@ async fn a_tracked_pool_resumes_a_new_lane_from_the_chain_watermark() {
         &store,
         &signer,
         ChainAdoption::Allowed,
-        vec![Some(still_open(signer.address())), Some(lane(500, 500_000))],
+        vec![Some(still_open(signer.address())), Some(lane(500))],
     )
     .await
     .expect("a tracked pool reuses without touching getPools");
@@ -342,7 +337,7 @@ async fn a_tracked_pool_resumes_a_new_lane_from_the_chain_watermark() {
     assert_eq!(ctx.pool_id, id);
     assert_eq!(
         (ctx.prior_bytes_delivered, ctx.prior_amount),
-        (U256::from(500_000u64), U256::from(500u64))
+        (U256::ZERO, U256::from(500u64))
     );
 }
 
@@ -910,10 +905,7 @@ async fn an_untracked_lanes_chain_watermark_counts_toward_the_pool_spend() {
         ))
         .unwrap();
 
-    let mut calls = vec![
-        Some(still_open(signer.address())),
-        Some(lane(1_000_000, 1_000_000_000)),
-    ];
+    let mut calls = vec![Some(still_open(signer.address())), Some(lane(1_000_000))];
     calls.extend(refill_fails_with_wallet(0));
     let (result, drained) = run_in(
         &store,
@@ -1090,7 +1082,7 @@ async fn an_adopted_pool_drained_by_other_lanes_refills_and_buys_on_its_remainde
         Some(pool(owner, 10_000_000, 9_500_000).abi_encode().into()),
         Some(TOKEN.abi_encode().into()),
         // This lane itself has spent nothing — the drain is elsewhere.
-        Some(lane(0, 0)),
+        Some(lane(0)),
     ];
     calls.extend(refill_fails_with_wallet(0));
     let funding = RunFunding::default();
@@ -1143,7 +1135,7 @@ async fn a_reused_adopted_row_keeps_the_pools_redeemed_spend() {
             Some(vec![id].abi_encode().into()),
             Some(pool(owner, 10_000_000, 3_000_000).abi_encode().into()),
             Some(TOKEN.abi_encode().into()),
-            Some(lane(1_000_000, 1_000_000_000)),
+            Some(lane(1_000_000)),
         ],
         &RunFunding::default(),
     )
@@ -1215,7 +1207,7 @@ async fn two_data_dirs_adopt_one_pool_on_disjoint_lanes() {
             Some(vec![id].abi_encode().into()),
             Some(pool(owner, WORKING, 0).abi_encode().into()),
             Some(TOKEN.abi_encode().into()),
-            Some(lane(0, 0)),
+            Some(lane(0)),
         ]
     };
     let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1267,7 +1259,7 @@ async fn a_tracked_row_counts_what_another_data_dir_redeemed() {
 
     let mut calls = vec![
         Some(pool(owner, WORKING, 9_000_000).abi_encode().into()),
-        Some(lane(0, 0)),
+        Some(lane(0)),
     ];
     calls.extend(refill_fails_with_wallet(0));
     let (result, drained) = run_in(

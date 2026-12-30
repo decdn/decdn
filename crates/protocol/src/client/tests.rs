@@ -213,7 +213,7 @@ fn stream_response_error_roundtrip() -> Result<(), postcard::Error> {
 
 /// ADR 005 §Payment quantum: `preimage ‖ index`, **33 bytes flat** — no
 /// length prefix and no varint. The byte IS the index. This is the property
-/// that lets the wire index and the on-chain packed `chainMeter` low byte
+/// that lets the wire index and the on-chain packed `claim` word's low byte
 /// agree with no offset on send and no increment on receipt, so pin the
 /// exact bytes rather than only the round-trip.
 #[test]

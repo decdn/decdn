@@ -2355,9 +2355,7 @@ fn floors(chunk: U256) -> RedeemFloors {
 fn planned(pool: u8, signer: u8, unredeemed: u64, register: bool) -> PlannedLane {
     let signer_addr = Address::from([signer; 20]);
     let reg = register.then(|| PaymentPool::CapabilityReg {
-        signer: signer_addr,
-        spendingCap: 1_000_000,
-        expiry: 0,
+        terms: pack_terms(1_000_000, 0),
         r: B256::repeat_byte(9),
         vs: B256::repeat_byte(9),
     });
@@ -2371,17 +2369,13 @@ fn planned(pool: u8, signer: u8, unredeemed: u64, register: bool) -> PlannedLane
         owed: U256::from(unredeemed),
         unredeemed: U256::from(unredeemed),
         idle: false,
+        // A sealed settlement voucher: the cooperative shape, which walks
+        // nothing on-chain and compresses to almost no calldata.
         voucher: PaymentPool::LaneVoucher {
-            signer: signer_addr,
-            cumulative: unredeemed,
-            bytesDelivered: 0,
+            claim: U256::from(unredeemed) << 72,
             r: B256::ZERO,
             vs: B256::ZERO,
-            // A sealed settlement voucher: the cooperative shape, which
-            // walks nothing on-chain and compresses to almost no calldata.
-            chainRoot: B256::ZERO,
             preimage: B256::ZERO,
-            chainMeter: U256::ZERO,
         },
         register: reg,
     }
@@ -2406,6 +2400,59 @@ fn group_by_pool_buckets_lanes_and_keeps_insertion_order() {
     assert_eq!(batch1.map(|b| b.poolId), Some(PoolId::from([2u8; 32])));
     assert_eq!(batch1.map(|b| b.vouchers.len()), Some(1));
     assert_eq!(batch1.map(|b| b.capabilities.len()), Some(0)); // register == false
+}
+
+/// The contract pairs a batch's capability `i` with its voucher `i`, so the
+/// submitted order puts a pool's registering lanes first. A rejection names a
+/// position in that order, and holds out that lane.
+#[test]
+fn a_registering_lane_leads_its_batch_and_a_rejection_index_finds_it() -> Result<()> {
+    use decdn_incentive::test_rpc::mined_receipt;
+
+    let lanes = batch_order(vec![
+        planned(1, 10, 100, false),
+        planned(2, 11, 200, true),
+        planned(1, 12, 300, true),
+    ]);
+    let batches = group_by_pool(&lanes);
+    let pool_1 = batches
+        .iter()
+        .find(|batch| batch.poolId == PoolId::from([1u8; 32]))
+        .ok_or_else(|| anyhow::anyhow!("pool 1 has a batch"))?;
+    assert_eq!(pool_1.capabilities.len(), 1);
+    assert_eq!(
+        pool_1.vouchers.iter().map(|v| v.claim).collect::<Vec<_>>(),
+        [U256::from(300u64) << 72, U256::from(100u64) << 72],
+        "the lane that registers comes first"
+    );
+
+    let rejected = |index| PaymentPool::Rejected {
+        poolId: PoolId::from([1u8; 32]),
+        index,
+        reason: PaymentPool::RejectReason::InvalidVoucherSignature,
+    };
+    let receipt = mined_receipt(
+        Address::ZERO,
+        vec![claims_rejected_log(
+            SELLER,
+            vec![rejected(U256::from(1u64)), rejected(U256::MAX)],
+        )],
+    );
+    let metrics = Metrics::new();
+    let named = record_receipt_rejected(
+        Address::ZERO,
+        SELLER,
+        &receipt,
+        &lanes,
+        &RejectedClaims::default(),
+        &metrics,
+    );
+    assert_eq!(
+        named.iter().map(|key| key.signer).collect::<Vec<_>>(),
+        [Address::from([10u8; 20])],
+        "index 1 is pool 1's second lane, and an unknown position names none"
+    );
+    Ok(())
 }
 
 /// Sum a chunk's unredeemed values, for `chunk_redemptions` tests. Delegates
@@ -2489,7 +2536,7 @@ fn reconcile_plans_short_slice_keeps_untouched_tail() {
 /// value encoding is not the function-return encoding (the head carries an
 /// offset word).
 fn mocked_getwatermarks_pool(
-    responses: &[Vec<PaymentPool::Lane>],
+    responses: &[Vec<u64>],
 ) -> (
     PaymentPool::PaymentPoolInstance<impl Provider + Clone + 'static>,
     alloy::providers::mock::Asserter,
@@ -2506,13 +2553,6 @@ fn mocked_getwatermarks_pool(
     }
     let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
     (PaymentPool::new(Address::ZERO, provider), asserter)
-}
-
-fn lane(amount: u64) -> PaymentPool::Lane {
-    PaymentPool::Lane {
-        amount,
-        bytesDelivered: 0,
-    }
 }
 
 /// A mocked `PaymentPool` whose `eth_call` queue answers one
@@ -2551,7 +2591,7 @@ async fn landed_chunk_counts_redemptions_and_persists_registration() -> Result<(
     store.record(&registered)?;
     let mut with_reg = planned(7, 50, 100, true);
     if let Some(reg) = with_reg.register.as_mut() {
-        reg.expiry = 1_900_000_000;
+        reg.terms = pack_terms(1_000_000, 1_900_000_000);
     }
     let chain_expiry = 1_800_000_000;
     let contract = mocked_getauthorizations_pool(&[vec![PaymentPool::Authorization {
@@ -2803,7 +2843,7 @@ fn every_outcome_but_landed_is_a_chain_fault() {
 #[tokio::test]
 async fn reconcile_drops_a_lane_the_chain_already_settled() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
-    let (contract, _asserter) = mocked_getwatermarks_pool(&[vec![lane(1_000), lane(400)]]);
+    let (contract, _asserter) = mocked_getwatermarks_pool(&[vec![1_000, 400]]);
     let plans = vec![planned(1, 0, 1_000, false), planned(1, 1, 1_000, false)];
 
     let (kept, read_failed) = reconcile_onchain_watermarks(&contract, plans, &metrics).await;
@@ -2857,7 +2897,7 @@ async fn reconcile_fails_open_on_a_read_error() -> Result<()> {
 #[tokio::test]
 async fn reconcile_pairs_the_prefix_on_a_short_return() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
-    let (contract, _asserter) = mocked_getwatermarks_pool(&[vec![lane(1_000)]]);
+    let (contract, _asserter) = mocked_getwatermarks_pool(&[vec![1_000]]);
     let plans = vec![planned(1, 0, 1_000, false), planned(1, 1, 2_000, false)];
 
     let (kept, read_failed) = reconcile_onchain_watermarks(&contract, plans, &metrics).await;
@@ -2884,9 +2924,9 @@ async fn reconcile_keeps_the_first_batch_when_a_later_one_fails() -> Result<()> 
     let metrics = Arc::new(Metrics::new());
     // Batch 1 reads in full (its first lane settled); batch 2 has no queued
     // response, so the mocked transport errors on it.
-    let mut first = vec![lane(0); WATERMARK_READ_BATCH_MAX];
+    let mut first = vec![0; WATERMARK_READ_BATCH_MAX];
     if let Some(head) = first.first_mut() {
-        *head = lane(1_000);
+        *head = 1_000;
     }
     let (contract, _asserter) = mocked_getwatermarks_pool(&[first]);
     let plans: Vec<PlannedLane> = (0..=WATERMARK_READ_BATCH_MAX)
@@ -2917,8 +2957,7 @@ async fn reconcile_keeps_the_first_batch_when_a_later_one_fails() -> Result<()> 
 async fn reconcile_stops_at_a_short_early_batch() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     // Batch 1 under-returns (2 lanes for 512), so batch 2 is never issued.
-    let (contract, asserter) =
-        mocked_getwatermarks_pool(&[vec![lane(1_000), lane(1_000)], vec![lane(1_000)]]);
+    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![1_000, 1_000], vec![1_000]]);
     let plans: Vec<PlannedLane> = (0..=WATERMARK_READ_BATCH_MAX)
         .map(|i| planned(1, u8::try_from(i % 251).unwrap_or(0), 1_000, false))
         .collect();
@@ -2951,7 +2990,7 @@ async fn reconcile_reads_every_batch_and_pairs_across_the_boundary() -> Result<(
     let metrics = Arc::new(Metrics::new());
     // Batch 1: 512 untouched lanes. Batch 2: the single settled lane.
     let (contract, asserter) =
-        mocked_getwatermarks_pool(&[vec![lane(0); WATERMARK_READ_BATCH_MAX], vec![lane(1_000)]]);
+        mocked_getwatermarks_pool(&[vec![0; WATERMARK_READ_BATCH_MAX], vec![1_000]]);
     let plans: Vec<PlannedLane> = (0..=WATERMARK_READ_BATCH_MAX)
         .map(|i| planned(1, u8::try_from(i % 251).unwrap_or(0), 1_000, false))
         .collect();
@@ -2987,8 +3026,7 @@ async fn reconcile_stops_at_a_failed_middle_batch() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     // Batch 1 lands. Batch 2 has no queued response and errors. Batch 3's
     // response stays queued, proving the read stopped rather than skipped.
-    let (contract, asserter) =
-        mocked_getwatermarks_pool(&[vec![lane(0); WATERMARK_READ_BATCH_MAX]]);
+    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![0; WATERMARK_READ_BATCH_MAX]]);
     let plans: Vec<PlannedLane> = (0..=2 * WATERMARK_READ_BATCH_MAX)
         .map(|i| planned(1, u8::try_from(i % 251).unwrap_or(0), 1_000, false))
         .collect();
@@ -3024,8 +3062,7 @@ async fn reconcile_stops_at_a_failed_middle_batch() -> Result<()> {
 async fn reconcile_fails_the_batch_on_an_over_return() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     // Three lanes for a two-plan batch, the first of them "settled".
-    let (contract, _asserter) =
-        mocked_getwatermarks_pool(&[vec![lane(1_000), lane(1_000), lane(1_000)]]);
+    let (contract, _asserter) = mocked_getwatermarks_pool(&[vec![1_000, 1_000, 1_000]]);
     let plans = vec![planned(1, 0, 1_000, false), planned(1, 1, 1_000, false)];
 
     let (kept, read_failed) = reconcile_onchain_watermarks(&contract, plans, &metrics).await;
@@ -3050,7 +3087,7 @@ async fn reconcile_fails_the_batch_on_an_over_return() -> Result<()> {
 #[tokio::test]
 async fn reconcile_empty_plans_issues_no_call() {
     let metrics = Arc::new(Metrics::new());
-    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(1)]]);
+    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![1]]);
 
     let (kept, read_failed) = reconcile_onchain_watermarks(&contract, vec![], &metrics).await;
     assert!(!read_failed, "no batch was issued");
@@ -3072,7 +3109,7 @@ async fn a_sub_floor_plan_set_reads_nothing_from_the_chain() -> Result<()> {
 
     let metrics = Arc::new(Metrics::new());
     let store: Arc<dyn PoolStateStore> = Arc::new(MemoryPoolStateStore::new());
-    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0)]]);
+    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![0]]);
 
     let faulted = redeem_planned_lanes(
         &contract,
@@ -3119,8 +3156,7 @@ async fn a_set_that_clears_the_floor_in_total_reads_every_lane() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     let store: Arc<dyn PoolStateStore> = Arc::new(MemoryPoolStateStore::new());
     // The chain shows every lane settled, so nothing reaches `redeemMany`.
-    let (contract, asserter) =
-        mocked_getwatermarks_pool(&[vec![lane(1_000_000), lane(300_000), lane(300_000)]]);
+    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![1_000_000, 300_000, 300_000]]);
 
     let faulted = redeem_planned_lanes(
         &contract,
@@ -3166,7 +3202,7 @@ async fn a_zero_floor_still_reads_every_lane() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     let store: Arc<dyn PoolStateStore> = Arc::new(MemoryPoolStateStore::new());
     // Both dust lanes read as settled, so nothing reaches `redeemMany`.
-    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(1), lane(1)]]);
+    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![1, 1]]);
 
     let faulted = redeem_planned_lanes(
         &contract,
@@ -3310,7 +3346,7 @@ impl PoolStateStore for FailingFlushStore {
 async fn shutdown_sweep_leaves_a_sub_floor_lane_unread() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     let (store, me, owed) = store_with_one_owed_lane()?;
-    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0)]]);
+    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![0]]);
     let svc = shutdown_service(
         contract,
         store,
@@ -3344,7 +3380,7 @@ async fn shutdown_sweep_leaves_a_sub_floor_lane_unread() -> Result<()> {
 async fn shutdown_sweep_reconciles_a_lane_at_the_floor() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     let (store, me, owed) = store_with_one_owed_lane()?;
-    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(u64::try_from(owed)?)]]);
+    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![u64::try_from(owed)?]]);
     let svc = shutdown_service(contract, store, me, owed, Arc::clone(&metrics));
 
     svc.shutdown(Duration::from_secs(5)).await;
@@ -3370,7 +3406,7 @@ async fn shutdown_sweep_reconciles_a_lane_at_the_floor() -> Result<()> {
 async fn shutdown_sweep_submits_redeem_many_for_an_unsettled_lane() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     let (store, me, owed) = store_with_one_owed_lane()?;
-    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0)]]);
+    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![0]]);
     asserter.push_failure(alloy_json_rpc::ErrorPayload::internal_error());
     let svc = shutdown_service(contract, store, me, owed, Arc::clone(&metrics));
 
@@ -3420,7 +3456,7 @@ async fn shutdown_sweep_redeems_past_a_flush(
         hangs,
     ));
     let (me, owed) = seed_one_owed_lane(store.as_ref())?;
-    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0)]]);
+    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![0]]);
     asserter.push_failure(alloy_json_rpc::ErrorPayload::internal_error());
     let svc = shutdown_service(contract, store, me, owed, Arc::clone(&metrics));
 
@@ -3643,7 +3679,7 @@ fn ensure_metric_lines(metrics: &Metrics, lines: &[&str]) -> Result<()> {
 async fn sub_floor_lanes_are_redeemed_together_once_idle() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     let store = CountingLoadStore::new(usize::MAX);
-    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0), lane(0), lane(0)]]);
+    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![0, 0, 0]]);
     // The redeemMany send fails at its first RPC call, so the send is metered.
     asserter.push_failure(alloy_json_rpc::ErrorPayload::internal_error());
 
@@ -3699,7 +3735,7 @@ async fn sub_floor_lanes_are_redeemed_together_once_idle() -> Result<()> {
 async fn an_idle_set_below_both_floors_reads_nothing() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     let store = CountingLoadStore::new(usize::MAX);
-    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0), lane(0)]]);
+    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![0, 0]]);
     let (_, total) = record_lanes(store.as_ref(), 1..=2, u64::MAX)?;
     let (tx, handle) = spawn_redeemer_with(
         contract,
@@ -3732,7 +3768,7 @@ async fn an_idle_set_below_both_floors_reads_nothing() -> Result<()> {
 async fn a_sub_floor_lane_is_redeemed_once_idle() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     let store = CountingLoadStore::new(usize::MAX);
-    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0)]]);
+    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![0]]);
     // The redeemMany send fails at its first RPC call, so the send is metered.
     asserter.push_failure(alloy_json_rpc::ErrorPayload::internal_error());
 
@@ -3768,7 +3804,7 @@ async fn a_sub_floor_lane_is_redeemed_once_idle() -> Result<()> {
 async fn an_active_lane_waits_for_the_chunk_floor() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     let store = CountingLoadStore::new(usize::MAX);
-    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0)]]);
+    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![0]]);
     let st = owed_lane(1, IDLE_FLOOR);
     store.record(&st)?;
     let activity = LaneActivity {
@@ -3850,7 +3886,7 @@ async fn a_failed_load_at_an_idle_wake_does_not_spin() -> Result<()> {
 async fn the_self_tick_sweeps_a_lane_without_a_hint() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
-    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0)]]);
+    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![0]]);
     asserter.push_failure(alloy_json_rpc::ErrorPayload::internal_error());
     // A far-future expiry, so no cutoff wake fires within the test.
     let (_, total) = record_lanes(store.as_ref(), 1..=1, u64::MAX)?;
@@ -3880,7 +3916,7 @@ async fn a_chain_fault_parks_the_lane_until_the_next_sweep() -> Result<()> {
     const HINTS: u64 = 4;
     let metrics = Arc::new(Metrics::new());
     let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
-    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0)]]);
+    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![0]]);
     asserter.push_failure(alloy_json_rpc::ErrorPayload::internal_error());
     // A far-future expiry, so no cutoff wake fires, and a one-hour tick: only the
     // hints act within the test.
@@ -3921,7 +3957,7 @@ async fn a_chain_fault_parks_the_lane_until_the_next_sweep() -> Result<()> {
 /// `Some(lanes)` is a `getWatermarks` read, `None` is a failed RPC call (a
 /// `redeemMany` send).
 fn mocked_redeem_pool(
-    responses: &[Option<Vec<PaymentPool::Lane>>],
+    responses: &[Option<Vec<u64>>],
 ) -> (
     PaymentPool::PaymentPoolInstance<impl Provider + Clone + 'static>,
     alloy::providers::mock::Asserter,
@@ -3954,8 +3990,7 @@ async fn a_failed_sweep_keeps_the_lane_parked() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
     // One read and one failed send each for the first hint and the sweep.
-    let (contract, asserter) =
-        mocked_redeem_pool(&[Some(vec![lane(0)]), None, Some(vec![lane(0)]), None]);
+    let (contract, asserter) = mocked_redeem_pool(&[Some(vec![0]), None, Some(vec![0]), None]);
     let (hinted, total) = record_lanes(store.as_ref(), 1..=1, u64::MAX)?;
     let (tx, handle) = spawn_redeemer(
         contract,
@@ -4009,8 +4044,7 @@ async fn a_clean_sweep_releases_a_parked_lane() -> Result<()> {
     // A read and a failed send for the first hint, then a read that shows
     // the lane settled for the sweep. The sweep records that watermark, so
     // the hint after it plans nothing and reads nothing.
-    let (contract, asserter) =
-        mocked_redeem_pool(&[Some(vec![lane(0)]), None, Some(vec![lane(settled)])]);
+    let (contract, asserter) = mocked_redeem_pool(&[Some(vec![0]), None, Some(vec![settled])]);
     let (tx, handle) = spawn_redeemer(
         contract,
         store,
@@ -4063,7 +4097,7 @@ async fn a_chain_fault_parks_only_its_own_lane() -> Result<()> {
     let asserter = Asserter::new();
     for _ in 0..2 {
         asserter.push_success(&Bytes::from(
-            PaymentPool::getWatermarksCall::abi_encode_returns(&vec![lane(0)]),
+            PaymentPool::getWatermarksCall::abi_encode_returns(&vec![0]),
         ));
         asserter.push_failure(alloy_json_rpc::ErrorPayload::internal_error());
     }
@@ -4113,7 +4147,7 @@ async fn a_failed_strict_flush_skips_the_submit_without_a_chain_fault() -> Resul
         decdn_incentive::MemoryPoolStateStore::new(),
         None,
     ));
-    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0)]]);
+    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![0]]);
 
     let faulted = redeem_planned_lanes(
         &contract,
@@ -4290,7 +4324,7 @@ async fn a_capped_cycle_records_no_unpaid_money_as_paid() -> Result<()> {
     let (contract, asserter) = mocked_contract();
     // The chain already paid the first lane.
     asserter.push_success(&Bytes::from(
-        PaymentPool::getWatermarksCall::abi_encode_returns(&vec![lane(60_000), lane(0), lane(0)]),
+        PaymentPool::getWatermarksCall::abi_encode_returns(&vec![60_000, 0, 0]),
     ));
 
     redeem_planned_lanes(
@@ -4342,7 +4376,7 @@ async fn the_floors_measure_what_the_pool_can_pay() -> Result<()> {
     projection.record_read(PoolId::from([1u8; 32]), seed(1, 0));
     let (contract, asserter) = mocked_contract();
     asserter.push_success(&Bytes::from(
-        PaymentPool::getWatermarksCall::abi_encode_returns(&vec![lane(0); 3]),
+        PaymentPool::getWatermarksCall::abi_encode_returns(&vec![0; 3]),
     ));
     let mut idle = planned(1, 2, 60_000, false);
     idle.idle = true;
@@ -4433,7 +4467,7 @@ async fn a_lane_on_an_unknown_open_pool_is_seeded_and_kept() -> Result<()> {
         0,
     )));
     asserter.push_success(&Bytes::from(
-        PaymentPool::getWatermarksCall::abi_encode_returns(&vec![lane(0)]),
+        PaymentPool::getWatermarksCall::abi_encode_returns(&vec![0]),
     ));
 
     let faulted = redeem_planned_lanes(
@@ -4488,7 +4522,7 @@ async fn a_faulted_pool_read_leaves_known_pools_to_redeem() -> Result<()> {
     let (contract, asserter) = mocked_contract();
     asserter.push_failure_msg("getPoolsByIds refused");
     asserter.push_success(&Bytes::from(
-        PaymentPool::getWatermarksCall::abi_encode_returns(&vec![lane(0)]),
+        PaymentPool::getWatermarksCall::abi_encode_returns(&vec![0]),
     ));
 
     let faulted = redeem_planned_lanes(
@@ -4527,7 +4561,7 @@ async fn a_faulted_pool_read_leaves_known_pools_to_redeem() -> Result<()> {
 /// request is the `redeemMany` send itself. With `gas_estimation`, it is one
 /// of the gas filler's reads before the send (the gas or the fee estimate).
 fn marked_getwatermarks_pool(
-    responses: &[Vec<PaymentPool::Lane>],
+    responses: &[Vec<u64>],
     gas_estimation: bool,
 ) -> PaymentPool::PaymentPoolInstance<alloy::providers::DynProvider> {
     use alloy::providers::ProviderBuilder;
@@ -4561,7 +4595,7 @@ async fn a_redeem_send_with_no_answer_is_possibly_broadcast() -> Result<()> {
     let _subscriber = log.install();
     let metrics = Arc::new(Metrics::new());
     let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
-    let contract = marked_getwatermarks_pool(&[vec![lane(0)]], false);
+    let contract = marked_getwatermarks_pool(&[vec![0]], false);
 
     let faulted = redeem_planned_lanes(
         &contract,
@@ -4611,7 +4645,7 @@ async fn redeem_after_failed_sends(
     let _subscriber = log.install();
     let metrics = Arc::new(Metrics::new());
     let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
-    let unpaid: Vec<PaymentPool::Lane> = (0..lanes).map(|_| lane(0)).collect();
+    let unpaid = vec![0u64; usize::from(lanes)];
     let watermarks = PaymentPool::getWatermarksCall::abi_encode_returns(&unpaid);
     let provider = ScriptedRpc::mined(mined_receipt(Address::ZERO, Vec::new()))
         .answering_calls([Bytes::from(watermarks)])
@@ -4708,7 +4742,7 @@ async fn redeem_two_claims(
     let _subscriber = log.install();
     let metrics = Arc::new(Metrics::new());
     let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
-    let watermarks = PaymentPool::getWatermarksCall::abi_encode_returns(&vec![lane(0), lane(0)]);
+    let watermarks = PaymentPool::getWatermarksCall::abi_encode_returns(&vec![0, 0]);
     let provider = ScriptedRpc::mined_in_order([receipt])
         .erroring_sends(sends)
         .answering_calls([Bytes::from(watermarks)])
@@ -4821,7 +4855,7 @@ async fn a_landed_chunk_with_a_rejected_claim_holds_the_claim_out() -> Result<()
             SELLER,
             vec![PaymentPool::Rejected {
                 poolId: PoolId::from([1u8; 32]),
-                signer: bad_signer,
+                index: U256::from(1u64),
                 reason: PaymentPool::RejectReason::InvalidVoucherSignature,
             }],
         )],
@@ -4882,7 +4916,7 @@ fn a_raised_claim_is_released_from_the_rejected_set() {
     assert_eq!(kept.len(), 1, "the entry is released once the claim rises");
 }
 
-/// A `PoolClosed` item names no signer: it holds nothing out, and every lane
+/// A `PoolClosed` item names a whole batch: it holds nothing out, and every lane
 /// of that pool in the chunk leaves the redemption count.
 #[tokio::test]
 async fn a_closed_pool_rejection_holds_nothing_out() -> Result<()> {
@@ -4894,7 +4928,7 @@ async fn a_closed_pool_rejection_holds_nothing_out() -> Result<()> {
             SELLER,
             vec![PaymentPool::Rejected {
                 poolId: PoolId::from([1u8; 32]),
-                signer: Address::ZERO,
+                index: U256::ZERO,
                 reason: PaymentPool::RejectReason::PoolClosed,
             }],
         )],
@@ -4929,8 +4963,8 @@ fn another_providers_rejection_is_ignored() {
             Address::from([0x77u8; 20]),
             vec![PaymentPool::Rejected {
                 poolId: PoolId::from([1u8; 32]),
-                signer: Address::from([1u8; 20]),
-                reason: PaymentPool::RejectReason::BadPreimage,
+                index: U256::ZERO,
+                reason: PaymentPool::RejectReason::InvalidVoucherSignature,
             }],
         )],
     );
@@ -5071,7 +5105,7 @@ async fn a_redeem_whose_gas_fill_fails_is_refused() -> Result<()> {
     let _subscriber = log.install();
     let metrics = Arc::new(Metrics::new());
     let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
-    let contract = marked_getwatermarks_pool(&[vec![lane(0)]], true);
+    let contract = marked_getwatermarks_pool(&[vec![0]], true);
 
     let faulted = redeem_planned_lanes(
         &contract,
@@ -5574,10 +5608,7 @@ fn plan_lanes_lands_a_capability_raised_after_its_signer_registered() -> Result<
         let [plan] = plans.as_slice() else {
             anyhow::bail!("the lane plans");
         };
-        Ok(plan
-            .register
-            .as_ref()
-            .map(|reg| (reg.spendingCap, reg.expiry)))
+        Ok(plan.register.as_ref().map(|reg| unpack_terms(reg.terms)))
     };
     assert_eq!(attached()?, Some((first_cap, first_expiry)));
     store.set_registered(first.key(), first_cap, first_expiry)?;
@@ -5658,8 +5689,11 @@ fn plan_lane_unregistered_with_material_attaches_registration() -> Result<()> {
     let reg = plan.register.ok_or_else(|| {
         anyhow::anyhow!("an unregistered signer with owner_sig attaches a CapabilityReg")
     })?;
-    assert_eq!(reg.signer, st.signer, "reg names the lane's signer");
-    assert_eq!(reg.expiry, st.expiry, "reg carries the lane's expiry");
+    assert_eq!(
+        unpack_terms(reg.terms),
+        (st.cap.saturating_to::<u64>(), st.expiry),
+        "reg carries the lane's cap and expiry"
+    );
     assert_eq!(
         (reg.r, reg.vs),
         compact_signature(&sig_with_v(28))?,
@@ -6014,7 +6048,7 @@ mod settlement_ledger_rows {
             Arc::clone(&metrics),
         );
         let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
-        let watermarks = PaymentPool::getWatermarksCall::abi_encode_returns(&vec![lane(0)]);
+        let watermarks = PaymentPool::getWatermarksCall::abi_encode_returns(&vec![0]);
         // A lane the chunk paid nothing gets its authorization read.
         let auths = PaymentPool::getAuthorizationsCall::abi_encode_returns(&vec![
             PaymentPool::Authorization {

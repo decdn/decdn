@@ -100,24 +100,22 @@ async fn run() -> anyhow::Result<()> {
     })
     .await?
     .context("signer was never registered on-chain (getAuthorization.cap stayed zero)")?;
-    // The self-issued capability sits at the widest cap the pool's `uint64`
-    // field carries: a self-owned capability delegates spend to the owner's own
+    // The self-issued capability signs a `u64::MAX` cap, which registers as the
+    // largest the pool stores: a self-owned capability delegates spend to the owner's own
     // key, so the cap bounds nothing — the pool deposit is the real spending
     // bound (redemption pays `min(desired, cap - spent, remaining)`), and
     // leaving it at the ceiling keeps a later `topUp` beyond the opening
     // deposit redeemable.
     assert_eq!(
         auth_after_first.cap,
-        u64::MAX,
-        "registered cap must be the self-capability's uncapped spending cap (u64::MAX)"
+        decdn_incentive::capability::MAX_REGISTERED_CAP,
+        "registered cap must be the largest the pool stores"
     );
 
     // The lane's cumulative-paid watermark advanced past zero — the on-chain
     // `PoolRedeemed.newPaidCumulative` the redeemer wrote.
     let paid_after_first =
-        e2e_assert::read_watermark(chain.admin(), payment_pool, pool_id, signer, provider)
-            .await?
-            .amount;
+        e2e_assert::read_watermark(chain.admin(), payment_pool, pool_id, signer, provider).await?;
     anyhow::ensure!(
         paid_after_first > 0,
         "lane watermark must advance after the first redemption (got {paid_after_first})"
@@ -140,8 +138,7 @@ async fn run() -> anyhow::Result<()> {
     let paid_after_second = poll(Duration::from_secs(90), || async {
         let paid =
             e2e_assert::read_watermark(chain.admin(), payment_pool, pool_id, signer, provider)
-                .await?
-                .amount;
+                .await?;
         Ok((paid > paid_after_first).then_some(paid))
     })
     .await?

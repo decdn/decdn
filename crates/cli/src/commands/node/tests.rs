@@ -1119,12 +1119,11 @@ mod earnings {
     const NOW: u64 = 1_792_926_150; // 2026-10-25 11:02:30 UTC
     const COVERED_FROM: u64 = 1_780_000_000; // 2026-05-28
 
-    fn period(from: u64, net: u64, bytes: u64, settlements: u64) -> EarningsPeriod {
+    fn period(from: u64, net: u64, settlements: u64) -> EarningsPeriod {
         EarningsPeriod {
             from_unix: from,
             net_micro_usdc: net,
             gross_micro_usdc: net * 10 / 6,
-            bytes_settled: bytes,
             settlements,
         }
     }
@@ -1133,9 +1132,9 @@ mod earnings {
         EarningsResponse {
             operator_address: Some("0x52908400098527886E0F7030069857D2E4169EE7".to_owned()),
             covered_from_unix: COVERED_FROM,
-            last_24h: period(NOW - 86_400, 4_120_000, 412_300_000_000, 9),
-            last_7d: period(NOW - 604_800, 29_070_000, 2_900_000_000_000, 61),
-            since_ledger_start: period(COVERED_FROM, 121_410_000, 12_400_000_000_000, 1_160),
+            last_24h: period(NOW - 86_400, 4_120_000, 9),
+            last_7d: period(NOW - 604_800, 29_070_000, 61),
+            since_ledger_start: period(COVERED_FROM, 121_410_000, 1_160),
             since: None,
             last_settlement: Some(LastSettlement {
                 at_unix: NOW - 3_600,
@@ -1163,19 +1162,19 @@ mod earnings {
         resp.pools = vec![
             decdn_common::admin::PoolEarnings {
                 pool: "eip155:84532:0xb0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0".to_owned(),
-                settled: period(COVERED_FROM, 600_000, 1_000_000_000, 2),
+                settled: period(COVERED_FROM, 600_000, 2),
                 protocol_share: Some(decdn_common::admin::ProtocolShare {
                     pending_micro_usdc: 1_500_000,
                 }),
             },
             decdn_common::admin::PoolEarnings {
                 pool: "eip155:421614:0xc0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0".to_owned(),
-                settled: period(COVERED_FROM, 0, 0, 0),
+                settled: period(COVERED_FROM, 0, 0),
                 protocol_share: None,
             },
             decdn_common::admin::PoolEarnings {
                 pool: "eip155:8453:0xd0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0".to_owned(),
-                settled: period(COVERED_FROM, 0, 0, 0),
+                settled: period(COVERED_FROM, 0, 0),
                 protocol_share: Some(decdn_common::admin::ProtocolShare {
                     pending_micro_usdc: 0,
                 }),
@@ -1218,29 +1217,24 @@ mod earnings {
         assert!(
             lines.get(1).is_some_and(|l| l.starts_with("PERIOD")
                 && l.contains("SETTLED_USDC")
-                && l.contains("BYTES_SETTLED")
                 && l.contains("SETTLEMENTS")),
             "{s}"
         );
         let day = lines.get(2).copied().unwrap_or_default();
         assert!(day.starts_with("last 24h "), "{day}");
         assert!(
-            day.contains("4.120000") && day.contains("412.30 GB") && day.trim_end().ends_with('9'),
+            day.contains("4.120000") && day.trim_end().ends_with('9'),
             "{day}"
         );
         let week = lines.get(3).copied().unwrap_or_default();
         assert!(
-            week.starts_with("last 7d ")
-                && week.contains("29.070000")
-                && week.contains("2.90 TB")
-                && week.contains("61"),
+            week.starts_with("last 7d ") && week.contains("29.070000") && week.contains("61"),
             "{week}"
         );
         let all = lines.get(4).copied().unwrap_or_default();
         assert!(
             all.starts_with("since 2026-05-28 ")
                 && all.contains("121.410000")
-                && all.contains("12.40 TB")
                 && all.contains("1160"),
             "{all}"
         );
@@ -1262,7 +1256,7 @@ mod earnings {
     fn write_earnings_renders_an_empty_ledger_and_a_missing_schedule() {
         let mut resp = response();
         resp.last_settlement = None;
-        resp.since_ledger_start = period(COVERED_FROM, 0, 0, 0);
+        resp.since_ledger_start = period(COVERED_FROM, 0, 0);
         resp.pending = Some(PendingRedeem {
             micro_usdc: 0,
             lanes: 0,
@@ -1274,7 +1268,6 @@ mod earnings {
         let s = render(&resp);
         assert!(s.contains("covered_from=2026-05-28"), "{s}");
         assert!(s.lines().any(|l| l.starts_with("since 2026-05-28 ")), "{s}");
-        assert!(s.contains("0 B"), "{s}");
         assert!(s.contains("last settlement: none"), "{s}");
         assert!(
             s.contains(
@@ -1292,7 +1285,7 @@ mod earnings {
         // a month ago cover less than their names say.
         resp.covered_from_unix = NOW - 2 * 86_400;
         resp.since_ledger_start.from_unix = NOW - 2 * 86_400;
-        resp.since = Some(period(NOW - 30 * 86_400, 7_000_000, 1_000, 2));
+        resp.since = Some(period(NOW - 30 * 86_400, 7_000_000, 2));
         let s = render(&resp);
         assert!(
             s.lines()
@@ -1320,7 +1313,7 @@ mod earnings {
     fn a_late_first_settlement_does_not_truncate_a_covered_period() {
         let mut resp = response();
         resp.covered_from_unix = NOW - 30 * 86_400;
-        resp.since_ledger_start = period(NOW - 30 * 86_400, 500_000, 1_000, 1);
+        resp.since_ledger_start = period(NOW - 30 * 86_400, 500_000, 1);
         let s = render(&resp);
         assert!(!s.contains("covered from"), "{s}");
         assert!(s.lines().any(|l| l.starts_with("last 7d ")), "{s}");

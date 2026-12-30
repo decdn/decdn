@@ -1444,7 +1444,7 @@ mod earnings {
     /// When [`build`]'s ledger started recording: before every row of [`rows`].
     const STARTED: u64 = NOW - 60 * DAY_SECS;
 
-    fn row(block: u64, landed_at: u64, net: u64, gross: u64, bytes: u64) -> SettlementRecord {
+    fn row(block: u64, landed_at: u64, net: u64, gross: u64) -> SettlementRecord {
         SettlementRecord {
             deployment: decdn_incentive::Deployment {
                 chain_id: 31_337,
@@ -1456,7 +1456,6 @@ mod earnings {
             landed_at_unix: landed_at,
             gross_micro_usdc: gross,
             net_micro_usdc: net,
-            bytes_delivered: bytes,
             operator: Address::repeat_byte(0xEE),
         }
     }
@@ -1464,9 +1463,9 @@ mod earnings {
     /// Three rows: one an hour old, one three days old, one a month old.
     fn rows() -> Vec<SettlementRecord> {
         vec![
-            row(1, NOW - 30 * DAY_SECS, 10, 20, 100),
-            row(2, NOW - 3 * DAY_SECS, 20, 40, 200),
-            row(3, NOW - 3_600, 40, 80, 400),
+            row(1, NOW - 30 * DAY_SECS, 10, 20),
+            row(2, NOW - 3 * DAY_SECS, 20, 40),
+            row(3, NOW - 3_600, 40, 80),
         ]
     }
 
@@ -1510,7 +1509,7 @@ mod earnings {
             chain_id: 421_614,
             payment_pool: Address::repeat_byte(0x9d),
         };
-        let mut other = row(4, NOW - 60, 5, 9, 50);
+        let mut other = row(4, NOW - 60, 5, 9);
         other.deployment = second;
         let mut all = rows();
         all.push(other);
@@ -1536,7 +1535,6 @@ mod earnings {
                     p.settled.settlements,
                     p.settled.net_micro_usdc,
                     p.settled.gross_micro_usdc,
-                    p.settled.bytes_settled,
                     p.protocol_share.clone(),
                 )
             })
@@ -1549,7 +1547,6 @@ mod earnings {
                     3,
                     70,
                     140,
-                    700,
                     Some(share)
                 ),
                 (
@@ -1557,7 +1554,6 @@ mod earnings {
                     1,
                     5,
                     9,
-                    50,
                     None
                 ),
             ]
@@ -1580,10 +1576,9 @@ mod earnings {
                 week.from_unix,
                 week.settlements,
                 week.net_micro_usdc,
-                week.gross_micro_usdc,
-                week.bytes_settled
+                week.gross_micro_usdc
             ),
-            (NOW - WEEK_SECS, 2, 60, 120, 600)
+            (NOW - WEEK_SECS, 2, 60, 120)
         );
         let all = &resp.since_ledger_start;
         assert_eq!(
@@ -1605,8 +1600,8 @@ mod earnings {
     #[test]
     fn a_settlement_at_the_cutoff_second_counts_in_the_period() {
         let rows = vec![
-            row(1, NOW - DAY_SECS - 1, 10, 20, 100),
-            row(2, NOW - DAY_SECS, 20, 40, 200),
+            row(1, NOW - DAY_SECS - 1, 10, 20),
+            row(2, NOW - DAY_SECS, 20, 40),
         ];
         let resp = build(&rows, &[], None, Some(NOW - DAY_SECS));
         assert_eq!(
@@ -1635,7 +1630,7 @@ mod earnings {
     #[test]
     fn coverage_starts_when_the_ledger_started_not_at_the_first_row() {
         let started = NOW - 30 * DAY_SECS;
-        let rows = [row(1, NOW - 3_600, 40, 80, 400)];
+        let rows = [row(1, NOW - 3_600, 40, 80)];
         let resp = build_started(&rows, &[], None, None, started);
         assert_eq!(resp.covered_from_unix, started);
         assert_eq!(resp.since_ledger_start.from_unix, started);
@@ -1646,7 +1641,7 @@ mod earnings {
     /// stamped before the start moves the coverage back to it.
     #[test]
     fn a_row_before_the_ledger_start_moves_coverage_back() {
-        let rows = [row(1, STARTED - 5, 40, 80, 400)];
+        let rows = [row(1, STARTED - 5, 40, 80)];
         let resp = build(&rows, &[], None, None);
         assert_eq!(resp.covered_from_unix, STARTED - 5);
         assert_eq!(
@@ -1665,20 +1660,15 @@ mod earnings {
         assert_eq!(resp.last_settlement, None);
         let all = &resp.since_ledger_start;
         assert_eq!(
-            (
-                all.from_unix,
-                all.settlements,
-                all.net_micro_usdc,
-                all.bytes_settled
-            ),
-            (STARTED, 0, 0, 0)
+            (all.from_unix, all.settlements, all.net_micro_usdc),
+            (STARTED, 0, 0)
         );
     }
 
     #[test]
     fn last_settlement_is_by_block_not_by_timestamp() {
         // The higher block carries a wall-clock fallback stamp that is older.
-        let rows = vec![row(10, NOW - 10, 1, 1, 1), row(20, NOW - 5_000, 2, 2, 2)];
+        let rows = vec![row(10, NOW - 10, 1, 1), row(20, NOW - 5_000, 2, 2)];
         let resp = build(&rows, &[], None, None);
         assert_eq!(resp.last_settlement.map(|l| l.block_number), Some(20));
     }
@@ -1728,11 +1718,11 @@ mod earnings {
     #[test]
     fn another_operators_rows_are_left_out() {
         let ours = Address::repeat_byte(0xEE);
-        let mut theirs = row(1, STARTED - DAY_SECS, 1_000, 2_000, 10);
+        let mut theirs = row(1, STARTED - DAY_SECS, 1_000, 2_000);
         theirs.operator = Address::repeat_byte(0x99);
-        let mut latest_theirs = row(50, NOW - 10, 1_000, 2_000, 10);
+        let mut latest_theirs = row(50, NOW - 10, 1_000, 2_000);
         latest_theirs.operator = Address::repeat_byte(0x99);
-        let rows = vec![theirs, row(2, NOW - 3_600, 40, 80, 400), latest_theirs];
+        let rows = vec![theirs, row(2, NOW - 3_600, 40, 80), latest_theirs];
         let resp = build(&rows, &[], Some(ours), None);
         assert_eq!(resp.covered_from_unix, STARTED);
         assert_eq!(
