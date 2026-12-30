@@ -984,6 +984,7 @@ fn one_victim_work(total: u64, coverage: &Coverage) -> super::Work {
         extra: vec![false; 3],
         providers: vec![None; 3],
         no_uncovered: vec![false; 3],
+        last_resort: vec![false; 3],
         front_first: false,
         hash: [0; 32],
         coverage_reach: u64::MAX,
@@ -5776,6 +5777,149 @@ async fn a_late_holder_takes_a_free_lane() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Static lanes: discovery finds nothing new, and an origin round finds
+/// `origins`.
+struct OriginsBehind<'a> {
+    inner: &'a StaticSources<ScriptedSource>,
+    origins: Vec<crate::Holder>,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::SourceProvider for OriginsBehind<'_> {
+    type Source = ScriptedSource;
+
+    fn discover(&self, _hash: [u8; 32]) -> crate::SourceFuture<'_, Vec<crate::Holder>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn has_origins(&self) -> bool {
+        true
+    }
+
+    fn discover_origins(&self, _hash: [u8; 32]) -> crate::SourceFuture<'_, Vec<crate::Holder>> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let found = self.origins.clone();
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn connect<'b>(
+        &'b self,
+        holder: &'b crate::Holder,
+        ended: &'b tokio_util::sync::CancellationToken,
+    ) -> crate::SourceFuture<'b, StreamCandidate<ScriptedSource>> {
+        self.inner.connect(holder, ended)
+    }
+}
+
+/// `holder` as an origin of last resort.
+fn as_origin(holder: crate::Holder) -> crate::Holder {
+    crate::Holder {
+        last_resort: true,
+        ..holder
+    }
+}
+
+/// A download loses its only node midway. The origin finishes it, from the
+/// bytes the node did not deliver.
+#[tokio::test(start_paused = true)]
+async fn an_origin_finishes_a_download_its_nodes_left() -> anyhow::Result<()> {
+    let data = blob(8 * MIB as usize);
+    let (la, lb) = (
+        Arc::new(PoolLedger::new(Cumulative::default())),
+        Arc::new(PoolLedger::new(Cumulative::default())),
+    );
+    let node = dead_after_first_mib(&data, &la)?;
+    let origin = ScriptedSource::new(data.clone())?.paying(Arc::clone(&lb));
+    let (root, total) = (node.root(), node.total_bytes());
+    let lanes = StaticSources::new(vec![
+        candidate(node, la, 0xA1, None),
+        candidate(origin.clone(), lb, 0xB2, None),
+    ])?;
+    let provider = OriginsBehind {
+        inner: &lanes,
+        origins: vec![as_origin(holder_of(&lanes, 0xB2)?)],
+        asked: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let (store, dir) = fresh_store(root, total);
+    acquire_over(&store, &provider, vec![holder_of(&lanes, 0xA1)?], root, 4).await?;
+    store.finalize().await?;
+    assert_eq!(std::fs::read(dir.path().join("b"))?, data);
+    assert_eq!(provider.asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        (1..total).contains(&origin.delivered_bytes()),
+        "the origin delivers only the rest: {}",
+        origin.delivered_bytes()
+    );
+    Ok(())
+}
+
+/// A node joins while an origin serves the whole blob. The origin's lane does
+/// not use up the one lane the fetch may run, and the node takes over work.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_returns_takes_work_from_an_origin() -> anyhow::Result<()> {
+    let data = blob(32 * MIB as usize);
+    let (la, lb) = (
+        Arc::new(PoolLedger::new(Cumulative::default())),
+        Arc::new(PoolLedger::new(Cumulative::default())),
+    );
+    let origin = busy(&data, &la)?;
+    let node = ScriptedSource::new(data.clone())?.paying(Arc::clone(&lb));
+    let (root, total) = (origin.root(), origin.total_bytes());
+    let lanes = StaticSources::new(vec![
+        candidate(origin, la, 0xA1, None),
+        candidate(node.clone(), lb, 0xB2, None),
+    ])?;
+    let provider = Arriving::new(
+        &lanes,
+        vec![(Duration::from_secs(1), holder_of(&lanes, 0xB2)?)],
+        Vec::new(),
+    );
+    let (store, dir) = fresh_store(root, total);
+    let start = vec![as_origin(holder_of(&lanes, 0xA1)?)];
+    acquire_over(&store, &provider, start, root, 1).await?;
+    store.finalize().await?;
+    assert_eq!(std::fs::read(dir.path().join("b"))?, data);
+    assert!(node.delivered_bytes() > 0, "the node delivered");
+    Ok(())
+}
+
+/// While a node's lane runs, an origin's lane takes no queued range and no
+/// steal, and what only it covers counts as uncovered, so the node takes it.
+/// Beside a node barred from pull-through, the origin works as any lane.
+#[test]
+fn an_origin_lane_stands_aside_for_a_node() -> anyhow::Result<()> {
+    use decdn_bao_range::align_range;
+
+    let total = 2 * DISCOVERY_BLOCK_BYTES;
+    let queued = align_range(DISCOVERY_BLOCK_BYTES, 0, total)?;
+    let mut work = super::Work::new([queued.clone()].into(), [0; 32], false);
+    let origin = work.add_lane(None, total);
+    let node = work.add_lane(Some(cov(2, &[0])), total);
+    work.set_last_resort(origin, true);
+    let whole = cov(2, &[0, 1]);
+    let all = [(0, total)];
+
+    assert!(work.pick(origin, total, &whole, true, &all)?.is_none());
+    assert!(!work.steal_due(origin, total, &whole, &all)?);
+    assert!(work.uncovered(total));
+    let picked = work.pick(node, total, &cov(2, &[0]), true, &all)?;
+    assert!(picked.is_some_and(|p| p.uncovered));
+
+    // The node ends, so the origin works again.
+    work.clear(node)?;
+    work.pending.push_back(queued.clone());
+    work.park(node);
+    assert!(work.pick(origin, total, &whole, true, &all)?.is_some());
+
+    // A node that may serve only its own blocks cannot take the queue.
+    work.clear(origin)?;
+    work.pending.push_back(queued);
+    work.revive(node);
+    work.set_no_uncovered(node, true);
+    assert!(work.pick(origin, total, &whole, true, &all)?.is_some());
+    Ok(())
+}
+
 /// #2303: a holder of only the last block arrives while the full holder
 /// streams the whole blob as one range. It steals from inside its block,
 /// and the stolen part is fetched once.
@@ -7174,6 +7318,7 @@ impl SlotSources {
             coverage: None,
             rank: 0.0,
             discovered_holder: true,
+            last_resort: false,
         }
     }
 
@@ -8140,6 +8285,7 @@ async fn a_size_opens_lane_adopts_its_primed_pull_beside_a_lane_that_builds_at_o
         coverage: None,
         rank: 0.0,
         discovered_holder: true,
+        last_resort: false,
     }];
     holders.extend(inner.holders().into_iter().map(|holder| crate::Holder {
         rank: 1.0,

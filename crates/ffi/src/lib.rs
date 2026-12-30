@@ -92,6 +92,12 @@ pub struct ClientConfig {
     /// under a fifth of this deposit is not topped up.
     #[uniffi(default = None)]
     pub deposit: Option<u64>,
+    /// The address of the `OriginAssignment` contract, on the chain the nodes
+    /// are registered on. With it, a download whose URI names a namespace
+    /// asks that namespace's origins once no node serves it. `None` leaves
+    /// that fallback out.
+    #[uniffi(default = None)]
+    pub origin_assignment: Option<String>,
 }
 
 impl TryFrom<ClientConfig> for Settings {
@@ -107,6 +113,11 @@ impl TryFrom<ClientConfig> for Settings {
                 rpc_url: config.governance_rpc_url,
                 chain_id: config.governance_chain_id,
                 operator_registry: parse("operator_registry", &config.operator_registry)?,
+                origin_assignment: config
+                    .origin_assignment
+                    .as_deref()
+                    .map(|address| parse("origin_assignment", address))
+                    .transpose()?,
             },
             vec![PaymentPoolChain {
                 rpc_url: config.payment_rpc_url,

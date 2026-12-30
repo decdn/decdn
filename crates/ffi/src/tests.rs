@@ -36,6 +36,7 @@ fn config(dir: &tempfile::TempDir) -> ClientConfig {
         relay_urls: vec!["https://relay.example".to_owned()],
         max_rate_per_mb: 25,
         deposit: None,
+        origin_assignment: None,
     }
 }
 

@@ -27,14 +27,15 @@ use crate::funding::PoolFunder;
 use crate::lanes::{
     FaceLaneHandle, LaneDeps, LanePayer, build_multi_lane, lane_target, queue_face_watermarks,
 };
+use crate::origins::ask_origins;
 use crate::session::{DiscoveryOptions, ProxyWarmingParams};
 use crate::sink::PullReader;
 use crate::source::{PrimedSource, SourceFuture, SourceStream};
 use crate::stream_cap::LaneStreamCap;
 use crate::streamer::stream_pacer;
 use crate::targets::{
-    Answer, LateOpens, OpenOpts, OpenOutcome, OpenSpec, OpenedSlot, ResolvedTargets, cancel_all,
-    now_secs, open_pinned, resolve_target_node, spawn_harvest,
+    Answer, LateOpens, OpenOpts, OpenOutcome, OpenSpec, OpenedSlot, ResolveConfigFault,
+    ResolvedTargets, cancel_all, now_secs, open_pinned, resolve_target_node, spawn_harvest,
 };
 use crate::{
     CredentialSlot, Holder, LaneLease, LaneLedgers, OpenedStream, PeerHealth, PeerSource,
@@ -270,6 +271,12 @@ pub struct LaneSources<'a, P> {
     /// address: its first verified quote, under the fetch's
     /// `max_rate_per_mb`. Every lane built for the provider holds a clone.
     ceilings: Mutex<HashMap<Address, RateCeiling>>,
+    /// The configuration fault the nodes' latest round ended with, until the
+    /// origins are asked ([`ResolveConfigFault`]).
+    config_fault: Mutex<Option<String>>,
+    /// What the last origin round found
+    /// ([`SourceProvider::origins_note`]).
+    origins_note: Mutex<Option<String>>,
 }
 
 impl<P> std::fmt::Debug for LaneSources<'_, P> {
@@ -318,6 +325,8 @@ where
             late: Mutex::new(None),
             answers: Mutex::new(Vec::new()),
             ceilings: Mutex::new(HashMap::new()),
+            config_fault: Mutex::new(None),
+            origins_note: Mutex::new(None),
         }
     }
 
@@ -338,7 +347,10 @@ where
     /// ([`Self::file_answers`]). Each holder's verified quote in `targets` is
     /// its first quote in the fetch, unless it has one ([`RateCeiling`]).
     /// Each registry row an answer refuted gets a failure in the peer store.
+    /// An origin round's answers ([`ResolvedTargets::last_resort`]) never go
+    /// there: the store's fast path would then pick an origin before a node.
     pub fn holders_from(&self, targets: &ResolvedTargets) -> Vec<Holder> {
+        self.set_config_fault(targets.config_fault.clone());
         if let Some(hint) = targets.size_hint {
             *self
                 .size_hint
@@ -348,10 +360,12 @@ where
         if let Some(late) = targets.late.take() {
             *self.late.lock().unwrap_or_else(PoisonError::into_inner) = Some(late);
         }
-        self.answers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend(targets.answers.iter().cloned());
+        if !targets.last_resort {
+            self.answers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(targets.answers.iter().cloned());
+        }
         for &operator in &targets.refuted {
             self.file(PeerEvent::Failure {
                 operator,
@@ -386,6 +400,67 @@ where
             }
         }
         holders
+    }
+
+    /// Whether the fetch asks origins at all ([`ChainConfig::asks_origins`]).
+    ///
+    /// [`ChainConfig::asks_origins`]: crate::session::ChainConfig::asks_origins
+    fn asks_origins(&self) -> bool {
+        self.deps
+            .chain
+            .asks_origins(self.deps.namespace_id, self.discovery)
+    }
+
+    /// Keep `fault` as what the nodes' latest round ended with.
+    fn set_config_fault(&self, fault: Option<String>) {
+        *self
+            .config_fault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = fault;
+    }
+
+    /// Ask the origins of the fetch's namespace ([`ask_origins`]) and name the
+    /// ones that answer. With none, the configuration fault the nodes' latest
+    /// round ended with is the error.
+    async fn ask_origins(&self, hash: [u8; 32]) -> anyhow::Result<Vec<Holder>> {
+        let Some(origin_assignment) = self.deps.chain.governance.origin_assignment else {
+            return Ok(Vec::new());
+        };
+        let ctx = self.discovery_ctx().await?;
+        let spec = OpenSpec {
+            conns: self.deps.connections,
+            ctx: &ctx,
+            namespace_id: self.deps.namespace_id,
+            span: (0, 0),
+            max_rate_per_mb: self.deps.max_rate_per_mb,
+        };
+        let round = ask_origins(
+            self.deps.chain,
+            origin_assignment,
+            self.relays.first(),
+            hash,
+            spec,
+        )
+        .await;
+        *self
+            .origins_note
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(round.note);
+        let fault = self
+            .config_fault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        match (round.targets, fault) {
+            (Ok(Some(targets)), _) => {
+                // As after a rediscovery: each lane opens its own legs.
+                cancel_all(targets.opened.take());
+                Ok(self.holders_from(&targets))
+            }
+            (_, Some(fault)) => Err(anyhow::Error::new(ResolveConfigFault(fault))),
+            (Ok(None), None) => Ok(Vec::new()),
+            (Err(err), None) => Err(err),
+        }
     }
 
     /// The context and span a discovery open of this fetch sends: the payer's
@@ -1084,10 +1159,39 @@ where
                 hash,
                 open,
             )
-            .await?;
+            .await
+            .inspect_err(|err| {
+                self.set_config_fault(
+                    err.downcast_ref::<ResolveConfigFault>()
+                        .map(|fault| fault.0.clone()),
+                );
+            })?;
             // A rediscovery adopts no stream: each lane opens its own legs.
             cancel_all(targets.opened.take());
             Ok(self.holders_from(&targets))
+        })
+    }
+
+    /// A node routed to another payment pool is served in that pool's pass, so
+    /// only the last pass asks the origins.
+    fn has_origins(&self) -> bool {
+        self.asks_origins() && self.deps.passes.next().is_none()
+    }
+
+    fn discover_origins(&self, hash: [u8; 32]) -> SourceFuture<'_, Vec<Holder>> {
+        Box::pin(self.ask_origins(hash))
+    }
+
+    fn origins_note(&self) -> Option<String> {
+        let asked = self
+            .origins_note
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        asked.or_else(|| {
+            (crate::origins::wanted(self.deps.namespace_id, self.discovery.pinned.is_some())
+                && !self.asks_origins())
+            .then(|| crate::origins::NOT_CONFIGURED.to_owned())
         })
     }
 
@@ -1102,6 +1206,7 @@ where
             tail,
             best_holder_rtt_ms,
             warming,
+            last_resort,
         } = self
             .late
             .lock()
@@ -1117,15 +1222,18 @@ where
                             at_secs: now_secs(),
                         });
                     }
-                    if let Some(sample) = outcome.sample() {
+                    if let Some(sample) = outcome.sample()
+                        && !last_resort
+                    {
                         self.answers
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .push((sample, conn));
                     }
-                    if let Some(holder) = late_join(outcome, &mut best, warming)
+                    if let Some(mut holder) = late_join(outcome, &mut best, warming)
                         .and_then(|join| self.register_late(join))
                     {
+                        holder.last_resort = last_resort;
                         return Some((holder, (tail, best)));
                     }
                 }
@@ -1283,6 +1391,7 @@ pub(crate) fn admit_late(
                 coverage: Some(discovered.coverage),
                 rank: discovered.rtt_ms,
                 discovered_holder: true,
+                last_resort: false,
             };
             (discovered.candidate, holder)
         }
@@ -1292,6 +1401,7 @@ pub(crate) fn admit_late(
                 coverage: None,
                 rank: proxy.rtt_ms,
                 discovered_holder: false,
+                last_resort: false,
             };
             let candidate = NodeCandidate {
                 node_id: proxy.node_id,
@@ -1374,6 +1484,7 @@ pub(crate) fn holders_from(
             discovered_holder: targets.pinned || coverage.is_some(),
             coverage,
             rank: rtt_ms,
+            last_resort: targets.last_resort,
         });
         nodes.insert(candidate.operator, candidate.clone());
     }

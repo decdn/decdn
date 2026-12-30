@@ -69,6 +69,34 @@ fn keystore_password_file_flows_through_and_defaults_to_none() {
     );
 }
 
+/// The origin fallback reads the config's `OriginAssignment`. It is optional:
+/// absent or empty leaves the fallback out, and a zero address is refused.
+#[test]
+fn the_origin_assignment_address_is_optional() {
+    let resolved = |line: &str| {
+        let file = config(&format!(
+            "[blockchain]\nrpc_url = \"http://config:8545\"\n\
+             payment_chains = [{{ rpc_url = \"http://config:8545\", payment_pools = [\"0x3333333333333333333333333333333333333333\"] }}]\n\
+             operator_registry_address = \"0x4444444444444444444444444444444444444444\"\n{line}\n"
+        ));
+        resolve_chain(&common(), &file).map(|r| r.config.governance.origin_assignment)
+    };
+    assert_eq!(resolved("").unwrap(), None);
+    assert_eq!(resolved("origin_assignment_address = \"\"").unwrap(), None);
+    assert_eq!(
+        resolved("origin_assignment_address = \"0x5555555555555555555555555555555555555555\"")
+            .unwrap(),
+        Some(Address::repeat_byte(0x55))
+    );
+    let zero =
+        resolved("origin_assignment_address = \"0x0000000000000000000000000000000000000000\"");
+    assert!(
+        zero.unwrap_err()
+            .to_string()
+            .contains("origin_assignment_address")
+    );
+}
+
 /// `-o -` streams to stdout; every other path — including a file literally
 /// named `-` addressed as `./-` — writes to disk. Only the exact single-dash
 /// output selects the stdout stream (#1848 4b).

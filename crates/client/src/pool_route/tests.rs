@@ -117,6 +117,17 @@ fn each_pass_admits_only_the_nodes_routed_to_it() {
     assert_eq!(passes.next(), None);
 }
 
+/// A pass that cannot move on is the last, though a node waits elsewhere.
+#[test]
+fn a_pass_ended_here_has_no_next() {
+    let passes = passes(&[a(), b()]);
+    passes.start(a());
+    assert!(!passes.admits(a(), provider(2), Some(&hint(&[b()]))));
+    assert_eq!(passes.next(), Some(b()));
+    passes.end_here();
+    assert_eq!(passes.next(), None);
+}
+
 #[test]
 fn a_rediscovered_node_stays_admitted_in_its_pass() {
     let passes = passes(&[a()]);

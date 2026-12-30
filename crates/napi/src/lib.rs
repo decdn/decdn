@@ -112,6 +112,8 @@ pub struct ClientConfig {
     pub max_rate_per_mb: Option<f64>,
     /// What a download out of the key's own USDC deposits, in micro-USDC.
     pub deposit: Option<f64>,
+    /// The address of the `OriginAssignment` contract, for the origin fallback.
+    pub origin_assignment: Option<String>,
 }
 
 impl TryFrom<ClientConfig> for decdn_ffi::ClientConfig {
@@ -132,6 +134,7 @@ impl TryFrom<ClientConfig> for decdn_ffi::ClientConfig {
                 .deposit
                 .map(|deposit| whole("deposit", deposit))
                 .transpose()?,
+            origin_assignment: config.origin_assignment,
         })
     }
 }

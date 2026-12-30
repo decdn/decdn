@@ -178,6 +178,7 @@ impl Terms {
             coverage: Some(self.candidate.coverage.clone()),
             rank,
             discovered_holder: true,
+            last_resort: false,
         }
     }
 }

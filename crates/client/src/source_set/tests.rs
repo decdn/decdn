@@ -18,6 +18,7 @@ fn holder(provider: Address, rtt_ms: f64) -> Holder {
         coverage: None,
         rank: rtt_ms,
         discovered_holder: true,
+        last_resort: false,
     }
 }
 
@@ -1742,4 +1743,254 @@ async fn a_timestamp_refusal_after_bytes_landed_is_an_ordinary_source_fault() {
         vec![A],
         "an admission-time 0x04 declines without a stamp"
     );
+}
+
+const O: Address = Address::repeat_byte(0x0F);
+const NOTE: &str = "1 origin(s) of namespace 7 were asked too";
+
+/// An origin the fetch asked as a last resort.
+fn origin(provider: Address, rtt_ms: f64) -> Holder {
+    Holder {
+        last_resort: true,
+        ..holder(provider, rtt_ms)
+    }
+}
+
+/// A provider whose fetch may ask origins.
+struct WithOrigins;
+
+impl SourceProvider for WithOrigins {
+    type Source = ScriptedSource;
+    fn discover(&self, _hash: [u8; 32]) -> SourceFuture<'_, Vec<Holder>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn has_origins(&self) -> bool {
+        true
+    }
+    fn origins_note(&self) -> Option<String> {
+        Some(NOTE.to_owned())
+    }
+    fn connect<'a>(
+        &'a self,
+        _holder: &'a Holder,
+        _ended: &'a tokio_util::sync::CancellationToken,
+    ) -> SourceFuture<'a, StreamCandidate<ScriptedSource>> {
+        Box::pin(async { anyhow::bail!("tests call lane_built directly") })
+    }
+}
+
+fn refused(error: decdn_protocol::client::StreamError) -> anyhow::Error {
+    anyhow::Error::new(crate::UpstreamRefused::mid_stream(error))
+}
+
+/// No refusal class blocks the origins, and neither does a stall or a dead
+/// node: each says only that this node will not serve. The set looks for
+/// other nodes first, and never ends before the origins were asked.
+#[test]
+fn every_way_a_node_fails_reaches_the_origins() {
+    use decdn_protocol::client::{StreamError, VoucherRejectReason};
+    let faults: Vec<(&str, anyhow::Error)> = vec![
+        ("not found", refused(StreamError::NotFound)),
+        (
+            "declined, as for a takedown",
+            refused(StreamError::Declined),
+        ),
+        ("unfunded", refused(StreamError::Unfunded)),
+        ("bad signature", rejected(VoucherRejectReason::BadSignature)),
+        (
+            "pool exhausted",
+            rejected(VoucherRejectReason::PoolExhausted),
+        ),
+        (
+            "clock skew",
+            anyhow::Error::new(crate::UpstreamTimestampRejected { label: None }),
+        ),
+        (
+            "over the ceiling",
+            crate::RateAboveCeiling::over_ceiling(9, 1),
+        ),
+        (
+            "rate limited",
+            anyhow::Error::new(crate::UpstreamRateLimited { label: None }),
+        ),
+        (
+            "another operator",
+            anyhow::Error::new(crate::OperatorMismatch { lane: A, signed: B }),
+        ),
+        ("unverified", anyhow::Error::new(crate::UnverifiedAnswer)),
+        (
+            "stalled",
+            anyhow::Error::new(crate::PullStalled {
+                after: Duration::from_secs(10),
+            }),
+        ),
+        ("unreachable", anyhow::anyhow!("connection lost")),
+    ];
+    for (class, fault) in faults {
+        let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), vec![holder(A, 1.0)]);
+        let now = Instant::now();
+        set.record_fault(A, &fault, None, now, U256::ZERO);
+        assert!(
+            !set.wants_origins(now, U256::ZERO, false),
+            "{class}: a fresh discovery comes first"
+        );
+        assert!(
+            set.exhausted(U256::ZERO, false).is_none(),
+            "{class}: the fetch goes on"
+        );
+        assert!(
+            set.wants_discovery(now, U256::ZERO, 0, false),
+            "{class}: the set looks for other nodes"
+        );
+        set.discovery_done(Ok(vec![holder(A, 1.0)]), now, U256::ZERO);
+        assert!(set.wants_origins(now, U256::ZERO, false), "{class}");
+        assert!(set.exhausted(U256::ZERO, false).is_none(), "{class}");
+        set.origins_done(Ok(vec![origin(O, 90.0)]));
+        assert!(
+            set.next_to_start(now, U256::ZERO, &HashSet::new())
+                .is_some_and(|h| h.provider == O),
+            "{class}: the origin starts"
+        );
+    }
+}
+
+/// Nobody answered at all: the set has no holder, and the origins are asked
+/// after the discovery, whether it failed or found nothing.
+#[test]
+fn a_set_with_no_holder_asks_the_origins_after_a_discovery() {
+    for found in [Ok(Vec::new()), Err(anyhow::anyhow!("no node answered"))] {
+        let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), Vec::new());
+        let now = Instant::now();
+        assert!(!set.wants_origins(now, U256::ZERO, false));
+        set.discovery_done(found, now, U256::ZERO);
+        assert!(set.wants_origins(now, U256::ZERO, false));
+        // One round for each discovery: the next waits for its backoff.
+        set.origins_done(Ok(Vec::new()));
+        assert!(!set.wants_origins(now, U256::ZERO, false));
+        assert!(!set.wants_discovery(now, U256::ZERO, 0, false));
+    }
+}
+
+/// A provider with no origins (no namespace, a pinned node, no contract
+/// address) never asks, and its exhausted set ends as it always does.
+#[test]
+fn a_provider_with_no_origins_ends_without_them() {
+    let p = provider(vec![]);
+    let mut set = SourceSet::new(&p, [0; 32], Arc::default(), vec![holder(A, 1.0)]);
+    let now = Instant::now();
+    let declined = refused(decdn_protocol::client::StreamError::Declined);
+    set.record_fault(A, &declined, None, now, U256::ZERO);
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    assert!(!set.wants_origins(now, U256::ZERO, false));
+    assert!(
+        set.exhausted(U256::ZERO, false)
+            .is_some_and(|e| e.downcast_ref::<super::NoNodeWillServe>().is_some())
+    );
+}
+
+/// A node that can start keeps the origins out, and so does one that waits
+/// only on this side: a failed lane build says nothing of the node.
+#[test]
+fn a_usable_node_keeps_the_origins_out() {
+    let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), vec![holder(A, 1.0)]);
+    let now = Instant::now();
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    assert!(!set.wants_origins(now, U256::ZERO, false));
+    let _ = set.lane_built(A, Err(anyhow::anyhow!("rpc timed out")), now);
+    assert!(
+        set.next_to_start(now, U256::ZERO, &HashSet::new())
+            .is_none()
+    );
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    assert!(!set.wants_origins(now, U256::ZERO, false));
+    // A known origin waits for that node too.
+    set.origins_done(Ok(vec![origin(O, 1.0)]));
+    assert!(set.nodes_in_play(now, U256::ZERO, &HashSet::new()));
+}
+
+/// A node starts before any origin, however near the origin is. An operator
+/// the fetch knows as a node stays one when the origin round names it too.
+#[test]
+fn nodes_start_before_origins() {
+    let mut set = SourceSet::new(
+        &WithOrigins,
+        [0; 32],
+        Arc::default(),
+        vec![origin(O, 1.0), holder(A, 200.0)],
+    );
+    let now = Instant::now();
+    let first = set.next_to_start(now, U256::ZERO, &HashSet::new());
+    assert_eq!(first.map(|h| h.provider), Some(A));
+    set.origins_done(Ok(vec![origin(A, 5.0)]));
+    assert!(!set.is_last_resort(A));
+    // An origin a later discovery reports as a node becomes one.
+    set.discovery_done(Ok(vec![holder(O, 1.0)]), now, U256::ZERO);
+    assert!(!set.is_last_resort(O));
+}
+
+/// The origins refuse too: the fetch ends at once, naming the refusals and
+/// that the origins were asked.
+#[test]
+fn a_fetch_the_origins_refuse_too_says_so() -> anyhow::Result<()> {
+    let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), vec![holder(A, 1.0)]);
+    let now = Instant::now();
+    let declined = refused(decdn_protocol::client::StreamError::Declined);
+    set.record_fault(A, &declined, None, now, U256::ZERO);
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    set.origins_done(Ok(vec![origin(O, 1.0)]));
+    assert!(set.exhausted(U256::ZERO, false).is_none());
+    set.record_fault(O, &declined, None, now, U256::ZERO);
+    let err = set
+        .exhausted(U256::ZERO, false)
+        .ok_or_else(|| anyhow::anyhow!("every source declined"))?;
+    anyhow::ensure!(
+        err.downcast_ref::<super::NoNodeWillServe>().is_some(),
+        "{err:#}"
+    );
+    anyhow::ensure!(format!("{err:#}").starts_with(NOTE), "{err:#}");
+    Ok(())
+}
+
+/// With every node priced out, the origins are asked before the set reports
+/// it: the recovery step that follows sends a transaction.
+#[test]
+fn the_origins_are_asked_before_a_funding_step() {
+    let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), vec![holder(A, 1.0)]);
+    let now = Instant::now();
+    // The discovery ran while the node still served.
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    set.origins_not_due();
+    let unfunded = refused(decdn_protocol::client::StreamError::Unfunded);
+    set.record_fault(A, &unfunded, None, now, U256::ZERO);
+    assert!(set.exhausted(U256::ZERO, false).is_none());
+    assert!(set.wants_origins(now, U256::ZERO, false));
+    set.origins_done(Ok(Vec::new()));
+    assert!(
+        set.exhausted(U256::ZERO, false)
+            .is_some_and(|e| e.downcast_ref::<NoAffordableSource>().is_some())
+    );
+}
+
+/// A configuration fault the origins could not get past ends a set with no
+/// holder, and no other set.
+#[test]
+fn a_config_fault_ends_only_a_set_with_no_holder() {
+    use crate::targets::ResolveConfigFault;
+    let fault = || {
+        Err(anyhow::Error::new(ResolveConfigFault(
+            "bad registry".into(),
+        )))
+    };
+    let now = Instant::now();
+    let mut empty = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), Vec::new());
+    empty.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    empty.origins_done(fault());
+    assert!(
+        empty
+            .exhausted(U256::ZERO, false)
+            .is_some_and(|e| e.downcast_ref::<ResolveConfigFault>().is_some())
+    );
+    let mut held = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), vec![holder(A, 1.0)]);
+    held.origins_done(fault());
+    assert!(held.exhausted(U256::ZERO, false).is_none());
 }

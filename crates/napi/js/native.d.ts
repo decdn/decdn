@@ -81,6 +81,8 @@ export interface ClientConfig {
   maxRatePerMb?: number
   /** What a download out of the key's own USDC deposits, in micro-USDC. */
   deposit?: number
+  /** The address of the `OriginAssignment` contract, for the origin fallback. */
+  originAssignment?: string
 }
 
 /** One file of a bundle that could not be downloaded. */

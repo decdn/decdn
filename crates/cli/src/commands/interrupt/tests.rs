@@ -107,6 +107,17 @@ fn a_command_with_no_dropped_open_ends_as_it_did() {
     assert_eq!(stop_exit(&err), Some(GAVE_UP_EXIT));
 }
 
+/// A give-up says what the namespace's origins did, beside its re-run advice.
+#[test]
+fn a_give_up_names_the_origins() {
+    let err = gave_up().context(OriginsNote("2 origin(s) were asked too".to_owned()));
+    assert_eq!(
+        stop_message(&err).unwrap(),
+        "no progress for 10m; rerun to resume\n2 origin(s) were asked too"
+    );
+    assert_eq!(stop_exit(&err), Some(GAVE_UP_EXIT));
+}
+
 /// A `decdn get` run without `-o` names the directory to run it again from,
 /// which its relative destination and `.partial` state resolve against, so a
 /// re-run from elsewhere does not start over and pay again.

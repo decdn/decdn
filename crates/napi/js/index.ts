@@ -56,6 +56,13 @@ export interface ClientConfig {
    * this deposit is not topped up.
    */
   deposit?: number;
+  /**
+   * The address of the `OriginAssignment` contract, on the chain the nodes are
+   * registered on. With it, a download whose URI names a namespace asks that
+   * namespace's origins once no node serves it. Left out, there is no such
+   * fallback.
+   */
+  originAssignment?: string;
 }
 
 /**
@@ -309,6 +316,7 @@ const SETTINGS: Record<keyof ClientConfig, true> = {
   relayUrls: true,
   maxRatePerMb: true,
   deposit: true,
+  originAssignment: true,
 };
 
 const PAY_OPTIONS: Record<keyof PayOptions, true> = {

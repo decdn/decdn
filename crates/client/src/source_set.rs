@@ -70,6 +70,11 @@ pub struct Holder {
     /// [`ABSENT_AFTER_NOT_FOUND`] such answers with no verified byte between
     /// them.
     pub discovered_holder: bool,
+    /// The holder is an origin of the blob's namespace, asked because no
+    /// participating node serves the blob (ADR 012 § Origin fallback). It
+    /// starts only while no node can take the work. An operator the fetch
+    /// already knows as a node stays one.
+    pub last_resort: bool,
 }
 
 /// The range a lane held when it faulted ([`SourceSet::record_fault`]).
@@ -147,6 +152,29 @@ pub trait SourceProvider: Send + Sync {
 
     /// Find the current holders of `hash` and open them.
     fn discover(&self, hash: [u8; 32]) -> SourceFuture<'_, Vec<Holder>>;
+
+    /// Whether the set may ask the origins of the blob's namespace once no
+    /// other source can serve it ([`Self::discover_origins`]). `false`, the
+    /// default, is a provider with no such fallback.
+    fn has_origins(&self) -> bool {
+        false
+    }
+
+    /// Find the origins of the blob's namespace and open them. Each returned
+    /// holder is a [`Holder::last_resort`]. A [`ResolveConfigFault`] says the
+    /// nodes' answers did not verify and no origin serves either: a set with
+    /// no holder ends with it.
+    ///
+    /// [`ResolveConfigFault`]: crate::targets::ResolveConfigFault
+    fn discover_origins(&self, _hash: [u8; 32]) -> SourceFuture<'_, Vec<Holder>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// What a failed fetch says about the origins: what the last origin round
+    /// found, or why none ran. `None` adds nothing.
+    fn origins_note(&self) -> Option<String> {
+        None
+    }
 
     /// Holders found after the set started, pushed as they are found. The
     /// stream ends when no more will come. The acquire loop takes it once,
@@ -241,6 +269,18 @@ impl<P: SourceProvider> SourceProvider for &P {
 
     fn discover(&self, hash: [u8; 32]) -> SourceFuture<'_, Vec<Holder>> {
         (**self).discover(hash)
+    }
+
+    fn has_origins(&self) -> bool {
+        (**self).has_origins()
+    }
+
+    fn discover_origins(&self, hash: [u8; 32]) -> SourceFuture<'_, Vec<Holder>> {
+        (**self).discover_origins(hash)
+    }
+
+    fn origins_note(&self) -> Option<String> {
+        (**self).origins_note()
     }
 
     fn arrivals(&self) -> Option<SourceStream<'_, Holder>> {
@@ -492,6 +532,15 @@ pub struct SourceSet<'p, P: SourceProvider> {
     /// failure. Gates the unanimous-stop bypass in [`Self::wants_discovery`]
     /// so a failing discovery still backs off instead of spinning.
     looked_at: Option<(U256, u64)>,
+    /// A discovery ended and nothing ran since: if it left the set with no
+    /// source that can serve, the origins are asked next
+    /// ([`Self::wants_origins`]).
+    origins_due: bool,
+    /// An origin round has run.
+    origins_asked: bool,
+    /// The configuration fault an origin round ended with, which ends a set
+    /// with no holder.
+    config_fault: Option<String>,
 }
 
 impl<P: SourceProvider> std::fmt::Debug for SourceSet<'_, P> {
@@ -540,6 +589,9 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             mark_epoch: 0,
             discovered_at: None,
             looked_at: None,
+            origins_due: false,
+            origins_asked: false,
+            config_fault: None,
         };
         set.merge(holders);
         set
@@ -587,8 +639,9 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
         self.holders.iter().find(|h| h.provider == provider)
     }
 
-    /// The nearest source that may start now and is not already `running`. A
-    /// source that declined this fetch never starts again.
+    /// The nearest source that may start now and is not already `running`,
+    /// every node before any origin of last resort. A source that declined
+    /// this fetch never starts again.
     #[must_use]
     pub fn next_to_start(
         &self,
@@ -612,8 +665,108 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
                     .is_none_or(|at| now >= *at)
             })
             .filter(|h| self.health.usable(h.provider, now, deposit))
-            .min_by(|a, b| a.rank.total_cmp(&b.rank))
+            .min_by(|a, b| {
+                a.last_resort
+                    .cmp(&b.last_resort)
+                    .then(a.rank.total_cmp(&b.rank))
+            })
             .cloned()
+    }
+
+    /// Whether `provider` is an origin of last resort.
+    #[must_use]
+    pub fn is_last_resort(&self, provider: Address) -> bool {
+        self.holder(provider).is_some_and(|h| h.last_resort)
+    }
+
+    /// Whether some node may still take any work, so an origin waits: it is
+    /// `active`, or it is usable and waits only on this side (a lane build to
+    /// retry, a stream permit). A node barred from pull-through does not
+    /// count: it may be unable to take the work left.
+    #[must_use]
+    pub fn nodes_in_play(&self, now: Instant, deposit: U256, active: &HashSet<Address>) -> bool {
+        self.holders.iter().any(|h| {
+            !h.last_resort
+                && !self.no_pull_through(h.provider)
+                && (active.contains(&h.provider)
+                    || ((self.build_retry.contains_key(&h.provider)
+                        || self.start_retry.contains_key(&h.provider))
+                        && self.can_serve_now(h.provider, now, deposit)))
+        })
+    }
+
+    /// Whether `provider` is still in this fetch and neither cooling nor
+    /// priced out.
+    fn can_serve_now(&self, provider: Address, now: Instant, deposit: U256) -> bool {
+        !self.left_fetch(provider) && self.health.usable(provider, now, deposit)
+    }
+
+    /// Whether to ask the origins now (ADR 012 § Origin fallback). The caller
+    /// asks this only while no lane runs or builds. It holds when no known
+    /// source can serve the work left, whatever each one's reason (it refused,
+    /// it cools after a fault or a stall, it is priced out), and a discovery
+    /// has just ended without changing that. A source that waits only on this
+    /// side can serve.
+    #[must_use]
+    pub fn wants_origins(
+        &mut self,
+        now: Instant,
+        deposit: U256,
+        only_uncovered_left: bool,
+    ) -> bool {
+        if !self.provider.has_origins() {
+            return false;
+        }
+        let one_can_serve = self.holders.iter().any(|h| {
+            self.can_serve_now(h.provider, now, deposit)
+                && !(only_uncovered_left && self.no_pull_through(h.provider))
+        });
+        if one_can_serve {
+            self.origins_due = false;
+            return false;
+        }
+        // A price refusal starts no discovery at a deposit and mark epoch
+        // that already had one.
+        self.origins_due
+            || (!self.origins_asked
+                && self.discovered_at == Some((deposit, self.mark_epoch))
+                && (self.all_excluded(deposit, only_uncovered_left)
+                    || self.all_item_marked(only_uncovered_left)))
+    }
+
+    /// A lane runs or builds, so the last discovery no longer speaks for the
+    /// set: the origins wait for the next one.
+    pub const fn origins_not_due(&mut self) {
+        self.origins_due = false;
+    }
+
+    /// Record an origin round's result. Its holders join as last resorts.
+    pub fn origins_done(&mut self, found: anyhow::Result<Vec<Holder>>) {
+        self.origins_due = false;
+        self.origins_asked = true;
+        match found {
+            Ok(holders) => {
+                self.config_fault = None;
+                self.merge(holders);
+            }
+            Err(err) => {
+                tracing::debug!(error = %decdn_common::redact::sanitize_err_chain(&err), "the origins do not serve");
+                self.config_fault = err
+                    .downcast_ref::<crate::targets::ResolveConfigFault>()
+                    .map(|fault| fault.0.clone());
+            }
+        }
+    }
+
+    /// `err`, a fetch's final error, with what its provider says about the
+    /// origins ([`SourceProvider::origins_note`]) as its outermost context
+    /// ([`crate::OriginsNote`]).
+    #[must_use]
+    pub fn with_origins_note(&self, err: anyhow::Error) -> anyhow::Error {
+        match self.provider.origins_note() {
+            Some(note) => err.context(crate::OriginsNote(note)),
+            None => err,
+        }
     }
 
     /// The lane already built for `provider`.
@@ -1368,6 +1521,7 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             }
         }
         self.looked_at = Some((deposit, self.mark_epoch));
+        self.origins_due = true;
     }
 
     /// Merge holders the provider pushed ([`SourceProvider::arrivals`]). New
@@ -1408,6 +1562,11 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     /// The stop for an exhausted candidate set (ADR 039 §Failure handling), by
     /// the first rule that applies:
     ///
+    /// No rule applies before the origins were asked, when the provider has
+    /// any ([`SourceProvider::has_origins`]): rule 1 needs one origin round,
+    /// and rules 2 and 3 need one after the last discovery. A set with no
+    /// holder ends with the configuration fault its origin round returned.
+    ///
     /// 1. Every known source declined this fetch: [`NoNodeWillServe`] at once,
     ///    with no fresh discovery.
     /// 2. After a discovery at this deposit and mark epoch, every known source
@@ -1424,12 +1583,29 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     /// no work left lies inside the coverage of a barred holder.
     #[must_use]
     pub fn exhausted(&self, deposit: U256, only_uncovered_left: bool) -> Option<anyhow::Error> {
+        self.verdict(deposit, only_uncovered_left)
+            .map(|err| self.with_origins_note(err))
+    }
+
+    /// [`Self::exhausted`] before the origins' note is added.
+    fn verdict(&self, deposit: U256, only_uncovered_left: bool) -> Option<anyhow::Error> {
+        if self.provider.has_origins() && !self.origins_asked {
+            return None;
+        }
+        if self.holders.is_empty() {
+            return self
+                .config_fault
+                .clone()
+                .map(|fault| anyhow::Error::new(crate::targets::ResolveConfigFault(fault)));
+        }
         if self.all_declined(only_uncovered_left) {
             return Some(anyhow::Error::new(NoNodeWillServe {
                 reasons: self.decline_reasons.clone(),
             }));
         }
-        if self.holders.is_empty() || self.discovered_at != Some((deposit, self.mark_epoch)) {
+        if self.discovered_at != Some((deposit, self.mark_epoch))
+            || (self.provider.has_origins() && self.origins_due)
+        {
             return None;
         }
         if self.all_excluded(deposit, only_uncovered_left) {
@@ -1566,7 +1742,10 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
                 .iter_mut()
                 .find(|h| h.provider == holder.provider)
             {
-                Some(known) => *known = holder,
+                Some(known) => {
+                    holder.last_resort &= known.last_resort;
+                    *known = holder;
+                }
                 None => self.holders.push(holder),
             }
         }
@@ -1650,6 +1829,7 @@ impl<S> StaticSources<S> {
                 coverage: candidate.coverage.clone(),
                 rank: f64::from(u32::try_from(rank).unwrap_or(u32::MAX)),
                 discovered_holder: true,
+                last_resort: false,
             });
             anyhow::ensure!(
                 lanes.insert(provider, candidate).is_none(),

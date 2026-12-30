@@ -143,7 +143,7 @@ async fn poll_some<F: Future + Unpin>(fut: Option<&mut F>) -> F::Output {
 /// `select!`: it leaves the loop with the lane build in flight still in
 /// `connecting`, for [`first_open`] to drain ([`drain_builds`]). Each build
 /// gets `ended`, which fires once the open has ended.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // One `select!` over one state.
 async fn open_loop<'p, P, F, T, O, Fut>(
     sources: &mut SourceSet<'p, P>,
     stop: &StopPolicy,
@@ -174,6 +174,8 @@ where
     let mut opening: Option<(Address, u64, Pin<Box<Fut>>)> = None;
     let attempt = |provider, generation, lane| Some((provider, generation, Box::pin(open(lane))));
     let mut discovering: Option<SourceFuture<'p, Vec<Holder>>> = None;
+    // Whether `discovering` is an origin round rather than a discovery.
+    let mut asking_origins = false;
     loop {
         // A halt starts nothing more, so no lane build starts after it.
         stop.ensure_running()?;
@@ -184,7 +186,11 @@ where
         delegate.follow_swap(sources);
         if connecting.is_none() && opening.is_none() {
             let busy: HashSet<Address> = held_off.keys().copied().collect();
-            if let Some(holder) = sources.next_to_start(now, deposit, &busy) {
+            // An origin waits while a node this side holds off could serve.
+            if let Some(holder) = sources
+                .next_to_start(now, deposit, &busy)
+                .filter(|h| !h.last_resort || !sources.nodes_in_play(now, deposit, &busy))
+            {
                 match sources.cached_lane(holder.provider) {
                     Some(lane) => {
                         deposit = deposit.max(lane_deposit(&lane));
@@ -195,6 +201,12 @@ where
             }
         }
         let attempting = connecting.is_some() || opening.is_some();
+        if attempting {
+            sources.origins_not_due();
+        } else if discovering.is_none() && sources.wants_origins(now, deposit, false) {
+            asking_origins = true;
+            discovering = Some(sources.provider().discover_origins(sources.hash()));
+        }
         if !attempting
             && discovering.is_none()
             && let Some(err) = sources.exhausted(deposit, false)
@@ -266,10 +278,16 @@ where
             }
             found = poll_some(discovering.as_mut()), if discovering.is_some() => {
                 discovering = None;
-                sources.discovery_done(found, Instant::now(), deposit);
+                if std::mem::take(&mut asking_origins) {
+                    sources.origins_done(found);
+                } else {
+                    sources.discovery_done(found, Instant::now(), deposit);
+                }
             }
             () = sleep_until_opt(wake) => {}
-            gave_up = stop.expired() => return Err(anyhow::Error::new(gave_up)),
+            gave_up = stop.expired() => {
+                return Err(sources.with_origins_note(anyhow::Error::new(gave_up)));
+            }
             halted = stop.halted() => return Err(anyhow::Error::new(halted)),
         }
     }

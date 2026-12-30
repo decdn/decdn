@@ -1713,7 +1713,10 @@ impl<P: Provider + Clone> PullCtx<P> {
         hash: [u8; 32],
         first_leg: FirstLeg,
     ) -> anyhow::Result<ResolvedTargets> {
-        holders_or_none(self.resolve_entry_targets(hash, first_leg).await)
+        holders_or_none(
+            self.resolve_entry_targets(hash, first_leg).await,
+            self.chain.asks_origins(self.namespace_id, &self.discovery),
+        )
     }
 
     /// The context the run's discovery opens send

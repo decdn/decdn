@@ -139,6 +139,8 @@ struct PassState {
     /// Each node seen in a pass of another contract, by provider, with the
     /// contract it is routed to.
     routed: HashMap<Address, Deployment>,
+    /// The current pass is the last ([`PoolPasses::end_here`]).
+    last: bool,
 }
 
 impl PoolPasses {
@@ -203,12 +205,21 @@ impl PoolPasses {
         }
     }
 
+    /// Make the current pass the last, whatever nodes are routed elsewhere: a
+    /// stream that has begun to write cannot move to another pool.
+    pub fn end_here(&self) {
+        self.lock().last = true;
+    }
+
     /// The contract of the next pass: the first contract of the route whose
     /// pass has not started and that a node is routed to. `None` when no such
-    /// contract is left.
+    /// contract is left, or after [`Self::end_here`].
     #[must_use]
     pub fn next(&self) -> Option<Deployment> {
         let state = self.lock();
+        if state.last {
+            return None;
+        }
         self.route
             .order
             .iter()

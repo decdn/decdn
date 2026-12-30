@@ -55,7 +55,7 @@ use decdn_client::session::{
     PoolOpen, ProxyWarmingParams, PullSite,
 };
 use decdn_client::targets::{
-    OpenOpts, OpenSpec, ResolveConfigFault, holders_or_end, holders_or_none, resolve_target_node,
+    OpenOpts, OpenSpec, ResolveConfigFault, holders_or_none, resolve_or_end, resolve_target_node,
 };
 use decdn_client::unseal::{KeySet, UnsealReader};
 use decdn_client::{
@@ -255,6 +255,12 @@ pub(crate) fn resolve_chain(
         })?;
     let operator_registry =
         super::chain_ctx::parse_nonzero_address(&cb_raw, "operator_registry_address")?;
+    // Optional: without it, a fetch that no node serves asks no origins.
+    let origin_assignment = bc
+        .and_then(|b| b.origin_assignment_address.as_deref())
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| chain_ctx::parse_nonzero_address(raw, "origin_assignment_address"))
+        .transpose()?;
 
     let region = args
         .region
@@ -306,6 +312,7 @@ pub(crate) fn resolve_chain(
                 rpc_url: governance_rpc_url,
                 chain_id: governance_chain_id,
                 operator_registry,
+                origin_assignment,
             },
             payment_pools,
         )?,
@@ -1696,12 +1703,9 @@ pub(crate) async fn fetch_on(
     // The pool the discovery opens name. A failed chain read starts the
     // fetch with no holder, and the acquire loop's discovery asks again.
     let open_ctx = discovery_pool(host, &signer, &keys, passes.route().first()).await;
-    let start_from = if args.end_without_holder {
-        holders_or_end
-    } else {
-        holders_or_none
-    };
-    let resolved = start_from(match &open_ctx {
+    let asks_origins = chain.config.asks_origins(namespace_id, &discovery);
+    let start = (&chain.config, &chain.site);
+    let resolved = match &open_ctx {
         Ok(ctx) => {
             // A size an earlier fetch on the host proved is the first size,
             // and a pinned node is not opened for it.
@@ -1716,12 +1720,24 @@ pub(crate) async fn fetch_on(
                     max_rate_per_mb: common.max_rate_per_mb,
                 },
             };
-            resolve_target_node(&discovery, (&chain.config, &chain.site), relays, hash, open).await
+            if args.end_without_holder {
+                resolve_or_end(&discovery, start, relays, hash, open).await?
+            } else {
+                holders_or_none(
+                    resolve_target_node(&discovery, start, relays, hash, open).await,
+                    asks_origins,
+                )?
+            }
         }
-        Err(err) => Err(anyhow::anyhow!(
-            "could not name the pool the discovery opens pay from: {err:#}"
-        )),
-    })?;
+        Err(err) => {
+            let err =
+                anyhow::anyhow!("could not name the pool the discovery opens pay from: {err:#}");
+            if args.end_without_holder {
+                return Err(err);
+            }
+            holders_or_none(Err(err), asks_origins)?
+        }
+    };
     timings.mark(Mark::Resolved);
     // Read before the pass loop: the holders' rates as this resolve and the
     // peer store know them, for the estimate the first pass prints.
@@ -1850,10 +1866,6 @@ pub(crate) async fn fetch_on(
         if first {
             timings.set_holders_start(holders.len());
         }
-        // Set once no pass on another pool follows this one: the pass writes
-        // to a stream, whose bytes cannot be taken back, or the blob itself is
-        // the fault.
-        let last_pass = std::cell::Cell::new(false);
         // A fetch dropped by Ctrl-C queues every lane's vouchers for recording too.
         let on_drop = SettleOnDrop::new(|| sources.persist_watermarks_detached());
         let result = async {
@@ -1888,11 +1900,13 @@ pub(crate) async fn fetch_on(
             if args.unseal.is_some()
                 && let Err(err) = ensure_sealed_size(total_bytes.get())
             {
-                last_pass.set(true);
+                // The blob itself is the fault: no other pool helps.
+                passes.end_here();
                 return Err(err);
             }
             let landed = if streams {
-                last_pass.set(true);
+                // Bytes written to a stream cannot be taken back.
+                passes.end_here();
                 stream_out(
                     &deps,
                     &sources,
@@ -1943,7 +1957,7 @@ pub(crate) async fn fetch_on(
         }
         let result = result.map_err(|err| annotate(err, &sources.fault_context()));
         match next_pass(result, &mut replaced, streams) {
-            Some(Err(err)) if !last_pass.get() => match passes.next() {
+            Some(Err(err)) => match passes.next() {
                 // The nodes routed to another pool, and those that refused
                 // this one and named another, are paid in that pool's pass.
                 // A file pass resumes from the store beside the output.

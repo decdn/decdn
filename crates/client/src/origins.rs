@@ -1,0 +1,307 @@
+//! The origins of a namespace, the last sources a fetch asks (ADR 012 §
+//! Origin fallback).
+//!
+//! `OriginAssignment.getOrigins` names the operators seated for a namespace,
+//! and the `OperatorRegistry` row of each one names its node. An origin
+//! registers with no deposit and need not participate, so participation plays
+//! no part here. The origins are opened, verified and paid as any node is.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use alloy::primitives::{Address, U256};
+use alloy::providers::Provider;
+use anyhow::Context;
+use decdn_common::redact::{sanitize_err_chain, sanitize_error_sources};
+use decdn_incentive::operator_registry::OperatorRegistry;
+use decdn_incentive::operator_registry_domain;
+use decdn_incentive::origin_assignment::OriginAssignment;
+use iroh::RelayUrl;
+use tokio::time::Instant;
+
+use crate::discovery::{NodeCandidate, candidate_from};
+use crate::provider::{build_read_provider, is_permanent_contract_error};
+use crate::session::{ChainConfig, GovernanceChain, ProxyWarmingParams};
+use crate::targets::{OpenSpec, ResolvedTargets, open_and_order};
+
+/// How long a namespace's origins are kept: the interval a node reads the
+/// registry on.
+const ORIGINS_TTL: Duration = Duration::from_mins(5);
+
+/// How many namespaces' origins are kept. A gateway's callers choose the
+/// namespace, so the count is bounded.
+const ORIGINS_KEPT: usize = 256;
+
+/// The bound on one try of a namespace's origin read.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The wait before the one retry of a failed origin read.
+const READ_RETRY: Duration = Duration::from_secs(1);
+
+/// One namespace's origins, read once by the fetches that ask together.
+type Row = Arc<tokio::sync::OnceCell<Arc<[NodeCandidate]>>>;
+
+/// The origins read lately, by namespace, shared by every clone of one
+/// [`ChainConfig`]. It plays no part in equality. A failed read is not kept.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OriginLookup(Arc<Mutex<HashMap<U256, (Instant, Row)>>>);
+
+impl PartialEq for OriginLookup {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for OriginLookup {}
+
+impl OriginLookup {
+    /// Keep `origins` as `namespace`'s, as if just read.
+    #[cfg(test)]
+    pub(crate) async fn keep(
+        &self,
+        namespace: U256,
+        origins: Vec<NodeCandidate>,
+    ) -> anyhow::Result<()> {
+        self.get(namespace, || async { Ok(origins) }).await?;
+        Ok(())
+    }
+
+    /// `namespace`'s row, a fresh one when the kept one is older than
+    /// [`ORIGINS_TTL`].
+    fn row(&self, namespace: U256) -> Row {
+        let now = Instant::now();
+        let fresh = |since: Instant| now.saturating_duration_since(since) < ORIGINS_TTL;
+        let mut rows = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((since, row)) = rows.get(&namespace)
+            && fresh(*since)
+        {
+            return Arc::clone(row);
+        }
+        if rows.len() >= ORIGINS_KEPT {
+            rows.retain(|_, (since, _)| fresh(*since));
+        }
+        if rows.len() >= ORIGINS_KEPT {
+            rows.clear();
+        }
+        let row = Row::default();
+        rows.insert(namespace, (now, Arc::clone(&row)));
+        row
+    }
+
+    /// `namespace`'s origins: the kept ones, or what `read` returns.
+    ///
+    /// # Errors
+    ///
+    /// `read`'s error.
+    async fn get<F, Fut>(&self, namespace: U256, read: F) -> anyhow::Result<Arc<[NodeCandidate]>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<Vec<NodeCandidate>>>,
+    {
+        self.row(namespace)
+            .get_or_try_init(|| async { read().await.map(Arc::from) })
+            .await
+            .cloned()
+    }
+}
+
+/// What a failed fetch says about its namespace's origins: that they were
+/// asked too and what they answered, or why they were not. The fetch's final
+/// error carries it as context, so a caller finds it with
+/// [`anyhow::Error::downcast_ref`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginsNote(pub String);
+
+impl std::fmt::Display for OriginsNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Whether a fetch of `namespace_id` may ask origins at all: it names a
+/// namespace, since namespace 0 has no origins, and pins no node.
+pub(crate) fn wanted(namespace_id: [u8; 32], pinned: bool) -> bool {
+    !pinned && namespace_id != decdn_protocol::client::NO_NAMESPACE
+}
+
+/// What the final error says when a fetch that may ask origins has no
+/// `OriginAssignment` to read them from.
+pub(crate) const NOT_CONFIGURED: &str = "the namespace's origins were not tried: no \
+     OriginAssignment address is set (blockchain.origin_assignment_address)";
+
+/// Read `namespace`'s registered origins from the governance chain: the
+/// operators `getOrigins` names, each with a registered node. At most the
+/// contract's ten seats, so one read per seat.
+///
+/// # Errors
+///
+/// A chain read fails.
+async fn read_origins(
+    governance: &GovernanceChain,
+    origin_assignment: Address,
+    namespace: U256,
+) -> Result<Vec<NodeCandidate>, ReadFault> {
+    let provider = build_read_provider(&governance.rpc_url).map_err(ReadFault::permanent)?;
+    let operators = OriginAssignment::new(origin_assignment, &provider)
+        .getOrigins(namespace)
+        .call()
+        .await
+        .map_err(|e| ReadFault::of(&e, "OriginAssignment.getOrigins"))?;
+    let registry = OperatorRegistry::new(governance.operator_registry, &provider);
+    let rows = futures_util::future::try_join_all(
+        operators
+            .iter()
+            .map(|operator| node_of(&registry, *operator)),
+    )
+    .await?;
+    Ok(rows.into_iter().flatten().collect())
+}
+
+/// The registered node of `operator`, or `None` when it has none.
+async fn node_of<P: Provider>(
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
+    operator: Address,
+) -> Result<Option<NodeCandidate>, ReadFault> {
+    let info = registry
+        .getNodeByAddress(operator)
+        .call()
+        .await
+        .map_err(|e| ReadFault::of(&e, "OperatorRegistry.getNodeByAddress"))?;
+    // `NodeInfo.active` is the registration flag, not participation.
+    Ok(candidate_from(&info, info.active))
+}
+
+/// A failed origin read, and whether a retry can help.
+struct ReadFault {
+    err: anyhow::Error,
+    permanent: bool,
+}
+
+impl ReadFault {
+    const fn permanent(err: anyhow::Error) -> Self {
+        Self {
+            err,
+            permanent: true,
+        }
+    }
+
+    /// The fault of the contract call `what`. The text carries no URL, which
+    /// can hold an API key.
+    fn of(e: &alloy::contract::Error, what: &str) -> Self {
+        Self {
+            err: anyhow::anyhow!("{what}: {}", sanitize_error_sources(e)),
+            permanent: is_permanent_contract_error(e),
+        }
+    }
+}
+
+/// `namespace`'s registered origins, from the lookup `chain` keeps or the
+/// chain. A read that fails is tried once more.
+///
+/// # Errors
+///
+/// Both tries fail, or the first fails in a way a retry cannot mend.
+async fn origins_of(
+    chain: &ChainConfig,
+    origin_assignment: Address,
+    namespace: U256,
+) -> anyhow::Result<Arc<[NodeCandidate]>> {
+    let read = || async {
+        chain.verify().await?;
+        let timed = || async {
+            tokio::time::timeout(
+                READ_TIMEOUT,
+                read_origins(&chain.governance, origin_assignment, namespace),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(ReadFault {
+                    err: anyhow::anyhow!("no answer within {}s", READ_TIMEOUT.as_secs()),
+                    permanent: false,
+                })
+            })
+        };
+        match timed().await {
+            Err(fault) if !fault.permanent => {
+                tracing::debug!(error = %sanitize_err_chain(&fault.err), "origin read failed; retrying");
+                tokio::time::sleep(READ_RETRY).await;
+                timed().await
+            }
+            done => done,
+        }
+        .map_err(|fault| fault.err)
+    };
+    chain.origins.get(namespace, read).await
+}
+
+/// One round of opens on a namespace's origins.
+pub(crate) struct OriginRound {
+    /// The origins that answered, marked last-resort, or why none can serve.
+    /// `Ok(None)` when the namespace seats no registered origin or its origins
+    /// could not be read.
+    pub(crate) targets: anyhow::Result<Option<ResolvedTargets>>,
+    /// What the fetch's final error says of the round.
+    pub(crate) note: String,
+}
+
+/// Open `hash` on every registered origin of the request's namespace, as a
+/// discovery round opens it on nodes ([`open_and_order`]). The caller asks
+/// only once no participating node serves the blob.
+pub(crate) async fn ask_origins(
+    chain: &ChainConfig,
+    origin_assignment: Address,
+    relay_hint: Option<&RelayUrl>,
+    hash: [u8; 32],
+    spec: OpenSpec<'_>,
+) -> OriginRound {
+    let namespace = U256::from_be_bytes(spec.namespace_id);
+    let origins = match origins_of(chain, origin_assignment, namespace).await {
+        Ok(origins) => origins,
+        Err(err) => {
+            let cause = sanitize_err_chain(&err);
+            tracing::warn!(%namespace, error = %cause, "could not read the namespace's origins");
+            return OriginRound {
+                targets: Ok(None),
+                note: format!("the origins of namespace {namespace} could not be read: {cause}"),
+            };
+        }
+    };
+    if origins.is_empty() {
+        return OriginRound {
+            targets: Ok(None),
+            note: format!("namespace {namespace} seats no registered origin to ask"),
+        };
+    }
+    tracing::info!(
+        %namespace,
+        origins = origins.len(),
+        "no participating node serves the blob; asking the namespace's origins"
+    );
+    let stream_dom = operator_registry_domain(
+        chain.governance.chain_id,
+        chain.governance.operator_registry,
+    );
+    let warming = ProxyWarmingParams {
+        enabled: false,
+        ..ProxyWarmingParams::default()
+    };
+    let asked = format!(
+        "{} origin(s) of namespace {namespace} were asked too",
+        origins.len()
+    );
+    match open_and_order(&origins, relay_hint, hash, spec, warming, &stream_dom).await {
+        Ok(targets) => OriginRound {
+            targets: Ok(Some(targets.into_last_resort())),
+            note: asked,
+        },
+        Err(err) => OriginRound {
+            note: format!("{asked}: {}", sanitize_err_chain(&err)),
+            targets: Err(err).context("no origin serves the blob"),
+        },
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // tests
+mod tests;

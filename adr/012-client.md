@@ -27,6 +27,7 @@ A client is a lightweight QUIC endpoint that streams content and pays per MB. It
 
 - Opens `cdn/client/v1` connections to nodes for paid content delivery.
 - Picks the node to stream from out of the participating set it already knows (its persisted peer store, or the on-chain registry) and sends a discovery open to each candidate over `cdn/client/v1` ([ADR 005 § Discovery opens](005-protocol.md#discovery-opens), [ADR 039 § Source set and selection](039-multi-source-parallel-fetch.md#source-set-and-selection)). It issues no `cdn/dht/v1` lookup: a node that lacks the blob resolves holders on the client's behalf through its own pull leg ([ADR 022](022-content-discovery.md#adr-022--content-discovery-at-scale)).
+- Asks the origins of the content's namespace last, only when no participating node serves the blob ([§ Origin fallback](#origin-fallback)).
 - Ranks candidates by measured RTT only ([ADR 037 § Client selection policy](037-regional-proxy-warming.md#client-selection-policy-latency-driven-proxy-preference)). It keeps no reputation score and shares no observations with anyone.
 - Maintains a local peer store: registry-fed identity plus a per-peer latency EWMA and a failure-suppression stamp ([ADR 037 § Client RTT map](037-regional-proxy-warming.md#client-rtt-map-and-latency-discovery)).
 - Signs vouchers that authorize off-chain USDC payments, from a capability-authorized signer key that the pool owner delegates (by default, a key the client derives for each data dir from the owner key).
@@ -56,9 +57,35 @@ Startup sequence from first launch to ready state:
 
 The peer store holds one record per operator address in the client data directory.
 
-The on-chain registry is the sole discovery source. Nodes and clients both build their node list from it. The peer store's identity half, the last registry snapshot, covers a transient RPC outage. That snapshot includes each peer's last-seen `multiaddrs`, so an outage-fallback dial reaches a reachable peer directly ([ADR 001 § Node Discovery](001-network.md#node-discovery-registry)). A stale cached address loses the iroh path race but never fails a dial. The store's stats half (path RTT from discovery opens, and quoted price from stream responses) lets a client route a fetch without a discovery round when it holds enough fresh candidates. The two halves age on independent clocks: identity refreshes on each registry read, and stats age against the RTT map's staleness TTL ([ADR 037 § Client RTT map and latency discovery](037-regional-proxy-warming.md#client-rtt-map-and-latency-discovery)).
+The on-chain registry is the sole source of the node list. Nodes and clients both build their node list from it. A client reads the origins of a namespace apart from this list, and only for the [origin fallback](#origin-fallback). The peer store's identity half, the last registry snapshot, covers a transient RPC outage. That snapshot includes each peer's last-seen `multiaddrs`, so an outage-fallback dial reaches a reachable peer directly ([ADR 001 § Node Discovery](001-network.md#node-discovery-registry)). A stale cached address loses the iroh path race but never fails a dial. The store's stats half (path RTT from discovery opens, and quoted price from stream responses) lets a client route a fetch without a discovery round when it holds enough fresh candidates. The two halves age on independent clocks: identity refreshes on each registry read, and stats age against the RTT map's staleness TTL ([ADR 037 § Client RTT map and latency discovery](037-regional-proxy-warming.md#client-rtt-map-and-latency-discovery)).
 
 Node-side registry interaction and bootstrap is in [ADR 019 § Step 3.2](019-node-onboarding.md#step-32--build-initial-node-view-from-on-chain-registry).
+
+### Origin fallback
+
+An origin need not participate ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins)), so the node list does not name it. When no participating node serves a blob, the client asks the origins of the request's namespace directly. The client asks cache holders first, then the participating nodes that can pull the blob through, then the origins.
+
+**When the client asks.** The client asks the origins when all of these conditions are true:
+
+- The request names a namespace. `namespaceId == 0` has no origins.
+- The user pinned no node.
+- No lane runs or builds, and no known source can start.
+- A fresh discovery round ended and did not change that.
+- No node waits for a later pass on another payment pool ([ADR 005 § Payment pool routing](005-protocol.md#payment-pool-routing)).
+
+The reason that a source cannot start does not matter. It refused, it did not answer, its answer did not verify, it stalled, or the pool's funding does not satisfy it. The client cannot verify why a node refused, so no refusal blocks the fallback. A node that lies about its reason gains nothing. The client asks the origins before a [funding recovery](003-payments.md#funding-recovery) step, because that step can send a transaction on the word of the nodes. A source that waits only for the client itself, for example for a lane build to retry, can still start.
+
+The client asks a random sample of the participating set in each round, not the whole set ([ADR 039 § Source set and selection](039-multi-source-parallel-fetch.md#source-set-and-selection)). One willing node is enough to pull a blob through, and a read of every node grows with the network.
+
+**How the client asks.** The client reads `OriginAssignment.getOrigins(namespaceId)`, then the `OperatorRegistry` row of each operator with `getNodeByAddress`. It drops an operator that is not registered. It does not read participation. It sends each origin a discovery open. The quote ceiling, the signature check, the size proof, the BLAKE3 checks and the vouchers are the same as for any node ([ADR 005 § Discovery opens](005-protocol.md#discovery-opens)). The client keeps the origins of a namespace in memory for 5 minutes, and never on disk.
+
+**An origin stays last.** An origin starts only while no node can take the work. When a node can serve again, the origin finishes the range it holds and takes no other range. The client writes nothing about these answers to its peer store, so an origin never enters a later selection.
+
+**Takedowns.** The client checks no blacklist. An honest origin follows `ContentBlacklist` and refuses a listed hash itself ([ADR 011 § Enforcement](011-content-takedown.md#enforcement)). A suspended namespace has no origins to ask, because `getOrigins` returns none.
+
+**Errors.** When the origins do not serve either, the final error says that they were asked and what they answered. When the client has no `OriginAssignment` address, the error says that they were not asked. The address is an optional setting of the client.
+
+The order is a policy of the client software, not a limit on origins. A client that pins an origin pays it directly, and participation does not gate payment ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates)).
 
 ### Key Management
 

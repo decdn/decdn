@@ -988,7 +988,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # rpc_url = ""                       # REQUIRED: governance-chain JSON-RPC URL
 # eth_keystore = "~/.decdn/keystore.json"
 # operator_registry_address = ""        # REQUIRED: 0x-prefixed hex; also the EIP-712 verifyingContract of stream and attestation signatures (ADR 005)
-# origin_assignment_address = ""     # OPTIONAL: 0x-prefixed hex; `decdn publish assign` target, and the chain-backed origin directory for cache-miss pull-through fallback (ADR 022).
+# origin_assignment_address = ""     # OPTIONAL: 0x-prefixed hex; `decdn publish assign` target, the chain-backed origin directory for cache-miss pull-through fallback (ADR 022), and what `decdn get` and `decdn gateway` read to ask a namespace's origins once no node serves (ADR 012).
 # publisher_registry_address = ""    # OPTIONAL: 0x-prefixed hex; `decdn publish namespace create` target (#1029).
 # content_blacklist_address = ""     # REQUIRED: 0x-prefixed hex; deployed ContentBlacklist (ADR 011/031). Absent => startup fails before any ALPN accepts; the zero address is rejected (it is a fail-open compliance trap).
 # content_blacklist_poll_interval_sec = 300  # blacklist mutation-ledger poll cadence (ADR 011); 1 to 300; default 300s

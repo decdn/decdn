@@ -1293,6 +1293,92 @@ async fn an_answer_routes_its_node_by_its_hint() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A caller that ends without a holder, such as the gateway, asks the
+/// namespace's origins first. With no namespace it ends at once, and with an
+/// origin that refuses it ends naming the origins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_that_ends_without_a_holder_asks_the_origins_first() -> anyhow::Result<()> {
+    use crate::opened::fake_node::{Answer, FakeNode};
+    use alloy::primitives::U256;
+    let blob = served_blob();
+    let hash = *blake3::hash(&blob).as_bytes();
+    let refuse = || Answer::Refuse {
+        error: decdn_protocol::client::StreamError::NotFound,
+        rate: 1,
+    };
+    let node = FakeNode::spawn(refuse(), open_domain()).await?;
+    let serving = FakeNode::spawn(Answer::Serve { blob, rate: 1 }, open_domain()).await?;
+    let refusing = FakeNode::spawn(refuse(), open_domain()).await?;
+
+    // The one node is in the peer store, with enough rows that discovery
+    // reads no registry.
+    let dir = tempfile::tempdir()?;
+    let store = crate::PeerStore::open(dir.path());
+    let min = crate::StoreConfig::default().min_fresh_candidates;
+    for (seed, cand) in std::iter::repeat_n(node.candidate()?, min).enumerate() {
+        // The other rows claim the same node and are refuted.
+        let operator = if seed == 0 {
+            node.operator_address()
+        } else {
+            Address::repeat_byte(u8::try_from(seed)?)
+        };
+        store.upsert_identity(&NodeCandidate { operator, ..cand }, now_secs())?;
+    }
+    let mut chain = offline_chain();
+    chain.governance.origin_assignment = Some(Address::repeat_byte(0x55));
+    let (served, refused) = (U256::from(7), U256::from(8));
+    chain
+        .origins
+        .keep(served, vec![serving.candidate()?])
+        .await?;
+    chain
+        .origins
+        .keep(refused, vec![refusing.candidate()?])
+        .await?;
+    let site = PullSite {
+        data_dir: dir.path().to_path_buf(),
+        region: None,
+        region_allowlist: Vec::new(),
+    };
+    let client = client_endpoint().await;
+    let conns = Connections::new(client.clone());
+    let ctx = open_ctx();
+    let resolve = async |namespace: U256| {
+        let open = OpenOpts {
+            marks: None,
+            known_size: None,
+            spec: OpenSpec {
+                namespace_id: namespace.to_be_bytes(),
+                ..spec(&conns, &ctx, 0)
+            },
+        };
+        let opts = DiscoveryOptions::default();
+        resolve_or_end(&opts, (&chain, &site), &[], hash, open).await
+    };
+
+    let targets = resolve(served).await?;
+    assert!(targets.last_resort);
+    assert_eq!(
+        targets.candidates.first().map(|c| c.operator),
+        Some(serving.operator_address())
+    );
+    for (namespace, names_origins) in [(refused, true), (U256::ZERO, false)] {
+        let err = resolve(namespace).await.err().context("nobody serves")?;
+        assert!(
+            err.downcast_ref::<crate::NoSourceHasBlob>().is_some(),
+            "{err:#}"
+        );
+        assert_eq!(
+            format!("{err:#}").contains("origin(s) of namespace"),
+            names_origins,
+            "{err:#}"
+        );
+    }
+    drop(targets);
+    client.close().await;
+    Ok(())
+}
+
 /// Two registry rows claim one node. Each is its own candidate: the row whose
 /// operator the node's answer recovers to is confirmed and makes the holder,
 /// and the other is refuted, with no sample, no holder and no stream.

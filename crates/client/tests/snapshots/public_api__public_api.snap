@@ -595,6 +595,7 @@ pub fn decdn_client::session::DiscoveryOptions::default() -> Self
 pub struct decdn_client::session::GovernanceChain
 pub decdn_client::session::GovernanceChain::chain_id: u64
 pub decdn_client::session::GovernanceChain::operator_registry: alloy_primitives::bits::address::Address
+pub decdn_client::session::GovernanceChain::origin_assignment: core::option::Option<alloy_primitives::bits::address::Address>
 pub decdn_client::session::GovernanceChain::rpc_url: alloc::string::String
 pub struct decdn_client::session::PaymentPoolChain
 pub decdn_client::session::PaymentPoolChain::deployment: decdn_incentive::deployment::Deployment
@@ -661,6 +662,7 @@ pub decdn_client::source_set::DeclineReason::Voucher(decdn_protocol::client::Vou
 pub struct decdn_client::source_set::Holder
 pub decdn_client::source_set::Holder::coverage: core::option::Option<decdn_protocol::coverage::Coverage>
 pub decdn_client::source_set::Holder::discovered_holder: bool
+pub decdn_client::source_set::Holder::last_resort: bool
 pub decdn_client::source_set::Holder::provider: alloy_primitives::bits::address::Address
 pub decdn_client::source_set::Holder::rank: f64
 pub struct decdn_client::source_set::NoAffordableSource
@@ -892,6 +894,7 @@ pub fn decdn_client::stop::GaveUp::fmt(&self, &mut core::fmt::Formatter<'_>) -> 
 pub struct decdn_client::Holder
 pub decdn_client::Holder::coverage: core::option::Option<decdn_protocol::coverage::Coverage>
 pub decdn_client::Holder::discovered_holder: bool
+pub decdn_client::Holder::last_resort: bool
 pub decdn_client::Holder::provider: alloy_primitives::bits::address::Address
 pub decdn_client::Holder::rank: f64
 pub struct decdn_client::LiveReader<S>
@@ -930,6 +933,9 @@ pub fn decdn_client::OpenedStream::fmt(&self, &mut core::fmt::Formatter<'_>) -> 
 pub struct decdn_client::OperatorMismatch
 pub decdn_client::OperatorMismatch::lane: alloy_primitives::bits::address::Address
 pub decdn_client::OperatorMismatch::signed: alloy_primitives::bits::address::Address
+pub struct decdn_client::OriginsNote(pub alloc::string::String)
+impl core::fmt::Display for decdn_client::OriginsNote
+pub fn decdn_client::OriginsNote::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::OverDelivered
 pub decdn_client::OverDelivered::promised: u64
 pub decdn_client::OverDelivered::sent: core::option::Option<u64>

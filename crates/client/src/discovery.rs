@@ -171,7 +171,13 @@ pub fn with_dial_addrs(mut target: iroh::EndpointAddr, cand: &NodeCandidate) -> 
 /// stale-active nodes up front rather than paying a discovery open to a node
 /// that is on its way out. The downstream open-and-rank step is still the final
 /// arbiter of who can actually serve.
-fn candidate_from(info: &OperatorRegistry::NodeInfo, is_active: bool) -> Option<NodeCandidate> {
+///
+/// The origin fallback passes the registration flag instead, because an origin
+/// need not participate ([`crate::origins`]).
+pub(crate) fn candidate_from(
+    info: &OperatorRegistry::NodeInfo,
+    is_active: bool,
+) -> Option<NodeCandidate> {
     if !is_active {
         return None;
     }
