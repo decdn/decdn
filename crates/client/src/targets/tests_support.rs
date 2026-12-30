@@ -51,6 +51,7 @@ pub(crate) fn two_holder_targets() -> (ResolvedTargets, NodeCandidate, NodeCandi
     );
     let targets = ResolvedTargets {
         candidates: ordered.order,
+        standbys: ordered.standbys,
         coverage_by_node: ordered.coverage_by_node,
         samples,
         answers: Vec::new(),

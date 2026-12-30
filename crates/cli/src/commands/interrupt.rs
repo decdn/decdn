@@ -19,10 +19,10 @@
 
 use std::path::{Path, PathBuf};
 
-use decdn_client::GaveUp;
 use decdn_client::buyer_pool::{
     EscrowUnconfirmed, OpenUnconfirmed, TopUpUnconfirmed, UnconfirmedEscrows, UntrackedEscrow,
 };
+use decdn_client::{GaveUp, SourcesDeclined};
 
 /// The error a command returns when Ctrl-C stopped it. `main` prints
 /// [`stop_message`] and exits with status 130 (128 + SIGINT), the shell
@@ -202,7 +202,8 @@ fn in_flight(err: &anyhow::Error) -> Option<String> {
 /// error. The advice to run the command again, after a Ctrl-C or a give-up,
 /// names the [`ResumeFrom`] directory when the error carries one. An
 /// `openPool` or `topUp` in flight or untracked replaces that advice, because a
-/// re-run before it is reconciled escrows again.
+/// re-run before it is reconciled escrows again. A give-up also names why nodes
+/// left the fetch ([`SourcesDeclined`]), which can be what the user has to fix.
 #[must_use]
 pub fn stop_message(err: &anyhow::Error) -> Option<String> {
     let in_flight = in_flight(err);
@@ -217,10 +218,14 @@ pub fn stop_message(err: &anyhow::Error) -> Option<String> {
         });
     }
     let gave_up = err.downcast_ref::<GaveUp>()?;
-    Some(match (in_flight, err.downcast_ref::<ResumeFrom>()) {
+    let line = match (in_flight, err.downcast_ref::<ResumeFrom>()) {
         (Some(escrows), _) => format!("no progress for {}s: {escrows}", gave_up.idle.as_secs()),
         (None, Some(ResumeFrom(dir))) => resume_from(gave_up, dir),
         (None, None) => gave_up.to_string(),
+    };
+    Some(match err.downcast_ref::<SourcesDeclined>() {
+        Some(declined) => format!("{line}\n{declined}"),
+        None => line,
     })
 }
 

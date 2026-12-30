@@ -310,6 +310,17 @@ fn default_config_template_covers_every_wired_field() {
     }
 }
 
+/// The template states the default pull throughput floor as the daemon
+/// applies it.
+#[test]
+fn default_config_states_the_pull_throughput_floor() {
+    let line = format!(
+        "# node_pull_min_throughput_bps = {} ",
+        config::DEFAULT_NODE_PULL_MIN_THROUGHPUT_BPS
+    );
+    assert!(DEFAULT_CONFIG.contains(&line), "missing `{line}`");
+}
+
 /// The baked payment chains equal the target's payment manifests.
 fn assert_payment_chains(bc: &config::types::BlockchainConfig, chain: &known_chains::KnownChain) {
     let want = chain.payment_chains().expect("payment chains");

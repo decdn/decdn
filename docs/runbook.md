@@ -1017,6 +1017,26 @@ store cannot be opened changes nothing and names the entry. After an upload, run
 content without reading the rest of the root. Run `decdn origin index <root>`
 with no path to drop the sources of files changed or deleted since.
 
+## Origin too slow
+
+**Symptoms:** clients' downloads of content that only this node's own origin holds
+end early, and a new request can end at the same place.
+
+**Detect:** `decdn_cache_origin_range_timeouts_total` climbs.
+
+**What it means:** one read from the origin, of the outboard or of a data window of
+at most 4 MiB, took longer than its budget: `cache.node_pull_stall_window_sec` plus
+the read's size at `cache.node_pull_min_throughput_bps`. The read fails and the
+client's stream ends. At the defaults (20 s and 65536) a 4 MiB read has 84 seconds,
+so an origin that delivers less than about 50 KiB/s does not keep up.
+`decdn config validate` prints both values on its `origin_read_budget` line.
+
+**Remediate:** check the origin backend and the link to it. If the origin is healthy
+but delivers less than about 50 KiB/s, lower `cache.node_pull_min_throughput_bps`
+below its rate and restart the node. `0` removes the bound, and then a stuck origin
+holds a fill until the client gives up. The same key is the floor for upstream nodes
+when node-to-node pull is on.
+
 ## Delivery hash mismatch
 
 **Symptoms:** clients report corrupt or rejected blobs; a peer is serving bytes

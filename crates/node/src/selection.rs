@@ -120,11 +120,14 @@ pub const POOL_OPEN_CALLER_BUDGET: Duration = Duration::from_secs(5);
 /// A candidate's streaming stage is bounded by *inactivity* rather than a wall clock,
 /// because a wall clock over the bytes caps the blob size a node can pull through
 /// (#1134). The `stall` term above is therefore the cost of a candidate that **stops**
-/// — not a ceiling on one that keeps going. A candidate that is **slow but progressing**
-/// resets that clock on every byte and can consume the whole outer deadline on its own.
+/// — not a ceiling on one that keeps going. Each verified byte resets this deadline, so a
+/// candidate that keeps up the throughput floor (`node_pull_min_throughput_bps` over the
+/// stall window) runs for as long as the blob needs. The pull drops a candidate that falls
+/// below the floor, and the next source continues from the last verified byte: verified
+/// bytes stay in the store and are never fetched again (ADR 039). With no other source,
+/// the pull ends, the requester's stream ends early, and the node does not ask that
+/// upstream for the hash again for [`DISCOVERY_ANSWER_TTL`](crate::dht::DISCOVERY_ANSWER_TTL).
 ///
-/// That is correct: it is succeeding, and falling through mid-stream would restart the
-/// download from zero against another peer, throwing away the bytes already paid for.
 /// On expiry the foreground request gives up with a clean miss and nothing continues in
 /// the background — there is no detached warm, so a pull only ever runs while a
 /// client is waiting, and the blob is re-acquired on the next real client request.

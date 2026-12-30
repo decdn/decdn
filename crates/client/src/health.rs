@@ -35,6 +35,13 @@ pub enum Health {
         /// Consecutive delivery faults without progress.
         streak: u32,
     },
+    /// Not usable before `until`, for no delivery fault ([`PeerHealth::hold`]).
+    Held {
+        /// When the source is usable again.
+        until: Instant,
+        /// Consecutive delivery faults without progress.
+        streak: u32,
+    },
     /// Not usable until the pool deposit exceeds `at_deposit`.
     Unaffordable {
         /// The deposit the source refused at.
@@ -45,7 +52,9 @@ pub enum Health {
 impl Health {
     const fn streak(self) -> u32 {
         match self {
-            Self::Healthy { streak } | Self::Cooling { streak, .. } => streak,
+            Self::Healthy { streak } | Self::Cooling { streak, .. } | Self::Held { streak, .. } => {
+                streak
+            }
             Self::Unaffordable { .. } => 0,
         }
     }
@@ -74,7 +83,7 @@ impl PeerHealth {
     pub fn usable(&self, provider: Address, now: Instant, deposit: U256) -> bool {
         match self.health(provider) {
             Health::Healthy { .. } => true,
-            Health::Cooling { until, .. } => now >= until,
+            Health::Cooling { until, .. } | Health::Held { until, .. } => now >= until,
             Health::Unaffordable { at_deposit } => deposit > at_deposit,
         }
     }
@@ -110,7 +119,7 @@ impl PeerHealth {
     pub fn hold(&self, provider: Address, until: Instant) {
         let mut map = self.lock();
         let streak = map.get(&provider).copied().map_or(0, Health::streak);
-        map.insert(provider, Health::Cooling { until, streak });
+        map.insert(provider, Health::Held { until, streak });
     }
 
     /// Make every source priced out at the current funding usable again: a
@@ -131,12 +140,20 @@ impl PeerHealth {
         self.lock().insert(provider, Health::Healthy { streak: 0 });
     }
 
-    /// When `provider` stops cooling, if it is cooling at `now`.
+    /// Whether `provider` rests after a delivery fault at `now`. A source held
+    /// off for no fault ([`Self::hold`]) does not.
+    pub(crate) fn cools(&self, provider: Address, now: Instant) -> bool {
+        matches!(self.health(provider), Health::Cooling { until, .. } if until > now)
+    }
+
+    /// When `provider` is usable again, if it is cooling or held off at `now`.
     #[must_use]
     #[doc(hidden)]
     pub fn cooling_until(&self, provider: Address, now: Instant) -> Option<Instant> {
         match self.health(provider) {
-            Health::Cooling { until, .. } if until > now => Some(until),
+            Health::Cooling { until, .. } | Health::Held { until, .. } if until > now => {
+                Some(until)
+            }
             _ => None,
         }
     }

@@ -497,6 +497,31 @@ async fn build_cache_wires_the_origin_read_budget() {
     assert_eq!(cache.origin_read_budget_parts(), None);
 }
 
+/// [`node_origin_config`] takes each `cache.node_pull_*` setting of the
+/// node-to-node pull from the resolved config, the stall window and the
+/// throughput floor included.
+#[test]
+fn node_origin_config_wires_the_pull_bounds() {
+    let (_tmp, mut cfg) = cfg_with_origin(None);
+    cfg.cache.node_pull_open_fanout = 3;
+    cfg.cache.node_pull_timeout_sec = 11;
+    cfg.cache.node_pull_stall_window_sec = 7;
+    cfg.cache.node_pull_min_throughput_bps = 12_345;
+
+    let built = node_origin_config(
+        &cfg,
+        crate::serve_economics::select_policy(&cfg.cache.serve_economics),
+        crate::fee_shares::OperatorShares::new(0),
+        None,
+        Arc::new(crate::warming_allowance::WarmingAllowance::new(0, 0)),
+    );
+
+    assert_eq!(built.open_fanout, 3);
+    assert_eq!(built.pull_timeout, Duration::from_secs(11));
+    assert_eq!(built.stall_window, Duration::from_secs(7));
+    assert_eq!(built.min_throughput_bps, 12_345);
+}
+
 /// ADR 041 estimator decoupling: `cache.serve_economics.policy = "margin"`
 /// must build and wire the shared frequency estimator even when neither
 /// `cache.eviction_policy` nor `cache.admission_policy` is `"tinylfu"` —
