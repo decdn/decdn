@@ -588,7 +588,7 @@ fn claim_subset_attaches() {
 }
 
 /// `make_session` MUST NOT run on the attach branch — a coalescing serve leg
-/// allocates no outboard buffer.
+/// builds no session.
 #[test]
 fn claim_make_session_not_called_on_attach() {
     let total = 8 * G;
