@@ -68,10 +68,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # `CARGO_BUILD_WARNINGS=deny` (cargo's `build.warnings`) fails the run on
       # any warning. Unlike `-- -D warnings` it is not part of the build
-      # fingerprint. It is set per step, not per job: rust-cache hashes every
-      # `CARGO*`/`RUST*` variable it sees into the restore key, and release.yml
-      # restores this `clippy` partition, so the env at the rust-cache step must
-      # match release.yml's `verify` job.
+      # fingerprint, so it is set per step, not per job: rust-cache hashes
+      # every `CARGO*`/`RUST*` variable it sees into the restore key, and this
+      # one does not change what is built.
       - run: cargo clippy --workspace --all-targets
         env:
           CARGO_BUILD_WARNINGS: deny
@@ -355,12 +354,14 @@ jobs:
               # overviews, whose format and links scripts/tests checks.
               # release.yml is read by check_binstall_metadata.py's line reader,
               # which a test cross-checks against a YAML parse of the real file.
-              # test_npm_packages.py reads the two npm workflows and load.ts.
+              # test_npm_packages.py reads the two npm workflows and load.ts, and
+              # test_semver_baseline.py runs a step of semver.yml.
               - '.github/scripts/**'
               - 'scripts/**'
               - 'docker/**'
               - '.github/workflows/ci.yml'
               - '.github/workflows/release.yml'
+              - '.github/workflows/semver.yml'
               - '.github/workflows/addons.yml'
               - '.github/workflows/publish-npm.yml'
               - 'crates/napi/js/load.ts'

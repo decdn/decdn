@@ -91,6 +91,8 @@ runs:
   using: composite
   steps:
     - uses: actions/setup-node@{SHA} # v7.1.0
+      with:
+        package-manager-cache: false
 """
 
 TABLE = {
@@ -109,6 +111,7 @@ def swap(text: str, old: str, new: str, count: int = -1) -> str:
 @pytest.fixture(autouse=True)
 def table(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(crh, "WRITE_JOBS", TABLE)
+    monkeypatch.setattr(crh, "CACHE_FREE", set())
 
 
 def build_repo(
@@ -586,7 +589,7 @@ def test_checkout_in_local_action_needs_persist_false(tmp_path: Path) -> None:
     action = ACTION + f"    - uses: actions/checkout@{SHA}\n"
     errors = errors_for(tmp_path, action=action)
     assert errors == [
-        ".github/actions/setup/action.yml:6: actions/checkout does not set "
+        ".github/actions/setup/action.yml:8: actions/checkout does not set "
         "`persist-credentials: false` under `with:`"
     ]
 
@@ -806,9 +809,103 @@ def test_install_action_in_local_action_is_checked(tmp_path: Path) -> None:
     )
     errors = errors_for(tmp_path, action=action)
     assert errors == [
-        ".github/actions/setup/action.yml:6: install-action does not set `fallback: none`, "
+        ".github/actions/setup/action.yml:8: install-action does not set `fallback: none`, "
         "so a version its manifest lacks installs unchecked"
     ]
+
+
+# ---- rule 7: no cache in a cache-free workflow --------------------------------
+
+
+@pytest.fixture
+def cache_free(table: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(crh, "CACHE_FREE", {".github/workflows/release.yml"})
+
+
+def test_the_fixture_restores_no_cache(tmp_path: Path, cache_free: None) -> None:
+    assert errors_for(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("ref", "inputs", "message"),
+    [
+        ("Swatinem/rust-cache", "", "`Swatinem/rust-cache` restores a cache"),
+        ("actions/cache", "path: target", "`actions/cache` restores a cache"),
+        ("actions/cache/restore", "path: target", "`actions/cache/restore` restores a cache"),
+        ("docker/build-push-action", "cache-from: type=gha", "sets `cache-from: type=gha`"),
+        ("docker/build-push-action", "cache-to: type=gha", "sets `cache-to: type=gha`"),
+        ("pnpm/action-setup", "cache: true", "sets `cache: true`"),
+        ("actions/setup-node", "", "does not set `package-manager-cache: false`"),
+        (
+            "actions/setup-node",
+            "package-manager-cache: true",
+            "does not set `package-manager-cache: false`",
+        ),
+        ("astral-sh/setup-uv", "", "does not set `enable-cache: false`"),
+    ],
+)
+def test_a_cache_in_a_cache_free_workflow_fails(
+    tmp_path: Path, cache_free: None, ref: str, inputs: str, message: str
+) -> None:
+    step = f"      - uses: {ref}@{OTHER_SHA}\n"
+    if inputs:
+        step += f"        with:\n          {inputs}\n"
+    errors = errors_for(tmp_path, release=with_docker_step(step))
+    assert len(errors) == 1, errors
+    assert message in errors[0], errors
+    assert errors[0].startswith(".github/workflows/release.yml:"), errors
+
+
+def test_setup_node_with_a_cache_input_fails(tmp_path: Path, cache_free: None) -> None:
+    step = (
+        f"      - uses: actions/setup-node@{SHA}\n"
+        "        with:\n          package-manager-cache: false\n          cache: pnpm\n"
+    )
+    errors = errors_for(tmp_path, release=with_docker_step(step))
+    assert len(errors) == 1 and "sets `cache: pnpm`" in errors[0], errors
+
+
+@pytest.mark.parametrize("action", ["docker/setup-qemu-action", "docker/setup-buildx-action"])
+def test_a_docker_setup_action_that_may_cache_fails(
+    tmp_path: Path, cache_free: None, action: str
+) -> None:
+    image = f"docker.io/x/y@sha256:{'0' * 64}"
+    name = "image: " if action.endswith("qemu-action") else "driver-opts: image="
+    step = f"      - uses: {action}@{SHA}\n        with:\n          {name}{image}\n"
+    errors = errors_for(tmp_path, release=with_docker_step(step))
+    assert len(errors) == 1 and "does not set `cache-" in errors[0], errors
+
+
+def test_a_cache_in_a_local_action_a_cache_free_workflow_uses_fails(
+    tmp_path: Path, cache_free: None
+) -> None:
+    # Two levels down, and reached from the other workflow as well.
+    nested = "    - uses: ./.github/actions/deeper\n"
+    security = swap(SECURITY, "    steps:\n", "    steps:\n      - uses: ./.github/actions/setup\n")
+    repo = build_repo(tmp_path, action=ACTION + nested, security=security)
+    cached = swap(ACTION, "package-manager-cache: false", "cache: pnpm")
+    write_action(repo, "deeper", cached)
+    errors, _ = crh.check(repo)
+    assert len(errors) == 2, errors
+    assert all(e.startswith(".github/actions/deeper/action.yml:5: ") for e in errors), errors
+
+
+def test_a_cache_in_another_workflow_passes(tmp_path: Path, cache_free: None) -> None:
+    security = SECURITY + f"      - uses: Swatinem/rust-cache@{OTHER_SHA}\n"
+    assert errors_for(tmp_path, security=security) == []
+
+
+def test_a_cache_free_row_without_its_workflow_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(crh, "CACHE_FREE", {".github/workflows/gone.yml"})
+    errors = errors_for(tmp_path)
+    assert len(errors) == 1 and "CACHE_FREE names it" in errors[0], errors
+
+
+def test_the_release_workflow_is_cache_free(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.undo()
+    assert ".github/workflows/release.yml" in crh.CACHE_FREE
 
 
 # ---- the wrapper's exit code ---------------------------------------------------
