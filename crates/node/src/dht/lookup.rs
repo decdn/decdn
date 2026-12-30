@@ -7,15 +7,31 @@
 //! return. The lookup returns the *raw* surviving provider set;
 //! ranking / probing belongs to the downstream caller.
 //!
+//! The provider set starts with the records this node itself stores for the
+//! target: a node that is among the closest to a hash receives its records,
+//! and no peer names a node its own records. They pass the filters below like
+//! any answer, and they count toward K: when they alone name K providers, no
+//! network round runs.
+//!
 //! ## Termination
 //!
 //! Stops as soon as **either**:
 //! - `providers.len() >= k` (saturation — caller has enough to open), OR
 //! - a full round completes without surfacing any candidate strictly
 //!   closer to `target` than the current best queried node
-//!   (convergence — no further progress possible).
+//!   (convergence), OR
+//! - [`MAX_LOOKUP_ROUNDS`] rounds have run.
 //!
-//! Mirrors the textbook Kademlia termination. The empty-providers
+//! Convergence means the lookup reached the peers nearest the target, not that
+//! it asked every peer that stores a record: a publisher sends a record to K+3
+//! peers, and a round asks α. So a lookup that converges when no peer has
+//! named a provider, with a round to spare, asks up to
+//! [`FINAL_BATCH_ROUNDS`] × α of the nearest remaining candidates at once, and
+//! stops whatever they answer. It runs only for a caller that turns
+//! [`LookupConfig::final_batch`] on. This node's own records do not count
+//! here: they say nothing about what the peers hold.
+//!
+//! The empty-providers
 //! convergence case lets the caller fall back to the on-chain
 //! origin-directory ([`super::OriginDirectory`]) per ADR 022 § `FIND_VALUE` Flow.
 //!
@@ -66,6 +82,7 @@ use crate::dht::attestation::AttestationVerifier;
 use crate::dht::client;
 use crate::dht::negative_cache::{Hash, NegativeCandidateCache};
 use crate::dht::participating_set::ParticipatingSet;
+use crate::dht::records::RecordStore;
 use crate::dht::routing::{K_BUCKET_SIZE, NODE_ID_LEN, NodeId, RoutingTable, xor_distance_bytes};
 
 /// What one lookup found.
@@ -125,6 +142,11 @@ const _: () = assert!(client::DHT_DIAL_TIMEOUT.as_millis() < DEFAULT_ROUND_TIMEO
 /// and `PULL_THROUGH_OUTER_SLACK`, derived from it — must be raised).
 pub const MAX_LOOKUP_ROUNDS: u32 = 4;
 
+/// How many rounds' worth of peers the final batch asks at once (ADR 022
+/// § `FIND_VALUE` Flow): with α = 3, nine peers in the time of one round.
+/// Together with the first round it covers the lookup's whole seed.
+pub const FINAL_BATCH_ROUNDS: usize = 3;
+
 /// Lookup tuning knobs. `alpha` and `k` are `NonZeroUsize` so the
 /// type system rules out the silent-no-op states a zero would
 /// produce — empty batches from `pick_round_batch`, instant
@@ -139,6 +161,11 @@ pub struct LookupConfig {
     /// Per-round timeout — applied around the `JoinSet` drain so a
     /// slow / hanging peer doesn't wedge the iteration.
     pub round_timeout: Duration,
+    /// Whether a lookup that converges when no peer has named a provider asks
+    /// one final batch of the nearest remaining candidates. Off by default: a
+    /// cache miss turns it on, and a task that repeats its lookups leaves it
+    /// off.
+    pub final_batch: bool,
 }
 
 impl Default for LookupConfig {
@@ -147,6 +174,7 @@ impl Default for LookupConfig {
             alpha: DEFAULT_ALPHA,
             k: DEFAULT_K,
             round_timeout: DEFAULT_ROUND_TIMEOUT,
+            final_batch: false,
         }
     }
 }
@@ -157,6 +185,10 @@ impl Default for LookupConfig {
 /// list. An empty return means convergence with no usable providers
 /// — the caller should fall back to the on-chain origin directory
 /// (ADR 022 § `FIND_VALUE` Flow) if applicable.
+///
+/// `own_records` is this node's own record store. Its live records for
+/// `target` seed the provider set, through the same filters as a peer's
+/// answer, and K of them end the lookup before it asks a peer.
 ///
 /// The function never panics or returns `Err`. Per-peer RPC
 /// failures are classified: transport-level failures are absorbed
@@ -180,7 +212,7 @@ impl Default for LookupConfig {
 /// Runs inside a `dht_lookup` span that records the `rounds` run, the
 /// `providers` found and the `cooling` peers skipped; each round's per-peer
 /// RPCs run inside it too.
-// One argument over the threshold, and every one of them is a distinct collaborator the
+// Over the argument threshold, and every one of them is a distinct collaborator the
 // lookup genuinely needs. Bundling them into a struct would move the same list one level out
 // without making any call site clearer.
 #[allow(clippy::too_many_arguments)]
@@ -200,6 +232,7 @@ pub async fn find_providers(
     participating_set: &Arc<dyn ParticipatingSet>,
     verifier: &AttestationVerifier,
     negative_cache: &NegativeCandidateCache,
+    own_records: &Mutex<RecordStore>,
     requester_id: NodeId,
     target: Hash,
     cfg: LookupConfig,
@@ -227,18 +260,23 @@ pub async fn find_providers(
         cfg,
     );
 
+    seed_own_records(&ctx, own_records, &mut state);
+
     let mut rounds_run: u32 = 0;
     for round in 0..MAX_LOOKUP_ROUNDS {
         if state.have_enough_providers() {
             break;
         }
-        let batch = state.pick_round_batch();
+        let batch = state.pick_round_batch(cfg.alpha.get());
         if batch.is_empty() {
             break;
         }
         rounds_run = rounds_run.saturating_add(1);
         let observed_closer = run_round(&ctx, &batch, &mut state).await;
         if !observed_closer {
+            if rounds_run < MAX_LOOKUP_ROUNDS && run_final_batch(&ctx, &mut state).await {
+                rounds_run = rounds_run.saturating_add(1);
+            }
             break;
         }
         // Cut off a lookup that keeps finding closer nodes without saturating. The loop used
@@ -272,6 +310,49 @@ pub async fn find_providers(
     span.record("providers", lookup.providers.len());
     span.record("cooling", cooling_skipped);
     lookup
+}
+
+/// Fold this node's own live records for the target into `state`, through the
+/// filters a peer's answer passes.
+fn seed_own_records(
+    ctx: &LookupCtx<'_>,
+    own_records: &Mutex<RecordStore>,
+    state: &mut LookupState,
+) {
+    let now_us = crate::handlers::timestamp_skew::now_us();
+    let providers = {
+        let mut records = match own_records.lock() {
+            Ok(records) => records,
+            Err(poisoned) => {
+                warn!("dht lookup: record store mutex poisoned; recovering inner state");
+                poisoned.into_inner()
+            }
+        };
+        records.providers_at(&ctx.target, now_us, |attestation, signer| {
+            ctx.verifier.still_valid(attestation, signer, now_us)
+        })
+    };
+    let own = decdn_protocol::dht::FindValueResponse {
+        hash: ctx.target,
+        providers,
+        closer_nodes: decdn_protocol::dht::CloserNodes::default(),
+    };
+    process_response(ctx, own, ctx.requester_id, state);
+}
+
+/// Ask the nearest remaining candidates once more when a lookup converged and
+/// no peer named a provider, and fold their answers into `state`. The caller
+/// stops afterwards whatever they answer. Returns whether a batch ran.
+async fn run_final_batch(ctx: &LookupCtx<'_>, state: &mut LookupState) -> bool {
+    if !ctx.cfg.final_batch || state.peer_named_provider {
+        return false;
+    }
+    let batch = state.pick_round_batch(ctx.cfg.alpha.get().saturating_mul(FINAL_BATCH_ROUNDS));
+    if batch.is_empty() {
+        return false;
+    }
+    run_round(ctx, &batch, state).await;
+    true
 }
 
 /// Per-peer error category surfaced by a single RPC attempt within a
@@ -308,7 +389,7 @@ struct LookupCtx<'a> {
     metrics: Option<&'a crate::metrics::Metrics>,
 }
 
-/// Run one round of α parallel `find_value` RPCs against `batch`,
+/// Run one round of parallel `find_value` RPCs against `batch`,
 /// applying the three filters to each response and folding results
 /// into `state`. Returns whether the round surfaced any candidate
 /// strictly closer to the target than the previous best queried
@@ -507,8 +588,11 @@ fn fold_response(
             Some(origin) => {
                 state.origins.insert(origin);
                 state.note_attestation(&p.attestation);
-                if openable.contains(&p.node) {
-                    state.record_provider(p.node, p.coverage);
+                if openable.contains(&p.node)
+                    && state.record_provider(p.node, p.coverage)
+                    && responder != state.requester_id
+                {
+                    state.peer_named_provider = true;
                 }
             }
             None => dropped = dropped.saturating_add(1),
@@ -599,6 +683,10 @@ struct LookupState {
     /// folded `Coverage`. Insertion order preserved; randomisation happens
     /// at return time.
     providers: IndexMap<NodeId, Coverage>,
+    /// Whether a peer's answer named a provider that survived the filters.
+    /// The requester's own records fold in as an answer of its own and leave
+    /// this unset.
+    peer_named_provider: bool,
     /// Seated origins named by the valid attestations seen so far.
     origins: IndexSet<Address>,
     /// Each distinct attestation's verdict, so one repeated across answers
@@ -619,7 +707,6 @@ struct LookupState {
     /// `cooling` field of the `dht_lookup` span.
     cooling_skipped: u32,
     k: usize,
-    alpha: usize,
 }
 
 impl LookupState {
@@ -636,6 +723,7 @@ impl LookupState {
             candidates: BTreeMap::new(),
             queried: HashSet::new(),
             providers: IndexMap::new(),
+            peer_named_provider: false,
             origins: IndexSet::new(),
             verdicts: HashMap::new(),
             freshest: None,
@@ -643,7 +731,6 @@ impl LookupState {
             cooling: HashSet::new(),
             cooling_skipped: 0,
             k: cfg.k.get(),
-            alpha: cfg.alpha.get(),
         };
         // Seed from the local routing table. Take more than α so the
         // first round has alternates if the closest few don't answer.
@@ -730,12 +817,12 @@ impl LookupState {
         strictly_closer
     }
 
-    /// Pick up to α unqueried candidates ordered by closeness, mark
+    /// Pick up to `size` unqueried candidates ordered by closeness, mark
     /// them queried, return the batch. The closest is at the front
     /// of the returned vec.
-    fn pick_round_batch(&mut self) -> Vec<NodeId> {
-        let mut picked = Vec::with_capacity(self.alpha);
-        while picked.len() < self.alpha {
+    fn pick_round_batch(&mut self, size: usize) -> Vec<NodeId> {
+        let mut picked = Vec::with_capacity(size);
+        while picked.len() < size {
             let Some((&dist, &peer)) = self.candidates.iter().next() else {
                 break;
             };
@@ -750,15 +837,17 @@ impl LookupState {
     }
 
     /// Insert `peer` into the provider survivor set (or refresh its
-    /// coverage if already present). Rejects `requester_id`.
+    /// coverage if already present). Rejects `requester_id`, and returns
+    /// whether it kept `peer`.
     /// `IndexMap::insert` handles dedup and insertion-order preservation —
     /// re-inserting an existing key updates its value in place without
     /// moving it — in one step.
-    fn record_provider(&mut self, peer: NodeId, coverage: Coverage) {
+    fn record_provider(&mut self, peer: NodeId, coverage: Coverage) -> bool {
         if peer == self.requester_id {
-            return;
+            return false;
         }
         self.providers.insert(peer, coverage);
+        true
     }
 
     /// The seated origin `attestation` names for the target, or `None` when

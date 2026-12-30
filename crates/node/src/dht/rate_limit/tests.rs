@@ -72,7 +72,7 @@ fn a_disabled_limiter_admits_all() {
 // ---- #648: two-stage batch token accounting (ADR 022 § DHT Rate
 // Limiting). `admit_batch_extra` is stage 2: after `check` has
 // charged the stage-1 frame token, it consumes up to `extra` (= n-1)
-// more tokens of the peer's bucket, exactly as `extra` separate `StoreRequest` admissions would. ----
+// more tokens of the peer's bucket, one per hash. ----
 
 #[test]
 fn admit_batch_extra_grants_full_budget_when_permissive() {

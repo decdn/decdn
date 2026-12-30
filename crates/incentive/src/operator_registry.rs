@@ -13,7 +13,7 @@
 //!   which is "participates in the current epoch". The page also holds runs
 //!   that start next epoch and lapsed runs nobody has settled, so callers take
 //!   the participating set from `active[]`. A registration with no run, such
-//!   as an origin's, is not in it: `getNodeByAddress` reads that row.
+//!   as an origin's, is not in it: `getNodesByAddress` reads those rows.
 //! - `nodeIdOf` returns `(bytes32 nodeId, bool active)` where the bool is the
 //!   same `isActive` predicate, not a separate "registered" flag.
 
@@ -156,6 +156,14 @@ mod sol_types {
             /// registration flag `deregisterNode` gates on, not `isActive`.
             /// Zero-valued for a never-registered address.
             function getNodeByAddress(address ethAddress) external view returns (NodeInfo memory);
+
+            /// The rows of `operators`, in input order:
+            /// `nodes[i] == getNodeByAddress(operators[i])` and
+            /// `boundEpoch[i] == nodeIdBoundEpoch(operators[i])`.
+            function getNodesByAddress(address[] memory operators)
+                external
+                view
+                returns (NodeInfo[] memory nodes, uint64[] memory boundEpoch);
 
             /// Fixed ceiling (bytes) on the packed `multiaddrs` field.
             function maxMultiaddrSize() external pure returns (uint256);

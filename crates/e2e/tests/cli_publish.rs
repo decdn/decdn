@@ -288,10 +288,11 @@ async fn seat_then_unseat<P: alloy::providers::Provider>(
         "the seated operator must be an authorized origin",
     );
 
-    // The node's origin directory does not watch `OriginAdded`/`OriginRemoved`
-    // — it resolves each namespace lazily, on the first `getOrigins` lookup a
-    // request actually triggers, and this suite drives no such request. The
-    // on-chain assertions above and below are the full verification here.
+    // The node's origin directory does not watch `OriginAdded`/`OriginRemoved`:
+    // it resolves a namespace from the seated-origin set, which the node reads
+    // with `assignedOrigins` on an interval, and this suite sends the node no
+    // request that needs the directory. The on-chain assertions above and below
+    // are the full verification here.
 
     // `publish revoke` unseats it, just as immediately. The receipt reads the
     // unseated address out of the deployed contract's `OriginRemoved` log, so

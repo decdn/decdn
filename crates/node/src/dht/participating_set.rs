@@ -1,6 +1,6 @@
 //! Participating-set abstraction (ADR 022 §STORE Flow, §FIND\_VALUE Flow).
 //!
-//! The DHT handler consults the participating set on every `Store` admission
+//! The DHT handler consults the participating set on every `BatchStore` admission
 //! (reject records from publishers outside the set per ADR 022 §STORE Flow)
 //! and the requester-side iterative lookup consults it on every response
 //! (lookup-integrity invariant 2 in ADR 022 § `FIND_VALUE` Flow (Cache Miss →
@@ -12,7 +12,9 @@
 //! alloy `Provider` is available.
 
 #[cfg(any(test, feature = "test-support"))]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+use alloy::primitives::Address;
 
 use crate::dht::routing::NodeId;
 
@@ -20,7 +22,7 @@ use crate::dht::routing::NodeId;
 ///
 /// Implementations MUST be cheap to clone (typically `Arc<inner>`); the
 /// handler holds a long-lived `Arc<dyn ParticipatingSet>` and every admitted
-/// `Store` / responded-`FindValue` request consults it on the hot path.
+/// `BatchStore` / responded-`FindValue` request consults it on the hot path.
 ///
 /// `is_active` is the only call the handler makes per request.
 /// `active_nodes` is exposed for the bootstrap path (seed the routing
@@ -32,6 +34,11 @@ use crate::dht::routing::NodeId;
 pub trait ParticipatingSet: Send + Sync + std::fmt::Debug {
     /// Whether `node_id` is in the participating set.
     fn is_active(&self, node_id: &NodeId) -> bool;
+
+    /// Whether `operator` participates and claims `node_id` as its node. Any
+    /// operator can claim any `NodeId`, so [`Self::is_active`] alone does not
+    /// tell whose node a `NodeId` is.
+    fn is_operator_node(&self, operator: &Address, node_id: &NodeId) -> bool;
 
     /// Snapshot of the participating set. Order is unspecified; the caller
     /// MUST randomize before any selection step that an attacker could
@@ -60,17 +67,27 @@ pub trait ParticipatingSet: Send + Sync + std::fmt::Debug {
 #[derive(Debug)]
 pub struct ConfigParticipatingSet {
     active: HashSet<NodeId>,
+    operators: HashMap<Address, NodeId>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl ConfigParticipatingSet {
-    /// Build from a known `NodeId` set.
+    /// Build from a known `NodeId` set that no operator address claims.
     #[must_use]
-    pub const fn new(active: HashSet<NodeId>) -> Self {
-        Self { active }
+    pub fn new(active: HashSet<NodeId>) -> Self {
+        Self {
+            active,
+            operators: HashMap::new(),
+        }
     }
 
-    /// Empty set. An empty participating set rejects every `Store`.
+    /// The `NodeId` each participating operator address claims.
+    #[must_use]
+    pub fn with_operators(self, operators: HashMap<Address, NodeId>) -> Self {
+        Self { operators, ..self }
+    }
+
+    /// Empty set. An empty participating set rejects every record.
     #[must_use]
     pub fn empty() -> Self {
         Self::new(HashSet::new())
@@ -81,6 +98,10 @@ impl ConfigParticipatingSet {
 impl ParticipatingSet for ConfigParticipatingSet {
     fn is_active(&self, node_id: &NodeId) -> bool {
         self.active.contains(node_id)
+    }
+
+    fn is_operator_node(&self, operator: &Address, node_id: &NodeId) -> bool {
+        self.operators.get(operator) == Some(node_id)
     }
 
     fn active_nodes(&self) -> Vec<NodeId> {
@@ -110,6 +131,10 @@ pub(crate) struct AllParticipating;
 #[cfg(test)]
 impl ParticipatingSet for AllParticipating {
     fn is_active(&self, _: &NodeId) -> bool {
+        true
+    }
+
+    fn is_operator_node(&self, _: &Address, _: &NodeId) -> bool {
         true
     }
 

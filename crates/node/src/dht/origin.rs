@@ -60,8 +60,9 @@ use crate::dht::routing::NodeId;
 /// block (ADR 022 §FIND\_VALUE Flow). Both are uncommon: under normal operation
 /// the DHT holds an entry for every actively-serving authorized origin.
 ///
-/// `async` because the chain-backed implementation may issue one on-demand
-/// `getOrigins` RPC on a cold-namespace miss; `Empty`/`Static` resolve
+/// `lookup_origins` is `async` so an implementation may wait for its answer.
+/// The chain-backed one reads the seated-origin snapshot
+/// ([`crate::dht::seated_origins`]) and makes no RPC; `Empty`/`Static` resolve
 /// synchronously.
 #[async_trait::async_trait]
 pub trait OriginDirectory: Send + Sync + std::fmt::Debug {
