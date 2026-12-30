@@ -4,7 +4,7 @@ use decdn_client::receipt::{
     ContentKind, PullReceipt, ReceiptAmount, ReceiptChain, ReceiptContent, ReceiptEntry,
     ReceiptLane, ReceiptProof, ReceiptSettlement, ReceiptVoucher, ReceiptWindow,
 };
-use decdn_incentive::payment_pool::PaymentPool;
+use decdn_incentive::payment_pool::{PaymentPool, pack_settled_lane};
 
 use super::*;
 
@@ -18,7 +18,6 @@ fn proof(claim: u64, bytes: u64) -> ReceiptProof {
     ReceiptProof {
         voucher: ReceiptVoucher {
             amount: claim,
-            bytes_delivered: bytes,
             chain_root: B256::ZERO,
             chunk_price: 0,
             signature: Bytes::new(),
@@ -111,6 +110,15 @@ fn hashes_and_addresses_print_cut() {
     assert_eq!(short_hex(PROVIDER_A.as_slice()), "0x2a2a…2a2a");
     assert_eq!(short_hash(B256::repeat_byte(0x91)), "91919191…9191");
     assert_eq!(short_hex(&[0xab]), "0xab");
+}
+
+/// `verify` prints the paid bytes as the client's own statement.
+#[test]
+fn verify_labels_the_paid_bytes_as_client_stated() {
+    assert_eq!(
+        paid_note(&bundle_receipt(31_337).summary()),
+        "paid bytes: 21,000,000,000 (stated by the client; no signature covers them)"
+    );
 }
 
 #[test]
@@ -447,11 +455,7 @@ fn redemption_in(
         event: PaymentPool::PoolRedeemed {
             poolId: pool,
             provider,
-            lanes: vec![PaymentPool::LaneSettled {
-                signer,
-                newPaidCumulative: paid,
-                bytesPaid: 0,
-            }],
+            lanes: vec![pack_settled_lane(signer, paid)],
         },
     }
 }

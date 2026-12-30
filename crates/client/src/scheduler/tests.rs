@@ -3429,7 +3429,6 @@ async fn a_cap_refusal_acts_as_unfunded_from_its_node() -> anyhow::Result<()> {
                 anyhow::Error::new(UpstreamVoucherRejected {
                     reason: decdn_protocol::client::VoucherRejectReason::SpendingCapExhausted,
                     bundle: None,
-                    proof_generation: None,
                 })
             });
         let (root, total) = (a.root(), a.total_bytes());
@@ -5877,7 +5876,6 @@ fn declines() -> anyhow::Error {
     anyhow::Error::new(crate::UpstreamVoucherRejected {
         reason: decdn_protocol::client::VoucherRejectReason::BadSignature,
         bundle: None,
-        proof_generation: None,
     })
 }
 
@@ -7702,7 +7700,6 @@ fn cap_rejection() -> anyhow::Error {
     anyhow::Error::new(UpstreamVoucherRejected {
         reason: decdn_protocol::client::VoucherRejectReason::SpendingCapExhausted,
         bundle: None,
-        proof_generation: None,
     })
 }
 

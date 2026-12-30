@@ -386,57 +386,38 @@ pub(crate) fn self_owned_open_ctx(
 /// The buyer-store write that records one lane's [`VoucherProgress`], so a later
 /// reuse or a restart resumes the lane at the right cumulative `bytes` /
 /// `amount`.
+///
+/// The write is a monotone advance: the store refuses one below the recorded
+/// amount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ProgressWrite {
-    /// The lane's ledger rebased to the upstream's authenticated watermark
-    /// `anchor`, behind the record on `amount` (`PoolLedger::rebase`), and no write has recorded it yet. The
-    /// record is overwritten with `anchor` and then advanced to `totals`. A
-    /// monotone advance refuses a lower total, and the next reuse would then sign
-    /// from the anchor the upstream already refused.
-    Rebase {
-        /// The upstream watermark the ledger rebased to.
-        anchor: BuyerLaneProgress,
-        /// The lane's cumulative totals after the rebase.
-        totals: BuyerLaneProgress,
-    },
-    /// A monotone advance to `totals`.
-    Advance {
-        /// The lane's new cumulative totals.
-        totals: BuyerLaneProgress,
-    },
+pub struct ProgressWrite {
+    /// The lane's new cumulative totals.
+    totals: BuyerLaneProgress,
 }
 
 impl ProgressWrite {
-    /// The write `progress` calls for, or `None` when it neither advanced past
-    /// its seed nor carries a rebase anchor. A pending anchor is written even
-    /// when the totals did not advance: the write exists to move the record
-    /// down.
+    /// The write that advances a lane to `totals`.
+    #[must_use]
+    pub const fn new(totals: BuyerLaneProgress) -> Self {
+        Self { totals }
+    }
+
+    /// The write `progress` calls for, or `None` when it did not advance past
+    /// its seed.
     #[must_use]
     pub fn of(progress: &VoucherProgress) -> Option<Self> {
-        let (last_bytes, last_amount) = progress.totals();
-        let totals = BuyerLaneProgress {
-            last_amount,
-            last_bytes,
-        };
-        match progress.rebase_anchor() {
-            Some(anchor) => Some(Self::Rebase {
-                anchor: BuyerLaneProgress {
-                    last_amount: anchor.amount,
-                    last_bytes: anchor.bytes,
-                },
-                totals,
-            }),
-            None => progress.advanced().map(|_| Self::Advance { totals }),
-        }
+        progress.advanced().map(|(last_bytes, last_amount)| {
+            Self::new(BuyerLaneProgress {
+                last_amount,
+                last_bytes,
+            })
+        })
     }
 
     /// The lane's cumulative totals after this write.
     #[must_use]
     pub const fn totals(&self) -> BuyerLaneProgress {
-        match self {
-            Self::Rebase { totals, .. } | Self::Advance { totals } => *totals,
-        }
+        self.totals
     }
 
     /// Apply this write to `lane` in the record `row` names. A
@@ -455,24 +436,17 @@ impl ProgressWrite {
         row: WatermarkRow,
         lane: LaneKey,
     ) -> Result<AdvanceOutcome, StoreError> {
-        match (row, *self) {
-            (WatermarkRow::Owned { deployment, owner }, Self::Rebase { anchor, totals }) => {
-                store.rebase_progress(deployment, owner, lane.pool_id, lane, anchor, totals)
-            }
-            (WatermarkRow::Owned { deployment, owner }, Self::Advance { totals }) => store
-                .advance_progress(
-                    deployment,
-                    owner,
-                    lane.pool_id,
-                    lane,
-                    totals.last_bytes,
-                    totals.last_amount,
-                ),
-            (WatermarkRow::Delegated(deployment), Self::Rebase { anchor, totals }) => {
-                store.rebase_delegate_progress(deployment, lane, anchor, totals)
-            }
-            (WatermarkRow::Delegated(deployment), Self::Advance { totals }) => {
-                store.advance_delegate_progress(deployment, lane, totals)
+        match row {
+            WatermarkRow::Owned { deployment, owner } => store.advance_progress(
+                deployment,
+                owner,
+                lane.pool_id,
+                lane,
+                self.totals.last_bytes,
+                self.totals.last_amount,
+            ),
+            WatermarkRow::Delegated(deployment) => {
+                store.advance_delegate_progress(deployment, lane, self.totals)
             }
         }
     }

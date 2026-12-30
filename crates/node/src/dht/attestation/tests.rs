@@ -81,7 +81,7 @@ fn a_seated_signer_outside_the_registered_set_attests_nothing() {
     assert_eq!(live.verify_at([7; 32], &att, NOW), None);
 }
 
-/// An origin registers with no deposit and never participates, so a
+/// Participation is optional for an origin, so a
 /// registered, seated signer attests although no participating set holds its
 /// `NodeId`.
 #[test]

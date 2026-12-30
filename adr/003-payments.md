@@ -22,7 +22,7 @@ One funded **pool** backs payments from **many independent capped signers** to *
 The model uses two signed objects and an on-chain sharded register.
 
 - **Capability.** The pool owner, or an issuer of the pool, signs it off-chain over `{ signer, spending_cap, pool_id, expiry }`. It authorizes `signer` to spend up to `spending_cap` from `pool_id` until `expiry`. It is **node-agnostic**: one capability is valid at every node.
-- **Voucher.** The authorized `signer` signs it over `{ pool_id, signer, provider, amount, bytes_delivered, chain_root, chunk_price }`. It is **node-addressed**: it names the payee `provider`. `provider` is mandatory because `pool_id` does not encode the payee. Without it the contract could not attribute a payment or keep independent per-node ordering, and one node could redeem a voucher meant for another. `amount` is the cumulative settlement anchor. `chain_root` heads an optional hash chain that advances that anchor between signatures, and a `chain_root` of zero seals the voucher at exactly `amount` ([Hash-chain metering (PayWord)](#hash-chain-metering-payword)). `chunk_price` is signed so the claim arithmetic is fixed at signing time.
+- **Voucher.** The authorized `signer` signs it over `{ pool_id, provider, amount, chain_root, chunk_price }`. The signature names the signer, so no field does. It is **node-addressed**: it names the payee `provider`. `provider` is mandatory because `pool_id` does not encode the payee. Without it the contract could not attribute a payment or keep independent per-node ordering, and one node could redeem a voucher meant for another. `amount` is the cumulative settlement anchor. `chain_root` heads an optional hash chain that advances that anchor between signatures, and a `chain_root` of zero seals the voucher at exactly `amount` ([Hash-chain metering (PayWord)](#hash-chain-metering-payword)). `chunk_price` is signed so the claim arithmetic is fixed at signing time.
 
 The mechanism operates at two tiers, both on the same pool primitive:
 
@@ -109,7 +109,7 @@ A pool is opened rarely and off the fetch path, so gas abstraction (an ERC-2771 
 
 Delivery is metered in **chunks**. One chunk is `chunk_bytes` = **1 MiB (1,048,576 bytes)**, a protocol constant. No message carries it, no node advertises it, and governance does not move it.
 
-**Why a constant.** A chunk is the unit one hash-chain tick pays for. Redemption converts a chain index into bytes and USDC with it. If the payer and the node held different values, one released preimage would be worth two different amounts. A change invalidates every voucher signed against a live chain, so it is a protocol-version change and not a knob.
+**Why a constant.** A chunk is the unit one hash-chain tick pays for. The payer and the node convert a chain index into bytes with it. If the payer and the node held different values, one released preimage would be worth two different amounts. A change invalidates every voucher signed against a live chain, so it is a protocol-version change and not a knob.
 
 **Why 1 MiB.** The payment token sets the floor. USDC has 6 decimals, so a chunk that prices below one base unit cannot be charged at all. `CHUNK_BYTES` equals `BYTES_PER_MB`, so a chunk prices to exactly the advertised per-MB rate: ten base units at the expected market rate of 10 base units per MB, and one base unit at the lowest payable rate. A 100 KB chunk rounds to zero at both rates. The meter cannot go finer than 1 MiB, and the token, not the hash, sets that limit. A partial chunk settles through a closing amount-voucher.
 
@@ -117,7 +117,7 @@ Delivery is metered in **chunks**. One chunk is `chunk_bytes` = **1 MiB (1,048,5
 
 **The node MUST check the price it is being paid.** `chunk_price` is signed by the payer, and a preimage carries no price of its own. On every metering voucher the node MUST require `chunk_price` to equal its own quoted `rate_per_mb`, and reject `ChunkPriceMismatch` otherwise. A node's rate is fixed for its lifecycle, so this is a plain equality check. A sealed voucher meters no chunk and MUST carry `chunk_price = 0` ([The sealed voucher (zero-hash root)](#the-sealed-voucher-zero-hash-root)).
 
-**The node checks the rate of every voucher span.** The span a voucher adds over the lane's accepted watermark must pay at least the quoted rate. The payer prices each span as `ceil(bytes × rate_per_mb / 1 MiB)`, so an honest voucher never pays less, and the check has no tolerance. A voucher that pays less gets `Underpaid`: the node credits nothing for the span and ends the stream. An honest payer gets `Underpaid` only when its watermark has run ahead of the node's, so the rejection carries the node's watermark and the payer rebases to it ([ADR 005 § `VoucherRejected` semantics](005-protocol.md#voucherrejected-semantics)).
+**The node checks the price of every proof.** A proof assigns bytes to its stream, and the lane must hold the price of those bytes in money that no stream has claimed ([Credit Window](#credit-window)). The payer and the node price each span as `ceil(bytes × rate_per_mb / 1 MiB)`, so an honest proof always holds the price, and the check has no tolerance. A voucher that advances the lane and falls short gets `Underpaid`: the node credits nothing and ends the stream. An honest payer gets `Underpaid` only when it signs from a ledger that trails the node's, so the rejection carries the node's watermark and the payer re-seeds from it ([ADR 005 § `VoucherRejected` semantics](005-protocol.md#voucherrejected-semantics)).
 
 **The cadence does not bound the payer.** A node pauses a stream when the stream's credit cannot cover the next frame. The payer's [credit window](#credit-window) bounds how far payment runs ahead, and it is payer-local policy. The chunk is the meter's resolution, not the payer's exposure limit.
 
@@ -181,9 +181,9 @@ The chain index is a `u8` on the wire and a `uint8` at redemption, so the index 
 
 **The `uint8` type is the walk's only bound.** An index past the end of the chain cannot be encoded, so the on-chain keccak walk stops at 255 iterations with no range check. A wider index type would need an explicit bound, a contract change and a wire change.
 
-**Rollover.** A payer rolls a chain when it exhausts it, and may roll earlier. The new voucher's `amount` is `amount_old + verified_index × chunk_price` and its `bytes_delivered` is `bytes_old + verified_index × CHUNK_BYTES`, with a fresh independent `chain_root`. The index resets to 0. Folding less than `verified_index` discards value the node has proved. Folding more makes the payer sign for chunks whose preimages it has not released.
+**Rollover.** A payer rolls a chain when it exhausts it, and may roll earlier. The new voucher's `amount` is `amount_old + verified_index × chunk_price`, with a fresh independent `chain_root`. The index resets to 0. Folding less than `verified_index` discards value the node has proved. Folding more makes the payer sign for chunks whose preimages it has not released.
 
-**An under-folding rollover is rejected, not salvaged.** An under-fold is a voucher that opens a chain other than the live one while the live chain has proved reveals, with `amount` and `bytes_delivered` at or above the signed anchor but `amount` or `bytes_delivered` below the live claim. A voucher below the signed anchor, or a sealed voucher at exactly the signed anchor, is an ordering regression, not an under-fold. The node refuses an under-fold `UnderFold` and adopts nothing, and the rejection carries the watermark bundle. A payer under-folds only when it resumes from a watermark that trails the node's frontier. It folds the bundle and resumes. A payer that signs an `amount` that covers the claim and a `bytes_delivered` that does not cannot fold from the bundle, and the rejection is terminal.
+**An under-folding rollover is rejected, not salvaged.** An under-fold is a voucher that opens a chain other than the live one while the live chain has proved reveals, with an `amount` at or above the signed anchor but below the live claim. A voucher below the signed anchor, or a sealed voucher at exactly the signed anchor, is an ordering regression, not an under-fold. The node refuses an under-fold `UnderFold` and adopts nothing, and the rejection carries the watermark bundle. A payer under-folds only when it resumes from a watermark that trails the node's frontier. It folds the bundle and resumes.
 
 ### Credit Window
 
@@ -195,7 +195,7 @@ The payment quantum is the billing granularity, not the delivery granularity. A 
 
 **The window is payer policy, and it ramps with verified delivery.** The payer's credit window toward a node is `min(pay_ahead_cap, max(chunk_bytes + chunk_group_bytes, (verified − loss_weight × lost) / pay_ahead_divisor))`. `verified` is the count of bytes that the payer has verified from that node, and `lost` is the count of paid bytes that the payer has written off there. The payer keys both on the node's operator address and persists them, so the ramp survives an iroh-key rotation, a new pool, and a restart. The floor clamps last. `pay_ahead_cap` is an amount in USDC that the payer converts to bytes at the node's quoted rate. A node that the payer has not used starts at the floor. The window depends on no node state.
 
-**Credit belongs to the stream.** The lane's proofs are cumulative, so a proof states its share: each `ChunkPreimage` pays one chunk to the stream that carries it, and each `Voucher` carries an unsigned `stream_bytes` field. The node credits the stream with the share, out of the bytes that the lane has paid and no stream has claimed (`claimed`, kept in memory per lane). The sum of the credit of all streams on a lane never exceeds what the lane paid. Credit does not carry from one stream to another. A lane that the node loads from disk starts with every paid byte claimed.
+**Credit belongs to the stream.** The lane's proofs are cumulative, so a proof states its share: each `ChunkPreimage` pays one chunk to the stream that carries it, and each `Voucher` carries an unsigned `stream_bytes` field. The node prices the share at the stream's quoted rate, and claims that cost out of the lane's money that no stream has claimed. It keeps one amount for this, `claimed`, in memory per lane. It credits the stream with the share only when `owed − claimed` covers the cost, where `owed` is the lane's `amount + verified_index × chunk_price`. So the credit of all streams on a lane never costs more than the lane paid, and no count of the lane's bytes is necessary. Credit does not carry from one stream to another. A lane that the node loads from disk starts with all its money claimed.
 
 **A refusal that cost the node nothing returns the credit to the lane.** The payer treats a refusal class (`NotFound`, `Declined`, `Unfunded`) before any `ChunkData` as a refusal of its last proof, and it sends that proof again on its next stream ([ADR 005 § Admission](005-protocol.md#admission)). The node makes the stream's credit unclaimed before it sends the refusal in two cases: the stream claimed the fill and its pull never started, or the stream's only fill was its own pull from the node's own origin. A stream that attached to the fill of another stream keeps no refund, because that fill can have paid an upstream. Then the same proof pays for the next stream. The node keeps the proof.
 
@@ -239,7 +239,7 @@ The per-signer cap gives **isolation, not solvency**. One signer drawing heavily
 2. Batch-redeem a chunk of lanes once its aggregate unredeemed value clears a redemption floor `t`.
 3. Stop serving at remaining balance `≤ M`.
 
-A chunk is one `redeemMany` transaction. Every lane in a submitted chunk settles, so a dust lane rides along. A lane that accepts no voucher for half a redeem interval is idle, and an idle lane also redeems alone once its value reaches the payment chain's idle floor (`redeem_idle_floor_micro_usdc`, default 0.02 USDC, about five times the gas of one first-time lane on Arbitrum One). When a lane redeems depends only on its value, its vouchers and the balance of its pool. The redeemer caps a transaction at `redeem_max_vouchers_per_tx` vouchers to stay under the block gas limit.
+A chunk is one `redeemMany` transaction. Every lane in a submitted chunk settles, so a dust lane rides along. A lane that accepts no voucher for half a redeem interval is idle, and an idle lane also redeems alone once its value reaches the payment chain's idle floor (`redeem_idle_floor_micro_usdc`, default 0.02 USDC, about nine times the gas of one first-time lane on Arbitrum One). When a lane redeems depends only on its value, its vouchers and the balance of its pool. The redeemer caps a transaction at `redeem_max_vouchers_per_tx` vouchers to stay under the block gas limit.
 
 **The floors measure what a pool can pay, not what its lanes claim.** Before the redeemer deals lanes into chunks, it gives the remaining balance of each pool to the lanes of that pool, from the largest claim down. The value of a lane is what it gets. A lane that gets nothing waits for a later sweep.
 
@@ -285,11 +285,11 @@ The payer sends a stream's root voucher immediately before that stream's first r
 
 A voucher at or below the signed watermark advances nothing and is **already satisfied** ([Voucher ordering](#voucher-ordering)), so re-sending a root voucher is free.
 
-**A metering voucher pays no whole chunk.** The node pays each outstanding chunk of a stream from lane headroom: proved bytes that no stream has claimed. A reveal, a sealed voucher, and a voucher that settles a partial closing chunk take bytes from headroom. A voucher that carries a live `chain_root` does not take a whole chunk. It can fold a sibling's reveal that the node has not read, and taking the chunk would starve that sibling.
+**A metering voucher pays no whole chunk.** The node pays each outstanding chunk of a stream from lane headroom: the lane's money that no stream has claimed. A reveal, a sealed voucher, and a voucher that settles a partial closing chunk take money from headroom. A voucher that carries a live `chain_root` does not take a whole chunk. It can fold a sibling's reveal that the node has not read, and taking the chunk would starve that sibling.
 
 **A chunk stays owed until proofs pay all of it.** A voucher can pay less than a chunk. The node reads a limited number of proofs for one chunk. When the budget runs out first, it rejects the stream `AmountRegression` with the watermark bundle. After a stream's last reveal, the payer sends only that stream's closing voucher on it.
 
-**A proof finds its whole share in headroom, or the node rejects it.** A proof that advances the lane pays its own share, so an honest one always finds it. A stale proof is a voucher at or below the signed anchor, or a reveal that folds nothing. An honest stale proof also finds its whole share, because the sibling proof that overtook it claimed only its own. A proof that finds less comes from a payer whose watermark trails the node's, for example after a restart that lost accepted vouchers. The node rejects it `AmountRegression` with the watermark bundle, takes nothing and credits nothing. The payer reseeds from the bundle and resumes.
+**A proof finds its whole share in headroom, or the node rejects it.** A proof that advances the lane pays its own share, so an honest one always finds it. A stale proof is a voucher at or below the signed anchor, or a reveal that folds nothing. An honest stale proof also finds its whole share, because the sibling proof that overtook it claimed only its own. A proof that finds less comes from a payer whose watermark trails the node's, for example after a restart that lost accepted vouchers. The node rejects it with the watermark bundle, takes nothing and credits nothing. The reason is `Underpaid` for a voucher that advances the lane, and `AmountRegression` for any other proof. The payer reseeds from the bundle and resumes.
 
 **Rule 2: the deepest preimage wins, per stream.** On a reveal at `index`: if `index ≤ verified`, the node ignores it. Otherwise it accepts it when `keccak^(index − verified)(preimage) == tip`, and adopts it as the new `tip`. Placement is by index, not arrival order.
 
@@ -301,37 +301,47 @@ See [ADR 005 § Payment lanes and concurrent streams](005-protocol.md#payment-la
 
 **Redemption is the settlement primitive.** A node redeems its vouchers on-chain whenever it chooses, while the pool is `Open` or in the grace window. Redemption pays `msg.sender` and is final. It needs no dispute window, because a voucher is a signed, cumulative, monotone claim by a capped signer and a node redeems only its own lane. `redeemMany(batches[])` is the only entry point: one `{poolId, capabilities[], vouchers[]}` group per pool.
 
-**The sharded register.** Two mappings, both written lazily on first touch:
+**The signer slot.** One storage slot for each `(poolId, signer)` holds the signer's registration and its first lane:
 
-- `watermark[poolId][signer][provider] = {amount, bytesDelivered}`: the cumulative USDC and bytes **paid** on that lane. Monotone and per-lane.
-- `authorized[poolId][signer] = {cap, expiry, spent}`: the signer's registration and its running **paid** total across all nodes, so the per-signer cap holds in aggregate without iterating lanes.
+| Field | Type | Contents |
+| --- | --- | --- |
+| `cap` | `uint48` | the registered spending cap |
+| `expiry` | `uint32` | the registered expiry |
+| `spent` | `uint48` | the running **paid** total across all nodes, so the per-signer cap holds in aggregate without iterating lanes |
+| `firstPaid` | `uint48` | the cumulative USDC paid to the first provider that redeemed; zero while no provider has |
+| `firstTag` | `uint80` | the low 80 bits of the address of that provider |
 
-The chain adds no storage: `chainRoot`, `chainIndex` and `preimage` are calldata that the contract resolves and discards. Every USDC counter and both watermarks are `uint64`, which bounds nothing a real pool reaches. A derived claim that does not fit `uint64` is rejected `ClaimOverflow`. A node refuses the voucher or the preimage that would take a lane past that limit, so it never holds such a claim.
+A second mapping, `laterLanes[poolId][signer][provider]`, holds the cumulative USDC paid on each lane after the first. The paid cumulative of a lane is its **watermark**. It is monotone and per-lane. All state is written lazily on first touch.
 
-Within a group, the call registers every capability first, then redeems every voucher. Per voucher:
+A lane takes at most one new slot. The first redemption of a new signer writes one slot, not one for the registration and one for the lane. A signer that pays one node never uses a second slot, and a later redemption of its lane writes one slot.
 
-1. **Register the signer, or raise its terms.** For each attached capability that raises `cap` or `expiry` and has a non-zero `cap` and a future `expiry`, the contract verifies that the owner or an issuer signed it and keeps the larger value of each term. `spent` does not change. Any other capability is a no-op, and its signature is not checked.
-2. **Check expiry.** Skip if `block.timestamp >= authorized[poolId][signer].expiry`. This is the only time bound that gates settlement ([Revocation](#revocation)).
-3. **Bind the payee, then resolve the claim.** The contract rebuilds the EIP-712 hash with `msg.sender` as `provider`, so a voucher signed for another node recovers the wrong signer and is rejected. It splits `chainMeter` into `chunkPrice` and `chainIndex`, applies `keccak256` to `preimage` exactly `chainIndex` times, and requires the result to equal `chainRoot`. The claim is `claimed = cumulative + chainIndex × chunkPrice` over `claimedBytes = bytesDelivered + chainIndex × CHUNK_BYTES`.
-4. **Compute the payable amount.** With `w` the lane watermark: `desired = claimed − w.amount`, `capRoom = cap − spent`, `remaining = deposit − totalRedeemed − (earlier vouchers in this group)`. Then `paid = min(desired, capRoom, remaining)`.
-5. **Pay, or skip.** If `paid == 0` the voucher writes no state and the batch skips it. Otherwise `bytesPaid = mulDiv(bytesDelta, paid, desired)`, where `bytesDelta` is `claimedBytes − w.bytesDelivered` clamped at zero. The call advances `w.amount += paid`, `w.bytesDelivered += bytesPaid`, `spent += paid`, and the group's `totalRedeemed`. The byte clamp keeps the money axis independent of the byte count: a bytes-regressed voucher still settles the money it owes.
+**The slot bounds the terms.** A registration stores a cap above `2^48 − 1` base units (about $281 million) as that value, and an expiry above `2^32 − 1` (the year 2106) as that value. The capability signature covers the terms as signed. `firstPaid ≤ spent ≤ cap`, so the cap bounds each amount in the slot.
+
+**Two providers can share a tag.** They then share the first lane, and the second is paid only above what the first took. To find an address that matches the tag of a given provider takes about `2^80` attempts. It moves no money without a voucher that the signer addresses to it, and a signer that wants to spend its own cap can pay any address it controls. Thus the attack gains nothing.
+
+The chain adds no storage: `chainIndex` and `preimage` are calldata that the contract resolves and discards.
+
+`capabilities[i]` registers the signer of `vouchers[i]`, so a node puts the vouchers that need a registration first. Per voucher:
+
+1. **Bind the payee, resolve the claim, and recover the signer.** The contract applies `keccak256` to `preimage` exactly `chainIndex` times to get `chainRoot`. It rebuilds the EIP-712 hash with that root and with `msg.sender` as `provider`, and recovers the signer from the signature. A voucher signed for another node, a preimage from another chain or any other wrong field recovers a key that holds no registration. The claim is `claimed = amount + chainIndex × chunkPrice`.
+2. **Register the signer, or raise its terms.** When a capability rides with the voucher, raises `cap` or `expiry`, and has a non-zero `cap` and a future `expiry`, the contract verifies that the owner or an issuer signed it for the recovered signer. It keeps the larger value of each term. `spent` does not change. Any other capability is a no-op, and its signature is not checked.
+3. **Check expiry.** Skip if `block.timestamp >= expiry`. This is the only time bound that gates settlement ([Revocation](#revocation)).
+4. **Compute the payable amount.** With `w` the lane watermark: `desired = claimed − w`, `capRoom = cap − spent`, `remaining = deposit − totalRedeemed − (earlier vouchers in this group)`. Then `paid = min(desired, capRoom, remaining)`.
+5. **Pay, or skip.** If `paid == 0` the voucher pays nothing and the batch skips it. A capability that raised the signer's terms still lands. Otherwise the call advances `w`, `spent` and the group's `totalRedeemed` by `paid`.
 
 **Partial redemption is retry-safe.** The watermark tracks the amount **actually paid**. When a drained pool covers part of `desired`, re-presenting the same voucher after a top-up collects the rest. Because payment is `claimed − paid`, replay is automatic: a stale claim (a lower `cumulative`, a shallower `chainIndex`, or a superseded chain) computes `paid == 0`. No signer can cause more than `cap` USDC to leave the pool, and the pool never goes negative.
 
 **Rollover is safe because payment is cumulative.** A node refuses a voucher that folds less than the index it has verified ([Chain length and rollover](#chain-length-and-rollover)), so it never holds a retired chain alongside a live one. Redeeming a superseded chain after a newer one pays 0.
 
-**Batch settlement.** A group names its pool once, so its status gate, its `totalRedeemed` write and its one `PoolRedeemed` event are per pool, not per lane. Every voucher pays `msg.sender`, so after every group the call pays `msg.sender` its `operatorBps` share of the batch total once and adds the rest and the byte total to `pending[msg.sender]`. An all-empty batch writes nothing.
+**Batch settlement.** A group names its pool once, so its status gate, its `totalRedeemed` write and its one `PoolRedeemed` event are per pool, not per lane. Every voucher pays `msg.sender`, so after every group the call pays `msg.sender` its `operatorBps` share of the batch total once and adds the rest to `pending[msg.sender]`. An all-empty batch writes nothing.
 
-**A bad claim is rejected, not reverted.** The call skips a structurally invalid entry, writes no state for it, and reports it in one `ClaimsRejected(provider, items[])` event, each item `{poolId, signer, reason}` in input order. The reasons:
+**A bad claim is rejected, not reverted.** The call skips an invalid entry and reports it in one `ClaimsRejected(provider, items[])` event, each item `{poolId, index, reason}` in input order. `index` is the position in the `vouchers` of the group. A wrong field changes the key that a voucher recovers to, so the position, not the signer, tells the node which claim failed. The reasons:
 
 - `PoolClosed`: the pool is `Closed`, or `Closing` at or past its dispute deadline. The call skips the whole group, its capabilities included.
-- `InvalidCapabilitySignature`: a capability recovers to neither the owner nor a key the owner ever made an issuer. A revoked issuer past its deadline is not a rejection: its capability registers nothing and gets no item.
-- `InvalidVoucherSignature`: the voucher does not recover to its signer for `msg.sender`.
-- `BadPreimage`: the preimage does not hash to `chainRoot` in `chainIndex` steps.
-- `ChainMeterReservedNonZero`: the packed `chainMeter` word has a non-zero reserved byte.
-- `ClaimOverflow`: the chain-extended claim does not fit `uint64`.
+- `InvalidCapabilitySignature`: the capability is not signed for the key its voucher recovers to, by the owner or a key the owner ever made an issuer. The voucher still redeems when that key already holds a registration. A revoked issuer past its deadline is not a rejection: its capability registers nothing and gets no item.
+- `InvalidVoucherSignature`: no capability rides with the voucher, and it recovers to no registered signer for `msg.sender`; or its signature is malformed.
 
-A transient-empty voucher (drained pool, stale claim, expired capability, cap reached, or an unregistered signer) is not a rejection. `redeemMany` pays only `msg.sender`, so a bad entry harms only the node that submitted it. A revert that is not about one entry, such as a failed operator-share transfer, reverts the whole call.
+A transient-empty voucher (drained pool, stale claim, expired or unregistrable capability, or cap reached) is not a rejection. `redeemMany` pays only `msg.sender`, so a bad entry harms only the node that submitted it. A revert that is not about one entry, such as a failed operator-share transfer, reverts the whole call.
 
 **Close and reclaim.** Close returns the owner's unspent remainder. The owner submits no vouchers on any node's behalf, so a close can never understate a node's earnings. `closePool(poolId)` (owner only, `Open` pools) sets status `Closing` and `disputeDeadline = block.timestamp + disputeWindow`. Nodes still redeem during `Closing`. After `disputeDeadline`, anyone calls `reclaim(poolId)`, which transfers `deposit − totalRedeemed` to the owner and sets status `Closed`. A node that has not redeemed by the deadline forfeits its outstanding vouchers. **A pool does not expire.** The money layer has no maximum duration and no time-triggered reclaim. A node's only deadlines are the grace window and each signer's capability `expiry`.
 
@@ -379,7 +389,8 @@ A node rejects a payment proof (a `Voucher` or a `ChunkPreimage`) off-chain, bef
 - Revocation is future-only: a short-TTL `expiry`, not an on-chain switch that voids earned vouchers.
 - Close and reclaim finalize per `(signer, provider)` lane over the grace window.
 - A released preimage is a bearer proof. A payer that reuses one `chain_root` across lanes pays twice for one tick, and only the payer's own seed discipline prevents it ([Cross-lane preimage spend](#cross-lane-preimage-spend)).
-- A lane carries eight calldata words. On the cooperative close path the chain words are zero and compress to almost nothing. The bounded walk is confined to mid-chain abandonment.
+- The chain and the vouchers hold money and no byte count. A payer that loses its records restores the amount of a lane from the chain, and loses its own count of the bytes that it bought.
+- A returning lane costs less gas for the first provider that redeemed for its signer than for each later one.
 - The meter cannot go finer than 1 MiB, because USDC's 6 decimals cannot price a smaller tick.
 - Clients must hold the payment token and the chain's native gas currency.
 - A node can quote a different rate on a later stream. The client sees each quote before it pays and signs that price into each voucher ([ADR 005 § Rate self-enforcement](005-protocol.md#rate-self-enforcement)).
@@ -460,13 +471,13 @@ A node answers `ok: true` but refuses to serve. **Withholding is not an offense.
 
 #### Replay attack on vouchers
 
-EIP-712 typed data over `{poolId, signer, provider, amount, bytesDelivered, chainRoot, chunkPrice}` binds a voucher to one pool, signer and payee, and the domain binds it to one chain and one `PaymentPool` deployment ([EIP-712 Voucher Signature](#eip-712-voucher-signature)). The contract settles one token fixed at deployment. Cumulative accounting makes a resubmitted voucher pay 0. A released preimage is worth nothing outside the lane whose voucher names its root ([Cross-lane preimage spend](#cross-lane-preimage-spend)).
+EIP-712 typed data over `{poolId, provider, amount, chainRoot, chunkPrice}` binds a voucher to one pool and payee, the signature binds it to one signer, and the domain binds it to one chain and one `PaymentPool` deployment ([EIP-712 Voucher Signature](#eip-712-voucher-signature)). The contract settles one token fixed at deployment. Cumulative accounting makes a resubmitted voucher pay 0. A released preimage is worth nothing outside the lane whose voucher names its root ([Cross-lane preimage spend](#cross-lane-preimage-spend)).
 
 #### Off-chain voucher state persistence
 
 The on-chain protections bound only what the contract accepts. A node that held voucher state only in memory would, after a restart, re-accept an earlier voucher and serve the bytes again.
 
-A node holds each lane's watermark `(last_amount, last_bytes_delivered, chain_root, verified_index, tip)` per `(poolId, signer, provider)`. Storing `tip`, the preimage bytes, makes the chain frontier redeemable after a restart. Per-stream anchors are in memory only. The node MUST advance a lane's watermark as soon as it accepts a voucher or a preimage, before it delivers further bytes. A lane loaded from disk starts with every paid byte claimed. An absent entry equals a never-seen lane. A record exists once the node registers the lane from a verified capability.
+A node holds each lane's watermark `(last_amount, chain_root, verified_index, tip)` per `(poolId, signer, provider)`. Storing `tip`, the preimage bytes, makes the chain frontier redeemable after a restart. Per-stream anchors are in memory only. The node MUST advance a lane's watermark as soon as it accepts a voucher or a preimage, before it delivers further bytes. A lane loaded from disk starts with all its money claimed. An absent entry equals a never-seen lane. A record exists once the node registers the lane from a verified capability.
 
 The node drops a lane's entry in these cases:
 
@@ -523,7 +534,7 @@ An attacker with a large quantum computer derives a secp256k1 private key from i
 
 The `PaymentPool` contract holds payment-token pools on a payment chain. The USDC address is an immutable constructor argument.
 
-**Pool state.** A pool holds `owner`, `status` (`Open`, `Closing`, `Closed`), `disputeDeadline`, `deposit` and `totalRedeemed`. The register is in [Redemption and Close](#redemption-and-close). `poolId = keccak256(abi.encodePacked(owner, poolNonce))`, where `poolNonce` is the monotone per-owner counter `ownerPoolNonce[owner]`. `openPool` reads the nonce, derives `poolId`, then increments it, so an owner pre-computes its next `poolId`. Neither `provider` nor `signer` is an input: a pool is bound to no payee and no signer.
+**Pool state.** A pool holds `owner`, `status` (`Open`, `Closing`, `Closed`), `disputeDeadline`, `deposit` and `totalRedeemed`. The signer and lane state is in [Redemption and Close](#redemption-and-close). `poolId = keccak256(abi.encodePacked(owner, poolNonce))`, where `poolNonce` is the monotone per-owner counter `ownerPoolNonce[owner]`. `openPool` reads the nonce, derives `poolId`, then increments it, so an owner pre-computes its next `poolId`. Neither `provider` nor `signer` is an input: a pool is bound to no payee and no signer.
 
 **Roles.**
 
@@ -571,8 +582,8 @@ An owner, or a colluding sequencer or validator group, calls `closePool` and cen
 | --- | --- | --- | --- |
 | `PoolOpened` | `openPool` | `poolId`, `owner` | `deposit` |
 | `PoolToppedUp` | `topUp` | `poolId` | `additionalDeposit, newDeposit` |
-| `PoolRedeemed` | `redeemMany` | `poolId`, `provider` | `lanes[]`: one `{signer, newPaidCumulative, bytesPaid}` per lane the group paid |
-| `ClaimsRejected` | `redeemMany` | `provider` | `items[]`: one `{poolId, signer, reason}` per rejected entry; `signer` is zero for `PoolClosed` |
+| `PoolRedeemed` | `redeemMany` | `poolId`, `provider` | `lanes[]`: one `uint256` per lane the group paid, the `signer` in the high 160 bits and the lane's new paid cumulative in the low 96 |
+| `ClaimsRejected` | `redeemMany` | `provider` | `items[]`: one `{poolId, index, reason}` per rejected entry; `index` is zero for `PoolClosed` |
 | `PoolCloseInitiated` | `closePool` | `poolId`, `owner` | `disputeDeadline` |
 | `PoolReclaimed` | `reclaim` | `poolId`, `owner` | `ownerRefund` |
 | `Swept` | `sweep` | `operator` | `usdc`; one per operator in the batch |
@@ -582,9 +593,11 @@ An owner, or a colluding sequencer or validator group, calls `closePool` and cen
 
 ### Pool price and bytes
 
-The pool enforces no price floor and clamps no bytes. It settles each voucher's cumulative `amount` in full and accrues the paid-proportional byte count in `pending`. That count is informational: no contract reads it for a vote or a payout ([ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight)). Each redemption's byte count is bounded by its own payment, `bytesPaid = mulDiv(bytesDelta, paid, desired)`. The node protects its own revenue by checking that each voucher pays its quoted rate.
+The pool enforces no price floor and reads no byte count. It settles each voucher's cumulative `amount` in full. The node protects its own revenue by checking that each proof pays its quoted rate ([Credit Window](#credit-window)).
 
-`bytesDelivered` is the cumulative byte count signed beside `amount`. It is monotone per lane, a rollover folds the retired chain's bytes into it, and redemption extends it by `chainIndex × CHUNK_BYTES`. No contract validates it against physical delivery, and it gives no weight in any vote.
+**The payer and the node agree on money only.** No voucher, bundle or lane record holds a cumulative byte count. A voucher states only the bytes that it assigns to its own stream (`stream_bytes`). A payer that states too many gets `Underpaid`, and one that states too few pays more than the quoted rate, so a false count costs only the payer. Each side can keep its own byte statistics, and no payment decision reads them.
+
+**A voucher can raise `amount` and assign no bytes.** The node accepts the money as unclaimed, and a later proof can claim it. A payer that restores a lane from the chain opens it this way: its first voucher states the paid amount and assigns no bytes, and a node that has no record of the lane takes it as the anchor.
 
 ### FeeRouter Integration
 
@@ -619,12 +632,11 @@ bytes32 constant CAPABILITY_TYPEHASH = keccak256(
 
 ```solidity
 bytes32 constant VOUCHER_TYPEHASH = keccak256(
-    "Voucher(bytes32 poolId,address signer,address provider,uint256 amount,"
-    "uint256 bytesDelivered,bytes32 chainRoot,uint256 chunkPrice)"
+    "Voucher(bytes32 poolId,address provider,uint256 amount,bytes32 chainRoot,uint256 chunkPrice)"
 );
 ```
 
-`provider` is signed but not sent: the contract substitutes `msg.sender` when it rebuilds the hash. `chain_length` and `chunk_bytes` are protocol constants and are not signed.
+`provider` and `chainRoot` are signed but not sent: the contract rebuilds the hash with `msg.sender` and with the root that the preimage hashes to. `chain_length` and `chunk_bytes` are protocol constants and are not signed.
 
 **Verification.** The capability is verified by ECDSA only: `ECDSA.tryRecover(digest, r, vs)` over the EIP-2098 compact pair, which rejects a high-`s` signature. The recovered key must be `pool.owner` or an issuer with `block.timestamp <= issuerValidUntil[poolId][key]`. There is no ERC-1271 path, so a capability stays valid after nodes serve against it, and a node verifies it by recovery plus one cached `getIssuers` read. A key that is neither the owner nor a key the owner ever named is rejected `InvalidCapabilitySignature`. A revoked issuer past its deadline registers nothing and is not reported, so a node that misses the deadline loses only that lane. A node accepts a new capability from an issuer only while the issuer is active.
 
@@ -675,26 +687,24 @@ token      dcap1:ESIzRFVmd4iZAKq7zN3u_wARIjNEVWZ3iJmqu8zd7v8AAAAAAAAAAAAAAAAAAAA
 
 #### Voucher signatures are compact, and their signers are EOAs
 
-The voucher is verified with `ECDSA.tryRecover(digest, r, vs)` against `signer`, over the [EIP-2098](https://eips.ethereum.org/EIPS/eip-2098) compact pair. A high-`s` signature is rejected. Two 32-byte words make the lane entry a static ABI struct of 8 words (256 bytes):
+The signer of a voucher is the key that `ECDSA.tryRecover(digest, r, vs)` gives over the [EIP-2098](https://eips.ethereum.org/EIPS/eip-2098) compact pair. A high-`s` signature is rejected. The lane entry is a static ABI struct of 4 words (128 bytes):
 
 | # | Field | Type | Contents |
 | --- | --- | --- | --- |
-| 1 | `signer` | `address` | the capability-authorized spending key |
-| 2 | `cumulative` | `uint64` | the lane's signed cumulative USDC |
-| 3 | `bytesDelivered` | `uint64` | the lane's signed cumulative bytes |
-| 4 | `r` | `bytes32` | EIP-2098 compact signature, first word |
-| 5 | `vs` | `bytes32` | EIP-2098 compact signature, second word |
-| 6 | `chainRoot` | `bytes32` | head of the chain this voucher opens; `0` seals the voucher |
-| 7 | `preimage` | `bytes32` | the released value being redeemed; `0` at index 0 |
-| 8 | `chainMeter` | `uint256` | packed: `chunkPrice = uint64(chainMeter >> 8)`, `chainIndex = uint8(chainMeter & 0xff)` |
+| 1 | `claim` | `uint256` | packed: `chainIndex = uint8(claim)`, `chunkPrice = uint64(claim >> 8)`, `amount = claim >> 72` |
+| 2 | `r` | `bytes32` | EIP-2098 compact signature, first word |
+| 3 | `vs` | `bytes32` | EIP-2098 compact signature, second word |
+| 4 | `preimage` | `bytes32` | the released value being redeemed: the root itself at index 0, and `0` on a sealed voucher |
 
-The upper 23 bytes of `chainMeter` are reserved and MUST be zero. Redemption rejects a non-zero byte there as `ChainMeterReservedNonZero`. **Packing changes no signature:** the contract widens `chunkPrice` back to `uint256` before it rebuilds the struct hash, so signers never see the packed form. A capability registration is a static struct of five words. On a closing voucher the chain words are zero, so a cooperative redemption compresses well on an L2.
+A capability registration is a static struct of 3 words (96 bytes): `terms`, which packs `expiry = uint64(terms)` and `spendingCap = terms >> 64`, then `r` and `vs`.
+
+**The entry carries nothing that the contract can derive.** The signature gives the signer, the preimage gives the chain root, and `msg.sender` is the payee. **Packing changes no signature:** the contract unpacks each field to its EIP-712 type before it rebuilds the struct hash. It reads every bit above `chunkPrice` as the amount, so a set bit that the signer did not sign breaks the signature. On a sealed voucher the preimage and most of `claim` are zero, so a cooperative redemption compresses well on an L2.
 
 The cost is that a voucher signer must be an EOA. A lane is free to open while a pool is not, so an adversary funds one pool and spreads dust across many lanes, and the per-lane cost of a batch sets the floor on the balance a node can afford to collect. A genuine publisher with millions of client lanes has the same shape, so only a cheaper lane helps both. A pool owner is unaffected: a Safe owns a pool and delegates to EOA issuers and signers ([ADR 024](024-account-abstraction.md#adr-024-account-abstraction-and-safe-smart-wallet-support)).
 
 ### Voucher ordering
 
-Vouchers carry **no nonce**. A voucher is ordered and replay-checked by its cumulative `amount`. The node expects the next voucher to advance the lane's accepted cumulative by the rate times the newly delivered bytes: `expected = last_amount + chunk_price × ⌈new_bytes / CHUNK_BYTES⌉`. Preimages order on the other axis, by chain index ([Concurrent Streams](#concurrent-streams)). The two axes meet at redemption, where `claimed = amount + chain_index × chunk_price`. A voucher at or below the accepted cumulative is **already satisfied** and advances nothing, but it must still find the chunk it answers in lane headroom, or the node rejects it `AmountRegression` with the watermark bundle. A **divergent** voucher, the same `amount` with different `bytes_delivered`, is rejected `BytesRegression` with the watermark bundle: a payer whose ledger trails the node can sign one for its next blob. On-chain redemption is cumulative, so a stale claim pays 0 and a voucher re-presented after a top-up collects only the unpaid remainder.
+Vouchers carry **no nonce**. A voucher is ordered and replay-checked by its cumulative `amount`. The node expects the next voucher to advance the lane's accepted cumulative by the rate times the newly delivered bytes: `expected = last_amount + chunk_price × ⌈new_bytes / CHUNK_BYTES⌉`. Preimages order on the other axis, by chain index ([Concurrent Streams](#concurrent-streams)). The two axes meet at redemption, where `claimed = amount + chain_index × chunk_price`. A voucher at or below the accepted cumulative is **already satisfied** and advances nothing, but the lane must still hold the price of the bytes it assigns, or the node rejects it `AmountRegression` with the watermark bundle. A payer whose ledger trails the node can sign such a voucher for its next blob. On-chain redemption is cumulative, so a stale claim pays 0 and a voucher re-presented after a top-up collects only the unpaid remainder.
 
 ## OperatorRegistry and NodeId Claims
 

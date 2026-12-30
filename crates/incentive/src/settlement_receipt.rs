@@ -4,11 +4,10 @@
 //! A `redeemMany` that paid anything pays the operator share in the same
 //! transaction: one USDC `Transfer` from the pool to the operator, the exact
 //! net income. The pool keeps the rest as the pending protocol share, which
-//! `PaymentPool.pending(operator)` reports until a sweep. Each pool group that
-//! paid emits one `PoolRedeemed` naming the provider and the bytes each lane
-//! paid for. The node's settlement ledger decodes its own receipts with it,
-//! and `decdn node earnings --address` decodes the receipts of the transfers
-//! it finds on chain, so the two tables agree.
+//! `PaymentPool.pending(operator)` reports until a sweep. The node's settlement
+//! ledger decodes its own receipts with it, and `decdn node earnings --address`
+//! decodes the receipts of the transfers it finds on chain, so the two tables
+//! agree.
 
 use alloy::primitives::Address;
 use alloy::rpc::types::TransactionReceipt;
@@ -16,7 +15,6 @@ use alloy::sol_types::SolEvent;
 
 use crate::deployment::Deployment;
 use crate::erc20::Erc20;
-use crate::payment_pool::PaymentPool;
 use crate::store::SettlementRecord;
 
 /// Basis-point denominator of `PaymentPool.operatorBps()`.
@@ -42,9 +40,6 @@ pub enum DecodeError {
     /// A `Transfer`-shaped log of the pool's token does not decode, so the net
     /// cannot be read.
     UndecodableTransfer(alloy::sol_types::Error),
-    /// A `PoolRedeemed`-shaped log of the pool does not decode as this
-    /// binary's ABI, so the bytes cannot be read.
-    UndecodablePoolRedeemed(alloy::sol_types::Error),
     /// The operator transfer carries no log index, so the row has no identity.
     MissingLogIndex,
 }
@@ -58,10 +53,6 @@ impl std::fmt::Display for DecodeError {
                     "an ERC-20 Transfer log in the receipt does not decode: {err}"
                 )
             }
-            Self::UndecodablePoolRedeemed(err) => write!(
-                f,
-                "a PaymentPool.PoolRedeemed log does not decode as this binary's ABI: {err}"
-            ),
             Self::MissingLogIndex => {
                 f.write_str("the operator's USDC transfer carries no log index")
             }
@@ -72,7 +63,7 @@ impl std::fmt::Display for DecodeError {
 impl std::error::Error for DecodeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::UndecodableTransfer(err) | Self::UndecodablePoolRedeemed(err) => Some(err),
+            Self::UndecodableTransfer(err) => Some(err),
             Self::MissingLogIndex => None,
         }
     }
@@ -88,8 +79,6 @@ impl std::error::Error for DecodeError {
 ///   operator, so the gross is the smallest payout that floors to the net:
 ///   `ceil(net × 10000 / operatorBps)`. It understates the true payout by less
 ///   than `10000 / operatorBps` micro-USDC (under 2 at a 60% share).
-/// - **Bytes:** the sum of `bytesPaid` over every lane of every
-///   `PoolRedeemed` the pool emitted for `operator` as provider.
 ///
 /// `Ok(None)` is a receipt with no operator transfer: a `redeemMany` that paid
 /// nothing, or one whose operator share floored to zero. A pool with a zero
@@ -99,8 +88,8 @@ impl std::error::Error for DecodeError {
 ///
 /// # Errors
 ///
-/// An undecodable transfer or `PoolRedeemed`, or an operator transfer with no
-/// log index: see [`DecodeError`].
+/// An undecodable transfer, or an operator transfer with no log index: see
+/// [`DecodeError`].
 pub fn settlement_from_receipt(
     receipt: &TransactionReceipt,
     operator: Address,
@@ -129,18 +118,6 @@ pub fn settlement_from_receipt(
         return Ok(None);
     }
     let log_index = paid.log_index.ok_or(DecodeError::MissingLogIndex)?;
-    let mut bytes = 0u64;
-    for log in logs.iter().filter(|log| {
-        log.address() == pool && log.topic0() == Some(&PaymentPool::PoolRedeemed::SIGNATURE_HASH)
-    }) {
-        let redeemed = PaymentPool::PoolRedeemed::decode_log_data(&log.inner.data)
-            .map_err(DecodeError::UndecodablePoolRedeemed)?;
-        if redeemed.provider == operator {
-            for lane in &redeemed.lanes {
-                bytes = bytes.saturating_add(lane.bytesPaid);
-            }
-        }
-    }
     let gross = u128::from(net)
         .saturating_mul(BPS_DENOMINATOR)
         .div_ceil(u128::from(source.operator_bps));
@@ -152,7 +129,6 @@ pub fn settlement_from_receipt(
         landed_at_unix,
         gross_micro_usdc: u64::try_from(gross).unwrap_or(u64::MAX),
         net_micro_usdc: net,
-        bytes_delivered: bytes,
         operator,
     }))
 }

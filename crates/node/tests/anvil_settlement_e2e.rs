@@ -189,9 +189,9 @@ impl tracing::field::Visit for CapCountVisitor {
 /// `"batched lane redemption landed (redeemMany)"` info log in
 /// `crates/node/src/payment_settlement.rs`. This is the direct,
 /// deterministic proof the second-sweep-attaches-no-`CapabilityReg`
-/// assertion in `run_e2e` needs: `contracts/src/PaymentPool.sol`'s
-/// `_registerCapability` returns before its SSTORE/signature-check once
-/// `cap != 0`, so a *resent* `CapabilityReg` is a near-gas-free no-op —
+/// assertion in `run_e2e` needs: `redeemMany` skips the signature check of a
+/// capability that raises no registered term, so a *resent* `CapabilityReg` is
+/// a near-gas-free no-op —
 /// neither an on-chain event nor a gas-cost delta reliably distinguishes
 /// "attached and no-op'd" from "never attached". Reading the redeemer's own
 /// logged decision sidesteps that blind spot entirely.
@@ -875,7 +875,7 @@ async fn run_e2e() -> anyhow::Result<()> {
 
     // The redeemer normalizes the voucher `v`-byte and submits `redeem`; the
     // contract's ECDSA.recover accepts it and the lane's on-chain watermark
-    // advances (`getWatermark(...).bytesDelivered` becomes non-zero).
+    // advances (`getWatermark(...)` becomes non-zero).
     let watermark = poll_until(Duration::from_secs(60), || {
         let pool = pool_read.clone();
         async move {
@@ -883,7 +883,7 @@ async fn run_e2e() -> anyhow::Result<()> {
                 .call()
                 .await
                 .ok()
-                .filter(|lane| lane.bytesDelivered > 0)
+                .filter(|paid| *paid > 0)
         }
     })
     .await;
@@ -957,25 +957,13 @@ async fn run_e2e() -> anyhow::Result<()> {
     // brief pacing gap is a realistic and cheap way to avoid asserting on
     // that razor's-edge window.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let watermark_after_first = watermark
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("watermark checked above"))?
-        .clone();
+    let watermark_after_first =
+        watermark.ok_or_else(|| anyhow::anyhow!("watermark checked above"))?;
 
-    // `Lane` is two same-typed `uint64`s, so a field-order drift between the
-    // hand-written `sol!` struct and the Solidity one decodes without error and
-    // reads `bytesDelivered` as `amount`. Every other assertion here compares a
-    // decoded lane against another decoded lane, which a swap satisfies
-    // symmetrically. Pinning `amount` against a value derived from the payment
-    // side — not from another decode — is what makes the swap observable.
     anyhow::ensure!(
-        watermark_after_first.amount >= REDEEM_THRESHOLD_MICRO_USDC
-            && watermark_after_first.amount < watermark_after_first.bytesDelivered,
-        "Lane.amount must be the micro-USDC paid (>= the redeem threshold {}), well below the \
-         byte count: amount={} bytesDelivered={}",
-        REDEEM_THRESHOLD_MICRO_USDC,
-        watermark_after_first.amount,
-        watermark_after_first.bytesDelivered
+        watermark_after_first >= REDEEM_THRESHOLD_MICRO_USDC,
+        "the lane's paid micro-USDC must reach the redeem threshold \
+         {REDEEM_THRESHOLD_MICRO_USDC}, got {watermark_after_first}"
     );
 
     // Re-deliver the same blob on the identical lane, continuing the ledger from
@@ -1010,7 +998,6 @@ async fn run_e2e() -> anyhow::Result<()> {
         "the node never read the signer's registration"
     );
     let second_ctx = PoolContext {
-        prior_bytes_delivered: lane_after_first.owed_bytes(),
         prior_amount: lane_after_first.owed(),
         capability: None,
         ..ctx.clone()
@@ -1036,13 +1023,13 @@ async fn run_e2e() -> anyhow::Result<()> {
     // needed.
     let watermark_2 = poll_until(Duration::from_secs(60), || {
         let pool = pool_read.clone();
-        let floor = watermark_after_first.bytesDelivered;
+        let floor = watermark_after_first;
         async move {
             pool.getWatermark(pool_id, client_addr, node_addr)
                 .call()
                 .await
                 .ok()
-                .filter(|lane| lane.bytesDelivered > floor)
+                .filter(|paid| *paid > floor)
         }
     })
     .await;
@@ -1070,9 +1057,7 @@ async fn run_e2e() -> anyhow::Result<()> {
         batch_lanes.len()
     );
     anyhow::ensure!(
-        batch_lanes
-            .get(1)
-            .is_some_and(|l| l.amount == 0 && l.bytesDelivered == 0),
+        batch_lanes.get(1) == Some(&0),
         "the never-redeemed triple must read back as the empty lane"
     );
     for (idx, (signer, provider)) in [(client_addr, node_addr), (client_addr, Address::ZERO)]
@@ -1087,13 +1072,9 @@ async fn run_e2e() -> anyhow::Result<()> {
             .get(idx)
             .ok_or_else(|| anyhow::anyhow!("getWatermarks entry {idx} missing"))?;
         anyhow::ensure!(
-            batched.amount == single.amount && batched.bytesDelivered == single.bytesDelivered,
-            "getWatermarks entry {idx} disagrees with getWatermark: batched=({}, {}) \
-             single=({}, {})",
-            batched.amount,
-            batched.bytesDelivered,
-            single.amount,
-            single.bytesDelivered
+            *batched == single,
+            "getWatermarks entry {idx} disagrees with getWatermark: batched={batched} \
+             single={single}"
         );
     }
 
@@ -1132,10 +1113,9 @@ async fn run_e2e() -> anyhow::Result<()> {
     // that landed the two redeems, and read back the redeemer's own
     // `cap_count` for each (captured by `CapCountLayer`, see `run_e2e`'s
     // subscriber setup) — the direct, deterministic proof of how many
-    // `CapabilityReg`s each sweep attached. `_registerCapability`
-    // (contracts/src/PaymentPool.sol:698-699) is a silent, event-less,
-    // idempotent no-op on a re-attach — it returns before its SSTORE or
-    // signature check once `cap != 0` — so neither an on-chain event nor a
+    // `CapabilityReg`s each sweep attached. A re-attach is a silent,
+    // event-less, idempotent no-op — `redeemMany` skips the signature check of
+    // a capability that raises no term — so neither an on-chain event nor a
     // gas-cost delta reliably distinguishes "attached a CapabilityReg that
     // no-op'd" from "never attached one" (the calldata-only remainder is a few
     // hundred gas, swamped by ordinary per-run variance). Reading the
@@ -1212,8 +1192,8 @@ async fn run_e2e() -> anyhow::Result<()> {
     );
     for row in &rows {
         anyhow::ensure!(
-            row.net_micro_usdc > 0 && row.bytes_delivered > 0 && row.landed_at_unix > 0,
-            "a ledger row carries the net, the bytes paid and the block time: {row:?}"
+            row.net_micro_usdc > 0 && row.landed_at_unix > 0,
+            "a ledger row carries the net and the block time: {row:?}"
         );
         // The pool pays floor(gross × bps / 10000) to the operator, and the row
         // records the smallest gross that floors to the net.

@@ -8,7 +8,6 @@ fn sample_voucher() -> Voucher {
         signer: address!("00000000000000000000000000000000000000a1"),
         provider: address!("00000000000000000000000000000000000000b2"),
         amount: U256::from(10_000_000u64), // 10 USDC at 6 decimals
-        bytes_delivered: U256::from(1_048_576u64), // 1 MB
         chain_root: B256::repeat_byte(0xA7),
         chunk_price: U256::from(10u64), // one chunk == one MB at 10 µUSDC/MB
     }
@@ -154,20 +153,16 @@ fn tampered_amount_rejected() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The signature names the signer, so the field does not change the digest.
 #[test]
-fn tampered_signer_rejected() -> anyhow::Result<()> {
-    let signer = PrivateKeySigner::random();
+fn the_signer_field_is_not_signed() {
     let domain = sample_domain();
-    let mut signed = sample_voucher().sign(&signer, &domain)?;
-
-    signed.voucher.signer = address!("000000000000000000000000000000000000dead");
-
-    let err = err_of(signed.verify_signer(signer.address(), &domain))?;
-    anyhow::ensure!(
-        matches!(err, VoucherError::WrongSigner { .. }),
-        "expected WrongSigner, got: {err:?}"
-    );
-    Ok(())
+    let voucher = sample_voucher();
+    let other = Voucher {
+        signer: address!("000000000000000000000000000000000000dead"),
+        ..voucher.clone()
+    };
+    assert_eq!(voucher.signing_hash(&domain), other.signing_hash(&domain));
 }
 
 #[test]
@@ -177,22 +172,6 @@ fn tampered_provider_rejected() -> anyhow::Result<()> {
     let mut signed = sample_voucher().sign(&signer, &domain)?;
 
     signed.voucher.provider = address!("000000000000000000000000000000000000beef");
-
-    let err = err_of(signed.verify_signer(signer.address(), &domain))?;
-    anyhow::ensure!(
-        matches!(err, VoucherError::WrongSigner { .. }),
-        "expected WrongSigner, got: {err:?}"
-    );
-    Ok(())
-}
-
-#[test]
-fn tampered_bytes_delivered_rejected() -> anyhow::Result<()> {
-    let signer = PrivateKeySigner::random();
-    let domain = sample_domain();
-    let mut signed = sample_voucher().sign(&signer, &domain)?;
-
-    signed.voucher.bytes_delivered += U256::from(1u64);
 
     let err = err_of(signed.verify_signer(signer.address(), &domain))?;
     anyhow::ensure!(
@@ -228,7 +207,7 @@ fn voucher_type_hash_matches_adr_003() -> anyhow::Result<()> {
     // Canonical EIP-712 type-string per ADR 003 §EIP-712 Voucher
     // Signature. Single space between Solidity type and field name; no
     // other whitespace; fields in declaration order.
-    let canonical: &[u8] = b"Voucher(bytes32 poolId,address signer,address provider,uint256 amount,uint256 bytesDelivered,bytes32 chainRoot,uint256 chunkPrice)";
+    let canonical: &[u8] = b"Voucher(bytes32 poolId,address provider,uint256 amount,bytes32 chainRoot,uint256 chunkPrice)";
     let expected = keccak256(canonical);
     let actual = VoucherSol::eip712_type_hash(&sample_voucher().to_sol());
     anyhow::ensure!(
@@ -256,7 +235,6 @@ fn fixed_vector_recovers_expected_signer() -> anyhow::Result<()> {
         signer: address,
         provider: address!("00000000000000000000000000000000000000b2"),
         amount: U256::from(1_000_000u64),
-        bytes_delivered: U256::from(1_048_576u64),
         chain_root: B256::ZERO,
         chunk_price: U256::ZERO,
     };
@@ -267,7 +245,7 @@ fn fixed_vector_recovers_expected_signer() -> anyhow::Result<()> {
 
     assert_eq!(
         voucher.signing_hash(&domain),
-        b256!("6938812b524d31ba801b47009f0fc86dd1dd805b3f96a945825afce593b6198c")
+        b256!("5f5ea4bfabecb3ee729e7e92ffc3fdb72c599e3f27b1254bad19d5c19d17c72f")
     );
     let signed = voucher.sign(&signer, &domain)?;
     let recovered = signed.recover_signer(&domain)?;

@@ -39,7 +39,7 @@
 //!
 //! # Registration and participation are separate
 //!
-//! `registerNode` needs no deposit: an origin registers and never funds one. A
+//! `registerNode` needs no deposit: an origin can register and fund none. A
 //! registered operator whose deposit covers one epoch at the current rate joins
 //! from the next epoch, so the journey warps the chain one epoch boundary
 //! forward after `setup` and only then expects the daemon to see itself in the

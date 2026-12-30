@@ -185,17 +185,6 @@ impl BuyerPoolStore for UnreadableSalt {
     ) -> Result<AdvanceOutcome, StoreError> {
         Err(StoreError::Backend("unused".into()))
     }
-    fn rebase_progress(
-        &self,
-        _: Deployment,
-        _: Address,
-        _: PoolId,
-        _: LaneKey,
-        _: decdn_incentive::BuyerLaneProgress,
-        _: decdn_incentive::BuyerLaneProgress,
-    ) -> Result<AdvanceOutcome, StoreError> {
-        Err(StoreError::Backend("unused".into()))
-    }
     fn seed_progress(
         &self,
         _: Deployment,
@@ -228,15 +217,6 @@ impl BuyerPoolStore for UnreadableSalt {
         &self,
         _: Deployment,
         _: LaneKey,
-        _: decdn_incentive::BuyerLaneProgress,
-    ) -> Result<AdvanceOutcome, StoreError> {
-        Err(StoreError::Backend("unused".into()))
-    }
-    fn rebase_delegate_progress(
-        &self,
-        _: Deployment,
-        _: LaneKey,
-        _: decdn_incentive::BuyerLaneProgress,
         _: decdn_incentive::BuyerLaneProgress,
     ) -> Result<AdvanceOutcome, StoreError> {
         Err(StoreError::Backend("unused".into()))

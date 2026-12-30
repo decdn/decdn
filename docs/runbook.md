@@ -1189,7 +1189,7 @@ ignores a row from another deployment.
 
 `decdn node earnings` and `decdn node status` answer
 `settlement ledger load failed: corrupt record … settlement ledger row at block
-N log M does not decode` when a row in `settle.redb`'s `settlement_ledger_v2`
+N log M does not decode` when a row in `settle.redb`'s `settlement_ledger_v3`
 table is not in this binary's layout. The redeemer keeps landing redemptions
 and keeps its paid watermarks; only the earnings figures are affected. The
 ledger shares `settle.redb` with the sent `redeemMany` hashes the node reads

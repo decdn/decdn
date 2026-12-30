@@ -66,7 +66,7 @@ use super::voucher::StreamAnchor;
 use super::wire::chunk_frame_bufs;
 use super::{
     Arc, BufferedProofReader, CHUNK_BYTES, CHUNK_GROUP_BYTES, ClientHandler, ClientMessage,
-    Connection, Hash, RecvStream, SendStream, ServeRejectReason,
+    Connection, Hash, RecvStream, SendStream, ServeRejectReason, min_payment,
 };
 
 /// How often a frame wait parked on the pull re-checks for a takedown.
@@ -201,13 +201,17 @@ impl MissStream {
     /// for the stream. Call it before the refusal goes out: the payer can send
     /// its proof again as soon as it reads the refusal. The stream gives up the
     /// waits that the credit paid for. A free stream has no credit to return.
+    ///
+    /// The whole credit prices to what its proofs claimed: whole chunks price
+    /// exactly, and a payer ends a stream with one residual voucher.
     pub(super) async fn return_credit(&mut self, guards: &mut SendGuards) {
         guards.forfeit();
         let credit = std::mem::take(&mut self.paid);
         if let Some(payer) = &self.payer
             && credit > 0
         {
-            payer.lane.lock().await.unclaim(credit);
+            let cost = min_payment(credit, payer.rate_per_mb);
+            payer.lane.lock().await.unclaim(cost);
         }
     }
 
@@ -292,13 +296,12 @@ impl ClientHandler {
     ///
     /// # Errors
     ///
-    /// A client disconnect (the write / proof read surfaces it), a rate-check
-    /// bail, a lane-store `record` failure, an `encode_range` fault, an offset at
+    /// A client disconnect (the write / proof read surfaces it), a lane-store
+    /// `record` failure, an `encode_range` fault, an offset at
     /// or past the blob end, or a gap the pull leg could not fill. On any error the
     /// caller drops the pull leg, which stops the upstream spend and persists the
     /// buyer watermark. The peer-attributable errors carry
-    /// [`PeerFault`](super::wire::PeerFault) or
-    /// [`ClientPaymentFault`](super::wire::ClientPaymentFault); the rest reach the
+    /// [`PeerFault`](super::wire::PeerFault); the rest reach the
     /// dispatch sink's `error!` as node faults. An error after a proof credited
     /// bytes also carries [`PaidProgress`](super::wire::PaidProgress), and one
     /// after a frame followed the request carries

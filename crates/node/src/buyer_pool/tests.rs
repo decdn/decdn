@@ -1007,11 +1007,10 @@ fn mocked_service_on<P: Provider + Clone + 'static>(
     }
 }
 
-/// `record_progress` with a rebase anchor overwrites the lane record DOWN to
-/// the upstream's watermark and advances it to the totals; without an anchor
-/// the same lower totals are a superseded write that leaves the record alone.
+/// A `record_progress` below the recorded amount is a superseded write that
+/// leaves the record alone, and one above it advances the lane.
 #[tokio::test]
-async fn record_progress_overwrites_down_only_with_a_rebase_anchor() {
+async fn record_progress_only_moves_the_lane_up() {
     let owner = Address::repeat_byte(1);
     let signer = Arc::new(PrivateKeySigner::random());
     let pool_id = PoolId::from([0x5A; 32]);
@@ -1042,81 +1041,17 @@ async fn record_progress_overwrites_down_only_with_a_rebase_anchor() {
             .expect("lane record")
     };
 
-    let totals = BuyerLaneProgress {
-        last_amount: U256::from(65u64),
-        last_bytes: U256::from(600u64),
+    let totals = |amount: u64, bytes: u64| BuyerLaneProgress {
+        last_amount: U256::from(amount),
+        last_bytes: U256::from(bytes),
     };
-    svc.record_progress(provider, pool_id, ProgressWrite::Advance { totals })
+    svc.record_progress(provider, pool_id, ProgressWrite::new(totals(65, 600)))
         .expect("a superseded write is not an error");
-    assert_eq!(
-        lane_record().last_amount,
-        U256::from(90u64),
-        "without an anchor the write is monotone"
-    );
+    assert_eq!(lane_record(), totals(90, 900), "the write is monotone");
 
-    let anchor = BuyerLaneProgress {
-        last_amount: U256::from(60u64),
-        last_bytes: U256::from(500u64),
-    };
-    svc.record_progress(provider, pool_id, ProgressWrite::Rebase { anchor, totals })
-        .expect("the rebase write lands");
-    assert_eq!(
-        lane_record(),
-        BuyerLaneProgress {
-            last_amount: U256::from(65u64),
-            last_bytes: U256::from(600u64),
-        },
-        "overwritten down to the anchor, then advanced to the totals"
-    );
-}
-
-/// A `BytesRegression` rebase anchor is behind the record on amount and
-/// ahead of it on bytes. The rebase write still overwrites the record with
-/// it and advances to the totals, so the next run resumes in step with the
-/// node instead of from the stale seed.
-#[tokio::test]
-async fn record_progress_takes_a_rebase_anchor_ahead_on_bytes() {
-    let owner = Address::repeat_byte(1);
-    let signer = Arc::new(PrivateKeySigner::random());
-    let pool_id = PoolId::from([0x5A; 32]);
-    let provider = Address::repeat_byte(0xB0);
-    let lane = LaneKey {
-        pool_id,
-        signer: signer.address(),
-        provider,
-    };
-    let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
-    let mut state = BuyerPoolState::new(
-        pool_id,
-        DEPLOYMENT,
-        owner,
-        Address::repeat_byte(2),
-        U256::from(10_000_000u64),
-    );
-    state
-        .advance_lane(lane, U256::from(5_000u64), U256::from(90u64))
-        .expect("seed the lane");
-    store.record(&state).expect("record the pool");
-    let svc = mocked_service(Vec::new(), Arc::clone(&store), Arc::clone(&signer), owner);
-
-    let anchor = BuyerLaneProgress {
-        last_amount: U256::from(80u64),
-        last_bytes: U256::from(9_000u64),
-    };
-    let totals = BuyerLaneProgress {
-        last_amount: U256::from(100u64),
-        last_bytes: U256::from(9_500u64),
-    };
-    svc.record_progress(provider, pool_id, ProgressWrite::Rebase { anchor, totals })
-        .expect("the rebase write lands");
-    assert_eq!(
-        store
-            .get_by_owner(DEPLOYMENT, owner)
-            .expect("read")
-            .and_then(|s| s.lane_progress(lane)),
-        Some(totals),
-        "overwritten with the anchor, then advanced to the totals"
-    );
+    svc.record_progress(provider, pool_id, ProgressWrite::new(totals(95, 1_000)))
+        .expect("the advance lands");
+    assert_eq!(lane_record(), totals(95, 1_000));
 }
 
 /// The pull hot path reads the row keyed by its own deployment, so a row of
@@ -1251,7 +1186,7 @@ async fn a_replacement_open_runs_past_the_closed_pool_it_replaces() {
 ///
 /// `PoolLedger` signs `prior + accrued`, so resuming from zero would put
 /// every cumulative at or below the contract's watermark, where
-/// `_applyVoucher` pays nothing — the node would stream real bytes and buy
+/// `redeemMany` pays nothing — the node would stream real bytes and buy
 /// none of them (#2072).
 #[tokio::test]
 async fn a_lane_with_no_local_record_resumes_from_the_chain_watermark() {
@@ -1272,17 +1207,8 @@ async fn a_lane_with_no_local_record_resumes_from_the_chain_watermark() {
     );
     store.record(&adopted).unwrap();
 
-    // `getWatermark(...)` returns one `Lane`; the struct is a static tuple,
-    // so its `SolValue` encoding equals the single-struct return.
     let service = mocked_service(
-        vec![
-            PaymentPool::Lane {
-                amount: 191_205,
-                bytesDelivered: 4_096,
-            }
-            .abi_encode()
-            .into(),
-        ],
+        vec![191_205u64.abi_encode().into()],
         Arc::clone(&store),
         Arc::clone(&signer),
         owner,
@@ -1299,7 +1225,11 @@ async fn a_lane_with_no_local_record_resumes_from_the_chain_watermark() {
     };
     let progress = seeded.lane_progress(lane).expect("lane seeded");
     assert_eq!(progress.last_amount, U256::from(191_205u64));
-    assert_eq!(progress.last_bytes, U256::from(4_096u64));
+    assert_eq!(
+        progress.last_bytes,
+        U256::ZERO,
+        "the chain holds no byte count"
+    );
     // And it is durable, so the next pull does not re-read the chain.
     assert!(
         store
@@ -1318,7 +1248,7 @@ async fn a_lane_with_no_local_record_resumes_from_the_chain_watermark() {
 /// with the last of them.
 #[tokio::test]
 async fn concurrent_reseeds_of_one_lane_read_the_chain_once() {
-    concurrent_reseeds_read_the_chain_once(191_205, 4_096).await;
+    concurrent_reseeds_read_the_chain_once(191_205).await;
 }
 
 /// A zero watermark persists nothing, so the row cannot stop the next
@@ -1327,10 +1257,10 @@ async fn concurrent_reseeds_of_one_lane_read_the_chain_once() {
 /// and both resume the lane from zero.
 #[tokio::test]
 async fn concurrent_reseeds_of_a_zero_watermark_read_the_chain_once() {
-    concurrent_reseeds_read_the_chain_once(0, 0).await;
+    concurrent_reseeds_read_the_chain_once(0).await;
 }
 
-async fn concurrent_reseeds_read_the_chain_once(amount: u64, bytes: u64) {
+async fn concurrent_reseeds_read_the_chain_once(amount: u64) {
     use alloy::sol_types::SolValue;
 
     let owner = Address::repeat_byte(1);
@@ -1348,14 +1278,7 @@ async fn concurrent_reseeds_read_the_chain_once(amount: u64, bytes: u64) {
     );
     store.record(&adopted).unwrap();
     let service = mocked_service(
-        vec![
-            PaymentPool::Lane {
-                amount,
-                bytesDelivered: bytes,
-            }
-            .abi_encode()
-            .into(),
-        ],
+        vec![amount.abi_encode().into()],
         Arc::clone(&store),
         Arc::clone(&signer),
         owner,
@@ -1380,7 +1303,7 @@ async fn concurrent_reseeds_read_the_chain_once(amount: u64, bytes: u64) {
     );
     for seeded in [first, second] {
         let seeded = seeded.expect("both seeds succeed on one chain read");
-        if amount == 0 && bytes == 0 {
+        if amount == 0 {
             assert_eq!(
                 seeded.lane_progress(lane),
                 None,
@@ -1389,7 +1312,7 @@ async fn concurrent_reseeds_read_the_chain_once(amount: u64, bytes: u64) {
         } else {
             let progress = seeded.lane_progress(lane).expect("lane seeded");
             assert_eq!(progress.last_amount, U256::from(amount));
-            assert_eq!(progress.last_bytes, U256::from(bytes));
+            assert_eq!(progress.last_bytes, U256::ZERO);
         }
     }
     drop(turn);
@@ -1424,14 +1347,7 @@ async fn a_lane_seeded_on_an_adopted_row_counts_its_watermark_once() {
     );
     store.record(&adopted).unwrap();
     let service = mocked_service(
-        vec![
-            PaymentPool::Lane {
-                amount: 1_000_000,
-                bytesDelivered: 4_096,
-            }
-            .abi_encode()
-            .into(),
-        ],
+        vec![1_000_000u64.abi_encode().into()],
         Arc::clone(&store),
         Arc::clone(&signer),
         owner,
@@ -1472,14 +1388,7 @@ async fn a_lane_with_local_progress_is_not_re_read_from_the_chain() {
     let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
     store.record(&state).unwrap();
     let service = mocked_service(
-        vec![
-            PaymentPool::Lane {
-                amount: 999_999,
-                bytesDelivered: 999_999,
-            }
-            .abi_encode()
-            .into(),
-        ],
+        vec![999_999u64.abi_encode().into()],
         Arc::clone(&store),
         Arc::clone(&signer),
         owner,
@@ -1513,14 +1422,7 @@ async fn a_never_paid_lane_is_left_at_zero() {
     let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
     store.record(&state).unwrap();
     let service = mocked_service(
-        vec![
-            PaymentPool::Lane {
-                amount: 0,
-                bytesDelivered: 0,
-            }
-            .abi_encode()
-            .into(),
-        ],
+        vec![0u64.abi_encode().into()],
         Arc::clone(&store),
         Arc::clone(&signer),
         owner,
@@ -1667,10 +1569,7 @@ async fn seed_against(
     let inner = MemoryBuyerPoolStore::new();
     inner.record(&state).unwrap();
     let store: Arc<dyn BuyerPoolStore> = Arc::new(WriteOnlyFault(inner, answer));
-    let watermark = PaymentPool::Lane {
-        amount: 191_205,
-        bytesDelivered: 4_096,
-    };
+    let watermark = 191_205u64;
     let service = mocked_service(vec![watermark.abi_encode().into()], store, signer(), owner);
     let result = service
         .reseed_lane_from_chain(state, Address::repeat_byte(3))
@@ -1768,17 +1667,6 @@ impl BuyerPoolStore for FailingStore {
     ) -> std::result::Result<AdvanceOutcome, StoreError> {
         Err(StoreError::Backend("advance_progress faulted".into()))
     }
-    fn rebase_progress(
-        &self,
-        _d: Deployment,
-        _owner: Address,
-        _pool_id: PoolId,
-        _lane: LaneKey,
-        _anchor: BuyerLaneProgress,
-        _totals: BuyerLaneProgress,
-    ) -> std::result::Result<AdvanceOutcome, StoreError> {
-        Err(StoreError::Backend("rebase_progress faulted".into()))
-    }
     fn seed_progress(
         &self,
         _d: Deployment,
@@ -1815,17 +1703,6 @@ impl BuyerPoolStore for FailingStore {
     ) -> std::result::Result<decdn_incentive::AdvanceOutcome, StoreError> {
         Err(StoreError::Backend(
             "advance_delegate_progress faulted".into(),
-        ))
-    }
-    fn rebase_delegate_progress(
-        &self,
-        _deployment: decdn_incentive::Deployment,
-        _lane: LaneKey,
-        _anchor: BuyerLaneProgress,
-        _totals: BuyerLaneProgress,
-    ) -> std::result::Result<decdn_incentive::AdvanceOutcome, StoreError> {
-        Err(StoreError::Backend(
-            "rebase_delegate_progress faulted".into(),
         ))
     }
 
@@ -1976,18 +1853,6 @@ impl BuyerPoolStore for WriteOnlyFault {
         self.0
             .advance_progress(d, owner, pool_id, lane, bytes, amount)
     }
-    fn rebase_progress(
-        &self,
-        d: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: LaneKey,
-        anchor: BuyerLaneProgress,
-        totals: BuyerLaneProgress,
-    ) -> std::result::Result<AdvanceOutcome, StoreError> {
-        self.0
-            .rebase_progress(d, owner, pool_id, lane, anchor, totals)
-    }
     fn seed_progress(
         &self,
         _d: Deployment,
@@ -2027,16 +1892,6 @@ impl BuyerPoolStore for WriteOnlyFault {
         totals: BuyerLaneProgress,
     ) -> std::result::Result<decdn_incentive::AdvanceOutcome, StoreError> {
         self.0.advance_delegate_progress(deployment, lane, totals)
-    }
-    fn rebase_delegate_progress(
-        &self,
-        deployment: decdn_incentive::Deployment,
-        lane: LaneKey,
-        anchor: BuyerLaneProgress,
-        totals: BuyerLaneProgress,
-    ) -> std::result::Result<decdn_incentive::AdvanceOutcome, StoreError> {
-        self.0
-            .rebase_delegate_progress(deployment, lane, anchor, totals)
     }
 
     fn lane_salt(&self) -> std::result::Result<decdn_incentive::lane_signer::LaneSalt, StoreError> {
@@ -2092,18 +1947,6 @@ impl BuyerPoolStore for ForgetFault {
         self.0
             .advance_progress(d, owner, pool_id, lane, bytes, amount)
     }
-    fn rebase_progress(
-        &self,
-        d: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: LaneKey,
-        anchor: BuyerLaneProgress,
-        totals: BuyerLaneProgress,
-    ) -> std::result::Result<AdvanceOutcome, StoreError> {
-        self.0
-            .rebase_progress(d, owner, pool_id, lane, anchor, totals)
-    }
     fn seed_progress(
         &self,
         d: Deployment,
@@ -2139,16 +1982,6 @@ impl BuyerPoolStore for ForgetFault {
         totals: BuyerLaneProgress,
     ) -> std::result::Result<decdn_incentive::AdvanceOutcome, StoreError> {
         self.0.advance_delegate_progress(deployment, lane, totals)
-    }
-    fn rebase_delegate_progress(
-        &self,
-        deployment: decdn_incentive::Deployment,
-        lane: LaneKey,
-        anchor: BuyerLaneProgress,
-        totals: BuyerLaneProgress,
-    ) -> std::result::Result<decdn_incentive::AdvanceOutcome, StoreError> {
-        self.0
-            .rebase_delegate_progress(deployment, lane, anchor, totals)
     }
 
     fn lane_salt(&self) -> std::result::Result<decdn_incentive::lane_signer::LaneSalt, StoreError> {

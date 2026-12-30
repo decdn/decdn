@@ -160,27 +160,19 @@ struct CleanLeg {
     paid_frontier: u64,
     /// The store's delivered frontier when the leg opened.
     delivered_frontier: u64,
-    /// The ledger generation when the leg opened. A rebase since then moved the
-    /// shared watermark under the leg, so its paid-frontier reading is void.
-    generation: u64,
 }
 
 impl CleanLeg {
     /// The [`LegNoProgress`] this leg amounts to, given what the next pass reads:
-    /// both frontiers, the wire the ledger credited since the leg opened, and the
-    /// ledger generation. `None` when either frontier moved, or when a rebase makes
-    /// the paid frontier incomparable.
+    /// both frontiers, and the wire the ledger credited since the leg opened.
+    /// `None` when either frontier moved.
     const fn stalled(
         self,
         paid_frontier: u64,
         delivered_frontier: u64,
         paid_wire: u64,
-        generation: u64,
     ) -> Option<LegNoProgress> {
-        if generation != self.generation
-            || paid_frontier > self.paid_frontier
-            || delivered_frontier > self.delivered_frontier
-        {
+        if paid_frontier > self.paid_frontier || delivered_frontier > self.delivered_frontier {
             return None;
         }
         Some(LegNoProgress {
@@ -361,11 +353,10 @@ fn log_healed_retry(
 }
 
 /// True when `err` is a lane-watermark voucher rejection that a heal past the
-/// resume budget scopes to its source: `UnderFold`, `AmountRegression`,
-/// `Underpaid` or `BytesRegression`. A heal reseeds on any reason whose bundle
+/// resume budget scopes to its source: `UnderFold`, `AmountRegression` or
+/// `Underpaid`. A heal reseeds on any reason whose bundle
 /// is ahead of the ledger, so the reason decides the scope, not the heal. A
-/// `BytesRegression` with no bundle never heals, so it stays bare and ends the
-/// command (ADR 005). A `SpendingCapExhausted` is the pool's, one deposit
+/// `SpendingCapExhausted` is the pool's, one deposit
 /// behind every lane, so the exhaustion check judges it instead.
 fn scopes_to_source(err: &anyhow::Error) -> bool {
     err.downcast_ref::<UpstreamVoucherRejected>()
@@ -375,7 +366,6 @@ fn scopes_to_source(err: &anyhow::Error) -> bool {
                 VoucherRejectReason::UnderFold
                     | VoucherRejectReason::AmountRegression
                     | VoucherRejectReason::Underpaid
-                    | VoucherRejectReason::BytesRegression
             )
         })
 }
@@ -861,9 +851,8 @@ where
     // delivery from one successful open. `counters.leg_anchor` records `(content
     // offset the leg opened at, lane-cumulative WIRE bytes the lane's settlement
     // held at that moment)`. It is re-anchored on every successful open (to the
-    // previous paid frontier) and on a rebase (to the delivered frontier, with
-    // the healed baseline). A reseed raises its baseline by the reseed's jump, and
-    // a stale heal keeps it. It PERSISTS across passes
+    // previous paid frontier). A heal moves no byte count, so it keeps the
+    // anchor. It PERSISTS across passes
     // so a resumed leg prices the paid frontier against the previous leg's own
     // spend. Both the completion signal (`paid_cleared`) and the Draw resume
     // start are derived from it; see the per-pass computation at the loop top.
@@ -969,14 +958,10 @@ where
         // delivered, and its bytes land in the store, so this pass sees one of the
         // two frontiers move. One that moved neither would re-open the same range
         // and pay for the same bytes to the same effect. End the gap.
-        if let Some(stuck) = clean_leg.take().and_then(|leg| {
-            leg.stalled(
-                paid_frontier,
-                delivered_frontier,
-                paid_wire_this_leg,
-                ledger.generation(),
-            )
-        }) {
+        if let Some(stuck) = clean_leg
+            .take()
+            .and_then(|leg| leg.stalled(paid_frontier, delivered_frontier, paid_wire_this_leg))
+        {
             return Err(anyhow::Error::new(stuck));
         }
 
@@ -1138,7 +1123,6 @@ where
                 };
 
                 // One paid leg: open -> stream into the store -> drain the pull.
-                let generation_at_open = ledger.generation();
                 let leg: anyhow::Result<()> = match source.open(hash, aligned.clone()).await {
                     Ok((header, mut reader)) => {
                         // Once a steal lowers the end, the leg pays nothing
@@ -1212,12 +1196,9 @@ where
 
                     // 1. Desync heal (driver-owned, NOT a PaceDecision): an
                     //    authenticated bundle that ADVANCES our committed
-                    //    watermark means the node holds a voucher we lost, an
-                    //    `Underpaid` bundle BEHIND it means we hold vouchers the
-                    //    node never took, and a `BytesRegression` bundle behind
-                    //    on amount but ahead on bytes means the lane resumed
-                    //    below a voucher the node holds — heal the ledger and
-                    //    retry. A heal past the resume budget still leaves the
+                    //    watermark means the node holds a voucher we lost — heal
+                    //    the ledger and retry. A trailing-proof bundle our
+                    //    ledger already covers retries as it is. A heal past the resume budget still leaves the
                     //    ledger where the node holds it, but this source kept
                     //    rejecting after each heal: mark the rejection
                     //    `HealExhausted`, so the source cools rather than the
@@ -1225,26 +1206,10 @@ where
                     //    bare and falls through to step 2. Only a lane-watermark
                     //    reason is marked (`scopes_to_source`): a spending-cap
                     //    rejection stays a funding rejection.
-                    let pre_heal = ledger.committed().bytes;
                     let healed = match watermark {
                         Some(watermark) => heal_watermark_desync(&err, watermark, ledger).await,
                         None => None,
                     };
-                    // A reseed's jump is the node's watermark catching up with
-                    // vouchers our record had lost, which can predate this leg:
-                    // a restarted payer whose store trails the node. Nothing ties
-                    // the jump to this leg's content, so it pays for none of it.
-                    // Raise the leg's baseline by the jump, so the paid frontier
-                    // prices only this leg's own spend, here and in the owed span
-                    // a lane that ends below records. At worst the next leg
-                    // re-delivers and re-pays content the jump did cover: a
-                    // bounded over-pay, never an under-pay.
-                    if healed == Some(crate::Healed::Reseeded)
-                        && let Some((_, baseline)) = counters.leg_anchor.as_mut()
-                    {
-                        let jump = ledger.committed().bytes.saturating_sub(pre_heal);
-                        *baseline = baseline.saturating_add(jump);
-                    }
                     let past_budget = counters.resume_attempts >= MAX_RESUME_ATTEMPTS;
                     if healed.is_some() && past_budget && scopes_to_source(&err) {
                         return Err(err.context(HealExhausted));
@@ -1258,32 +1223,15 @@ where
                             &err,
                             healed,
                         );
-                        // A reseed (its jump already lifted out of the leg's
-                        // baseline above) and a stale heal, which moves no
-                        // watermark, keep the leg's anchor. Neither says the node
+                        // A reseed, which moves the amount and no byte count, and a
+                        // stale heal, which moves no watermark, keep the leg's
+                        // anchor. Neither says the node
                         // holds vouchers for the delivered frontier: a rejection
                         // can refuse proofs in flight, leaving received bytes
                         // ahead of the accepted watermark. So the next
                         // pass prices the paid frontier from the leg's start over
                         // the leg's own spend, and the next leg re-delivers and
                         // bills the rest.
-                        //
-                        // A rebase means the node took none of the vouchers above
-                        // its watermark, so the span between is delivered and
-                        // unpaid. The node already chose to stop there, and the
-                        // healed ledger pays only for what it delivers next. It
-                        // re-anchors the leg at the delivered frontier with the
-                        // healed committed baseline (`paid_wire delta == 0`), since
-                        // a ledger moved down cannot price from the old baseline.
-                        // `delivered_frontier` is this pass's pre-ingest snapshot
-                        // (loop top). If the fault arrived after some bytes were
-                        // checkpointed this pass, it sits slightly behind the fresh
-                        // frontier. That is the safe direction: at worst a bounded
-                        // re-deliver and re-pay of the interim span.
-                        if healed == Some(crate::Healed::Rebased) {
-                            counters.leg_anchor =
-                                Some((delivered_frontier, ledger.settlement().bytes));
-                        }
                         continue;
                     }
 
@@ -1305,7 +1253,6 @@ where
                     len: aligned.fetch_len(),
                     paid_frontier,
                     delivered_frontier,
-                    generation: generation_at_open,
                 });
             }
         }

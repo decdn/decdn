@@ -321,7 +321,6 @@ fn rejected(reason: VoucherRejectReason) -> anyhow::Error {
     anyhow::Error::new(UpstreamVoucherRejected {
         reason,
         bundle: None,
-        proof_generation: None,
     })
 }
 
@@ -687,7 +686,6 @@ async fn a_delegated_first_open_ends_with_a_typed_funding_needed() -> anyhow::Re
                 anyhow::Error::new(UpstreamVoucherRejected {
                     reason: VoucherRejectReason::SpendingCapExhausted,
                     bundle: None,
-                    proof_generation: None,
                 })
             },
             crate::FundingNeeded::NewCapability {
@@ -908,7 +906,6 @@ async fn a_swap_inside_the_wait_resumes_the_first_open() -> anyhow::Result<()> {
                     return Err(anyhow::Error::new(UpstreamVoucherRejected {
                         reason: VoucherRejectReason::SpendingCapExhausted,
                         bundle: None,
-                        proof_generation: None,
                     }));
                 }
                 Ok(cap)
@@ -954,7 +951,6 @@ async fn a_halt_ends_the_wait_for_a_swap() -> anyhow::Result<()> {
             Err::<(), _>(anyhow::Error::new(UpstreamVoucherRejected {
                 reason: VoucherRejectReason::SpendingCapExhausted,
                 bundle: None,
-                proof_generation: None,
             }))
         },
     );

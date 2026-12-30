@@ -108,7 +108,7 @@ The **cold plane** is publisher vetting, delegated to the policy. `addOrigin` se
 
 The **hot plane** is origin seating. A vetted publisher calls `addOrigin(namespaceId, operator)` for a namespace it owns. The contract validates that operator alone (registered in `OperatorRegistry`, not already seated, within `MAX_ORIGINS_PER_NAMESPACE`) and seats it immediately. `removeOrigin` unseats one operator the same way. Validation covers only the operator being added, so a transient failure on a live origin never blocks the seating of a redundant one.
 
-This split preserves one guarantee. The network, through the policy that the foundation installs, decides who may seat origins. The publisher only chooses among registered operators, and only for its own namespaces. Seating checks registration only, because an origin registers with no deposit and never participates ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins)).
+This split preserves one guarantee. The network, through the policy that the foundation installs, decides who may seat origins. The publisher only chooses among registered operators, and only for its own namespaces. Seating checks registration only, because an origin registers with no deposit and participation is optional for it ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins)).
 
 ### The vetting seam
 

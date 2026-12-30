@@ -31,11 +31,11 @@ import { MintableUSDC } from "./mocks/MintableUSDC.sol";
 contract PaymentPoolHandler is Test {
     bytes32 internal constant CAPABILITY_TYPEHASH =
         keccak256("Capability(address signer,uint256 spendingCap,bytes32 poolId,uint64 expiry)");
-    bytes32 internal constant VOUCHER_TYPEHASH = keccak256(
-        "Voucher(bytes32 poolId,address signer,address provider,uint256 amount,uint256 bytesDelivered,bytes32 chainRoot,uint256 chunkPrice)"
-    );
-    /// @dev Mirrors `PaymentPoolBase.CHUNK_BYTES` (internal).
-    uint256 internal constant CHUNK_BYTES = 1_048_576;
+    bytes32 internal constant VOUCHER_TYPEHASH =
+        keccak256("Voucher(bytes32 poolId,address provider,uint256 amount,bytes32 chainRoot,uint256 chunkPrice)");
+    /// @dev What a wrong-key voucher adds to its signer's key. The result is no
+    ///      tracked signer, so the voucher recovers an unregistered one.
+    uint256 internal constant WRONG_KEY_OFFSET = 0x1000;
     /// @dev Most pools the handler opens, so the per-action monotonicity scan
     ///      stays cheap.
     uint256 internal constant MAX_POOLS = 12;
@@ -63,9 +63,6 @@ contract PaymentPoolHandler is Test {
     /// The pause holds only while this is set and the sunset has not passed.
     bool internal _paused;
 
-    /// Set when a lane's bytes advance differs from its paid share, exceeds
-    /// the bytes its voucher claims, or happens with no payment.
-    bool public ghostLaneBytesMismatch;
     /// Set when a lane is paid more than its voucher claims. The exact
     /// prediction in `ghostPayMismatch` implies this bound; this flag names
     /// the over-claim case on its own.
@@ -92,7 +89,7 @@ contract PaymentPoolHandler is Test {
     bool public ghostRecipientMismatch;
     /// Set when an authorization's `cap` or `expiry` decreased.
     bool public ghostAuthShrank;
-    /// Set when a lane's `amount` or `bytesDelivered` decreased.
+    /// Set when a lane's paid amount decreased.
     bool public ghostLaneRegressed;
     /// Set when a pool status moved other than `Open → Closing → Closed`.
     bool public ghostStatusBadMove;
@@ -106,8 +103,7 @@ contract PaymentPoolHandler is Test {
     uint256 public expiredPauseCalls;
 
     mapping(bytes32 poolId => mapping(address signer => PaymentPoolBase.Authorization)) internal _lastAuth;
-    mapping(bytes32 poolId => mapping(address signer => mapping(address provider => PaymentPoolBase.Lane))) internal
-        _lastLane;
+    mapping(bytes32 poolId => mapping(address signer => mapping(address provider => uint64))) internal _lastLane;
     mapping(bytes32 poolId => PaymentPoolBase.Status) internal _lastStatus;
 
     /// @dev One voucher's inputs, the claim it resolves to, and the state it
@@ -118,7 +114,6 @@ contract PaymentPoolHandler is Test {
         uint256 signerPk;
         address provider;
         uint64 claimed;
-        uint64 claimedBytes;
         bool wrongKey;
         /// The chain does not walk to the signed root.
         bool badChain;
@@ -133,7 +128,7 @@ contract PaymentPoolHandler is Test {
         uint64 signedExpiry;
         /// The pool's unspent deposit before the call.
         uint64 poolLeft;
-        PaymentPoolBase.Lane laneBefore;
+        uint64 laneBefore;
         PaymentPoolBase.Authorization authBefore;
     }
 
@@ -342,7 +337,8 @@ contract PaymentPoolHandler is Test {
     }
 
     /// @dev One pool group of one or two vouchers from distinct signers,
-    ///      each with an optional capability.
+    ///      each with an optional capability. The pool pairs capabilities and
+    ///      vouchers by position, so a voucher with a capability goes first.
     function _group(bytes32 poolId, address provider, uint256 actorSeed, uint256 capSeed, uint256 voucherSeed)
         internal
         view
@@ -362,6 +358,10 @@ contract PaymentPoolHandler is Test {
             PaymentPoolBase.CapabilityReg memory c = _capability(r, _sub(capSeed, i));
             if (r.capSent) caps[capCount++] = c;
             batch.vouchers[i] = _voucher(r, _sub(voucherSeed, i));
+        }
+        if (n == 2 && !rs[0].capSent && rs[1].capSent) {
+            (rs[0], rs[1]) = (rs[1], rs[0]);
+            (batch.vouchers[0], batch.vouchers[1]) = (batch.vouchers[1], batch.vouchers[0]);
         }
         batch.capabilities = new PaymentPoolBase.CapabilityReg[](capCount);
         for (uint256 i = 0; i < capCount; i++) {
@@ -567,76 +567,59 @@ contract PaymentPoolHandler is Test {
 
         bytes32 structHash = keccak256(abi.encode(CAPABILITY_TYPEHASH, r.signer, r.signedCap, r.poolId, r.signedExpiry));
         (bytes32 sr, bytes32 vs) = _signCompact(pk, structHash);
-        return PaymentPoolBase.CapabilityReg(r.signer, r.signedCap, r.signedExpiry, sr, vs);
+        c = PaymentPoolBase.CapabilityReg({ terms: (uint256(r.signedCap) << 64) | r.signedExpiry, r: sr, vs: vs });
     }
 
     /// @dev A voucher on `r`'s lane. One in eight presents a cumulative at or
-    ///      below the watermark, one in eight presents bytes at or below it,
-    ///      one in sixteen is signed by the wrong key, and one in sixteen
-    ///      carries a chain that does not walk to its signed root. Records the
-    ///      claim the voucher resolves to in `r`.
+    ///      below the watermark, one in sixteen is signed by the wrong key, and
+    ///      one in sixteen carries a chain that does not walk to its signed
+    ///      root. Records the claim the voucher resolves to in `r`.
     ///      A bad chain claims chunks its signer never signed for: the signature
-    ///      covers `chainRoot` and `chunkPrice` but not `chainIndex` or the
+    ///      covers the root and `chunkPrice` but not `chainIndex` or the
     ///      preimage, so a raised index or a swapped preimage would claim
     ///      extra chunks if the pool skipped the walk.
     function _voucher(Redeem memory r, uint256 seed) internal view returns (PaymentPoolBase.LaneVoucher memory v) {
         uint256 amountSeed = _sub(seed, 10);
-        uint256 bytesSeed = _sub(seed, 11);
         uint256 chainSeed = _sub(seed, 12);
-        v.signer = r.signer;
-        v.cumulative = amountSeed % 8 == 0
-            ? uint64(bound(amountSeed, 0, r.laneBefore.amount))
-            : r.laneBefore.amount + uint64(bound(amountSeed, 1, 2000e6));
-        v.bytesDelivered = bytesSeed % 8 == 0
-            ? uint64(bound(bytesSeed, 0, r.laneBefore.bytesDelivered))
-            : r.laneBefore.bytesDelivered + uint64(bound(bytesSeed, 0, 1e12));
+        uint64 cumulative = amountSeed % 8 == 0
+            ? uint64(bound(amountSeed, 0, r.laneBefore))
+            : r.laneBefore + uint64(bound(amountSeed, 1, 2000e6));
 
-        (uint256 chainIndex, uint64 chunkPrice) = _chain(v, chainSeed);
-        r.claimed = v.cumulative + uint64(chainIndex) * chunkPrice;
-        r.claimedBytes = v.bytesDelivered + uint64(chainIndex * CHUNK_BYTES);
+        uint256 chainIndex = chainSeed % 4;
+        uint64 chunkPrice;
+        bytes32 root;
+        if (chainIndex != 0) {
+            chunkPrice = uint64(bound(_sub(chainSeed, 1), 0, 5e6));
+            v.preimage = keccak256(abi.encode(chainSeed));
+            root = _walk(v.preimage, chainIndex);
+        }
+        r.claimed = cumulative + uint64(chainIndex) * chunkPrice;
+        v.claim = (uint256(cumulative) << 72) | (uint256(chunkPrice) << 8) | chainIndex;
 
-        bytes32 structHash = keccak256(
-            abi.encode(
-                VOUCHER_TYPEHASH,
-                r.poolId,
-                r.signer,
-                r.provider,
-                v.cumulative,
-                v.bytesDelivered,
-                v.chainRoot,
-                uint256(chunkPrice)
-            )
-        );
         r.wrongKey = _sub(chainSeed, 2) % 16 == 0;
-        (v.r, v.vs) = _signCompact(r.wrongKey ? r.signerPk + 1 : r.signerPk, structHash);
+        (v.r, v.vs) = _signCompact(
+            r.wrongKey ? r.signerPk + WRONG_KEY_OFFSET : r.signerPk,
+            keccak256(abi.encode(VOUCHER_TYPEHASH, r.poolId, r.provider, cumulative, root, uint256(chunkPrice)))
+        );
 
         r.badChain = _sub(chainSeed, 3) % 16 == 0;
         if (r.badChain) {
             if (chainIndex != 0 && _sub(chainSeed, 4) % 2 == 0) {
                 v.preimage = bytes32(uint256(v.preimage) ^ 1);
             } else {
-                v.chainMeter = (uint256(chunkPrice) << 8) | (chainIndex + 1);
+                // One more link: the index is the low byte, at most 3 here.
+                v.claim += 1;
             }
         }
     }
 
-    /// @dev A `PayWord` chain of 0-3 links on `v`: a chained voucher claims
-    ///      one more chunk, at `chunkPrice`, per link.
-    function _chain(PaymentPoolBase.LaneVoucher memory v, uint256 chainSeed)
-        internal
-        pure
-        returns (uint256 chainIndex, uint64 chunkPrice)
-    {
-        chainIndex = chainSeed % 4;
-        if (chainIndex == 0) return (0, 0);
-        chunkPrice = uint64(bound(_sub(chainSeed, 1), 0, 5e6));
-        v.preimage = keccak256(abi.encode(chainSeed));
-        bytes32 walked = v.preimage;
-        for (uint256 i = 0; i < chainIndex; i++) {
-            walked = keccak256(abi.encodePacked(walked));
+    /// @dev `value` hashed forward `steps` times: the root of a `PayWord` chain
+    ///      whose released value is `value`.
+    function _walk(bytes32 value, uint256 steps) internal pure returns (bytes32) {
+        for (uint256 i = 0; i < steps; i++) {
+            value = keccak256(abi.encodePacked(value));
         }
-        v.chainRoot = walked;
-        v.chainMeter = (uint256(chunkPrice) << 8) | chainIndex;
+        return value;
     }
 
     /// @dev An independent sub-seed: the fuzzer favors small and edge
@@ -685,41 +668,26 @@ contract PaymentPoolHandler is Test {
     ///      deposit less what earlier vouchers of the group were paid.
     ///      - its terms are exactly the larger of each field over the terms
     ///        before and a capability that can pay, from a key that may sign
-    ///        for the pool now, landing in a redeemed group; else unchanged;
+    ///        for the pool now, beside a voucher that recovers the signer, in a
+    ///        redeemed group; else unchanged;
     ///      - the lane is paid exactly `_predictPay`;
     ///      - a lane moves only in a redeemed group, before the terms expire;
     ///      - a wrong-key voucher or a bad chain moves nothing;
-    ///      - the lane is paid at most the voucher's claim;
-    ///      - the bytes advance is the paid share, `bytesDelta × paid /
-    ///        desired` against the pre-call watermark, never more than the
-    ///        bytes claimed, and zero without a payment.
+    ///      - the lane is paid at most the voucher's claim.
     function _account(Redeem memory r, uint256 left) internal returns (uint256 paid) {
         PaymentPoolBase.Authorization memory a = pool.getAuthorization(r.poolId, r.signer);
         PaymentPoolBase.Authorization memory want = _checkTerms(r, a);
 
-        PaymentPoolBase.Lane memory before = r.laneBefore;
-        PaymentPoolBase.Lane memory after_ = pool.getWatermark(r.poolId, r.signer, r.provider);
-        if (after_.amount < before.amount || after_.bytesDelivered < before.bytesDelivered) return 0;
-        if (after_.amount - before.amount != _predictPay(r, want, left)) ghostPayMismatch = true;
-        uint256 bytesAdvance = after_.bytesDelivered - before.bytesDelivered;
-        if (after_.amount == before.amount) {
-            if (bytesAdvance != 0) ghostLaneBytesMismatch = true;
-            return 0;
-        }
-        paid = after_.amount - before.amount;
+        uint64 laneAfter = pool.getWatermark(r.poolId, r.signer, r.provider);
+        if (laneAfter < r.laneBefore) return 0;
+        paid = laneAfter - r.laneBefore;
+        if (paid != _predictPay(r, want, left)) ghostPayMismatch = true;
+        if (paid == 0) return 0;
         // forge-lint: disable-next-line(block-timestamp)
         if (!r.redeemable || block.timestamp >= a.expiry) ghostPaidWhenClosed = true;
         if (r.wrongKey) ghostWrongKeyPaid = true;
         if (r.badChain) ghostBadChainPaid = true;
-        if (after_.amount > r.claimed) {
-            ghostOverpaid = true;
-            return paid;
-        }
-        uint256 desired = r.claimed - before.amount;
-        uint256 bytesDelta = r.claimedBytes > before.bytesDelivered ? r.claimedBytes - before.bytesDelivered : 0;
-        if (bytesAdvance > bytesDelta || bytesAdvance != Math.mulDiv(bytesDelta, paid, desired)) {
-            ghostLaneBytesMismatch = true;
-        }
+        if (laneAfter > r.claimed) ghostOverpaid = true;
     }
 
     /// @dev What `r`'s voucher pays, from the terms `want` it redeems under
@@ -736,22 +704,24 @@ contract PaymentPoolHandler is Test {
         if (want.cap == 0 && want.expiry == 0) return 0;
         // forge-lint: disable-next-line(block-timestamp)
         if (block.timestamp >= want.expiry) return 0;
-        if (r.claimed <= r.laneBefore.amount) return 0;
-        return Math.min(r.claimed - r.laneBefore.amount, Math.min(want.cap - r.authBefore.spent, left));
+        if (r.claimed <= r.laneBefore) return 0;
+        return Math.min(r.claimed - r.laneBefore, Math.min(want.cap - r.authBefore.spent, left));
     }
 
     /// @dev The terms a redemption leaves for `r.signer`, which it returns:
     ///      unchanged unless a capability lands that can pay (a group the pool
-    ///      redeems, a key valid now, a nonzero cap, an expiry still ahead),
-    ///      which raises each field to the larger value. Flags any difference
-    ///      from `a`, the terms the pool holds.
+    ///      redeems, a voucher that recovers `r.signer`, a key valid now, a
+    ///      nonzero cap, an expiry still ahead), which raises each field to the
+    ///      larger value. Flags any difference from `a`, the terms the pool
+    ///      holds.
     function _checkTerms(Redeem memory r, PaymentPoolBase.Authorization memory a)
         internal
         returns (PaymentPoolBase.Authorization memory want)
     {
         want = r.authBefore;
+        bool lands = r.redeemable && r.capSent && r.keyValid && !r.wrongKey && !r.badChain;
         // forge-lint: disable-next-line(block-timestamp)
-        if (r.redeemable && r.capSent && r.keyValid && r.signedCap != 0 && r.signedExpiry > block.timestamp) {
+        if (lands && r.signedCap != 0 && r.signedExpiry > block.timestamp) {
             if (r.signedCap > want.cap) want.cap = r.signedCap;
             if (r.signedExpiry > want.expiry) want.expiry = r.signedExpiry;
         }
@@ -774,9 +744,8 @@ contract PaymentPoolHandler is Test {
                 _lastAuth[poolId][signer] = a;
 
                 for (uint256 j = 0; j < _providers.length; j++) {
-                    PaymentPoolBase.Lane memory w = pool.getWatermark(poolId, signer, _providers[j]);
-                    PaymentPoolBase.Lane memory lw = _lastLane[poolId][signer][_providers[j]];
-                    if (w.amount < lw.amount || w.bytesDelivered < lw.bytesDelivered) ghostLaneRegressed = true;
+                    uint64 w = pool.getWatermark(poolId, signer, _providers[j]);
+                    if (w < _lastLane[poolId][signer][_providers[j]]) ghostLaneRegressed = true;
                     _lastLane[poolId][signer][_providers[j]] = w;
                 }
             }
@@ -793,8 +762,7 @@ contract PaymentPoolHandler is Test {
 ///         exactly the terms it entitles; only the signer's own key moves a
 ///         lane, and each voucher pays exactly what its claim, terms and the
 ///         deposit allow; capability terms, lane watermarks and pool status
-///         only move forward; a lane's bytes advance only by the share its
-///         payment covers; nothing pays from a closed pool, a pool past its
+///         only move forward; nothing pays from a closed pool, a pool past its
 ///         grace window, or expired terms; a chain that does not walk to its
 ///         root never pays; a pause never blocks a redemption; and every
 ///         payout reaches the right account in the right amount.
@@ -833,7 +801,6 @@ contract PaymentPoolInvariantTest is Test {
     ///      invariant asserts every handler flag: a flag set in any campaign
     ///      fails it.
     function _assertGhosts() internal view {
-        assertFalse(handler.ghostLaneBytesMismatch(), "a lane's bytes advance is not its paid share");
         assertFalse(handler.ghostOverpaid(), "a lane was paid past its voucher");
         assertFalse(handler.ghostPayMismatch(), "a voucher paid other than its predicted amount");
         assertFalse(handler.ghostPausedRedeemReverted(), "a redemption reverted while paused");
@@ -885,7 +852,7 @@ contract PaymentPoolInvariantTest is Test {
             for (uint256 j = 0; j < s.length; j++) {
                 spent += pool.getAuthorization(ids[i], s[j]).spent;
                 for (uint256 k = 0; k < ops.length; k++) {
-                    lanes += pool.getWatermark(ids[i], s[j], ops[k]).amount;
+                    lanes += pool.getWatermark(ids[i], s[j], ops[k]);
                 }
             }
             uint256 redeemed = pool.getPool(ids[i]).totalRedeemed;
@@ -913,11 +880,6 @@ contract PaymentPoolInvariantTest is Test {
 
     function invariant_laneWatermarkNeverDecreases() public view {
         assertFalse(handler.ghostLaneRegressed(), "a lane watermark decreased");
-        _assertGhosts();
-    }
-
-    function invariant_laneBytesAdvanceIsPaidShare() public view {
-        assertFalse(handler.ghostLaneBytesMismatch(), "a lane's bytes advance is not its paid share");
         _assertGhosts();
     }
 

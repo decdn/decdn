@@ -385,9 +385,6 @@ pub struct SettlementRecord {
     /// The USDC the operator received in the same transaction: the pool's
     /// `Transfer` to the operator.
     pub net_micro_usdc: u64,
-    /// The bytes this settlement paid for: the `bytesPaid` of every lane the
-    /// pool's `PoolRedeemed` events in the transaction name for the operator.
-    pub bytes_delivered: u64,
     /// The address the payout went to. The ledger outlives an Ethereum key
     /// rotation (`decdn node rotate-key eth` keeps the data directory), so the
     /// earnings figures filter on it rather than attribute an earlier

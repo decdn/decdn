@@ -564,7 +564,6 @@ fn rejected(reason: decdn_protocol::client::VoucherRejectReason) -> anyhow::Erro
     anyhow::Error::new(crate::UpstreamVoucherRejected {
         reason,
         bundle: None,
-        proof_generation: None,
     })
 }
 

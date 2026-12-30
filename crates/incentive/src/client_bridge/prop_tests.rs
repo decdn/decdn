@@ -19,13 +19,12 @@ proptest! {
     /// the off-wire context (`pool_id`, `signer`, `provider`) is
     /// re-supplied — proving the `U256 ↔ u64` narrowing/widening is
     /// lossless across the whole `u64` range, for `chunk_price` as much as
-    /// for the two cumulatives, and that `chain_root` survives the
+    /// for the cumulative amount, and that `chain_root` survives the
     /// `B256 ↔ [u8; 32]` hop untouched.
     #[test]
     fn wire_round_trip_is_lossless(
         pool_id in proptest::array::uniform32(any::<u8>()).prop_map(B256::from),
         amount in any::<u64>().prop_map(U256::from),
-        bytes_delivered in any::<u64>().prop_map(U256::from),
         chain_root in proptest::array::uniform32(any::<u8>()).prop_map(B256::from),
         chunk_price in any::<u64>().prop_map(U256::from),
         signer in any_signer(),
@@ -36,7 +35,6 @@ proptest! {
             signer: signer.address(),
             provider: PROVIDER,
             amount,
-            bytes_delivered,
             chain_root,
             chunk_price,
         }
@@ -45,7 +43,6 @@ proptest! {
 
         let wire = signed_to_wire_voucher(&signed).unwrap();
         prop_assert_eq!(wire.amount, u64::try_from(amount).unwrap());
-        prop_assert_eq!(wire.bytes_delivered, u64::try_from(bytes_delivered).unwrap());
         prop_assert_eq!(B256::from(wire.chain_root), chain_root);
         prop_assert_eq!(wire.chunk_price, u64::try_from(chunk_price).unwrap());
 
@@ -67,7 +64,6 @@ proptest! {
         let wire = WireVoucher {
             signature: signature.clone(),
             amount,
-            bytes_delivered: 0u64,
             chain_root: [0u8; 32],
             chunk_price: 0u64,
             stream_bytes: 0u64,

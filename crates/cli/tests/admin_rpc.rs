@@ -228,8 +228,7 @@ async fn lanes_round_trips_seeded_store() -> anyhow::Result<()> {
             U256::from(1_000_000_000u64), // cap — irrelevant to the snapshot
             u64::MAX,                     // expiry — irrelevant to the snapshot
             U256::from(last_amount),
-            U256::from(last_amount), // bytes_delivered — irrelevant to the snapshot
-            Some([0u8; 65]),         // signature — `owed()` is 0 on a lane holding none
+            Some([0u8; 65]), // signature — `owed()` is 0 on a lane holding none
             decdn_incentive::LaneChain::NONE,
         )
     };
@@ -975,7 +974,6 @@ async fn earnings_round_trips_seeded_ledger() -> anyhow::Result<()> {
         landed_at_unix: landed_at,
         gross_micro_usdc: net * 10 / 6,
         net_micro_usdc: net,
-        bytes_delivered: 1_000 * block,
         operator: Address::repeat_byte(0xEE),
     };
     ledger.record_settlement(&row(10, now - 40 * 86_400, 100))?;
@@ -988,7 +986,6 @@ async fn earnings_round_trips_seeded_ledger() -> anyhow::Result<()> {
         Address::repeat_byte(0xEE),
         U256::from(1_000_000_000u64),
         u64::MAX,
-        U256::from(900_000u64),
         U256::from(900_000u64),
         Some([0u8; 65]),
         decdn_incentive::LaneChain::NONE,

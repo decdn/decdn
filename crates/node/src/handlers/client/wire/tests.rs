@@ -1,10 +1,9 @@
 use bytes::Bytes;
 
 use super::{
-    ClientPaymentFault, FrameError, FrameQueue, MissRefusal, PaidProgress, PeerFault,
-    ServeRejectReason, StreamRequest, WriteError, chunk_frame_bufs, is_peer_attributable,
-    log_miss_refusal, tag_paid_progress, tolerate_departed_peer, write_chunk_error,
-    write_frame_error,
+    FrameError, FrameQueue, MissRefusal, PaidProgress, PeerFault, ServeRejectReason, StreamRequest,
+    WriteError, chunk_frame_bufs, is_peer_attributable, log_miss_refusal, tag_paid_progress,
+    tolerate_departed_peer, write_chunk_error, write_frame_error,
 };
 use crate::handlers::client::{CoverageShortfall, MissPath};
 use crate::node_origin::{CandidateSource, PullLegMiss, PullLegTrail, PullMiss};
@@ -262,7 +261,7 @@ fn a_marker_survives_the_context_layers_stacked_above_it() {
 fn an_unmarked_error_is_a_node_fault() {
     assert!(!is_peer_attributable(&anyhow::anyhow!("store read failed")));
     assert!(is_peer_attributable(
-        &anyhow::Error::new(ClientPaymentFault).context("voucher fails rate check")
+        &anyhow::Error::new(PeerFault).context("peer gone")
     ));
 }
 

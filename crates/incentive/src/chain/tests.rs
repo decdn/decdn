@@ -1,5 +1,5 @@
 use super::{
-    B256, CHUNK_BYTES, MAX_CHAIN_LENGTH, U256, keccak256, pack_chain_meter, preimage_at,
+    B256, CHUNK_BYTES, ClaimWordError, MAX_CHAIN_LENGTH, U256, keccak256, pack_claim, preimage_at,
     random_seed, root_from_seed, verify_forward,
 };
 
@@ -120,45 +120,42 @@ fn successive_draws_commit_disjoint_roots() {
     }
 }
 
-/// The packed word's layout, at the boundaries that matter: the index is
-/// the low byte as itself, the price occupies bytes 23..=30, and the
-/// reserved span above stays zero. This is the representation the wire
-/// index and the on-chain `uint8` extraction have to agree on exactly.
+/// The packed word's layout: the index is the low byte as itself, the price
+/// occupies bytes 23..=30, the amount bytes 15..=22, and the rest is zero.
+/// The contract extracts the three fields at exactly these offsets.
 #[test]
-fn the_packed_meter_puts_the_index_in_the_low_byte() {
-    let word = pack_chain_meter(U256::from(10u64), MAX_CHAIN_LENGTH).unwrap();
+fn the_claim_word_puts_each_field_at_its_offset() {
+    let word = pack_claim(U256::from(7u64), U256::from(10u64), MAX_CHAIN_LENGTH).unwrap();
     let bytes = word.to_be_bytes::<32>();
     assert_eq!(bytes[31], 255, "index is the low byte, as itself");
     assert_eq!(u64::from_be_bytes(bytes[23..31].try_into().unwrap()), 10);
-    assert!(
-        bytes[..23].iter().all(|b| *b == 0),
-        "reserved span must be zero"
-    );
+    assert_eq!(u64::from_be_bytes(bytes[15..23].try_into().unwrap()), 7);
+    assert!(bytes[..15].iter().all(|b| *b == 0));
 }
 
-/// The full-width price still leaves the reserved span clear — that is what
-/// makes the span a real guarantee rather than an accident of small numbers.
+/// Full-width fields fill their own spans and no neighbour's.
 #[test]
-fn a_full_width_price_does_not_spill_into_the_reserved_span() {
-    let word = pack_chain_meter(U256::from(u64::MAX), 1).unwrap();
-    let bytes = word.to_be_bytes::<32>();
-    assert!(bytes[..23].iter().all(|b| *b == 0));
-    assert_eq!(bytes[31], 1);
+fn full_width_fields_do_not_spill_into_each_other() {
+    let max = U256::from(u64::MAX);
+    let price_only = pack_claim(U256::ZERO, max, 1).unwrap().to_be_bytes::<32>();
+    assert!(price_only[..23].iter().all(|b| *b == 0));
+    assert_eq!(price_only[31], 1);
+    let amount_only = pack_claim(max, U256::ZERO, 0).unwrap().to_be_bytes::<32>();
+    assert!(amount_only[..15].iter().all(|b| *b == 0));
+    assert!(amount_only[23..].iter().all(|b| *b == 0));
 }
 
-/// A price wider than the word gives it is refused, never truncated —
-/// truncation would silently re-price every metered chunk.
+/// A field wider than the word gives it is refused, never truncated —
+/// truncation would silently re-price the claim.
 #[test]
-fn an_over_wide_price_is_refused_not_truncated() {
+fn an_over_wide_field_is_refused_not_truncated() {
+    let over = U256::from(u64::MAX) + U256::from(1u64);
     assert_eq!(
-        pack_chain_meter(U256::from(u64::MAX) + U256::from(1u64), 0),
-        Err(super::ChainMeterError::PriceExceedsWireWidth)
+        pack_claim(U256::ZERO, over, 0),
+        Err(ClaimWordError::PriceExceedsWireWidth)
     );
-}
-
-/// The sealed shape packs to a zero word, which is what makes a cooperative
-/// redemption almost entirely zero calldata.
-#[test]
-fn a_sealed_meter_is_the_zero_word() {
-    assert_eq!(pack_chain_meter(U256::ZERO, 0).unwrap(), U256::ZERO);
+    assert_eq!(
+        pack_claim(over, U256::ZERO, 0),
+        Err(ClaimWordError::AmountExceedsWireWidth)
+    );
 }

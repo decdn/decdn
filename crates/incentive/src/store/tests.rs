@@ -13,7 +13,6 @@ fn sample(pool_id_byte: u8, signer_byte: u8) -> LaneState {
         U256::from(10_000_000u64),
         1_900_000_000,
         U256::from(1_234u64),
-        U256::from(4_096u64),
         Some([0xABu8; 65]),
         crate::lane::LaneChain::NONE,
     )
@@ -107,7 +106,6 @@ fn memory_store_record_overwrites() -> anyhow::Result<()> {
         s.cap,
         s.expiry,
         U256::from(9_999u64),
-        s.last_bytes_delivered(),
         s.last_signature().copied(),
         crate::lane::LaneChain::NONE,
     );
@@ -161,7 +159,6 @@ mod settlement_ledger {
             landed_at_unix: 1_700_000_000 + block,
             gross_micro_usdc: 1_000,
             net_micro_usdc: 600,
-            bytes_delivered: 2_048,
             operator: alloy::primitives::Address::repeat_byte(0x0E),
         }
     }

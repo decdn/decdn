@@ -913,7 +913,6 @@ mod earnings_key {
             from_unix: 0,
             net_micro_usdc: net,
             gross_micro_usdc: net,
-            bytes_settled: 0,
             settlements: 1,
         }
     }

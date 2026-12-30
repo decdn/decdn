@@ -14,7 +14,7 @@
 //! [`INBOUND_FAILURE_REASONS`]: crate::metrics::INBOUND_FAILURE_REASONS
 
 use super::ServeRejectReason;
-use super::wire::{ClientPaymentFault, FrameSeen, PaidProgress, is_peer_attributable};
+use super::wire::{FrameSeen, PaidProgress, is_peer_attributable};
 use crate::metrics::Metrics;
 use tracing::Span;
 
@@ -286,8 +286,6 @@ fn meter_refusal(metrics: &Metrics, reason: ServeRejectReason) {
 pub(super) enum ErrEnd {
     /// No peer marker: a fault this node caused.
     NodeFault,
-    /// A [`ClientPaymentFault`]: a voucher that fails the rate check.
-    VoucherRejected,
     /// A peer that left or broke the protocol after a voucher credited bytes
     /// ([`PaidProgress`]).
     ClientAbandoned,
@@ -301,8 +299,7 @@ pub(super) enum ErrEnd {
 
 impl ErrEnd {
     /// Classify `e`. The node-fault test runs first, so a node fault that a serve
-    /// loop tagged [`PaidProgress`] stays a node fault; a rate-check bail comes
-    /// before the payment split, so it stays a rejected voucher after payment.
+    /// loop tagged [`PaidProgress`] stays a node fault.
     ///
     /// A peer-attributable end splits three ways: abandoned after a voucher
     /// credited bytes, declined after a frame followed the request, and
@@ -318,8 +315,6 @@ impl ErrEnd {
     pub(super) fn of(e: &anyhow::Error) -> Self {
         if !is_peer_attributable(e) {
             Self::NodeFault
-        } else if e.is::<ClientPaymentFault>() {
-            Self::VoucherRejected
         } else if e.is::<PaidProgress>() {
             Self::ClientAbandoned
         } else if e.is::<FrameSeen>() {
@@ -333,7 +328,6 @@ impl ErrEnd {
     pub(super) fn meter(self, metrics: &Metrics) {
         match self {
             Self::NodeFault => metrics.serve_stream_node_fault(),
-            Self::VoucherRejected => metrics.serve_stream_voucher_rejected(),
             Self::ClientAbandoned => metrics.serve_stream_client_abandoned(),
             Self::ClientDeclined => metrics.serve_stream_client_declined(),
             Self::Unclaimed => metrics.serve_stream_unclaimed(),

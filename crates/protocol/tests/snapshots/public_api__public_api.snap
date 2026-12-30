@@ -64,11 +64,9 @@ pub enum decdn_protocol::client::VoucherRejectReason
 pub decdn_protocol::client::VoucherRejectReason::AmountRegression
 pub decdn_protocol::client::VoucherRejectReason::BadPreimage
 pub decdn_protocol::client::VoucherRejectReason::BadSignature
-pub decdn_protocol::client::VoucherRejectReason::BytesRegression
 pub decdn_protocol::client::VoucherRejectReason::CapabilityExpired
 pub decdn_protocol::client::VoucherRejectReason::ChainIndexZero
 pub decdn_protocol::client::VoucherRejectReason::ChunkPriceMismatch
-pub decdn_protocol::client::VoucherRejectReason::ClaimOverflow
 pub decdn_protocol::client::VoucherRejectReason::PoolExhausted
 pub decdn_protocol::client::VoucherRejectReason::SignerCapExhausted
 pub decdn_protocol::client::VoucherRejectReason::SpendingCapExhausted
@@ -134,7 +132,6 @@ pub const fn decdn_protocol::client::StreamResponseExt::validate(&self, bool) ->
 pub fn decdn_protocol::client::StreamResponseExt::with_payment_pools(self, alloc::vec::Vec<decdn_protocol::pool_account::PoolAccount>) -> Self
 pub struct decdn_protocol::client::Voucher
 pub decdn_protocol::client::Voucher::amount: u64
-pub decdn_protocol::client::Voucher::bytes_delivered: u64
 pub decdn_protocol::client::Voucher::chain_root: [u8; 32]
 pub decdn_protocol::client::Voucher::chunk_price: u64
 pub decdn_protocol::client::Voucher::signature: alloc::vec::Vec<u8>
@@ -143,7 +140,6 @@ impl decdn_protocol::client::Voucher
 pub const fn decdn_protocol::client::Voucher::validate(&self) -> core::result::Result<(), decdn_protocol::message::MessageValidationError>
 pub struct decdn_protocol::client::WatermarkBundle
 pub decdn_protocol::client::WatermarkBundle::amount: u64
-pub decdn_protocol::client::WatermarkBundle::bytes_delivered: u64
 pub decdn_protocol::client::WatermarkBundle::chain_root: [u8; 32]
 pub decdn_protocol::client::WatermarkBundle::chunk_price: u64
 pub decdn_protocol::client::WatermarkBundle::last_signature: alloc::vec::Vec<u8>
@@ -465,11 +461,9 @@ pub enum decdn_protocol::VoucherRejectReason
 pub decdn_protocol::VoucherRejectReason::AmountRegression
 pub decdn_protocol::VoucherRejectReason::BadPreimage
 pub decdn_protocol::VoucherRejectReason::BadSignature
-pub decdn_protocol::VoucherRejectReason::BytesRegression
 pub decdn_protocol::VoucherRejectReason::CapabilityExpired
 pub decdn_protocol::VoucherRejectReason::ChainIndexZero
 pub decdn_protocol::VoucherRejectReason::ChunkPriceMismatch
-pub decdn_protocol::VoucherRejectReason::ClaimOverflow
 pub decdn_protocol::VoucherRejectReason::PoolExhausted
 pub decdn_protocol::VoucherRejectReason::SignerCapExhausted
 pub decdn_protocol::VoucherRejectReason::SpendingCapExhausted
@@ -690,7 +684,6 @@ impl core::ops::drop::Drop for decdn_protocol::coverage::TestBlockSizeGuard
 pub fn decdn_protocol::coverage::TestBlockSizeGuard::drop(&mut self)
 pub struct decdn_protocol::Voucher
 pub decdn_protocol::Voucher::amount: u64
-pub decdn_protocol::Voucher::bytes_delivered: u64
 pub decdn_protocol::Voucher::chain_root: [u8; 32]
 pub decdn_protocol::Voucher::chunk_price: u64
 pub decdn_protocol::Voucher::signature: alloc::vec::Vec<u8>
