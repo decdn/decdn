@@ -239,7 +239,7 @@ The per-signer cap gives **isolation, not solvency**. One signer drawing heavily
 2. Batch-redeem a chunk of lanes once its aggregate unredeemed value clears a redemption floor `t`.
 3. Stop serving at remaining balance `≤ M`.
 
-A chunk is one `redeemMany` transaction. Every lane in a submitted chunk settles, so a dust lane rides along. A lane that accepts no voucher for half a redeem interval is idle, and an idle lane also redeems alone once its value reaches the payment chain's idle floor (`redeem_idle_floor_micro_usdc`, default 0.01 USDC, about five times the gas of one first-time lane). When a lane redeems depends only on its value, its vouchers and the balance of its pool. The redeemer caps a transaction at `redeem_max_vouchers_per_tx` vouchers to stay under the block gas limit.
+A chunk is one `redeemMany` transaction. Every lane in a submitted chunk settles, so a dust lane rides along. A lane that accepts no voucher for half a redeem interval is idle, and an idle lane also redeems alone once its value reaches the payment chain's idle floor (`redeem_idle_floor_micro_usdc`, default 0.02 USDC, about five times the gas of one first-time lane on Arbitrum One). When a lane redeems depends only on its value, its vouchers and the balance of its pool. The redeemer caps a transaction at `redeem_max_vouchers_per_tx` vouchers to stay under the block gas limit.
 
 **The floors measure what a pool can pay, not what its lanes claim.** Before the redeemer deals lanes into chunks, it gives the remaining balance of each pool to the lanes of that pool, from the largest claim down. The value of a lane is what it gets. A lane that gets nothing waits for a later sweep.
 

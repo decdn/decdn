@@ -1120,7 +1120,7 @@ window ends: after either, the voucher pays nothing.
    `blockchain.redeem_threshold_micro_usdc = 1` and restart it. The redeemer
    submits a chunk once the chunk's aggregate unredeemed total clears this
    floor (default 0.05 USDC). It also redeems an idle lane alone once the lane
-   clears the chain's `redeem_idle_floor_micro_usdc` (default 0.01 USDC).
+   clears the chain's `redeem_idle_floor_micro_usdc` (default 0.02 USDC).
    Smaller lanes can stay unredeemed at the defaults, so
    `decdn_unredeemed_usdc` may never reach 0. A floor of 1 µUSDC lowers both:
    the self-tick (`blockchain.redeem_interval_secs`) redeems every lane whose
