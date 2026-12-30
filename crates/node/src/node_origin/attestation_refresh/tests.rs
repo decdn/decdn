@@ -227,40 +227,35 @@ async fn a_self_refresh_signs_every_listed_namespace() {
     );
 }
 
-/// A relay refreshing its ns 7 entry adopts the DHT's fresher ns 9
-/// attestation and drops the ns 7 entry, so it opens no origin.
+/// A relay takes the DHT's fresher attestation in another namespace and keeps
+/// the ones it held.
 #[test]
-fn a_dht_attestation_in_another_namespace_collapses_the_relay() {
+fn a_dht_attestation_in_another_namespace_joins_the_held_one() {
     let hash = [8; 32];
     let store = Attestations::in_memory(seated_in_7_and_9(), None);
     let ns = decdn_cache::test_util::namespace;
     let now = now_us();
     let in7 = attest_in(hash, 7, now - AGED_US);
-    let in9 = attest_in(hash, 9, now - AGED_US - HOUR_US);
     assert!(store.keep(hash, in7.clone()));
-    assert!(store.keep(hash, in9));
-    let due = RefreshDue {
-        hash,
-        namespace: ns(7),
-        attestation: in7,
-    };
-    let fresher9 = attest_in(hash, 9, now);
+    let due = store.claim(&hash, now).unwrap();
+    let aged9 = attest_in(hash, 9, now - 7 * HOUR_US);
     assert!(
-        adopt_from_dht(&store, &due, Some(fresher9.clone())),
-        "counts as refreshed: no origin open follows"
+        !adopt_from_dht(&store, &due, Some(aged9.clone())),
+        "past its own half-life"
     );
-    assert_eq!(store.held(&hash, ns(7)), None, "ns 7 forgotten");
+    let fresher9 = attest_in(hash, 9, now);
+    assert!(adopt_from_dht(&store, &due, Some(fresher9.clone())));
+    assert_eq!(store.held(&hash, ns(7)), Some(in7), "7 stays");
     assert_eq!(store.held(&hash, ns(9)), Some(fresher9));
+    assert!(!adopt_from_dht(&store, &due, None));
 
-    // One no fresher than the due entry is not adopted.
-    let stale = attest_in([9; 32], 9, now - 2 * AGED_US);
-    let due9 = RefreshDue {
-        hash: [9; 32],
-        namespace: ns(7),
-        attestation: attest_in([9; 32], 7, now - AGED_US),
-    };
-    assert!(!adopt_from_dht(&store, &due9, Some(stale)));
-    assert!(!adopt_from_dht(&store, &due9, None));
+    // One no fresher than the best held is not adopted.
+    let stale = attest_in(hash, 9, now - AGED_US - 1);
+    assert!(!adopt_from_dht(&store, &due, Some(stale)));
+
+    // With nothing valid held, one past its half-life is enough.
+    let due = RefreshDue { best: None, ..due };
+    assert!(adopt_from_dht(&store, &due, Some(aged9)));
 }
 
 #[tokio::test]
@@ -274,8 +269,14 @@ async fn a_seated_origin_does_not_attest_what_its_backend_lacks() {
     r.refresh_due().await;
     assert_eq!(
         r.attestations.held(&hash, ns1()),
-        None,
-        "dropped, never re-signed"
+        Some(aged),
+        "never re-signed"
+    );
+    assert!(
+        r.attestations
+            .refresh_due(now_us() + REFRESH_RETRY_US)
+            .is_empty(),
+        "out of the persistent store"
     );
 }
 
@@ -322,11 +323,11 @@ fn expiring_soon(hash: [u8; 32]) -> decdn_protocol::OriginAttestation {
     .unwrap()
 }
 
-/// An attestation for a blob the node does not hold is dropped when its
-/// refresh comes due, live or expired, rather than refreshed: a pull that
-/// kept it never landed, or the blob was evicted.
+/// The refresh of a blob the node holds no byte of takes the hash out of the
+/// persistent store and refreshes nothing, live or expired: a pull that kept
+/// the attestation never landed, or the blob was evicted.
 #[tokio::test]
-async fn an_attestation_of_a_blob_the_node_lacks_is_dropped_not_refreshed() {
+async fn an_attestation_of_a_blob_the_node_lacks_leaves_the_store() {
     let (r, _dir) = refresher(Some(seated()), Vec::new()).await;
     let live = [5; 32];
     let expired = [6; 32];
@@ -337,24 +338,56 @@ async fn an_attestation_of_a_blob_the_node_lacks_is_dropped_not_refreshed() {
     assert!(r.attestations.keep(expired, expiring_soon(expired)));
     tokio::time::sleep(Duration::from_secs(3)).await;
     r.refresh_due().await;
-    assert_eq!(r.attestations.held(&live, ns1()), None);
-    assert_eq!(r.attestations.held(&expired, ns1()), None);
+    let retry = now_us() + REFRESH_RETRY_US;
+    assert!(r.attestations.refresh_due(retry).is_empty());
     assert_eq!(expired_count(&r.metrics), 0, "no refresh ran");
 }
 
-/// A wanted hash the node no longer holds stops being wanted. One it holds
-/// stays wanted while no DHT is wired to look it up.
+/// The refresh of a hash the node refuses drops its attestation.
 #[tokio::test]
-async fn a_wanted_hash_is_dropped_once_the_blob_is_gone() {
+async fn a_refused_hash_loses_its_attestation() {
+    let (r, _dir) = refresher(None, Vec::new()).await;
+    let blob = r.cache.insert_blob(BLOB.to_vec()).await.unwrap();
+    let hash = *blob.as_bytes();
+    r.cache.evict(blob).await.unwrap();
+    assert!(
+        r.attestations
+            .keep(hash, attest_at(hash, now_us() - AGED_US))
+    );
+    r.refresh_due().await;
+    assert_eq!(r.attestations.held(&hash, ns1()), None);
+}
+
+/// A store that cannot be read says nothing about the blob, so the attestation
+/// stays in the persistent store.
+#[tokio::test]
+async fn a_store_fault_keeps_the_attestation() {
+    let (r, _dir) = refresher(None, Vec::new()).await;
+    let hash = *r.cache.insert_blob(BLOB.to_vec()).await.unwrap().as_bytes();
+    assert!(
+        r.attestations
+            .keep(hash, attest_at(hash, now_us() - AGED_US))
+    );
+    r.cache.shutdown().await.unwrap();
+    r.refresh_due().await;
+    let retry = now_us() + REFRESH_RETRY_US;
+    assert_eq!(r.attestations.refresh_due(retry), vec![hash]);
+}
+
+/// A requested hash the node holds no byte of is tracked no more. One it holds
+/// retries while no source is wired.
+#[tokio::test]
+async fn a_requested_hash_is_dropped_once_the_blob_is_gone() {
     let held = blob_hash();
     let backend: Arc<dyn Origin> = Arc::new(Holds(BLOB));
     let (r, _dir) = refresher(None, vec![backend]).await;
     r.cache.rescan_origins().await;
-    r.attestations.want(held);
-    r.attestations.want([6; 32]);
+    r.attestations.want(held, ns1());
+    r.attestations.want([6; 32], ns1());
     r.refresh_due().await;
     let retry = now_us() + REFRESH_RETRY_US;
-    assert_eq!(r.attestations.wanted_due(retry, 8), vec![held]);
+    assert_eq!(r.attestations.refresh_due(retry), vec![held]);
+    assert_eq!(expired_count(&r.metrics), 0, "it held none that expired");
 }
 
 /// The node keeps the expired attestation of a blob it still holds, serves
@@ -376,7 +409,7 @@ async fn an_expired_attestation_of_a_held_blob_stays_due_for_refresh() {
     let retry = now_us() + REFRESH_RETRY_US;
     assert_eq!(r.attestations.refresh_due(retry).len(), 1, "retried later");
     assert_eq!(
-        r.attestations.refresh_failed(hash, ns1(), retry),
+        r.attestations.refresh_failed(&hash, retry),
         RefreshFailed::Lapsed { first: false }
     );
     assert_eq!(expired_count(&r.metrics), 1);
@@ -398,7 +431,8 @@ async fn an_unseated_node_never_self_signs_on_refresh() {
     assert_eq!(r.attestations.held(&hash, ns1()), Some(aged));
 }
 
-/// A buyer pool no refresh reaches: a DHT lookup pays nothing.
+/// A buyer pool with nothing in it: a refresh pays nothing, and its open to an
+/// origin only names the pool.
 #[derive(Debug)]
 struct NoBuyer;
 
@@ -409,7 +443,12 @@ impl crate::buyer_pool::PoolOpener for NoBuyer {
         _provider_addr: alloy::primitives::Address,
         _budget: Duration,
     ) -> anyhow::Result<decdn_client::PoolContext> {
-        anyhow::bail!("no buyer pool")
+        Ok(decdn_client::PoolContext::new(
+            alloy::primitives::B256::ZERO,
+            U256::ZERO,
+            Arc::new(ORIGIN.clone()),
+            crate::dht::attestation::test_support::domain(),
+        ))
     }
 
     fn record_progress(
@@ -430,16 +469,8 @@ async fn wire_own_record(
     hash: [u8; 32],
     attestation: decdn_protocol::OriginAttestation,
 ) -> iroh::Endpoint {
-    use alloy::primitives::Address;
-
-    use crate::dht::participating_set::AllParticipating;
     use crate::dht::{AttestedBy, RecordStore, RecordStoreConfig};
 
-    let deployment = decdn_incentive::Deployment {
-        chain_id: 1,
-        payment_pool: Address::repeat_byte(0x34),
-    };
-    let domain = crate::dht::attestation::test_support::domain();
     let mut records = RecordStore::new(RecordStoreConfig::default());
     let inserted = records.insert_at(
         DhtNodeId::from_bytes([1; 32]),
@@ -453,7 +484,23 @@ async fn wire_own_record(
         |_, _| true,
     );
     assert_eq!(inserted, crate::dht::InsertOutcome::Inserted);
+    wire(r, records, Arc::new(crate::dht::EmptyOriginDirectory)).await
+}
 
+/// Wire `r` to a pull leg that knows no peer, with `records` as its own DHT
+/// records and `origin_directory`. Returns the endpoint to close.
+async fn wire(
+    r: &mut Refresher,
+    records: crate::dht::RecordStore,
+    origin_directory: Arc<dyn crate::dht::OriginDirectory>,
+) -> iroh::Endpoint {
+    use crate::dht::participating_set::AllParticipating;
+
+    let deployment = decdn_incentive::Deployment {
+        chain_id: 1,
+        payment_pool: Address::repeat_byte(0x34),
+    };
+    let domain = crate::dht::attestation::test_support::domain();
     let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
         .bind()
         .await
@@ -475,7 +522,7 @@ async fn wire_own_record(
         record_store: Arc::new(Mutex::new(records)),
         participating_set: Arc::new(AllParticipating),
         attestations: Arc::clone(&r.attestations),
-        origin_directory: Arc::new(crate::dht::EmptyOriginDirectory),
+        origin_directory,
         buyer: Arc::new(NoBuyer),
         buyer_pool: super::super::BuyerPool::choose(&[deployment], |_| false).unwrap(),
         self_id,
@@ -524,14 +571,14 @@ fn refreshed_from_dht(metrics: &Metrics) -> bool {
 /// A held blob with no attestation gets the one a DHT record carries, here a
 /// record in the node's own store, with no peer to ask.
 #[tokio::test]
-async fn a_wanted_hash_takes_the_attestation_a_dht_record_carries() {
+async fn a_requested_hash_takes_the_attestation_a_dht_record_carries() {
     let hash = blob_hash();
     let backend: Arc<dyn Origin> = Arc::new(Holds(BLOB));
     let (mut r, _dir) = refresher(None, vec![backend]).await;
     r.cache.rescan_origins().await;
     let recorded = attest_at(hash, now_us());
     let ep = wire_own_record(&mut r, hash, recorded.clone()).await;
-    r.attestations.want(hash);
+    r.attestations.want(hash, ns1());
     r.refresh_due().await;
     assert_eq!(r.attestations.held(&hash, ns1()), Some(recorded));
     assert!(refreshed_from_dht(&r.metrics));
@@ -554,4 +601,469 @@ async fn a_due_attestation_takes_the_fresher_one_a_dht_record_carries() {
     assert_eq!(r.attestations.held(&hash, ns1()), Some(recorded));
     assert!(refreshed_from_dht(&r.metrics));
     ep.close().await;
+}
+
+/// One drain runs every due hash, however many wait.
+#[tokio::test]
+async fn a_backlog_of_hundreds_drains_without_a_second_tick() {
+    let (r, _dir) = refresher(None, Vec::new()).await;
+    let aged = now_us() - AGED_US;
+    for i in 0..600u16 {
+        let mut hash = [0; 32];
+        hash[..2].copy_from_slice(&i.to_le_bytes());
+        assert!(r.attestations.keep(hash, attest_at(hash, aged)));
+    }
+    assert_eq!(r.attestations.refresh_due(now_us()).len(), 600);
+    r.refresh_due().await;
+    assert!(r.attestations.refresh_due(now_us()).is_empty());
+}
+
+/// A partial blob that covers no whole discovery block is held: its due
+/// attestation stays and retries.
+#[tokio::test]
+async fn a_small_partial_keeps_its_attestation() {
+    let (r, _dir) = refresher(None, Vec::new()).await;
+    let group = decdn_bao_range::CHUNK_GROUP_BYTES;
+    let total = 4 * group;
+    let plaintext = vec![0x5a; usize::try_from(total).unwrap()];
+    let outboard = bao_tree::io::outboard::PreOrderMemOutboard::create(
+        &plaintext,
+        decdn_bao_range::IROH_BLOCK_SIZE,
+    );
+    let hash = *outboard.root.as_bytes();
+    let first = decdn_bao_range::align_range(0, group, total).unwrap();
+    let bao = decdn_bao_range::encode_verified_range(
+        hash,
+        &first,
+        plaintext
+            .get(..usize::try_from(first.fetch_end()).unwrap())
+            .unwrap(),
+        outboard.data.into(),
+    )
+    .unwrap();
+    r.cache
+        .admit_bao(Hash::from_bytes(hash), first.chunk_ranges().clone(), bao)
+        .await
+        .unwrap();
+    let aged = attest_at(hash, now_us() - AGED_US);
+    assert!(r.attestations.keep(hash, aged.clone()));
+    r.refresh_due().await;
+    assert_eq!(r.attestations.held(&hash, ns1()), Some(aged));
+    let retry = now_us() + REFRESH_RETRY_US;
+    assert_eq!(
+        r.attestations.refresh_due(retry),
+        vec![hash],
+        "still in the persistent store"
+    );
+}
+
+/// Unseating the signer of the held attestation makes the hash due at once,
+/// and a valid attestation in another namespace restores it, though it
+/// expires earlier than the dead one.
+#[tokio::test]
+async fn an_unseated_signer_is_replaced_from_another_namespace() {
+    use crate::dht::attestation::test_support::{domain, registered};
+    use crate::dht::seated_origins::SeatedOriginSet;
+
+    let hash = blob_hash();
+    let other = PrivateKeySigner::random();
+    let ns7 = alloy::primitives::U256::from(7);
+    let seats = Arc::new(SeatedOriginSet::from_seats([
+        (NAMESPACE, ORIGIN.address()),
+        (ns7, other.address()),
+    ]));
+    let v = crate::dht::AttestationVerifier::new(
+        Arc::clone(&seats) as Arc<dyn crate::dht::seated_origins::SeatedOrigins>,
+        registered([ORIGIN.address(), other.address()]),
+        domain(),
+    );
+    let backend: Arc<dyn Origin> = Arc::new(Holds(BLOB));
+    let (mut r, _dir) = refresher_with(v, None, vec![backend]).await;
+    r.cache.rescan_origins().await;
+    let recorded = attest_at(hash, now_us() - 8 * HOUR_US);
+    let ep = wire_own_record(&mut r, hash, recorded.clone()).await;
+    let dead = crate::dht::attestation::sign_attestation(
+        &other,
+        &domain(),
+        hash,
+        ns7,
+        now_us(),
+        decdn_protocol::DEFAULT_ATTESTATION_TTL_SEC,
+    )
+    .unwrap();
+    assert!(r.attestations.keep(hash, dead));
+    seats.unseat(ns7, other.address());
+    assert_eq!(r.attestations.live(&hash, decdn_cache::ANY_NAMESPACE), None);
+    r.refresh_due().await;
+    assert_eq!(
+        r.attestations.live(&hash, decdn_cache::ANY_NAMESPACE),
+        Some(recorded)
+    );
+    ep.close().await;
+}
+
+/// A backend that holds nothing and never answers for the hashes in `stuck`,
+/// so a refresh that asks it holds its lane.
+#[derive(Debug)]
+struct Stuck(Vec<String>);
+
+impl Origin for Stuck {
+    fn read_prefix(
+        &self,
+        key: &str,
+        _max: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, OriginPullError>> + Send + '_>> {
+        let stuck = self.0.iter().any(|k| k == key);
+        Box::pin(async move {
+            if stuck {
+                std::future::pending::<()>().await;
+            }
+            Ok(None)
+        })
+    }
+
+    fn read_range(
+        &self,
+        _key: &str,
+        _req: OriginRangeRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<OriginRangeFetch, OriginPullError>> + Send + '_>> {
+        Box::pin(async { Ok(OriginRangeFetch::NotFound) })
+    }
+
+    fn enumerate(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Hash>, OriginPullError>> + Send + '_>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn kind(&self) -> OriginKind {
+        OriginKind::Filesystem
+    }
+}
+
+/// A refresher that holds the blobs `[i]` for each `i` below `n`, whose own
+/// backend never answers for the first `stuck` of them. It sources nothing.
+async fn stuck_refresher(n: u8, stuck: u8) -> (Refresher, Vec<[u8; 32]>, tempfile::TempDir) {
+    let keys = (0..stuck)
+        .map(|i| {
+            decdn_cache::test_util::meta_object(&[i], &["blob"])
+                .unwrap()
+                .key
+        })
+        .collect();
+    let backend: Arc<dyn Origin> = Arc::new(Stuck(keys));
+    let (r, dir) = refresher(Some(seated()), vec![backend]).await;
+    let mut hashes = Vec::new();
+    for i in 0..n {
+        hashes.push(*r.cache.insert_blob(vec![i]).await.unwrap().as_bytes());
+    }
+    (r, hashes, dir)
+}
+
+/// The value of `decdn_attestation_refresh_backlog`.
+fn backlog(metrics: &Metrics) -> usize {
+    let text = metrics.encode().unwrap();
+    text.lines()
+        .filter_map(|l| l.strip_prefix("decdn_attestation_refresh_backlog "))
+        .map(|v| v.parse().unwrap())
+        .next()
+        .unwrap()
+}
+
+/// A refresh that never ends holds one lane. The others drain the backlog.
+#[tokio::test]
+async fn a_slow_refresh_holds_one_lane() {
+    let (r, hashes, _dir) = stuck_refresher(20, 1).await;
+    for (i, hash) in (0u64..).zip(&hashes) {
+        let at = now_us() - AGED_US + i * 1_000_000;
+        assert!(r.attestations.keep(*hash, attest_at(*hash, at)));
+    }
+    let mut queue = Queue::new(&r);
+    queue.scan();
+    queue.fill();
+    assert_eq!(queue.lanes.len(), REFRESH_CONCURRENCY);
+    assert_eq!(backlog(&r.metrics), 20 - REFRESH_CONCURRENCY);
+    for _ in 0..19 {
+        queue.finished().await.unwrap();
+        queue.fill();
+    }
+    assert_eq!(queue.lanes.len(), 1, "the slow one");
+    assert_eq!(backlog(&r.metrics), 0);
+    queue.scan();
+    assert!(queue.backlog.is_empty(), "a running refresh is not due");
+}
+
+/// A requested hash starts before the hashes that wait, and requested hashes
+/// take at most half the lanes while others wait.
+#[tokio::test]
+async fn a_requested_hash_goes_ahead_of_the_backlog() {
+    let (r, hashes, _dir) = stuck_refresher(30, 30).await;
+    let (due, requested) = hashes.split_at(20);
+    for hash in due {
+        assert!(
+            r.attestations
+                .keep(*hash, attest_at(*hash, now_us() - AGED_US))
+        );
+    }
+    for hash in requested {
+        r.attestations.want(*hash, ns1());
+    }
+    let mut queue = Queue::new(&r);
+    queue.scan();
+    let (first, by_request) = queue.next_due().unwrap();
+    assert_eq!((Some(&first.hash), by_request), (requested.first(), true));
+    queue.fill();
+    assert_eq!(queue.lanes.len(), REFRESH_CONCURRENCY);
+    assert_eq!(queue.requested_lanes, REQUESTED_LANES);
+    assert_eq!(r.attestations.requests_waiting(), 9 - REQUESTED_LANES);
+}
+
+/// With nothing else due, requested hashes take every lane.
+#[tokio::test]
+async fn requested_hashes_take_every_free_lane() {
+    let (r, hashes, _dir) = stuck_refresher(12, 12).await;
+    for hash in &hashes {
+        r.attestations.want(*hash, ns1());
+    }
+    let mut queue = Queue::new(&r);
+    queue.fill();
+    assert_eq!(queue.lanes.len(), REFRESH_CONCURRENCY);
+    assert_eq!(backlog(&r.metrics), 12 - REFRESH_CONCURRENCY);
+}
+
+/// The running task starts a requested hash when the request arrives, with no
+/// tick in between.
+#[tokio::test]
+async fn a_request_wakes_the_task() {
+    let hash = blob_hash();
+    let backend: Arc<dyn Origin> = Arc::new(Holds(BLOB));
+    let (r, _dir) = refresher(Some(seated()), vec![backend]).await;
+    r.cache.rescan_origins().await;
+    let attestations = Arc::clone(&r.attestations);
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(run(r, stop.clone()));
+    // Let the first tick pass before the request.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    attestations.want(hash, ns1());
+    let signed = tokio::time::timeout(REFRESH_TICK / 2, async {
+        while attestations.held(&hash, ns1()).is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(signed.is_ok(), "refreshed before the next tick");
+    stop.cancel();
+    task.await.unwrap();
+}
+
+/// The running task starts the next due hash when a refresh ends, with no tick
+/// in between.
+#[tokio::test]
+async fn the_task_drains_the_backlog_between_ticks() {
+    let (r, _dir) = refresher(None, Vec::new()).await;
+    let count = u8::try_from(3 * REFRESH_CONCURRENCY).unwrap();
+    for i in 0..count {
+        let hash = [i; 32];
+        assert!(
+            r.attestations
+                .keep(hash, attest_at(hash, now_us() - AGED_US))
+        );
+    }
+    let attestations = Arc::clone(&r.attestations);
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(run(r, stop.clone()));
+    let drained = tokio::time::timeout(REFRESH_TICK / 2, async {
+        while !attestations.refresh_due(now_us()).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(drained.is_ok(), "drained before the next tick");
+    stop.cancel();
+    task.await.unwrap();
+}
+
+/// Serve discovery opens for [`BLOB`] as the origin of `namespace`: an open in
+/// it is answered with an attestation signed now, any other is dropped. Returns
+/// the endpoint, its loopback address and the task that serves it.
+async fn origin_of(
+    namespace: U256,
+) -> (
+    iroh::Endpoint,
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<()>,
+) {
+    let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .alpns(vec![decdn_protocol::ALPN_CLIENT.to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    let port = ep
+        .bound_sockets()
+        .into_iter()
+        .find(std::net::SocketAddr::is_ipv4)
+        .unwrap()
+        .port();
+    let task = tokio::spawn({
+        let ep = ep.clone();
+        async move {
+            while let Some(incoming) = ep.accept().await {
+                let Ok(conn) = incoming.await else { continue };
+                tokio::spawn(async move {
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        answer_open(&mut send, &mut recv, namespace).await;
+                    }
+                });
+            }
+        }
+    });
+    (ep, ([127, 0, 0, 1], port).into(), task)
+}
+
+/// Answer one open of [`BLOB`] as [`origin_of`] says.
+async fn answer_open(
+    send: &mut iroh::endpoint::SendStream,
+    recv: &mut iroh::endpoint::RecvStream,
+    namespace: U256,
+) {
+    use decdn_protocol::client::{StreamResponse, StreamResponseBody, StreamResponseExt};
+
+    let frame = decdn_protocol::read_frame(recv, decdn_protocol::MAX_CHUNK_FRAME)
+        .await
+        .unwrap();
+    let (message, _) =
+        decdn_protocol::decode_message::<decdn_protocol::ClientMessage>(&frame).unwrap();
+    let decdn_protocol::ClientMessage::StreamRequest(req) = message else {
+        panic!("expected a StreamRequest");
+    };
+    if U256::from_be_bytes(req.namespace_id) != namespace {
+        return;
+    }
+    let body = StreamResponseBody {
+        hash: req.hash,
+        ok: true,
+        rate_per_mb: 1,
+        timestamp_us: req.timestamp_us,
+    };
+    let operator_sig = decdn_incentive::StreamSigData::from_response_body(&body)
+        .sign(&*ORIGIN, &crate::dht::attestation::test_support::domain())
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    let size = u64::try_from(BLOB.len()).unwrap();
+    let proof = decdn_bao_range::encode_outboard(BLOB, size)
+        .unwrap()
+        .size_proof;
+    let ext = StreamResponseExt::served(
+        decdn_protocol::SizeProof::new(size, proof.to_vec()).unwrap(),
+        Some(attest_at(req.hash, now_us())),
+        decdn_protocol::Coverage::full(1),
+    );
+    let response =
+        decdn_protocol::encode_stream_response(&StreamResponse { body, operator_sig }, Some(&ext))
+            .unwrap();
+    decdn_protocol::write_frame(send, &response).await.unwrap();
+}
+
+/// A refresher that holds [`BLOB`] under `verifier` and whose directory names
+/// one node, an origin of [`NAMESPACE`] that answers opens there. Returns the
+/// endpoints to close too.
+async fn beside_an_origin(
+    verifier: crate::dht::AttestationVerifier,
+) -> (Refresher, tempfile::TempDir, [iroh::Endpoint; 2]) {
+    let backend: Arc<dyn Origin> = Arc::new(Holds(BLOB));
+    let (mut r, dir) = refresher_with(verifier, None, vec![backend]).await;
+    r.cache.rescan_origins().await;
+    let (origin, addr, _task) = origin_of(NAMESPACE).await;
+    let directory = crate::dht::StaticOriginDirectory::new(std::collections::HashMap::from([(
+        NAMESPACE,
+        vec![DhtNodeId::from_bytes(*origin.id().as_bytes())],
+    )]));
+    let records = crate::dht::RecordStore::new(crate::dht::RecordStoreConfig::default());
+    let ep = wire(&mut r, records, Arc::new(directory)).await;
+    // The refresh dials by node id, so teach the endpoint the address first.
+    ep.connect(
+        iroh::EndpointAddr::new(origin.id()).with_ip_addr(addr),
+        decdn_protocol::ALPN_CLIENT,
+    )
+    .await
+    .unwrap()
+    .close(0u32.into(), b"address learned");
+    (r, dir, [ep, origin])
+}
+
+/// The value of `decdn_attestation_refreshed_origin_total`.
+fn refreshed_from_origin(metrics: &Metrics) -> bool {
+    let text = metrics.encode().unwrap();
+    text.lines()
+        .any(|l| l == "decdn_attestation_refreshed_origin_total 1")
+}
+
+/// Governance unseats the signer of each attestation a hash holds. The refresh
+/// asks the origins of every namespace held, and the one namespace with an
+/// origin left restores the hash.
+#[tokio::test]
+async fn an_origin_of_another_held_namespace_restores_the_hash() {
+    use crate::dht::attestation::test_support::{domain, registered};
+    use crate::dht::seated_origins::SeatedOriginSet;
+
+    let hash = blob_hash();
+    let (gone1, gone7) = (PrivateKeySigner::random(), PrivateKeySigner::random());
+    let ns7 = U256::from(7);
+    let seats = Arc::new(SeatedOriginSet::from_seats([
+        (NAMESPACE, ORIGIN.address()),
+        (NAMESPACE, gone1.address()),
+        (ns7, gone7.address()),
+    ]));
+    let v = crate::dht::AttestationVerifier::new(
+        Arc::clone(&seats) as Arc<dyn crate::dht::seated_origins::SeatedOrigins>,
+        registered([ORIGIN.address(), gone1.address(), gone7.address()]),
+        domain(),
+    );
+    let (r, _dir, eps) = beside_an_origin(v).await;
+    // The attestation in 7 expires last, so 7 is asked first.
+    for (signer, ns, age) in [(&gone1, NAMESPACE, HOUR_US), (&gone7, ns7, 0)] {
+        let signed = crate::dht::attestation::sign_attestation(
+            signer,
+            &domain(),
+            hash,
+            ns,
+            now_us() - age,
+            decdn_protocol::DEFAULT_ATTESTATION_TTL_SEC,
+        )
+        .unwrap();
+        assert!(r.attestations.keep(hash, signed));
+    }
+    assert!(r.attestations.refresh_due(now_us()).is_empty());
+    seats.unseat(NAMESPACE, gone1.address());
+    seats.unseat(ns7, gone7.address());
+    r.refresh_due().await;
+    let live = r
+        .attestations
+        .live(&hash, decdn_cache::ANY_NAMESPACE)
+        .unwrap();
+    assert_eq!(live.namespace_id, ns1());
+    assert!(refreshed_from_origin(&r.metrics));
+    assert!(
+        r.attestations.held(&hash, ns7.to_be_bytes()).is_some(),
+        "7 stays"
+    );
+    for ep in eps {
+        ep.close().await;
+    }
+}
+
+/// A held blob with no attestation gets one from the origins of the namespace
+/// the request names.
+#[tokio::test]
+async fn an_origin_of_the_requested_namespace_attests_the_hash() {
+    let hash = blob_hash();
+    let (r, _dir, eps) = beside_an_origin(verifier()).await;
+    r.attestations.want(hash, ns1());
+    r.refresh_due().await;
+    assert!(r.attestations.held(&hash, ns1()).is_some());
+    assert!(refreshed_from_origin(&r.metrics));
+    for ep in eps {
+        ep.close().await;
+    }
 }

@@ -79,9 +79,10 @@ impl ClientHandler {
     /// presence-read budgets. Past them the live attestation stands.
     ///
     /// Every caller holds the blob or proved its own backend does. A `false`
-    /// therefore marks the hash wanted ([`crate::attestations::Attestations::want`]),
-    /// so a blob whose attestation was lost serves again once the DHT yields
-    /// one.
+    /// therefore asks for a refresh of the hash
+    /// ([`crate::attestations::Attestations::want`]), so a blob whose
+    /// attestation was lost or died serves again once the DHT or an origin
+    /// yields one.
     pub(super) async fn attested(&self, hash: Hash, ns: [u8; 32]) -> bool {
         let Some(attestations) = &self.attestations else {
             return true;
@@ -109,7 +110,7 @@ impl ClientHandler {
             }
         }
         if live.is_none() {
-            attestations.want(bytes);
+            attestations.want(bytes, ns);
         }
         live.is_some()
     }

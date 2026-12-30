@@ -633,7 +633,7 @@ impl Default for RepublishScheduler {
 ///
 /// The union of the origin-held index and — when the node relays foreign
 /// namespaces — the blobs in the local store, complete or partial. The set is
-/// a superset of what gets announced: the due-time gate ([`cache_still_holds`])
+/// a superset of what gets announced: the due-time gate ([`holding`])
 /// drops a partial that covers no discovery block. This is the input to both
 /// *full* seeds of the republish scheduler: bring-up cold start and the
 /// lag sweep in [`run_republish`] need the same set, and computing it in one
@@ -729,7 +729,7 @@ impl HolderSnapshot {
 ///
 /// The store half is every blob the store holds, complete or partial
 /// ([`decdn_cache::CacheEngine::iter_hashes`]); the due-time gate
-/// ([`cache_still_holds`]) later drops a partial that covers no discovery block.
+/// ([`holding`]) later drops a partial that covers no discovery block.
 ///
 /// Under the origin-only policy (`relay_foreign_namespaces == false`) the store
 /// half is not taken wholesale — the store may hold leftover foreign content
@@ -1225,9 +1225,17 @@ pub async fn run_republish(
                 let mut held = Vec::with_capacity(due.len());
                 let mut store_faults = 0usize;
                 for hash in due {
-                    match cache_still_holds(&cache, &hash).await {
-                        Some(true) => held.push(hash),
-                        Some(false) => {
+                    match holding(&cache, iroh_blobs::Hash::from_bytes(*hash.as_bytes())).await {
+                        Holding::Blocks => held.push(hash),
+                        // Nothing to announce until a block completes, whose
+                        // event schedules the hash again. The node still
+                        // serves the bytes, so their attestation stays.
+                        Holding::Bytes => scheduler.unschedule(&hash),
+                        Holding::Nothing => {
+                            scheduler.unschedule(&hash);
+                            attestations.release(hash.as_bytes());
+                        }
+                        Holding::Refused => {
                             scheduler.unschedule(&hash);
                             attestations.forget(hash.as_bytes());
                         }
@@ -1236,7 +1244,7 @@ pub async fn run_republish(
                         // skip this cycle's publish, rather than advertising
                         // content the serve path cannot confirm — or worse,
                         // unscheduling it for the process lifetime.
-                        None => {
+                        Holding::Unknown => {
                             store_faults = store_faults.saturating_add(1);
                             scheduler.schedule_steady(hash);
                         }
@@ -1345,13 +1353,27 @@ fn plan_cycle(
     (drained, budget)
 }
 
-/// Whether this node would still advertise `hash` — `Some(true)` when it
-/// holds at least one verified discovery block (ADR 039-adjacent partial-
-/// holder discovery; a partial holder is advertise-eligible, not just a
-/// `Complete` one), `Some(false)` when it holds none, `None` when the store
-/// query faulted and the question has no answer. The due-time gate that
-/// stops the scheduler from re-publishing content LRU drift or an
-/// operator-evict already removed.
+/// What this node holds of a blob ([`holding`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Holding {
+    /// The node refuses the hash: it was evicted by an operator or a notice.
+    Refused,
+    /// No byte of the blob, neither cached nor at the node's own origin.
+    Nothing,
+    /// Some verified bytes, and no whole discovery block: the node serves them
+    /// and announces nothing.
+    Bytes,
+    /// At least one whole discovery block, or the blob at the node's own
+    /// origin: the node announces the hash. A partial holder counts, not only
+    /// a complete one.
+    Blocks,
+    /// The store query faulted, so the question has no answer.
+    Unknown,
+}
+
+/// What this node holds of `hash` now. The republisher asks it at each due
+/// time, so it stops announcing content that left the node, and the
+/// attestation refresh asks it before it works for a blob.
 ///
 /// Origin-held counts, not just the local store. `CacheEngine::coverage`
 /// derives its bitmap from cached blocks only, but a discovery open answers
@@ -1361,39 +1383,44 @@ fn plan_cycle(
 /// publishing no record at all. Both bulk seeds feed exactly that content
 /// in, so a cache-only check silently discards what they schedule.
 ///
-/// A store error is `None`, never `Some(false)`: eviction is the only honest
-/// reason to stop republishing, and a fault is not eviction evidence. Folding
-/// it into "no longer held" would have the tick path `unschedule` the hash —
-/// dropping it from the announce set for the process lifetime on a transient
-/// store blip, with every signal green.
+/// A store error is [`Holding::Unknown`], never [`Holding::Nothing`]: an
+/// unreadable store is no evidence that the blob is gone. Folding it into "no
+/// longer held" would have the republisher drop the hash from the announce set
+/// for the process lifetime, and drop its attestation's file, on a transient
+/// store blip.
 ///
-/// Both reads are in-memory or local; the live origin probe is deliberately not
+/// Every read is in-memory or local; the live origin probe is deliberately not
 /// used, because this runs per hash per republish cycle.
 ///
 /// This gate is also what drops a partial the bulk seeds scheduled without
 /// reading its coverage ([`decdn_cache::CacheEngine::iter_hashes`]): one that
-/// covers no discovery block answers `Some(false)` and leaves the schedule
-/// until a later completed block announces it or a later seed re-adds it.
-async fn cache_still_holds(cache: &decdn_cache::CacheEngine, hash: &ContentHash) -> Option<bool> {
-    let h = iroh_blobs::Hash::from_bytes(*hash.as_bytes());
-    if cache.refuses(h) {
-        return Some(false);
+/// covers no discovery block leaves the schedule until a later completed block
+/// announces it or a later seed re-adds it.
+pub(crate) async fn holding(cache: &decdn_cache::CacheEngine, hash: iroh_blobs::Hash) -> Holding {
+    if cache.refuses(hash) {
+        return Holding::Refused;
     }
     // `origin_held_size` applies the live refusal filter itself, so a
     // blacklisted or operator-evicted hash cannot re-enter through it. It is
     // an in-memory index read that cannot fault, so it answers first.
-    if cache.origin_held_size(h).is_some() {
-        return Some(true);
+    if cache.origin_held_size(hash).is_some() {
+        return Holding::Blocks;
     }
-    match cache.coverage(h).await {
-        Ok(coverage) => Some(!coverage.is_empty()),
+    let held = match cache.coverage(hash).await {
+        Ok(coverage) if !coverage.is_empty() => return Holding::Blocks,
+        Ok(_) => cache.present_ranges(hash).await,
+        Err(err) => Err(err),
+    };
+    match held {
+        Ok(present) if present.is_empty() => Holding::Nothing,
+        Ok(_) => Holding::Bytes,
         Err(err) => {
             tracing::debug!(
-                hash = ?hash,
+                %hash,
                 error = %err.display_chain(),
-                "dht republish: store query faulted at the due-time gate"
+                "store query faulted; whether the node holds the blob is unknown"
             );
-            None
+            Holding::Unknown
         }
     }
 }
@@ -1402,7 +1429,7 @@ async fn cache_still_holds(cache: &decdn_cache::CacheEngine, hash: &ContentHash)
 /// fault into [`Coverage::empty`] — a republish that can't answer the
 /// coverage question advertises nothing for this cycle rather than
 /// blocking on it; the hash stays scheduled and retries next cycle via the
-/// `cache_still_holds` due-time gate. Coverage the node cannot size under a
+/// [`holding`] due-time gate. Coverage the node cannot size under a
 /// size proof is no coverage: the node serves no blob it cannot prove the
 /// size of (ADR 005 § Bounded byte ranges), so it advertises none. The
 /// coverage is cut for the wire ([`Coverage::for_wire`]), so the record of a

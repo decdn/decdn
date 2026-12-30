@@ -771,6 +771,14 @@ pub(crate) async fn run_pull_leg(
             sources.prime(primed, provider).await;
         }
     }
+    // The first verified bytes that land move the hash's attestation to the
+    // persistent store (ADR 022 § Origin Attestation). A pull reports position
+    // 0 before anything landed.
+    let landed = |position: u64, _bound: u64| {
+        if position > 0 {
+            deps.attestations.landed(&hash_bytes);
+        }
+    };
     let env = AcquireEnv {
         pacer: &pacer,
         funder: &funder,
@@ -778,7 +786,7 @@ pub(crate) async fn run_pull_leg(
         credentials: None,
         max_lanes: MAX_LANES,
         stop: &stop,
-        on_progress: None,
+        on_progress: Some(&landed),
         ledgers: None,
         pacing: Some(&pacing),
         // Each lane's source holds the cap on bytes held, so a pull lands the

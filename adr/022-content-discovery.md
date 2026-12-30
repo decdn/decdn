@@ -175,17 +175,41 @@ When an origin loses its seat in a namespace, every attestation that it signed i
 **How a holder gets an attestation.**
 
 - **Origin.** A seated origin whose own backend holds `H` signs its own attestation on demand. Each origin root lists the namespaces it serves. The origin signs one attestation in each namespace that a root holding `H` lists and that it holds a seat in. A miss with a non-zero request namespace reads only the roots that list that namespace. A miss with namespace 0 reads every root ([ADR 037 § Origin-tier pull-through](037-regional-proxy-warming.md#origin-tier-pull-through-ranged-fetch--external-outboard)). The origin stamps `timestamp_us` from its own clock and signs its configured TTL. An origin node that holds no seat signs nothing. When its own backend holds a hash that it cannot attest, it asks for an early seat-set read. A newly seated origin thus attests its content within a minute, if the node's registry view holds its registration. The periodic registry read adds a new registration to that view ([ADR 019 § Chain state reads](019-node-onboarding.md#chain-state-reads)).
-- **Relay.** Every `ok: true` `StreamResponse` for a non-empty blob carries the serving node's live attestation in the unsigned `origin_attestation` field, a seated origin's own included. A relay verifies the attestation from its pull leg, stores it and puts it in each record that it publishes for the hash. The pull path refuses an upstream whose served answer carries no valid attestation when it holds no live attestation of its own for the hash: the requester drops that upstream at discovery, before it ranks or pays it. A client ignores the field.
+- **Relay.** Every `ok: true` `StreamResponse` for a non-empty blob carries the serving node's live attestation in the unsigned `origin_attestation` field, a seated origin's own included. A relay verifies the attestation that each opened upstream offers, holds it (see **Store** below) and puts it in each record that it publishes for the hash. The pull path refuses an upstream whose served answer carries no valid attestation when it holds no live attestation of its own for the hash: the requester drops that upstream at discovery, before it ranks or pays it. A client ignores the field.
 
-**Store.** A node keeps one attestation per hash and namespace: in each namespace, the valid one that expires last. The store survives a restart. To serve a request, the node takes the live attestation in the request namespace. When the request namespace is 0 or holds no live attestation, it takes the live attestation that expires last across all namespaces. Each `StreamResponse` and each DHT record carries one attestation.
+**Store.** A node holds attestations in two places, and serves a hash from either one.
 
-**Refresh.** From half the lifetime of a held attestation, plus a random per-hash jitter of up to a quarter of the lifetime, the node refreshes it from three sources in order:
+- **Memo.** An attestation that an upstream offers goes into a memo. The memo is in memory only and holds at most 16,384 hashes. When it is full, the node drops the oldest hash. An open costs its sender nothing, so an open writes no file.
+- **Persistent store.** When the first verified bytes of the blob land in the cache, the hash moves from the memo to the persistent store. The persistent store survives a restart. An attestation that the node signs or that a refresh finds goes there directly.
 
-1. **Self.** The node's operator holds a seat in the namespace, and an origin root that lists the namespace holds the hash. The node signs a fresh attestation in each namespace whose roots hold the hash.
-2. **DHT.** The node runs a FIND_VALUE lookup for the hash and takes the freshest valid attestation in the records, in any namespace, if it expires later than the held one. An attestation in another namespace replaces the due entry, so a relay converges on the one attestation that its peers publish.
-3. **Origin.** The node sends a voucher-less discovery open to a seated origin of the attestation's namespace: the attesting origin first, then the namespace's origin directory, at most 3 origins. It keeps the attestation that the served answer carries and cancels the stream. The open costs the origin a response signature and no egress.
+An eviction moves or drops the attestations of the hash:
 
-A refresh runs only while the node holds the blob. When the held attestation expires and no refresh found a fresher one, the node stops serving the hash and stops publishing records for it. While it still holds the blob, it keeps retrying, so the hash serves again when an origin of its namespace attests it again. A node that holds a blob with no attestation at all answers `Declined` and looks the hash up in the DHT for an attestation. Caches mostly refresh from each other through the DHT, so the origin load is about one signature per hash per refresh period, not one per cache.
+- **Capacity.** When the node evicts a blob to make room, the hash moves back to the memo and its files go. The node serves the blob until garbage collection removes it. A hash that the node's own origin holds stays in the persistent store.
+- **Takedown.** When an operator or a notice list evicts a blob, the node drops the attestations from both places.
+
+A node holds at most one attestation per hash and namespace: the valid one that expires last. It holds attestations in at most 4 namespaces per hash. When a fifth one arrives, the node drops the least useful one: an invalid one first, then one that another operator signed, then the one that expires first.
+
+To serve a request, the node takes the live attestation in the request namespace. When the request namespace is 0 or holds no live attestation, it takes the live attestation that expires last across all namespaces. Each `StreamResponse` and each DHT record carries one attestation.
+
+**Refresh.** The node refreshes each hash in the persistent store, not each attestation. A hash that holds no valid attestation is due at once. Otherwise the hash is due from half the lifetime of its valid attestation that expires last, plus a random per-hash jitter of up to a quarter of that lifetime. A refresh asks three sources in order:
+
+1. **Self.** The node's operator holds a seat in a namespace, and an origin root that lists the namespace holds the hash. The node signs a fresh attestation in each such namespace, in at most 4.
+2. **DHT.** The node runs a FIND_VALUE lookup for the hash and takes the freshest valid attestation in the records, in any namespace.
+3. **Origin.** The node sends a voucher-less discovery open to the seated origins of each namespace that the hash holds an attestation in, and of the namespace of the request that asked for the hash. In each namespace it asks the attesting origin first, then the namespace's origin directory, at most 3 origins. It keeps the attestation that the served answer carries and cancels the stream. The open costs the origin a response signature and no egress.
+
+A refresh succeeds when it finds an attestation that expires later than the best valid one that the hash holds. When the hash holds no valid attestation, any valid one is enough. So when governance unseats the origin of one namespace, an origin of another namespace restores the hash. The attestations in the other namespaces stay. Caches mostly refresh from each other through the DHT, so the origin load is about one signature per hash per refresh period, not one per cache.
+
+A refresh runs only while the node holds at least one verified byte of the blob, in its cache or at its own origin. When it holds none, the hash leaves the persistent store as for a capacity eviction. A cache store that the node cannot read is no proof that the blob is gone.
+
+A failed refresh runs again after 10 minutes. While a hash holds no valid attestation, the node answers `Declined` and publishes no record for it. It keeps retrying while it holds the blob, so the hash serves again when an origin attests it again.
+
+**Refresh queue.** Each node runs at most 8 refreshes at a time. The next hash starts when one ends, so a slow source holds back one refresh and no other hash. The order is:
+
+1. Hashes that a request asked for and that hold no valid attestation. They take at most 4 of the 8 places while other hashes wait.
+2. Hashes that hold a valid attestation, the soonest to expire first.
+3. Hashes that hold no valid attestation.
+
+While the node's seated-origin set or registered set is empty, no attestation is valid, and that says nothing about the hashes. The node then refreshes nothing.
 
 **Consequences.**
 

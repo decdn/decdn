@@ -72,6 +72,16 @@ impl RegisteredOperators {
         self.node_of(operator).is_some()
     }
 
+    /// Whether the registry snapshot holds no binding at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        crate::dht::chain_projection::with_read(
+            &self.operator_to_node,
+            "chain operator reverse map",
+            HashMap::is_empty,
+        )
+    }
+
     /// The `NodeId` the registry snapshot binds `operator` to, or `None` when
     /// it holds no binding for it.
     #[must_use]
@@ -137,6 +147,14 @@ impl AttestationVerifier {
     #[must_use]
     pub fn may_attest_any(&self, operator: &Address) -> bool {
         self.seated.holds_seat(operator) && self.registered.is_registered(operator)
+    }
+
+    /// Whether the node knows any origin: neither the seat set nor the
+    /// registered set is empty. While one is, no attestation can verify, and
+    /// that says nothing about the attestations.
+    #[must_use]
+    pub fn knows_origins(&self) -> bool {
+        !self.seated.is_empty() && !self.registered.is_empty()
     }
 
     /// Ask the seat set for an early re-read, rate-limited by the seat

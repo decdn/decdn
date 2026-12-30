@@ -523,8 +523,7 @@ where
     // sits at `0` until the first byte arrives, then jumps to the resume point.
     // This is exactly the value that reporter emits at `received == 0`: content
     // bytes, matching the reporter's own unit and whole-blob `total_bytes`
-    // denominator. A no-op on the node's serve legs, which pass `on_progress =
-    // None`.
+    // denominator.
     if let Some(cb) = on_progress {
         let base_present = ranges_content_len(
             &store.present_ranges().await.map_err(store_query_fault)?,

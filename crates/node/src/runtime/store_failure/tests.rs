@@ -163,6 +163,7 @@ fn handles(
         store_failure,
         deadline: SHUTDOWN_DEADLINE,
         pool_state_stores: stores,
+        attestations: crate::dht::attestation::test_support::self_signing(),
         node_metrics: Arc::new(metrics::Metrics::new()),
         tasks: JoinSet::new(),
     }
@@ -248,6 +249,45 @@ async fn a_storage_fault_of_the_final_flush_is_an_error_of_the_node() -> anyhow:
             (ended, _) => anyhow::bail!("the node ends with {ended:?}"),
         }
     }
+    Ok(())
+}
+
+/// The shutdown waits for the attestation files still queued, also while
+/// another task holds the attestations.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shutdown_writes_the_queued_attestation_files() -> anyhow::Result<()> {
+    use crate::attestations::{ATTESTATIONS_DIR, Attestations};
+    use crate::dht::attestation::test_support::{attest, verifier};
+
+    let dir = tempfile::tempdir()?;
+    let attestations = Arc::new(Attestations::open(verifier(), dir.path(), None));
+    let path = |hash: [u8; 32]| {
+        let ns = attest(hash).namespace_id;
+        let name = format!("{}-{}", alloy::hex::encode(hash), alloy::hex::encode(ns));
+        dir.path().join(ATTESTATIONS_DIR).join(name)
+    };
+    // The temporary file of the first hash is a pipe, so the writer stops
+    // there until the test reads it.
+    let pipe = path([1; 32]).with_extension("tmp");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status()?;
+    anyhow::ensure!(made.success());
+    for hash in [[1; 32], [2; 32]] {
+        anyhow::ensure!(attestations.keep(hash, attest(hash)));
+    }
+    let cache_dir = tempfile::tempdir()?;
+    let cache = CacheEngine::open(cache_dir.path(), Vec::new(), 16).await?;
+    let mut handles = handles(Vec::new(), StoreFailure::default());
+    handles.attestations = Arc::clone(&attestations);
+    let reader = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        std::fs::read(pipe)
+    });
+    end_node(cache, handles, ShutdownSignal::Sigint).await?;
+    let written = path([2; 32]).exists();
+    let read = reader.join();
+    anyhow::ensure!(read.is_ok_and(|bytes| bytes.is_ok()));
+    anyhow::ensure!(written, "the node ended before the second file was written");
     Ok(())
 }
 

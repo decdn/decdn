@@ -168,6 +168,11 @@ async fn admin_evict_blocks_subsequent_serve() -> anyhow::Result<()> {
 
     // Prime the cache with the blob so the evict has something to remove.
     let hash = cache.insert_blob(payload.to_vec()).await?;
+    let attestations = crate::dht::attestation::test_support::self_signing();
+    assert!(attestations.keep(
+        *hash.as_bytes(),
+        crate::dht::attestation::test_support::attest(*hash.as_bytes()),
+    ));
 
     let state = AdminState::new(
         [0u8; 32],
@@ -176,7 +181,8 @@ async fn admin_evict_blocks_subsequent_serve() -> anyhow::Result<()> {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(crate::metrics::Metrics::new()),
-    );
+    )
+    .with_attestations(Arc::clone(&attestations));
     let rpc = AdminRpcImpl::new(state);
 
     let resp = rpc
@@ -192,6 +198,12 @@ async fn admin_evict_blocks_subsequent_serve() -> anyhow::Result<()> {
     anyhow::ensure!(
         !cache.has(hash).await? && cache.refuses(hash),
         "an admin-evicted blob must read absent and be refused"
+    );
+    anyhow::ensure!(
+        attestations
+            .live(hash.as_bytes(), decdn_cache::ANY_NAMESPACE)
+            .is_none(),
+        "its attestation goes with it"
     );
     Ok(())
 }

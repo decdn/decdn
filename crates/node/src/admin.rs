@@ -142,6 +142,10 @@ pub struct AdminState {
     /// spuriously credit its old source. `None` (unit tests that don't wire
     /// it) means the evict handler simply skips the forget.
     warming: Option<Arc<crate::warming_allowance::WarmingAllowance>>,
+    /// The origin attestations this node holds, attached via
+    /// [`AdminState::with_attestations`], so `admin_v1_evict` also drops the
+    /// evicted hash's. `None` (unit tests that don't wire it) skips that.
+    attestations: Option<Arc<crate::attestations::Attestations>>,
     /// Live on-chain participating set, attached via
     /// [`AdminState::with_participating_set`] (#1030). `None` (unit tests, and any
     /// build with no chain wiring) reports `registry_active: false`: an unwired
@@ -454,6 +458,7 @@ impl AdminState {
             earnings: None,
             binding: BindingReport::unknown(),
             warming: None,
+            attestations: None,
             participating_set: None,
             operator_address: None,
         }
@@ -568,6 +573,17 @@ impl AdminState {
         warming: Arc<crate::warming_allowance::WarmingAllowance>,
     ) -> Self {
         self.warming = Some(warming);
+        self
+    }
+
+    /// Attach the node's origin attestations (ADR 022), so `admin_v1_evict`
+    /// drops the ones of the hash it evicts, on disk too.
+    #[must_use]
+    pub fn with_attestations(
+        mut self,
+        attestations: Arc<crate::attestations::Attestations>,
+    ) -> Self {
+        self.attestations = Some(attestations);
         self
     }
 
@@ -697,6 +713,9 @@ impl AdminRpcServer for AdminRpcImpl {
             // reuse of this slot can never credit a stale source's allowance.
             if let Some(warming) = self.state.warming.as_ref() {
                 warming.forget(hash);
+            }
+            if let Some(attestations) = self.state.attestations.as_ref() {
+                attestations.forget(hash.as_bytes());
             }
         }
 

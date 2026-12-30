@@ -2026,19 +2026,26 @@ pub struct DecdnMetrics {
     /// the content, whose own backend holds the hash (refresh source 1).
     /// Visible name: `decdn_attestation_refreshed_self_total`.
     pub attestation_refreshed_self: Counter,
-    /// Attestation refreshes that found nothing fresher; the node retries
-    /// after `REFRESH_RETRY_US` (10 minutes). A sustained rate says the seated
-    /// origins of a namespace do not answer. Visible name:
+    /// Attestation refreshes of a hash that found nothing better; the node
+    /// retries after `REFRESH_RETRY_US` (10 minutes). A sustained rate says the
+    /// seated origins of a namespace do not answer. Visible name:
     /// `decdn_attestation_refresh_failed_total`.
     pub attestation_refresh_failed: Counter,
-    /// Held origin attestations that expired with no fresher one found,
-    /// counted once per expiry: the node stops serving and publishing the
-    /// hash. It keeps retrying while it holds the blob, and drops the
-    /// attestation once it no longer holds the blob. A rise after a takedown
-    /// is the withdrawn hash leaving this node; a rise with no takedown says a
+    /// Held hashes whose refresh ran with no valid attestation left (each one
+    /// expired, or its signer lost its seat) and found none, counted once until
+    /// the hash takes a valid one: the node does not serve or publish the hash.
+    /// It keeps retrying while it holds the blob. A rise after a takedown is
+    /// the withdrawn hash leaving this node; a rise with no takedown says a
     /// namespace's origins were offline longer than their TTL. Visible name:
     /// `decdn_attestation_expired_total`.
     pub attestation_expired: Counter,
+    /// Held hashes whose attestation refresh is due and has not started: the
+    /// hashes the last scan found, plus the requested ones. The refresh runs 8
+    /// at a time without a pause, so a value that does not fall between two
+    /// scans (60 s) says the refreshes do not keep up, and attestations
+    /// expire before their turn. Visible name:
+    /// `decdn_attestation_refresh_backlog`.
+    pub attestation_refresh_backlog: Gauge,
     /// A serve refused because the node has been unable to reach the chain for
     /// longer than `blockchain.chain_staleness_grace_sec` (ADR 011 § Serving
     /// while chain-stale): its deny-set, pool-solvency, and signer-cap guards
@@ -3334,6 +3341,9 @@ recorders! {
 
     /// Record a held attestation that expired with no fresher one found.
     attestation_expired => attestation_expired.inc();
+
+    /// Publish how many hashes wait for an attestation refresh.
+    attestation_refresh_backlog(n: usize) => attestation_refresh_backlog.set(sat(n));
 
     /// Record a `serve_stream` request refused because the node's chain reads
     /// are stale past `blockchain.chain_staleness_grace_sec` (ADR 011 § Serving
