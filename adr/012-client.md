@@ -77,7 +77,7 @@ The reason that a source cannot start does not matter. It refused, it did not an
 
 The client asks a random sample of the participating set in each round, not the whole set ([ADR 039 § Source set and selection](039-multi-source-parallel-fetch.md#source-set-and-selection)). One willing node is enough to pull a blob through, and a read of every node grows with the network.
 
-**How the client asks.** The client reads `OriginAssignment.getOrigins(namespaceId)`, then the `OperatorRegistry` row of each operator with `getNodeByAddress`. It drops an operator that is not registered. It does not read participation. It sends each origin a discovery open. The quote ceiling, the signature check, the size proof, the BLAKE3 checks and the vouchers are the same as for any node ([ADR 005 § Discovery opens](005-protocol.md#discovery-opens)). The client keeps the origins of a namespace in memory for 5 minutes, and never on disk.
+**How the client asks.** The client reads `OriginAssignment.getOrigins(namespaceId)`, then the `OperatorRegistry` rows of those operators in one `getNodesByAddress` call. It drops an operator that is not registered. It does not read participation. It sends each origin a discovery open. The quote ceiling, the signature check, the size proof, the BLAKE3 checks and the vouchers are the same as for any node ([ADR 005 § Discovery opens](005-protocol.md#discovery-opens)). The client keeps the origins of a namespace in memory for 5 minutes, and never on disk.
 
 **An origin stays last.** An origin starts only while no node can take the work. When a node can serve again, the origin finishes the range it holds and takes no other range. The client writes nothing about these answers to its peer store, so an origin never enters a later selection.
 

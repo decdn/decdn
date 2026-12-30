@@ -130,46 +130,45 @@ pub(crate) fn wanted(namespace_id: [u8; 32], pinned: bool) -> bool {
 pub(crate) const NOT_CONFIGURED: &str = "the namespace's origins were not tried: no \
      OriginAssignment address is set (blockchain.origin_assignment_address)";
 
-/// Read `namespace`'s registered origins from the governance chain: the
-/// operators `getOrigins` names, each with a registered node. At most the
-/// contract's ten seats, so one read per seat.
+/// Read `namespace`'s registered origins over `provider`, on the governance
+/// chain: the operators `getOrigins` names, then their registry rows in one
+/// `getNodesByAddress` call. The contract seats at most ten.
 ///
 /// # Errors
 ///
-/// A chain read fails.
-async fn read_origins(
+/// A chain read fails, or the registry answers with another number of rows.
+async fn read_origins<P: Provider>(
+    provider: &P,
     governance: &GovernanceChain,
     origin_assignment: Address,
     namespace: U256,
 ) -> Result<Vec<NodeCandidate>, ReadFault> {
-    let provider = build_read_provider(&governance.rpc_url).map_err(ReadFault::permanent)?;
-    let operators = OriginAssignment::new(origin_assignment, &provider)
+    let operators = OriginAssignment::new(origin_assignment, provider)
         .getOrigins(namespace)
         .call()
         .await
         .map_err(|e| ReadFault::of(&e, "OriginAssignment.getOrigins"))?;
-    let registry = OperatorRegistry::new(governance.operator_registry, &provider);
-    let rows = futures_util::future::try_join_all(
-        operators
-            .iter()
-            .map(|operator| node_of(&registry, *operator)),
-    )
-    .await?;
-    Ok(rows.into_iter().flatten().collect())
-}
-
-/// The registered node of `operator`, or `None` when it has none.
-async fn node_of<P: Provider>(
-    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
-    operator: Address,
-) -> Result<Option<NodeCandidate>, ReadFault> {
-    let info = registry
-        .getNodeByAddress(operator)
+    if operators.is_empty() {
+        return Ok(Vec::new());
+    }
+    let asked = operators.len();
+    let rows = OperatorRegistry::new(governance.operator_registry, provider)
+        .getNodesByAddress(operators)
         .call()
         .await
-        .map_err(|e| ReadFault::of(&e, "OperatorRegistry.getNodeByAddress"))?;
+        .map_err(|e| ReadFault::of(&e, "OperatorRegistry.getNodesByAddress"))?
+        .nodes;
+    if rows.len() != asked {
+        return Err(ReadFault::permanent(anyhow::anyhow!(
+            "OperatorRegistry.getNodesByAddress returned {} rows for {asked} operators",
+            rows.len()
+        )));
+    }
     // `NodeInfo.active` is the registration flag, not participation.
-    Ok(candidate_from(&info, info.active))
+    Ok(rows
+        .iter()
+        .filter_map(|info| candidate_from(info, info.active))
+        .collect())
 }
 
 /// A failed origin read, and whether a retry can help.
@@ -209,10 +208,11 @@ async fn origins_of(
 ) -> anyhow::Result<Arc<[NodeCandidate]>> {
     let read = || async {
         chain.verify().await?;
+        let provider = build_read_provider(&chain.governance.rpc_url)?;
         let timed = || async {
             tokio::time::timeout(
                 READ_TIMEOUT,
-                read_origins(&chain.governance, origin_assignment, namespace),
+                read_origins(&provider, &chain.governance, origin_assignment, namespace),
             )
             .await
             .unwrap_or_else(|_| {
