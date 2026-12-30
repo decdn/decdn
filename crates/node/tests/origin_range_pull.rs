@@ -3174,15 +3174,14 @@ fn large_blob_with_outboard() -> (Vec<u8>, Vec<u8>, Hash) {
 /// INTERIOR-HOLD own-origin serve-miss. The node already holds an aligned
 /// INTERIOR range of the blob before the whole-blob request arrives; the local pull
 /// leg must draw ONLY the surrounding gaps from origin (never the held interior),
-/// the serve leg's coherent whole-range encoder must seed the shared outboard from
-/// the held range's proof nodes (without that seed it would park on the held span's
-/// proof node and hang), and the paying client must still receive the whole blob
-/// byte-exact and in order.
+/// the serve leg's coherent whole-range encoder must read the held range's proof
+/// nodes from the store (it would otherwise park on the held span's proof node and
+/// hang), and the paying client must still receive the whole blob byte-exact and in
+/// order.
 ///
-/// This is the key new coverage: it proves the range-minimized pull + the
-/// shared-outboard held-range SEED (`window.rs` `outboard_pairs` pre-seed) both work
-/// together, which the full-miss own-origin test cannot exercise (a full miss holds
-/// nothing, so the seed is a no-op and every byte is pulled).
+/// It proves that the range-minimized pull and the on-demand proof read of the held
+/// range work together, which the full-miss own-origin test cannot exercise (a full
+/// miss holds nothing, so every byte and every proof node is pulled).
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)]
 async fn interior_hold_own_origin_miss_pulls_only_the_gaps() -> anyhow::Result<()> {
@@ -3301,7 +3300,7 @@ async fn interior_hold_own_origin_miss_pulls_only_the_gaps() -> anyhow::Result<(
     .await?;
 
     // 1) The client got the WHOLE blob, byte-exact and in order — the held interior
-    //    (read locally + seeded into the shared outboard) and the pulled gaps
+    //    (data and proof read from the store) and the pulled gaps
     //    reassembled into one coherent, hash-verifying stream.
     anyhow::ensure!(
         got.as_slice() == blob.as_slice(),
@@ -3373,16 +3372,14 @@ async fn interior_hold_own_origin_miss_pulls_only_the_gaps() -> anyhow::Result<(
 }
 
 /// A BOUNDED own-origin serve-miss over a node that holds ranges both inside and
-/// outside the request (#2205). The serve seeds the shared outboard only from the
-/// held part of its own aligned range. The held groups 4-7 form one whole subtree,
-/// so that subtree's inner proof nodes lie on no path to a pulled group: only the
-/// seed supplies them. Without them the encoder parks and the serve fails when the
-/// pull ends. The held head and tail groups lie outside the request and need no
-/// seed. The client still gets its range byte-exact, and the origin serves only the
+/// outside the request (#2205). The held groups 4-7 form one whole subtree, so that
+/// subtree's inner proof nodes lie on no path to a pulled group: only the store
+/// supplies them. Without them the encoder parks and the serve fails when the pull
+/// ends. The client gets its range byte-exact, and the origin serves only the
 /// request's two gap groups.
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)]
-async fn a_bounded_miss_seeds_only_the_held_ranges_inside_it() -> anyhow::Result<()> {
+async fn a_bounded_miss_reads_the_proof_of_the_held_ranges_inside_it() -> anyhow::Result<()> {
     const G: u64 = 16 * 1024;
     let (blob, outboard, hash) = blob_with_outboard();
     let blob_size = u64::try_from(blob.len()).unwrap_or(u64::MAX);

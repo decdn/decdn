@@ -16627,10 +16627,9 @@ async fn only_a_credited_stream_refreshes_recency() -> anyhow::Result<()> {
     fx.shutdown().await
 }
 
-/// The first credit starts the fill, and the node checks the part of the blob it
-/// holds before it pulls the rest. A part that fails the check withdraws the
-/// blob, so the stream ends as a takedown: not a node fault, and no origin
-/// egress.
+/// The node checks the part of the blob it holds as it serves it. A chunk group
+/// that fails the check withdraws the blob, so the stream ends there as a
+/// takedown, not as a node fault, and the corrupt group never goes out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_corrupt_held_part_ends_the_credited_stream_as_a_takedown() -> anyhow::Result<()> {
     use std::io::{Seek, SeekFrom, Write};
@@ -16639,7 +16638,7 @@ async fn a_corrupt_held_part_ends_the_credited_stream_as_a_takedown() -> anyhow:
     let total = 64 * group;
     let held = 16 * group;
     let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
-    let (cache, hash, cache_metrics, _origin_tmp, cache_tmp) =
+    let (cache, hash, _cache_metrics, _origin_tmp, cache_tmp) =
         empty_cache_with_fs_origin(&plaintext).await?;
     let blob = (&root, plaintext.as_slice(), &outboard);
     admit_span(&cache, blob, 0, held).await?;
@@ -16657,8 +16656,21 @@ async fn a_corrupt_held_part_ends_the_credited_stream_as_a_takedown() -> anyhow:
     file.sync_all()?;
 
     release(&mut send, 1).await?;
-    let read = tokio::time::timeout(Duration::from_secs(8), read_client_msg(&mut recv)).await?;
-    anyhow::ensure!(read.is_err(), "a takedown resets the stream, got {read:?}");
+    let mut got: u64 = 0;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(8), read_client_msg(&mut recv)).await? {
+            Ok(ClientMessage::ChunkData(chunk)) => {
+                got = got.saturating_add(chunk.bytes().len() as u64);
+            }
+            Ok(other) => anyhow::bail!("a takedown resets the stream, got {other:?}"),
+            Err(_reset) => break,
+        }
+    }
+    // The sound groups before it, plus their proof nodes, are the most that goes out.
+    anyhow::ensure!(
+        got < held / 2 + group,
+        "the corrupt group must not go out, got {got} wire bytes"
+    );
     anyhow::ensure!(fx.cache.refuses(hash), "the held part failed its check");
     anyhow::ensure!(
         eventually(Duration::from_secs(5), || {
@@ -16671,10 +16683,6 @@ async fn a_corrupt_held_part_ends_the_credited_stream_as_a_takedown() -> anyhow:
     anyhow::ensure!(
         counter(&fx.metrics, "decdn_serve_stream_node_fault_total")? == 0,
         "a takedown is not a node fault"
-    );
-    anyhow::ensure!(
-        cache_metrics.pull_through_bytes.get() == 0,
-        "a withdrawn blob costs no origin egress"
     );
     fx.await_nothing_held(hash, "after the takedown").await?;
     fx.shutdown().await

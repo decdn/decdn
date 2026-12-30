@@ -15,7 +15,7 @@
 //!   ([`FillSession::take_passed`]);
 //! - the proof `(left, right)` hash pairs come from the serve leg's shared
 //!   [`decdn_cache::SessionOutboardReader`], fed by the pull leg's capture, and
-//!   from the store's outboard once no live fill covers a node;
+//!   from the store's outboard, on demand, for a node over content the store holds;
 //! - the encoded bytes are pushed through a bounded channel ([`ChannelWriter`]) and
 //!   cut into `cdn/client/v1` frames of a caller-chosen target size by
 //!   [`CoherentFrameProducer`].
@@ -475,13 +475,13 @@ impl CoherentFrameProducer {
         // the encode future below skips the encoder and ends at once.
         let ranges = encoded_ranges(offset, end, total)?;
 
-        // A proof node no live fill will capture is read from the local store,
-        // so a pull that faults mid-range still lets the encode stream the held
-        // bytes before the hole, less the encoded chunks still buffered (up to
-        // `ENCODE_CHANNEL_CAP`) when the encode faults.
-        let outboard = session
-            .outboard_reader()
-            .with_store_fallback(store.engine().clone());
+        // The proof of held content is read from the local store as the encode
+        // reaches it, so a serve reads for proof only about what it encodes, and
+        // the encode runs at most `ENCODE_CHANNEL_CAP` chunks ahead of delivery. A
+        // pull that faults mid-range still lets the encode stream the held bytes
+        // before the hole, less the encoded chunks still buffered when it faults.
+        let engine = store.engine().clone();
+        let outboard = session.outboard_reader().with_store(engine.clone());
         let parked_on = outboard.parked_on();
         let demand = session.demand_slot();
         let hash = store.hash();
@@ -500,9 +500,19 @@ impl CoherentFrameProducer {
             if ranges.is_empty() {
                 return Ok(());
             }
-            encode_ranges_validated(&mut data, &mut outboard, ranges.as_ref(), &mut writer)
-                .await
-                .map_err(|e| encode_error(e).context("coherent range encode failed"))
+            let encoded =
+                encode_ranges_validated(&mut data, &mut outboard, ranges.as_ref(), &mut writer)
+                    .await;
+            match encoded {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    // The encode is the only check of a held leaf that no proof
+                    // read covered, so stored corruption it finds withdraws the
+                    // hash as a store export's does.
+                    engine.quarantine_on_mismatch(hash, &e, &ranges).await;
+                    Err(encode_error(e).context("coherent range encode failed"))
+                }
+            }
         });
 
         Ok(Self {

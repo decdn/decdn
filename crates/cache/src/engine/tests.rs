@@ -4219,10 +4219,9 @@ async fn admit_bao_stream_captures_proof_into_the_session_during_import() {
     }
 }
 
-/// #2328: once the pull has faulted, a serve reader with the store fallback
-/// reads every node the store holds content under from the store's outboard.
-/// A node over absent content still fails, and so does a reader without the
-/// fallback.
+/// #2328: once the pull has faulted, a serve reader with the store reads every
+/// node the store holds content under from the store's outboard. A node over
+/// absent content still fails, and so does a reader without the store.
 #[tokio::test]
 async fn a_dead_reader_reads_a_node_over_held_content_from_the_store() {
     use bao_tree::io::fsm::Outboard;
@@ -4264,12 +4263,10 @@ async fn a_dead_reader_reads_a_node_over_held_content_from_the_store() {
         )
         .await
         .is_err(),
-        "without the fallback a dead node fails"
+        "without the store a dead node fails"
     );
 
-    let mut reader = session
-        .outboard_reader()
-        .with_store_fallback(engine.clone());
+    let mut reader = session.outboard_reader().with_store(engine.clone());
     for node in internal {
         let loaded = reader.load(node).await;
         if over_held(&node) {
@@ -4280,6 +4277,190 @@ async fn a_dead_reader_reads_a_node_over_held_content_from_the_store() {
             assert!(err.to_string().contains("upstream pull failed"), "{err}");
         }
     }
+}
+
+/// A 16-group blob, its true outboard, an engine that holds its groups 4-7 from
+/// before any fill, and a live fill of the whole blob that has captured nothing.
+struct HeldBeforeFill {
+    engine: CacheEngine,
+    tmp: tempfile::TempDir,
+    root: [u8; 32],
+    plaintext: Vec<u8>,
+    outboard: Bytes,
+    total: u64,
+    truth: bao_tree::io::outboard::PreOrderMemOutboard,
+    session: Arc<crate::FillSession>,
+}
+
+impl HeldBeforeFill {
+    async fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = CacheEngine::open(tmp.path(), vec![], 16).await.unwrap();
+        let group = crate::CHUNK_GROUP_BYTES;
+        let total = 16 * group;
+        let (root, plaintext, outboard) = synth_blob(total as usize);
+        let truth = bao_tree::io::outboard::PreOrderMemOutboard::create(
+            &plaintext,
+            crate::range_pull::IROH_BLOCK_SIZE,
+        );
+        let held = Self {
+            engine,
+            tmp,
+            root,
+            plaintext,
+            outboard,
+            total,
+            truth,
+            session: crate::FillSession::new(bao_tree::blake3::Hash::from(root), total),
+        };
+        held.land(4, 4).await;
+        held
+    }
+
+    /// Store `count` groups from group `first`, with no capture.
+    async fn land(&self, first: u64, count: u64) {
+        let group = crate::CHUNK_GROUP_BYTES;
+        let (hash, ranges, bao) = bao_for(
+            self.root,
+            &self.plaintext,
+            self.outboard.clone(),
+            first * group,
+            count * group,
+            self.total,
+        );
+        self.engine
+            .admit_bao_stream(hash, ranges, self.total, bao.slice(8..), None)
+            .await
+            .map_err(|(_reader, e)| e)
+            .unwrap();
+    }
+
+    fn reader(&self) -> crate::SessionOutboardReader {
+        self.session
+            .outboard_reader()
+            .with_store(self.engine.clone())
+    }
+
+    /// The internal nodes whose span meets groups `[first, first + count)`.
+    fn nodes_over(&self, first: u64, count: u64) -> Vec<bao_tree::TreeNode> {
+        let per = crate::CHUNK_GROUP_BYTES / 1024;
+        let span = ChunkRanges::from(
+            bao_tree::ChunkNum(first * per)..bao_tree::ChunkNum((first + count) * per),
+        );
+        self.truth
+            .tree
+            .pre_order_nodes_iter()
+            .filter(|n| self.truth.tree.pre_order_offset(*n).is_some())
+            .filter(|n| !(&ChunkRanges::from(n.chunk_range()) & &span).is_empty())
+            .collect()
+    }
+
+    /// The root's node, first in pre-order.
+    fn root_node(&self) -> bao_tree::TreeNode {
+        self.nodes_over(0, 16)[0]
+    }
+
+    fn pair(
+        &self,
+        node: bao_tree::TreeNode,
+    ) -> Option<(bao_tree::blake3::Hash, bao_tree::blake3::Hash)> {
+        bao_tree::io::sync::Outboard::load(&self.truth, node).unwrap()
+    }
+}
+
+/// A live fill covers its whole request but captures only what it fetches. A load
+/// of a node over content the store already held reads it from the store and does
+/// not wait for that fill. That includes the root, which spans held and missing
+/// content.
+#[tokio::test]
+async fn a_live_reader_reads_a_node_over_held_content_from_the_store() {
+    use bao_tree::io::fsm::Outboard;
+    let fx = HeldBeforeFill::new().await;
+    let mut reader = fx.reader();
+    let nodes = fx.nodes_over(4, 4);
+    assert!(nodes.len() > 3, "the held subtree and its path to the root");
+    for node in nodes {
+        let loaded = tokio::time::timeout(Duration::from_secs(10), reader.load(node))
+            .await
+            .expect("a node over held content never waits for the pull");
+        assert_eq!(loaded.unwrap(), fx.pair(node), "node {node:?}");
+    }
+    assert!(fx.session.outcome().is_none(), "the fill is still live");
+}
+
+/// One load reads one chunk group, however much content the node spans.
+#[tokio::test]
+async fn a_root_load_reads_one_chunk_group() {
+    use bao_tree::io::fsm::Outboard;
+    let fx = HeldBeforeFill::new().await;
+    let root = fx.root_node();
+    fx.reader().load(root).await.unwrap();
+    assert_eq!(fx.session.proof_bytes_read(), crate::CHUNK_GROUP_BYTES);
+    fx.reader().load(root).await.unwrap();
+    assert_eq!(
+        fx.session.proof_bytes_read(),
+        crate::CHUNK_GROUP_BYTES,
+        "a second reader of the hash shares the first one's capture"
+    );
+}
+
+/// A node over content the store lacks parks, and content that lands in the store
+/// without a capture wakes it. A fill that plans its gaps after such a landing
+/// never fetches that content, so nothing else would wake the load.
+#[tokio::test]
+async fn content_that_lands_uncaptured_wakes_a_parked_load() {
+    use bao_tree::io::fsm::Outboard;
+    let fx = HeldBeforeFill::new().await;
+    let node = fx
+        .nodes_over(8, 1)
+        .pop()
+        .expect("the lowest node over group 8");
+    let mut reader = fx.reader();
+    let mut load = Box::pin(reader.load(node));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), load.as_mut())
+            .await
+            .is_err(),
+        "the store holds nothing under the node, so the load parks"
+    );
+    fx.land(8, 2).await;
+    let loaded = tokio::time::timeout(Duration::from_secs(10), load)
+        .await
+        .expect("the landed content wakes the load");
+    assert_eq!(loaded.unwrap(), fx.pair(node));
+}
+
+/// The store read of a proof node over corrupt held content ends the load with an
+/// error that names the read, although a live fill covers the node, and withdraws
+/// the hash.
+#[tokio::test]
+async fn a_failed_proof_read_ends_the_load_and_quarantines_corrupt_content() {
+    use bao_tree::io::fsm::Outboard;
+    use std::io::{Seek, SeekFrom, Write};
+    let fx = HeldBeforeFill::new().await;
+    let hash = Hash::from(fx.root);
+    let data = fx
+        .tmp
+        .path()
+        .join("data")
+        .join(format!("{}.data", hash.to_hex()));
+    let mut file = std::fs::OpenOptions::new().write(true).open(data).unwrap();
+    file.seek(SeekFrom::Start(4 * crate::CHUNK_GROUP_BYTES))
+        .unwrap();
+    file.write_all(&[0u8; 1024]).unwrap();
+    file.sync_all().unwrap();
+
+    let mut reader = fx.reader();
+    let err = tokio::time::timeout(Duration::from_secs(10), reader.load(fx.root_node()))
+        .await
+        .expect("a failed store read never parks the load")
+        .expect_err("the held content is corrupt");
+    let text = err.to_string();
+    assert!(
+        text.contains("the store read for outboard node") && text.contains("outboard_pairs"),
+        "the error names the failed read: {text}"
+    );
+    assert!(fx.engine.is_quarantined(hash));
 }
 
 #[tokio::test]
