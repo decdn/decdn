@@ -12,7 +12,7 @@ publish after:
 ```bash
 cargo release patch --execute              # cut, sign and push the tag
                                            # (the FIRST release is `minor`: 0.0.0 -> 0.1.0)
-# ...wait for the tag-push run to finish...
+# ...wait for the tag's Release and Semver runs to finish...
 scripts/sign-release.sh v0.1.2             # verify, sign, publish, tag images, open the devops bump
 # ...publish-crates.yml then uploads the crates to crates.io, publish-pypi.yml
 # the Python package to PyPI, and publish-npm.yml the Node.js package to npm
@@ -191,8 +191,9 @@ cannot write release contents. No checkout keeps its token, every action is
 pinned by commit SHA, and every image an action runs is pinned by digest.
 `cross`, `git-cliff` and `cargo-nextest` install at fixed versions with a
 checked download, and no job restores a compiler or package cache. The
-`packaging` CI job holds the pins, the checkouts and which job may write with
-`.github/scripts/check-workflow-hardening.sh`. The workflow:
+`packaging` CI job holds the pins, the checkouts, which job may write and the
+absence of caches with `.github/scripts/check-workflow-hardening.sh`. The
+workflow:
 
 1. rejects the tag unless it is strict semver (the trigger glob is looser than
    it looks — `v0$(whoami)` matches it);
@@ -224,11 +225,11 @@ checked download, and no job restores a compiler or package cache. The
    Dockerfile stage. The run keeps those files as artifacts too.
 
 The same tag push starts [`.github/workflows/semver.yml`](.github/workflows/semver.yml),
-which runs `cargo semver-checks` against the previous tag. It skips major bumps,
-minor bumps while the major is `0`, and the first release (no prior tag to diff
-against). It installs the `stable` toolchain and the newest cargo-semver-checks
-release on every run, so it stays out of the release run, and it does not stop a
-release.
+which runs `cargo semver-checks` against the highest stable release below the
+tag. It skips major bumps, minor bumps while the major is `0`, and the first
+release (nothing below it to diff against). It installs the `stable` toolchain
+and the newest cargo-semver-checks release on every run, so it stays out of the
+release run, and it does not stop a release.
 
 Draft assets need authentication to download, and no image tag exists yet, so
 nothing resolves by name until the release is signed. Each image manifest is
@@ -238,42 +239,51 @@ unsigned bytes.
 
 ## Signing and publishing
 
-Once the run is green, look at the tag's `Semver` run too. If it failed, the
-release breaks a public API that its version number says it keeps: delete the
-draft and the tag, and cut the release with a breaking version bump.
+Once the run is green, wait for the tag's `Semver` run too:
 
 ```bash
 gh run list --workflow semver.yml --branch v0.1.2
+```
+
+If it failed, read its log. If the log names a breaking change, the release
+breaks a public API that its version number says it keeps: delete the draft and
+the tag, and cut the release with a breaking version bump. The run also fails
+when a download or a build does; then re-run it.
+
+Then sign:
+
+```bash
 scripts/sign-release.sh v0.1.2
 ```
 
-It resolves your signing key to a fingerprint — `DECDN_SIGNING_KEY` if set,
-else your one secret key with a live `@decdn.org` uid that is in `KEYS`, else
-your one secret key that is in `KEYS` at all; two or more candidates are
-refused, not guessed between — and confirms `KEYS` publishes it and does not
-mark it revoked or expired; force-fetches tags and checks your local tag matches `origin`'s;
-verifies the tag signature; finds the successful release run that the push of
-this tag started at this commit; downloads the draft's assets and the run's own
-copies of the files it is about to sign; checks that the draft's
-`source-commit.txt`, which the release run writes, names the commit the tag
-names, so a tag moved after its run filled the draft stops here; checks that
-`SHA256SUMS`, `source-commit.txt` and each image's digest file and SBOM equal
-the run's copies byte for byte, because a draft can be edited after the run
-fills it; checks `SHA256SUMS` strictly against the archives **and** that every
-published archive appears in the manifest; signs `SHA256SUMS`, `source-commit.txt` and each image's
-digest file and SBOM; verifies
-each signature against a keyring built only from `KEYS`; signs `SHA256SUMS` a
-second time with minisign and verifies that against the
+It resolves your signing key to a fingerprint — `DECDN_SIGNING_KEY` if set, else
+your one secret key with a live `@decdn.org` uid that is in `KEYS`, else your
+one secret key that is in `KEYS` at all; two or more candidates are refused, not
+guessed between — and confirms `KEYS` publishes it and does not mark it revoked
+or expired; force-fetches tags and checks your local tag matches `origin`'s;
+verifies the tag signature; finds the newest release run that the push of this
+tag started at this commit, and stops unless it succeeded; warns if the `Semver`
+run did not pass; downloads the draft's assets and the run's own copies of the
+files it is about to sign; checks that `SHA256SUMS`, `source-commit.txt` and
+each image's digest file and SBOM equal the run's copies byte for byte, because
+a draft can be edited after the run fills it; checks that `source-commit.txt`
+names the commit the tag names; checks `SHA256SUMS` strictly against the
+archives **and** that every published archive appears in the manifest; stops if
+the draft holds any other file but a signature, because publishing the draft
+would publish that too; signs `SHA256SUMS`, `source-commit.txt` and each image's digest file and
+SBOM; verifies each signature against a keyring built only from `KEYS`; signs
+`SHA256SUMS` a second time with minisign and verifies that against the
 `crates/cli/minisign-*.pub` in the tag's tree, the maintainers' keys the
 released binary embeds; in the same minisign run (one password prompt) signs
 every archive for `cargo binstall` and verifies each `<archive>.minisig` against
 the `pubkey` the crates name at the tag, and that its signed trusted comment
-names that archive; uploads the ten `.asc` files,
-`SHA256SUMS.minisig` and the archives' `.minisig` files; promotes `:latest`, `:<version>` and `:<major>.<minor>` from each
-signed digest on GHCR; mirrors those same digests to Docker Hub; for a stable
-release, pushes each Docker Hub overview; checks that every promoted repository
-is pullable without credentials; and flips the release out of draft. It then
-dispatches the crates.io, PyPI and npm uploads on `main`
+names that archive; uploads the six `.asc` files, `SHA256SUMS.minisig` and the
+archives' `.minisig` files; promotes `:latest`, `:<version>` and
+`:<major>.<minor>` from each signed digest on GHCR; mirrors those same digests
+to Docker Hub; for a stable release, pushes each Docker Hub overview; checks
+that every promoted repository is pullable without credentials; and flips the
+release out of draft. It then dispatches the crates.io, PyPI and npm uploads on
+`main`
 ([Publishing to crates.io](#publishing-to-cratesio),
 [Publishing to PyPI](#publishing-to-pypi),
 [Publishing to npm](#publishing-to-npm)), prints the commands that find the
@@ -797,15 +807,20 @@ Re-running the workflow on the same tag is also fine: the draft creation and
 both asset uploads are idempotent. It refuses to touch an already-published
 release.
 
-**The signing script finds no successful run, or no artifacts.** It compares the
-draft with the artifacts of the tag's release run, so that run must have
-finished without a failure, and GitHub deletes artifacts after 90 days. Re-run
-all of its jobs, then sign.
+**The signing script stops at the release run or its artifacts.** It compares the
+draft with the artifacts of the tag's newest release run, so that run must have
+succeeded. If it is still running, wait. If it failed, or an artifact is
+missing, re-run all of its jobs, then sign. GitHub allows a re-run for 30 days
+after the run started and deletes the artifacts after 90. When neither helps any
+more, delete the draft and the tag and cut again.
 
-**The signing script says the draft differs from the run.** Something other than
-the release run wrote to the draft. Do not sign it. Find out who changed the
-asset (the release's assets carry their uploader and time), then re-run all jobs
-to fill the draft again, or delete the draft and the tag and cut again.
+**The signing script says the draft differs from the run, or holds other files.**
+If the run was started again while the script ran, wait for it and sign again.
+Otherwise something other than the release run wrote to the draft. Do not sign
+it. Find out who changed the asset (the release's assets carry their uploader and
+time). A re-run of all jobs replaces the files the run builds, but it removes no
+other file: delete those with `gh release delete-asset`. Or delete the draft and
+the tag and cut again.
 
 **The tag is pushed but the release was never published.** A public tag with no
 release behind it is the one state this flow leaves lying around. Either run the

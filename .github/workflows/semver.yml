@@ -29,13 +29,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # Baseline = the highest v* tag that does not point at HEAD, rather than
-      # the crates.io registry baseline. Publishing is a post-signing step
+      # Baseline = the highest stable release below the tag, among those that do
+      # not point at HEAD. A prerelease promises no compatibility, so it is never
+      # the baseline; its own tag is compared like any other. The tags, not the
+      # crates.io registry, name the releases: publishing is a post-signing step
       # (publish-crates.yml) that can fail partway, so the registry is not a
-      # reliable record of the previous release — and the tag baseline needs
-      # no registry round-trip and works before the first publish. The first
-      # release has no prior tag, so semver-checks is skipped then (nothing to
-      # compare against).
+      # reliable record of the previous release, and the tags work before the
+      # first publish. The first release has nothing below it, so semver-checks
+      # is skipped then.
       - name: Determine semver baseline
         id: baseline
         env:
@@ -47,23 +48,21 @@ jobs:
             echo "::error::'$TAG' is not a semver release tag (expected vMAJOR.MINOR.PATCH)"
             exit 1; }
           VERSION="${TAG#v}"
-          # Highest v* tag that does NOT point at HEAD. The checkout is the
-          # tagged commit, so the release tag itself always points at HEAD;
-          # skipping tags on HEAD is what makes this resolve to the *previous*
-          # release rather than comparing the revision against itself.
           HEAD_SHA=$(git rev-parse HEAD)
           PREV=""
+          BELOW=""
           # A separate assignment, not `for t in $(...)`: `-e` aborts on a
           # failed assignment but ignores a failed substitution in a `for`
-          # list, which would leave PREV empty and skip semver-checks exactly
-          # as if this were the first release.
-          TAGS=$(git tag --list 'v[0-9]*' --sort=-v:refname)
+          # list, which would read as a release with nothing below it.
+          # `versionsort.suffix` sorts v0.4.0-rc1 below v0.4.0, not above.
+          TAGS=$(git -c versionsort.suffix=- tag --list 'v[0-9]*' --sort=-v:refname)
           for t in $TAGS; do
-            # The glob is far looser than the version format below assumes, so
-            # apply the same strict semver filter as on the triggering tag.
-            # An odd tag like `v1.2` or `v0-wip` would otherwise become the
-            # baseline and feed garbage to the major/minor comparison.
-            [[ "${t#v}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || continue
+            if [ "$t" = "$TAG" ]; then BELOW=1; continue; fi
+            [ -n "$BELOW" ] || continue
+            # Stable releases only. The glob is far looser than this, and an odd
+            # tag like `v1.2` or `v0-wip` would feed garbage to the major/minor
+            # comparison below.
+            [[ "$t" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
             # Capture rather than inlining: `-e` is suspended inside an `if`
             # condition, so a rev-list failure on a dangling tag would yield an
             # empty string, compare unequal, and silently become the baseline.
@@ -74,6 +73,8 @@ jobs:
               break
             fi
           done
+          [ -n "$BELOW" ] || {
+            echo "::error::the checkout has no tag $TAG"; exit 1; }
           if [ -z "$PREV" ]; then
             echo "has_baseline=false" >> "$GITHUB_OUTPUT"
             echo "breaking=false" >> "$GITHUB_OUTPUT"

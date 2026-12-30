@@ -7,12 +7,12 @@ newest, or a token left in `.git/config` for a later step to read, hands that
 token to code nobody reviewed. In `release.yml` that token can push an image
 tag (`packages: write`) or replace release assets (`contents: write`); in
 `ci.yml` it writes PR comments and code-quality results.
-Six rules keep every token narrow and the code fixed:
+Seven rules keep every token narrow, the code fixed and a published build its own:
 
 1. Every remote `uses:` names a full 40-hex commit SHA. A tag or branch can be
    moved to other code; a SHA cannot. A `docker://` ref names an
    `@sha256:` digest for the same reason. A local `./…` action is checked
-   in, and its own `action.yml` is held to rules 1, 2, 5 and 6. A local
+   in, and its own `action.yml` is held to rules 1, 2, 5, 6 and 7. A local
    reusable workflow is held to every rule, as any workflow is.
 2. Every `actions/checkout` step sets `persist-credentials: false` under its
    `with:`, so no later step finds the token in the checkout's git config.
@@ -32,12 +32,17 @@ Six rules keep every token narrow and the code fixed:
    checks the sha256 of a version its manifest lists; for any other it falls
    back to cargo-binstall, which installs unchecked, and `checksum: false`
    turns the check off.
+7. A workflow in CACHE_FREE, and every local action it uses, restores no
+   cache: another run writes a cache, and these workflows build what users
+   install. No action whose name contains `cache` runs there, no action sets
+   one of CACHE_INPUTS, and each action in CACHES_BY_DEFAULT turns its cache off.
 
 Out of scope: `run:` steps, which this check does not read, and where a SHA
 comes from. Rule 1 proves a ref cannot move, not that the commit belongs to
 the named repository or matches its `# vX.Y.Z` comment. Rule 5 reads only
-the IMAGE_INPUTS actions' inputs and the job keys named above, and rule 6
-only install-action. A SHA-pinned action that installs code of its own can
+the IMAGE_INPUTS actions' inputs and the job keys named above, rule 6 only
+install-action, and rule 7 only the names and inputs it lists: an action that
+caches by default and is not in CACHES_BY_DEFAULT passes. A SHA-pinned action that installs code of its own can
 still float it. For example, crytic/slither-action builds `FROM python:3.10`
 and installs the newest slither, astral-sh/setup-uv with no `version`
 installs the newest uv, cargo-semver-checks-action installs the `stable`
@@ -99,6 +104,25 @@ WRITE_JOBS: dict[str, dict[str, set[str]]] = {
     ".github/workflows/semver.yml": {},
     ".github/workflows/toolchain-bump.yml": {},
     ".github/workflows/wheels.yml": {},
+}
+# The workflows that build or upload what a release publishes.
+CACHE_FREE: set[str] = {
+    ".github/workflows/addons.yml",
+    ".github/workflows/publish-crates.yml",
+    ".github/workflows/publish-npm.yml",
+    ".github/workflows/publish-pypi.yml",
+    ".github/workflows/release.yml",
+    ".github/workflows/wheels.yml",
+}
+# The inputs that turn an action's cache on.
+CACHE_INPUTS = ("cache", "cache-from", "cache-to")
+# Each action that caches unless told not to, mapped to the input that must be
+# `false`.
+CACHES_BY_DEFAULT: dict[str, str] = {
+    "actions/setup-node": "package-manager-cache",
+    "astral-sh/setup-uv": "enable-cache",
+    "docker/setup-buildx-action": "cache-binary",
+    "docker/setup-qemu-action": "cache-image",
 }
 INSTALL_ACTION = "taiki-e/install-action"
 PINNED_TOOL = re.compile(r"^[A-Za-z0-9_.-]+@\d+\.\d+\.\d+$")
@@ -314,6 +338,38 @@ def check_actions(lines: list[str], label: str) -> tuple[list[str], list[str], i
     return errors, local, len(sites)
 
 
+def check_caches(lines: list[str], label: str) -> tuple[list[str], list[str]]:
+    """Rule 7 over one file: (errors, local action paths)."""
+    errors: list[str] = []
+    local: list[str] = []
+    for i, ref in uses_sites(lines)[0]:
+        if ref.startswith("./"):
+            local.append(ref[2:].rstrip("/"))
+            continue
+        where = f"{label}:{i + 1}"
+        action = ref.split("@", 1)[0]
+        if "cache" in action.lower():
+            errors.append(f"{where}: `{action}` restores a cache, and this file must restore none")
+            continue
+        step = step_block(lines, i)
+        if step is None:
+            errors.append(f"{where}: cannot find the step this `uses` belongs to")
+            continue
+        for name in CACHE_INPUTS:
+            value = with_input(*step, name)
+            if value not in (None, "false"):
+                errors.append(
+                    f"{where}: {action} sets `{name}: {value}`, and this file must restore no cache"
+                )
+        off = CACHES_BY_DEFAULT.get(action.lower())
+        if off and with_input(*step, off) != "false":
+            errors.append(
+                f"{where}: {action} does not set `{off}: false`, and this file must "
+                "restore no cache"
+            )
+    return errors, local
+
+
 def block_grants(
     lines: list[str], i: int, inline: str, key_indent: int
 ) -> dict[str, str] | None:
@@ -461,6 +517,36 @@ def check_permissions(lines: list[str], label: str, allowed: dict[str, set[str]]
     return errors
 
 
+def action_file(repo_root: Path, rel: str) -> Path | None:
+    """The file behind a local `uses: ./<rel>`: an action's `action.yml`, or a
+    reusable workflow itself. None when there is none."""
+    path = repo_root / rel
+    candidates = [path, path / "action.yml", path / "action.yaml"]
+    return next((p for p in candidates if p.is_file()), None)
+
+
+def check_cache_free(repo_root: Path) -> list[str]:
+    """Rule 7 over each CACHE_FREE workflow and every local file it reaches."""
+    errors: list[str] = []
+    seen: set[str] = set()
+    pending = sorted(CACHE_FREE)
+    while pending:
+        rel = pending.pop()
+        if rel in seen:
+            continue
+        seen.add(rel)
+        path = action_file(repo_root, rel)
+        if path is None:
+            # A missing local action is an error of `check` already.
+            if rel in CACHE_FREE:
+                errors.append(f"{rel}: not found — CACHE_FREE names it; move the row with the file")
+            continue
+        found, local = check_caches(stripped_lines(path), str(path.relative_to(repo_root)))
+        errors += found
+        pending += local
+    return errors
+
+
 def check(repo_root: Path) -> tuple[list[str], int]:
     """(errors, total `uses` sites checked) across every file in scope."""
     errors: list[str] = []
@@ -501,8 +587,7 @@ def check(repo_root: Path) -> tuple[list[str], int]:
         if rel in seen_local or rel in WRITE_JOBS:
             continue
         seen_local.add(rel)
-        candidates = [repo_root / rel / "action.yml", repo_root / rel / "action.yaml"]
-        path = next((p for p in candidates if p.is_file()), None)
+        path = action_file(repo_root, rel)
         if path is None:
             errors.append(f"{rel}: referenced as a local action, but has no action.yml")
             continue
@@ -511,7 +596,7 @@ def check(repo_root: Path) -> tuple[list[str], int]:
         total += count
         pending += local
 
-    return errors, total
+    return errors + check_cache_free(repo_root), total
 
 
 def main() -> int:
@@ -531,8 +616,9 @@ def main() -> int:
         print(
             "\nEvery action is pinned by commit SHA, every image an IMAGE_INPUTS action\n"
             "runs by digest and every install-action tool by version, no checkout keeps\n"
-            "its token, and write access goes only to the jobs WRITE_JOBS names (see the\n"
-            "docstring of .github/scripts/check_workflow_hardening.py).",
+            "its token, write access goes only to the jobs WRITE_JOBS names, and no\n"
+            "CACHE_FREE workflow restores a cache (see the docstring of\n"
+            ".github/scripts/check_workflow_hardening.py).",
             file=sys.stderr,
         )
         return 1

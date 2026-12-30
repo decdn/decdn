@@ -9,6 +9,7 @@ skipped, so no docker is needed.
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -41,12 +42,16 @@ pytestmark = pytest.mark.skipif(
 # not exist, as gh does, and logs each uploaded .minisig with its first line to
 # $GH_UPLOAD_LOG.
 #
-# `run list` answers with a run id, or with nothing when $GH_NO_RUN is set.
+# `run list` answers for release.yml with the runs in $GH_RUNS and for semver.yml
+# with those in $GH_SEMVER_RUNS, newest first, by default one that succeeded. As
+# gh does, it keeps the fields --json names and prints what --jq makes of them.
+# The value `fail` fails the call.
 # `run download` writes the run's copy of each named artifact into its own
 # directory, as gh does for two names or more, and skips a name it does not have
 # without a word. The run's copies equal the draft's files but for these cases:
 # $GH_DRAFT_SWAP replaces the draft's linux archive and its SHA256SUMS line
 # together, $GH_DRAFT_EDIT names one draft file that gains a trailing space,
+# $GH_DRAFT_EXTRA names a file only the draft has,
 # $GH_RUN_LACKS names an artifact the run does not have, and
 # $GH_RUN_DOWNLOAD=fail fails the download.
 GH_SHIM = r"""#!/bin/sh
@@ -92,12 +97,30 @@ case "$1 $2" in
       sums "$out" "$version"
     fi
     [ -n "${GH_DRAFT_EDIT:-}" ] && printf ' ' >> "$out/$GH_DRAFT_EDIT"
+    [ -n "${GH_DRAFT_EXTRA:-}" ] && echo extra > "$out/$GH_DRAFT_EXTRA"
     if [ -n "${GH_RERUN:-}" ]; then
       echo "signed-with:keyB" > "$out/decdn-$version-x86_64-unknown-linux-gnu.tar.gz.minisig"
       echo "signed-with:keyA" > "$out/decdn-$version-aarch64-apple-darwin.tar.gz.minisig"
     fi ;;
   "run list")
-    [ -n "${GH_NO_RUN:-}" ] || echo 4242 ;;
+    workflow=""; fields=""; filter="."
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --workflow) workflow="$2"; shift ;;
+        --json) fields="$2"; shift ;;
+        --jq) filter="$2"; shift ;;
+      esac
+      shift
+    done
+    runs='[{"databaseId":4242,"status":"completed","conclusion":"success","url":"https://run/1"}]'
+    case "$workflow" in
+      release.yml) runs="${GH_RUNS-$runs}" ;;
+      semver.yml) runs="${GH_SEMVER_RUNS-$runs}" ;;
+      *) echo "gh shim: no workflow $workflow" >&2; exit 9 ;;
+    esac
+    [ "$runs" = fail ] && { echo "gh shim: no such host" >&2; exit 1; }
+    printf '%s' "$runs" | jq -r --arg fields "$fields" \
+      "[.[] | with_entries(select(.key as \$k | \$fields | split(\",\") | index(\$k)))] | $filter" ;;
   "run download")
     [ "${GH_RUN_DOWNLOAD:-}" = fail ] && { echo "gh shim: artifact expired" >&2; exit 1; }
     out=""; names=""
@@ -595,8 +618,8 @@ def assert_nothing_signed(release: Release, result: subprocess.CompletedProcess[
 
 
 def test_a_draft_built_from_another_commit_is_refused(release):
-    # The run built the first commit; the tag was then moved to the second,
-    # and the run that move queued has not replaced the assets yet.
+    # The draft and the run agree with each other, and both name a commit the
+    # tag does not.
     fpr = release.gen_key("Maintainer <me@decdn.org>", publish=True)
     release.git("commit", "-q", "--allow-empty", "-m", "built")
     built = head(release)
@@ -639,10 +662,10 @@ def test_the_draft_is_compared_with_the_run_that_built_the_tag(release):
     result = release.publish("v0.0.0")
 
     assert result.returncode == 0, output(result)
-    # The successful run of release.yml that the push of this tag started, at
-    # the commit the tag names. A run of another event, workflow, tag or commit
-    # vouches for nothing here.
-    lists = release.calls(release.gh_log, "run list")
+    # The run of release.yml that the push of this tag started, at the commit
+    # the tag names. A run of another event, workflow, tag or commit vouches for
+    # nothing here.
+    lists = [c for c in release.calls(release.gh_log, "run list") if "release.yml" in c]
     assert len(lists) == 1, lists
     words = f" {lists[0]} "
     for want in (
@@ -651,12 +674,12 @@ def test_the_draft_is_compared_with_the_run_that_built_the_tag(release):
         "--event push",
         "--branch v0.0.0",
         f"--commit {head(release)}",
-        "--status success",
     ):
         assert f" {want} " in words, lists
     # Only the small files: the archives are covered by SHA256SUMS.
     downloads = release.calls(release.gh_log, "run download")
-    assert len(downloads) == 1 and downloads[0].startswith("run download 4242 "), downloads
+    assert len(downloads) == 1, downloads
+    assert downloads[0].startswith("run download 4242 --repo decdn/decdn "), downloads
     assert re.findall(r"--name=(\S+)", downloads[0]) == [
         "release-manifest",
         "image-decdn-node",
@@ -666,16 +689,96 @@ def test_the_draft_is_compared_with_the_run_that_built_the_tag(release):
     ], downloads
 
 
-def test_a_tag_without_a_successful_run_is_refused(release):
+def run_json(run_id: int, status: str, conclusion: str) -> dict[str, object]:
+    return {
+        "databaseId": run_id,
+        "status": status,
+        "conclusion": conclusion,
+        "url": f"https://run/{run_id}",
+    }
+
+
+@pytest.mark.parametrize(
+    ("runs", "message"),
+    [
+        ("[]", "no release.yml run"),
+        ("fail", "could not list the release.yml runs"),
+        # The newest run fills the draft, so an older success does not count.
+        (
+            json.dumps([run_json(7, "in_progress", ""), run_json(6, "completed", "success")]),
+            "release run 7 has not finished (in_progress)",
+        ),
+        (
+            json.dumps([run_json(7, "completed", "failure"), run_json(6, "completed", "success")]),
+            "release run 7 ended with 'failure'",
+        ),
+    ],
+)
+def test_a_tag_whose_newest_run_did_not_succeed_is_refused(release, runs, message):
     fpr = release.gen_key("Maintainer <me@decdn.org>", publish=True)
     release.tag("v0.0.0", fpr)
 
-    result = release.publish("v0.0.0", GH_NO_RUN="1")
+    result = release.publish("v0.0.0", GH_RUNS=runs)
 
     assert_nothing_signed(release, result)
-    assert "no successful release.yml run" in result.stderr, output(result)
+    assert message in result.stderr, output(result)
     # Known before the draft's archives are downloaded.
     assert not release.calls(release.gh_log, "release download")
+
+
+def test_a_passed_semver_run_raises_no_warning(release):
+    fpr = release.gen_key("Maintainer <me@decdn.org>", publish=True)
+    release.tag("v0.0.0", fpr)
+
+    result = release.publish("v0.0.0")
+
+    assert result.returncode == 0, output(result)
+    assert "Semver" not in result.stderr, output(result)
+    lists = [c for c in release.calls(release.gh_log, "run list") if "semver.yml" in c]
+    assert len(lists) == 1, lists
+    for want in ("--repo decdn/decdn", "--branch v0.0.0", f"--commit {head(release)}"):
+        assert f" {want} " in f" {lists[0]} ", lists
+
+
+@pytest.mark.parametrize(
+    ("runs", "message"),
+    [
+        ("[]", "found no Semver run for v0.0.0"),
+        ("fail", "found no Semver run for v0.0.0"),
+        (json.dumps([run_json(9, "completed", "failure")]), "completed failure: https://run/9"),
+        (json.dumps([run_json(9, "in_progress", "")]), "in_progress: https://run/9"),
+    ],
+)
+def test_a_semver_run_that_did_not_pass_warns_before_signing(release, runs, message):
+    fpr = release.gen_key("Maintainer <me@decdn.org>", publish=True)
+    release.tag("v0.0.0", fpr)
+
+    result = release.publish("v0.0.0", GH_SEMVER_RUNS=runs)
+
+    assert result.returncode == 0, output(result)
+    assert message in result.stderr, output(result)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "install.sh",
+        ".hidden",
+        "decdn-0.0.0-x86_64-unknown-linux-gnu.tgz",
+        "a file with spaces",
+        # Not a name SHA256SUMS lists, although it is part of one.
+        "decdn-0.0.0-x86_64-unknown-linux-gnu",
+    ],
+)
+def test_a_draft_file_the_run_did_not_build_is_refused(release, name):
+    fpr = release.gen_key("Maintainer <me@decdn.org>", publish=True)
+    release.tag("v0.0.0", fpr)
+
+    result = release.publish("v0.0.0", GH_DRAFT_EXTRA=name)
+
+    assert_nothing_signed(release, result)
+    assert "the draft holds files release run 4242 did not build:" in result.stderr, output(result)
+    assert f"  {name}\n" in result.stderr, output(result)
 
 
 def test_an_archive_replaced_together_with_its_checksum_is_refused(release):
@@ -694,6 +797,7 @@ def test_an_archive_replaced_together_with_its_checksum_is_refused(release):
 @pytest.mark.parametrize(
     "name",
     [
+        "source-commit.txt",
         "decdn-node-image-digest.txt",
         "decdn-node-0.0.0-sbom.spdx.json",
         "decdn-image-digest.txt",
@@ -752,10 +856,21 @@ def test_release_yml_uploads_the_artifacts_the_script_compares():
         for step in job["steps"]
         if step.get("uses", "").startswith("actions/upload-artifact@")
     }
-    manifest = uploads["release-manifest"]
-    assert manifest["path"].split() == ["artifacts/SHA256SUMS", "artifacts/source-commit.txt"]
-    for name in ("release-manifest", "image-${{ matrix.target }}", "sbom-${{ matrix.target }}"):
+    # upload-artifact keeps paths relative to the deepest directory all of an
+    # artifact's files share, so a second path in another directory would move
+    # the file the script reads.
+    paths = {
+        "release-manifest": ["artifacts/SHA256SUMS", "artifacts/source-commit.txt"],
+        "image-${{ matrix.target }}": ["image/${{ matrix.target }}-image-digest.txt"],
+        "sbom-${{ matrix.target }}": [
+            "${{ matrix.target }}-${{ needs.tag.outputs.version }}-sbom.spdx.json"
+        ],
+    }
+    for name, want in paths.items():
+        assert uploads[name]["path"].strip().splitlines() == want, name
         assert uploads[name]["if-no-files-found"] == "error", name
+        # The repository's retention, 90 days, applies.
+        assert "retention-days" not in uploads[name], name
         # A re-run job leaves one artifact of each name, the newest.
         assert uploads[name]["overwrite"] is True, name
 

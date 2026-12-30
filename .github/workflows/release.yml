@@ -234,9 +234,9 @@ jobs:
     runs-on: ubuntu-latest
     env:
       RUST_BACKTRACE: 1
+    # This job restores no compiler or package cache: other runs write those,
+    # and a maintainer signs what this run builds.
     steps:
-      # No compiler or package cache: other runs write those, and this run is
-      # the one a maintainer signs.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -774,6 +774,9 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
+          # As for QEMU above: a buildx binary this action downloads does not
+          # come from the Actions cache.
+          cache-binary: false
           driver-opts: image=moby/buildkit:v0.33.1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
 
       # Each Linux artifact carries both archives; the unpack step below names
