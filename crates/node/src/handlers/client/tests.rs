@@ -3532,7 +3532,8 @@ async fn a_suspended_namespace_serves_under_another_namespaces_attestation() -> 
 }
 
 /// A hash the node is asked to serve with no attestation held is refused and
-/// marked wanted, so the refresh task looks one up in the DHT.
+/// queued for a refresh, which also asks the origins of the request's
+/// namespace.
 #[tokio::test]
 async fn an_unattested_hash_is_refused_and_wanted() {
     use crate::dht::attestation::test_support::verifier;
@@ -3545,9 +3546,12 @@ async fn an_unattested_hash_is_refused_and_wanted() {
     let (handler, _dir) =
         handler_for_tests_with(&metrics, U256::ZERO, Some(Arc::clone(&store))).await;
     let hash = Hash::new(b"held with no attestation");
-    assert!(!handler.attested(hash, [0; 32]).await);
+    let namespace = [7; 32];
+    assert!(!handler.attested(hash, namespace).await);
     let now = crate::handlers::timestamp_skew::now_us();
-    assert_eq!(store.wanted_due(now, 8), vec![*hash.as_bytes()]);
+    let due = store.claim_requested(now).expect("queued");
+    assert_eq!(due.hash, *hash.as_bytes());
+    assert_eq!(due.namespaces, vec![(namespace, None)]);
 }
 
 // ---------------------------------------------------------------------------

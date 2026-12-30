@@ -108,6 +108,10 @@ impl SeatedOrigins for CountingSeats {
         self.seats.is_seated_in(namespace, operator)
     }
 
+    fn still_seated_in(&self, namespace: U256, operator: &Address) -> bool {
+        self.seats.still_seated_in(namespace, operator)
+    }
+
     fn holds_seat(&self, operator: &Address) -> bool {
         self.seats.holds_seat(operator)
     }

@@ -999,8 +999,8 @@ namespaces = [7]
 A miss with a non-zero request namespace reads only the roots that list that
 namespace; a miss with no namespace reads every root. A seated origin signs one
 attestation per namespace that a root holding the hash lists and that it holds
-a seat in, so a root whose list misses the namespace neither serves nor attests
-there. The node serves from the publisher's own files, which the root's
+a seat in, in at most 4 namespaces per hash. A root whose list misses the
+namespace neither serves nor attests there. The node serves from the publisher's own files, which the root's
 `.decdn/{hh}/{H}.meta` objects name. A file changed or removed after the index
 ran is skipped for another path the same `.meta` names when it is missing or
 its first chunk group no longer verifies. A change past the first chunk group

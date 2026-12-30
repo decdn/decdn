@@ -355,3 +355,36 @@ fn an_ingest_judges_who_caused_each_cache_error() {
     );
     assert_eq!(ingest_fault(&CacheError::Feed(any())), IngestFault::Other);
 }
+
+/// The store reports each leaf it keeps, and none that an exclusive fill hands
+/// to its serve leg: on a low disk the pull verifies every byte and stores
+/// none.
+#[tokio::test]
+async fn only_a_stored_leaf_is_reported_as_stored() {
+    for (low_disk, stored) in [(false, 3), (true, 0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(&dir).await;
+        engine.set_low_disk(low_disk);
+        let total = 3 * CHUNK_GROUP_BYTES;
+        let (root, _, range, wire) = wire(total, 0, total);
+        let session = FillSession::new(bao_tree::blake3::Hash::from(root), total);
+        session.mark_exclusive();
+        let leaves = Arc::new(AtomicU64::new(0));
+        let store = CacheStore::new(engine, Hash::from_bytes(root), total)
+            .with_session(Some(session))
+            .on_stored(Arc::new({
+                let leaves = Arc::clone(&leaves);
+                move || {
+                    leaves.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        IngestStore::ingest_stream(&store, &range, MemReader::new(wire), None, total, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            leaves.load(Ordering::Relaxed),
+            stored,
+            "low disk: {low_disk}"
+        );
+    }
+}

@@ -987,11 +987,11 @@ async fn holder_snapshot_carries_the_rescans_own_failures() -> anyhow::Result<()
     Ok(())
 }
 
-/// `cache_still_holds` gates every due entry. Origin-held content is never
+/// [`holding`] gates every due entry. Origin-held content is never
 /// imported into the iroh-blobs store, so a store-only check would drop it
 /// at its first due time — advertised at probe time, never published.
 #[tokio::test]
-async fn cache_still_holds_accepts_origin_held_content() -> anyhow::Result<()> {
+async fn holding_announces_origin_held_content() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let origin_only = decdn_cache::Hash::new(b"held-origin-only");
     let cache = decdn_cache::CacheEngine::open(
@@ -1007,17 +1007,15 @@ async fn cache_still_holds_accepts_origin_held_content() -> anyhow::Result<()> {
         "fixture precondition: the blob is not in the store"
     );
 
-    let hash = ContentHash::from_bytes(*origin_only.as_bytes());
     assert_eq!(
-        cache_still_holds(&cache, &hash).await,
-        Some(true),
+        holding(&cache, origin_only).await,
+        Holding::Blocks,
         "origin-held content must survive the due-time gate"
     );
 
-    let absent = ContentHash::from_bytes(*decdn_cache::Hash::new(b"held-nowhere").as_bytes());
     assert_eq!(
-        cache_still_holds(&cache, &absent).await,
-        Some(false),
+        holding(&cache, decdn_cache::Hash::new(b"held-nowhere")).await,
+        Holding::Nothing,
         "content held nowhere must still be dropped"
     );
     Ok(())
@@ -1074,16 +1072,13 @@ fn bao_for(
     )
 }
 
-/// The advertise-gate relax (#1506): `cache_still_holds` must admit a
-/// PARTIAL holder — one that has verified at least one
-/// [`decdn_protocol::DISCOVERY_BLOCK_BYTES`] discovery block but is
-/// neither `Complete` nor origin-held — into the announce set. Before the
-/// relax, `cache_still_holds` asked `CacheEngine::has` (`Complete`-only),
-/// which would have answered `Some(false)` for exactly this fixture: the
-/// blob spans two discovery blocks and only the first is admitted.
+/// The due-time gate (#1506) admits a PARTIAL holder — one that has verified
+/// at least one [`decdn_protocol::DISCOVERY_BLOCK_BYTES`] discovery block but
+/// is neither `Complete` nor origin-held — into the announce set. The blob
+/// spans two discovery blocks and only the first is admitted.
 #[tokio::test]
-async fn cache_still_holds_accepts_a_partial_holder_with_at_least_one_verified_block()
--> anyhow::Result<()> {
+async fn holding_announces_a_partial_holder_with_at_least_one_verified_block() -> anyhow::Result<()>
+{
     let tmp = tempfile::tempdir()?;
     let cache = decdn_cache::CacheEngine::open(tmp.path(), vec![], 16).await?;
 
@@ -1119,21 +1114,16 @@ async fn cache_still_holds_accepts_a_partial_holder_with_at_least_one_verified_b
         !cov.covers(1),
         "fixture precondition: block 1 must NOT be covered"
     );
-    // This is what makes the fixture prove the relax: under the OLD
-    // `cache.has()` (`Complete`-only) gate, `cache_still_holds` would
-    // have answered `Some(false)` for this exact holder.
+    // `cache.has()` is `Complete`-only, so it does not answer for this holder.
     assert!(
         !cache.has(hash).await?,
-        "fixture precondition: this holder is NOT Complete — the old gate \
-         would have dropped it"
+        "fixture precondition: this holder is NOT Complete"
     );
 
-    let content_hash = ContentHash::from_bytes(*hash.as_bytes());
     assert_eq!(
-        cache_still_holds(&cache, &content_hash).await,
-        Some(true),
-        "a partial holder with >=1 verified block must be in the announce set — \
-         the old Complete-only `cache.has()` gate would have answered Some(false) here"
+        holding(&cache, hash).await,
+        Holding::Blocks,
+        "a partial holder with >=1 verified block must be in the announce set"
     );
     Ok(())
 }
@@ -1143,7 +1133,7 @@ async fn cache_still_holds_accepts_a_partial_holder_with_at_least_one_verified_b
 /// the size from the `observe()` bitfield, so the due-time gate keeps a
 /// front-to-back fill from its first block.
 #[tokio::test]
-async fn cache_still_holds_accepts_a_front_only_partial() -> anyhow::Result<()> {
+async fn holding_announces_a_front_only_partial() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let cache = decdn_cache::CacheEngine::open(tmp.path(), vec![], 16).await?;
     let group = decdn_bao_range::CHUNK_GROUP_BYTES;
@@ -1164,16 +1154,15 @@ async fn cache_still_holds_accepts_a_front_only_partial() -> anyhow::Result<()> 
         "fixture precondition: the tail was never admitted"
     );
 
-    let content_hash = ContentHash::from_bytes(*hash.as_bytes());
-    assert_eq!(cache_still_holds(&cache, &content_hash).await, Some(true));
+    assert_eq!(holding(&cache, hash).await, Holding::Blocks);
     Ok(())
 }
 
-/// A partial with no whole discovery block is not held for announcing. The
-/// bulk seeds schedule such partials without reading their coverage, and
-/// this answer is what drops them at their due time.
+/// A partial with no whole discovery block has nothing to announce, and is
+/// still held. The bulk seeds schedule such partials without reading their
+/// coverage, and this answer is what drops them at their due time.
 #[tokio::test]
-async fn cache_still_holds_rejects_a_partial_with_no_whole_block() -> anyhow::Result<()> {
+async fn holding_tells_a_partial_with_no_whole_block_from_nothing() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let cache = decdn_cache::CacheEngine::open(tmp.path(), vec![], 16).await?;
     let group = decdn_bao_range::CHUNK_GROUP_BYTES;
@@ -1183,8 +1172,9 @@ async fn cache_still_holds_rejects_a_partial_with_no_whole_block() -> anyhow::Re
     let (hash, ranges, bao) = bao_for(root, &plaintext, outboard, group, group, total);
     cache.admit_bao(hash, ranges, bao).await?;
 
-    let content_hash = ContentHash::from_bytes(*hash.as_bytes());
-    assert_eq!(cache_still_holds(&cache, &content_hash).await, Some(false));
+    assert_eq!(holding(&cache, hash).await, Holding::Bytes);
+    cache.evict(hash).await?;
+    assert_eq!(holding(&cache, hash).await, Holding::Refused);
     Ok(())
 }
 
@@ -1209,11 +1199,11 @@ async fn holder_snapshot_includes_a_partial_blob() -> anyhow::Result<()> {
 }
 
 /// A store fault at the due-time gate answers neither way (#1815): folding
-/// it into `Some(false)` would have the tick path `unschedule` the hash —
+/// it into [`Holding::Nothing`] would have the tick path `unschedule` the hash —
 /// dropping it from the announce set for the process lifetime on a
 /// transient store blip.
 #[tokio::test]
-async fn cache_still_holds_reports_a_store_fault_as_unknown() -> anyhow::Result<()> {
+async fn holding_reports_a_store_fault_as_unknown() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let held = decdn_cache::Hash::new(b"held-store-fault");
     let cache = decdn_cache::CacheEngine::open(
@@ -1226,10 +1216,9 @@ async fn cache_still_holds_reports_a_store_fault_as_unknown() -> anyhow::Result<
     // Close the store under the gate: the next `has` query faults.
     cache.shutdown().await?;
 
-    let hash = ContentHash::from_bytes(*held.as_bytes());
     assert_eq!(
-        cache_still_holds(&cache, &hash).await,
-        None,
+        holding(&cache, held).await,
+        Holding::Unknown,
         "a store fault is not eviction evidence"
     );
     Ok(())
@@ -2155,6 +2144,7 @@ struct Loop {
     /// Kept open: a closed channel ends the loop.
     _inserts: broadcast::Sender<iroh_blobs::Hash>,
     scheduler: Arc<RepublishScheduler>,
+    attestations: Arc<Attestations>,
     metrics: Arc<crate::metrics::Metrics>,
     stop: CancellationToken,
     task: tokio::task::JoinHandle<()>,
@@ -2188,7 +2178,7 @@ impl Loop {
             Arc::new(AllParticipating),
             Arc::clone(&scheduler),
             cache.clone(),
-            attestations,
+            Arc::clone(&attestations),
             true,
             Arc::clone(&metrics),
             inserts_rx,
@@ -2198,6 +2188,7 @@ impl Loop {
             ep,
             _inserts: inserts,
             scheduler,
+            attestations,
             metrics,
             stop,
             task,
@@ -2529,5 +2520,139 @@ async fn an_origin_held_hash_publishes_full_coverage() -> anyhow::Result<()> {
 
     ep.close().await;
     live.stop().await;
+    Ok(())
+}
+
+/// A due hash whose partial covers no whole discovery block leaves the
+/// schedule, since there is nothing to announce, and keeps its attestation,
+/// since the node still serves its bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_partial_leaves_the_schedule_and_keeps_its_attestation() -> anyhow::Result<()> {
+    let cache_dir = tempfile::tempdir()?;
+    let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
+    let group = decdn_bao_range::CHUNK_GROUP_BYTES;
+    let total = 4 * group;
+    let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
+    let (hash, ranges, bao) = bao_for(root, &plaintext, outboard, 0, group, total);
+    cache.admit_bao(hash, ranges, bao).await?;
+    let partial = ContentHash::from_bytes(root);
+
+    let publisher = Loop::start(&cache, &[], &[partial], |scheduler, _| {
+        place(scheduler, partial, now_us() - micros(COLD_START_MAX));
+    })
+    .await?;
+    assert!(eventually(|| publisher.scheduler.is_empty()).await);
+    // The loop drops the hash from the schedule before it settles its
+    // attestation, so wait for the loop to end.
+    let attestations = Arc::clone(&publisher.attestations);
+    publisher.stop().await;
+    let live = attestations
+        .live(&root, decdn_cache::ANY_NAMESPACE)
+        .expect("still attested");
+    // Only a hash in the persistent store comes due.
+    assert_eq!(attestations.refresh_due(live.expires_at_us()), vec![root]);
+    Ok(())
+}
+
+/// A held blob whose attestation is lost asks for a refresh as its publish
+/// finds none, with no client request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_blob_without_an_attestation_asks_for_one() -> anyhow::Result<()> {
+    let cache_dir = tempfile::tempdir()?;
+    let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
+    let hashes = insert_blobs(&cache, 1).await?;
+    let hash = *hashes.first().expect("one blob");
+    let attestations =
+        Attestations::in_memory(crate::dht::attestation::test_support::verifier(), None);
+    assert_eq!(attestation_for(&cache, &attestations, hash).await, None);
+    let due = attestations
+        .claim_requested(now_us())
+        .expect("the hash is queued");
+    assert_eq!(due.hash, *hash.as_bytes());
+    Ok(())
+}
+
+/// Run the loop over one due hash that has a live attestation, until the hash
+/// leaves the schedule. Returns the attestations and when the live one expires.
+async fn after_a_due_turn(
+    cache: &decdn_cache::CacheEngine,
+    hash: ContentHash,
+) -> anyhow::Result<(Arc<Attestations>, u64)> {
+    let publisher = Loop::start(cache, &[], &[hash], |scheduler, _| {
+        place(scheduler, hash, now_us() - micros(COLD_START_MAX));
+    })
+    .await?;
+    let attestations = Arc::clone(&publisher.attestations);
+    let expiry = attestations
+        .live(hash.as_bytes(), decdn_cache::ANY_NAMESPACE)
+        .expect("attested")
+        .expires_at_us();
+    assert!(eventually(|| publisher.scheduler.is_empty()).await);
+    // The loop drops the hash from the schedule before it settles its
+    // attestation, so wait for the loop to end.
+    publisher.stop().await;
+    Ok((attestations, expiry))
+}
+
+/// A due hash the node holds no byte of leaves the persistent store, and stays
+/// live, since garbage collection can still run behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_due_hash_the_node_lacks_leaves_the_persistent_store() -> anyhow::Result<()> {
+    let cache_dir = tempfile::tempdir()?;
+    let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
+    let hash = ContentHash::from_bytes([5; 32]);
+    let (attestations, expiry) = after_a_due_turn(&cache, hash).await?;
+    assert!(attestations.refresh_due(expiry).is_empty());
+    assert!(
+        attestations
+            .live(hash.as_bytes(), decdn_cache::ANY_NAMESPACE)
+            .is_some()
+    );
+    Ok(())
+}
+
+/// A due hash the node refuses loses its attestation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_due_hash_the_node_refuses_loses_its_attestation() -> anyhow::Result<()> {
+    let cache_dir = tempfile::tempdir()?;
+    let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
+    let hash = *insert_blobs(&cache, 1).await?.first().expect("one blob");
+    cache
+        .evict(iroh_blobs::Hash::from_bytes(*hash.as_bytes()))
+        .await?;
+    let (attestations, _) = after_a_due_turn(&cache, hash).await?;
+    assert_eq!(
+        attestations.live(hash.as_bytes(), decdn_cache::ANY_NAMESPACE),
+        None
+    );
+    Ok(())
+}
+
+/// A store fault at the due time is no proof that the blob is gone: the hash
+/// stays scheduled and its attestation stays in the persistent store.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_fault_at_the_due_time_keeps_the_attestation() -> anyhow::Result<()> {
+    let cache_dir = tempfile::tempdir()?;
+    let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
+    let hash = *insert_blobs(&cache, 1).await?.first().expect("one blob");
+    cache.shutdown().await?;
+    let publisher = Loop::start(&cache, &[], &[hash], |scheduler, _| {
+        place(scheduler, hash, now_us() - micros(COLD_START_MAX));
+    })
+    .await?;
+    // The hash is in no queue while the loop looks at it, so wait until it is
+    // back with a later due time.
+    let scheduler = &publisher.scheduler;
+    let scheduled_again = || scheduler.lag(now_us()) == Duration::ZERO && !scheduler.is_empty();
+    assert!(eventually(scheduled_again).await);
+    let attestations = Arc::clone(&publisher.attestations);
+    publisher.stop().await;
+    let live = attestations
+        .live(hash.as_bytes(), decdn_cache::ANY_NAMESPACE)
+        .expect("still attested");
+    assert_eq!(
+        attestations.refresh_due(live.expires_at_us()),
+        vec![*hash.as_bytes()]
+    );
     Ok(())
 }

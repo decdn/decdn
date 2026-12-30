@@ -1512,6 +1512,7 @@ async fn build_chain_and_handlers(
         },
         infra.cache.clone(),
         Arc::clone(&warming),
+        Arc::clone(&attestations),
         blacklist_ready_tx,
         &infra.node_metrics,
         chain_freshness,
@@ -1835,14 +1836,18 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         // ADR 041: the SAME warming allowance the buy loop debits and the serve
         // path credits. The driver forgets an evicted hash's tag, so a later
         // reuse of the slot never credits a stale source's allowance.
-        let warming = Arc::clone(&ch.warming);
+        let evicted = on_capacity_eviction(
+            infra.cache.clone(),
+            Arc::clone(&ch.warming),
+            Arc::clone(&ch.attestations),
+        );
         let driver = decdn_cache::eviction_driver::run(
             infra.cache.clone(),
             infra.node_metrics.cache_metrics(),
             params,
             infra.eviction_policy.clone(),
             move || decdn_common::disk::statvfs_target(&cache_dir).map(|space| space.avail),
-            move |hash| warming.forget(hash),
+            evicted,
             eviction_stop_rx,
         );
         let store_failure = infra.store_failure.clone();
@@ -1968,11 +1973,12 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         republish_stop.clone(),
     ));
 
-    // Origin attestation refresh (ADR 022 § Origin Attestation): from half
-    // its lifetime on, each held attestation is replaced from this node's own
-    // seat, the DHT, or a seated origin, so the node keeps serving and
-    // publishing what it holds. The DHT and origin sources need the
-    // node-to-node pull dependencies, provisioned once the buyer pool is up.
+    // Origin attestation refresh (ADR 022 § Origin Attestation): a held hash
+    // with no valid attestation, or with one past half its lifetime, gets a
+    // fresher one from this node's own seat, the DHT, or a seated origin, so
+    // the node keeps serving and publishing what it holds. The DHT and origin
+    // sources need the node-to-node pull dependencies, provisioned once the
+    // buyer pool is up.
     tasks.spawn(crate::node_origin::attestation_refresh::run(
         crate::node_origin::attestation_refresh::Refresher {
             attestations: Arc::clone(&ch.attestations),
@@ -2307,6 +2313,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
             reload_hook,
             Arc::clone(&drain_trigger),
             Arc::clone(&infra.node_metrics),
+            Some(Arc::clone(&ch.attestations)),
         )
         // DHT introspection for `admin_v1_status` (issue #741). All handles
         // are clones of state the DHT tasks already share — read-only here.
@@ -2556,6 +2563,7 @@ pub async fn run(
         store_failure: infra.store_failure,
         deadline: SHUTDOWN_DEADLINE,
         pool_state_stores: infra.pools.iter().map(PoolInfra::lane_store).collect(),
+        attestations: ch.attestations,
         node_metrics: infra.node_metrics,
         tasks: bg.tasks,
     };
@@ -2607,8 +2615,29 @@ struct ShutdownHandles<P: Provider + Clone + 'static> {
     /// How long each bounded step of the shutdown may take.
     deadline: Duration,
     pool_state_stores: Vec<Arc<dyn PoolStateStore>>,
+    /// The origin attestations, whose queued file changes the shutdown writes
+    /// out.
+    attestations: Arc<crate::attestations::Attestations>,
     node_metrics: Arc<metrics::Metrics>,
     tasks: JoinSet<()>,
+}
+
+/// What the eviction driver calls for each blob it evicts to make room. It
+/// drops the blob's warming tag (ADR 041), and moves its origin attestations
+/// out of the persistent store (ADR 022): the node serves the blob only until
+/// garbage collection. Content in the list of what its own origin holds stays,
+/// since the node serves that from there.
+fn on_capacity_eviction(
+    cache: CacheEngine,
+    warming: Arc<crate::warming_allowance::WarmingAllowance>,
+    attestations: Arc<crate::attestations::Attestations>,
+) -> impl Fn(decdn_cache::Hash) + Send + Sync + 'static {
+    move |hash| {
+        warming.forget(hash);
+        if cache.origin_held_size(hash).is_none() {
+            attestations.release(hash.as_bytes());
+        }
+    }
 }
 
 /// Shut `router` down, giving up after `deadline`. Returns whether the router
@@ -2686,6 +2715,7 @@ async fn shutdown<P: Provider + Clone + 'static>(
         store_failure,
         deadline,
         pool_state_stores,
+        attestations,
         node_metrics,
         mut tasks,
     } = handles;
@@ -2848,6 +2878,16 @@ async fn shutdown<P: Provider + Clone + 'static>(
         }
     }
     lane_flush_task.abort();
+
+    // Write out the attestation file changes still queued, so the next start
+    // holds what this process did.
+    let write_attestations = tokio::task::spawn_blocking(move || attestations.flush());
+    if let Some(Err(err)) = store_failure
+        .bound("origin attestation flush", deadline, write_attestations)
+        .await
+    {
+        tracing::error!(error = %err, "origin attestation flush failed");
+    }
 
     // Late admin stop (issue #604 `AfterRouter` path). The polling
     // client (`decdn node drain --wait`) needed admin to stay open
