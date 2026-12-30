@@ -662,9 +662,13 @@ pub(crate) async fn run_epoch_watch<R: RegistryChainReads>(
 /// `getParticipatingNodes` computes `isActive` per entry on-chain and returns it
 /// as a parallel `active[]`, so a single call per page derives every
 /// projection with no per-entry round-trip. Every read is at `at`, so the
-/// pages agree with each other and with the by-address rows: a load-balanced
-/// provider cannot answer one read from a lagging upstream and the next from a
-/// current one.
+/// pages agree with each other, with the count and with the by-address rows: a
+/// load-balanced provider cannot answer one read from a lagging upstream and
+/// the next from a current one.
+///
+/// The pages must reach the registry's own count. An empty page below it is a
+/// bad answer, not the end of the list: taken as the end, it would drop the
+/// rest of the network from every projection.
 async fn bootstrap_registry<P>(
     registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     by_address: &[Address],
@@ -690,8 +694,16 @@ where
             decode_dial_addrs(&node.multiaddrs),
         );
     };
+    let count = timed(
+        None,
+        "getParticipatingNodeCount",
+        registry.getParticipatingNodeCount().block(at).call(),
+    )
+    .await
+    .context("getParticipatingNodeCount")?;
+    let count = u64::try_from(count).context("getParticipatingNodeCount exceeds u64")?;
     let mut offset = 0u64;
-    loop {
+    while offset < count {
         let resp = timed(
             None,
             "getParticipatingNodes",
@@ -719,7 +731,10 @@ where
             .into());
         }
         if resp.page.is_empty() {
-            break;
+            anyhow::bail!(
+                "getParticipatingNodes(offset={offset}) returned an empty page below the count \
+                 {count} at block {at}"
+            );
         }
         let page_len = len as u64;
         let rows = resp

@@ -525,7 +525,8 @@ pub struct NodeOriginConfig {
     /// after a funding recovery step's top-up (#1530). See
     /// `funder::settle_wait_budget`.
     pub upstream_pool_refresh: Duration,
-    /// DHT lookup tuning.
+    /// DHT lookup tuning. A cache miss turns
+    /// [`LookupConfig::final_batch`] on for its own lookups.
     pub lookup: LookupConfig,
     /// ADR 041 buy-side profitability gate: the most this node pays upstream,
     /// per MB, on a cache-miss relay leg. `select_policy(&cfg.cache.serve_economics)`
@@ -895,7 +896,12 @@ async fn discover(
         &deps.record_store,
         deps.self_id,
         target,
-        deps.config.lookup,
+        // A client waits on this miss, and an empty answer costs it the
+        // directory fallback or a refusal, so the lookup widens once first.
+        LookupConfig {
+            final_batch: true,
+            ..deps.config.lookup
+        },
         Some(&deps.metrics),
     )
     .await;

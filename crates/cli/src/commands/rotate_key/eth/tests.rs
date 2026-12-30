@@ -338,6 +338,11 @@ async fn migrate_sends_nothing_without_accepted_current_terms() {
 /// raw transaction and refuses it.
 struct Endpoint {
     old_operator: Address,
+    /// The old address already migrated to this one, which is registered.
+    migrated_to: Option<Address>,
+    /// How the `assignedOrigins` read fails: with this message under the
+    /// JSON-RPC error code `3`.
+    page_error: &'static str,
     chain_ids: std::sync::Mutex<Vec<u64>>,
     methods: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     raw_txs: std::sync::Arc<std::sync::Mutex<Vec<Bytes>>>,
@@ -348,20 +353,25 @@ impl Endpoint {
         use alloy::sol_types::SolCall as _;
         use decdn_incentive::operator_registry::OperatorRegistry as R;
         let (selector, args) = data.split_at(4);
-        if selector == R::getNodeByAddressCall::SELECTOR {
+        if selector == R::migratedToCall::SELECTOR {
             let old = args.ends_with(self.old_operator.as_slice());
+            let to = self.migrated_to.filter(|_| old);
+            return to.unwrap_or(Address::ZERO).abi_encode();
+        }
+        if selector == OriginAssignment::assignedNamespaceCountCall::SELECTOR {
+            return U256::from(1u64).abi_encode();
+        }
+        if selector == R::getNodeByAddressCall::SELECTOR {
+            let holder = self.migrated_to.unwrap_or(self.old_operator);
+            let held = args.ends_with(holder.as_slice());
             return R::getNodeByAddressCall::abi_encode_returns(&R::NodeInfo {
-                nodeId: if old {
+                nodeId: if held {
                     B256::repeat_byte(0x1D)
                 } else {
                     B256::ZERO
                 },
-                ethAddress: if old {
-                    self.old_operator
-                } else {
-                    Address::ZERO
-                },
-                active: old,
+                ethAddress: if held { holder } else { Address::ZERO },
+                active: held,
                 multiaddrs: Bytes::new(),
                 regionHint: String::new(),
             });
@@ -376,6 +386,7 @@ impl Endpoint {
 
 impl wiremock::Respond for Endpoint {
     fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        use alloy::sol_types::SolCall as _;
         let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
         let method = body["method"].as_str().unwrap();
         self.methods.lock().unwrap().push(method.to_owned());
@@ -388,9 +399,18 @@ impl wiremock::Respond for Endpoint {
             "eth_call" => {
                 let call = &body["params"][0];
                 let data = call["input"].as_str().or(call["data"].as_str()).unwrap();
-                let answer = self.call(&alloy::hex::decode(data).unwrap());
+                let data = alloy::hex::decode(data).unwrap();
+                if data.starts_with(&OriginAssignment::assignedOriginsCall::SELECTOR) {
+                    return wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "error": {"code": 3, "message": self.page_error},
+                    }));
+                }
+                let answer = self.call(&data);
                 serde_json::json!(alloy::hex::encode_prefixed(answer))
             }
+            "eth_blockNumber" => serde_json::json!("0x2a"),
             "eth_estimateGas" => serde_json::json!("0x5208"),
             "eth_getTransactionCount" => serde_json::json!("0x0"),
             "eth_feeHistory" => serde_json::json!({
@@ -431,6 +451,17 @@ struct Ran {
 /// Run `rotate-key --key eth` for the configured chain 421614 against an
 /// endpoint that reports `chain_ids` in turn.
 async fn run_against(chain_ids: &[u64], extra: &[&str]) -> Ran {
+    run_on(chain_ids, extra, false, "").await
+}
+
+/// [`run_against`], with the old address already migrated when `migrated`,
+/// and an `assignedOrigins` read that fails with `page_error`.
+async fn run_on(
+    chain_ids: &[u64],
+    extra: &[&str],
+    migrated: bool,
+    page_error: &'static str,
+) -> Ran {
     use clap::Parser as _;
     #[derive(clap::Parser)]
     struct Command {
@@ -453,6 +484,8 @@ async fn run_against(chain_ids: &[u64], extra: &[&str]) -> Ran {
 
     let endpoint = Endpoint {
         old_operator: operators[0],
+        migrated_to: migrated.then_some(operators[1]),
+        page_error,
         chain_ids: std::sync::Mutex::new(chain_ids.to_vec()),
         methods: std::sync::Arc::default(),
         raw_txs: std::sync::Arc::default(),
@@ -518,6 +551,51 @@ async fn an_endpoint_of_another_chain_is_refused_first() {
         assert!(err.contains("chain_id is 421614"), "{err}");
         assert!(err.contains("serves chain 42161"), "{err}");
         assert_eq!(ran.methods, ["eth_chainId"]);
+    }
+}
+
+const ASSIGNMENT_FLAG: [&str; 2] = [
+    "--origin-assignment-address",
+    "0x2222222222222222222222222222222222222222",
+];
+
+/// A migration reads the origin seats before it sends anything, so a contract
+/// it cannot read leaves the registration where it is.
+#[tokio::test]
+async fn unreadable_seats_stop_a_migration_before_it_sends() {
+    for (page_error, mismatch) in [
+        ("execution reverted", true),
+        ("execution reverted: NotNow", false),
+    ] {
+        let ran = run_on(&[421_614], &ASSIGNMENT_FLAG, false, page_error).await;
+        let err = format!("{:#}", ran.result.unwrap_err());
+        assert!(ran.raw_txs.is_empty(), "{err}: {:?}", ran.methods);
+        assert!(err.contains("sent nothing"), "{err}");
+        assert_eq!(err.contains("different versions"), mismatch, "{err}");
+        assert_eq!(err.contains("release that matches"), mismatch, "{err}");
+        assert!(!err.contains("the registration moved"), "{err}");
+    }
+}
+
+/// After a landed migration the advice follows the cause: a re-run finishes
+/// the move after an RPC fault, and needs another release after a version
+/// mismatch.
+#[tokio::test]
+async fn unreadable_seats_after_the_migration_say_what_helps() {
+    for (page_error, mismatch) in [
+        ("execution reverted", true),
+        ("execution reverted: NotNow", false),
+    ] {
+        let ran = run_on(&[421_614], &ASSIGNMENT_FLAG, true, page_error).await;
+        let err = format!("{:#}", ran.result.unwrap_err());
+        assert!(err.contains("the registration moved"), "{err}");
+        assert_eq!(err.contains("different versions"), mismatch, "{err}");
+        assert_eq!(err.contains("release that matches"), mismatch, "{err}");
+        assert_eq!(
+            err.contains("re-run this command to move them"),
+            !mismatch,
+            "{err}"
+        );
     }
 }
 

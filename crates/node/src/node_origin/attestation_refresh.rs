@@ -246,12 +246,9 @@ async fn freshest_in_dht(
         &deps.record_store,
         deps.self_id,
         DhtHash::from_bytes(hash),
-        // The task repeats its lookups, and a refresh asks an origin next, so
-        // neither widens a search that found nothing.
-        crate::dht::LookupConfig {
-            final_batch: false,
-            ..deps.config.lookup
-        },
+        // No final batch: the task repeats its lookups, and a refresh asks an
+        // origin next, so neither widens a search that found nothing.
+        deps.config.lookup,
         Some(&deps.metrics),
     )
     .await

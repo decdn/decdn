@@ -102,13 +102,13 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     mapping(uint256 namespaceId => EnumerableSet.AddressSet) internal _origins;
 
     /// @notice Every namespace whose authorized set is currently non-empty.
-    /// @dev    Membership within a namespace was always readable via `getOrigins`;
-    ///         the KEY SET was not, which is the sole reason a consumer had to
-    ///         replay seating events from the deploy block just to learn which
-    ///         namespaces exist. Maintained alongside every `_origins` mutation:
-    ///         seated on the 0→1 transition in `addOrigin`, withdrawn once the
-    ///         last operator is removed or pruned, so `contains(ns)` matches
-    ///         `getOrigins(ns).length > 0` exactly.
+    /// @dev    The key set of `_origins`, so a consumer lists the namespaces
+    ///         with `assignedOrigins` and replays no seating event. Maintained
+    ///         alongside every `_origins` mutation: seated on the 0→1
+    ///         transition in `addOrigin`, withdrawn once the last operator is
+    ///         removed or pruned, so `contains(ns)` matches
+    ///         `_origins[ns].length() > 0` exactly. A suspended namespace keeps
+    ///         its seats, so it stays in the set.
     EnumerableSet.UintSet internal _assignedNamespaces;
 
     // -----------------------------------------------------------------

@@ -82,7 +82,7 @@ impl InsertOutcome {
 }
 
 /// A single `(holder, hash)` record. `receive_us` is the receiver-anchored
-/// wall-clock at acceptance (ADR 022 §Content Records and TTL line 122);
+/// wall-clock at acceptance (ADR 022 §Content Records and TTL);
 /// `expiry_us = receive_us + ttl_us` strictly — no monotonic tie-breaker
 /// mixed in, so TTL never drifts with insert volume. `sequence` is the
 /// per-insert monotonic counter used only to break wall-clock collisions
@@ -166,8 +166,8 @@ pub struct RecordStore {
     /// Monotonic per-insert counter feeding the `sequence` field of new
     /// records (and the second component of `global_lru` keys). Kept
     /// strictly distinct from `receive_us` so the
-    /// `expiry_us = receive_us + ttl_us` invariant from ADR 022 line
-    /// 122 holds — TTL does not drift forward with insert volume.
+    /// `expiry_us = receive_us + ttl_us` invariant from ADR 022
+    /// §Content Records and TTL holds — TTL does not drift forward with insert volume.
     next_sequence: u64,
 }
 
@@ -253,7 +253,7 @@ impl RecordStore {
         // wall-clock collisions don't collapse two records onto one
         // BTreeSet slot. Crucially this is NOT mixed into `receive_us`
         // or `expiry_us` — TTL stays exactly `ttl_us` after wall-clock
-        // acceptance per ADR 022 line 122.
+        // acceptance per ADR 022 §Content Records and TTL.
         let sequence = self.next_sequence;
         self.next_sequence = self.next_sequence.wrapping_add(1);
 

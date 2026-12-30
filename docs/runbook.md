@@ -766,6 +766,15 @@ config backs but that does not seat the operator (`operator.origin_unseated`),
 and a namespace that seats the operator with no backend
 (`operator.origin_unbacked`).
 
+When the registry answers but `OriginAssignment` does not, the commands still
+show the deposit and say why the seats are missing: `operator.origin_seats` in
+`decdn doctor`, and `seated_namespaces=unread seats_unread_reason="..."` in
+`decdn node status`. An operator with no run whose config backs no namespace
+then reads `no_run`: it is lapsed, or an origin whose seats could not be read.
+If the reason says that the contract and the CLI are from different versions,
+use a `decdn` release that matches the deployed contracts, or correct
+`blockchain.origin_assignment_address`. A retry does not help.
+
 **What it means:** each 7-day epoch, `OperatorRegistry` burns
 `max(declaredMbps, floor) × k × totalSupply / 1e18` from the operator's
 deposit
@@ -1334,8 +1343,9 @@ epoch and the DHT routing-table position reset.
 `OperatorRegistry.migrate(newAddress, acceptance)` from the current
 keystore. The new keystore signs the acceptance, which also accepts the
 current operator terms (`--accept-terms` for a headless run). Both keystores
-unlock from the same password source. The command checks the target before it
-asks for confirmation. It then sends `OriginAssignment.pruneInactiveOrigin`
+unlock from the same password source. The command checks the target, and that it
+can read the origin seats, before it asks for confirmation. After the migration
+it sends `OriginAssignment.pruneInactiveOrigin`
 for each namespace that seats the old address, which needs
 `--origin-assignment-address` or `blockchain.origin_assignment_address`.
 Without one it moves no seat and warns. A re-run after a landed migration
@@ -1381,6 +1391,7 @@ no address and keeps everything.
 | `migrate` reverts `MigrationTargetUsed` | The new address registered, claims a NodeId, or migrated before | Create a fresh keystore and re-run |
 | `migrate` reverts `InvalidAcceptance` | The operator terms changed after the command checked them | Update `decdn` to a build that ships the current terms, then re-run. An older build refuses with `operator terms mismatch` |
 | `rotate-key --key eth` refuses with `the configured chain_id is <A> but its rpc_url serves chain <B>` | `--chain-id` or `blockchain.chain_id` is not the chain of the RPC endpoint | Correct the chain id or the endpoint, then re-run. The command sent nothing |
+| `rotate-key --key eth` stops with `the origin seats of the old address could not be read, so this command sent nothing` | The RPC endpoint failed, or the `OriginAssignment` contract and the CLI are from different versions; the message says which | For an endpoint failure, re-run. For a version difference, use a `decdn` release that matches the deployed contracts, or correct the `OriginAssignment` address |
 | `rotate-key --key eth` exits non-zero after sending | The command did not confirm the migration | Check the transaction, then re-run. A landed migration reports `phase=complete` |
 
 ## Testnet funds

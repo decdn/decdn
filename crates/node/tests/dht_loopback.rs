@@ -1085,12 +1085,12 @@ mod batch_store_admission {
 
     /// Drive one `BatchStore` from `client_sk` against a freshly spun-up
     /// server whose participating set is exactly `{client}` and whose
-    /// rate limiter is `rate_cfg`. Returns the decoded ack plus the
-    /// server's record store so the caller can assert on inserted state.
+    /// rate limiter is `rate_cfg`. Returns the decoded ack plus the record
+    /// store the handler hands out, so the caller can assert on inserted state.
     #[allow(clippy::too_many_lines)]
     async fn run_batch_store(
         client_sk: SecretKey,
-        hashes: Vec<[u8; 32]>,
+        entries: Vec<(ContentHash, Coverage, wire::OriginAttestation)>,
         rate_cfg: DhtRateLimitConfig,
     ) -> anyhow::Result<(wire::BatchStoreAck, Arc<Mutex<RecordStore>>, Arc<Metrics>)> {
         let server_sk = fresh_key();
@@ -1099,10 +1099,6 @@ mod batch_store_admission {
         let limiter = permissive_limiter(&metrics);
         let rate_limiter = Arc::new(DhtRateLimiter::new(&rate_cfg, Arc::clone(&metrics)));
         let metrics_handle = Arc::clone(&metrics);
-        let routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
-            *server_id.as_bytes(),
-        ))));
-        let records = empty_record_store();
 
         let client_id = client_sk.public();
         let mut active = std::collections::HashSet::new();
@@ -1110,16 +1106,15 @@ mod batch_store_admission {
         let participating_set: Arc<dyn ParticipatingSet> =
             Arc::new(decdn_node::dht::participating_set::ConfigParticipatingSet::new(active));
 
-        let handler = Arc::new(DhtHandler::with_routing(
+        let handler = Arc::new(DhtHandler::new(
             server_id,
-            routing,
             rate_limiter,
             limiter,
             Arc::clone(&metrics),
             participating_set,
             test_support::verifier(),
-            Arc::clone(&records),
         ));
+        let records = handler.record_store();
         let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_DHT.to_vec()]).await?;
         let server_ep_bg = server_ep.clone();
         let accept_task = tokio::spawn(async move {
@@ -1148,7 +1143,7 @@ mod batch_store_admission {
             .await
             .map_err(|e| anyhow::anyhow!("open_bi: {e}"))?;
         let req = wire::DhtMessage::BatchStore(wire::BatchStoreRequest {
-            entries: hashes.into_iter().map(entry).collect(),
+            entries,
             holder: NodeId::from_bytes(*client_id.as_bytes()),
         });
         let payload = encode_message(&req)?;
@@ -1185,8 +1180,9 @@ mod batch_store_admission {
         let client_sk = fresh_key();
         let holder = NodeId::from_bytes(*client_sk.public().as_bytes());
         let hashes: Vec<[u8; 32]> = (1u8..=5).map(|i| [i; 32]).collect();
+        let entries = hashes.iter().copied().map(entry).collect();
         let (ack, records, _metrics) =
-            run_batch_store(client_sk, hashes.clone(), permissive_rate_cfg()).await?;
+            run_batch_store(client_sk, entries, permissive_rate_cfg()).await?;
         assert_eq!(
             ack.results,
             vec![true; 5],
@@ -1205,6 +1201,43 @@ mod batch_store_admission {
         Ok(())
     }
 
+    /// Each entry of a batch stands on its own attestation: one that signs
+    /// another hash is refused in its place, and the valid entries around it
+    /// are stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn batch_store_refuses_only_the_unattested_entry() -> anyhow::Result<()> {
+        let client_sk = fresh_key();
+        let holder = NodeId::from_bytes(*client_sk.public().as_bytes());
+        let hash = |b: u8| ContentHash::from_bytes([b; 32]);
+        let (_, coverage, for_another_hash) = entry([9; 32]);
+        let entries = vec![
+            entry([1; 32]),
+            (hash(2), coverage, for_another_hash),
+            entry([3; 32]),
+        ];
+        let (ack, records, metrics) =
+            run_batch_store(client_sk, entries, permissive_rate_cfg()).await?;
+        assert_eq!(ack.results, vec![true, false, true]);
+        let mut store = records.lock().expect("records lock");
+        let mut holders = |b: u8| -> Vec<NodeId> {
+            store
+                .providers_at(&hash(b), 0, |_, _| true)
+                .into_iter()
+                .map(|p| p.node)
+                .collect()
+        };
+        assert_eq!(holders(1), vec![holder]);
+        assert_eq!(holders(2), vec![]);
+        assert_eq!(holders(3), vec![holder]);
+        let text = metrics.encode().unwrap();
+        assert!(
+            text.lines()
+                .any(|l| l == "decdn_dht_store_rejected_unattested_total 1"),
+            "{text}"
+        );
+        Ok(())
+    }
+
     /// Boundary: a 1-hash batch (`extra = n - 1 = 0`, no stage-2
     /// tokens) admits exactly the single hash — the `n == 1` edge of the
     /// `k = 1 + min(b, n-1)` arithmetic.
@@ -1213,7 +1246,7 @@ mod batch_store_admission {
         let client_sk = fresh_key();
         let holder = NodeId::from_bytes(*client_sk.public().as_bytes());
         let (ack, records, _metrics) =
-            run_batch_store(client_sk, vec![[0x42u8; 32]], permissive_rate_cfg()).await?;
+            run_batch_store(client_sk, vec![entry([0x42u8; 32])], permissive_rate_cfg()).await?;
         assert_eq!(ack.results, vec![true]);
         assert!(
             records
@@ -1389,6 +1422,12 @@ mod batch_store_admission {
             vec![false, false],
             "a non-participating publisher's batch must be fully rejected per-hash"
         );
+        let text = metrics.encode().unwrap();
+        assert!(
+            text.lines()
+                .any(|l| l == "decdn_dht_store_rejected_non_participating_total 2"),
+            "each refused hash counts:\n{text}"
+        );
         assert!(records.lock().expect("records lock").is_empty());
         conn.close(0u32.into(), b"bye");
         shutdown([], [&client_ep]).await?;
@@ -1413,7 +1452,8 @@ mod batch_store_admission {
             per_peer_burst: 4,
             max_tracked_per_peer: 4096,
         };
-        let (ack, records, metrics) = run_batch_store(client_sk, hashes.clone(), rate_cfg).await?;
+        let entries = hashes.iter().copied().map(entry).collect();
+        let (ack, records, metrics) = run_batch_store(client_sk, entries, rate_cfg).await?;
         assert_eq!(
             ack.results,
             vec![true, true, true, true, false, false],

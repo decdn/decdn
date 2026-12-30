@@ -354,6 +354,50 @@ fn fold_response_all_filters_compose() {
     assert_eq!(candidates, vec![nid(0x10), nid(0x12)]);
 }
 
+/// Only a peer that names a provider this node can pull from keeps the lookup
+/// from widening. The requester's own records, a peer that names the requester
+/// itself, and one that names a negative-cached holder do not.
+#[test]
+fn only_a_usable_provider_from_a_peer_counts_as_named() {
+    let target = h(0);
+    let (requester, peer) = (nid(0xFF), nid(0x40));
+    let (holder, refused) = (nid(0x05), nid(0x06));
+    let cache = NegativeCandidateCache::new();
+    cache.record_failure(refused, target);
+    for (responder, named, expected) in [
+        (requester, holder, false),
+        (peer, requester, false),
+        (peer, refused, false),
+        (peer, holder, true),
+    ] {
+        let mut state = LookupState::new(
+            &Arc::new(Mutex::new(RoutingTable::new(requester))),
+            &AllParticipating,
+            &target,
+            requester,
+            LookupConfig::default(),
+        );
+        let resp = decdn_protocol::dht::FindValueResponse {
+            hash: target,
+            providers: vec![provider(named)],
+            closer_nodes: closer(Vec::new()),
+        };
+        fold_response(
+            &target,
+            &AllParticipating,
+            &verifier(),
+            &cache,
+            resp,
+            responder,
+            &mut state,
+        );
+        assert_eq!(
+            state.peer_named_provider, expected,
+            "{responder} names {named}"
+        );
+    }
+}
+
 /// `have_enough_providers` is `>= k`, not `> k`. Pin the
 /// boundary so a regression at the comparison ships red.
 #[test]

@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Mutex;
 
 use alloy::signers::local::PrivateKeySigner;
 use bytes::Bytes;
@@ -8,6 +9,7 @@ use decdn_protocol::MIN_ATTESTATION_TTL_SEC;
 
 use super::*;
 use crate::attestations::{REFRESH_RETRY_US, SelfOrigin};
+use crate::dht::NodeId as DhtNodeId;
 use crate::dht::attestation::test_support::{NAMESPACE, ORIGIN, attest_at, verifier};
 
 const HOUR_US: u64 = 3_600_000_000;
@@ -394,4 +396,162 @@ async fn an_unseated_node_never_self_signs_on_refresh() {
     assert!(r.attestations.keep(hash, aged.clone()));
     r.refresh_due().await;
     assert_eq!(r.attestations.held(&hash, ns1()), Some(aged));
+}
+
+/// A buyer pool no refresh reaches: a DHT lookup pays nothing.
+#[derive(Debug)]
+struct NoBuyer;
+
+#[async_trait::async_trait]
+impl crate::buyer_pool::PoolOpener for NoBuyer {
+    async fn open_or_reuse_pool(
+        &self,
+        _provider_addr: alloy::primitives::Address,
+        _budget: Duration,
+    ) -> anyhow::Result<decdn_client::PoolContext> {
+        anyhow::bail!("no buyer pool")
+    }
+
+    fn record_progress(
+        &self,
+        _provider_addr: alloy::primitives::Address,
+        _pool_id: decdn_incentive::PoolId,
+        _write: decdn_client::buyer_pool::ProgressWrite,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("no buyer pool")
+    }
+}
+
+/// Wire `r` to a pull leg that knows no peer and whose own record store holds
+/// `attestation` for `hash` from one participating holder. Returns the
+/// endpoint to close.
+async fn wire_own_record(
+    r: &mut Refresher,
+    hash: [u8; 32],
+    attestation: decdn_protocol::OriginAttestation,
+) -> iroh::Endpoint {
+    use alloy::primitives::Address;
+
+    use crate::dht::participating_set::AllParticipating;
+    use crate::dht::{AttestedBy, RecordStore, RecordStoreConfig};
+
+    let deployment = decdn_incentive::Deployment {
+        chain_id: 1,
+        payment_pool: Address::repeat_byte(0x34),
+    };
+    let domain = crate::dht::attestation::test_support::domain();
+    let mut records = RecordStore::new(RecordStoreConfig::default());
+    let inserted = records.insert_at(
+        DhtNodeId::from_bytes([1; 32]),
+        DhtHash::from_bytes(hash),
+        decdn_protocol::Coverage::full(1),
+        AttestedBy {
+            attestation,
+            signer: ORIGIN.address(),
+        },
+        now_us(),
+        |_, _| true,
+    );
+    assert_eq!(inserted, crate::dht::InsertOutcome::Inserted);
+
+    let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .bind()
+        .await
+        .unwrap();
+    let self_id = DhtNodeId::from_bytes(*ep.id().as_bytes());
+    let connections = |alpn: &'static [u8]| {
+        decdn_client::Connections::with_options(
+            ep.clone(),
+            alpn,
+            Some(tokio::runtime::Handle::current()),
+            None,
+        )
+    };
+    let deps = NodeOriginDeps {
+        endpoint: ep.clone(),
+        connections: connections(decdn_protocol::ALPN_CLIENT),
+        dht_connections: connections(decdn_protocol::ALPN_DHT),
+        routing_table: Arc::new(Mutex::new(crate::dht::RoutingTable::new(self_id))),
+        record_store: Arc::new(Mutex::new(records)),
+        participating_set: Arc::new(AllParticipating),
+        attestations: Arc::clone(&r.attestations),
+        origin_directory: Arc::new(crate::dht::EmptyOriginDirectory),
+        buyer: Arc::new(NoBuyer),
+        buyer_pool: super::super::BuyerPool::choose(&[deployment], |_| false).unwrap(),
+        self_id,
+        stream_domain: domain.clone(),
+        bind_domain: domain,
+        local_rep: Arc::new(
+            decdn_reputation::LocalReputation::new(
+                decdn_reputation::LocalReputationConfig::default(),
+            )
+            .unwrap(),
+        ),
+        negative_cache: crate::dht::NegativeCandidateCache::new(),
+        candidate_cache: crate::dht::CandidateCache::new(),
+        metrics: Arc::clone(&r.metrics),
+        registry_regions: Arc::default(),
+        config: super::super::NodeOriginConfig {
+            open_fanout: 1,
+            pull_timeout: Duration::from_secs(1),
+            stall_window: Duration::from_secs(1),
+            min_throughput_bps: 0,
+            max_blob_size_bytes: 0,
+            max_rate_per_mb: 0,
+            upstream_pool_refresh: Duration::from_secs(1),
+            lookup: crate::dht::LookupConfig::default(),
+            serve_economics: Arc::new(crate::serve_economics::OffPolicy),
+            operator_shares: crate::fee_shares::OperatorShares::new(6_000),
+            frequency_estimator: None,
+            sell_rate_base: 0,
+            warming: Arc::new(crate::warming_allowance::WarmingAllowance::new(0, 0)),
+        },
+        ledgers: Arc::default(),
+        wedged_providers: Arc::default(),
+        engine: r.cache.clone(),
+    };
+    r.pull = Some(Arc::new(OnceLock::from(deps)));
+    ep
+}
+
+/// The value of `decdn_attestation_refreshed_dht_total`.
+fn refreshed_from_dht(metrics: &Metrics) -> bool {
+    let text = metrics.encode().unwrap();
+    text.lines()
+        .any(|l| l == "decdn_attestation_refreshed_dht_total 1")
+}
+
+/// A held blob with no attestation gets the one a DHT record carries, here a
+/// record in the node's own store, with no peer to ask.
+#[tokio::test]
+async fn a_wanted_hash_takes_the_attestation_a_dht_record_carries() {
+    let hash = blob_hash();
+    let backend: Arc<dyn Origin> = Arc::new(Holds(BLOB));
+    let (mut r, _dir) = refresher(None, vec![backend]).await;
+    r.cache.rescan_origins().await;
+    let recorded = attest_at(hash, now_us());
+    let ep = wire_own_record(&mut r, hash, recorded.clone()).await;
+    r.attestations.want(hash);
+    r.refresh_due().await;
+    assert_eq!(r.attestations.held(&hash, ns1()), Some(recorded));
+    assert!(refreshed_from_dht(&r.metrics));
+    ep.close().await;
+}
+
+/// A due attestation is refreshed from a DHT record that carries a fresher
+/// one, before any origin is asked.
+#[tokio::test]
+async fn a_due_attestation_takes_the_fresher_one_a_dht_record_carries() {
+    let hash = blob_hash();
+    let backend: Arc<dyn Origin> = Arc::new(Holds(BLOB));
+    let (mut r, _dir) = refresher(None, vec![backend]).await;
+    r.cache.rescan_origins().await;
+    let recorded = attest_at(hash, now_us());
+    let ep = wire_own_record(&mut r, hash, recorded.clone()).await;
+    let aged = attest_at(hash, now_us() - AGED_US);
+    assert!(r.attestations.keep(hash, aged));
+    r.refresh_due().await;
+    assert_eq!(r.attestations.held(&hash, ns1()), Some(recorded));
+    assert!(refreshed_from_dht(&r.metrics));
+    ep.close().await;
 }

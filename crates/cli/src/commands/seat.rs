@@ -14,6 +14,10 @@
 //! `OriginAssignment` set holds the operator (seated). A registered operator
 //! with no run that is backed or seated somewhere is an origin, not a lapsed
 //! operator.
+//!
+//! The two contracts are read apart: when only the seated namespaces cannot be
+//! read, the seat still carries every registry fact and says why the
+//! namespaces are missing ([`SeatsUnread`]).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -52,6 +56,10 @@ pub(crate) enum Participation {
     /// The operator is registered, holds no run, and is no origin: its
     /// deposit fell short of an epoch's burn, or never covered one.
     Lapsed,
+    /// The operator is registered and holds no run, the config backs no
+    /// namespace, and the namespaces that seat it could not be read: it is
+    /// lapsed, or an origin that needs no run.
+    NoRun,
 }
 
 impl Participation {
@@ -63,6 +71,83 @@ impl Participation {
             Self::Joining => "joining",
             Self::Origin => "origin",
             Self::Lapsed => "lapsed",
+            Self::NoRun => "no_run",
+        }
+    }
+}
+
+/// A contract that has no `function`, which this CLI calls: the two are from
+/// different versions. It sits in an error's context, so a caller finds it
+/// with `downcast_ref` and gives advice that a retry cannot replace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VersionMismatch {
+    /// The contract that was called.
+    pub(crate) contract: Address,
+    /// The function it does not have.
+    pub(crate) function: &'static str,
+}
+
+impl std::fmt::Display for VersionMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the contract at {} and this CLI are from different versions: the contract has no \
+             `{}`",
+            self.contract, self.function
+        )
+    }
+}
+
+/// Whether `err` says that the called contract does not have the function: the
+/// call reverted with no reason, or returned no data. An RPC or network fault
+/// is neither, and nor is a revert that carries a reason.
+fn lacks_function(err: &alloy::contract::Error) -> bool {
+    match err {
+        alloy::contract::Error::ZeroData(..) => true,
+        alloy::contract::Error::TransportError(e) => e.as_error_resp().is_some_and(|resp| {
+            (resp.code == 3 || resp.message.to_ascii_lowercase().contains("revert"))
+                && resp.as_revert_data().map_or_else(
+                    || !resp.message.contains("reverted:"),
+                    |data| data.is_empty(),
+                )
+        }),
+        _ => false,
+    }
+}
+
+/// The error of a read of `function` from `contract`, called with `args`: a
+/// [`VersionMismatch`] when the contract does not have the function.
+fn read_fault(
+    err: alloy::contract::Error,
+    contract: Address,
+    function: &'static str,
+    args: &str,
+) -> anyhow::Error {
+    let lacking = lacks_function(&err);
+    let err = anyhow::Error::new(err);
+    if lacking {
+        err.context(VersionMismatch { contract, function })
+    } else {
+        err.context(format!("failed to read {function}{args} from {contract}"))
+    }
+}
+
+/// Why the namespaces that seat an operator are missing from its [`Seat`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SeatsUnread {
+    /// The cause, on one line, with any RPC credentials stripped.
+    pub(crate) reason: String,
+    /// The `OriginAssignment` contract and this CLI are from different
+    /// versions, so a retry reads nothing either.
+    pub(crate) version_mismatch: bool,
+}
+
+impl SeatsUnread {
+    /// `err` as the reason of an unread seat list.
+    fn new(err: &anyhow::Error) -> Self {
+        Self {
+            reason: one_line(err),
+            version_mismatch: err.downcast_ref::<VersionMismatch>().is_some(),
         }
     }
 }
@@ -70,31 +155,55 @@ impl Participation {
 /// The namespaces an operator is an origin for, from two independent
 /// sources. Both lists are ascending, with no repeats and no `0`. They name
 /// the same namespaces on a well-configured origin.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OriginNamespaces {
     /// The namespaces the node config gives an origin backend for.
     pub(crate) backed: Vec<u64>,
     /// The namespaces whose `OriginAssignment.getOrigins` set holds the
-    /// operator.
-    pub(crate) seated: Vec<u64>,
+    /// operator, or why they could not be read.
+    pub(crate) seated: Result<Vec<u64>, SeatsUnread>,
+}
+
+impl Default for OriginNamespaces {
+    /// Backed and seated in no namespace.
+    fn default() -> Self {
+        Self {
+            backed: Vec::new(),
+            seated: Ok(Vec::new()),
+        }
+    }
 }
 
 impl OriginNamespaces {
-    /// The operator is backed or seated in at least one namespace.
-    pub(crate) const fn is_origin(&self) -> bool {
-        !self.backed.is_empty() || !self.seated.is_empty()
+    /// The operator is known to be backed or seated in at least one
+    /// namespace.
+    pub(crate) fn is_origin(&self) -> bool {
+        !self.backed.is_empty() || self.seated.as_ref().is_ok_and(|seated| !seated.is_empty())
     }
 
     /// Backed namespaces that do not seat the operator: the node holds a
-    /// backend there that no peer accepts attestations from.
+    /// backend there that no peer accepts attestations from. Empty while the
+    /// seats are unread.
     pub(crate) fn unseated(&self) -> Vec<u64> {
-        difference(&self.backed, &self.seated)
+        self.seated
+            .as_ref()
+            .map_or_else(|_| Vec::new(), |seated| difference(&self.backed, seated))
     }
 
     /// Seated namespaces with no backend: peers route there to an origin that
-    /// cannot serve.
+    /// cannot serve. Empty while the seats are unread.
     pub(crate) fn unbacked(&self) -> Vec<u64> {
-        difference(&self.seated, &self.backed)
+        self.seated
+            .as_ref()
+            .map_or_else(|_| Vec::new(), |seated| difference(seated, &self.backed))
+    }
+
+    /// The seated namespaces as [`format_namespaces`] gives them, or
+    /// `unread`.
+    pub(crate) fn format_seated(&self) -> String {
+        self.seated
+            .as_ref()
+            .map_or_else(|_| "unread".to_owned(), |seated| format_namespaces(seated))
     }
 }
 
@@ -186,7 +295,7 @@ pub(crate) struct Seat {
 
 impl Seat {
     /// Where the operator stands this epoch.
-    pub(crate) const fn participation(&self) -> Participation {
+    pub(crate) fn participation(&self) -> Participation {
         if !self.registered {
             Participation::Unregistered
         } else if self.participating {
@@ -195,6 +304,8 @@ impl Seat {
             Participation::Joining
         } else if self.origin.is_origin() {
             Participation::Origin
+        } else if self.origin.seated.is_err() {
+            Participation::NoRun
         } else {
             Participation::Lapsed
         }
@@ -241,7 +352,8 @@ impl Seat {
             lapsed: participation == Participation::Lapsed,
             origin: self.origin.is_origin(),
             backed_namespaces: self.origin.backed.clone(),
-            seated_namespaces: self.origin.seated.clone(),
+            seated_namespaces: self.origin.seated.clone().ok(),
+            seats_unread_reason: self.origin.seated.clone().err().map(|unread| unread.reason),
             participating_since: (self.participating_since != 0)
                 .then_some(self.participating_since),
             deposit_base: self.deposit.to_string(),
@@ -273,15 +385,19 @@ pub(crate) struct SeatView {
     pub(crate) participation: Participation,
     /// The operator participates in the current epoch.
     pub(crate) participating: bool,
-    /// The operator is registered, holds no run, and is no origin.
+    /// The operator is registered, holds no run, and is no origin. `false`
+    /// while `participation` is `no_run`.
     pub(crate) lapsed: bool,
-    /// The operator is backed or seated in at least one namespace, whether or
-    /// not it also participates.
+    /// The operator is known to be backed or seated in at least one namespace,
+    /// whether or not it also participates.
     pub(crate) origin: bool,
     /// The namespaces the node config gives an origin backend for, ascending.
     pub(crate) backed_namespaces: Vec<u64>,
-    /// The namespaces that seat the operator on-chain, ascending.
-    pub(crate) seated_namespaces: Vec<u64>,
+    /// The namespaces that seat the operator on-chain, ascending; `None` when
+    /// they could not be read.
+    pub(crate) seated_namespaces: Option<Vec<u64>>,
+    /// Why `seated_namespaces` is missing.
+    pub(crate) seats_unread_reason: Option<String>,
     /// The first epoch of the current run; `None` with no run.
     pub(crate) participating_since: Option<u64>,
     /// The projected deposit, in base units.
@@ -350,7 +466,9 @@ pub(crate) async fn read<P: Provider>(
 /// # Errors
 ///
 /// Any read fails, a page ends the list below the count, or a page does not
-/// answer one origin list for each namespace.
+/// answer one origin list for each namespace. A contract that does not have
+/// one of the two reads fails with a [`VersionMismatch`] in the error's
+/// context.
 pub(crate) async fn read_seated<P: Provider>(
     assignment: &OriginAssignment::OriginAssignmentInstance<P>,
     operator: Address,
@@ -368,7 +486,7 @@ pub(crate) async fn read_seated<P: Provider>(
         .block(block)
         .call()
         .await
-        .with_context(|| format!("failed to read assignedNamespaceCount from {at}"))?;
+        .map_err(|e| read_fault(e, at, "assignedNamespaceCount", ""))?;
     let count: u64 = count.saturating_to();
     let mut seated = Vec::new();
     let mut offset = 0u64;
@@ -378,9 +496,7 @@ pub(crate) async fn read_seated<P: Provider>(
             .block(block)
             .call()
             .await
-            .with_context(|| {
-                format!("failed to read assignedOrigins(offset={offset}) from {at}")
-            })?;
+            .map_err(|e| read_fault(e, at, "assignedOrigins", &format!("(offset={offset})")))?;
         let len = page.namespaceIds.len();
         anyhow::ensure!(
             page.origins.len() == len,
@@ -449,42 +565,65 @@ impl ChainTarget {
     }
 
     /// Read `operator`'s seat and the namespaces that seat it, within
-    /// `timeout`.
+    /// `timeout`. The namespaces fail apart: the seat then carries the
+    /// registry facts and a [`SeatsUnread`].
     ///
     /// # Errors
     ///
-    /// The endpoint does not parse, a read fails, or the reads take longer
-    /// than `timeout`.
+    /// The endpoint does not parse, a registry read fails, or the registry
+    /// reads take longer than `timeout`.
     pub(crate) async fn read(&self, operator: Address, timeout: Duration) -> anyhow::Result<Seat> {
         let provider = decdn_client::provider::build_read_provider(&self.rpc_url)?;
         let registry = OperatorRegistry::new(self.registry, &provider);
-        let reads = async {
-            let seated = async {
-                match self.origin_assignment {
-                    Some(at) => read_seated(&OriginAssignment::new(at, &provider), operator).await,
-                    None => Ok(Vec::new()),
-                }
+        let facts = answer_within(
+            timeout,
+            "registry",
+            self.registry,
+            read(&registry, operator),
+        );
+        let seated = async {
+            let Some(at) = self.origin_assignment else {
+                return Ok(Vec::new());
             };
-            let (seat, seated) = tokio::try_join!(read(&registry, operator), seated)?;
-            anyhow::Ok(Seat {
-                origin: OriginNamespaces {
-                    backed: self.backed.clone(),
-                    seated,
-                },
-                ..seat
-            })
-        };
-        // Boxed: the provider and the joined reads make a large future.
-        tokio::time::timeout(timeout, Box::pin(reads))
+            let assignment = OriginAssignment::new(at, &provider);
+            answer_within(
+                timeout,
+                "origin assignment contract",
+                at,
+                read_seated(&assignment, operator),
+            )
             .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "the registry at {} gave no answer within {} ms",
-                    self.registry,
-                    timeout.as_millis()
-                )
-            })?
+            .map_err(|e| SeatsUnread::new(&e))
+        };
+        // A registry failure ends the read at once; an origin-seat failure is
+        // a value beside the registry facts. Boxed: the provider and the
+        // joined reads make a large future.
+        let (seat, seated) =
+            Box::pin(async { tokio::try_join!(facts, async { anyhow::Ok(seated.await) }) }).await?;
+        Ok(Seat {
+            origin: OriginNamespaces {
+                backed: self.backed.clone(),
+                seated,
+            },
+            ..seat
+        })
     }
+}
+
+/// `read`, or an error that names `contract` at `at` when it takes longer than
+/// `timeout`.
+async fn answer_within<T>(
+    timeout: Duration,
+    contract: &str,
+    at: Address,
+    read: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::time::timeout(timeout, read).await.map_err(|_| {
+        anyhow::anyhow!(
+            "the {contract} at {at} gave no answer within {} ms",
+            timeout.as_millis()
+        )
+    })?
 }
 
 /// Read the seat of the operator a running node reports, on the chain the
@@ -534,7 +673,7 @@ pub(crate) fn format_token(amount: U256) -> String {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum SeatRead {
     /// The registry answered.
-    Ok(SeatView),
+    Ok(Box<SeatView>),
     /// It did not, or the command could not ask it; the reason says which.
     Unavailable {
         /// The first line of the cause.
@@ -545,7 +684,9 @@ pub(crate) enum SeatRead {
 /// The `seat=` line of `decdn node status`, as `key=value` tokens. TOKEN
 /// amounts are whole TOKEN: `deposit_token`, `burn_per_epoch_token`, and
 /// `rate_token_per_mbps`. An origin's line ends with `backed_namespaces=` and
-/// `seated_namespaces=`.
+/// `seated_namespaces=`. When the seated namespaces could not be read, every
+/// line ends with both, `seated_namespaces=unread` and a
+/// `seats_unread_reason=`.
 pub(crate) fn seat_line(seat: &Result<Seat, String>) -> String {
     let s = match seat {
         Ok(s) => s,
@@ -574,11 +715,15 @@ pub(crate) fn seat_line(seat: &Result<Seat, String>) -> String {
     if s.low_deposit() {
         line.push_str(" low_deposit=true");
     }
-    if s.origin.is_origin() {
+    let unread = s.origin.seated.as_ref().err();
+    if s.origin.is_origin() || unread.is_some() {
         line.push_str(" backed_namespaces=");
         line.push_str(&format_namespaces(&s.origin.backed));
         line.push_str(" seated_namespaces=");
-        line.push_str(&format_namespaces(&s.origin.seated));
+        line.push_str(&s.origin.format_seated());
+    }
+    if let Some(unread) = unread {
+        line = format!("{line} seats_unread_reason={:?}", unread.reason);
     }
     line
 }

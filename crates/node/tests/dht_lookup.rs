@@ -251,9 +251,11 @@ async fn prime_iroh_cache(
 
 fn lookup_cfg_for_test() -> LookupConfig {
     // Short round timeout so a wedged test fails fast instead of
-    // hanging out for the 8s production default.
+    // hanging out for the 8s production default. The final batch is on, as
+    // for a cache miss.
     LookupConfig {
         round_timeout: Duration::from_secs(3),
+        final_batch: true,
         ..LookupConfig::default()
     }
 }
@@ -847,14 +849,14 @@ async fn a_lookup_the_nearest_peers_cannot_answer_asks_one_final_batch() -> anyh
     );
 
     insert_record(&servers[11].records, target, *servers[11].id.as_bytes());
-    let without = LookupConfig {
-        final_batch: false,
-        ..lookup_cfg_for_test()
+    let unasked = LookupConfig {
+        round_timeout: Duration::from_secs(3),
+        ..LookupConfig::default()
     };
     assert_eq!(
-        client.find(target, without).await,
+        client.find(target, unasked).await,
         vec![],
-        "with the final batch off, a converged lookup stops"
+        "a caller that does not turn the final batch on gets none"
     );
     assert_eq!(
         client.find(target, lookup_cfg_for_test()).await,
@@ -865,7 +867,8 @@ async fn a_lookup_the_nearest_peers_cannot_answer_asks_one_final_batch() -> anyh
     tear_down(servers, client).await
 }
 
-/// A lookup that has a provider does not widen its search.
+/// A lookup that a peer gave a provider does not widen its search, also when
+/// the requester's own record names the same node.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lookup_with_a_provider_asks_no_final_batch() -> anyhow::Result<()> {
     let target = [0x3C; 32];
@@ -877,6 +880,52 @@ async fn a_lookup_with_a_provider_asks_no_final_batch() -> anyhow::Result<()> {
         client.find(target, lookup_cfg_for_test()).await,
         vec![servers[0].node()]
     );
+
+    insert_record(&client.own, target, *servers[0].id.as_bytes());
+    assert_eq!(
+        client.find(target, lookup_cfg_for_test()).await,
+        vec![servers[0].node()],
+        "a peer named the node the own record names"
+    );
+
+    tear_down(servers, client).await
+}
+
+/// The requester's own record does not stand in for a peer's answer: when the
+/// nearest peers name nobody, the final batch still runs, and the lookup
+/// returns the holder it finds beside the one the own record names.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_own_record_does_not_switch_off_the_final_batch() -> anyhow::Result<()> {
+    let target = [0x42; 32];
+    let servers = servers_by_distance(5, &target).await?;
+    let known: Vec<NodeId> = servers.iter().map(TestServer::node).collect();
+    let own = NodeId::from_bytes([0x01; 32]);
+    let client = LookupClient::new(&servers, &known, &[own]).await?;
+    insert_record(&client.own, target, *own.as_bytes());
+    insert_record(&servers[4].records, target, *servers[4].id.as_bytes());
+
+    let mut both = vec![own, servers[4].node()];
+    both.sort_unstable();
+    assert_eq!(client.find(target, lookup_cfg_for_test()).await, both);
+
+    tear_down(servers, client).await
+}
+
+/// A full set of own records ends the lookup before it asks a peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_set_of_own_records_asks_no_peer() -> anyhow::Result<()> {
+    let target = [0x43; 32];
+    let servers = servers_by_distance(1, &target).await?;
+    let own = NodeId::from_bytes([0x01; 32]);
+    let client = LookupClient::new(&servers, &[servers[0].node()], &[own]).await?;
+    insert_record(&client.own, target, *own.as_bytes());
+    insert_record(&servers[0].records, target, *servers[0].id.as_bytes());
+
+    let one_is_enough = LookupConfig {
+        k: std::num::NonZeroUsize::MIN,
+        ..lookup_cfg_for_test()
+    };
+    assert_eq!(client.find(target, one_is_enough).await, vec![own]);
 
     tear_down(servers, client).await
 }
@@ -895,6 +944,23 @@ async fn the_final_batch_ends_the_lookup() -> anyhow::Result<()> {
 
     assert_eq!(client.find(target, lookup_cfg_for_test()).await, vec![]);
     assert!(client.never_hit_the_round_ceiling());
+
+    // The farthest server does name the nearest one: a lookup that asks it in
+    // an ordinary round goes on to the nearest and finds the record.
+    let walker = LookupClient::new(&servers, &[servers[4].node()], &[]).await?;
+    assert_eq!(
+        walker.find(target, lookup_cfg_for_test()).await,
+        vec![servers[0].node()]
+    );
+    walker.ep.close().await;
+
+    // The final batch does ask the farthest server: a record it holds is
+    // found, and the lookup still stops short of the nearest server.
+    insert_record(&servers[4].records, target, *servers[4].id.as_bytes());
+    assert_eq!(
+        client.find(target, lookup_cfg_for_test()).await,
+        vec![servers[4].node()]
+    );
 
     tear_down(servers, client).await
 }

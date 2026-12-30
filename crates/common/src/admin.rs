@@ -100,8 +100,9 @@ pub struct HealthResponse {
     /// `node_id`) and, more usefully, for [`BindingStatus::Mismatch`], where it
     /// names the key to restore. `None` for `Unbound` and `Unknown`.
     pub bound_node_id: Option<String>,
-    /// Whether this node is in the on-chain participating set right now
-    /// (ADR 019 §Phase 4, criterion 1; #1030).
+    /// Whether this node's operator participates on-chain right now with this
+    /// node's id (ADR 019 §Phase 4, criterion 1; #1030). Another operator that
+    /// claims the same id does not make this `true`.
     ///
     /// Purely diagnostic. The daemon does **not** gate delivery on it — a node
     /// policing its own registration constrains only operators who were never

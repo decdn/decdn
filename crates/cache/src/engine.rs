@@ -5563,7 +5563,7 @@ impl CacheEngine {
     /// ([ADR 011](https://github.com/decdn/decdn/blob/main/adr/011-content-takedown.md)). Consumed by the DHT
     /// republish scheduler at startup and by its lag sweep (ADR 022
     /// § Bootstrap): every held blob's first re-publish time is drawn from
-    /// `uniform(0, 40 min)` per record, so the bootstrap `Store` rate matches
+    /// `uniform(0, 40 min)` per record, so the bootstrap publish rate matches
     /// steady-state by construction. The complementary
     /// [`Self::subscribe_inserts`] stream handles fresh commits and completed
     /// discovery blocks during steady state; the two together cover every blob

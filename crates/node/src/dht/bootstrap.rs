@@ -307,15 +307,15 @@ pub async fn run_join_lookup(
                 let active_now = participating_set.is_active(&self_node_id);
                 if was_active && !active_now {
                     tracing::warn!(
-                        "dht: this node left the participating set; it sends no Store, \
+                        "dht: this node left the participating set; it sends no BatchStore, \
                          self-lookup or bucket refresh until it participates again"
                     );
                     lookup_done = false;
                     warned = false;
                 } else if !was_active && active_now {
                     tracing::info!(
-                        "dht: this node joined the participating set; Store and bucket \
-                         refresh start at their next scheduled run"
+                        "dht: this node joined the participating set; BatchStore and \
+                         bucket refresh start at their next scheduled run"
                     );
                 }
                 was_active = active_now;

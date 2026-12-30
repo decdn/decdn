@@ -27,7 +27,7 @@ fn a_planned_cycle_groups_every_hash_under_each_of_its_closest_peers() {
     // A table with fewer than REPUBLISH_FANOUT (23) peers means every
     // peer is within the K+3 closest set of every hash, so each peer's
     // set must carry every drained hash exactly once — the grouping the
-    // tick path hands to `publish_batch`.
+    // tick path hands to `Publisher::publish`.
     let routing = table_of(&[0x10, 0x20, 0x30]);
     let s = RepublishScheduler::new();
     let now: u64 = 1_000_000_000;
@@ -176,10 +176,177 @@ fn schedule_first_of_a_waiting_hash_adds_no_entry() {
     let s = RepublishScheduler::new();
     s.schedule_first(h(1));
     s.schedule_first(h(1));
-    assert_eq!(s.heap.lock().unwrap().len(), 1);
+    assert_eq!(s.queue.lock().unwrap().new.len(), 1);
     assert_eq!(s.drain_due(now_us()), vec![h(1)]);
     s.schedule_first(h(1));
     assert_eq!(s.drain_due(now_us()), vec![h(1)], "a later event counts");
+}
+
+/// The due time `hash` has now.
+fn due_of(s: &RepublishScheduler, hash: ContentHash) -> Option<u64> {
+    s.scheduled.lock().unwrap().get(&hash).copied()
+}
+
+/// While refreshes are overdue, new hashes take half of a receiver's cycle and
+/// the refreshes the rest, so a steady stream of new hashes starves neither.
+#[test]
+fn new_hashes_and_overdue_records_share_a_cycle() {
+    let routing = table_of(&[0x10]);
+    let s = RepublishScheduler::new();
+    let now = now_us();
+    let new: Vec<_> = (0u8..40).rev().map(h).collect();
+    let overdue: Vec<_> = (100u8..140).map(h).collect();
+    for hash in &new {
+        s.schedule_first(*hash);
+    }
+    for (i, hash) in (0u64..).zip(&overdue) {
+        place(&s, *hash, now - 1_000 + i);
+    }
+    let mut last = None;
+    let mut at = now;
+    let mut cycle = || {
+        let drained = plan_cycle(&s, &routing, &AllParticipating, at, &mut last).0;
+        at += micros(CYCLE_MIN_SPACING);
+        drained
+    };
+    assert_eq!(
+        cycle(),
+        [&new[..NEW_HASH_SHARE], &overdue[..16]].concat(),
+        "each kind in its own order, new hashes as they arrived"
+    );
+    assert_eq!(cycle(), [&new[16..32], &overdue[16..32]].concat());
+    assert_eq!(cycle(), [&new[32..], &overdue[32..]].concat());
+}
+
+/// With no refresh overdue, new hashes fill the whole cycle, and they come
+/// before the look-ahead.
+#[test]
+fn new_hashes_take_the_room_overdue_records_leave() {
+    let routing = table_of(&[0x10]);
+    let s = RepublishScheduler::new();
+    let now = now_us();
+    for b in 0u8..40 {
+        s.schedule_first(h(b));
+    }
+    place(&s, h(100), now);
+    place(&s, h(101), now + 1);
+    let (drained, _) = plan_cycle(&s, &routing, &AllParticipating, now, &mut None);
+    let want: Vec<_> = (0u8..16)
+        .chain(std::iter::once(100))
+        .chain(16..31)
+        .map(h)
+        .collect();
+    assert_eq!(drained, want);
+    assert_eq!(due_of(&s, h(101)), Some(now + 1), "not pulled forward");
+}
+
+/// The lag is the wait of the record that waits longest, new or overdue.
+#[test]
+fn the_lag_is_the_longest_wait() {
+    let s = RepublishScheduler::new();
+    let now = now_us();
+    assert_eq!(s.lag(now), Duration::ZERO, "an empty schedule");
+    place(&s, h(1), now + 5_000_000);
+    assert_eq!(s.lag(now), Duration::ZERO, "nothing is due");
+    place(&s, h(2), now - 7_000_000);
+    assert_eq!(s.lag(now), Duration::from_secs(7));
+    s.queue
+        .lock()
+        .unwrap()
+        .new
+        .push_back((h(3), now - 9_000_000));
+    assert_eq!(s.lag(now), Duration::from_secs(7), "h(3) is a tombstone");
+    s.scheduled.lock().unwrap().insert(h(3), NEW_DUE_US);
+    s.queue
+        .lock()
+        .unwrap()
+        .new
+        .push_back((h(3), now - 9_000_000));
+    assert_eq!(s.lag(now), Duration::from_secs(9));
+    assert_eq!(s.drain_due(now), vec![h(3), h(2)]);
+    assert_eq!(s.lag(now), Duration::ZERO);
+}
+
+/// The value of the unlabeled metric `name` in the scrape text.
+fn metric(metrics: &crate::metrics::Metrics, name: &str) -> String {
+    let text = metrics.encode().unwrap();
+    text.lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+        .unwrap_or_else(|| panic!("{name} is not exported"))
+        .to_owned()
+}
+
+/// The metric carries the lag in seconds.
+#[test]
+fn the_reported_lag_reaches_the_metric() {
+    let metrics = crate::metrics::Metrics::new();
+    report_lag(Duration::from_millis(42_900), 1, &metrics);
+    assert_eq!(metric(&metrics, "decdn_dht_republish_lag_seconds"), "42");
+}
+
+/// Each refusal in a row doubles the wait, and after [`MAX_RETRIES`] retries a
+/// hash keeps its ordinary due time. An accepted record starts over.
+#[test]
+fn a_refused_hash_backs_off_and_then_waits_for_its_republish() {
+    let s = RepublishScheduler::new();
+    let far = now_us() + 100 * micros(STEADY_STATE_MAX);
+    let retry = || {
+        place(&s, h(1), far);
+        let before = now_us();
+        s.schedule_retry(h(1));
+        due_of(&s, h(1)).unwrap() - before
+    };
+    let slack = 1_000_000;
+    let check_backoff = || {
+        for n in 0..MAX_RETRIES {
+            let base = micros(RETRY_BASE) << n;
+            let wait = retry();
+            assert!(
+                (base..=2 * base + slack).contains(&wait),
+                "retry {n}: {wait}"
+            );
+        }
+    };
+    check_backoff();
+    place(&s, h(1), far);
+    s.schedule_retry(h(1));
+    assert_eq!(due_of(&s, h(1)), Some(far), "the retries are used up");
+    s.mark_announced(h(1));
+    check_backoff();
+    s.unschedule(&h(1));
+    check_backoff();
+}
+
+/// A retry only brings a hash forward: one that left the schedule stays out,
+/// and one that a cache event put first stays first.
+#[test]
+fn a_retry_neither_revives_nor_delays_a_hash() {
+    let s = RepublishScheduler::new();
+    s.schedule_retry(h(1));
+    assert!(s.is_empty());
+    s.schedule_first(h(2));
+    s.schedule_retry(h(2));
+    assert_eq!(due_of(&s, h(2)), Some(NEW_DUE_US));
+    assert_eq!(s.drain_due(now_us()), vec![h(2)]);
+}
+
+/// Cycles that become ready together leave one at a time.
+#[tokio::test(start_paused = true)]
+async fn the_send_gate_spaces_cycles_that_are_ready_together() {
+    let gate = SendGate::default();
+    let start = Instant::now();
+    let pass = || async {
+        gate.pass().await;
+        start.elapsed()
+    };
+    let (a, b, c) = tokio::join!(pass(), pass(), pass());
+    let spacing = CYCLE_MIN_SPACING.saturating_sub(CYCLE_SPACING_TOLERANCE);
+    assert_eq!(a, Duration::ZERO, "the first cycle does not wait");
+    assert!(b >= spacing && b < 2 * spacing, "{b:?}");
+    assert!(c >= 2 * spacing && c < 3 * spacing, "{c:?}");
+    tokio::time::advance(Duration::from_mins(1)).await;
+    let before = start.elapsed();
+    assert_eq!(pass().await, before, "nor does one after a quiet minute");
 }
 
 #[test]
@@ -214,7 +381,7 @@ fn drain_due_returns_only_past_entries() {
 
 #[test]
 fn drain_due_filters_via_scheduled_set() {
-    // Schedule h(1), then unschedule before drain — the heap entry
+    // Schedule h(1), then unschedule before drain — the queue entry
     // should be dropped silently rather than republished.
     let s = RepublishScheduler::new();
     s.schedule_with_offset(h(1), 0);
@@ -226,15 +393,15 @@ fn drain_due_filters_via_scheduled_set() {
 /// Place `hash` at an exact `due_us`, so a look-ahead test controls the
 /// order and spacing of due times rather than drawing them from jitter.
 fn place(s: &RepublishScheduler, hash: ContentHash, due_us: u64) {
-    let (mut heap, mut scheduled) = (s.heap.lock().unwrap(), s.scheduled.lock().unwrap());
+    let (mut queue, mut scheduled) = (s.queue.lock().unwrap(), s.scheduled.lock().unwrap());
     scheduled.insert(hash, due_us);
-    schedule_at(&mut heap, hash, due_us);
+    queue.push(hash, due_us);
 }
 
 /// A budget where every hash has the one receiver `nid(0x99)` — the
 /// N ≤ K+3 shape, where every hash goes to every peer.
-fn one_receiver(budget: &mut ReceiverBudget) -> impl FnMut(&ContentHash, bool) -> bool + '_ {
-    |hash, due| budget.admit(*hash, &[nid(0x99)], due)
+fn one_receiver(budget: &mut ReceiverBudget) -> impl FnMut(&ContentHash, Turn) -> bool + '_ {
+    |hash, turn| budget.admit(*hash, &[nid(0x99)], turn)
 }
 
 #[test]
@@ -323,13 +490,13 @@ fn a_refused_due_record_ends_the_cycle_and_heads_the_next_one() {
     // Every record goes to one receiver, but the last goes to another.
     let receiver = |hash: &ContentHash| nid(if *hash == h(40) { 0xB } else { 0xA });
     let mut budget = ReceiverBudget::default();
-    let first = s.drain_cycle(now, now, |hash, due| {
-        budget.admit(*hash, &[receiver(hash)], due)
+    let first = s.drain_cycle(now, now, |hash, turn| {
+        budget.admit(*hash, &[receiver(hash)], turn)
     });
     assert_eq!(first, (0u8..32).map(h).collect::<Vec<_>>());
     let mut budget = ReceiverBudget::default();
-    let second = s.drain_cycle(now, now, |hash, due| {
-        budget.admit(*hash, &[receiver(hash)], due)
+    let second = s.drain_cycle(now, now, |hash, turn| {
+        budget.admit(*hash, &[receiver(hash)], turn)
     });
     assert_eq!(second, (32u8..=40).map(h).collect::<Vec<_>>());
 }
@@ -355,19 +522,22 @@ fn a_tombstone_in_the_lookahead_window_is_skipped_and_not_charged() {
 fn receiver_budget_caps_each_receiver_independently() {
     let mut budget = ReceiverBudget::default();
     for b in 0..RECEIVER_CYCLE_CAP {
-        assert!(budget.admit(h(u8::try_from(b).unwrap()), &[nid(0xA)], false));
+        assert!(budget.admit(h(u8::try_from(b).unwrap()), &[nid(0xA)], Turn::Ahead));
     }
-    assert!(!budget.admit(h(0xE0), &[nid(0xA)], false), "A is full");
     assert!(
-        !budget.admit(h(0xE1), &[nid(0xA), nid(0xB)], false),
+        !budget.admit(h(0xE0), &[nid(0xA)], Turn::Ahead),
+        "A is full"
+    );
+    assert!(
+        !budget.admit(h(0xE1), &[nid(0xA), nid(0xB)], Turn::Ahead),
         "one full receiver refuses the hash"
     );
     assert!(
-        budget.admit(h(0xE2), &[nid(0xB)], false),
+        budget.admit(h(0xE2), &[nid(0xB)], Turn::Ahead),
         "B still has room"
     );
     assert!(
-        !budget.admit(h(0xE3), &[nid(0xA)], true),
+        !budget.admit(h(0xE3), &[nid(0xA)], Turn::Due),
         "the cap holds for a due record too"
     );
     let groups = budget.into_groups(&(0u8..=0xFF).map(h).collect());
@@ -382,8 +552,8 @@ fn receiver_budget_caps_each_receiver_independently() {
 #[test]
 fn receiver_budget_admits_only_a_due_hash_with_no_receivers() {
     let mut budget = ReceiverBudget::default();
-    assert!(!budget.admit(h(1), &[], false));
-    assert!(budget.admit(h(2), &[], true));
+    assert!(!budget.admit(h(1), &[], Turn::Ahead));
+    assert!(budget.admit(h(2), &[], Turn::Due));
     assert!(
         budget
             .into_groups(&[h(1), h(2)].into_iter().collect())
@@ -396,8 +566,8 @@ fn receiver_budget_groups_drop_hashes_the_due_time_gate_removed() {
     // An evicted or faulted hash leaves every set, and a receiver whose
     // set empties gets no batch.
     let mut budget = ReceiverBudget::default();
-    assert!(budget.admit(h(1), &[nid(0xA), nid(0xB)], true));
-    assert!(budget.admit(h(2), &[nid(0xB)], true));
+    assert!(budget.admit(h(1), &[nid(0xA), nid(0xB)], Turn::Due));
+    assert!(budget.admit(h(2), &[nid(0xB)], Turn::Due));
     let groups = budget.into_groups(&std::iter::once(h(2)).collect());
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[&nid(0xB)], vec![h(2)]);
@@ -1090,7 +1260,7 @@ fn schedule_steady_if_absent_schedules_a_hash_once() {
         !s.schedule_steady_if_absent(h(1)),
         "a scheduled hash is left alone"
     );
-    assert_eq!(s.heap.lock().map_or(usize::MAX, |h| h.len()), 1);
+    assert_eq!(s.queue.lock().map_or(usize::MAX, |q| q.timed.len()), 1);
 
     let deadline_us = now_us()
         .saturating_add(u64::try_from(STEADY_STATE_MAX.as_micros()).unwrap())
@@ -1157,7 +1327,7 @@ fn seed_cold_start_skips_already_scheduled_hashes() {
     // its own `seen` filter — so neither can observe the invariant
     // that actually matters here.
     assert_eq!(
-        s.heap.lock().map_or(usize::MAX, |h| h.len()),
+        s.queue.lock().map_or(usize::MAX, |q| q.timed.len()),
         5,
         "a re-seed must push no second heap entry"
     );
@@ -1195,7 +1365,7 @@ fn seed_cold_start_returns_only_newly_scheduled() {
     );
     assert_eq!(s.len(), 5);
     assert_eq!(
-        s.heap.lock().map_or(usize::MAX, |h| h.len()),
+        s.queue.lock().map_or(usize::MAX, |q| q.timed.len()),
         5,
         "the three overlapping hashes must not gain a second heap entry"
     );
@@ -1478,7 +1648,7 @@ async fn a_panicking_walk_consumes_the_queued_pass_and_releases_the_slot() -> an
 #[test]
 fn superseded_entry_does_not_drain_twice() {
     // The sweep-vs-eager and sweep-vs-tick races both end in this shape:
-    // one hash, two heap entries, the superseded one already overdue. Only
+    // one hash, two queue entries, the superseded one already overdue. Only
     // the authoritative due time may drain; resurrecting the stale entry
     // buys a spurious republish.
     //
@@ -1492,10 +1662,10 @@ fn superseded_entry_does_not_drain_twice() {
     let stale_due = now.saturating_sub(1_000_000);
     let live_due = now.saturating_add(3_600_000_000);
     {
-        let (mut heap, mut scheduled) = (s.heap.lock().unwrap(), s.scheduled.lock().unwrap());
+        let (mut queue, mut scheduled) = (s.queue.lock().unwrap(), s.scheduled.lock().unwrap());
         scheduled.insert(hash, live_due);
-        schedule_at(&mut heap, hash, stale_due);
-        schedule_at(&mut heap, hash, live_due);
+        queue.push(hash, stale_due);
+        queue.push(hash, live_due);
     }
 
     assert!(
@@ -1513,7 +1683,7 @@ fn superseded_entry_does_not_drain_twice() {
 
 #[test]
 fn unscheduled_tombstone_is_not_resurrected_by_a_later_seed() {
-    // Evict-then-re-cache. `unschedule` cannot remove the heap entry, so
+    // Evict-then-re-cache. `unschedule` cannot remove the queue entry, so
     // the tombstone must not drain the freshly scheduled hash ahead of its
     // own due time.
     let s = RepublishScheduler::new();
@@ -1532,9 +1702,9 @@ fn unscheduled_tombstone_is_not_resurrected_by_a_later_seed() {
     // Re-cached, scheduled strictly later than the tombstone.
     let fresh_due = tombstone_due.saturating_add(1);
     {
-        let (mut heap, mut scheduled) = (s.heap.lock().unwrap(), s.scheduled.lock().unwrap());
+        let (mut queue, mut scheduled) = (s.queue.lock().unwrap(), s.scheduled.lock().unwrap());
         scheduled.insert(hash, fresh_due);
-        schedule_at(&mut heap, hash, fresh_due);
+        queue.push(hash, fresh_due);
     }
 
     assert!(
@@ -1574,12 +1744,12 @@ fn a_poisoned_lock_does_not_wedge_the_scheduler() {
 
     let s = RepublishScheduler::new();
     let poisoned = catch_unwind(AssertUnwindSafe(|| {
-        let _heap = s.heap.lock().unwrap();
+        let _queue = s.queue.lock().unwrap();
         let _scheduled = s.scheduled.lock().unwrap();
         panic!("poison both scheduler locks while holding the guards");
     }));
     assert!(poisoned.is_err());
-    assert!(s.heap.is_poisoned());
+    assert!(s.queue.is_poisoned());
     assert!(s.scheduled.is_poisoned());
 
     // Schedule in the past so the drain is deterministic.
@@ -1831,21 +2001,30 @@ fn plan_now_is_empty(s: &RepublishScheduler) -> bool {
 /// The `(hash, coverage)` pairs of one `BatchStore`.
 type Batch = Vec<(ContentHash, Coverage)>;
 
+/// What a [`RecordingPeer`] answers a `BatchStore` with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// It accepts every record.
+    Accept,
+    /// It rejects every record.
+    Reject,
+    /// It reads the request and never replies.
+    Never,
+}
+
 /// A bare `cdn/dht/v1` peer that keeps every record a `BatchStore` carries, in
-/// arrival order, and every batch's size.
+/// arrival order, and when each batch arrived.
 struct RecordingPeer {
     ep: iroh::Endpoint,
     addr: std::net::SocketAddr,
     /// Streams the peer accepted.
     streams: Arc<std::sync::atomic::AtomicUsize>,
-    batches: Arc<Mutex<Vec<Batch>>>,
+    batches: Arc<Mutex<Vec<(std::time::Instant, Batch)>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl RecordingPeer {
-    /// Start a peer. With `answers`, it admits every record; without, it reads
-    /// each request and never replies.
-    async fn start(answers: bool) -> anyhow::Result<Self> {
+    async fn start(answer: Answer) -> anyhow::Result<Self> {
         let (ep, addr) = loopback_endpoint(
             iroh::SecretKey::generate(),
             vec![decdn_protocol::ALPN_DHT.to_vec()],
@@ -1862,7 +2041,7 @@ impl RecordingPeer {
                     tokio::spawn(async move {
                         while let Ok((send, recv)) = conn.accept_bi().await {
                             streams.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            tokio::spawn(Self::serve(send, recv, answers, Arc::clone(&batches)));
+                            tokio::spawn(Self::serve(send, recv, answer, Arc::clone(&batches)));
                         }
                     });
                 }
@@ -1880,8 +2059,8 @@ impl RecordingPeer {
     async fn serve(
         mut send: iroh::endpoint::SendStream,
         mut recv: iroh::endpoint::RecvStream,
-        answers: bool,
-        batches: Arc<Mutex<Vec<Batch>>>,
+        answer: Answer,
+        batches: Arc<Mutex<Vec<(std::time::Instant, Batch)>>>,
     ) {
         let frame = decdn_protocol::read_frame(&mut recv, decdn_protocol::MAX_DHT_FRAME)
             .await
@@ -1889,12 +2068,13 @@ impl RecordingPeer {
         let (msg, _) =
             decdn_protocol::decode_message::<decdn_protocol::DhtMessage>(&frame).unwrap();
         if let decdn_protocol::DhtMessage::BatchStore(req) = msg {
-            let results = vec![true; req.entries.len()];
+            let results = vec![answer == Answer::Accept; req.entries.len()];
+            let batch = req.entries.into_iter().map(|(h, c, _)| (h, c)).collect();
             batches
                 .lock()
                 .unwrap()
-                .push(req.entries.into_iter().map(|(h, c, _)| (h, c)).collect());
-            if answers {
+                .push((std::time::Instant::now(), batch));
+            if answer != Answer::Never {
                 let ack =
                     decdn_protocol::DhtMessage::BatchStoreAck(decdn_protocol::BatchStoreAck {
                         results,
@@ -1916,7 +2096,14 @@ impl RecordingPeer {
     }
 
     fn batches(&self) -> Vec<Batch> {
-        self.batches.lock().unwrap().clone()
+        let batches = self.batches.lock().unwrap();
+        batches.iter().map(|(_, batch)| batch.clone()).collect()
+    }
+
+    /// The time between one batch and the next, in arrival order.
+    fn gaps(&self) -> Vec<Duration> {
+        let batches = self.batches.lock().unwrap();
+        batches.windows(2).map(|w| w[1].0 - w[0].0).collect()
     }
 
     /// The coverage this peer holds for `hash`, once a batch carried it.
@@ -1967,6 +2154,8 @@ struct Loop {
     ep: iroh::Endpoint,
     /// Kept open: a closed channel ends the loop.
     _inserts: broadcast::Sender<iroh_blobs::Hash>,
+    scheduler: Arc<RepublishScheduler>,
+    metrics: Arc<crate::metrics::Metrics>,
     stop: CancellationToken,
     task: tokio::task::JoinHandle<()>,
 }
@@ -1991,22 +2180,25 @@ impl Loop {
         let (inserts, inserts_rx) = broadcast::channel(1024);
         seed(&scheduler, &inserts);
         let stop = CancellationToken::new();
+        let metrics = Arc::new(crate::metrics::Metrics::new());
         let task = tokio::spawn(run_republish(
             dht_conns(&ep),
             self_id,
             Arc::new(Mutex::new(table)),
             Arc::new(AllParticipating),
-            scheduler,
+            Arc::clone(&scheduler),
             cache.clone(),
             attestations,
             true,
-            Arc::new(crate::metrics::Metrics::new()),
+            Arc::clone(&metrics),
             inserts_rx,
             stop.clone(),
         ));
         Ok(Self {
             ep,
             _inserts: inserts,
+            scheduler,
+            metrics,
             stop,
             task,
         })
@@ -2044,40 +2236,33 @@ async fn insert_blobs(
 }
 
 /// A receiver that accepts each stream and never answers holds a request for
-/// the whole [`client::DHT_CLIENT_TIMEOUT`]. With such a receiver, and 40 new
-/// hashes to announce, an overdue record still reaches a live receiver within
-/// seconds.
+/// the whole [`client::DHT_CLIENT_TIMEOUT`]. The loop does not wait for it: the
+/// second cycle of a backlog reaches a live receiver before that timeout ends
+/// the first one.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_silent_receiver_does_not_delay_an_overdue_record() -> anyhow::Result<()> {
-    let silent = RecordingPeer::start(false).await?;
-    let live = RecordingPeer::start(true).await?;
+async fn a_silent_receiver_does_not_delay_the_next_cycle() -> anyhow::Result<()> {
+    let silent = RecordingPeer::start(Answer::Never).await?;
+    let live = RecordingPeer::start(Answer::Accept).await?;
     let cache_dir = tempfile::tempdir()?;
     let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
-    let hashes = insert_blobs(&cache, 41).await?;
-    let (overdue, inserted) = hashes.split_first().unwrap();
+    let hashes = insert_blobs(&cache, RECEIVER_CYCLE_CAP + 1).await?;
 
-    let publisher = Loop::start(&cache, &[&silent, &live], &hashes, |scheduler, inserts| {
-        place(scheduler, *overdue, now_us() - micros(COLD_START_MAX));
-        for hash in inserted {
-            inserts
-                .send(iroh_blobs::Hash::from_bytes(*hash.as_bytes()))
-                .unwrap();
+    let publisher = Loop::start(&cache, &[&silent, &live], &hashes, |scheduler, _| {
+        for hash in &hashes {
+            place(scheduler, *hash, now_us() - micros(COLD_START_MAX));
         }
     })
     .await?;
 
-    assert!(
-        eventually(|| live.coverage_of(overdue).is_some()).await,
-        "the overdue record must reach the live receiver"
-    );
+    assert!(eventually(|| live.batches().len() == 2).await);
+    let gaps = live.gaps();
+    assert!(gaps[0] < client::DHT_CLIENT_TIMEOUT * 3 / 4, "{gaps:?}");
     assert!(
         silent.streams.load(std::sync::atomic::Ordering::SeqCst) > 0,
         "the silent receiver was asked too"
     );
-    assert!(
-        live.batches().iter().all(|b| b.len() <= RECEIVER_CYCLE_CAP),
-        "every cycle keeps to the cap"
-    );
+    let sizes: Vec<usize> = live.batches().iter().map(Vec::len).collect();
+    assert_eq!(sizes, [RECEIVER_CYCLE_CAP, 1]);
 
     publisher.stop().await;
     silent.stop().await;
@@ -2085,11 +2270,93 @@ async fn a_silent_receiver_does_not_delay_an_overdue_record() -> anyhow::Result<
     Ok(())
 }
 
+/// A backlog of two full batches reaches a receiver a cycle apart, not one
+/// tick apart, and the metric says how late the loop runs until it caught up.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_loop_waits_out_the_spacing_between_cycles() -> anyhow::Result<()> {
+    let live = RecordingPeer::start(Answer::Accept).await?;
+    let cache_dir = tempfile::tempdir()?;
+    let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
+    let hashes = insert_blobs(&cache, 2 * RECEIVER_CYCLE_CAP).await?;
+    let publisher = Loop::start(&cache, &[&live], &hashes, |scheduler, _| {
+        for hash in &hashes {
+            place(scheduler, *hash, now_us() - micros(COLD_START_MAX));
+        }
+    })
+    .await?;
+
+    // The drain itself waits, not only the sending: the second half stays
+    // overdue for a cycle. Watch the backlog shrink rather than the batches,
+    // which arrive a dial and a build later.
+    let backlog_at_most = async |n: usize| {
+        while overdue_in(&publisher.scheduler) > n {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        std::time::Instant::now()
+    };
+    let lag = || -> u64 {
+        metric(&publisher.metrics, "decdn_dht_republish_lag_seconds")
+            .parse()
+            .unwrap()
+    };
+    let first = backlog_at_most(RECEIVER_CYCLE_CAP).await;
+    assert!(eventually(|| lag() >= COLD_START_MAX.as_secs()).await);
+    let second = backlog_at_most(0).await;
+    assert!(second - first >= Duration::from_millis(1_400));
+    assert!(eventually(|| lag() == 0).await);
+
+    assert!(eventually(|| live.batches().len() >= 2).await);
+    let gaps = live.gaps();
+    assert!(gaps[0] >= Duration::from_millis(1_500), "{gaps:?}");
+
+    publisher.stop().await;
+    live.stop().await;
+    Ok(())
+}
+
+/// How many hashes of `s` are due.
+fn overdue_in(s: &RepublishScheduler) -> usize {
+    let now = now_us();
+    let scheduled = s.scheduled.lock().unwrap();
+    scheduled.values().filter(|&&due_us| due_us <= now).count()
+}
+
+/// A new hash that its only receiver rejects comes back within minutes. It
+/// does not wait for an ordinary republish.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_hash_no_receiver_accepts_is_due_again_soon() -> anyhow::Result<()> {
+    let refusing = RecordingPeer::start(Answer::Reject).await?;
+    let cache_dir = tempfile::tempdir()?;
+    let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
+    let hash = insert_blobs(&cache, 1).await?[0];
+    let publisher = Loop::start(&cache, &[&refusing], &[hash], |_, inserts| {
+        inserts
+            .send(iroh_blobs::Hash::from_bytes(*hash.as_bytes()))
+            .unwrap();
+    })
+    .await?;
+
+    assert!(eventually(|| !refusing.batches().is_empty()).await);
+    let retry_by = now_us() + 3 * micros(RETRY_BASE);
+    let scheduler = Arc::clone(&publisher.scheduler);
+    assert!(
+        eventually(|| due_of(&scheduler, hash).is_some_and(|due| due < retry_by)).await,
+        "due {:?}, now {}",
+        due_of(&scheduler, hash),
+        now_us()
+    );
+    assert!(!scheduler.is_announced(&hash));
+
+    publisher.stop().await;
+    refusing.stop().await;
+    Ok(())
+}
+
 /// A new hash does not wait behind a backlog of overdue records: it is in the
 /// first batch a receiver gets.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_inserted_hash_goes_ahead_of_an_overdue_backlog() -> anyhow::Result<()> {
-    let live = RecordingPeer::start(true).await?;
+    let live = RecordingPeer::start(Answer::Accept).await?;
     let cache_dir = tempfile::tempdir()?;
     let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
     let hashes = insert_blobs(&cache, RECEIVER_CYCLE_CAP + 2).await?;
@@ -2118,33 +2385,120 @@ async fn an_inserted_hash_goes_ahead_of_an_overdue_backlog() -> anyhow::Result<(
     Ok(())
 }
 
+/// A [`Publisher`] over `ep` and `cache` that holds a live attestation for
+/// each of `attested`.
+fn publisher_over(
+    ep: &iroh::Endpoint,
+    cache: &decdn_cache::CacheEngine,
+    attested: &[ContentHash],
+) -> Publisher {
+    Publisher {
+        conns: dht_conns(ep),
+        self_node_id: NodeId::from_bytes(*ep.id().as_bytes()),
+        cache: cache.clone(),
+        attestations: attesting(attested),
+        scheduler: Arc::new(RepublishScheduler::new()),
+        metrics: Arc::new(crate::metrics::Metrics::new()),
+        gate: SendGate::default(),
+    }
+}
+
+/// Publish `hashes` to each of `peers`, each hash scheduled a steady-state gap
+/// away as [`run_republish`] leaves it.
+async fn publish_to(p: &Publisher, peers: &[&RecordingPeer], hashes: &[ContentHash]) {
+    for hash in hashes {
+        p.scheduler.schedule_steady(*hash);
+    }
+    let groups = peers.iter().map(|p| (p.id(), hashes.to_vec())).collect();
+    p.publish(hashes.to_vec(), groups).await;
+}
+
+/// Whether `hash` waits for a retry rather than for an ordinary republish.
+fn retries(p: &Publisher, hash: ContentHash) -> bool {
+    due_of(&p.scheduler, hash).unwrap() < now_us() + micros(STEADY_STATE_MIN) / 2
+}
+
 /// A hash the node serves no block of leaves the batch, and a set of only such
 /// hashes sends nothing: the record would advertise nothing a requester can
-/// fetch.
+/// fetch. No receiver refused it, so it is not retried.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_batch_leaves_out_a_hash_with_empty_coverage() -> anyhow::Result<()> {
-    let live = RecordingPeer::start(true).await?;
+    let live = RecordingPeer::start(Answer::Accept).await?;
     let ep = publisher_endpoint(&[&live]).await?;
-    let own = NodeId::from_bytes(*ep.id().as_bytes());
     let cache_dir = tempfile::tempdir()?;
     let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
     let held = insert_blobs(&cache, 1).await?[0];
     let absent = h(0xA5);
-    let attestations = attesting(&[held, absent]);
-    let publish = |hashes: Vec<ContentHash>| {
-        let groups = HashMap::from([(live.id(), hashes)]);
-        let (conns, cache, attestations) = (dht_conns(&ep), &cache, &attestations);
-        async move { publish_batch(&conns, own, cache, attestations, groups).await }
-    };
+    let p = publisher_over(&ep, &cache, &[held, absent]);
 
-    let outcome = publish(vec![absent]).await;
-    assert_eq!(outcome.accepted, 0);
+    publish_to(&p, &[&live], &[absent]).await;
     assert!(live.batches().is_empty(), "no block to advertise, no batch");
 
-    let outcome = publish(vec![absent, held]).await;
-    assert_eq!(outcome.accepted, 1);
-    assert_eq!(outcome.announced, HashSet::from([held]));
+    publish_to(&p, &[&live], &[absent, held]).await;
     assert_eq!(live.batches(), vec![vec![(held, Coverage::full(1))]]);
+    assert!(p.scheduler.is_announced(&held));
+    assert!(!p.scheduler.is_announced(&absent));
+    assert!(!retries(&p, held));
+    assert!(!retries(&p, absent));
+
+    ep.close().await;
+    live.stop().await;
+    Ok(())
+}
+
+/// One receiver that accepts a record is enough: the hash is announced and
+/// waits for its republish, and the metric counts the accepted record alone.
+/// Without one, or with an empty routing table, the hash is retried.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hash_is_retried_only_when_no_receiver_accepts_it() -> anyhow::Result<()> {
+    let live = RecordingPeer::start(Answer::Accept).await?;
+    let refusing = RecordingPeer::start(Answer::Reject).await?;
+    let ep = publisher_endpoint(&[&live, &refusing]).await?;
+    let cache_dir = tempfile::tempdir()?;
+    let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
+    let hashes = insert_blobs(&cache, 3).await?;
+    let (both, refused, unsent) = (hashes[0], hashes[1], hashes[2]);
+    let p = publisher_over(&ep, &cache, &hashes);
+
+    publish_to(&p, &[&live, &refusing], &[both]).await;
+    assert!(p.scheduler.is_announced(&both));
+    assert!(!retries(&p, both));
+    assert_eq!(metric(&p.metrics, "decdn_dht_store_published_total"), "1");
+
+    publish_to(&p, &[&refusing], &[refused]).await;
+    assert!(!p.scheduler.is_announced(&refused));
+    assert!(retries(&p, refused));
+
+    publish_to(&p, &[], &[unsent]).await;
+    assert!(retries(&p, unsent));
+    assert_eq!(metric(&p.metrics, "decdn_dht_store_published_total"), "1");
+
+    ep.close().await;
+    live.stop().await;
+    refusing.stop().await;
+    Ok(())
+}
+
+/// Two cycles whose records are ready at the same moment do not reach a
+/// receiver together: that would pass its per-peer burst.
+#[tokio::test(flavor = "multi_thread")]
+async fn cycles_that_are_ready_together_send_apart() -> anyhow::Result<()> {
+    let live = RecordingPeer::start(Answer::Accept).await?;
+    let ep = publisher_endpoint(&[&live]).await?;
+    let cache_dir = tempfile::tempdir()?;
+    let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
+    let hashes = insert_blobs(&cache, 2).await?;
+    let p = publisher_over(&ep, &cache, &hashes);
+
+    let peers = [&live];
+    tokio::join!(
+        publish_to(&p, &peers, &hashes[..1]),
+        publish_to(&p, &peers, &hashes[1..]),
+    );
+
+    let gaps = live.gaps();
+    assert_eq!(gaps.len(), 1);
+    assert!(gaps[0] >= Duration::from_millis(1_500), "{gaps:?}");
 
     ep.close().await;
     live.stop().await;
@@ -2152,29 +2506,26 @@ async fn a_batch_leaves_out_a_hash_with_empty_coverage() -> anyhow::Result<()> {
 }
 
 /// Content the node's own origin holds is advertised without a cached copy:
-/// the node serves every block of it, so its record covers every block.
-#[tokio::test(flavor = "multi_thread")]
+/// the node serves every block of it, so its record covers every block. Tiny
+/// blocks stand in for a large blob.
+#[tokio::test]
 async fn an_origin_held_hash_publishes_full_coverage() -> anyhow::Result<()> {
-    let live = RecordingPeer::start(true).await?;
+    let _blocks = decdn_protocol::override_discovery_block_bytes_for_test(1024);
+    let payload: &'static [u8] = &[0x5A; 3 * 1024];
+    let live = RecordingPeer::start(Answer::Accept).await?;
     let ep = publisher_endpoint(&[&live]).await?;
-    let own = NodeId::from_bytes(*ep.id().as_bytes());
     let cache_dir = tempfile::tempdir()?;
-    let cache = decdn_cache::CacheEngine::open(
-        cache_dir.path(),
-        vec![stub_origin(b"publish-origin-only", true)],
-        16,
-    )
-    .await?;
+    let cache =
+        decdn_cache::CacheEngine::open(cache_dir.path(), vec![stub_origin(payload, true)], 16)
+            .await?;
     cache.rescan_origins().await;
-    let origin_only = decdn_cache::Hash::new(b"publish-origin-only");
+    let origin_only = decdn_cache::Hash::new(payload);
     assert!(!cache.has(origin_only).await?, "not in the store");
     let hash = ContentHash::from_bytes(*origin_only.as_bytes());
 
-    let groups = HashMap::from([(live.id(), vec![hash])]);
-    let outcome = publish_batch(&dht_conns(&ep), own, &cache, &attesting(&[hash]), groups).await;
+    publish_to(&publisher_over(&ep, &cache, &[hash]), &[&live], &[hash]).await;
 
-    assert_eq!(outcome.announced, HashSet::from([hash]));
-    assert_eq!(live.coverage_of(&hash), Some(Coverage::full(1)));
+    assert_eq!(live.coverage_of(&hash), Some(Coverage::full(3)));
 
     ep.close().await;
     live.stop().await;

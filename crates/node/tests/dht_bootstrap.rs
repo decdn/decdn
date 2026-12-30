@@ -1128,7 +1128,7 @@ async fn sweep_scheduled_count(relay_foreign_namespaces: bool) -> anyhow::Result
     cache.rescan_origins().await;
 
     // Overflow before the receiver polls so `Lagged` is deterministic. Only
-    // `own` rides the channel, so the eager per-insert arm can never be what
+    // `own` rides the channel, so the cache-event arm can never be what
     // schedules `foreign`.
     let (inserts_tx, inserts_rx) = broadcast::channel::<iroh_blobs::Hash>(2);
     for _ in 0..4 {

@@ -32,7 +32,7 @@ fn seat() -> Seat {
 fn origin(backed: &[u64], seated: &[u64]) -> OriginNamespaces {
     OriginNamespaces {
         backed: backed.to_vec(),
-        seated: seated.to_vec(),
+        seated: Ok(seated.to_vec()),
     }
 }
 
@@ -227,7 +227,7 @@ fn the_view_carries_every_field() {
 
 #[test]
 fn seat_read_is_tagged() {
-    let ok = serde_json::to_value(SeatRead::Ok(seat().view())).unwrap();
+    let ok = serde_json::to_value(SeatRead::Ok(Box::new(seat().view()))).unwrap();
     assert_eq!(ok["state"], "ok");
     assert_eq!(ok["participation"], "participating");
     let no = serde_json::to_value(SeatRead::Unavailable {
@@ -403,8 +403,17 @@ async fn the_seat_read_takes_one_call_a_page_at_one_block() {
 
     let calls = asserter.take_requests();
     assert_eq!(calls.len(), 4, "the head, the count, then one call a page");
-    for call in calls.iter().skip(1).map(|r| format!("{r:?}")) {
+    let calls: Vec<String> = calls.iter().map(|r| format!("{r:?}")).collect();
+    for call in calls.iter().skip(1) {
         assert!(call.contains("0x2a"), "{call}");
+    }
+    for (call, offset) in calls.iter().skip(2).zip([0u64, 3]) {
+        let input = OriginAssignment::assignedOriginsCall {
+            offset: U256::from(offset),
+            limit: U256::from(ASSIGNED_ORIGINS_PAGE),
+        };
+        let input = alloy::hex::encode(input.abi_encode());
+        assert!(call.contains(&input), "offset {offset}: {call}");
     }
 }
 
@@ -426,4 +435,184 @@ async fn a_short_page_fails_the_seat_read() {
         let err = seated_of_one(&asserter).await.unwrap_err();
         assert!(format!("{err:#}").contains(want), "{err:#}");
     }
+}
+
+/// How a chain answers the `assignedOrigins` read.
+#[derive(Clone, Copy, Debug)]
+enum PageAnswer {
+    /// The JSON-RPC error with this code, message and revert data.
+    Error(i64, &'static str, Option<&'static str>),
+    /// An empty return, as from a contract whose fallback accepts any call.
+    NoData,
+    /// Nothing, for longer than any test waits.
+    Stall,
+    /// One namespace, `7`, that seats [`OPERATOR`].
+    Seated,
+}
+
+const OPERATOR: Address = Address::repeat_byte(0x0E);
+const ASSIGNMENT: Address = Address::repeat_byte(0x22);
+
+/// A chain whose registry answers `1` to every read, and whose origin
+/// assignment contract counts one namespace and answers its page with `page`.
+struct Chain {
+    page: PageAnswer,
+}
+
+impl wiremock::Respond for Chain {
+    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        let answer = |key: &str, value: serde_json::Value| {
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"jsonrpc": "2.0", "id": body["id"], key: value}))
+        };
+        if body["method"] == "eth_blockNumber" {
+            return answer("result", "0x2a".into());
+        }
+        let call = &body["params"][0];
+        let data = call["input"].as_str().or(call["data"].as_str()).unwrap();
+        let page = alloy::hex::encode_prefixed(OriginAssignment::assignedOriginsCall::SELECTOR);
+        if !data.starts_with(&page) {
+            return answer("result", format!("0x{:064x}", 1).into());
+        }
+        match self.page {
+            PageAnswer::Error(code, message, data) => answer(
+                "error",
+                serde_json::json!({"code": code, "message": message, "data": data}),
+            ),
+            PageAnswer::NoData => answer("result", "0x".into()),
+            PageAnswer::Stall => {
+                answer("result", "0x".into()).set_delay(Duration::from_secs(3_600))
+            }
+            PageAnswer::Seated => {
+                let row = (vec![U256::from(7u64)], vec![vec![OPERATOR]]);
+                let row = OriginAssignment::assignedOriginsCall::abi_encode_returns_tuple(&row);
+                answer("result", alloy::hex::encode_prefixed(row).into())
+            }
+        }
+    }
+}
+
+/// [`ChainTarget::read`] of [`OPERATOR`] on a chain that answers the page with
+/// `page`.
+async fn read_on(page: PageAnswer) -> anyhow::Result<Seat> {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(Chain { page })
+        .mount(&server)
+        .await;
+    let target = ChainTarget {
+        rpc_url: server.uri(),
+        registry: Address::repeat_byte(0x01),
+        origin_assignment: Some(ASSIGNMENT),
+        backed: Vec::new(),
+    };
+    target.read(OPERATOR, Duration::from_secs(2)).await
+}
+
+/// The answers of a contract that does not have `assignedOrigins`.
+const LACKING: [PageAnswer; 4] = [
+    PageAnswer::Error(3, "execution reverted", Some("0x")),
+    PageAnswer::Error(3, "execution reverted", None),
+    PageAnswer::Error(-32_000, "Execution reverted", None),
+    PageAnswer::NoData,
+];
+
+/// Faults that say nothing about the contract's version.
+const FAULTS: [PageAnswer; 5] = [
+    PageAnswer::Error(-32_005, "rate limited", None),
+    PageAnswer::Error(-32_000, "out of gas", None),
+    PageAnswer::Error(3, "execution reverted", Some("0xdeadbeef")),
+    PageAnswer::Error(3, "execution reverted: NotNow", None),
+    PageAnswer::Stall,
+];
+
+/// The seat read tells a contract that does not have `assignedOrigins` apart
+/// from every other fault, and keeps the registry facts in both cases.
+#[tokio::test]
+async fn an_origin_seat_fault_keeps_the_registry_facts() {
+    for (answers, mismatch) in [(&LACKING[..], true), (&FAULTS[..], false)] {
+        for &page in answers {
+            let seat = read_on(page).await.unwrap();
+            assert_eq!(seat.participation(), Participation::Participating);
+            assert_eq!(seat.deposit, U256::from(1u64), "{page:?}");
+            let unread = seat.origin.seated.unwrap_err();
+            assert_eq!(unread.version_mismatch, mismatch, "{page:?}: {unread:?}");
+            assert_eq!(
+                unread.reason.contains("different versions"),
+                mismatch,
+                "{page:?}: {unread:?}"
+            );
+            assert!(
+                unread.reason.contains(&ASSIGNMENT.to_string()),
+                "names the contract: {page:?}: {unread:?}"
+            );
+        }
+    }
+    let seat = read_on(PageAnswer::Seated).await.unwrap();
+    assert_eq!(seat.origin.seated, Ok(vec![7]));
+}
+
+/// A registry that gives no answer has no facts to keep.
+#[tokio::test]
+async fn a_registry_fault_fails_the_seat_read() {
+    let target = ChainTarget {
+        rpc_url: "http://127.0.0.1:1".to_owned(),
+        registry: Address::repeat_byte(0x01),
+        origin_assignment: Some(ASSIGNMENT),
+        backed: Vec::new(),
+    };
+    let err = target
+        .read(OPERATOR, Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("registry"), "{err:#}");
+}
+
+/// With the seats unread, a registered operator with no run is not called
+/// lapsed, and the line, the view and the mismatch lists do not read the gap
+/// as "seated nowhere".
+#[test]
+fn unread_seats_are_not_read_as_none() {
+    let unread = |backed: &[u64]| OriginNamespaces {
+        backed: backed.to_vec(),
+        seated: Err(SeatsUnread {
+            reason: "no \"rpc\"".to_owned(),
+            version_mismatch: false,
+        }),
+    };
+    let no_run = Seat {
+        participating: false,
+        participating_since: 0,
+        origin: unread(&[]),
+        ..seat()
+    };
+    assert_eq!(no_run.participation(), Participation::NoRun);
+    let view = serde_json::to_value(no_run.view()).unwrap();
+    assert_eq!(view["participation"], "no_run");
+    assert_eq!(view["lapsed"], false);
+    assert!(view["seated_namespaces"].is_null(), "{view}");
+    assert_eq!(view["seats_unread_reason"], "no \"rpc\"");
+    let line = seat_line(&Ok(no_run.clone()));
+    assert!(line.starts_with("seat=no_run since_epoch=none "), "{line}");
+    assert!(
+        line.ends_with(
+            " backed_namespaces=none seated_namespaces=unread \
+             seats_unread_reason=\"no \\\"rpc\\\"\""
+        ),
+        "{line}"
+    );
+
+    let backed = Seat {
+        origin: unread(&[7]),
+        ..no_run
+    };
+    assert_eq!(backed.participation(), Participation::Origin);
+    assert!(backed.origin.unseated().is_empty());
+    assert!(backed.origin.unbacked().is_empty());
+    let running = Seat {
+        origin: unread(&[]),
+        ..seat()
+    };
+    assert_eq!(running.participation(), Participation::Participating);
 }

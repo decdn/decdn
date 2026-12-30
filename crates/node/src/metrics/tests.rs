@@ -867,6 +867,7 @@ fn observability_counters_export_at_zero() {
         "decdn_dht_lookup_dial_timeouts_total",
         "decdn_dht_lookup_round_ceiling_total",
         "decdn_dht_store_published_total",
+        "decdn_dht_republish_lag_seconds",
         "decdn_dht_routing_table_size",
         "decdn_dht_bucket_refresh_failures_total",
         "decdn_dht_bootstrap_find_node_failures_total",

@@ -10,7 +10,8 @@
 //! The provider set starts with the records this node itself stores for the
 //! target: a node that is among the closest to a hash receives its records,
 //! and no peer names a node its own records. They pass the filters below like
-//! any answer, and the network rounds run all the same.
+//! any answer, and they count toward K: when they alone name K providers, no
+//! network round runs.
 //!
 //! ## Termination
 //!
@@ -23,10 +24,12 @@
 //!
 //! Convergence means the lookup reached the peers nearest the target, not that
 //! it asked every peer that stores a record: a publisher sends a record to K+3
-//! peers, and a round asks α. So a lookup that converges with no provider and
-//! a round to spare asks up to [`FINAL_BATCH_ROUNDS`] × α of the nearest
-//! remaining candidates at once, and stops whatever they answer
-//! ([`LookupConfig::final_batch`]).
+//! peers, and a round asks α. So a lookup that converges when no peer has
+//! named a provider, with a round to spare, asks up to
+//! [`FINAL_BATCH_ROUNDS`] × α of the nearest remaining candidates at once, and
+//! stops whatever they answer. It runs only for a caller that turns
+//! [`LookupConfig::final_batch`] on. This node's own records do not count
+//! here: they say nothing about what the peers hold.
 //!
 //! The empty-providers
 //! convergence case lets the caller fall back to the on-chain
@@ -158,9 +161,10 @@ pub struct LookupConfig {
     /// Per-round timeout — applied around the `JoinSet` drain so a
     /// slow / hanging peer doesn't wedge the iteration.
     pub round_timeout: Duration,
-    /// Whether a lookup that converges with no provider asks one final batch
-    /// of the nearest remaining candidates. A caller that repeats the lookup
-    /// on a schedule leaves it off.
+    /// Whether a lookup that converges when no peer has named a provider asks
+    /// one final batch of the nearest remaining candidates. Off by default: a
+    /// cache miss turns it on, and a task that repeats its lookups leaves it
+    /// off.
     pub final_batch: bool,
 }
 
@@ -170,7 +174,7 @@ impl Default for LookupConfig {
             alpha: DEFAULT_ALPHA,
             k: DEFAULT_K,
             round_timeout: DEFAULT_ROUND_TIMEOUT,
-            final_batch: true,
+            final_batch: false,
         }
     }
 }
@@ -184,7 +188,7 @@ impl Default for LookupConfig {
 ///
 /// `own_records` is this node's own record store. Its live records for
 /// `target` seed the provider set, through the same filters as a peer's
-/// answer.
+/// answer, and K of them end the lookup before it asks a peer.
 ///
 /// The function never panics or returns `Err`. Per-peer RPC
 /// failures are classified: transport-level failures are absorbed
@@ -336,11 +340,11 @@ fn seed_own_records(
     process_response(ctx, own, ctx.requester_id, state);
 }
 
-/// Ask the nearest remaining candidates once more when a converged lookup has
-/// no provider, and fold their answers into `state`. The caller stops
-/// afterwards whatever they answer. Returns whether a batch ran.
+/// Ask the nearest remaining candidates once more when a lookup converged and
+/// no peer named a provider, and fold their answers into `state`. The caller
+/// stops afterwards whatever they answer. Returns whether a batch ran.
 async fn run_final_batch(ctx: &LookupCtx<'_>, state: &mut LookupState) -> bool {
-    if !ctx.cfg.final_batch || state.provider_count() > 0 {
+    if !ctx.cfg.final_batch || state.peer_named_provider {
         return false;
     }
     let batch = state.pick_round_batch(ctx.cfg.alpha.get().saturating_mul(FINAL_BATCH_ROUNDS));
@@ -584,8 +588,11 @@ fn fold_response(
             Some(origin) => {
                 state.origins.insert(origin);
                 state.note_attestation(&p.attestation);
-                if openable.contains(&p.node) {
-                    state.record_provider(p.node, p.coverage);
+                if openable.contains(&p.node)
+                    && state.record_provider(p.node, p.coverage)
+                    && responder != state.requester_id
+                {
+                    state.peer_named_provider = true;
                 }
             }
             None => dropped = dropped.saturating_add(1),
@@ -676,6 +683,10 @@ struct LookupState {
     /// folded `Coverage`. Insertion order preserved; randomisation happens
     /// at return time.
     providers: IndexMap<NodeId, Coverage>,
+    /// Whether a peer's answer named a provider that survived the filters.
+    /// The requester's own records fold in as an answer of its own and leave
+    /// this unset.
+    peer_named_provider: bool,
     /// Seated origins named by the valid attestations seen so far.
     origins: IndexSet<Address>,
     /// Each distinct attestation's verdict, so one repeated across answers
@@ -712,6 +723,7 @@ impl LookupState {
             candidates: BTreeMap::new(),
             queried: HashSet::new(),
             providers: IndexMap::new(),
+            peer_named_provider: false,
             origins: IndexSet::new(),
             verdicts: HashMap::new(),
             freshest: None,
@@ -825,15 +837,17 @@ impl LookupState {
     }
 
     /// Insert `peer` into the provider survivor set (or refresh its
-    /// coverage if already present). Rejects `requester_id`.
+    /// coverage if already present). Rejects `requester_id`, and returns
+    /// whether it kept `peer`.
     /// `IndexMap::insert` handles dedup and insertion-order preservation —
     /// re-inserting an existing key updates its value in place without
     /// moving it — in one step.
-    fn record_provider(&mut self, peer: NodeId, coverage: Coverage) {
+    fn record_provider(&mut self, peer: NodeId, coverage: Coverage) -> bool {
         if peer == self.requester_id {
-            return;
+            return false;
         }
         self.providers.insert(peer, coverage);
+        true
     }
 
     /// The seated origin `attestation` names for the target, or `None` when

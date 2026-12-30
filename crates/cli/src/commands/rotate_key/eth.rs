@@ -24,7 +24,9 @@
 //! - The old address is marked migrated and can never register again.
 //! - Each origin seat moves at a prune. After the migration the command reads
 //!   every `OriginAssignment` namespace that still seats the old address and
-//!   sends one `pruneInactiveOrigin(namespace, old)` for each. The contract
+//!   sends one `pruneInactiveOrigin(namespace, old)` for each. It also reads
+//!   them before the migration, and sends nothing when that read fails, so it
+//!   never moves the registration away from seats it cannot see. The contract
 //!   moves each seat to the new address. The receipt gives one `state` per
 //!   namespace. The command needs an `OriginAssignment` address
 //!   (`--origin-assignment-address` or `blockchain.origin_assignment_address`).
@@ -61,7 +63,7 @@ use decdn_incentive::tx::SendOutcome;
 
 use crate::commands::deposit::tx_hex;
 use crate::commands::rotate_key::confirm_or_bail;
-use crate::commands::seat::{format_namespaces, read_seated};
+use crate::commands::seat::{VersionMismatch, format_namespaces, read_seated};
 use crate::commands::{chain_ctx, terms};
 
 /// The preimage of the registry's `MIGRATE_TAG`, the domain tag of the
@@ -134,6 +136,22 @@ pub(crate) async fn run(
     }
 
     if plan.phase == Phase::Migrate {
+        // The seats are read again after the migration, because they can change
+        // while it confirms. This read proves that they can be read at all.
+        if let Some(assignment) = &assignment
+            && let Err(err) = read_seats(assignment, old_operator).await
+        {
+            let advice = if err.is::<VersionMismatch>() {
+                "use a `decdn` release that matches the deployed contracts, or correct the \
+                 OriginAssignment address"
+            } else {
+                "check the RPC endpoint, then re-run this command"
+            };
+            return Err(err.context(format!(
+                "the origin seats of the old address could not be read, so this command sent \
+                 nothing: {advice}"
+            )));
+        }
         confirm_or_bail(
             |w| write_disclosure(w, &plan, seats.assignment),
             "migration",
@@ -400,10 +418,17 @@ async fn move_seats<P: Provider + Clone>(
     old_operator: Address,
     seats: &mut SeatMoves,
 ) -> anyhow::Result<()> {
-    let read = read_seats(assignment, old_operator).await.context(
-        "the registration moved, but the origin seats could not be read; re-run this command \
-         to move them",
-    )?;
+    let read = read_seats(assignment, old_operator).await.map_err(|err| {
+        let advice = if err.is::<VersionMismatch>() {
+            "to move them, run this command from a `decdn` release that matches the deployed \
+             contracts, or correct the OriginAssignment address"
+        } else {
+            "re-run this command to move them"
+        };
+        err.context(format!(
+            "the registration moved, but the origin seats could not be read; {advice}"
+        ))
+    })?;
     prune_each(assignment, old_operator, seats.seats.insert(read)).await
 }
 

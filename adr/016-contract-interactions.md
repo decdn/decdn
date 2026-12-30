@@ -145,7 +145,7 @@ This section is the canonical list of governance parameters. Every tunable param
 | Epoch length | 7 days |
 | `MAX_DECLARED_MBPS` | 1,000,000 Mbps |
 | `MAX_MULTIADDR_SIZE` | 1024 bytes |
-| `MAX_ORIGINS_PER_NAMESPACE` | 10 (bounds the `getOrigins` copy that nodes read) |
+| `MAX_ORIGINS_PER_NAMESPACE` | 10 (bounds the seat lists that nodes read) |
 | `pauseDeadline` | 365 days after each contract's construction |
 
 No contract limits the multiaddr update rate or the namespaces of a publisher.

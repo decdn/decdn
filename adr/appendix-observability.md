@@ -97,6 +97,7 @@ The node reads chain state with `eth_call` only, one refresh loop per projection
 | `increase(decdn_blacklist_ledger_poll_failures_total[1h])` | > 0 | > 0 sustained | New takedowns wait. Check the provider's `eth_call` path and its `safe` block support. |
 | `increase(decdn_operator_registry_resync_failures_total[1h])` | > 0 | > 0 sustained | Registry refreshes fail. Check the provider's `eth_call` path. |
 | `increase(decdn_origin_seat_reseed_failures_total[1h])` | > 0 | > 0 sustained | Origin-seat refreshes fail. Check the provider's `eth_call` path. |
+| `decdn_dht_republish_lag_seconds` | `>= 600` for 10 m | — | The node announces its blobs too late, so their DHT records expire. It holds more blobs than it can keep announced ([ADR 022 § STORE Flow](022-content-discovery.md#store-flow-cache-event--dht-publish)). |
 | `increase(decdn_chain_snapshot_head_fallbacks_total[1h])` | >= 6 | — | Snapshot reads pin at the head, with no protection against upstream lag. Use a provider that keeps state at least 256 blocks back. |
 
 The `> 0` guard on each timestamp alert is required, because the gauge reads `0` until bootstrap completes.

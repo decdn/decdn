@@ -43,7 +43,7 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use crate::dht::chain_projection::with_lock;
 use crate::dht::{
     AttestationVerifier, AttestedBy, AuthenticatedNodeId, DhtRateLimiter, NodeId, ParticipatingSet,
-    RecordStore, RoutingTable,
+    RecordStore, RecordStoreConfig, RoutingTable,
 };
 use crate::dispatch::ConnectionLimiter;
 use crate::metrics::Metrics;
@@ -136,7 +136,7 @@ pub struct DhtHandler {
     /// two index updates) with no awaits.
     records: Arc<Mutex<RecordStore>>,
     /// Cached participating set consulted on every `BatchStore` admission
-    /// (ADR 022 §STORE Flow line 140). `Arc<dyn ParticipatingSet>` so the
+    /// (ADR 022 §STORE Flow). `Arc<dyn ParticipatingSet>` so the
     /// handler is indifferent to the source: the daemon injects the
     /// chain-backed projection of `OperatorRegistry`, tests inject an
     /// in-memory set.
@@ -164,7 +164,10 @@ impl DhtHandler {
     /// protocol (ADR 022).
     pub const ALPN: &'static [u8] = ALPN_DHT;
 
-    /// Construct a handler. The routing table is empty at construction; the
+    /// Construct a handler with its own record store, sized from the ADR 022
+    /// defaults. The runtime's other readers take it from
+    /// [`Self::record_store`], so they read the one the peers' records reach.
+    /// The routing table is empty at construction; the
     /// runtime's DHT bootstrap fills it from the on-chain participating set, and the
     /// handler additionally updates the table from every incoming
     /// request's authenticated `NodeId` once it knows the peer is
@@ -177,11 +180,11 @@ impl DhtHandler {
         metrics: Arc<Metrics>,
         participating_set: Arc<dyn ParticipatingSet>,
         verifier: AttestationVerifier,
-        records: Arc<Mutex<RecordStore>>,
     ) -> Self {
         let routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
             *self_id.as_bytes(),
         ))));
+        let records = Arc::new(Mutex::new(RecordStore::new(RecordStoreConfig::default())));
         Self {
             self_id,
             routing,
@@ -194,8 +197,8 @@ impl DhtHandler {
         }
     }
 
-    /// Construct with a pre-built routing table, for a test that seeds the
-    /// table before the handler goes live.
+    /// Construct with a pre-built routing table and record store, for a test
+    /// that seeds them before the handler goes live.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     #[allow(clippy::too_many_arguments)] // wiring struct; each arg is distinct runtime state.
@@ -227,6 +230,14 @@ impl DhtHandler {
     #[must_use]
     pub fn routing_table(&self) -> Arc<Mutex<RoutingTable>> {
         Arc::clone(&self.routing)
+    }
+
+    /// Shared handle to the store this handler keeps peers' records in, for the
+    /// expiry sweep, the admin status and this node's own lookups, which start
+    /// from these records.
+    #[must_use]
+    pub fn record_store(&self) -> Arc<Mutex<RecordStore>> {
+        Arc::clone(&self.records)
     }
 
     // Linear protocol sequence: keeps the ADR 005 error-code mapping and the
@@ -558,7 +569,8 @@ impl DhtHandler {
     ///    `false` without per-hash processing.
     /// 3. **Per-hash admission.** For each of the first `k` hashes: the
     ///    participating-set filter (batch-level holder, so the result is the
-    ///    same for all hashes) then a receiver-anchored
+    ///    same for all hashes), then the origin attestation (ADR 022
+    ///    § Origin Attestation), then a receiver-anchored
     ///    [`RecordStore::insert_at`] sharing one `receive_us` for the
     ///    whole batch (ADR 022 §Content Records and TTL — a batch must
     ///    not have internally inconsistent TTLs).
@@ -609,9 +621,8 @@ impl DhtHandler {
         let active = self.participating_set.is_active(&req.holder);
         if !active {
             // Once per rejected hash, so the counter reads in records like
-            // the other per-hash outcomes. A sustained rate without matching
-            // `dht_store_accepted` growth signals a publisher rotating fresh
-            // NodeIds to spam records.
+            // the other per-hash outcomes. A sustained rate means publishers
+            // outside the participating set keep sending records.
             for _ in 0..k {
                 self.metrics.dht_store_rejected_non_participating();
             }
@@ -637,6 +648,20 @@ impl DhtHandler {
         } else {
             Vec::new()
         };
+        // One line per batch, not per record. Empty when the participation
+        // filter rejected the batch, which logged its own line.
+        let mut unattested = entries
+            .iter()
+            .zip(&attested)
+            .filter_map(|((hash, _, _), attested)| attested.is_none().then_some(hash));
+        if let Some(first) = unattested.next() {
+            tracing::debug!(
+                holder = ?req.holder,
+                count = unattested.count().saturating_add(1),
+                first = %first,
+                "dht BatchStore: records without a valid origin attestation rejected"
+            );
+        }
         // Lock the record store once for the whole batch: the loop has no
         // `.await`, so per-hash locking would just add 192× lock/unlock
         // churn and, on a poisoned mutex, log the error once per hash.
