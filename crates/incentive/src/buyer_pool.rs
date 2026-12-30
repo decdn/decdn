@@ -63,43 +63,34 @@ pub struct BuyerLaneProgress {
 
 impl BuyerLaneProgress {
     /// The progress a lane holds after advancing from `recorded` to the
-    /// cumulative `totals`. Totals may stay equal (an idempotent re-record) or
-    /// rise, never fall. A lane with no `recorded` progress accepts any totals.
+    /// cumulative `totals`. The amount may stay equal (an idempotent re-record)
+    /// or rise, never fall. A lane with no `recorded` progress accepts any
+    /// totals.
+    ///
+    /// The byte count is a statistic, so it never refuses an advance: the lane
+    /// keeps the larger count. Two runs on one lane can each count only their
+    /// own bytes while the later one signs the higher amount.
     ///
     /// # Errors
     ///
-    /// Returns [`BuyerProgressError`] if either total is below the recorded
-    /// value.
+    /// Returns [`BuyerProgressError`] if the amount is below the recorded one.
     pub(crate) fn advanced(
         recorded: Option<Self>,
         totals: Self,
     ) -> Result<Self, BuyerProgressError> {
-        if let Some(existing) = recorded {
-            if totals.last_bytes < existing.last_bytes {
-                return Err(BuyerProgressError::Regressed {
-                    field: "bytes",
-                    recorded: existing.last_bytes,
-                    got: totals.last_bytes,
-                });
-            }
-            if totals.last_amount < existing.last_amount {
-                return Err(BuyerProgressError::Regressed {
-                    field: "amount",
-                    recorded: existing.last_amount,
-                    got: totals.last_amount,
-                });
-            }
+        let Some(existing) = recorded else {
+            return Ok(totals);
+        };
+        if totals.last_amount < existing.last_amount {
+            return Err(BuyerProgressError::Regressed {
+                recorded: existing.last_amount,
+                got: totals.last_amount,
+            });
         }
-        Ok(totals)
-    }
-
-    /// The progress a lane holds after a rebase to `anchor` and an advance to
-    /// `totals`, with no check against the recorded progress. A `totals`
-    /// below `anchor` on either axis gives `anchor` alone.
-    pub(crate) fn rebased(anchor: Self, totals: Self) -> Self {
-        let advanced =
-            totals.last_amount >= anchor.last_amount && totals.last_bytes >= anchor.last_bytes;
-        if advanced { totals } else { anchor }
+        Ok(Self {
+            last_amount: totals.last_amount,
+            last_bytes: totals.last_bytes.max(existing.last_bytes),
+        })
     }
 }
 
@@ -121,8 +112,7 @@ impl BuyerLaneProgress {
 /// (transiently) exist for the same owner, e.g. across a rotate. Per-lane
 /// progress MUST only advance — through [`BuyerPoolState::advance_lane`] (the
 /// validated mutator), [`BuyerPoolState::seed_lane`] (a lane's on-chain
-/// watermark), or hydration from a [`BuyerPoolStore`];
-/// [`BuyerPoolState::rebase_lane`] is the one sanctioned overwrite. On an
+/// watermark), or hydration from a [`BuyerPoolStore`]. On an
 /// adopted row, a lane with a nonzero on-chain watermark enters through
 /// `seed_lane`, so its share of the adopted `totalRedeemed` moves out of
 /// [`BuyerPoolState::redeemed_elsewhere`] and counts once. `lanes` is
@@ -155,8 +145,7 @@ pub struct BuyerPoolState {
     /// top-ups).
     pub deposit: U256,
     /// Per-`(signer, provider)` lane progress. Private — mutate only through
-    /// [`Self::advance_lane`], [`Self::seed_lane`], [`Self::rebase_lane`] or
-    /// [`Self::hydrate`].
+    /// [`Self::advance_lane`], [`Self::seed_lane`] or [`Self::hydrate`].
     lanes: HashMap<LaneKey, BuyerLaneProgress>,
     /// Redeemed spend no tracked lane accounts for: the pool's on-chain
     /// `totalRedeemed` when this row adopted the pool from chain, less the
@@ -339,36 +328,18 @@ impl BuyerPoolState {
         self.lanes.len()
     }
 
-    /// Overwrite `lane`'s progress with `anchor`, then advance it to `totals`,
-    /// with no monotonicity check against the recorded progress. Only for a
-    /// payer whose ledger rebased to the node's authenticated watermark, behind
-    /// the record on `amount` (`PoolLedger::rebase` in `decdn-client`): the
-    /// recorded progress holds vouchers the node never accepted, or the anchor
-    /// is ahead of it on bytes, and [`Self::advance_lane`] would refuse either
-    /// move. `totals` is what the ledger has paid since the rebase;
-    /// a `totals` below `anchor` on either axis records `anchor` alone.
-    pub fn rebase_lane(
-        &mut self,
-        lane: LaneKey,
-        anchor: BuyerLaneProgress,
-        totals: BuyerLaneProgress,
-    ) {
-        self.lanes
-            .insert(lane, BuyerLaneProgress::rebased(anchor, totals));
-    }
-
     /// Advance `lane`'s cumulative totals to the reported values, enforcing
     /// monotonicity (vouchers are cumulative over a lane's lifetime, so
-    /// totals may stay equal — an idempotent re-record — or rise, never
-    /// fall). A lane with no prior progress accepts any totals (there is no
+    /// the amount may stay equal — an idempotent re-record — or rise, never
+    /// fall). The byte count is a statistic: the lane keeps the larger one. A lane with no prior progress accepts any totals (there is no
     /// watermark to regress against). This is the sanctioned lane mutator;
     /// prefer it over reaching into `lanes` directly (see the type's field
     /// invariant).
     ///
     /// # Errors
     ///
-    /// Returns [`BuyerProgressError`] if `bytes` or `amount` is below the
-    /// lane's currently-recorded value.
+    /// Returns [`BuyerProgressError`] if `amount` is below the lane's
+    /// currently-recorded value.
     pub fn advance_lane(
         &mut self,
         lane: LaneKey,
@@ -388,18 +359,16 @@ impl BuyerPoolState {
 }
 
 /// Failure mode for [`BuyerPoolState::advance_lane`]: a reported cumulative
-/// total regressed below the recorded one (a caller bug — vouchers never
+/// amount regressed below the recorded one (a caller bug — vouchers never
 /// decrease).
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum BuyerProgressError {
-    /// `field`'s reported value `got` is below the recorded value.
-    #[error("buyer lane {field} regressed: recorded {recorded}, got {got}")]
+    /// The reported amount `got` is below the recorded one.
+    #[error("buyer lane amount regressed: recorded {recorded}, got {got}")]
     Regressed {
-        /// Which cumulative field regressed (`bytes` / `amount`).
-        field: &'static str,
-        /// The currently-recorded (higher) value.
+        /// The currently-recorded (higher) amount.
         recorded: U256,
-        /// The reported (lower) value that was rejected.
+        /// The reported (lower) amount that was rejected.
         got: U256,
     },
 }
@@ -477,7 +446,7 @@ fn narrow(value: U256) -> u64 {
 }
 
 /// Outcome of an atomic lane write: [`BuyerPoolStore::advance_progress`],
-/// [`BuyerPoolStore::rebase_progress`], [`BuyerPoolStore::seed_progress`], or a
+/// [`BuyerPoolStore::seed_progress`], or a
 /// delegate-lane write. A delegate-lane write returns only `Advanced` or
 /// `Regressed`: it has no pool row and no owner index to miss.
 ///
@@ -656,26 +625,6 @@ pub trait BuyerPoolStore: Send + Sync {
         amount: U256,
     ) -> Result<AdvanceOutcome, StoreError>;
 
-    /// Atomically overwrite the committed progress for `lane` inside `owner`'s
-    /// pool with `anchor` and advance it to `totals`
-    /// ([`BuyerPoolState::rebase_lane`]) — the same owner-index and `pool_id`
-    /// checks and the same single durable write transaction as
-    /// [`Self::advance_progress`], without the monotonicity check against the
-    /// recorded progress. Never returns [`AdvanceOutcome::Regressed`].
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`StoreError`] only on a backend/codec fault.
-    fn rebase_progress(
-        &self,
-        deployment: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: LaneKey,
-        anchor: BuyerLaneProgress,
-        totals: BuyerLaneProgress,
-    ) -> Result<AdvanceOutcome, StoreError>;
-
     /// Atomically record `lane`'s on-chain watermark in `owner`'s pool
     /// ([`BuyerPoolState::seed_lane`]): the same owner-index and `pool_id`
     /// checks and the same single durable write transaction as
@@ -752,23 +701,6 @@ pub trait BuyerPoolStore: Send + Sync {
         &self,
         deployment: Deployment,
         lane: LaneKey,
-        totals: BuyerLaneProgress,
-    ) -> Result<AdvanceOutcome, StoreError>;
-
-    /// Atomically overwrite the delegate lane `lane` on `deployment` with
-    /// `anchor` and advance it to `totals`, with the rule of
-    /// [`BuyerPoolState::rebase_lane`]. The recorded lane is not read, so the
-    /// overwrite also replaces a record that cannot be decoded. Always returns
-    /// [`AdvanceOutcome::Advanced`]. MUST commit durably.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`StoreError`] only on a backend/codec fault.
-    fn rebase_delegate_progress(
-        &self,
-        deployment: Deployment,
-        lane: LaneKey,
-        anchor: BuyerLaneProgress,
         totals: BuyerLaneProgress,
     ) -> Result<AdvanceOutcome, StoreError>;
 
@@ -951,27 +883,6 @@ impl BuyerPoolStore for MemoryBuyerPoolStore {
         }
     }
 
-    fn rebase_progress(
-        &self,
-        deployment: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: LaneKey,
-        anchor: BuyerLaneProgress,
-        totals: BuyerLaneProgress,
-    ) -> Result<AdvanceOutcome, StoreError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|err| StoreError::Backend(format!("memory store mutex poisoned: {err}")))?;
-        let state = match guard.owned_row(deployment, owner, pool_id) {
-            Ok(state) => state,
-            Err(outcome) => return Ok(outcome),
-        };
-        state.rebase_lane(lane, anchor, totals);
-        Ok(AdvanceOutcome::Advanced)
-    }
-
     fn seed_progress(
         &self,
         deployment: Deployment,
@@ -1059,24 +970,6 @@ impl BuyerPoolStore for MemoryBuyerPoolStore {
             }
             Err(err) => Ok(AdvanceOutcome::Regressed(err)),
         }
-    }
-
-    fn rebase_delegate_progress(
-        &self,
-        deployment: Deployment,
-        lane: LaneKey,
-        anchor: BuyerLaneProgress,
-        totals: BuyerLaneProgress,
-    ) -> Result<AdvanceOutcome, StoreError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|err| StoreError::Backend(format!("memory store mutex poisoned: {err}")))?;
-        guard.delegate_lanes.insert(
-            (deployment, lane),
-            BuyerLaneProgress::rebased(anchor, totals),
-        );
-        Ok(AdvanceOutcome::Advanced)
     }
 
     fn lane_salt(&self) -> Result<LaneSalt, StoreError> {

@@ -142,8 +142,7 @@ impl DelegateLanes {
     /// Sum the key's spend and bytes again, with each of its lanes in `live`
     /// at the larger of its stored watermark and its live ledger. A live
     /// ledger starts from the stored watermark and a pull moves it on, so the
-    /// larger is the lane's spend and the two are never added. A ledger that
-    /// a rebase moved back below the store leaves the stored value. A lane
+    /// larger is the lane's spend and the two are never added. A lane
     /// only `live` knows counts in full.
     fn include_live(&mut self, live: &HashMap<LaneKey, Cumulative>) {
         let mut lanes: HashMap<String, (u64, u64)> = self

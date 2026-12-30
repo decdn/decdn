@@ -3,7 +3,7 @@
 //! deliberately omit.
 //!
 //! The pool surface — `openPool`, `getPool`, `getAuthorization`, `getWatermark`,
-//! `ownerPoolNonce`, the `Pool`/`Authorization`/`Lane` structs, and the
+//! `ownerPoolNonce`, the `Pool`/`Authorization` structs, and the
 //! `PoolOpened`/`PoolRedeemed` events — is reused from
 //! [`decdn_incentive::payment_pool::PaymentPool`] (the same ABI the runtime
 //! decodes) rather than re-declared, so the load-bearing pool layout has a
@@ -27,7 +27,7 @@
     non_camel_case_types
 )]
 
-// Reuse the production pool binding for the `Pool`/`Authorization`/`Lane`
+// Reuse the production pool binding for the `Pool`/`Authorization`
 // structs + reads (`getPool`/`getAuthorization`/`getWatermark`) and the
 // owner/redeemer writes (`openPool`/`topUp`/`redeemMany`).
 pub use decdn_incentive::payment_pool::PaymentPool;

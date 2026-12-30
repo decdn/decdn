@@ -37,7 +37,7 @@ rejects any other format when it parses the document. It has these parts:
 | `lanes[].responses` | For each hash a node served on the lane, the first accepting `StreamResponse` body and its `operator_sig`. | The node's operator key, under the `OperatorRegistry` domain. |
 | `lanes[].proof.voucher` | The voucher that signs the lane's anchor at the end of the pull. | The lane signer, under the `PaymentPool` domain. |
 | `lanes[].proof.reveal` | The deepest preimage released under that voucher's chain. | Nobody. The preimage proves itself against the voucher's `chain_root` ([ADR 003](003-payments.md#hash-chain-metering-payword)). |
-| `lanes[].proof.claim` | `amount + index × chunk_price` over `bytes_delivered + index × CHUNK_BYTES`. | Nobody. A reader computes it again from the voucher and the reveal. |
+| `lanes[].proof.claim` | The amount `amount + index × chunk_price`, and the bytes that the client counts as paid on the lane. | Nobody. A reader computes the amount again from the voucher and the reveal, which prove it. The client states the bytes. |
 | `lanes[].prior` | The lane's cumulative before the pull. A jump to a node's watermark during the pull moves it, so the jump does not count as the pull's payment. | Nobody. The client states it. |
 | `lanes[].settlement` | The `PoolRedeemed` event that covers the claim, or the highest one that does not. | Nobody. `decdn receipt settle` reads it from the chain. |
 
@@ -67,8 +67,10 @@ node's and the payer's, and the receipt already holds them.
 4. A receipt with `complete = true` lists no `unlanded` hash.
 5. Each voucher recovers to the lane's signer.
 6. Each reveal hashes forward to its voucher's `chain_root`.
-7. Each claim is equal to the claim that its voucher and reveal prove, and is
-   not below the prior watermark on either axis.
+7. The amount of each claim is equal to the amount that its voucher and reveal
+   give, and the claim is not below the prior watermark in amount or in bytes.
+   Nothing proves the bytes, so `verify` prints the paid bytes as the client's
+   statement.
 8. On a chain that the build knows, the receipt's `PaymentPool` and
    `OperatorRegistry` addresses are equal to the build's addresses. On a chain that
    the build does not know, `verify` says that it did not check them.
@@ -84,7 +86,7 @@ it reads, so a settlement that the chain does not show stays out.
   pool P. The client chooses the timestamp, and the node signs it only
   within 30 seconds of its own clock
   ([ADR 005 § Signer binding](005-protocol.md#signer-binding)).
-- The payer signs a cumulative claim C to provider X on pool P. A node that
+- The payer signs a cumulative amount C to provider X on pool P. A node that
   holds that voucher and that preimage can redeem up to C. Redemption pays
   only what the pool balance and the signer's capability allow
   ([ADR 003](003-payments.md#redemption-and-close)).
@@ -95,6 +97,9 @@ it reads, so a settlement that the chain does not show stays out.
 
 - **That the bytes arrived.** The client checks the bytes against the hash.
   The receipt contains only the client's statement about this check.
+- **How many bytes the payment covers.** A voucher signs an amount and a chunk
+  price. It holds no count of the lane's bytes
+  ([ADR 003 § Pool price and bytes](003-payments.md#pool-price-and-bytes)).
 - **Which bytes each node served.** The request's `byte_offset` and
   `byte_len` are not signed.
 - **That the downloads are distinct people, or that the payer is not the

@@ -18,7 +18,6 @@ fn rejected(reason: VoucherRejectReason) -> anyhow::Error {
     anyhow::Error::new(UpstreamVoucherRejected {
         reason,
         bundle: None,
-        proof_generation: None,
     })
 }
 
@@ -50,11 +49,9 @@ fn an_unhealed_rejection_scopes_to_its_source() {
     for reason in [
         VoucherRejectReason::BadSignature,
         VoucherRejectReason::WrongSigner,
-        VoucherRejectReason::BytesRegression,
         VoucherRejectReason::Underpaid,
         VoucherRejectReason::UnderFold,
         VoucherRejectReason::AmountRegression,
-        VoucherRejectReason::ClaimOverflow,
     ] {
         assert_eq!(classify(&rejected(reason)), Fault::Source, "{reason:?}");
         assert_eq!(

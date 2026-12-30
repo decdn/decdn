@@ -374,7 +374,6 @@ impl SettlementRecorder {
                 block = row.block_number,
                 net_micro_usdc = row.net_micro_usdc,
                 gross_micro_usdc = row.gross_micro_usdc,
-                bytes = row.bytes_delivered,
                 "recorded settlement ledger row"
             ),
             Err(error) => {

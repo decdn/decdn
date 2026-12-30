@@ -18,13 +18,13 @@ const fn tpool_byte(byte: u8) -> PoolKey {
     tpool(B256::repeat_byte(byte))
 }
 
-/// A lane loaded from the store starts with every paid byte claimed: its paid
-/// bytes cover the signed bytes AND the chunks its chain proved, and no stream
+/// A lane loaded from the store starts with all its money claimed: what it is
+/// owed covers the signed amount AND the chunks its chain proved, and no stream
 /// of the new process may draw a payment made before the load (ADR 003 §
 /// Credit Window). Credit lives with the streams that claimed it.
 #[tokio::test]
 async fn a_loaded_lane_has_nothing_left_to_claim() {
-    use decdn_incentive::chain::{CHUNK_BYTES, preimage_at, root_from_seed};
+    use decdn_incentive::chain::{preimage_at, root_from_seed};
 
     let seed = B256::repeat_byte(0x5E);
     let lane = LaneState::hydrate(
@@ -34,7 +34,6 @@ async fn a_loaded_lane_has_nothing_left_to_claim() {
         U256::MAX,
         u64::MAX,
         U256::from(3_000u64),
-        U256::from(3 * CHUNK_BYTES),
         Some([9u8; 65]),
         decdn_incentive::LaneChain {
             chain_root: root_from_seed(seed),
@@ -43,8 +42,7 @@ async fn a_loaded_lane_has_nothing_left_to_claim() {
             tip: preimage_at(seed, 5),
         },
     );
-    let owed_bytes = lane.owed_bytes();
-    assert_eq!(owed_bytes, U256::from(8 * CHUNK_BYTES));
+    assert_eq!(lane.owed(), U256::from(8_000u64));
 
     let store = Arc::new(decdn_incentive::store::MemoryPoolStateStore::new());
     store.record(&lane).expect("record the seeded lane");
@@ -56,16 +54,10 @@ async fn a_loaded_lane_has_nothing_left_to_claim() {
         .get(&tid(lane.key()))
         .map(|e| Arc::clone(e.value()))
         .expect("the handler loads the stored lane");
-    let mut guard = loaded.lock().await;
-    assert_eq!(guard.paid_bytes, owed_bytes);
-    assert_eq!(
-        guard.unclaimed(),
-        0,
-        "a loaded lane holds no unclaimed payment"
-    );
-    assert_eq!(
-        guard.claim(CHUNK_BYTES),
-        0,
+    let guard = loaded.lock().await;
+    assert_eq!(guard.claimed, lane.owed());
+    assert!(
+        !guard.covers(&guard.state, U256::from(1u64)),
         "a proof replayed after the load claims nothing"
     );
 }
@@ -384,7 +376,6 @@ async fn distinct_lanes_register_resolve_and_forget_concurrently() {
             U256::from(1_000_000u64),
             u64::MAX,
             U256::ZERO,
-            U256::ZERO,
             None,
             decdn_incentive::LaneChain::NONE,
         );
@@ -506,7 +497,6 @@ async fn lane_count_gauge_tracks_the_live_map() {
         U256::from(10u64),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     );
@@ -558,7 +548,6 @@ async fn lane_gauge_matches_live_count_after_concurrent_register_and_remove() {
                 lane.provider,
                 U256::from(10u64),
                 u64::MAX,
-                U256::ZERO,
                 U256::ZERO,
                 None,
                 decdn_incentive::LaneChain::NONE,
@@ -622,7 +611,6 @@ async fn concurrent_first_streams_on_one_lane_count_it_once() {
                 lane.provider,
                 U256::from(10u64),
                 u64::MAX,
-                U256::ZERO,
                 U256::ZERO,
                 None,
                 decdn_incentive::LaneChain::NONE,
@@ -724,7 +712,6 @@ async fn a_lane_registered_during_its_drop_keeps_its_store_row() {
         U256::from(10u64),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     );
@@ -775,7 +762,6 @@ async fn a_lane_registered_while_forget_lane_drops_it_keeps_its_store_row() {
         Address::repeat_byte(0x23),
         U256::from(10u64),
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -842,7 +828,6 @@ async fn racing_first_streams_record_the_fresh_lane_once() {
                 lane.provider,
                 U256::from(10u64),
                 u64::MAX,
-                U256::ZERO,
                 U256::ZERO,
                 None,
                 decdn_incentive::LaneChain::NONE,
@@ -1386,7 +1371,6 @@ async fn a_held_lane_with_no_registration_needs_a_live_capability() {
             U256::from(1_000_000u64),
             expiry,
             U256::from(1u64),
-            U256::ZERO,
             Some([9u8; 65]),
             decdn_incentive::LaneChain::NONE,
         );
@@ -1473,7 +1457,6 @@ async fn a_capability_the_lane_does_not_take_rests_on_the_one_it_holds() {
             U256::from(CAP),
             now + DAY,
             U256::from(1u64),
-            U256::ZERO,
             Some([9u8; 65]),
             decdn_incentive::LaneChain::NONE,
         );
@@ -1856,7 +1839,6 @@ async fn only_a_lane_that_has_paid_reads_first() {
                 U256::from(1_000_000u64),
                 expiry,
                 U256::from(amount),
-                U256::ZERO,
                 held.voucher.map(|_| [9u8; 65]),
                 chain,
             );
@@ -2084,7 +2066,6 @@ async fn a_later_expiry_serves_a_lane_whose_capability_ran_out() {
         U256::from(1_000_000u64),
         now,
         U256::from(500u64),
-        U256::from(1_000u64),
         Some([9u8; 65]),
         decdn_incentive::LaneChain::NONE,
     );
@@ -2117,8 +2098,8 @@ async fn a_later_expiry_serves_a_lane_whose_capability_ran_out() {
     let state = lane.lock().await.state.clone();
     assert_eq!(state.expiry, expiry);
     assert_eq!(
-        (state.last_amount(), state.last_bytes_delivered()),
-        (U256::from(500u64), U256::from(1_000u64)),
+        state.last_amount(),
+        U256::from(500u64),
         "the voucher watermark stays (#527)"
     );
 }
@@ -2145,7 +2126,6 @@ async fn old_unpaid_lanes_are_dropped() {
             U256::from(1_000_000u64),
             u64::MAX,
             U256::from(amount),
-            U256::ZERO,
             voucher.map(|_| [9u8; 65]),
             chain,
         )
@@ -2244,7 +2224,6 @@ async fn an_unpaid_lane_loaded_from_disk_is_dropped_at_any_age_limit() {
         U256::from(1_000_000u64),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         Some([9u8; 65]),
         decdn_incentive::LaneChain::opened(B256::repeat_byte(0x77), U256::from(5u64)),
     );
@@ -2269,7 +2248,6 @@ fn chain_lane(amount: u64, chunks: u8) -> LaneState {
         U256::from(1_000_000u64),
         u64::MAX,
         U256::from(amount),
-        U256::ZERO,
         Some([9u8; 65]),
         decdn_incentive::LaneChain {
             verified_index: chunks,
@@ -3298,11 +3276,9 @@ async fn lane_activity_clock_ages_reports_stamped_and_omits_unstamped() {
                 U256::MAX,
                 u64::MAX,
                 U256::ZERO,
-                U256::ZERO,
                 None,
                 decdn_incentive::LaneChain::NONE,
             ),
-            paid_bytes: U256::ZERO,
             claimed: U256::ZERO,
             last_voucher_at: AtomicU64::new(stamp),
             registered_at: 0,
@@ -3575,28 +3551,38 @@ async fn an_unattested_hash_is_refused_and_wanted() {
 }
 
 // ---------------------------------------------------------------------------
-// Stream claims (ADR 003 § Credit Window): `LaneDeliveryState::claim` on a lone
-// delivery state, no handler or wire involved.
+// Stream claims (ADR 003 § Credit Window): `LaneDeliveryState::covers` and its
+// moves on a lone delivery state, no handler or wire involved.
 // ---------------------------------------------------------------------------
 
-const MIB: u64 = 1 << 20;
-
-/// A delivery state over a fresh lane that has since been paid `paid` bytes.
+/// A delivery state over a fresh lane that has since been paid `paid` base
+/// units.
 fn paid_lane(paid: u64) -> LaneDeliveryState {
-    let state = LaneState::hydrate(
-        B256::repeat_byte(0x21),
-        Address::repeat_byte(0x33),
-        Address::repeat_byte(0x55),
-        U256::MAX,
-        u64::MAX,
-        U256::ZERO,
-        U256::ZERO,
-        None,
-        decdn_incentive::LaneChain::NONE,
-    );
-    let mut lane = LaneDeliveryState::hydrated(state, 0);
-    lane.paid_bytes = U256::from(paid);
+    let at = |amount: u64| {
+        LaneState::hydrate(
+            B256::repeat_byte(0x21),
+            Address::repeat_byte(0x33),
+            Address::repeat_byte(0x55),
+            U256::MAX,
+            u64::MAX,
+            U256::from(amount),
+            (amount > 0).then_some([9u8; 65]),
+            decdn_incentive::LaneChain::NONE,
+        )
+    };
+    let mut lane = LaneDeliveryState::hydrated(at(0), 0);
+    lane.commit(at(paid), U256::ZERO);
     lane
+}
+
+/// Claim `cost` for one stream on the lane as it stands, if it is there.
+fn claim(lane: &mut LaneDeliveryState, cost: u64) -> bool {
+    let (state, cost) = (lane.state.clone(), U256::from(cost));
+    let covered = lane.covers(&state, cost);
+    if covered {
+        lane.commit(state, cost);
+    }
+    covered
 }
 
 /// Each stream's claim is granted out of what the lane paid and no stream has
@@ -3604,47 +3590,67 @@ fn paid_lane(paid: u64) -> LaneDeliveryState {
 /// from one stream to another.
 #[test]
 fn claims_split_a_lane_payment_in_any_arrival_order() {
-    // Stream B's later reveal folds A's chunk into the lane's paid bytes before
+    // Stream B's later reveal folds A's chunk into the lane's money before
     // A's own reveal arrives. Each still claims its own one chunk.
-    let mut lane = paid_lane(2 * MIB);
-    assert_eq!(lane.claim(MIB), MIB, "B claims its chunk");
-    assert_eq!(
-        lane.claim(MIB),
-        MIB,
+    let mut lane = paid_lane(200);
+    assert!(claim(&mut lane, 100), "B claims its chunk");
+    assert!(
+        claim(&mut lane, 100),
         "A's late reveal still claims its chunk"
     );
-    assert_eq!(lane.unclaimed(), 0);
+    assert!(!claim(&mut lane, 1), "nothing is left");
 }
 
-/// A replayed or overstated claim draws only what the lane has paid and no
-/// stream has claimed, never more than the lane's payment in total.
+/// A replayed or overstated claim finds only what the lane has paid and no
+/// stream has claimed, and takes nothing when that falls short.
 #[test]
 fn a_claim_never_draws_past_the_lane_payment() {
-    let mut lane = paid_lane(MIB + MIB / 2);
-    assert_eq!(lane.claim(MIB), MIB);
-    assert_eq!(lane.claim(MIB), MIB / 2, "only what is left unclaimed");
-    assert_eq!(lane.claim(MIB), 0, "a replay claims nothing");
-    assert_eq!(lane.claim(u64::MAX), 0, "nor does an overstated share");
+    let mut lane = paid_lane(150);
+    assert!(claim(&mut lane, 100));
+    assert!(!claim(&mut lane, 100), "a replay finds half its price");
+    assert!(claim(&mut lane, 50), "the short claim took nothing");
+    assert!(!claim(&mut lane, u64::MAX), "nor does an overstated share");
 }
 
 /// The credit a refused stream returns is the lane's to grant again, once.
 #[test]
 fn an_unclaimed_credit_is_granted_once_more() {
-    let mut lane = paid_lane(2 * MIB);
-    assert_eq!(lane.claim(MIB), MIB, "the stream that keeps its credit");
-    assert_eq!(lane.claim(MIB), MIB, "the stream the node refuses");
-    lane.unclaim(MIB);
-    assert_eq!(lane.claim(u64::MAX), MIB, "only the returned credit");
-    assert_eq!(lane.claim(MIB), 0);
+    let mut lane = paid_lane(200);
+    assert!(claim(&mut lane, 100), "the stream that keeps its credit");
+    assert!(claim(&mut lane, 100), "the stream the node refuses");
+    lane.unclaim(U256::from(100u64));
+    assert!(!claim(&mut lane, 101), "only the returned credit");
+    assert!(claim(&mut lane, 100));
+    assert!(!claim(&mut lane, 1));
 }
 
 /// A proof that assigns nothing to its stream, such as an anchor voucher,
 /// claims nothing and leaves the payment for the stream it pays.
 #[test]
 fn a_zero_share_claims_nothing() {
-    let mut lane = paid_lane(MIB);
-    assert_eq!(lane.claim(0), 0);
-    assert_eq!(lane.unclaimed(), MIB);
+    let mut lane = paid_lane(100);
+    assert!(claim(&mut lane, 0));
+    assert!(claim(&mut lane, 100));
+}
+
+/// A stream's credit prices, in one sum, to what its proofs claimed one by one:
+/// whole chunks price exactly, and one residual rounds up once. So returning a
+/// refused stream's credit gives its lane back every base unit, and no more.
+#[test]
+fn a_returned_credit_prices_to_what_its_proofs_claimed() {
+    for rate in [1u64, 7, 999, 1_000_003] {
+        for residual in [0u64, 1, CHUNK_BYTES / 3, CHUNK_BYTES - 1] {
+            for chunks in 0u64..4 {
+                let claimed = U256::from(chunks) * min_payment(CHUNK_BYTES, rate)
+                    + min_payment(residual, rate);
+                assert_eq!(
+                    min_payment(chunks * CHUNK_BYTES + residual, rate),
+                    claimed,
+                    "rate {rate}, {chunks} chunks + {residual}"
+                );
+            }
+        }
+    }
 }
 
 /// A blob past `MAX_DISCOVERABLE_BLOB_BYTES` is served with a coverage the
@@ -3852,7 +3858,6 @@ async fn a_capability_that_waits_out_a_drop_registers_a_fresh_lane() {
         lane.provider,
         lane.cap + U256::from(1u64),
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,

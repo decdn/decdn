@@ -77,7 +77,9 @@ use alloy::rpc::types::TransactionReceipt;
 use anyhow::{Context, Result};
 use decdn_common::config::REDEEM_LANDING_SLACK_SECS;
 use decdn_common::redact::{sanitize_err_chain, sanitize_error_sources};
-use decdn_incentive::payment_pool::{PaymentPool, to_pool_u64};
+use decdn_incentive::payment_pool::{
+    PaymentPool, pack_terms, to_pool_u64, unpack_settled_lane, unpack_terms,
+};
 use decdn_incentive::sig_canon::is_high_s;
 use decdn_incentive::{Deployment, LaneKey, LaneState, PoolId, PoolStateStore, SettlementLedger};
 use futures_util::StreamExt as _;
@@ -527,13 +529,14 @@ fn record_receipt_paid(
         if event.provider != self_address {
             continue;
         }
-        for lane in &event.lanes {
+        for &entry in &event.lanes {
+            let (signer, paid_cumulative) = unpack_settled_lane(entry);
             let key = LaneKey {
                 pool_id: event.poolId,
-                signer: lane.signer,
+                signer,
                 provider: event.provider,
             };
-            record_paid(store, key, U256::from(lane.newPaidCumulative));
+            record_paid(store, key, paid_cumulative);
             paid.insert(key);
         }
     }
@@ -544,10 +547,12 @@ fn record_receipt_paid(
 /// `redeemMany` receipt. Each rejected item counts into
 /// `redemption_claims_rejected` and warns with its lane and reason. A rejected
 /// capability or voucher holds its lane's submitted claim out of later
-/// redemptions ([`RejectedClaims`]). A `PoolClosed` item names no signer and
-/// holds nothing: the pool projection drops a closed pool's lanes once it
-/// reads the pool. A log of another contract or provider, or one that does not
-/// decode, is skipped. Returns the lanes of `lanes` the log names.
+/// redemptions ([`RejectedClaims`]). An item names its lane by position in the
+/// pool's batch, so `lanes` is the submitted order ([`batch_order`]). A
+/// `PoolClosed` item names a whole batch and holds nothing: the pool projection
+/// drops a closed pool's lanes once it reads the pool. A log of another
+/// contract or provider, or one that does not decode, is skipped. Returns the
+/// lanes of `lanes` the log names.
 fn record_receipt_rejected(
     pool: Address,
     self_address: Address,
@@ -571,23 +576,22 @@ fn record_receipt_rejected(
         }
         metrics.redemption_claims_rejected_by(u64::try_from(event.items.len()).unwrap_or(u64::MAX));
         for item in &event.items {
-            let (pool_id, lane_signer) = (item.poolId, item.signer);
+            let pool_id = item.poolId;
+            let mut in_pool = lanes.iter().filter(|lane| lane.pool_id == pool_id);
             let reason = reject_reason_label(item.reason);
             if matches!(item.reason, PaymentPool::RejectReason::PoolClosed) {
-                named.extend(lanes.iter().filter(|l| l.pool_id == pool_id).map(|l| l.key));
+                named.extend(in_pool.map(|lane| lane.key));
                 warn!(%pool_id, reason, %tx, "redeemMany rejected a closed pool's lanes; the pool projection drops them once it reads the pool");
                 continue;
             }
-            let key = LaneKey {
-                pool_id,
-                signer: lane_signer,
-                provider: self_address,
+            let index = usize::try_from(item.index).unwrap_or(usize::MAX);
+            let Some(lane) = in_pool.nth(index) else {
+                warn!(%pool_id, index, reason, %tx, "redeemMany rejected a claim at a position this node did not send");
+                continue;
             };
-            if let Some(lane) = lanes.iter().find(|lane| lane.key == key) {
-                rejected.hold(key, lane.owed);
-                named.insert(key);
-            }
-            warn!(%pool_id, %lane_signer, reason, %tx, "redeemMany rejected a claim; holding the lane's claim out until a later voucher raises it");
+            rejected.hold(lane.key, lane.owed);
+            named.insert(lane.key);
+            warn!(%pool_id, lane_signer = %lane.key.signer, reason, %tx, "redeemMany rejected a claim; holding the lane's claim out until a later voucher raises it");
         }
     }
     named
@@ -599,9 +603,6 @@ const fn reject_reason_label(reason: PaymentPool::RejectReason) -> &'static str 
         PaymentPool::RejectReason::PoolClosed => "pool_closed",
         PaymentPool::RejectReason::InvalidCapabilitySignature => "invalid_capability_signature",
         PaymentPool::RejectReason::InvalidVoucherSignature => "invalid_voucher_signature",
-        PaymentPool::RejectReason::BadPreimage => "bad_preimage",
-        PaymentPool::RejectReason::ChainMeterReservedNonZero => "chain_meter_reserved_non_zero",
-        PaymentPool::RejectReason::ClaimOverflow => "claim_overflow",
         PaymentPool::RejectReason::__Invalid => "unknown",
     }
 }
@@ -2147,12 +2148,21 @@ fn sum_recoverable_deposit(plans: &[PlannedLane], pool_view: &PoolProjection) ->
         })
 }
 
-/// Group planned lanes into one `PoolBatch` per distinct pool, in first-seen
-/// order, so the contract amortizes each pool's status read and `totalRedeemed`
-/// write across its lanes. A lane's capability registration (present while the
-/// chain is not known to hold the lane's terms) rides in its pool's batch; each
-/// `(pool, signer)` lane is distinct, so no capability is ever duplicated within
-/// a batch.
+/// The order a chunk is submitted in: the lanes that carry a registration
+/// first. The contract registers the signer of a batch's voucher `i` from its
+/// capability `i`, so in this order each capability lands beside its own
+/// voucher.
+fn batch_order(mut lanes: Vec<PlannedLane>) -> Vec<PlannedLane> {
+    lanes.sort_by_key(|lane| lane.register.is_none());
+    lanes
+}
+
+/// Group planned lanes, in [`batch_order`], into one `PoolBatch` per distinct
+/// pool, in first-seen order, so the contract amortizes each pool's status read
+/// and `totalRedeemed` write across its lanes. A lane's capability registration
+/// (present while the chain is not known to hold the lane's terms) rides in its
+/// pool's batch; each `(pool, signer)` lane is distinct, so no capability is
+/// ever duplicated within a batch.
 fn group_by_pool(lanes: &[PlannedLane]) -> Vec<PaymentPool::PoolBatch> {
     let mut order: Vec<PoolId> = Vec::new();
     let mut by_pool: HashMap<PoolId, PaymentPool::PoolBatch> = HashMap::new();
@@ -2539,9 +2549,7 @@ fn plan_lane(
                 return Ok(None);
             };
             Some(PaymentPool::CapabilityReg {
-                signer: key.signer,
-                spendingCap: to_pool_u64(st.cap, "capability spending cap")?,
-                expiry: st.expiry,
+                terms: pack_terms(to_pool_u64(st.cap, "capability spending cap")?, st.expiry),
                 r,
                 vs,
             })
@@ -2551,22 +2559,13 @@ fn plan_lane(
     let (r, vs) =
         compact_signature(&claim.signature).context("compact the lane's voucher signature")?;
     let voucher = PaymentPool::LaneVoucher {
-        signer: key.signer,
-        // The claim's SIGNED anchor, not its extended value: the contract
-        // rebuilds the EIP-712 digest from these, then re-derives the extension
-        // itself from the chain fields below. Submitting the extended value here
-        // would recover the wrong signer.
-        cumulative: to_pool_u64(claim.amount, "voucher cumulative")?,
-        bytesDelivered: to_pool_u64(claim.bytes_delivered, "voucher bytes delivered")?,
+        claim: claim.claim_word().context("pack the lane's claim word")?,
         r,
         vs,
-        chainRoot: claim.chain.chain_root,
-        // The deepest preimage this node has verified. At index 0 the root is
-        // its own preimage, so a settlement voucher needs no chain state at all.
+        // The deepest preimage this node has verified, which the contract hashes
+        // forward to the signed root. At index 0 the root is its own preimage,
+        // so a settlement voucher needs no chain state at all.
         preimage: claim.chain.tip,
-        chainMeter: claim
-            .chain_meter()
-            .context("pack the lane's chainMeter word")?,
     };
     Ok(Some(PlannedLane {
         pool_id: key.pool_id,
@@ -2846,6 +2845,7 @@ async fn submit_chunk<P: Provider + Clone>(
         return false;
     }
     let span = tracing::Span::current();
+    let lanes = batch_order(lanes);
     let batches = group_by_pool(&lanes);
     let cap_count: usize = batches.iter().map(|b| b.capabilities.len()).sum();
     let voucher_count = lanes.len();
@@ -3275,8 +3275,8 @@ async fn reconcile_onchain_watermarks<P: Provider + Clone>(
         // (degrade-and-continue, per `timed`); the default bound
         // (`DEFAULT_RPC_CALL_TIMEOUT`) applies.
         let builder = contract.getWatermarks(pool_ids, signers, providers);
-        let lanes = match timed(None, "pre-redeem getWatermarks", builder.call()).await {
-            Ok(lanes) => lanes,
+        let paid = match timed(None, "pre-redeem getWatermarks", builder.call()).await {
+            Ok(paid) => paid,
             Err(err) => {
                 warn!(
                     stage = "reconcile",
@@ -3289,7 +3289,7 @@ async fn reconcile_onchain_watermarks<P: Provider + Clone>(
                 break;
             }
         };
-        // A well-behaved contract returns one `Lane` per input triple, in input
+        // A well-behaved contract returns one amount per input triple, in input
         // order. Any other length means the decoder and the chain disagree about
         // the return shape, so the batch's values cannot be trusted to pair with
         // this chunk's plans — a long return may be offset, and dropping a lane
@@ -3297,23 +3297,23 @@ async fn reconcile_onchain_watermarks<P: Provider + Clone>(
         // shutdown sweep.
         // Keep only a short return's prefix, which is still positionally sound,
         // and stop either way; `reconcile_plans` keeps the untouched tail.
-        if lanes.len() != chunk.len() {
+        if paid.len() != chunk.len() {
             warn!(
                 stage = "reconcile",
                 expected = chunk.len(),
-                got = lanes.len(),
+                got = paid.len(),
                 "watermark reconciliation returned a mismatched count; submitting the \
                  unreconciled lanes unchanged"
             );
             metrics.redemption_reconcile_failure();
             read_failed = true;
-            if lanes.len() < chunk.len() {
-                onchain_paid.extend(lanes.iter().map(|lane| U256::from(lane.amount)));
+            if paid.len() < chunk.len() {
+                onchain_paid.extend(paid.into_iter().map(U256::from));
             }
             break;
         }
         metrics.redemption_reconcile_ok();
-        onchain_paid.extend(lanes.iter().map(|lane| U256::from(lane.amount)));
+        onchain_paid.extend(paid.into_iter().map(U256::from));
     }
     let (kept, skipped) = reconcile_plans(plans, &onchain_paid);
     if skipped > 0 {
@@ -3456,7 +3456,8 @@ fn cap_room(plan: &PlannedLane, pool_view: &PoolProjection, now: u64) -> U256 {
         return U256::MAX;
     };
     if let Some(reg) = &plan.register {
-        auth = auth.raised_by(reg.spendingCap, reg.expiry);
+        let (cap, expiry) = unpack_terms(reg.terms);
+        auth = auth.raised_by(cap, expiry);
     }
     match auth {
         SignerAuthorization::Unregistered => U256::MAX,

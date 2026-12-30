@@ -783,7 +783,6 @@ describe("earningsRows", () => {
     from_unix,
     net_micro_usdc: 0,
     gross_micro_usdc: 0,
-    bytes_settled: 0,
     settlements: 0,
   });
 

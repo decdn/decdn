@@ -2,7 +2,7 @@
 //!
 //! A node sends a frame only when the stream's confirmed payment covers it.
 //! Credit belongs to the stream: each proof on it claims a share of the lane's
-//! payment for it ([`super::LaneDeliveryState::claim`]), and nothing carries
+//! payment for it ([`super::LaneDeliveryState::covers`]), and nothing carries
 //! between streams. Both serve loops call [`ClientHandler::acquire_credit`]
 //! before each send. It reads the payer's proofs while the stream's credit
 //! falls short of the frame. It also runs the checks that must hold before each
@@ -384,7 +384,7 @@ impl ClientHandler {
         delivered: u64,
         paid: &mut u64,
     ) -> anyhow::Result<Acquired> {
-        let Some(Payer { lane_key, lane }) = payer else {
+        let Some(Payer { lane_key, lane, .. }) = payer else {
             return Ok(
                 match self
                     .pre_send_checks(send, recv, hash, None, rate_per_mb, guards)

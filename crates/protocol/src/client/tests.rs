@@ -67,7 +67,6 @@ fn sample_voucher() -> Voucher {
     Voucher {
         signature: vec![0xCDu8; VOUCHER_SIG_LEN],
         amount: 0x1111_1111_1111_1111u64,
-        bytes_delivered: 0x2222_2222_2222_2222u64,
         chain_root: [0x55u8; 32],
         chunk_price: 0x6666_6666_6666_6666u64,
         stream_bytes: 0x7777_7777_7777_7777u64,
@@ -213,7 +212,7 @@ fn stream_response_error_roundtrip() -> Result<(), postcard::Error> {
 
 /// ADR 005 §Payment quantum: `preimage ‖ index`, **33 bytes flat** — no
 /// length prefix and no varint. The byte IS the index. This is the property
-/// that lets the wire index and the on-chain packed `chainMeter` low byte
+/// that lets the wire index and the on-chain packed `claim` word's low byte
 /// agree with no offset on send and no increment on receipt, so pin the
 /// exact bytes rather than only the round-trip.
 #[test]
@@ -315,7 +314,6 @@ fn voucher_reject_reason_variant_order_is_frozen() -> Result<(), postcard::Error
         VoucherRejectReason::WrongPool,
         VoucherRejectReason::WrongProvider,
         VoucherRejectReason::AmountRegression,
-        VoucherRejectReason::BytesRegression,
         VoucherRejectReason::SpendingCapExhausted,
         VoucherRejectReason::CapabilityExpired,
         VoucherRejectReason::PoolExhausted,
@@ -326,7 +324,6 @@ fn voucher_reject_reason_variant_order_is_frozen() -> Result<(), postcard::Error
         VoucherRejectReason::ChunkPriceMismatch,
         VoucherRejectReason::Underpaid,
         VoucherRejectReason::UnderFold,
-        VoucherRejectReason::ClaimOverflow,
     ]
     .into_iter()
     .enumerate()
@@ -344,13 +341,12 @@ fn voucher_reject_reason_variant_order_is_frozen() -> Result<(), postcard::Error
 
 /// Exactly the reasons a watermark resync can repair carry a bundle.
 /// `Underpaid` is one: an honest payer reaches it only when its local
-/// watermark ran ahead of the node's.
+/// watermark trails the node's.
 #[test]
 fn watermark_gated_reasons_are_the_resyncable_ones() {
     use VoucherRejectReason as R;
     for r in [
         R::AmountRegression,
-        R::BytesRegression,
         R::SpendingCapExhausted,
         R::Underpaid,
         R::UnderFold,
@@ -369,7 +365,6 @@ fn watermark_gated_reasons_are_the_resyncable_ones() {
         R::ChainIndexZero,
         R::UnanchoredPreimage,
         R::ChunkPriceMismatch,
-        R::ClaimOverflow,
     ] {
         assert!(!r.is_watermark_gated(), "{r:?} must not be watermark-gated");
     }
@@ -389,7 +384,6 @@ fn only_the_gate_stops_keep_the_last_proof() {
         R::WrongPool,
         R::WrongProvider,
         R::AmountRegression,
-        R::BytesRegression,
         R::SpendingCapExhausted,
         R::CapabilityExpired,
         R::BadPreimage,
@@ -398,7 +392,6 @@ fn only_the_gate_stops_keep_the_last_proof() {
         R::ChunkPriceMismatch,
         R::Underpaid,
         R::UnderFold,
-        R::ClaimOverflow,
     ] {
         assert!(r.refuses_proof(), "{r:?} refuses the proof");
     }
@@ -520,7 +513,6 @@ fn voucher_wire_format_is_stable() -> Result<(), postcard::Error> {
     let v = Voucher {
         signature: vec![0xCDu8; VOUCHER_SIG_LEN],
         amount: 1u64,
-        bytes_delivered: 2u64,
         chain_root: [0xABu8; 32],
         chunk_price: 3u64,
         stream_bytes: 4u64,
@@ -530,7 +522,6 @@ fn voucher_wire_format_is_stable() -> Result<(), postcard::Error> {
     expected.push(VOUCHER_SIG_LEN as u8); // signature length prefix (65)
     expected.extend_from_slice(&[0xCDu8; VOUCHER_SIG_LEN]); // signature
     expected.push(1u8); // amount (varint)
-    expected.push(2u8); // bytes_delivered (varint)
     expected.extend_from_slice(&[0xABu8; 32]); // chain_root (raw, no prefix)
     expected.push(3u8); // chunk_price (varint)
     expected.push(4u8); // stream_bytes (varint)
@@ -604,7 +595,6 @@ fn voucher_validate_rejects_wrong_len_signature() {
 fn watermark_bundle_validate_rejects_wrong_len_signature() {
     let b = WatermarkBundle {
         amount: 0u64,
-        bytes_delivered: 0u64,
         chain_root: [0u8; 32],
         verified_index: 0,
         tip: [0u8; 32],
@@ -1401,7 +1391,6 @@ async fn client_message_full_stack_roundtrip() -> Result<(), Box<dyn std::error:
             reason: VoucherRejectReason::SpendingCapExhausted,
             bundle: Some(WatermarkBundle {
                 amount: 0x0101_0101_0101_0101u64,
-                bytes_delivered: 0x0303_0303_0303_0303u64,
                 chain_root: [0x05u8; 32],
                 verified_index: 9,
                 tip: [0x06u8; 32],
@@ -1440,7 +1429,6 @@ fn widest_coverage() -> Result<Coverage, Box<dyn std::error::Error>> {
 fn widest_bundle() -> WatermarkBundle {
     WatermarkBundle {
         amount: u64::MAX,
-        bytes_delivered: u64::MAX,
         chain_root: [0xAB; 32],
         verified_index: u8::MAX,
         tip: [0xCD; 32],
@@ -1495,7 +1483,7 @@ fn stream_response_frame_ceiling_holds_the_largest_response()
         },
         Some(&StreamResponseExt {
             outcome: StreamOutcome::Refused(StreamError::VoucherRejected {
-                reason: VoucherRejectReason::BytesRegression,
+                reason: VoucherRejectReason::AmountRegression,
                 bundle: Some(widest_bundle()),
             }),
             origin_attestation: Some(attestation),
@@ -1505,7 +1493,7 @@ fn stream_response_frame_ceiling_holds_the_largest_response()
     )?
     .len();
     assert_eq!(response_len, 6299, "served StreamResponse at full width");
-    assert_eq!(refusal_len, 1971, "refusal StreamResponse at full width");
+    assert_eq!(refusal_len, 1961, "refusal StreamResponse at full width");
     assert!(refusal_len < response_len);
     assert!(response_len > MAX_CLIENT_CONTROL_FRAME as usize);
     assert!(
@@ -1552,13 +1540,12 @@ fn client_control_frame_ceiling_holds_the_largest_message() -> Result<(), Box<dy
     assert_eq!(request_len, 473, "StreamRequest + ext at full width");
 
     let rejected = StreamError::VoucherRejected {
-        reason: VoucherRejectReason::BytesRegression,
+        reason: VoucherRejectReason::AmountRegression,
         bundle: Some(widest_bundle()),
     };
     let voucher_len = encode_message(&ClientMessage::Voucher(Voucher {
         signature: vec![0x0A; VOUCHER_SIG_LEN],
         amount: u64::MAX,
-        bytes_delivered: u64::MAX,
         chain_root: [0x0B; 32],
         chunk_price: u64::MAX,
         stream_bytes: u64::MAX,
