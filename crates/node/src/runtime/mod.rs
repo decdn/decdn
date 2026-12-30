@@ -2157,30 +2157,13 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     // identity binding under — reuses the serving-side `bind_domain` constructed
     // once above so an upstream verifies against an identical domain.
     let node_origin_bind_domain = ch.bind_domain.clone();
-    let node_origin_config = crate::node_origin::NodeOriginConfig {
-        open_fanout: cfg.cache.node_pull_open_fanout,
-        pull_timeout: std::time::Duration::from_secs(cfg.cache.node_pull_timeout_sec),
-        stall_window: std::time::Duration::from_secs(cfg.cache.node_pull_stall_window_sec),
-        min_throughput_bps: cfg.cache.node_pull_min_throughput_bps,
-        max_blob_size_bytes: cfg
-            .cache
-            .max_blob_size_mb
-            .saturating_mul(decdn_protocol::MB_BYTES),
-        max_rate_per_mb: cfg.cache.max_rate_per_mb,
-        // An upstream re-reads a live pool at this cadence, so a top-up shows
-        // there within it.
-        upstream_pool_refresh: crate::pool_view::POOL_REFRESH_INTERVAL,
-        lookup: crate::dht::LookupConfig::default(),
-        // ADR 041 buy-side profitability gate + its inputs: the policy object
-        // itself, the live operator fee-share cell, the shared ADR 040
-        // frequency estimator (when built), and this node's configured sell rate
-        // `P_sell` (`payment.rate_per_mb`).
-        serve_economics: ch.serve_economics.clone(),
-        operator_shares: ch.operator_shares.clone(),
-        frequency_estimator: infra.frequency_estimator.clone(),
-        sell_rate_base: cfg.payment.rate_per_mb,
-        warming: Arc::clone(&ch.warming),
-    };
+    let node_origin_config = node_origin_config(
+        cfg,
+        ch.serve_economics.clone(),
+        ch.operator_shares.clone(),
+        infra.frequency_estimator.clone(),
+        Arc::clone(&ch.warming),
+    );
     // Arc/handle clones for the task — the originals are used later in `run()`.
     let ep_for_buyer = infra.ep.clone();
     let eth_signer_for_buyer = Arc::clone(&infra.eth_signer);
@@ -3484,6 +3467,41 @@ async fn build_origins(cfg: &ResolvedConfig) -> anyhow::Result<Vec<BuiltOrigin>>
         });
     }
     Ok(built)
+}
+
+/// The settings of the node-to-node pull, from resolved config and the ADR 041
+/// objects the node's other components share.
+fn node_origin_config(
+    cfg: &ResolvedConfig,
+    serve_economics: Arc<dyn crate::serve_economics::ServeEconomicsPolicy>,
+    operator_shares: crate::fee_shares::OperatorShares,
+    frequency_estimator: Option<Arc<dyn decdn_cache::FrequencyEstimator>>,
+    warming: Arc<crate::warming_allowance::WarmingAllowance>,
+) -> crate::node_origin::NodeOriginConfig {
+    crate::node_origin::NodeOriginConfig {
+        open_fanout: cfg.cache.node_pull_open_fanout,
+        pull_timeout: Duration::from_secs(cfg.cache.node_pull_timeout_sec),
+        stall_window: Duration::from_secs(cfg.cache.node_pull_stall_window_sec),
+        min_throughput_bps: cfg.cache.node_pull_min_throughput_bps,
+        max_blob_size_bytes: cfg
+            .cache
+            .max_blob_size_mb
+            .saturating_mul(decdn_protocol::MB_BYTES),
+        max_rate_per_mb: cfg.cache.max_rate_per_mb,
+        // An upstream re-reads a live pool at this cadence, so a top-up shows
+        // there within it.
+        upstream_pool_refresh: crate::pool_view::POOL_REFRESH_INTERVAL,
+        lookup: crate::dht::LookupConfig::default(),
+        // ADR 041 buy-side profitability gate + its inputs: the policy object
+        // itself, the live operator fee-share cell, the shared ADR 040
+        // frequency estimator (when built), and this node's configured sell rate
+        // `P_sell` (`payment.rate_per_mb`).
+        serve_economics,
+        operator_shares,
+        frequency_estimator,
+        sell_rate_base: cfg.payment.rate_per_mb,
+        warming,
+    }
 }
 
 /// Construct the cache engine from resolved config, with the backend of

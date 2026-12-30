@@ -239,7 +239,8 @@ that holds one. To keep partial downloads on another disk, put the output there.
 
 `get` opens an unpaid stream to participating nodes and pays on the one that holds the blob,
 nearest first, cancelling the rest. When none holds it, `get` tries
-participating non-holders nearest first. Each fills the miss from its own origin, or from a peer
+participating non-holders nearest first. When a node holds it but no holder can serve, `get`
+uses the non-holders too, one at a time. Each fills the miss from its own origin, or from a peer
 if it has pull-through on. A node with neither answers not-found, and `get` moves to
 the next. One pool pays every provider, so there is no per-provider setup. Use
 `decdn pool {…}` to inspect, close, or reclaim a pool.

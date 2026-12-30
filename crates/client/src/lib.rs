@@ -98,8 +98,9 @@
 //!   from a stale watermark next time, and its provider rejects the vouchers.
 //! - **Funding policy.** A source whose next voucher the deposit cannot cover,
 //!   or that refuses the pool as `Unfunded`, waits for the deposit to rise.
-//!   Once no other source serves and a fresh discovery finds nothing new, the
-//!   fetch runs one funding recovery step through your [`Funder`]
+//!   Once no other source but a standby ([`Holder::standby`]) can serve and a
+//!   fresh discovery finds nothing new, the fetch runs one funding recovery
+//!   step through your [`Funder`]
 //!   ([`Funder::recover`]): it may top the pool up, open a new pool
 //!   ([`PoolReplaced`]), or report that it has no way to add funds. A further
 //!   step needs a newly verified byte since the last one. When no step is
@@ -324,7 +325,9 @@ pub use rate_ceiling::RateCeiling;
 pub use recovery::RecoveryGate;
 pub use sink::{BlobCache, NoCache, SinkFuture};
 pub use source::{Funder, PeerSource, PoolReplaced, Recovery, Settled, SourceFuture};
-pub use source_set::{Holder, NoAffordableSource, NoNodeWillServe, NoSourceHasBlob, StaticSources};
+pub use source_set::{
+    Holder, NoAffordableSource, NoNodeWillServe, NoSourceHasBlob, SourcesDeclined, StaticSources,
+};
 pub use stop::{ClockHold, GaveUp, ProgressClock, StopPolicy};
 pub use streamer::{
     LiveReader, ScratchStores, StreamCandidate, StreamDrive, StreamStore, StreamStores, Streamer,
@@ -1294,11 +1297,27 @@ impl std::fmt::Debug for UpstreamRefused {
 /// review). Without that split, a 1 GiB blob off a cold disk would score an honest server as
 /// unreachable for the crime of being big.
 #[derive(Debug, thiserror::Error)]
-#[error("upstream stalled: no progress for {after:?}")]
 #[cfg_attr(not(feature = "test-util"), non_exhaustive)]
 pub struct PullStalled {
-    /// The inactivity budget that elapsed after bytes had been flowing.
+    /// The window the upstream fell short over, after bytes had been flowing.
     pub after: Duration,
+    /// The least bytes a second the pull accepts over the window, or `0` when
+    /// one byte is enough ([`PullDeadlines::floor_bps`]).
+    pub floor_bps: u64,
+}
+
+impl std::fmt::Display for PullStalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { after, floor_bps } = self;
+        if *floor_bps == 0 {
+            write!(f, "upstream stalled: no progress for {after:?}")
+        } else {
+            write!(
+                f,
+                "upstream stalled: under the minimum of {floor_bps} bytes/s over {after:?}"
+            )
+        }
+    }
 }
 
 /// Marker for a pull failure that is OURS, not the upstream's — a broken local
@@ -3428,7 +3447,7 @@ impl UpstreamPull {
                         return Err(if cumulative == 0 {
                             anyhow::Error::new(PullTimeout { after: window })
                         } else {
-                            anyhow::Error::new(PullStalled { after: window })
+                            anyhow::Error::new(floor.stalled())
                         });
                     }
                 }

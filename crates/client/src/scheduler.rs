@@ -13,7 +13,9 @@
 //! covers work still to do. A lane ends when it faults or finds nothing to
 //! take; the loop reports the fault to the [`SourceSet`], which cools the
 //! source, parks it until the deposit rises, or excludes it, and starts
-//! another. A cooled source comes back on its cached lane. Lane builds and
+//! another. With no lane running or building and none to start, one standby
+//! ([`crate::Holder::standby`]) starts. A cooled source comes back on its
+//! cached lane. Lane builds and
 //! discovery run as futures inside the loop's one `select!`, so a slow RPC never
 //! pauses a streaming lane.
 //!
@@ -2700,9 +2702,8 @@ fn join_pool<S>(lane: &StreamCandidate<S>, deposit: U256, pool_lanes: &Mutex<Poo
 }
 
 /// Up to `room` holders to start now, nearest first: usable at `now` and
-/// `deposit`, not in `busy`, and with work still to do that each may take. A
-/// holder barred from pull-through ([`SourceSet::no_pull_through`]) may take
-/// only what it covers.
+/// `deposit`, not in `busy`, and with work still to do that each may take
+/// ([`has_work`]).
 fn lanes_to_start<P: SourceProvider>(
     sources: &SourceSet<'_, P>,
     work: &Work,
@@ -2718,16 +2719,40 @@ fn lanes_to_start<P: SourceProvider>(
             break;
         };
         busy.insert(holder.provider);
-        let take_uncovered = !sources.no_pull_through(holder.provider);
-        if work.has_work_for(
-            &holder_coverage(&holder, total_bytes),
-            total_bytes,
-            take_uncovered,
-        ) {
+        if has_work(sources, work, &holder, total_bytes) {
             out.push(holder);
         }
     }
     out
+}
+
+/// The standby to start now ([`SourceSet::next_standby`]), in a pass in which
+/// no source runs, builds or starts.
+fn standby_to_start<P: SourceProvider>(
+    sources: &SourceSet<'_, P>,
+    work: &Work,
+    total_bytes: u64,
+    now: Instant,
+    deposit: U256,
+) -> Option<Holder> {
+    sources.next_standby(now, deposit, &HashSet::new(), |holder| {
+        has_work(sources, work, holder, total_bytes)
+    })
+}
+
+/// Whether work is left that `holder` may take. A holder barred from
+/// pull-through ([`SourceSet::no_pull_through`]) may take only what it covers.
+fn has_work<P: SourceProvider>(
+    sources: &SourceSet<'_, P>,
+    work: &Work,
+    holder: &Holder,
+    total_bytes: u64,
+) -> bool {
+    work.has_work_for(
+        &holder_coverage(holder, total_bytes),
+        total_bytes,
+        !sources.no_pull_through(holder.provider),
+    )
 }
 
 /// `holder`'s coverage, or every block for a holder of the whole blob of
@@ -2816,7 +2841,7 @@ async fn poll_opt<T>(slot: &mut Option<SourceFuture<'_, T>>) -> anyhow::Result<T
 }
 
 /// The next item of `slot`'s stream, or wait forever without one.
-async fn next_opt<T>(slot: &mut Option<SourceStream<'_, T>>) -> Option<T> {
+pub(crate) async fn next_opt<T>(slot: &mut Option<SourceStream<'_, T>>) -> Option<T> {
     use futures_util::StreamExt as _;
     match slot.as_mut() {
         Some(stream) => stream.next().await,
@@ -3380,8 +3405,8 @@ where
     let mut discovering: Option<SourceFuture<'p, Vec<Holder>>> = None;
     // Holders the provider pushes after the start, and after each discovery:
     // the answers its round had not yet received. While the stream is open
-    // the loop asks for no discovery: the pushed holders are the answer a
-    // discovery would wait for.
+    // the loop asks for no discovery, and the candidate set is not exhausted:
+    // the pushed holders are the answer a discovery would wait for.
     let mut arrivals: Option<SourceStream<'p, Holder>> = sources.provider().arrivals();
     let mut running: HashSet<Address> = HashSet::new();
     let mut slots: HashMap<Address, usize> = HashMap::new();
@@ -3472,7 +3497,8 @@ where
             }
 
             // Start lanes up to the cap, nearest first, for sources that cover work
-            // still to do: cached lanes at once, the rest through `connect`.
+            // still to do: cached lanes at once, the rest through `connect`. With
+            // no source running or building and none to start, one standby starts.
             let busy: HashSet<Address> = running
                 .iter()
                 .chain(&connecting_set)
@@ -3481,6 +3507,7 @@ where
                 .collect();
             let lane_cap = if one_stream { 1 } else { max_lanes };
             let room = lane_cap.saturating_sub(busy.len());
+            let idle = busy.is_empty() && workers.is_empty();
             let starts = {
                 let mut w = work.lock().await;
                 // A fault, a delivery, a discovery or the end of a bar's time
@@ -3496,7 +3523,14 @@ where
                         w.set_coverage(slot, coverage);
                     }
                 }
-                lanes_to_start(sources, &w, total_bytes, now, deposit, busy, room)
+                let mut starts = lanes_to_start(sources, &w, total_bytes, now, deposit, busy, room);
+                if idle && starts.is_empty() {
+                    starts.extend(standby_to_start(sources, &w, total_bytes, now, deposit));
+                    for standby in &starts {
+                        sources.log_standby(standby);
+                    }
+                }
+                starts
             };
             // The holders this pass starts building, with their coverage: a
             // first plan beside a built lane plans their ranges too.
@@ -3693,12 +3727,16 @@ where
                 growth.passed(now, hash, pass);
             }
 
-            // The exhausted candidate set: no lane runs or builds, and a fresh
-            // discovery found nothing new. With a source priced out, this is the
-            // one place the loop adds funds (ADR 003 § Funding recovery). A
-            // raised deposit makes the priced-out sources usable for one more
-            // pass.
-            if running.is_empty() && connecting.is_empty() && discovering.is_none() {
+            // The exhausted candidate set: no lane runs or builds, no answer
+            // is pending, and a fresh discovery found nothing new. With a
+            // source priced out, this is the one place the loop adds funds
+            // (ADR 003 § Funding recovery). A raised deposit makes the
+            // priced-out sources usable for one more pass.
+            if running.is_empty()
+                && connecting.is_empty()
+                && discovering.is_none()
+                && arrivals.is_none()
+            {
                 let only_uncovered = only_uncovered_left(sources, &*work.lock().await, total_bytes);
                 if let Some(err) = sources.exhausted(deposit, only_uncovered) {
                     if err.downcast_ref::<NoAffordableSource>().is_none() {
@@ -3968,7 +4006,8 @@ where
                                 provider = %holder.provider,
                                 rank = holder.rank,
                                 discovered_holder = holder.discovered_holder,
-                                "a late holder joined"
+                                standby = holder.standby,
+                                "a late answer joined"
                             );
                             sources.holders_arrived(vec![holder]);
                             growth.wanted = true;
@@ -3995,7 +4034,7 @@ where
                     }
                 }
                 gave_up = env.stop.expired() => {
-                    return Err(anyhow::Error::new(gave_up));
+                    return Err(sources.gave_up(gave_up));
                 }
                 halted = env.stop.halted() => {
                     return Err(anyhow::Error::new(halted));

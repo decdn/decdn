@@ -17658,3 +17658,168 @@ async fn a_slow_fill_stalls_no_stream() -> anyhow::Result<()> {
     fx.ensure_stalled_ends(0).await?;
     fx.shutdown().await
 }
+
+/// Prebuilt lanes whose discovery finds no source.
+struct UndiscoverableSources<'a>(decdn_client::StaticSources<decdn_client::PeerSource<'a>>);
+
+impl<'a> decdn_client::SourceProvider for UndiscoverableSources<'a> {
+    type Source = decdn_client::PeerSource<'a>;
+
+    fn discover(
+        &self,
+        _hash: [u8; 32],
+    ) -> decdn_client::SourceFuture<'_, Vec<decdn_client::Holder>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn connect<'b>(
+        &'b self,
+        holder: &'b decdn_client::Holder,
+        ended: &'b tokio_util::sync::CancellationToken,
+    ) -> decdn_client::SourceFuture<'b, decdn_client::StreamCandidate<Self::Source>> {
+        self.0.connect(holder, ended)
+    }
+}
+
+/// A paid lane to `target` on `ctx`, and the ledger that counts what it pays.
+fn peer_lane<'a>(
+    client_ep: &'a Endpoint,
+    domain: &'a Eip712Domain,
+    target: EndpointAddr,
+    ctx: PoolContext,
+) -> anyhow::Result<(
+    decdn_client::StreamCandidate<decdn_client::PeerSource<'a>>,
+    Arc<PoolLedger>,
+)> {
+    let ledger = Arc::new(ctx.new_ledger());
+    let ctx = Arc::new(std::sync::Mutex::new(ctx));
+    let source = decdn_client::PeerSource::new(
+        client_ep,
+        target,
+        Arc::clone(&ctx),
+        Arc::clone(&ledger),
+        domain,
+        decdn_protocol::client::NO_NAMESPACE,
+        0,
+        decdn_client::RateCeiling::new(u64::MAX),
+        PullDeadlines::new(Duration::from_secs(1), Duration::from_secs(10), 0)?,
+        None,
+    );
+    let lane = decdn_client::StreamCandidate::new(source, ctx, Arc::clone(&ledger));
+    Ok((lane, ledger))
+}
+
+/// A node that answers a discovery open `NotFound` is a standby beside the
+/// blob's one holder. The holder is gone when the fetch starts, and the blob
+/// is in the node's origin by then, so the fetch completes from the standby and
+/// pays it alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_missed_serves_as_a_standby() -> anyhow::Result<()> {
+    use decdn_client::{
+        AcquireEnv, AcquireTarget, BudgetPacer, ClientRangedStore, FakeFunder, Holder,
+        RangedStore as _, Recovery, RecoveryGate, SourceSet, StaticSources, StopPolicy,
+    };
+
+    let payload = vec![0x4Fu8; 3 * 1024 * 1024];
+    let total = payload.len() as u64;
+    let hash = Hash::new(&payload);
+    let (cache, _other, _cache_metrics, origin_tmp, _cache_tmp) =
+        empty_cache_with_fs_origin(b"another blob").await?;
+    // The node reads its origin again for the fetch, in place of answering from
+    // the miss it remembers.
+    cache.set_origin_probe_config(decdn_cache::origin_probe::OriginProbePolicy {
+        negative_ttl: Duration::from_millis(1),
+        ..Default::default()
+    });
+    let (store, signer, deposit) = seeded_store()?;
+    let (standby_target, standby_operator, standby_ep, standby_task, _metrics) =
+        spawn_pull_through_server(cache, store).await?;
+
+    let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
+    let conn = client_ep
+        .connect(standby_target.clone(), ALPN_CLIENT)
+        .await
+        .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
+    let ext = binding_ext(&signer, B256::from(*client_ep.id().as_bytes()))?;
+    let request = whole_blob_request(*hash.as_bytes());
+    let (_, miss) = open_expecting_refusal_with(&conn, &request, Some(&ext)).await?;
+    anyhow::ensure!(
+        miss.error() == Some(&StreamError::NotFound) && miss.coverage.is_empty(),
+        "the node lacks the blob when it is asked: {miss:?}"
+    );
+    conn.close(0u32.into(), b"done");
+    support::seed_origin_object(origin_tmp.path(), &payload)?;
+
+    let gone_key = fresh_key();
+    let gone_id = gone_key.public();
+    let (gone_ep, gone_addr) = local_endpoint(gone_key, vec![ALPN_CLIENT.to_vec()]).await?;
+    gone_ep.close().await;
+    let gone_operator = Address::repeat_byte(0x77);
+
+    let domain = stream_domain();
+    let lane = |target, provider| {
+        let ctx = PoolContext {
+            provider,
+            ..pool_context(&client_ep, Arc::clone(&signer), deposit)
+        };
+        peer_lane(&client_ep, &domain, target, ctx)
+    };
+    let gone_target = EndpointAddr::new(gone_id).with_ip_addr(gone_addr);
+    let (gone_lane, gone_ledger) = lane(gone_target, gone_operator)?;
+    let (standby_lane, standby_ledger) = lane(standby_target, standby_operator)?;
+    let lanes = StaticSources::new(vec![gone_lane, standby_lane])?;
+    let holders = lanes
+        .holders()
+        .into_iter()
+        .map(|holder| Holder {
+            standby: holder.provider == standby_operator,
+            discovered_holder: holder.provider != standby_operator,
+            ..holder
+        })
+        .collect();
+    let provider = UndiscoverableSources(lanes);
+    let mut sources = SourceSet::new(&provider, *hash.as_bytes(), Arc::default(), holders);
+
+    let out = tempfile::tempdir()?;
+    let dest = out.path().join("blob");
+    let blob = ClientRangedStore::on_disk(&out.path().join("blob.decdn"), *hash.as_bytes(), total)
+        .await?
+        .exporting_to(dest.clone());
+    let stop = StopPolicy::new(false, Some(Duration::from_secs(30)), Arc::default());
+    decdn_client::acquire(
+        AcquireTarget {
+            store: &blob,
+            hash: *hash.as_bytes(),
+            total_bytes: decdn_client::ProvenSize::assume_for_tests(total),
+            ranges: &[(0, total)],
+        },
+        &mut sources,
+        &AcquireEnv {
+            pacer: &BudgetPacer::new(),
+            funder: &FakeFunder::new(Recovery::Unavailable),
+            recovery: &RecoveryGate::new(),
+            credentials: None,
+            max_lanes: 4,
+            stop: &stop,
+            on_progress: None,
+            ledgers: None,
+            pacing: None,
+            max_blob_bytes: 0,
+            run: None,
+        },
+    )
+    .await?;
+    blob.finalize().await?;
+
+    anyhow::ensure!(std::fs::read(&dest)? == payload, "the blob completes");
+    anyhow::ensure!(
+        standby_ledger.committed().bytes >= U256::from(total),
+        "the standby is paid for what it served"
+    );
+    anyhow::ensure!(
+        gone_ledger.committed().bytes == U256::ZERO,
+        "the holder that is gone is paid nothing"
+    );
+    shutdown([standby_task], [&client_ep, &standby_ep]).await?;
+    Ok(())
+}

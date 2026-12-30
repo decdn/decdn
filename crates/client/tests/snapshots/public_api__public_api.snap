@@ -658,6 +658,7 @@ pub decdn_client::source_set::Holder::coverage: core::option::Option<decdn_proto
 pub decdn_client::source_set::Holder::discovered_holder: bool
 pub decdn_client::source_set::Holder::provider: alloy_primitives::bits::address::Address
 pub decdn_client::source_set::Holder::rank: f64
+pub decdn_client::source_set::Holder::standby: bool
 pub struct decdn_client::source_set::NoAffordableSource
 pub decdn_client::source_set::NoAffordableSource::deposit: alloy_primitives::aliases::U256
 #[non_exhaustive] pub struct decdn_client::source_set::NoNodeWillServe
@@ -665,6 +666,10 @@ pub decdn_client::source_set::NoNodeWillServe::reasons: alloc::vec::Vec<decdn_cl
 impl core::fmt::Display for decdn_client::source_set::NoNodeWillServe
 pub fn decdn_client::source_set::NoNodeWillServe::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct decdn_client::source_set::NoSourceHasBlob
+#[non_exhaustive] pub struct decdn_client::source_set::SourcesDeclined
+pub decdn_client::source_set::SourcesDeclined::reasons: alloc::vec::Vec<decdn_client::source_set::DeclineReason>
+impl core::fmt::Display for decdn_client::source_set::SourcesDeclined
+pub fn decdn_client::source_set::SourcesDeclined::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::source_set::StaticSources<S>
 impl<S> decdn_client::source_set::StaticSources<S>
 pub fn decdn_client::source_set::StaticSources<S>::holders(&self) -> alloc::vec::Vec<decdn_client::source_set::Holder>
@@ -887,6 +892,7 @@ pub decdn_client::Holder::coverage: core::option::Option<decdn_protocol::coverag
 pub decdn_client::Holder::discovered_holder: bool
 pub decdn_client::Holder::provider: alloy_primitives::bits::address::Address
 pub decdn_client::Holder::rank: f64
+pub decdn_client::Holder::standby: bool
 pub struct decdn_client::LiveReader<S>
 impl<S: decdn_bao_range::ingest::StreamStore> core::fmt::Debug for decdn_client::streamer::LiveReader<S>
 pub fn decdn_client::streamer::LiveReader<S>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -1003,6 +1009,9 @@ pub const fn decdn_client::PullDeadlines::open(&self) -> core::time::Duration
 pub const fn decdn_client::PullDeadlines::window(&self) -> core::time::Duration
 #[non_exhaustive] pub struct decdn_client::PullStalled
 pub decdn_client::PullStalled::after: core::time::Duration
+pub decdn_client::PullStalled::floor_bps: u64
+impl core::fmt::Display for decdn_client::PullStalled
+pub fn decdn_client::PullStalled::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct decdn_client::PullTimeout
 pub decdn_client::PullTimeout::after: core::time::Duration
 pub struct decdn_client::RateAboveCeiling
@@ -1035,6 +1044,10 @@ pub decdn_client::Settled::unread: core::option::Option<alloc::string::String>
 pub decdn_client::Settled::working_deposit: alloy_primitives::aliases::U256
 impl core::fmt::Display for decdn_client::source::Settled
 pub fn decdn_client::source::Settled::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub struct decdn_client::SourcesDeclined
+pub decdn_client::SourcesDeclined::reasons: alloc::vec::Vec<decdn_client::source_set::DeclineReason>
+impl core::fmt::Display for decdn_client::source_set::SourcesDeclined
+pub fn decdn_client::source_set::SourcesDeclined::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::StaticSources<S>
 impl<S> decdn_client::source_set::StaticSources<S>
 pub fn decdn_client::source_set::StaticSources<S>::holders(&self) -> alloc::vec::Vec<decdn_client::source_set::Holder>
