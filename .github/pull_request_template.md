@@ -32,7 +32,7 @@ Always:
 
 Only if touched:
 
-- [ ] `contracts/`: `(cd contracts && forge fmt --check && FOUNDRY_PROFILE=ci forge build --sizes --deny warnings && forge test)`, and `.gas-snapshot` regenerated with `(cd contracts && FOUNDRY_PROFILE=ci forge snapshot --snap .gas-snapshot)`
+- [ ] `contracts/`: `(cd contracts && forge fmt --check && FOUNDRY_PROFILE=ci forge build --sizes --deny warnings && forge test)`, and `.gas-snapshot` regenerated with `(cd contracts && FOUNDRY_PROFILE=ci forge snapshot --force --snap .gas-snapshot)`
 - [ ] Public API of `decdn-protocol` or `decdn-client`: the `.snap` regenerated ([CONTRIBUTING § Public API snapshot](https://github.com/decdn/decdn/blob/main/CONTRIBUTING.md#public-api-snapshot))
 - [ ] `adr/`: `make -C adr check-refs`, `adr/architecture.md` summary updated, terms and parameters consistent across ADRs
 - [ ] A crate dependency edge: the table in `.github/scripts/check_crate_edges.py` and the CLAUDE.md § Crate Structure paragraph updated together

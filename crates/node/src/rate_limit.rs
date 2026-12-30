@@ -210,10 +210,9 @@ impl PeerRateLimiter {
     /// Stage 2 of the two-stage batch admission (ADR 022 § DHT Rate
     /// Limiting). After [`Self::check`] has charged the stage-1 frame token,
     /// this consumes up to `extra` (= `n - 1` for a batch of `n` hashes) more
-    /// tokens of the peer's bucket, each identical to what one separate
-    /// `StoreRequest` admission would charge — so the per-second work ceiling
-    /// is the same whether the publisher sends `n` separate `Store`s or one
-    /// `BatchStore` of size `n`.
+    /// tokens of the peer's bucket, one per hash — so the per-second work
+    /// ceiling is the same whether the publisher sends `n` batches of one hash
+    /// or one batch of `n`.
     ///
     /// Returns the number of extra tokens granted; the first `1 + returned`
     /// hashes of the batch pass through per-hash processing, the remainder are

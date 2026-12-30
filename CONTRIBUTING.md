@@ -315,9 +315,13 @@ job (path-filtered to `contracts/**`) regenerates the snapshot under `FOUNDRY_PR
 contract change moves gas, regenerate the committed snapshot in the **same PR**:
 
 ```bash
-cd contracts && FOUNDRY_PROFILE=ci forge snapshot --snap .gas-snapshot
+cd contracts && FOUNDRY_PROFILE=ci forge snapshot --force --snap .gas-snapshot
 git add .gas-snapshot
 ```
+
+Use the pinned Foundry version, and keep `--force`: `via_ir` output varies with the set of files
+one compiler run takes, so an incremental build gives different gas for some tests. CI builds the
+whole tree for the same reason.
 
 The gate compares only the deterministic (non-fuzz) entries — lines containing `runs:`
 (fuzz mean/median, invariant call counts) are stripped before the diff. Foundry's fuzz μ/~ gas
@@ -338,6 +342,7 @@ CI (`.github/workflows/ci.yml`) runs Solidity jobs that fail on warnings local `
 
 - **`--deny warnings` is fatal under `FOUNDRY_PROFILE=ci`.** It covers both solc warnings AND forge-lint warnings. The most common solc trap is **W5740 (unreachable code) in OZ `ReentrancyGuard._nonReentrantAfter`** when a `nonReentrant` function body always reverts. Either drop `nonReentrant` on always-reverting stubs, or route the call through a TRULY-abstract function (no body) so solc can't propagate the revert. Virtual hooks with concrete bodies are NOT enough — solc inlines them at compile time.
 - **Forge-lint warnings** (`unsafe-typecast`, `erc20-unchecked-transfer`) are suppressed globally in `contracts/foundry.toml` `[lint] exclude_lints = [...]` because per-line waivers would be ~60 sites. The `bytes32("literal")` event-key casts and test-only ERC20 transfers are safe by construction.
+- **`PaymentPool` compiles through `via_ir`, the rest of the tree does not** (`compilation_restrictions` in `contracts/foundry.toml`). Every file that imports `PaymentPool.sol` compiles the same way. Two things follow. A contract imported by both kinds of file gets two artifacts (`X.default.json`, `X.via-ir.json`) and no `X.json`, so a test that imports `PaymentPool` and needs a contract the Rust fixtures load by path deploys it with `deployCode`. And `via_ir` may reuse a `block.timestamp` read across `vm.warp`, so such a test reads the time once, before the warp. To verify the deployed source, pass `--compilation-profile via-ir` to `forge verify-contract`.
 - **Slither directive placement matters.** `// slither-disable-next-line <detector>` must be the **immediate predecessor** of the target line — comments in between break the targeting. For `unused-return` on tuple destructuring, slither attributes the finding to the **enclosing function**, so the directive goes above the `function` declaration, not the call site.
 - **`forge fmt` vs `solhint` 120-char rule** can disagree by ±1 char on named-args revert calls. Positional args (`revert ParamOutOfBounds(value, floor, ceiling)`) are the safe tie-breaker.
 - **`emit` before `revert`** in always-reverting functions lets solc classify them as state-mutating (avoids the "function state mutability can be restricted to view" warning, which is also fatal under `--deny warnings`).
@@ -430,7 +435,7 @@ Notes and common snags:
 
 A toolchain bump touches three kinds of site: `rust-toolchain.toml`, `Cargo.toml`'s `rust-version` and the workflows' `toolchain:` inputs. `.github/scripts/check-toolchain-pin.sh` (the `toolchain-pin` hook and the `packaging` CI job) refuses them to differ, so they move in the same PR. All carry the same `X.Y.Z`; a two-part `rust-version` is refused for that reason, and a `with: toolchain:` input on a `dtolnay/rust-toolchain` step counts as that step's version. `.github/scripts/check-toolchain-pin.sh --set X.Y.Z` moves every site, and each exact mention of the old version in CONTRIBUTING.md and CLAUDE.md, then runs the same check. The weekly `toolchain-bump` workflow runs it for each new stable release and opens the PR. That workflow pushes and opens the PR with the `TOOLCHAIN_BUMP_TOKEN` repository secret, because a PR opened with the default `GITHUB_TOKEN` starts no CI. The secret is a fine-grained token with Contents, Pull requests and Workflows write: a bump edits files under `.github/workflows/`, and GitHub rejects that push without Workflows write.
 
-MSRV (`rust-version.workspace = true` → 1.100.1) is the lower bound the workspace must compile under. It equals the stable lint pin, so there is no separate MSRV job: every Rust job compiles on that toolchain (only release `verify`'s cargo-semver-checks step builds rustdoc JSON on `stable`), and the pin check keeps the two from drifting apart. If MSRV is ever lowered below the pinned toolchain, add a dedicated `cargo check` job on the older floor and relax the pin check to a floor comparison.
+MSRV (`rust-version.workspace = true` → 1.100.1) is the lower bound the workspace must compile under. It equals the stable lint pin, so there is no separate MSRV job: every Rust job compiles on that toolchain (only the `Semver` workflow's cargo-semver-checks step builds rustdoc JSON on `stable`), and the pin check keeps the two from drifting apart. If MSRV is ever lowered below the pinned toolchain, add a dedicated `cargo check` job on the older floor and relax the pin check to a floor comparison.
 
 The workspace is on `resolver = "3"`, which reads that `rust-version`: it defaults `resolver.incompatible-rust-versions` to `fallback`, so `cargo update` prefers dependency versions whose own declared MSRV is at or below ours instead of silently pulling one that raised it past the pinned toolchain. Resolver 3's feature-unification rules are identical to resolver 2's. If a dependency you need resolves to an older version than expected, that is this fallback at work — raise the workspace MSRV and the toolchain pin together rather than reaching for `--ignore-rust-version`.
 

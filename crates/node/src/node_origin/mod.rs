@@ -525,7 +525,8 @@ pub struct NodeOriginConfig {
     /// after a funding recovery step's top-up (#1530). See
     /// `funder::settle_wait_budget`.
     pub upstream_pool_refresh: Duration,
-    /// DHT lookup tuning.
+    /// DHT lookup tuning. A cache miss turns
+    /// [`LookupConfig::final_batch`] on for its own lookups.
     pub lookup: LookupConfig,
     /// ADR 041 buy-side profitability gate: the most this node pays upstream,
     /// per MB, on a cache-miss relay leg. `select_policy(&cfg.cache.serve_economics)`
@@ -605,6 +606,9 @@ pub struct NodeOriginDeps {
     pub dht_connections: Connections,
     /// DHT routing table handle for `find_providers`.
     pub routing_table: Arc<Mutex<RoutingTable>>,
+    /// The records peers publish to this node, shared with its `cdn/dht/v1`
+    /// handler. `find_providers` starts from them.
+    pub record_store: Arc<Mutex<crate::dht::RecordStore>>,
     /// Participating set (lookup integrity filter).
     pub participating_set: Arc<dyn ParticipatingSet>,
     /// The origin attestations this node holds and the verifier the lookup
@@ -786,17 +790,20 @@ impl NodeOrigin {
         Arc::clone(&self.deps)
     }
 
-    /// Whether `requester` is a participating operator: a node, not a client. The serve
-    /// path runs its network miss path only for a requester that is not one
-    /// (ADR 005 § Discovery opens). A node that pulled for another node would
+    /// Whether the requester on `node_id`, whose binding proved the address
+    /// `operator`, is a participating operator's node, not a client. The `NodeId`
+    /// alone does not say so: any operator can claim any `NodeId`, and an
+    /// operator that downloads from another `NodeId` is a client there. The serve
+    /// path runs its network miss path only for a requester that is not a node
+    /// (ADR 005 § Pull-through). A node that pulled for another node would
     /// chain proxies, and partial holders that pulled for each other would loop
     /// (#2224). Serving from this node's own origin backend is not a miss
     /// path, so an origin still answers a node. `false` on an unprovisioned
     /// origin, which knows no participating set and whose pull leg finds no candidate.
-    pub(crate) fn is_participating(&self, requester: [u8; 32]) -> bool {
+    pub(crate) fn is_participating(&self, operator: &Address, node_id: [u8; 32]) -> bool {
         self.deps.get().is_some_and(|deps| {
             deps.participating_set
-                .is_active(&DhtNodeId::from_bytes(requester))
+                .is_operator_node(operator, &DhtNodeId::from_bytes(node_id))
         })
     }
 
@@ -886,9 +893,15 @@ async fn discover(
         &deps.participating_set,
         deps.attestations.verifier(),
         &deps.negative_cache,
+        &deps.record_store,
         deps.self_id,
         target,
-        deps.config.lookup,
+        // A client waits on this miss, and an empty answer costs it the
+        // directory fallback or a refusal, so the lookup widens once first.
+        LookupConfig {
+            final_batch: true,
+            ..deps.config.lookup
+        },
         Some(&deps.metrics),
     )
     .await;

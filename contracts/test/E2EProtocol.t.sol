@@ -9,7 +9,6 @@ import { BaseProtocolDeploy } from "../script/BaseProtocolDeploy.s.sol";
 import { PaymentPool } from "../src/PaymentPool.sol";
 import { PaymentPoolBase } from "../src/PaymentPoolBase.sol";
 import { IMessageTransmitterV2, ITokenMessengerV2 } from "../src/interfaces/ICctpV2.sol";
-import { LoopbackCctp } from "../testnet/LoopbackCctp.sol";
 
 contract E2EUSDC is ERC20 {
     constructor() ERC20("USDC", "USDC") {
@@ -38,7 +37,9 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
     Deployment internal d;
     DeployConfig internal cfg;
     E2EUSDC internal usdc;
-    LoopbackCctp internal cctp;
+    /// @dev The `LoopbackCctp`, deployed by artifact name: an import would build
+    ///      it through `PaymentPool`'s compiler pipeline too (`foundry.toml`).
+    address internal cctp;
     PaymentPool internal pool;
 
     uint256 internal constant OWNER_PK = 0xC11E27;
@@ -75,7 +76,7 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
         vm.warp(1_000_000);
 
         usdc = new E2EUSDC();
-        cctp = new LoopbackCctp(0);
+        cctp = deployCode("LoopbackCctp.sol:LoopbackCctp", abi.encode(uint32(0)));
         cfg = DeployConfig({
             usdc: usdc,
             deployer: address(this),
@@ -90,14 +91,14 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
             bootstrapMultisig: address(0),
             launchK: LAUNCH_K,
             currentTermsHash: keccak256("decdn operator terms v1"),
-            cctpMessageTransmitter: IMessageTransmitterV2(address(cctp)),
-            cctpTokenMessenger: address(cctp)
+            cctpMessageTransmitter: IMessageTransmitterV2(cctp),
+            cctpTokenMessenger: cctp
         });
         d = _runFullDeploy(cfg);
 
         pool = new PaymentPool({
             usdc_: usdc,
-            tokenMessenger_: ITokenMessengerV2(address(cctp)),
+            tokenMessenger_: ITokenMessengerV2(cctp),
             sweepRecipient_: address(d.sweepReceiver),
             sweepDomain_: 0,
             disputeWindow_: 48 hours,
@@ -286,7 +287,7 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
         Vm.Log[] memory logs = vm.getRecordedLogs();
         bytes32 sig = keccak256("MessageSent(bytes)");
         for (uint256 i = logs.length; i > 0; i--) {
-            if (logs[i - 1].emitter == address(cctp) && logs[i - 1].topics[0] == sig) {
+            if (logs[i - 1].emitter == cctp && logs[i - 1].topics[0] == sig) {
                 return abi.decode(logs[i - 1].data, (bytes));
             }
         }
