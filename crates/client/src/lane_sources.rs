@@ -422,13 +422,15 @@ where
         passes.admits(pass, holder.provider, hint)
     }
 
-    /// The [`Holder`] for a late `join` ([`admit_late`]). Each one but a
-    /// standby counts as joined. `None` when the join's operator is already in
-    /// the set, or when this pass does not pay it.
-    fn register_late(&self, join: LateJoin) -> Option<Holder> {
-        let (quote, hint) = match &join {
-            LateJoin::Holder(holder) => (Some(holder.rate_per_mb), holder.payment_pools.clone()),
-            LateJoin::Proxy(node) | LateJoin::Standby(node) => (None, node.payment_pools.clone()),
+    /// The [`Holder`] for a late `join` ([`admit_late`]) whose answer signed
+    /// `quote`, its first quote in the fetch unless it has one
+    /// ([`RateCeiling`]). Each one but a standby counts as joined. `None` when
+    /// the join's operator is already in the set, or when this pass does not
+    /// pay it.
+    fn register_late(&self, join: LateJoin, quote: Option<u64>) -> Option<Holder> {
+        let hint = match &join {
+            LateJoin::Holder(holder) => holder.payment_pools.clone(),
+            LateJoin::Proxy(node) | LateJoin::Standby(node) => node.payment_pools.clone(),
         };
         let holder = admit_late(&mut self.lock_nodes(), join)?;
         if !self.pays(&holder, hint.as_deref()) {
@@ -902,14 +904,15 @@ where
                     at_secs: now_secs(),
                 });
             }
-            if let Some(sample) = outcome.sample() {
+            let sample = outcome.sample();
+            if let Some(sample) = sample {
                 self.answers
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push((sample, conn));
             }
             let joined = late_join(outcome, &mut late.best_holder_rtt_ms, late.warming)
-                .and_then(|join| self.register_late(join));
+                .and_then(|join| self.register_late(join, sample.map(|(_, _, rate, _)| rate)));
             if joined.is_some() {
                 return Poll::Ready(joined);
             }

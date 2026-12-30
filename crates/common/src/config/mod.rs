@@ -424,7 +424,9 @@ pub const DEFAULT_NODE_PULL_STALL_WINDOW_SEC: u64 = 20;
 /// Default minimum sustained upstream throughput (bytes/sec) over
 /// [`DEFAULT_NODE_PULL_STALL_WINDOW_SEC`] (#1797): 64 KiB/s. An upstream must deliver
 /// 1.25 MiB in each window, or end its request, so a source that trickles bytes is dropped
-/// and the pull resumes from another source at the last verified byte. A slow downstream
+/// and the pull resumes from another source at the last verified byte. With no other
+/// source, the pull ends, the requester's stream ends early, and the node does not ask
+/// that upstream for the hash again for 30 s. A slow downstream
 /// client does not trip it: the pull waits for that client between upstream requests, and
 /// each request starts a new window. For a read from the node's own origin, it bounds a
 /// 4 MiB data window at 84 s.

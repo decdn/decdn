@@ -6124,7 +6124,12 @@ async fn a_standby_takes_the_rest_while_the_only_holder_cools() -> anyhow::Resul
     let holders = vec![holder_of(&lanes, 0xA1)?, standby_of(&lanes, 0xB2)?];
     let (store, dir) = fresh_store(root, total);
     let provider = Arriving::new(&lanes, Vec::new(), Vec::new());
+    let started = tokio::time::Instant::now();
     acquire_over(&store, &provider, holders, root, 1).await?;
+    assert!(
+        started.elapsed() < crate::health::COOL_BASE,
+        "the standby did not wait for the holder"
+    );
     store.finalize().await?;
     assert_eq!(std::fs::read(dir.path().join("b"))?, data);
     let opens = b.opened_ranges();
@@ -8631,4 +8636,126 @@ fn settle_lost_extras_clears_only_an_unaccounted_count() {
     assert!(text.contains("ERROR"), "logged at error: {text}");
     assert!(text.contains("extras_running=3"), "with the count: {text}");
     assert!(text.contains(hex.as_str()), "with the blob: {text}");
+}
+
+/// Static lanes whose every build but the first holder's takes 20 s.
+struct SlowStandbys(StaticSources<ScriptedSource>, std::sync::atomic::AtomicU32);
+
+impl crate::SourceProvider for SlowStandbys {
+    type Source = ScriptedSource;
+
+    fn discover(&self, _hash: [u8; 32]) -> crate::SourceFuture<'_, Vec<crate::Holder>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn connect<'a>(
+        &'a self,
+        holder: &'a crate::Holder,
+        ended: &'a tokio_util::sync::CancellationToken,
+    ) -> crate::SourceFuture<'a, StreamCandidate<ScriptedSource>> {
+        Box::pin(async move {
+            if holder.standby {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+            self.0.connect(holder, ended).await
+        })
+    }
+}
+
+/// While one standby builds its lane, no second standby starts, however many
+/// passes the loop makes.
+#[tokio::test(start_paused = true)]
+async fn one_standby_builds_at_a_time() -> anyhow::Result<()> {
+    let data = blob(8 * MIB as usize);
+    let [la, lb, lc] = [(); 3].map(|()| Arc::new(PoolLedger::new(Cumulative::default())));
+    let a = ScriptedSource::new(data.clone())?
+        .refusing_opens_from(0, declines)
+        .paying(Arc::clone(&la));
+    let b = ScriptedSource::new(data.clone())?.paying(Arc::clone(&lb));
+    let c = ScriptedSource::new(data.clone())?.paying(Arc::clone(&lc));
+    let (root, total) = (a.root(), a.total_bytes());
+    let lanes = StaticSources::new(vec![
+        candidate(a, la, 0xA1, None),
+        candidate(b.clone(), lb, 0xB2, None),
+        candidate(c.clone(), lc, 0xC3, None),
+    ])?;
+    let holders = vec![
+        holder_of(&lanes, 0xA1)?,
+        standby_of(&lanes, 0xB2)?,
+        crate::Holder {
+            rank: 0.0,
+            ..standby_of(&lanes, 0xC3)?
+        },
+    ];
+    let (store, _dir) = fresh_store(root, total);
+    let provider = SlowStandbys(lanes, std::sync::atomic::AtomicU32::new(0));
+    acquire_over(&store, &provider, holders, root, 4).await?;
+    let builds = provider.1.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(builds, 1, "one standby lane is built");
+    assert!(!b.opened_ranges().is_empty());
+    assert!(c.opened_ranges().is_empty(), "one standby at a time");
+    Ok(())
+}
+
+/// One holder keeps failing and another refuses the pool's funding, so no
+/// funding step can come: the standby serves the blob.
+#[tokio::test(start_paused = true)]
+async fn a_standby_serves_beside_a_dead_holder_and_an_unfunded_one() -> anyhow::Result<()> {
+    let data = blob(8 * MIB as usize);
+    let [la, lb, lc] = [(); 3].map(|()| Arc::new(PoolLedger::new(Cumulative::default())));
+    let a = ScriptedSource::new(data.clone())?
+        .refusing_opens_from(0, || anyhow::anyhow!("connection reset"))
+        .paying(Arc::clone(&la));
+    let b = ScriptedSource::new(data.clone())?
+        .refusing_opens_from(0, || {
+            anyhow::Error::new(UpstreamRefused::mid_stream(StreamError::Unfunded))
+        })
+        .paying(Arc::clone(&lb));
+    let c = ScriptedSource::new(data.clone())?.paying(Arc::clone(&lc));
+    let (root, total) = (a.root(), a.total_bytes());
+    let lanes = StaticSources::new(vec![
+        candidate(a, la, 0xA1, None),
+        candidate(b, lb, 0xB2, None),
+        candidate(c, lc, 0xC3, None),
+    ])?;
+    let provider = Arriving::new(&lanes, Vec::new(), Vec::new());
+    let holders = vec![
+        holder_of(&lanes, 0xA1)?,
+        holder_of(&lanes, 0xB2)?,
+        standby_of(&lanes, 0xC3)?,
+    ];
+    let (store, dir) = fresh_store(root, total);
+    acquire_over(&store, &provider, holders, root, 4).await?;
+    store.finalize().await?;
+    assert_eq!(std::fs::read(dir.path().join("b"))?, data);
+    Ok(())
+}
+
+/// The only holder declines and the standby keeps failing: the give-up names
+/// why the holder declined.
+#[tokio::test(start_paused = true)]
+async fn a_give_up_names_why_the_holder_declined() -> anyhow::Result<()> {
+    let data = blob(8 * MIB as usize);
+    let [la, lb] = [(); 2].map(|()| Arc::new(PoolLedger::new(Cumulative::default())));
+    let a = ScriptedSource::new(data.clone())?
+        .refusing_opens_from(0, declines)
+        .paying(Arc::clone(&la));
+    let b = ScriptedSource::new(data)?
+        .refusing_opens_from(0, || anyhow::anyhow!("connection reset"))
+        .paying(Arc::clone(&lb));
+    let (root, total) = (a.root(), a.total_bytes());
+    let lanes = StaticSources::new(vec![
+        candidate(a, la, 0xA1, None),
+        candidate(b, lb, 0xB2, None),
+    ])?;
+    let provider = Arriving::new(&lanes, Vec::new(), Vec::new());
+    let holders = vec![holder_of(&lanes, 0xA1)?, standby_of(&lanes, 0xB2)?];
+    let (store, _dir) = fresh_store(root, total);
+    let Err(err) = acquire_over(&store, &provider, holders, root, 4).await else {
+        anyhow::bail!("no source serves");
+    };
+    assert!(err.downcast_ref::<crate::GaveUp>().is_some(), "{err:#}");
+    assert!(format!("{err:#}").contains("BadSignature"), "{err:#}");
+    Ok(())
 }

@@ -1936,3 +1936,129 @@ fn new_standbys_do_not_reset_the_discovery_backoff() {
     set.discovery_done(Ok(vec![holder(B, 20.0)]), now, U256::ZERO);
     assert_eq!(set.next_wake(now), None, "the set looks again at once");
 }
+
+/// A cooling standby wakes the loop when it may be asked again.
+#[test]
+fn a_cooling_standby_wakes_the_loop() {
+    let p = provider(vec![]);
+    let mut set = SourceSet::new(&p, [0; 32], Arc::default(), vec![standby(B, 1.0)]);
+    let now = Instant::now();
+    set.record_fault(B, &anyhow::anyhow!("reset"), None, now, U256::ZERO);
+    assert_eq!(set.next_wake(now), Some(now + COOL_BASE));
+}
+
+/// A standby that said `NotFound` until it counted as absent is asked again
+/// once an answer reports that it holds the blob.
+#[test]
+fn an_upgraded_standby_is_no_longer_absent() {
+    let p = provider(vec![]);
+    let mut set = SourceSet::new(&p, [0; 32], Arc::default(), vec![standby(B, 1.0)]);
+    let mut now = Instant::now();
+    for _ in 0..super::ABSENT_AFTER_NOT_FOUND {
+        set.record_fault(B, &not_found(), None, now, U256::ZERO);
+        now += Duration::from_mins(5);
+    }
+    set.discovery_done(Ok(vec![]), now, U256::ZERO);
+    assert!(set.exhausted(U256::ZERO, false).is_some(), "absent");
+    set.holders_arrived(vec![holder(B, 1.0)]);
+    assert!(set.exhausted(U256::ZERO, false).is_none(), "B holds it now");
+}
+
+/// While a standby streams, a priced-out holder asks for no discovery.
+#[test]
+fn a_running_standby_needs_no_discovery() {
+    let p = provider(vec![]);
+    let now = Instant::now();
+    let mut set = SourceSet::new(
+        &p,
+        [0; 32],
+        Arc::default(),
+        vec![holder(A, 10.0), standby(B, 20.0)],
+    );
+    set.record_fault(A, &unfunded(), None, now, U256::ZERO);
+    assert!(!set.wants_discovery(now, U256::ZERO, 1, false));
+}
+
+/// A holder priced out holds a standby back only while the funding step can
+/// come: beside a holder that cools after a fault it cannot, so the standby
+/// starts. Once the other holder left the fetch, the step comes first again.
+#[test]
+fn a_priced_out_holder_beside_a_cooling_one_lets_a_standby_start() {
+    let p = provider(vec![]);
+    let now = Instant::now();
+    let mut set = SourceSet::new(
+        &p,
+        [0; 32],
+        Arc::default(),
+        vec![holder(A, 10.0), holder(B, 20.0), standby(C, 30.0)],
+    );
+    set.record_fault(B, &unfunded(), None, now, U256::ZERO);
+    assert_eq!(next_standby(&set, now, U256::ZERO), None, "A can start");
+    set.record_fault(A, &anyhow::anyhow!("reset"), None, now, U256::ZERO);
+    assert_eq!(next_standby(&set, now, U256::ZERO), Some(C));
+    let idle = set.next_standby(now, U256::ZERO, &HashSet::new(), |h| h.provider != A);
+    assert!(idle.is_none(), "A has no work left, so the top-up is next");
+
+    let bad = rejected(decdn_protocol::client::VoucherRejectReason::BadSignature);
+    set.record_fault(A, &bad, None, now, U256::ZERO);
+    assert_eq!(next_standby(&set, now, U256::ZERO), None, "the top-up");
+}
+
+/// Once every holder declined, a standby's `NotFound` does not turn the end
+/// into not-found: the error keeps why the holders declined. A holder that
+/// lacks the blob itself still does.
+#[test]
+fn a_standbys_miss_keeps_why_the_holders_declined() -> anyhow::Result<()> {
+    let end = |second: Holder| -> anyhow::Result<anyhow::Error> {
+        let p = provider(vec![]);
+        let mut now = Instant::now();
+        let mut set = SourceSet::new(&p, [0; 32], Arc::default(), vec![holder(A, 10.0), second]);
+        let bad = rejected(decdn_protocol::client::VoucherRejectReason::BadSignature);
+        set.record_fault(A, &bad, None, now, U256::ZERO);
+        for _ in 0..super::ABSENT_AFTER_NOT_FOUND {
+            set.record_fault(B, &not_found(), None, now, U256::ZERO);
+            now += Duration::from_mins(5);
+        }
+        assert!(
+            set.exhausted(U256::ZERO, false).is_none(),
+            "looks once more"
+        );
+        set.discovery_done(Ok(vec![]), now, U256::ZERO);
+        set.exhausted(U256::ZERO, false)
+            .ok_or_else(|| anyhow::anyhow!("no source is left"))
+    };
+    let err = end(standby(B, 20.0))?;
+    let declined = err
+        .downcast_ref::<super::NoNodeWillServe>()
+        .ok_or_else(|| anyhow::anyhow!("not the holders' reason: {err:#}"))?;
+    assert_eq!(
+        declined.reasons,
+        vec![super::DeclineReason::Voucher(
+            decdn_protocol::client::VoucherRejectReason::BadSignature
+        )]
+    );
+    let err = end(non_holder(B, 20.0))?;
+    assert!(
+        err.downcast_ref::<super::NoSourceHasBlob>().is_some(),
+        "{err:#}"
+    );
+    Ok(())
+}
+
+/// The context of a give-up names each reason a source declined for.
+#[test]
+fn sources_declined_names_every_reason() {
+    use super::DeclineReason;
+    let declined = super::SourcesDeclined {
+        reasons: vec![
+            DeclineReason::Voucher(decdn_protocol::client::VoucherRejectReason::BadSignature),
+            DeclineReason::Refused,
+            DeclineReason::RateAboveCeiling,
+        ],
+    };
+    assert_eq!(
+        declined.to_string(),
+        "nodes left this fetch: one rejected this client's vouchers (BadSignature); one declined \
+         the blob; one quoted a stream above its rate ceiling"
+    );
+}

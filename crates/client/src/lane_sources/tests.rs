@@ -978,7 +978,7 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
     let (on_a, on_b, no_hint) = (node(1), node(2), node(3));
     let targets = crate::targets::ResolvedTargets {
         candidates: vec![on_a.clone(), on_b.clone(), no_hint.clone()],
-        standbys: Vec::new(),
+        standbys: vec![node(5)],
         coverage_by_node: HashMap::new(),
         samples: Vec::new(),
         answers: Vec::new(),
@@ -989,6 +989,7 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
         pool_hints: HashMap::from([
             (on_a.node_id, vec![pool_a.deployment.pool_account()]),
             (on_b.node_id, vec![pool_b.deployment.pool_account()]),
+            (node(5).node_id, vec![pool_b.deployment.pool_account()]),
         ]),
         refuted: Vec::new(),
         holds_none: false,
@@ -1059,6 +1060,21 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
         );
         assert_eq!(passes.next(), None, "and asks for no pass");
         let holders = sources.holders_from(&targets);
+        let late = sources.register_late(
+            super::LateJoin::Standby(crate::discovery::WarmingCandidate {
+                node_id: node(6).node_id,
+                operator: Address::repeat_byte(6),
+                rtt_ms: 1.0,
+                multiaddrs: alloy::primitives::Bytes::new(),
+                payment_pools: Some(b_hint.to_vec()),
+            }),
+            None,
+        );
+        assert_eq!(
+            late.is_some(),
+            pool.deployment == pool_b.deployment,
+            "late standby"
+        );
         Ok(holders.iter().map(|h| h.provider).collect())
     };
 
@@ -1070,7 +1086,10 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
     );
     // Pass B: the holder routed to B alone.
     assert_eq!(passes.next(), Some(pool_b.deployment));
-    assert_eq!(providers_in_pass(&pool_b)?, vec![on_b.operator]);
+    assert_eq!(
+        providers_in_pass(&pool_b)?,
+        vec![on_b.operator, Address::repeat_byte(5)]
+    );
     assert_eq!(passes.next(), None);
     ep.close().await;
     Ok(())
@@ -1810,7 +1829,8 @@ async fn answers_left_by_one_reader_reach_the_next() -> anyhow::Result<()> {
         let mut arrivals = sources
             .arrivals()
             .ok_or_else(|| anyhow::anyhow!("the round has answers left"))?;
-        joined.extend(arrivals.next().await.map(|holder| holder.provider));
+        let next = tokio::time::timeout(std::time::Duration::from_secs(10), arrivals.next());
+        joined.extend(next.await?.map(|holder| holder.provider));
     }
     anyhow::ensure!(
         joined == vec![Address::repeat_byte(6), Address::repeat_byte(7)],
@@ -1819,7 +1839,8 @@ async fn answers_left_by_one_reader_reach_the_next() -> anyhow::Result<()> {
     let mut last = sources
         .arrivals()
         .ok_or_else(|| anyhow::anyhow!("the round's end is still to read"))?;
-    anyhow::ensure!(last.next().await.is_none());
+    let end = tokio::time::timeout(std::time::Duration::from_secs(10), last.next());
+    anyhow::ensure!(end.await?.is_none());
     drop(last);
     anyhow::ensure!(sources.arrivals().is_none(), "the round is over");
     drop(sources);
@@ -2121,6 +2142,72 @@ async fn a_lane_built_on_the_runs_context_presents_the_swapped_capability() -> a
         .map(|signed| signed.capability.spending_cap);
     anyhow::ensure!(cap == Some(2_000), "the swapped capability, not {cap:?}");
     drop(lane);
+    drop(sources);
+    fx.ep.close().await;
+    Ok(())
+}
+
+/// An answer that joins nobody does not end the round: the answers after it
+/// are still read.
+#[tokio::test]
+async fn an_unreachable_node_does_not_end_the_round() -> anyhow::Result<()> {
+    use futures_util::StreamExt as _;
+
+    use crate::SourceProvider as _;
+
+    let fx = LaneFixture::delegated(0).await?;
+    let deps = fx.deps(0)?;
+    let sources = fx.sources(&deps);
+    *sources.lock_late() = Some(crate::targets::LateOpens {
+        tail: Box::pin(futures_util::stream::iter(vec![
+            (crate::targets::OpenOutcome::Unreachable, None),
+            (late_holder(7, 90.0), None),
+        ])),
+        best_holder_rtt_ms: 200.0,
+        warming: warming(false),
+    });
+    let mut arrivals = sources
+        .arrivals()
+        .ok_or_else(|| anyhow::anyhow!("a round"))?;
+    let joined = arrivals.next().await.map(|holder| holder.provider);
+    anyhow::ensure!(joined == Some(Address::repeat_byte(7)), "{joined:?}");
+    drop(arrivals);
+    drop(sources);
+    fx.ep.close().await;
+    Ok(())
+}
+
+/// A late standby and a late warming proxy are held to the quote of their
+/// discovery answer, as a node that answered inside the round is.
+#[tokio::test]
+async fn a_late_non_holders_quote_is_its_ceiling() -> anyhow::Result<()> {
+    use futures_util::StreamExt as _;
+
+    use crate::SourceProvider as _;
+
+    let fx = LaneFixture::delegated(0).await?;
+    let deps = fx.deps(0)?;
+    let sources = fx.sources(&deps);
+    *sources.lock_late() = Some(crate::targets::LateOpens {
+        tail: Box::pin(futures_util::stream::iter(vec![
+            (late_non_holder(6, 100.0), None),
+            (late_non_holder(7, 190.0), None),
+        ])),
+        best_holder_rtt_ms: 200.0,
+        warming: warming(true),
+    });
+    let joined: Vec<_> = sources
+        .arrivals()
+        .ok_or_else(|| anyhow::anyhow!("a round"))?
+        .map(|holder| (holder.provider, holder.standby))
+        .collect()
+        .await;
+    let (proxy, standby) = (Address::repeat_byte(6), Address::repeat_byte(7));
+    anyhow::ensure!(joined == [(proxy, false), (standby, true)], "{joined:?}");
+    for provider in [proxy, standby] {
+        let quoted = sources.rate_ceiling(provider).first_quote();
+        anyhow::ensure!(quoted == Some(1), "{provider}: {quoted:?}");
+    }
     drop(sources);
     fx.ep.close().await;
     Ok(())

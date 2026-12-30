@@ -13,7 +13,9 @@
 //! covers work still to do. A lane ends when it faults or finds nothing to
 //! take; the loop reports the fault to the [`SourceSet`], which cools the
 //! source, parks it until the deposit rises, or excludes it, and starts
-//! another. A cooled source comes back on its cached lane. Lane builds and
+//! another. With no lane running or building and none to start, one standby
+//! ([`crate::Holder::standby`]) starts. A cooled source comes back on its
+//! cached lane. Lane builds and
 //! discovery run as futures inside the loop's one `select!`, so a slow RPC never
 //! pauses a streaming lane.
 //!
@@ -3555,6 +3557,9 @@ where
                 let mut starts = lanes_to_start(sources, &w, total_bytes, now, deposit, busy, room);
                 if idle && starts.is_empty() {
                     starts.extend(standby_to_start(sources, &w, total_bytes, now, deposit));
+                    for standby in &starts {
+                        sources.log_standby(standby);
+                    }
                 }
                 starts
             };
@@ -4060,7 +4065,7 @@ where
                     }
                 }
                 gave_up = env.stop.expired() => {
-                    return Err(anyhow::Error::new(gave_up));
+                    return Err(sources.gave_up(gave_up));
                 }
                 halted = env.stop.halted() => {
                     return Err(anyhow::Error::new(halted));

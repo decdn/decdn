@@ -1082,6 +1082,7 @@ async fn an_ambiguous_failure_settles_high() {
         || {
             anyhow::Error::new(PullStalled {
                 after: Duration::from_secs(1),
+                floor_bps: 0,
             })
         },
         || anyhow::anyhow!("connection reset by peer"),
@@ -1115,6 +1116,7 @@ async fn a_later_issue_builds_on_an_armed_voucher() -> anyhow::Result<()> {
         .issue(100, 10, EpochAction::Keep, |_next, _chain| async {
             Err(anyhow::Error::new(PullStalled {
                 after: Duration::from_secs(1),
+                floor_bps: 0,
             }))
         })
         .await;

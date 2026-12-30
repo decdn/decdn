@@ -13,9 +13,9 @@
 //! priced out (funding needed), or every one says it does not hold the blob,
 //! declined it, or is barred from the only work left (not-found).
 //!
-//! A node that answered discovery with `NotFound` while another node holds the
-//! blob is a standby ([`Holder::standby`]): a source that starts only when no
-//! holder can.
+//! A node that answered discovery with `NotFound` or `Unfunded` while another
+//! node holds the blob is a standby ([`Holder::standby`]): a source that
+//! starts only when no holder can.
 //!
 //! The state is synchronous. The acquire loop runs the `connect` and `discover`
 //! futures itself, so lanes keep streaming while a lane builds or discovery
@@ -58,7 +58,8 @@ pub struct Holder {
     /// after repeated refusals inside it, or
     /// `None` for the whole blob.
     pub coverage: Option<Coverage>,
-    /// The holder's place in the start order: lower starts first. The caller
+    /// The holder's place in the start order: lower starts first, among the
+    /// ordinary sources and among the standbys ([`Self::standby`]). The caller
     /// ranks: the CLI passes the measured round-trip time in milliseconds,
     /// raised where needed so the holders start in failover order, and the
     /// node passes its admission order: the handshake's holder first, then
@@ -74,10 +75,12 @@ pub struct Holder {
     /// [`ABSENT_AFTER_NOT_FOUND`] such answers with no verified byte between
     /// them.
     pub discovered_holder: bool,
-    /// Whether the provider is a standby: a node that lacks the blob, known
-    /// beside a node that holds it. It serves by pull-through, which makes
-    /// one more copy, so it starts only when no other source runs, builds, or
-    /// can start, one standby at a time. Once started it is paid as any
+    /// Whether the provider is a standby: a node whose answer names no block of
+    /// the blob (`NotFound`, or `Unfunded`, which does not say), known beside a
+    /// node that holds it. It serves by pull-through, which makes one more
+    /// copy, so it starts only when no other source runs, builds, can start,
+    /// or waits for a stream permit, a build retry or funds, one standby at a
+    /// time (ADR 039 § Failure handling). Once started it is paid as any
     /// source is. A later answer that makes the provider an ordinary source
     /// replaces its standby record, and a standby record never replaces an
     /// ordinary one.
@@ -315,14 +318,49 @@ pub enum DeclineReason {
     RateAboveCeiling,
 }
 
-/// Every known source declined this fetch (ADR 039 §Failure handling). The
-/// fetch ends at once, without a fresh discovery. `reasons` are the reasons the
-/// client collected, each once, in the order it first saw them.
+/// Every known source declined this fetch (ADR 039 §Failure handling), the
+/// standbys that lack the blob left out ([`Holder::standby`]). With no such
+/// standby the fetch ends at once, without a fresh discovery. `reasons` are
+/// the reasons the client collected, each once, in the order it first saw them.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[cfg_attr(not(feature = "test-util"), non_exhaustive)]
 pub struct NoNodeWillServe {
     /// The reasons the sources declined, each once.
     pub reasons: Vec<DeclineReason>,
+}
+
+/// Context on a [`crate::GaveUp`]: why sources declined the fetch before it
+/// stopped. The sources left made no progress, and the reasons can be what the
+/// caller has to fix.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[cfg_attr(not(feature = "test-util"), non_exhaustive)]
+pub struct SourcesDeclined {
+    /// The reasons sources declined, each once.
+    pub reasons: Vec<DeclineReason>,
+}
+
+impl std::fmt::Display for SourcesDeclined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("nodes left this fetch: ")?;
+        for (i, reason) in self.reasons.iter().enumerate() {
+            if i > 0 {
+                f.write_str("; ")?;
+            }
+            match reason {
+                DeclineReason::Voucher(reason) => {
+                    write!(f, "one rejected this client's vouchers ({reason:?})")?;
+                }
+                DeclineReason::Refused => f.write_str("one declined the blob")?,
+                DeclineReason::ClockSkew => f.write_str(
+                    "one refused this machine's request timestamp; check this machine's clock",
+                )?,
+                DeclineReason::RateAboveCeiling => {
+                    f.write_str("one quoted a stream above its rate ceiling")?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Display for NoNodeWillServe {
@@ -618,9 +656,12 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     /// in `held_off`, or `None` while another source comes before every
     /// standby: one that has work (`has_work`), did not leave the fetch, and
     /// does not cool after a fault. So a source that waits to build or start
-    /// its lane again comes first, and so does one that waits for a higher
-    /// deposit or for the node to see one. The caller asks only while no
-    /// source runs or builds.
+    /// its lane again comes first, and so does one that waits for the node to
+    /// see a new deposit. One that waits for a higher deposit comes first too,
+    /// unless another source with work cools: the funding recovery step comes
+    /// only once every such source is priced out ([`Self::top_up_first`]), so
+    /// the standby would wait for a step that cannot come. The caller asks
+    /// only while no source runs or builds.
     pub(crate) fn next_standby(
         &self,
         now: Instant,
@@ -628,13 +669,16 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
         held_off: &HashSet<Address>,
         has_work: impl Fn(&Holder) -> bool,
     ) -> Option<Holder> {
-        let comes_first = |h: &Holder| {
-            !h.standby
-                && !self.left_fetch(h.provider)
-                && !self.health.cools(h.provider, now)
-                && has_work(h)
+        let ordinary = || {
+            self.holders
+                .iter()
+                .filter(|h| !h.standby && !self.left_fetch(h.provider) && has_work(h))
         };
-        if self.holders.iter().any(comes_first) {
+        let cools = |h: &Holder| self.health.cools(h.provider, now);
+        let one_cools = ordinary().any(cools);
+        let comes_first =
+            |h: &Holder| !(cools(h) || one_cools && self.is_unaffordable(h.provider, deposit));
+        if ordinary().any(comes_first) {
             return None;
         }
         self.nearest(true, now, deposit, held_off)
@@ -1477,7 +1521,9 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     ///    funding recovery step ([`crate::RecoveryGate::step`]) before it ends
     ///    the fetch "funding needed".
     /// 3. After such a discovery, every known source can serve none of the
-    ///    work left: [`NoSourceHasBlob`], not-found.
+    ///    work left: [`NoSourceHasBlob`], not-found, or [`NoNodeWillServe`]
+    ///    when every source but the standbys declined. A standby that lacks
+    ///    the blob says nothing of why the holders did not serve it.
     ///
     /// A source can serve none of the work left when it says the blob is
     /// absent, when it declined this fetch, or when it is barred from
@@ -1485,10 +1531,13 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     /// no work left lies inside the coverage of a barred holder.
     #[must_use]
     pub fn exhausted(&self, deposit: U256, only_uncovered_left: bool) -> Option<anyhow::Error> {
-        if self.all_declined(only_uncovered_left) {
-            return Some(anyhow::Error::new(NoNodeWillServe {
+        let no_node_will_serve = || {
+            anyhow::Error::new(NoNodeWillServe {
                 reasons: self.decline_reasons.clone(),
-            }));
+            })
+        };
+        if self.all_declined(self.holders.iter(), only_uncovered_left) {
+            return Some(no_node_will_serve());
         }
         if self.holders.is_empty() || self.discovered_at != Some((deposit, self.mark_epoch)) {
             return None;
@@ -1499,6 +1548,10 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             return Some(anyhow::Error::new(NoAffordableSource { deposit }));
         }
         if self.all_item_marked(only_uncovered_left) {
+            let ordinary = self.holders.iter().filter(|h| !h.standby);
+            if self.all_declined(ordinary, only_uncovered_left) {
+                return Some(no_node_will_serve());
+            }
             return Some(match &self.last_absent {
                 Some(refused) => anyhow::Error::new(refused.clone()).context(NoSourceHasBlob),
                 None => anyhow::Error::new(NoSourceHasBlob),
@@ -1507,15 +1560,43 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
         None
     }
 
-    /// Whether every known source declined this fetch: a `Declined` refusal
-    /// or an unhealed voucher rejection, or, with `only_uncovered_left`, a
-    /// partial holder's `Declined` pull-through refusal.
-    fn all_declined(&self, only_uncovered_left: bool) -> bool {
-        !self.holders.is_empty()
-            && self.holders.iter().all(|h| {
+    /// Whether `sources` has a source and each one declined this fetch: a
+    /// `Declined` refusal or an unhealed voucher rejection, or, with
+    /// `only_uncovered_left`, a partial holder's `Declined` pull-through
+    /// refusal.
+    fn all_declined<'h>(
+        &self,
+        sources: impl Iterator<Item = &'h Holder>,
+        only_uncovered_left: bool,
+    ) -> bool {
+        let mut sources = sources.peekable();
+        sources.peek().is_some()
+            && sources.all(|h| {
                 self.declined.contains(&h.provider)
                     || (only_uncovered_left && self.declined_pull_through.contains(&h.provider))
             })
+    }
+
+    /// The error of a fetch the stop policy ended: `gave_up`, with the reasons
+    /// sources declined the fetch for, if any did ([`SourcesDeclined`]).
+    pub(crate) fn gave_up(&self, gave_up: crate::GaveUp) -> anyhow::Error {
+        let err = anyhow::Error::new(gave_up);
+        if self.decline_reasons.is_empty() {
+            return err;
+        }
+        err.context(SourcesDeclined {
+            reasons: self.decline_reasons.clone(),
+        })
+    }
+
+    /// Log that `standby` starts ([`Self::next_standby`]).
+    pub(crate) fn log_standby(&self, standby: &Holder) {
+        tracing::info!(
+            provider = %standby.provider,
+            hash = %blake3::Hash::from_bytes(self.hash).to_hex(),
+            rtt_ms = standby.rank,
+            "no holder can serve now; a standby starts"
+        );
     }
 
     /// Whether every known source can serve none of the work left

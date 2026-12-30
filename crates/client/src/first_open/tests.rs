@@ -1300,3 +1300,332 @@ async fn a_halt_ends_an_open_parked_on_its_header() -> anyhow::Result<()> {
     assert_eq!(tokio::time::Instant::now() - start, Duration::from_secs(1));
     Ok(())
 }
+
+/// Lanes whose first discovery finds `found` at once and leaves `late` pending.
+struct LaterRound {
+    lanes: StaticSources<ScriptedSource>,
+    found: Mutex<Vec<crate::Holder>>,
+    late: Mutex<Vec<crate::Holder>>,
+}
+
+impl crate::SourceProvider for LaterRound {
+    type Source = ScriptedSource;
+
+    fn discover(&self, _hash: [u8; 32]) -> crate::SourceFuture<'_, Vec<crate::Holder>> {
+        Box::pin(async { Ok(std::mem::take(&mut *self.found.lock().unwrap())) })
+    }
+
+    fn arrivals(&self) -> Option<crate::SourceStream<'_, crate::Holder>> {
+        use futures_util::StreamExt as _;
+        if !self.found.lock().unwrap().is_empty() {
+            return None;
+        }
+        let late = std::mem::take(&mut *self.late.lock().unwrap());
+        (!late.is_empty()).then(|| {
+            Box::pin(futures_util::stream::iter(late).then(|holder| async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                holder
+            })) as crate::SourceStream<'_, crate::Holder>
+        })
+    }
+
+    fn connect<'a>(
+        &'a self,
+        holder: &'a crate::Holder,
+        ended: &'a tokio_util::sync::CancellationToken,
+    ) -> crate::SourceFuture<'a, StreamCandidate<ScriptedSource>> {
+        self.lanes.connect(holder, ended)
+    }
+}
+
+/// The answers a discovery of the open itself leaves pending are waited for.
+#[tokio::test(start_paused = true)]
+async fn a_discoverys_own_late_answers_are_waited_for() -> anyhow::Result<()> {
+    let lanes = StaticSources::new(vec![lane(0xA1), lane(0xB2)])?;
+    let (sole, late) = first_and_rest(lanes.holders());
+    let provider = LaterRound {
+        lanes,
+        found: Mutex::new(vec![sole]),
+        late: Mutex::new(late),
+    };
+    let mut set = SourceSet::new(&provider, [0; 32], Arc::default(), vec![]);
+    let (answered, ()) = open_first(&mut set, &policy(None), |lane| async move {
+        if provider_of(&lane) == A {
+            return Err(rejected(VoucherRejectReason::BadSignature));
+        }
+        Ok(())
+    })
+    .await?;
+    assert_eq!(answered, B);
+    Ok(())
+}
+
+/// A standby whose open fails for a chain-side reason waits before it is
+/// asked again.
+#[tokio::test(start_paused = true)]
+async fn a_standby_held_off_waits() -> anyhow::Result<()> {
+    let sources = StaticSources::new(vec![lane(0xA1), lane(0xB2)])?;
+    let holders = sources
+        .holders()
+        .into_iter()
+        .map(|holder| crate::Holder {
+            standby: holder.provider == B,
+            ..holder
+        })
+        .collect();
+    let mut set = SourceSet::new(&sources, [0; 32], Arc::default(), holders);
+    let asked = AtomicU32::new(0);
+    let started = tokio::time::Instant::now();
+    let (answered, ()) = open_first(&mut set, &policy(None), |lane| {
+        let provider = provider_of(&lane);
+        let nth = if provider == B {
+            asked.fetch_add(1, Ordering::SeqCst)
+        } else {
+            0
+        };
+        async move {
+            if provider == A {
+                return Err(rejected(VoucherRejectReason::BadSignature));
+            }
+            if nth == 0 {
+                return Err(anyhow::Error::new(crate::fault::LaneBuildFault(
+                    anyhow::anyhow!("rpc"),
+                )));
+            }
+            Ok(())
+        }
+    })
+    .await?;
+    assert_eq!(answered, B);
+    assert_eq!(started.elapsed(), crate::source_set::BUILD_RETRY_BASE);
+    Ok(())
+}
+
+/// Lanes whose standbys take 30 s to build.
+struct SlowStandbyBuild(StaticSources<ScriptedSource>);
+
+impl crate::SourceProvider for SlowStandbyBuild {
+    type Source = ScriptedSource;
+
+    fn discover(&self, _hash: [u8; 32]) -> crate::SourceFuture<'_, Vec<crate::Holder>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn connect<'a>(
+        &'a self,
+        holder: &'a crate::Holder,
+        ended: &'a tokio_util::sync::CancellationToken,
+    ) -> crate::SourceFuture<'a, StreamCandidate<ScriptedSource>> {
+        Box::pin(async move {
+            if holder.standby {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            self.0.connect(holder, ended).await
+        })
+    }
+}
+
+/// `holders`, those of provider `B` as standbys.
+fn b_stands_by(holders: Vec<crate::Holder>) -> Vec<crate::Holder> {
+    holders
+        .into_iter()
+        .map(|holder| crate::Holder {
+            standby: holder.provider == B,
+            ..holder
+        })
+        .collect()
+}
+
+/// Open over `provider`, whose holder `A` resets its first open and serves the
+/// next, and whose standby `B` answers an open after 30 s. Returns who
+/// answered, after how long, and how many opens of `B` started.
+async fn open_beside_a_slow_standby<P>(
+    provider: &P,
+    holders: Vec<crate::Holder>,
+) -> anyhow::Result<(Address, Duration, u32)>
+where
+    P: crate::SourceProvider<Source = ScriptedSource>,
+{
+    let mut set = SourceSet::new(provider, [0; 32], Arc::default(), holders);
+    let (asked_a, asked_b) = (AtomicU32::new(0), AtomicU32::new(0));
+    let started = tokio::time::Instant::now();
+    let (answered, ()) = open_first(&mut set, &policy(None), |lane| {
+        let standby = provider_of(&lane) == B;
+        let asked = if standby { &asked_b } else { &asked_a };
+        let first = asked.fetch_add(1, Ordering::SeqCst) == 0;
+        async move {
+            if standby {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            } else if first {
+                anyhow::bail!("connection reset");
+            }
+            Ok(())
+        }
+    })
+    .await?;
+    let opens = asked_b.load(Ordering::SeqCst);
+    Ok((answered, started.elapsed(), opens))
+}
+
+/// A standby that takes long to answer does not hold back the holder: it is
+/// asked again as soon as it has cooled, beside the standby.
+#[tokio::test(start_paused = true)]
+async fn a_slow_standby_does_not_hold_back_a_cooled_holder() -> anyhow::Result<()> {
+    let provider = StaticSources::new(vec![lane(0xA1), lane(0xB2)])?;
+    let holders = b_stands_by(provider.holders());
+    let (answered, after, opens) = open_beside_a_slow_standby(&provider, holders).await?;
+    assert_eq!((answered, opens), (A, 1), "the standby was asked once");
+    assert_eq!(after, crate::health::COOL_BASE);
+    Ok(())
+}
+
+/// The same while the standby's lane still builds. The open then waits for
+/// that build, which can be in the middle of an on-chain top-up.
+#[tokio::test(start_paused = true)]
+async fn a_slow_standby_build_does_not_hold_back_a_cooled_holder() -> anyhow::Result<()> {
+    let lanes = StaticSources::new(vec![lane(0xA1), lane(0xB2)])?;
+    let holders = b_stands_by(lanes.holders());
+    let provider = SlowStandbyBuild(lanes);
+    let (answered, _, opens) = open_beside_a_slow_standby(&provider, holders).await?;
+    assert_eq!(
+        (answered, opens),
+        (A, 0),
+        "the standby's lane was not opened"
+    );
+    Ok(())
+}
+
+/// A holder that arrives while a standby takes long to answer is asked at
+/// once.
+#[tokio::test(start_paused = true)]
+async fn a_slow_standby_does_not_hold_back_a_late_holder() -> anyhow::Result<()> {
+    let lanes = StaticSources::new(vec![lane(0xA1), lane(0xB2), lane(0xC3)])?;
+    let mut holders = b_stands_by(lanes.holders());
+    let late = holders.split_off(2);
+    let late = late.into_iter().map(|h| (Duration::from_secs(1), h));
+    let provider = LateAnswers::new(lanes, late.collect());
+    let mut set = SourceSet::new(&provider, [0; 32], Arc::default(), holders);
+    let started = tokio::time::Instant::now();
+    let (answered, ()) = open_first(&mut set, &policy(None), |lane| async move {
+        match provider_of(&lane) {
+            A => Err(rejected(VoucherRejectReason::BadSignature)),
+            B => {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    })
+    .await?;
+    assert_eq!(answered, Address::repeat_byte(0xC3));
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
+    Ok(())
+}
+
+/// A standby that takes long to answer is waited for: no second standby is
+/// asked beside it.
+#[tokio::test(start_paused = true)]
+async fn a_slow_standby_starts_no_second_one() -> anyhow::Result<()> {
+    let sources = StaticSources::new(vec![lane(0xB2), lane(0xC3)])?;
+    let holders = sources
+        .holders()
+        .into_iter()
+        .map(|holder| crate::Holder {
+            standby: true,
+            ..holder
+        })
+        .collect();
+    let mut set = SourceSet::new(&sources, [0; 32], Arc::default(), holders);
+    let asked = Mutex::new(Vec::new());
+    let (answered, ()) = open_first(&mut set, &policy(None), |lane| {
+        asked.lock().unwrap().push(provider_of(&lane));
+        async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(())
+        }
+    })
+    .await?;
+    assert_eq!(answered, B);
+    assert_eq!(*asked.lock().unwrap(), vec![B]);
+    Ok(())
+}
+
+/// The only holder declines and the standby keeps failing: the give-up names
+/// why the holder declined.
+#[tokio::test(start_paused = true)]
+async fn a_give_up_names_why_the_holder_declined() -> anyhow::Result<()> {
+    let sources = StaticSources::new(vec![lane(0xA1), lane(0xB2)])?;
+    let holders = b_stands_by(sources.holders());
+    let mut set = SourceSet::new(&sources, [0; 32], Arc::default(), holders);
+    let limit = policy(Some(Duration::from_mins(10)));
+    let opened = open_first(&mut set, &limit, |lane| async move {
+        if provider_of(&lane) == A {
+            return Err::<(), _>(rejected(VoucherRejectReason::BadSignature));
+        }
+        anyhow::bail!("connection reset")
+    });
+    let Err(err) = opened.await else {
+        anyhow::bail!("no source answers");
+    };
+    assert!(err.downcast_ref::<GaveUp>().is_some(), "{err:#}");
+    assert!(format!("{err:#}").contains("BadSignature"), "{err:#}");
+    Ok(())
+}
+
+/// A holder that takes long to answer is waited for: no second holder is asked
+/// beside it.
+#[tokio::test(start_paused = true)]
+async fn a_slow_holder_starts_no_second_one() -> anyhow::Result<()> {
+    let sources = StaticSources::new(vec![lane(0xA1), lane(0xB2)])?;
+    let mut set = SourceSet::new(&sources, [0; 32], Arc::default(), sources.holders());
+    let asked = Mutex::new(Vec::new());
+    let (answered, ()) = open_first(&mut set, &policy(None), |lane| {
+        asked.lock().unwrap().push(provider_of(&lane));
+        async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(())
+        }
+    })
+    .await?;
+    assert_eq!(answered, A);
+    assert_eq!(*asked.lock().unwrap(), vec![A]);
+    Ok(())
+}
+
+/// Lanes whose first build fails.
+struct FirstBuildFails(StaticSources<ScriptedSource>, std::sync::atomic::AtomicBool);
+
+impl crate::SourceProvider for FirstBuildFails {
+    type Source = ScriptedSource;
+
+    fn discover(&self, _hash: [u8; 32]) -> crate::SourceFuture<'_, Vec<crate::Holder>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn connect<'a>(
+        &'a self,
+        holder: &'a crate::Holder,
+        ended: &'a tokio_util::sync::CancellationToken,
+    ) -> crate::SourceFuture<'a, StreamCandidate<ScriptedSource>> {
+        if !self.1.swap(true, Ordering::SeqCst) {
+            return Box::pin(async { anyhow::bail!("rpc down") });
+        }
+        self.0.connect(holder, ended)
+    }
+}
+
+/// The only holder's first lane build fails: it is built again after the
+/// retry wait, and answers.
+#[tokio::test(start_paused = true)]
+async fn a_failed_build_is_tried_again() -> anyhow::Result<()> {
+    let lanes = StaticSources::new(vec![lane(0xA1)])?;
+    let holders = lanes.holders();
+    let provider = FirstBuildFails(lanes, std::sync::atomic::AtomicBool::new(false));
+    let mut set = SourceSet::new(&provider, [0; 32], Arc::default(), holders);
+    let started = tokio::time::Instant::now();
+    let limit = policy(Some(Duration::from_mins(10)));
+    let (answered, ()) = open_first(&mut set, &limit, |_| async { Ok(()) }).await?;
+    assert_eq!(answered, A);
+    assert_eq!(started.elapsed(), crate::source_set::BUILD_RETRY_BASE);
+    Ok(())
+}

@@ -638,6 +638,7 @@ fn our_deadline_and_their_silence_get_opposite_verdicts() {
     .context("pull from candidate");
     let theirs = anyhow::Error::new(PullStalled {
         after: Duration::from_secs(20),
+        floor_bps: 0,
     })
     .context("pull from candidate");
     assert_eq!(cause_of(&ours), Cause::OurDeadline);

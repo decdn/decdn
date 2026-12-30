@@ -124,7 +124,9 @@ pub const POOL_OPEN_CALLER_BUDGET: Duration = Duration::from_secs(5);
 /// candidate that keeps up the throughput floor (`node_pull_min_throughput_bps` over the
 /// stall window) runs for as long as the blob needs. The pull drops a candidate that falls
 /// below the floor, and the next source continues from the last verified byte: verified
-/// bytes stay in the store and are never fetched again (ADR 039).
+/// bytes stay in the store and are never fetched again (ADR 039). With no other source,
+/// the pull ends, the requester's stream ends early, and the node does not ask that
+/// upstream for the hash again for [`DISCOVERY_ANSWER_TTL`](crate::dht::DISCOVERY_ANSWER_TTL).
 ///
 /// On expiry the foreground request gives up with a clean miss and nothing continues in
 /// the background — there is no detached warm, so a pull only ever runs while a

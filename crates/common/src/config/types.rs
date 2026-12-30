@@ -654,8 +654,10 @@ pub struct CacheConfig {
     /// [`crate::config::DEFAULT_NODE_PULL_MIN_THROUGHPUT_BPS`] (65536). A stream whose
     /// throughput stays below this floor for a full window is abandoned — catching both a
     /// wedged upstream (throughput to zero) and a slow drip (a trickle that never trips a
-    /// bare idle timeout). `0` disables the throughput test and leaves pure idle detection:
-    /// at least one byte per window.
+    /// bare idle timeout). With no other source, the pull ends, the requester's stream ends
+    /// early, and the node does not ask that upstream for the hash again for 30 s. `0`
+    /// disables the throughput test and leaves pure idle detection: at least one byte per
+    /// window.
     ///
     /// It also sets the average throughput each own-origin range-pull read must sustain
     /// after the [`Self::node_pull_stall_window_sec`] head start (ADR 037). A read past that

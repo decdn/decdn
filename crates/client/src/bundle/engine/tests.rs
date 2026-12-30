@@ -3553,7 +3553,14 @@ fn a_standby_is_no_payable_holder() {
         discovered_holder: !standby,
         standby,
     };
-    assert!(super::lacks_a_holder(&[]));
-    assert!(super::lacks_a_holder(&[holder(true), holder(true)]));
-    assert!(!super::lacks_a_holder(&[holder(true), holder(false)]));
+    let paid = |holders: Vec<crate::Holder>, elsewhere: bool| {
+        super::payable(holders, || elsewhere)
+            .map(|paid| paid.len())
+            .ok()
+    };
+    assert_eq!(paid(vec![], true), None);
+    assert_eq!(paid(vec![holder(true), holder(true)], true), None);
+    assert_eq!(paid(vec![holder(true), holder(false)], true), Some(2));
+    // Nothing waits for another pass, so the standbys are asked.
+    assert_eq!(paid(vec![holder(true)], false), Some(1));
 }

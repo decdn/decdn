@@ -1744,3 +1744,76 @@ fn failover_order_keeps_the_other_non_holders_as_standbys() {
     );
     assert!(cold.standbys.is_empty());
 }
+
+/// A round keeps a node that answered `NotFound` before the round ended as a
+/// standby beside the holder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_round_keeps_a_non_holder_as_a_standby() -> anyhow::Result<()> {
+    use crate::opened::fake_node::{Answer, FakeNode};
+    let hash = *blake3::hash(&served_blob()).as_bytes();
+    // No answer serves the span, so the round waits for both.
+    let coverage = decdn_protocol::Coverage::from_block_indices(4, [1].into_iter());
+    let partial = FakeNode::spawn(Answer::Partial { coverage, rate: 4 }, open_domain()).await?;
+    let miss = FakeNode::spawn(
+        Answer::Refuse {
+            error: decdn_protocol::client::StreamError::NotFound,
+            rate: 4,
+        },
+        open_domain(),
+    )
+    .await?;
+    let client = client_endpoint().await;
+    let conns = Connections::new(client.clone());
+    let ctx = open_ctx();
+    let targets = open_and_order(
+        &[partial.candidate()?, miss.candidate()?],
+        None,
+        hash,
+        spec(&conns, &ctx, 0),
+        no_warming(),
+        &open_domain(),
+    )
+    .await?;
+    let holders = crate::lane_sources::holders_from(
+        &targets,
+        &std::collections::HashSet::new(),
+        &mut crate::lane_sources::Nodes::default(),
+    );
+    let seen: Vec<_> = holders.iter().map(|h| (h.provider, h.standby)).collect();
+    assert_eq!(
+        seen,
+        vec![
+            (partial.operator_address(), false),
+            (miss.operator_address(), true)
+        ]
+    );
+    // The estimate reads the holder's rate alone.
+    let empty = tempfile::tempdir()?;
+    let hints = targets.rate_hints(&crate::PeerStore::open(empty.path()));
+    let priced: Vec<_> = hints.iter().map(|h| h.provider).collect();
+    assert_eq!(priced, vec![partial.operator_address()]);
+    client.close().await;
+    Ok(())
+}
+
+/// A standby routed to the more preferred pool does not take the first pass
+/// from the only holder's pool.
+#[test]
+fn a_standby_does_not_choose_the_first_pass() -> anyhow::Result<()> {
+    let pool = |byte: u8| decdn_incentive::Deployment {
+        chain_id: 1,
+        payment_pool: Address::repeat_byte(byte),
+    };
+    let route = crate::pool_route::PoolRoute::new(&[pool(0xAA), pool(0xBB)], |_| false)
+        .context("a route")?;
+    let node = |seed: u8| iroh::SecretKey::from_bytes(&[seed; 32]).public();
+    let mut targets = pinned_targets(node(1), Address::repeat_byte(1));
+    targets.standbys = pinned_targets(node(2), Address::repeat_byte(2)).candidates;
+    targets.pool_hints = HashMap::from([
+        (node(1), vec![pool(0xBB).pool_account()]),
+        (node(2), vec![pool(0xAA).pool_account()]),
+    ]);
+    let passes = crate::pool_route::PoolPasses::new(route);
+    anyhow::ensure!(targets.first_pass(&passes) == pool(0xBB));
+    Ok(())
+}

@@ -490,6 +490,57 @@ fn summary_reports_the_pull_through_deadlines_when_enabled() -> anyhow::Result<(
     Ok(())
 }
 
+/// The stall window and the throughput floor bound each read of this node's own
+/// origin (ADR 037), so the summary states both wherever an origin is
+/// configured, with node-to-node pull off or on.
+#[test]
+fn summary_reports_the_origin_read_budget_when_origins_are_configured() -> anyhow::Result<()> {
+    let origin = || decdn_common::config::ResolvedOriginEntry {
+        backend: decdn_common::config::ResolvedOrigin::Fs {
+            path: "/srv/dist".into(),
+        },
+        namespaces: vec![alloy::primitives::U256::from(7)],
+    };
+    for pull in [false, true] {
+        let cfg = sample_resolved(|c| {
+            c.cache.origins = vec![origin()];
+            c.cache.node_to_node_pull_through_enabled = pull;
+            c.cache.node_pull_stall_window_sec = 15;
+            c.cache.node_pull_min_throughput_bps = 2048;
+        });
+        let out = render(None, &cfg)?;
+        anyhow::ensure!(
+            out.contains(
+                "origin_read_budget:       stall_window_sec=15 plus the read size at \
+                 min_throughput_bps=2048\n"
+            ),
+            "pull={pull}: the summary must report the bound on origin reads: {out}"
+        );
+    }
+
+    let out = render(
+        None,
+        &sample_resolved(|c| {
+            c.cache.origins = vec![origin()];
+            c.cache.node_pull_stall_window_sec = 15;
+            c.cache.node_pull_min_throughput_bps = 0;
+        }),
+    )?;
+    anyhow::ensure!(
+        out.contains(
+            "origin_read_budget:       unbounded (stall_window_sec=15, min_throughput_bps=0)\n"
+        ),
+        "a zero floor leaves origin reads unbounded: {out}"
+    );
+
+    let out = render(None, &sample_resolved(|c| c.cache.origins.clear()))?;
+    anyhow::ensure!(
+        !out.contains("origin_read_budget"),
+        "a node with no origin has no origin reads to bound: {out}"
+    );
+    Ok(())
+}
+
 /// `fs_rescan_interval_sec` (#1508) controls how much origin work a node does on
 /// its own initiative, and it was invisible in `decdn config validate` — the one
 /// place an operator checks what a config actually resolved to. A knob that costs

@@ -298,6 +298,21 @@ pub fn write_validate_summary<W: std::io::Write>(
     } else {
         writeln!(w, "  node_to_node_pull:        disabled (origin node)")?;
     }
+    // The pull's stall window and throughput floor also bound each read of this
+    // node's own origins (ADR 037), with node-to-node pull off or on.
+    if !resolved.cache.origins.is_empty() {
+        let window = resolved.cache.node_pull_stall_window_sec;
+        match resolved.cache.node_pull_min_throughput_bps {
+            0 => writeln!(
+                w,
+                "  origin_read_budget:       unbounded (stall_window_sec={window}, min_throughput_bps=0)"
+            )?,
+            floor => writeln!(
+                w,
+                "  origin_read_budget:       stall_window_sec={window} plus the read size at min_throughput_bps={floor}"
+            )?,
+        }
+    }
     if resolved.cache.relay_foreign_namespaces {
         writeln!(w, "  relay_foreign_namespaces: true")?;
     } else {
@@ -1085,7 +1100,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # node_pull_open_fanout = 5               # providers a node-to-node pull opens a discovery stream on before ranking (#831)
 # node_pull_timeout_sec = 20               # per-upstream STREAM-OPEN timeout (connect/handshake/response) on a node-to-node miss; NOT the pool open, which has its own 5s budget. The overall pull-through deadline is derived from this, the pool-open budget, and the stall window, so every ranked upstream can be tried before falling back (#831, #859)
 # node_pull_stall_window_sec = 20          # per-upstream THROUGHPUT-FLOOR window while streaming (#1797); bytes are counted off the stream sub-frame, so it trips only when throughput falls below the floor — not on a large blob or a big frame. Budgeted per candidate, so raising it raises the worst-case client wait ~3x (169s at defaults); also the head start of each own-origin range-pull read's time budget (ADR 037)
-# node_pull_min_throughput_bps = 65536     # minimum sustained upstream throughput (bytes/sec) over node_pull_stall_window_sec (#1797); catches a slow-drip wedge. 0 = idle detection only (one byte per window). The abort is requester-local and does not score the upstream's reputation; also the average throughput each own-origin range-pull read (the outboard or one data window) must sustain after that head start, 0 = those reads unbounded
+# node_pull_min_throughput_bps = 65536     # minimum sustained upstream throughput (bytes/sec) over node_pull_stall_window_sec (#1797); catches a slow-drip wedge. 0 = idle detection only (one byte per window). The abort is requester-local and does not score the upstream's reputation. With no other source, the pull and the requester's stream end, and this node asks that upstream for the blob again only after 30 s. Also the average throughput each own-origin range-pull read (the outboard or one data window) must sustain after that head start, 0 = those reads unbounded; lower it if your own origin delivers less than about 50 KiB/s
 # eviction_policy = "lru"                  # ADR 040: "lru" or "tinylfu"; restart-required
 # admission_policy = "always"              # ADR 040: "always" or "tinylfu"; restart-required
 # [cache.tinylfu]                          # W-TinyLFU tuning (ADR 040); promotion_threshold/probation_target_pct apply only under a "tinylfu" selector, but sketch_bytes also sizes the serve_economics "margin" heat estimator (the default), so it is live on a stock node

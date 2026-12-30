@@ -259,8 +259,9 @@ impl Buyer {
         &self,
         holders: Vec<Holder>,
     ) -> Result<(Vec<StreamCandidate<PeerSource<'_>>>, Vec<Lane>)> {
-        // `decdn get`'s defaults: a 30 s open and stall budget and a 4 KiB/s
-        // throughput floor.
+        // `decdn get`'s 30 s open and stall budget, with a 4 KiB/s throughput
+        // floor. `decdn get` sets no floor: it drops only a source that sends
+        // nothing for the whole window.
         let deadlines = PullDeadlines::new(Duration::from_secs(30), Duration::from_secs(30), 4096)?;
         let contract = PaymentPool::new(
             self.env.payment_pool,
