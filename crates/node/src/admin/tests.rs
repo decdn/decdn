@@ -75,6 +75,7 @@ async fn state_with() -> (AdminState, tempfile::TempDir) {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(crate::metrics::Metrics::new()),
+        None,
     );
     (state, tmp)
 }
@@ -91,6 +92,7 @@ async fn health_returns_hex_node_id_and_nondecreasing_uptime() {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(crate::metrics::Metrics::new()),
+        None,
     );
     let rpc = AdminRpcImpl::new(state);
 
@@ -181,8 +183,8 @@ async fn admin_evict_blocks_subsequent_serve() -> anyhow::Result<()> {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(crate::metrics::Metrics::new()),
-    )
-    .with_attestations(Arc::clone(&attestations));
+        Some(Arc::clone(&attestations)),
+    );
     let rpc = AdminRpcImpl::new(state);
 
     let resp = rpc
@@ -237,6 +239,7 @@ async fn admin_evict_accepts_uppercase_0x_prefix() {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(crate::metrics::Metrics::new()),
+        None,
     );
     let rpc = AdminRpcImpl::new(state);
     let hash = Hash::new(b"prefix-test");
@@ -279,6 +282,7 @@ async fn admin_evict_dry_run_does_not_mutate() -> anyhow::Result<()> {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(crate::metrics::Metrics::new()),
+        None,
     );
     let rpc = AdminRpcImpl::new(state);
 
@@ -358,6 +362,7 @@ async fn admin_evict_dry_run_after_real_evict_reports_already_evicted() -> anyho
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(crate::metrics::Metrics::new()),
+        None,
     );
     let rpc = AdminRpcImpl::new(state);
 
@@ -428,6 +433,7 @@ async fn admin_reload_applies_and_returns_post_reload_values() {
         Some(hook),
         Arc::new(DrainTrigger::new()),
         Arc::new(crate::metrics::Metrics::new()),
+        None,
     );
     let rpc = AdminRpcImpl::new(state);
 
@@ -500,6 +506,7 @@ async fn admin_drain_fires_trigger_and_returns_initiated() {
         None,
         Arc::clone(&trigger),
         Arc::new(crate::metrics::Metrics::new()),
+        None,
     );
     let rpc = AdminRpcImpl::new(state);
 
@@ -547,6 +554,7 @@ async fn admin_drain_ack_reports_the_first_writers_wait_admin() {
         None,
         Arc::clone(&trigger),
         Arc::new(crate::metrics::Metrics::new()),
+        None,
     );
     let rpc = AdminRpcImpl::new(state);
 
@@ -587,6 +595,7 @@ async fn admin_drain_with_wait_admin_sets_flag_before_fire() {
         None,
         Arc::clone(&trigger),
         Arc::new(crate::metrics::Metrics::new()),
+        None,
     );
     let rpc = AdminRpcImpl::new(state);
 
@@ -639,6 +648,7 @@ async fn health_reports_in_flight_streams_from_dispatch_gauge() {
         None,
         Arc::clone(&trigger),
         Arc::clone(&metrics),
+        None,
     );
     let rpc = AdminRpcImpl::new(state);
 
@@ -717,6 +727,7 @@ async fn admin_reload_with_missing_config_returns_reload_error() {
         Some(hook),
         Arc::new(DrainTrigger::new()),
         Arc::new(crate::metrics::Metrics::new()),
+        None,
     );
     let rpc = AdminRpcImpl::new(state);
 

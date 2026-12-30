@@ -142,9 +142,8 @@ pub struct AdminState {
     /// spuriously credit its old source. `None` (unit tests that don't wire
     /// it) means the evict handler simply skips the forget.
     warming: Option<Arc<crate::warming_allowance::WarmingAllowance>>,
-    /// The origin attestations this node holds, attached via
-    /// [`AdminState::with_attestations`], so `admin_v1_evict` also drops the
-    /// evicted hash's. `None` (unit tests that don't wire it) skips that.
+    /// The origin attestations this node holds, so `admin_v1_evict` also drops
+    /// the evicted hash's. `None` in a test that holds none.
     attestations: Option<Arc<crate::attestations::Attestations>>,
     /// Live on-chain participating set, attached via
     /// [`AdminState::with_participating_set`] (#1030). `None` (unit tests, and any
@@ -435,7 +434,10 @@ impl AdminState {
     // lets the production runtime opt in without touching any of them.
     /// Assemble the admin surface's view of the running node. `reload_hook`
     /// is `None` when the daemon started with no config path, which is what
-    /// makes reload unavailable rather than merely inert.
+    /// makes reload unavailable rather than merely inert. `attestations` are
+    /// the ones the serve gate reads: `admin_v1_evict` drops those of the hash
+    /// it evicts, on disk too. An argument and no builder method, because a
+    /// takedown that leaves them behind looks like one that worked.
     pub const fn new(
         node_id: [u8; 32],
         started_at: Instant,
@@ -443,6 +445,7 @@ impl AdminState {
         reload_hook: Option<ReloadHook>,
         drain_trigger: Arc<DrainTrigger>,
         metrics: Arc<Metrics>,
+        attestations: Option<Arc<crate::attestations::Attestations>>,
     ) -> Self {
         Self {
             node_id,
@@ -458,7 +461,7 @@ impl AdminState {
             earnings: None,
             binding: BindingReport::unknown(),
             warming: None,
-            attestations: None,
+            attestations,
             participating_set: None,
             operator_address: None,
         }
@@ -573,17 +576,6 @@ impl AdminState {
         warming: Arc<crate::warming_allowance::WarmingAllowance>,
     ) -> Self {
         self.warming = Some(warming);
-        self
-    }
-
-    /// Attach the node's origin attestations (ADR 022), so `admin_v1_evict`
-    /// drops the ones of the hash it evicts, on disk too.
-    #[must_use]
-    pub fn with_attestations(
-        mut self,
-        attestations: Arc<crate::attestations::Attestations>,
-    ) -> Self {
-        self.attestations = Some(attestations);
         self
     }
 

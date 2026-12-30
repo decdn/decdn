@@ -2012,38 +2012,41 @@ pub struct DecdnMetrics {
     /// origins were offline longer than their TTL. Visible name:
     /// `decdn_serve_stream_rejected_unattested_total`.
     pub serve_stream_rejected_unattested: Counter,
-    /// Held origin attestations refreshed from a fresher one in the DHT
-    /// records for the hash (ADR 022 § Origin Attestation, refresh source 2).
+    /// Hashes whose attestation came from the DHT records for the hash (ADR 022 § Origin Attestation, refresh source 2).
     /// On a cache node this is the usual source. Visible name:
     /// `decdn_attestation_refreshed_dht_total`.
     pub attestation_refreshed_dht: Counter,
-    /// Held origin attestations refreshed from a voucher-less stream open to
-    /// a seated origin of the attested namespace (refresh source 3). A high
+    /// Hashes whose attestation came from a voucher-less stream open to a
+    /// seated origin of a held or a requested namespace (refresh source 3). A high
     /// share against the DHT source says the DHT records lag the origin.
     /// Visible name: `decdn_attestation_refreshed_origin_total`.
     pub attestation_refreshed_origin: Counter,
-    /// Held origin attestations this node re-signed as the seated origin of
+    /// Hashes whose attestation this node signed anew as the seated origin of
     /// the content, whose own backend holds the hash (refresh source 1).
     /// Visible name: `decdn_attestation_refreshed_self_total`.
     pub attestation_refreshed_self: Counter,
-    /// Attestation refreshes of a hash that found nothing better; the node
-    /// retries after `REFRESH_RETRY_US` (10 minutes). A sustained rate says the
+    /// Attestation refreshes of a hash that found nothing better, a hash that
+    /// holds no attestation included; the node retries after
+    /// `REFRESH_RETRY_US` (10 minutes). A refresh put off until the node can
+    /// ask other nodes does not count. A sustained rate says the
     /// seated origins of a namespace do not answer. Visible name:
     /// `decdn_attestation_refresh_failed_total`.
     pub attestation_refresh_failed: Counter,
     /// Held hashes whose refresh ran with no valid attestation left (each one
-    /// expired, or its signer lost its seat) and found none, counted once until
-    /// the hash takes a valid one: the node does not serve or publish the hash.
+    /// expired, or its signer lost its seat or its registration) and found
+    /// none, counted once until the hash holds a valid one again: the node does not serve or publish the hash.
     /// It keeps retrying while it holds the blob. A rise after a takedown is
     /// the withdrawn hash leaving this node; a rise with no takedown says a
     /// namespace's origins were offline longer than their TTL. Visible name:
     /// `decdn_attestation_expired_total`.
     pub attestation_expired: Counter,
-    /// Held hashes whose attestation refresh is due and has not started: the
-    /// hashes the last scan found, plus the requested ones. The refresh runs 8
-    /// at a time without a pause, so a value that does not fall between two
-    /// scans (60 s) says the refreshes do not keep up, and attestations
-    /// expire before their turn. Visible name:
+    /// Hashes whose attestation refresh waits: those the last scan (each 60 s)
+    /// found due, the requested ones, and those put off until the node can ask
+    /// other nodes. A hash the scan found and a request asked for counts twice.
+    /// The refresh runs 8 at a time without a pause, so a value that stays
+    /// above 0 for many scans says the refreshes do not keep up, and
+    /// attestations expire before their turn. It reads 0 while the node knows
+    /// no origin ([`Self::seated_origins`]). Visible name:
     /// `decdn_attestation_refresh_backlog`.
     pub attestation_refresh_backlog: Gauge,
     /// A serve refused because the node has been unable to reach the chain for
@@ -3327,19 +3330,19 @@ recorders! {
     /// live origin attestation for the hash.
     serve_stream_rejected_unattested => serve_stream_rejected_unattested.inc();
 
-    /// Record a held attestation refreshed from the DHT.
+    /// Record a hash whose attestation came from the DHT.
     attestation_refreshed_dht => attestation_refreshed_dht.inc();
 
-    /// Record a held attestation refreshed from a seated origin.
+    /// Record a hash whose attestation came from a seated origin.
     attestation_refreshed_origin => attestation_refreshed_origin.inc();
 
-    /// Record a held attestation re-signed by this node as the origin.
+    /// Record a hash whose attestation this node signed as the origin.
     attestation_refreshed_self => attestation_refreshed_self.inc();
 
-    /// Record an attestation refresh that found nothing fresher.
+    /// Record an attestation refresh that found nothing better.
     attestation_refresh_failed => attestation_refresh_failed.inc();
 
-    /// Record a held attestation that expired with no fresher one found.
+    /// Record a held hash left with no valid attestation.
     attestation_expired => attestation_expired.inc();
 
     /// Publish how many hashes wait for an attestation refresh.

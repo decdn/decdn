@@ -10,17 +10,19 @@
 //! turn:
 //!
 //! 1. **Self.** Its operator may attest and an origin root holds the hash: the
-//!    node signs a fresh one in every namespace whose roots hold the hash and
-//!    that its operator may attest in. A namespace no root lists any more is
-//!    not re-signed, so its attestation expires.
+//!    node signs a fresh one in the namespaces whose roots hold the hash and
+//!    that its operator may attest in, at most
+//!    [`crate::attestations::MAX_NAMESPACES`]. A namespace no root lists any
+//!    more is not re-signed, so its attestation expires.
 //! 2. **DHT.** The freshest valid attestation in the DHT records for the hash,
-//!    in any namespace, when it is still short of its own half-life. Every
-//!    holder of a popular hash refreshes from the others this way, so the
+//!    in any namespace. While the hash still holds a valid one, it must be
+//!    short of its own half-life. Every holder of a popular hash refreshes from the others this way, so the
 //!    origin signs about once per hash per half-life, not once per holder.
 //! 3. **Origin.** A voucher-less discovery open to the seated origins of each
-//!    namespace the hash holds an attestation in, and of the namespace of the
-//!    request that asked for it: in each, the attesting origin first, then the
-//!    namespace's origin directory. The node keeps the attestation the served
+//!    namespace the hash holds an attestation in, and of the namespaces the
+//!    last requests for it named: in each, the attesting origin first, then the
+//!    namespace's origin directory. An origin that does not answer is asked
+//!    once per refresh, whatever namespaces list it. The node keeps the attestation the served
 //!    answer carries and cancels the stream, so the open costs the origin one
 //!    signature and no egress.
 //!
@@ -37,13 +39,18 @@
 //! neither serves nor publishes the hash, and keeps retrying, so the hash
 //! serves again once an origin attests it.
 //!
+//! The DHT and the origins need the node-to-node pull dependencies, which the
+//! runtime provides once the buyer pool is up. A refresh that needs them before
+//! that is put off to the next scan: it is no failure, and it counts as
+//! waiting.
+//!
 //! [`REFRESH_CONCURRENCY`] lanes drain one backlog without a pause, so a slow
 //! refresh holds one lane and no other hash ([`Queue`]). A request for a hash
 //! with no valid attestation ([`Attestations::want`]) starts ahead of the
 //! backlog. A scan each [`REFRESH_TICK`] finds the hashes that came due. A stop
 //! cancels the refreshes in flight.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -55,10 +62,11 @@ use futures_util::stream::FuturesUnordered;
 use iroh::PublicKey;
 use iroh_blobs::Hash;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 use super::{NodeOriginDeps, OpenSpec, discovery_answer, discovery_ctx, fallback_origins};
-use crate::attestations::{Attestations, RefreshDue, RefreshFailed};
+use crate::attestations::{Attestations, RefreshDue};
+use crate::dht::NodeId as DhtNodeId;
 use crate::dht::negative_cache::Hash as DhtHash;
 use crate::dht::publish::{Holding, holding};
 use crate::handlers::timestamp_skew::now_us;
@@ -82,13 +90,14 @@ const MAX_ORIGIN_OPENS: usize = 3;
 pub(crate) struct Refresher {
     /// The attestations the node holds.
     pub(crate) attestations: Arc<Attestations>,
-    /// The cache engine, for the own-backend check before a self-signed
-    /// refresh.
+    /// The cache engine: what the node holds of a blob, and what its own
+    /// backend holds.
     pub(crate) cache: decdn_cache::CacheEngine,
     /// Node metrics.
     pub(crate) metrics: Arc<Metrics>,
-    /// The node-to-node pull dependencies, once provisioned. Without them the
-    /// node refreshes only what it signs itself.
+    /// The node-to-node pull dependencies, empty until the runtime provides
+    /// them. `None` on a node with no node-to-node pull, which refreshes only
+    /// what it signs itself.
     pub(crate) pull: Option<Arc<OnceLock<NodeOriginDeps>>>,
 }
 
@@ -100,16 +109,29 @@ enum Source {
     Origin,
 }
 
+/// How a refresh left its lane.
+struct Ended {
+    /// A request asked for it.
+    requested: bool,
+    /// It was put off until the node can ask other nodes.
+    postponed: bool,
+}
+
 /// The hashes that wait for a refresh, and the refreshes that run.
 struct Queue<'a> {
     refresher: &'a Refresher,
     /// The hashes the last scan found due, in the order they start.
     backlog: VecDeque<[u8; 32]>,
-    /// The running refreshes. Each one resolves to whether a request asked for
-    /// it.
-    lanes: FuturesUnordered<BoxFuture<'a, bool>>,
+    /// The running refreshes.
+    lanes: FuturesUnordered<BoxFuture<'a, Ended>>,
     /// How many of `lanes` a request asked for.
     requested_lanes: usize,
+    /// How many refreshes were put off since the last scan, which finds their
+    /// hashes due again.
+    postponed: usize,
+    /// Whether the last scan knew an origin
+    /// ([`crate::dht::AttestationVerifier::knows_origins`]).
+    knew_origins: bool,
 }
 
 impl<'a> Queue<'a> {
@@ -119,12 +141,30 @@ impl<'a> Queue<'a> {
             backlog: VecDeque::new(),
             lanes: FuturesUnordered::new(),
             requested_lanes: 0,
+            postponed: 0,
+            knew_origins: true,
         }
     }
 
     /// Replace the backlog with the hashes due now. A hash whose refresh runs
-    /// is not due.
+    /// is not due. Says so once when the node stops or starts to know an
+    /// origin: meanwhile no attestation is valid and nothing comes due, so the
+    /// backlog alone reads as healthy.
     fn scan(&mut self) {
+        let knows = self.refresher.attestations.verifier().knows_origins();
+        if knows != self.knew_origins {
+            if knows {
+                info!("origin attestations: the node knows an origin; refreshes run again");
+            } else {
+                warn!(
+                    "origin attestations: the seated-origin set or the registered set is empty, \
+                     so no attestation is valid; the node serves, publishes and refreshes \
+                     nothing until a chain read finds an origin"
+                );
+            }
+            self.knew_origins = knows;
+        }
+        self.postponed = 0;
         self.backlog = self.refresher.attestations.refresh_due(now_us()).into();
     }
 
@@ -140,13 +180,17 @@ impl<'a> Queue<'a> {
             }
             let refresher = self.refresher;
             self.lanes.push(Box::pin(async move {
-                refresher.refresh(due).await;
-                requested
+                let postponed = refresher.refresh(due).await;
+                Ended {
+                    requested,
+                    postponed,
+                }
             }));
         }
         let waiting = self
             .backlog
             .len()
+            .saturating_add(self.postponed)
             .saturating_add(self.refresher.attestations.requests_waiting());
         self.refresher.metrics.attestation_refresh_backlog(waiting);
     }
@@ -172,8 +216,12 @@ impl<'a> Queue<'a> {
 
     /// Wait for a running refresh to end. `None` when none runs.
     async fn finished(&mut self) -> Option<()> {
-        if self.lanes.next().await? {
+        let ended = self.lanes.next().await?;
+        if ended.requested {
             self.requested_lanes = self.requested_lanes.saturating_sub(1);
+        }
+        if ended.postponed {
+            self.postponed = self.postponed.saturating_add(1);
         }
         Some(())
     }
@@ -209,29 +257,50 @@ impl Refresher {
         }
     }
 
-    async fn refresh(&self, due: RefreshDue) {
+    /// Run the refresh of `due`. Returns whether it was put off because the
+    /// node cannot ask other nodes yet.
+    async fn refresh(&self, due: RefreshDue) -> bool {
         let hash = Hash::from_bytes(due.hash);
         match holding(&self.cache, hash).await {
             Holding::Refused => {
                 self.attestations.forget(&due.hash);
-                return;
+                return false;
             }
             Holding::Nothing => {
                 self.attestations.release(&due.hash);
                 debug!(%hash, "the node holds no byte of the blob; its origin attestation leaves the store");
-                return;
+                return false;
             }
             Holding::Bytes | Holding::Blocks | Holding::Unknown => {}
         }
-        match self.fresher(&due).await {
+        let source = if self.self_signed(&due).await {
+            Some(Source::Own)
+        } else {
+            match self.pull.as_deref().map(OnceLock::get) {
+                Some(Some(deps)) => from_network(deps, &due).await,
+                Some(None) => {
+                    // Half a tick, so the next scan finds the hash due.
+                    let half_tick = u64::try_from(REFRESH_TICK.as_micros()).unwrap_or(0) / 2;
+                    self.attestations
+                        .postpone(&due.hash, now_us().saturating_add(half_tick));
+                    return true;
+                }
+                None => None,
+            }
+        };
+        if self.cache.refuses(hash) {
+            // The blob was taken down while the refresh ran, so what the
+            // refresh kept goes too.
+            self.attestations.forget(&due.hash);
+            return false;
+        }
+        match source {
             Some(Source::Own) => self.metrics.attestation_refreshed_self(),
             Some(Source::Dht) => self.metrics.attestation_refreshed_dht(),
             Some(Source::Origin) => self.metrics.attestation_refreshed_origin(),
             None => {
                 self.metrics.attestation_refresh_failed();
-                if self.attestations.refresh_failed(&due.hash, now_us())
-                    == (RefreshFailed::Lapsed { first: true })
-                {
+                if self.attestations.refresh_failed(&due.hash, now_us()) {
                     debug!(
                         %hash,
                         "no valid origin attestation left and none found; no longer serving the hash"
@@ -240,29 +309,11 @@ impl Refresher {
                 }
             }
         }
+        false
     }
 
-    /// Find and keep an attestation that improves on what `due` held, and say
-    /// where it came from.
-    async fn fresher(&self, due: &RefreshDue) -> Option<Source> {
-        if self.self_signed(due).await {
-            return Some(Source::Own);
-        }
-        let deps = self.pull.as_ref()?.get()?;
-        let freshest = freshest_in_dht(deps, due.hash).await;
-        if adopt_from_dht(&deps.attestations, due, freshest) {
-            return Some(Source::Dht);
-        }
-        for (namespace, signer) in &due.namespaces {
-            if from_origin(deps, due, *namespace, *signer).await {
-                return Some(Source::Origin);
-            }
-        }
-        None
-    }
-
-    /// Sign in every namespace whose roots hold the hash, and say whether that
-    /// refreshed `due`. The backend is read only when the operator may attest
+    /// Sign in the namespaces whose roots hold the hash
+    /// ([`Attestations::attest_own`]), and say whether that refreshed `due`. The backend is read only when the operator may attest
     /// in one of the hash's namespaces, or when the hash has no valid
     /// attestation at all: the content of other publishers costs no read.
     async fn self_signed(&self, due: &RefreshDue) -> bool {
@@ -285,6 +336,36 @@ impl Refresher {
                 .attest_own(due.hash, &holding)
                 .is_some_and(|live| due.improved_by(&live))
     }
+}
+
+/// Find and keep an attestation that improves on what `due` held, in the DHT
+/// records first and then at the origins, and say where it came from.
+async fn from_network(deps: &NodeOriginDeps, due: &RefreshDue) -> Option<Source> {
+    let freshest = freshest_in_dht(deps, due.hash).await;
+    if adopt_from_dht(&deps.attestations, due, freshest) {
+        return Some(Source::Dht);
+    }
+    let mut silent = HashSet::new();
+    for (namespace, signer) in &due.namespaces {
+        if from_origin(deps, due, *namespace, *signer, &mut silent).await {
+            return Some(Source::Origin);
+        }
+    }
+    None
+}
+
+/// Keep `attestation` when it improves on what `due` held, and say whether the
+/// hash holds a better one than that afterwards.
+fn adopt(
+    attestations: &Attestations,
+    due: &RefreshDue,
+    attestation: decdn_protocol::OriginAttestation,
+) -> bool {
+    due.improved_by(&attestation)
+        && attestations.keep(due.hash, attestation)
+        && attestations
+            .live(&due.hash, decdn_cache::ANY_NAMESPACE)
+            .is_some_and(|live| due.improved_by(&live))
 }
 
 /// The freshest valid attestation the DHT records for `hash` carry.
@@ -320,23 +401,26 @@ pub(super) fn adopt_from_dht(
     freshest: Option<decdn_protocol::OriginAttestation>,
 ) -> bool {
     freshest.is_some_and(|attestation| {
-        due.improved_by(&attestation)
-            && (due.best.is_none() || now_us() < attestation.half_life_at_us())
-            && attestations.keep(due.hash, attestation)
+        (due.best.is_none() || now_us() < attestation.half_life_at_us())
+            && adopt(attestations, due, attestation)
     })
 }
 
 /// Ask the seated origins of `namespace` for a fresh attestation over a
 /// voucher-less discovery open, `signer`'s node first, and keep the first one
-/// that improves on what `due` held.
+/// that improves on what `due` held. An origin that gives no answer joins
+/// `silent`, whose nodes are not asked again.
 async fn from_origin(
     deps: &NodeOriginDeps,
     due: &RefreshDue,
     namespace: NamespaceId,
     signer: Option<Address>,
+    silent: &mut HashSet<DhtNodeId>,
 ) -> bool {
     let attesting = signer.map_or_default(|signer| deps.origin_directory.origin_nodes(&[signer]));
-    let origins = fallback_origins(deps, U256::from_be_bytes(namespace), &attesting, None).await;
+    let mut origins =
+        fallback_origins(deps, U256::from_be_bytes(namespace), &attesting, None).await;
+    origins.retain(|origin| !silent.contains(origin));
     if origins.is_empty() {
         return false;
     }
@@ -349,6 +433,7 @@ async fn from_origin(
             continue;
         };
         let Some(Ok(opened)) = discovery_answer(deps, pk, due.hash, &spec).await else {
+            silent.insert(origin);
             continue;
         };
         let offered = opened
@@ -356,9 +441,7 @@ async fn from_origin(
             .then(|| opened.ext().origin_attestation.clone())
             .flatten();
         opened.cancel();
-        if offered.is_some_and(|attestation| {
-            due.improved_by(&attestation) && deps.attestations.keep(due.hash, attestation)
-        }) {
+        if offered.is_some_and(|attestation| adopt(&deps.attestations, due, attestation)) {
             return true;
         }
     }

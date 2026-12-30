@@ -1356,15 +1356,18 @@ fn plan_cycle(
 /// What this node holds of a blob ([`holding`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Holding {
-    /// The node refuses the hash: it was evicted by an operator or a notice.
+    /// The node refuses the hash ([`decdn_cache::CacheEngine::refuses`]): an
+    /// operator or a notice list took it down, or the node keeps a corrupt blob
+    /// out.
     Refused,
-    /// No byte of the blob, neither cached nor at the node's own origin.
+    /// No byte of the blob in the cache, and no entry in the list of what the
+    /// node's own origin holds ([`decdn_cache::CacheEngine::origin_held_size`]).
     Nothing,
     /// Some verified bytes, and no whole discovery block: the node serves them
     /// and announces nothing.
     Bytes,
-    /// At least one whole discovery block, or the blob at the node's own
-    /// origin: the node announces the hash. A partial holder counts, not only
+    /// At least one whole discovery block, or an entry in the list of what the
+    /// node's own origin holds: the node announces the hash. A partial holder counts, not only
     /// a complete one.
     Blocks,
     /// The store query faulted, so the question has no answer.
@@ -1470,8 +1473,9 @@ async fn fetch_coverage(cache: &decdn_cache::CacheEngine, hash: ContentHash) -> 
 
 /// The origin attestation to publish `hash` with (ADR 022 § Origin
 /// Attestation): the live one the node holds that expires last, else its own
-/// when its operator holds an origin seat, signed in each namespace whose
-/// origin roots hold the hash. `None` when it has neither.
+/// when its operator holds an origin seat, signed in the namespaces whose
+/// origin roots hold the hash ([`Attestations::attest_own`]). `None` when it
+/// has neither, which asks for a refresh of the hash ([`Attestations::want`]).
 async fn attestation_for(
     cache: &decdn_cache::CacheEngine,
     attestations: &Attestations,
@@ -1485,6 +1489,7 @@ async fn attestation_for(
         attestation = attestations.attest_own(*hash.as_bytes(), &holding);
     }
     if attestation.is_none() {
+        attestations.want(*hash.as_bytes(), decdn_cache::ANY_NAMESPACE);
         tracing::debug!(
             hash = ?hash,
             "dht republish: no live origin attestation held; not advertising this cycle"

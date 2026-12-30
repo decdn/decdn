@@ -153,7 +153,8 @@ fn remove_file_logged(path: &Path) {
 /// and namespace, and its signer recovers from its signature. Any other file
 /// (a `.tmp` file a crash left between write and rename, a name of another
 /// shape, or a file that fails those checks) is removed, with one warning for
-/// the lot.
+/// the lot. A file the disk fails to return stays, with a warning: it can hold
+/// a good attestation.
 pub(super) fn load_dir(dir: &Path, verifier: &AttestationVerifier) -> Vec<Held> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -169,17 +170,22 @@ pub(super) fn load_dir(dir: &Path, verifier: &AttestationVerifier) -> Vec<Held> 
     let mut held = Vec::new();
     let mut removed = 0usize;
     for path in entries.filter_map(Result::ok).map(|e| e.path()) {
-        let loaded = path
+        let named = path
             .file_name()
             .and_then(|name| name.to_str())
-            .filter(|name| name.len() == FILE_NAME_LEN)
-            .and_then(|name| {
-                let bytes = std::fs::read(&path).ok()?;
-                let h = postcard::from_bytes::<Held>(&bytes).ok()?;
-                (file_name(&h.hash, &h.attestation.namespace_id) == name
-                    && verifier.recover(h.hash, &h.attestation) == Some(h.signer))
-                .then_some(h)
-            });
+            .filter(|name| name.len() == FILE_NAME_LEN);
+        let loaded = match named.map(|name| (name, std::fs::read(&path))) {
+            Some((name, Ok(bytes))) => decode(name, &bytes, verifier),
+            Some((_, Err(err))) => {
+                warn!(
+                    error = %err,
+                    path = %path.display(),
+                    "origin attestation: cannot read the file; the node starts without it"
+                );
+                continue;
+            }
+            None => None,
+        };
         if let Some(h) = loaded {
             held.push(h);
         } else {
@@ -195,4 +201,14 @@ pub(super) fn load_dir(dir: &Path, verifier: &AttestationVerifier) -> Vec<Held> 
         );
     }
     held
+}
+
+/// The attestation in `bytes`, the content of the file `name`: `None` when it
+/// does not decode, names another hash or namespace, or its signer does not
+/// recover.
+fn decode(name: &str, bytes: &[u8], verifier: &AttestationVerifier) -> Option<Held> {
+    let held = postcard::from_bytes::<Held>(bytes).ok()?;
+    (file_name(&held.hash, &held.namespace()) == name
+        && verifier.recover(held.hash, &held.attestation) == Some(held.signer))
+    .then_some(held)
 }

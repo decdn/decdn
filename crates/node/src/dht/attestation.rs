@@ -134,12 +134,13 @@ impl AttestationVerifier {
         &self.domain
     }
 
-    /// Whether `operator` may sign its own attestations in `namespace` now:
-    /// it holds a seat there and [`Self::admits`] it. A seated node signs one
-    /// in each such namespace whose origin roots hold the hash.
+    /// Whether `operator` may attest in `namespace` now, as [`Self::admits`]
+    /// says, with no early seat re-read on a miss.
     #[must_use]
     pub fn may_attest(&self, namespace: U256, operator: &Address) -> bool {
-        self.admits(namespace, operator)
+        !namespace.is_zero()
+            && self.seated.still_seated_in(namespace, operator)
+            && self.registered.is_registered(operator)
     }
 
     /// Whether `operator` may attest in at least one namespace now: it holds
@@ -201,12 +202,13 @@ impl AttestationVerifier {
             return None;
         }
         self.recover(hash, attestation)
-            .filter(|signer| self.still_valid(attestation, signer, now_us))
+            .filter(|signer| self.admits(U256::from_be_bytes(attestation.namespace_id), signer))
     }
 
     /// Whether `attestation`, whose signature already recovered to `signer`,
-    /// is valid at `now_us`. A caller that cached the signer skips the
-    /// recovery with this.
+    /// is valid at `now_us`. For an attestation the node already took: the
+    /// caller cached the signer, so this recovers no signature, and a lost seat
+    /// asks for no early re-read.
     #[must_use]
     pub fn still_valid(
         &self,
@@ -216,7 +218,7 @@ impl AttestationVerifier {
     ) -> bool {
         attestation.ttl_in_bounds()
             && attestation.is_live_at(now_us)
-            && self.admits(U256::from_be_bytes(attestation.namespace_id), signer)
+            && self.may_attest(U256::from_be_bytes(attestation.namespace_id), signer)
     }
 
     /// The signer of `attestation` for `hash` when it is valid now, else

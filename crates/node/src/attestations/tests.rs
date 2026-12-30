@@ -182,7 +182,7 @@ fn a_failed_refresh_waits_for_its_retry() {
     let now = now_us();
     assert!(store.keep([4; 32], attest_at([4; 32], now)));
     let late = now + u64::from(DEFAULT_ATTESTATION_TTL_SEC) * 1_000_000 * 3 / 4;
-    assert_eq!(store.refresh_failed(&[4; 32], late), RefreshFailed::Live);
+    assert!(!store.refresh_failed(&[4; 32], late));
     assert!(store.refresh_due(late).is_empty());
     assert_eq!(store.refresh_due(late + REFRESH_RETRY_US).len(), 1);
 }
@@ -196,26 +196,17 @@ fn a_lapsed_attestation_stays_held_and_reports_its_lapse_once() {
     let att = attest_at([4; 32], now);
     assert!(store.keep([4; 32], att.clone()));
     let expired = att.expires_at_us() + 1;
-    assert_eq!(
-        store.refresh_failed(&[4; 32], expired),
-        RefreshFailed::Lapsed { first: true }
-    );
+    assert!(store.refresh_failed(&[4; 32], expired));
     let retry = expired + REFRESH_RETRY_US;
     assert_eq!(store.refresh_due(retry).len(), 1, "still due");
-    assert_eq!(
-        store.refresh_failed(&[4; 32], retry),
-        RefreshFailed::Lapsed { first: false }
-    );
+    assert!(!store.refresh_failed(&[4; 32], retry), "reported once");
     assert_eq!(store.held(&[4; 32], ns1()), Some(att));
-    assert_eq!(store.refresh_failed(&[5; 32], retry), RefreshFailed::Gone);
+    assert!(!store.refresh_failed(&[5; 32], retry), "it held none");
 
     // A fresh attestation starts over: its own lapse is reported again.
     let fresh = attest_at([4; 32], now + 1_000_000);
     assert!(store.keep([4; 32], fresh.clone()));
-    assert_eq!(
-        store.refresh_failed(&[4; 32], fresh.expires_at_us()),
-        RefreshFailed::Lapsed { first: true }
-    );
+    assert!(store.refresh_failed(&[4; 32], fresh.expires_at_us()));
 }
 
 /// A held attestation that is no longer valid is replaced by a valid one,
@@ -811,22 +802,39 @@ fn a_refresh_without_a_valid_attestation_takes_any() {
     assert!(due.improved_by(&attest_at([1; 32], now + 1)));
 }
 
-/// A fresh attestation ends the wait of a refresh that ran, so unseating its
-/// signer makes the hash due at once again.
+/// An offer that arrives while a refresh runs starts no second one beside it,
+/// though the attestation it brings is past its own half-life or dies.
 #[test]
-fn a_fresh_attestation_ends_the_retry_wait() {
+fn one_refresh_of_a_hash_starts_per_retry_wait() {
     let (seats, v) = seated_in_7_and_9();
     let store = Attestations::in_memory(v, None);
     let now = now_us();
-    assert!(store.keep([1; 32], attest_in([1; 32], NS7, now)));
+    let hash = [1; 32];
+    assert!(store.keep(hash, attest_in(hash, NS7, now)));
     seats.unseat(NS7, ORIGIN.address());
-    assert!(store.claim(&[1; 32], now).is_some());
+    assert!(store.claim(&hash, now).is_some());
+    let aged = attest_in(hash, NS9, now - 10 * HOUR_US);
+    assert!(store.keep_offered(hash, Some(&aged)));
     assert!(store.refresh_due(now).is_empty());
-    assert!(store.keep([1; 32], attest_in([1; 32], NS9, now)));
-    assert!(store.refresh_due(now).is_empty());
+    assert_eq!(store.claim(&hash, now), None);
     seats.unseat(NS9, ORIGIN.address());
     seats.seat(NAMESPACE, ORIGIN.address());
-    assert_eq!(store.refresh_due(now), vec![[1; 32]]);
+    assert!(store.refresh_due(now).is_empty());
+    assert_eq!(store.refresh_due(now + REFRESH_RETRY_US), vec![hash]);
+}
+
+/// A capacity eviction during a refresh does not let a second one start once
+/// the blob is back.
+#[test]
+fn a_released_hash_keeps_its_retry_wait() {
+    let store = Attestations::in_memory(verifier(), None);
+    let now = now_us();
+    assert!(store.keep([1; 32], attest_at([1; 32], now - 10 * HOUR_US)));
+    assert!(store.claim(&[1; 32], now).is_some());
+    store.release(&[1; 32]);
+    store.landed(&[1; 32]);
+    assert!(store.refresh_due(now).is_empty());
+    assert_eq!(store.refresh_due(now + REFRESH_RETRY_US), vec![[1; 32]]);
 }
 
 /// A request queues a held hash with only a dead attestation, and its refresh
@@ -857,6 +865,89 @@ fn a_request_queues_a_hash_with_a_dead_attestation() {
     assert_eq!(store.requests_waiting(), 0, "waits for its retry");
 }
 
+/// The namespaces a refresh asks, without their signers.
+fn asked(due: &RefreshDue) -> Vec<NamespaceId> {
+    due.namespaces.iter().map(|(ns, _)| *ns).collect()
+}
+
+/// A request that comes while the hash waits for its retry starts nothing, and
+/// the next refresh asks its namespace.
+#[test]
+fn a_request_during_the_retry_wait_adds_its_namespace() {
+    let (_seats, v) = seated_in_7_and_9();
+    let store = Attestations::in_memory(v, None);
+    let hash = [1; 32];
+    let now = now_us();
+    store.want(hash, NS7.to_be_bytes());
+    assert!(store.claim_requested(now).is_some());
+    store.want(hash, NS9.to_be_bytes());
+    assert_eq!(store.claim_requested(now), None, "waits for its retry");
+    store.refresh_failed(&hash, now);
+    let due = store.claim(&hash, now + REFRESH_RETRY_US).unwrap();
+    assert_eq!(asked(&due), vec![NS9.to_be_bytes(), NS7.to_be_bytes()]);
+}
+
+/// A refresh asks the [`MAX_NAMESPACES`] namespaces requested last, so a
+/// namespace with no origin never keeps out the one that has one. A valid
+/// attestation ends the search.
+#[test]
+fn a_hash_remembers_the_namespaces_requested_last() {
+    let store = Attestations::in_memory(verifier(), None);
+    let hash = [1; 32];
+    let now = now_us();
+    let ns = |n: u64| U256::from(n).to_be_bytes();
+    for n in 1..=6 {
+        store.want(hash, ns(n));
+    }
+    store.want(hash, ns(4));
+    store.want(hash, ANY_NAMESPACE);
+    assert_eq!(store.requests_waiting(), 1, "queued once");
+    let due = store.claim_requested(now).unwrap();
+    assert_eq!(asked(&due), vec![ns(4), ns(6), ns(5), ns(3)]);
+
+    assert!(store.keep(hash, attest_at(hash, now - 10 * HOUR_US)));
+    let due = store.claim(&hash, now + REFRESH_RETRY_US).unwrap();
+    assert_eq!(asked(&due), vec![ns1()]);
+}
+
+/// A capacity eviction and the pull that brings the blob back lose no request.
+#[test]
+fn a_released_hash_keeps_the_requested_namespaces() {
+    let (seats, v) = seated_in_7_and_9();
+    let store = Attestations::in_memory(v, None);
+    let hash = [1; 32];
+    let now = now_us();
+    assert!(store.keep(hash, attest_in(hash, NS7, now)));
+    seats.unseat(NS7, ORIGIN.address());
+    store.want(hash, NS9.to_be_bytes());
+    store.release(&hash);
+    store.landed(&hash);
+    let due = store.claim_requested(now).unwrap();
+    assert_eq!(asked(&due), vec![NS9.to_be_bytes(), NS7.to_be_bytes()]);
+}
+
+/// Reading a held attestation whose signer lost its seat asks for no early seat
+/// read: the seat set was read since the node took it. An offer from an unknown
+/// signer asks for one, because its seat can be new.
+#[test]
+fn only_a_new_attestation_asks_for_an_early_seat_read() {
+    let (seats, v) = seated_in_7_and_9();
+    let early_read = seats.refresh_trigger();
+    let store = Attestations::in_memory(v, None);
+    let hash = [1; 32];
+    let now = now_us();
+    assert!(store.keep(hash, attest_in(hash, NS7, now)));
+    seats.unseat(NS7, ORIGIN.address());
+    assert_eq!(store.live(&hash, NS7.to_be_bytes()), None);
+    assert_eq!(store.refresh_due(now), vec![hash]);
+    assert!(store.claim(&hash, now).is_some());
+    store.refresh_failed(&hash, now);
+    store.want(hash, NS9.to_be_bytes());
+    assert!(!early_read.take(), "a held attestation");
+    assert!(!store.keep_offered([2; 32], Some(&attest_in([2; 32], NS7, now))));
+    assert!(early_read.take(), "a new one");
+}
+
 /// A held hash with no attestation at all is queued on request, retries after a
 /// failed refresh, and stops once an attestation is kept.
 #[test]
@@ -867,7 +958,7 @@ fn a_requested_hash_retries_until_an_attestation_is_kept() {
     let due = store.claim_requested(now).unwrap();
     assert_eq!(due.namespaces, vec![(ns1(), None)]);
     assert_eq!(store.claim_requested(now), None);
-    assert_eq!(store.refresh_failed(&[7; 32], now), RefreshFailed::Gone);
+    assert!(!store.refresh_failed(&[7; 32], now), "it held none");
     assert!(store.refresh_due(now).is_empty(), "waits for its retry");
     assert_eq!(store.refresh_due(now + REFRESH_RETRY_US), vec![[7; 32]]);
     assert!(store.keep([7; 32], attest([7; 32])));
@@ -923,6 +1014,25 @@ fn an_empty_registered_set_schedules_nothing() {
     assert!(store.refresh_due(now_us()).is_empty());
 }
 
+/// A file the disk fails to return keeps: it can hold a good attestation, which
+/// a later start reads. A file that decodes to nothing goes.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_stays_at_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = dir.path().join(ATTESTATIONS_DIR);
+    std::fs::create_dir_all(&files).unwrap();
+    // A link to itself fails each read with ELOOP, for any user.
+    let unreadable = files.join(file_name(&[1; 32], &ns1()));
+    std::os::unix::fs::symlink(&unreadable, &unreadable).unwrap();
+    let garbage = files.join(file_name(&[2; 32], &ns1()));
+    std::fs::write(&garbage, b"no attestation").unwrap();
+    let store = Attestations::open(verifier(), dir.path(), None);
+    assert_eq!(store.held(&[1; 32], ns1()), None);
+    assert!(unreadable.symlink_metadata().is_ok(), "kept");
+    assert!(garbage.symlink_metadata().is_err(), "removed");
+}
+
 /// A write that hangs on a dead disk does not hold back the end of the node:
 /// dropping the store waits for no file.
 #[cfg(unix)]
@@ -931,19 +1041,13 @@ fn dropping_the_store_waits_for_no_write() {
     let dir = tempfile::tempdir().unwrap();
     let store = Attestations::open(verifier(), dir.path(), None);
     // The temporary file is a pipe, so the writer stops there until the test
-    // reads it.
+    // opens it.
     let pipe = dir
         .path()
         .join(ATTESTATIONS_DIR)
         .join(file_name(&[1; 32], &ns1()))
         .with_extension("tmp");
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(&pipe)
-            .status()
-            .unwrap()
-            .success()
-    );
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
     assert!(store.keep([1; 32], attest([1; 32])));
     let (dropped, wait) = std::sync::mpsc::channel();
     let dropping = std::thread::spawn(move || {
@@ -951,7 +1055,188 @@ fn dropping_the_store_waits_for_no_write() {
         let _ = dropped.send(());
     });
     let ended = wait.recv_timeout(std::time::Duration::from_secs(5));
-    std::fs::read(&pipe).unwrap();
+    let _reader = crate::dht::attestation::test_support::open_pipe(&pipe).unwrap();
     dropping.join().unwrap();
     assert!(ended.is_ok(), "the drop waited for the write");
+}
+
+/// Holders of one hash refresh at different times: between half and three
+/// quarters of the lifetime each hash has its own moment.
+#[test]
+fn refresh_times_spread_over_the_jitter_window() {
+    let store = Attestations::in_memory(verifier(), None);
+    let now = now_us();
+    for i in 0..64 {
+        assert!(store.keep(numbered(i), attest_at(numbered(i), now)));
+    }
+    let middle = now + u64::from(DEFAULT_ATTESTATION_TTL_SEC) * 1_000_000 * 5 / 8;
+    let due = store.refresh_due(middle).len();
+    assert!((1..64).contains(&due), "{due} of 64 are due");
+}
+
+/// An attestation the node keeps for a hash in the memo takes the ones offered
+/// before with it, in memory and on disk.
+#[test]
+fn keep_moves_the_offered_attestations_to_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let hash = [1; 32];
+    let now = now_us();
+    let (in7, in9) = (attest_in(hash, NS7, now), attest_in(hash, NS9, now));
+    let store = Attestations::open(seated_in_7_and_9().1, dir.path(), None);
+    assert!(store.keep_offered(hash, Some(&in7)));
+    assert!(store.keep(hash, in9.clone()));
+    assert_eq!(store.held(&hash, NS7.to_be_bytes()), Some(in7.clone()));
+    store.flush();
+    assert_eq!(files_in(dir.path()), 2);
+    let store = Attestations::open(seated_in_7_and_9().1, dir.path(), None);
+    assert_eq!(store.held(&hash, NS7.to_be_bytes()), Some(in7));
+    assert_eq!(store.held(&hash, NS9.to_be_bytes()), Some(in9));
+}
+
+/// A second offer joins what the memo holds for the hash.
+#[test]
+fn an_offer_in_another_namespace_joins_the_first() {
+    let store = Attestations::in_memory(seated_in_7_and_9().1, None);
+    let hash = [1; 32];
+    let now = now_us();
+    let (in7, in9) = (attest_in(hash, NS7, now), attest_in(hash, NS9, now));
+    assert!(store.keep_offered(hash, Some(&in7)));
+    assert!(store.keep_offered(hash, Some(&in9)));
+    assert_eq!(store.held(&hash, NS7.to_be_bytes()), Some(in7));
+    assert_eq!(store.held(&hash, NS9.to_be_bytes()), Some(in9));
+}
+
+/// An origin with more listed namespaces than a hash can hold signs in the
+/// first [`MAX_NAMESPACES`], and signs nothing again while those are fresh.
+#[test]
+fn an_origin_signs_in_at_most_four_namespaces() {
+    let (_seats, v) = seated_in_1_to_6(&[&ORIGIN]);
+    let store = Attestations::in_memory(v, Some(origin(ORIGIN.clone())));
+    let hash = [1; 32];
+    let listed: Vec<NamespaceId> = (1..=6u64).map(|ns| U256::from(ns).to_be_bytes()).collect();
+    let signed = || -> Vec<_> { listed.iter().map(|ns| store.held(&hash, *ns)).collect() };
+    assert!(store.attest_own(hash, &listed).is_some());
+    let first = signed();
+    assert_eq!(held_in(&store, hash), vec![1, 2, 3, 4]);
+    assert!(store.attest_own(hash, &listed).is_some());
+    assert_eq!(signed(), first, "none signed again");
+}
+
+/// An origin that may not attest in a namespace whose root holds the hash asks
+/// for an early seat read, since its seat there can be new. One that may attest
+/// in each asks for none.
+#[test]
+fn signing_asks_for_an_early_seat_read_only_without_a_seat() {
+    let (seats, v) = seated_in_7_and_9();
+    let early_read = seats.refresh_trigger();
+    let store = Attestations::in_memory(v, Some(origin(ORIGIN.clone())));
+    let listed = [NS7.to_be_bytes(), NS9.to_be_bytes()];
+    assert!(store.attest_own([1; 32], &listed).is_some());
+    assert!(!early_read.take());
+    assert!(store.attest_own([1; 32], &[ns1()]).is_some());
+    assert!(early_read.take());
+}
+
+/// A hash the scan found due starts no refresh once the seat set is empty, and
+/// a refresh that ends then reports no lapse.
+#[test]
+fn an_empty_seat_set_starts_no_refresh_and_reports_no_lapse() {
+    let (seats, v) = seated_in_7_and_9();
+    let store = Attestations::in_memory(v, None);
+    let hash = [1; 32];
+    let now = now_us();
+    assert!(store.keep(hash, attest_in(hash, NS7, now - 10 * HOUR_US)));
+    assert_eq!(store.refresh_due(now), vec![hash]);
+    seats.replace([]);
+    assert_eq!(store.claim(&hash, now), None);
+    assert!(!store.refresh_failed(&hash, now), "says nothing about it");
+    seats.replace([(NS9, ORIGIN.address())]);
+    assert!(store.refresh_failed(&hash, now), "the seat in 7 is gone");
+}
+
+/// A signer that regains its seat and loses it again lapses again.
+#[test]
+fn a_lapse_ends_when_the_signer_is_seated_again() {
+    let (seats, v) = seated_in_7_and_9();
+    let store = Attestations::in_memory(v, None);
+    let hash = [1; 32];
+    let now = now_us();
+    assert!(store.keep(hash, attest_in(hash, NS7, now)));
+    seats.unseat(NS7, ORIGIN.address());
+    assert!(store.refresh_failed(&hash, now));
+    seats.seat(NS7, ORIGIN.address());
+    assert!(!store.refresh_failed(&hash, now), "valid again");
+    seats.unseat(NS7, ORIGIN.address());
+    assert!(store.refresh_failed(&hash, now));
+}
+
+/// A failed or a postponed refresh of a hash in the memo, whose blob the node
+/// holds, moves the hash to the store with its file, so it retries.
+#[test]
+fn an_unsuccessful_refresh_moves_the_hash_to_the_store() {
+    let now = now_us();
+    for postponed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Attestations::open(verifier(), dir.path(), None);
+        let hash = [1; 32];
+        assert!(store.keep_offered(hash, Some(&attest_at(hash, now - 10 * HOUR_US))));
+        if postponed {
+            store.postpone(&hash, now + REFRESH_RETRY_US);
+        } else {
+            store.refresh_failed(&hash, now);
+        }
+        store.flush();
+        assert_eq!(files_in(dir.path()), 1);
+        assert!(store.refresh_due(now).is_empty());
+        assert_eq!(store.refresh_due(now + REFRESH_RETRY_US), vec![hash]);
+    }
+}
+
+/// A request in a namespace the hash holds an attestation in puts it first,
+/// with the signer to ask.
+#[test]
+fn a_requested_namespace_goes_before_the_other_held_ones() {
+    let (seats, v) = seated_in_7_and_9();
+    let store = Attestations::in_memory(v, None);
+    let hash = [1; 32];
+    let now = now_us();
+    assert!(store.keep(hash, attest_in(hash, NS7, now)));
+    assert!(store.keep(hash, attest_in(hash, NS9, now - HOUR_US)));
+    seats.replace([(NAMESPACE, ORIGIN.address())]);
+    store.want(hash, NS9.to_be_bytes());
+    let signer = Some(ORIGIN.address());
+    assert_eq!(
+        store.claim_requested(now).unwrap().namespaces,
+        vec![(NS9.to_be_bytes(), signer), (NS7.to_be_bytes(), signer)]
+    );
+}
+
+/// An attestation whose file cannot be written still serves.
+#[test]
+fn a_failed_write_leaves_the_attestation_in_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Attestations::open(verifier(), dir.path(), None);
+    // The temporary file is a directory, so the write fails.
+    let tmp = dir
+        .path()
+        .join(ATTESTATIONS_DIR)
+        .join(file_name(&[1; 32], &ns1()))
+        .with_extension("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let att = attest([1; 32]);
+    assert!(store.keep([1; 32], att.clone()));
+    store.flush();
+    assert_eq!(store.live(&[1; 32], ANY_NAMESPACE), Some(att));
+}
+
+/// A data directory that takes no store directory leaves the store in memory.
+#[test]
+fn a_store_without_a_directory_holds_attestations_in_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(ATTESTATIONS_DIR), b"a file").unwrap();
+    let store = Attestations::open(verifier(), dir.path(), None);
+    let att = attest([1; 32]);
+    assert!(store.keep([1; 32], att.clone()));
+    store.flush();
+    assert_eq!(store.live(&[1; 32], ANY_NAMESPACE), Some(att));
 }

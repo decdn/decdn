@@ -2313,6 +2313,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
             reload_hook,
             Arc::clone(&drain_trigger),
             Arc::clone(&infra.node_metrics),
+            Some(Arc::clone(&ch.attestations)),
         )
         // DHT introspection for `admin_v1_status` (issue #741). All handles
         // are clones of state the DHT tasks already share — read-only here.
@@ -2370,9 +2371,6 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         // path credits, and the eviction driver forgets from, so
         // `admin_v1_evict` can also drop a hash's provenance tag on removal.
         .with_warming(Arc::clone(&ch.warming))
-        // The same attestations the serve gate reads, so `admin_v1_evict` drops
-        // the evicted hash's.
-        .with_attestations(Arc::clone(&ch.attestations))
         // Live ADR 019 §Phase 4 registry state (#1030). The same `Arc` the serve
         // gate reads, so `decdn node health` cannot report a node as servable
         // while `serve_stream` is refusing it — and an operator who has just run
@@ -2627,8 +2625,8 @@ struct ShutdownHandles<P: Provider + Clone + 'static> {
 /// What the eviction driver calls for each blob it evicts to make room. It
 /// drops the blob's warming tag (ADR 041), and moves its origin attestations
 /// out of the persistent store (ADR 022): the node serves the blob only until
-/// garbage collection. Content its own origin holds stays, since the node
-/// serves that from there.
+/// garbage collection. Content in the list of what its own origin holds stays,
+/// since the node serves that from there.
 fn on_capacity_eviction(
     cache: CacheEngine,
     warming: Arc<crate::warming_allowance::WarmingAllowance>,

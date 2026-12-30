@@ -682,9 +682,13 @@ pub(crate) async fn run_pull_leg(
     };
     let total_bytes = proven.get();
 
+    // The first verified bytes that go to the cache store move the hash's
+    // attestation to the persistent store (ADR 022 § Origin Attestation).
+    let attestations = Arc::clone(&deps.attestations);
     let admit_store = CacheStore::new(engine, hash, total_bytes)
         .with_session(Some(Arc::clone(&session)))
-        .on_admitted(super::counting_received(&deps.metrics));
+        .on_admitted(super::counting_received(&deps.metrics))
+        .on_stored(Arc::new(move || attestations.landed(&hash_bytes)));
     let pacer = CreditPacer {
         paid_base: session.served_start(),
     };
@@ -771,14 +775,6 @@ pub(crate) async fn run_pull_leg(
             sources.prime(primed, provider).await;
         }
     }
-    // The first verified bytes that land move the hash's attestation to the
-    // persistent store (ADR 022 § Origin Attestation). A pull reports position
-    // 0 before anything landed.
-    let landed = |position: u64, _bound: u64| {
-        if position > 0 {
-            deps.attestations.landed(&hash_bytes);
-        }
-    };
     let env = AcquireEnv {
         pacer: &pacer,
         funder: &funder,
@@ -786,7 +782,7 @@ pub(crate) async fn run_pull_leg(
         credentials: None,
         max_lanes: MAX_LANES,
         stop: &stop,
-        on_progress: Some(&landed),
+        on_progress: None,
         ledgers: None,
         pacing: Some(&pacing),
         // Each lane's source holds the cap on bytes held, so a pull lands the

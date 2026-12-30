@@ -751,7 +751,10 @@ impl DhtHandler {
         }
         let signer = known.or_else(|| self.verifier.recover(*hash.as_bytes(), attestation))?;
         self.verifier
-            .still_valid(attestation, &signer, now_us)
+            .admits(
+                alloy::primitives::U256::from_be_bytes(attestation.namespace_id),
+                &signer,
+            )
             .then(|| AttestedBy {
                 attestation: attestation.clone(),
                 signer,

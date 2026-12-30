@@ -9,8 +9,8 @@
 //!   it in each record it publishes.
 //! - **Origin.** A node whose operator holds an origin seat signs its own for
 //!   a hash its own backend holds ([`Attestations::attest_own`]): one in each
-//!   namespace whose origin roots hold the hash and that it may attest in,
-//!   with its configured lifetime.
+//!   namespace whose origin roots hold the hash and that it may attest in, at
+//!   most [`MAX_NAMESPACES`], with its configured lifetime.
 //! - **Refresh.** A held hash comes due for refresh, and the refresh task gets
 //!   it a fresher attestation (`crate::node_origin::attestation_refresh`).
 //!
@@ -18,9 +18,10 @@
 //!
 //! An offered attestation goes into a memo: at most [`MEMO_CAPACITY`] hashes,
 //! in memory only, the oldest dropped first. An open costs its sender nothing,
-//! so it writes no file. Once the first verified bytes of the blob land, the
-//! hash moves to the persistent store ([`Attestations::landed`]), which keeps
-//! one file per hash and namespace under `<data_dir>/attestations/`. So a
+//! so it writes no file, unless the persistent store holds the hash already.
+//! Once the cache stores the first verified bytes of the blob, the hash moves
+//! to the persistent store ([`Attestations::landed`]), which keeps one file per
+//! hash and namespace under `<data_dir>/attestations/`. So a
 //! restarted node serves and republishes what it holds without pulling it
 //! again. A capacity eviction moves the hash back to the memo and deletes its
 //! files ([`Attestations::release`]), because the node serves the blob until
@@ -40,10 +41,11 @@
 //! The refresh is per hash too. A stored hash with no valid attestation is due
 //! at once. One with a valid attestation is due from half the lifetime of the
 //! one that expires last, plus a per-hash jitter ([`Attestations::refresh_due`]).
-//! After each try a hash waits [`REFRESH_RETRY_US`]. A request for a hash the
-//! node holds with nothing valid puts the hash ahead of the others
+//! At most one refresh of a hash starts in [`REFRESH_RETRY_US`]. A request for
+//! a hash the node holds with nothing valid puts the hash ahead of the others
 //! ([`Attestations::want`]). An attestation that died stays held, unserved, for
-//! its namespace: the refresh asks the origins there.
+//! its namespace: the refresh asks the origins there, and in the namespaces the
+//! last requests named.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasher;
@@ -66,8 +68,7 @@ pub use files::ATTESTATIONS_DIR;
 use files::Files;
 
 /// How long a hash waits after a refresh started before the next one may, in
-/// microseconds (10 minutes). A refresh that gets a fresh attestation ends the
-/// wait: the hash is then due by that attestation's lifetime.
+/// microseconds (10 minutes). A failed refresh starts the wait anew as it ends.
 pub const REFRESH_RETRY_US: u64 = 600_000_000;
 
 /// The most requested hashes that wait for a refresh
@@ -115,8 +116,13 @@ struct Record {
     retry_at: Option<u64>,
     /// Whether a failed refresh already found no valid attestation here.
     lapsed: bool,
-    /// The namespace of the request that waits for a refresh of this hash.
-    requested: Option<NamespaceId>,
+    /// Whether the hash waits in [`State::requests`].
+    queued: bool,
+    /// The namespaces requests asked for the hash in while it held no valid
+    /// attestation, the last one first: at most [`MAX_NAMESPACES`], so one with
+    /// no origin never keeps out the one that has one. A valid attestation
+    /// clears them.
+    requested: Vec<NamespaceId>,
 }
 
 impl Record {
@@ -126,6 +132,15 @@ impl Record {
 
     fn namespaces(&self) -> Vec<NamespaceId> {
         self.entries.iter().map(Held::namespace).collect()
+    }
+
+    /// Note that a request asked for the hash in `ns`.
+    fn request(&mut self, ns: NamespaceId) {
+        if ns != ANY_NAMESPACE {
+            self.requested.retain(|earlier| *earlier != ns);
+            self.requested.insert(0, ns);
+            self.requested.truncate(MAX_NAMESPACES);
+        }
     }
 }
 
@@ -197,23 +212,6 @@ impl State {
     }
 }
 
-/// What a failed refresh left held for its hash
-/// ([`Attestations::refresh_failed`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RefreshFailed {
-    /// The node still holds a valid attestation. The refresh retries later.
-    Live,
-    /// The node holds attestations, and none is valid: each one expired, or
-    /// its signer may no longer attest. The node does not serve the hash, and
-    /// the refresh retries later.
-    Lapsed {
-        /// The first failed refresh that found no valid one.
-        first: bool,
-    },
-    /// The node holds no attestation for the hash.
-    Gone,
-}
-
 /// A hash whose refresh is due and starts now ([`Attestations::claim`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefreshDue {
@@ -223,8 +221,8 @@ pub struct RefreshDue {
     /// holds no valid one.
     pub best: Option<OriginAttestation>,
     /// The namespaces to ask for a fresh attestation in, each with the signer
-    /// of the attestation held there: the namespace of the request first, then
-    /// the held ones, the valid and longest-lived first.
+    /// of the attestation held there: those of the last requests first, then
+    /// the other held ones, the valid and longest-lived first.
     pub namespaces: Vec<(NamespaceId, Option<Address>)>,
 }
 
@@ -237,6 +235,13 @@ impl RefreshDue {
             .as_ref()
             .is_none_or(|best| fresh.expires_at_us() > best.expires_at_us())
     }
+}
+
+/// A record whose refresh may start now.
+struct Due<'a> {
+    /// Its valid attestation that expires last. `None` when it holds no valid
+    /// one.
+    best: Option<&'a Held>,
 }
 
 /// The attestations this node holds, by hash.
@@ -328,8 +333,9 @@ impl Attestations {
         }
     }
 
-    /// Wait until every file change so far is on disk. It blocks, so an async
-    /// caller runs it on a blocking thread.
+    /// Wait until the writer has tried every file change so far. A write that
+    /// failed is logged, not reported here. It blocks for as long as the disk
+    /// does, so an async caller runs it on a blocking thread.
     pub fn flush(&self) {
         if let Some(files) = &self.files {
             files.flush();
@@ -379,8 +385,8 @@ impl Attestations {
     /// Add `new` to `record`, and return the namespaces whose entry changed.
     /// It replaces the entry of its namespace when that one is no longer valid
     /// or expires earlier. Past [`MAX_NAMESPACES`] the entry that ranks lowest
-    /// goes ([`Self::rank`]), which can be `new` itself. A change ends the wait
-    /// of an earlier failed refresh.
+    /// goes ([`Self::rank`]), which can be `new` itself. The wait of an earlier
+    /// refresh goes on, so no second one starts beside one that runs.
     fn admit(&self, record: &mut Record, new: Held, now: u64) -> Vec<NamespaceId> {
         let ns = new.namespace();
         let mut changed = vec![ns];
@@ -413,8 +419,8 @@ impl Attestations {
                 }
             }
         }
-        record.retry_at = None;
         record.lapsed = false;
+        record.requested.clear();
         changed
     }
 
@@ -438,10 +444,11 @@ impl Attestations {
         })
     }
 
-    /// Keep `attestation` for `hash` in the persistent store when it is valid
-    /// now, and return whether it is. For a blob the node holds: a refresh and
-    /// the node's own signature end here. What the memo holds for `hash` moves
-    /// to the store with it.
+    /// Offer `attestation` for `hash` to the persistent store, and return
+    /// whether it is valid now. A valid one can still lose its place to those
+    /// held, in [`MAX_NAMESPACES`] namespaces. For a blob the node holds: a refresh and the
+    /// node's own signature end here. What the memo holds for `hash` moves to
+    /// the store with it.
     pub fn keep(&self, hash: [u8; 32], attestation: OriginAttestation) -> bool {
         let now = now_us();
         let Some(held) = self.verified(hash, attestation, now) else {
@@ -493,9 +500,9 @@ impl Attestations {
         true
     }
 
-    /// Verified bytes of `hash` landed in the cache: move what the memo holds
-    /// for it to the persistent store. Cheap enough to call for each chunk
-    /// group: it takes a write lock only while the memo holds the hash.
+    /// Verified bytes of `hash` went to the cache store: move what the memo
+    /// holds for it to the persistent store. Cheap enough to call for each
+    /// chunk group: it takes a write lock only while the memo holds the hash.
     pub fn landed(&self, hash: &[u8; 32]) {
         if !self.read().memo.contains_key(hash) {
             return;
@@ -525,13 +532,7 @@ impl Attestations {
             };
             let namespaces = record.namespaces();
             if !record.entries.is_empty() {
-                state.memoize(
-                    *hash,
-                    Record {
-                        entries: record.entries,
-                        ..Record::default()
-                    },
-                );
+                state.memoize(*hash, record);
             }
             namespaces
         };
@@ -582,6 +583,7 @@ impl Attestations {
     }
 
     /// The attestation held for `hash` in `ns`, valid or not.
+    #[cfg(test)]
     #[must_use]
     pub fn held(&self, hash: &[u8; 32], ns: NamespaceId) -> Option<OriginAttestation> {
         self.read()
@@ -593,7 +595,8 @@ impl Attestations {
     /// Sign and keep this node's own attestation for `hash` in `namespaces`:
     /// the namespaces whose origin roots hold the hash. The caller reads the
     /// backend. It signs in the first [`MAX_NAMESPACES`] of them its operator
-    /// may attest in. An entry still short of its half-life is kept as it is,
+    /// may attest in, and asks for an early seat re-read when it may not attest
+    /// in one: its seat there can be new. An entry still short of its half-life is kept as it is,
     /// so a busy origin signs once per half-life per namespace. Returns the
     /// live attestation for `hash` afterwards ([`Self::live`] in
     /// [`ANY_NAMESPACE`]), or `None` when the node holds none.
@@ -604,6 +607,9 @@ impl Attestations {
     ) -> Option<OriginAttestation> {
         let now = now_us();
         if let Some(origin) = &self.origin {
+            if !namespaces.iter().all(|ns| self.may_attest_own_in(*ns)) {
+                self.verifier.request_seat_refresh();
+            }
             let admitted = namespaces
                 .iter()
                 .filter(|ns| self.may_attest_own_in(**ns))
@@ -633,16 +639,21 @@ impl Attestations {
         self.live(&hash, ANY_NAMESPACE)
     }
 
-    /// Whether `record`'s refresh may start at `now`: its retry time passed,
-    /// and either it holds no valid attestation, or half the lifetime of the
-    /// best one passed, plus a per-hash jitter of up to a quarter of the
+    /// `record` as [`Due`] when its refresh may start at `now`: its retry time
+    /// passed, and either it holds no valid attestation, or half the lifetime
+    /// of the best one passed, plus a per-hash jitter of up to a quarter of the
     /// lifetime.
-    fn is_due(&self, hash: &[u8; 32], best: Option<&Held>, record: &Record, now: u64) -> bool {
-        record.retry_at.is_none_or(|at| now >= at)
-            && best.is_none_or(|best| {
-                let half_life = best.attestation.half_life_at_us();
-                now >= half_life.saturating_add(self.jitter_us(hash, &best.attestation))
-            })
+    fn due<'a>(&self, hash: &[u8; 32], record: &'a Record, now: u64) -> Option<Due<'a>> {
+        // First, because it needs no look at the attestations.
+        if record.retry_at.is_some_and(|at| now < at) {
+            return None;
+        }
+        let best = self.best(record, now);
+        best.is_none_or(|best| {
+            let half_life = best.attestation.half_life_at_us();
+            now >= half_life.saturating_add(self.jitter_us(hash, &best.attestation))
+        })
+        .then_some(Due { best })
     }
 
     /// The stored hashes whose refresh is due at `now_us`. Those that hold a
@@ -660,11 +671,11 @@ impl Attestations {
             .stored
             .iter()
             .filter_map(|(hash, record)| {
-                let best = self.best(record, now_us);
-                self.is_due(hash, best, record, now_us).then(|| {
-                    let expires = best.map_or(u64::MAX, |best| best.attestation.expires_at_us());
-                    (expires, *hash)
-                })
+                let due = self.due(hash, record, now_us)?;
+                let expires = due
+                    .best
+                    .map_or(u64::MAX, |best| best.attestation.expires_at_us());
+                Some((expires, *hash))
             })
             .collect();
         due.sort_unstable();
@@ -672,8 +683,8 @@ impl Attestations {
     }
 
     /// Start a refresh of the stored `hash` at `now_us`, when it is still due.
-    /// The hash is not due again for [`REFRESH_RETRY_US`], or until it takes a
-    /// fresh attestation, so no second refresh of it starts beside this one.
+    /// The hash is not due again for [`REFRESH_RETRY_US`], so no second refresh
+    /// of it starts beside this one.
     pub fn claim(&self, hash: &[u8; 32], now_us: u64) -> Option<RefreshDue> {
         let mut state = self.write();
         let record = state.stored.get_mut(hash)?;
@@ -688,7 +699,7 @@ impl Attestations {
         while let Some(hash) = state.requests.pop_front() {
             let due = state
                 .get_mut(&hash)
-                .filter(|record| record.requested.is_some())
+                .filter(|record| record.queued)
                 .and_then(|record| self.start(&hash, record, now_us));
             if due.is_some() {
                 return due;
@@ -698,30 +709,29 @@ impl Attestations {
     }
 
     fn start(&self, hash: &[u8; 32], record: &mut Record, now: u64) -> Option<RefreshDue> {
-        let requested = record.requested.take();
-        let best = self.best(record, now);
-        if !self.verifier.knows_origins() || !self.is_due(hash, best, record, now) {
+        record.queued = false;
+        if !self.verifier.knows_origins() {
             return None;
         }
-        let best = best.map(|held| held.attestation.clone());
-        let mut held: Vec<&Held> = record.entries.iter().collect();
-        held.sort_by_key(|held| {
-            std::cmp::Reverse((
-                Some(held.namespace()) == requested,
-                self.valid(held, now),
-                held.attestation.expires_at_us(),
-            ))
-        });
-        let mut namespaces: Vec<_> = held
-            .into_iter()
-            .map(|held| (held.namespace(), Some(held.signer)))
+        let due = self.due(hash, record, now)?;
+        let best = due.best.map(|held| held.attestation.clone());
+        let mut held: Vec<&Held> = record
+            .entries
+            .iter()
+            .filter(|held| !record.requested.contains(&held.namespace()))
             .collect();
-        if let Some(ns) = requested
-            && ns != ANY_NAMESPACE
-            && record.entry(&ns).is_none()
-        {
-            namespaces.insert(0, (ns, None));
-        }
+        held.sort_by_key(|held| {
+            std::cmp::Reverse((self.valid(held, now), held.attestation.expires_at_us()))
+        });
+        let namespaces = record
+            .requested
+            .iter()
+            .map(|ns| (*ns, record.entry(ns).map(|held| held.signer)))
+            .chain(
+                held.into_iter()
+                    .map(|held| (held.namespace(), Some(held.signer))),
+            )
+            .collect();
         record.retry_at = Some(now.saturating_add(REFRESH_RETRY_US));
         Some(RefreshDue {
             hash: *hash,
@@ -731,34 +741,55 @@ impl Attestations {
     }
 
     /// Record that a refresh of `hash`, whose blob the node holds, found
-    /// nothing better by `now_us`: the hash stays in the persistent store, its
-    /// next try waits [`REFRESH_RETRY_US`], and the answer says what the node
-    /// holds now. It reads the record held now, not the one the refresh
-    /// started from, so an attestation taken while the refresh ran counts.
-    pub fn refresh_failed(&self, hash: &[u8; 32], now_us: u64) -> RefreshFailed {
-        let mut state = self.write();
-        let promoted = state.promote(hash);
-        let Some(record) = state.stored.get_mut(hash) else {
-            return RefreshFailed::Gone;
+    /// nothing better by `now_us`: the hash stays in the persistent store, and
+    /// its next try waits [`REFRESH_RETRY_US`]. Returns whether the hash
+    /// lapsed: it holds attestations, none is valid, and no earlier failed
+    /// refresh found it so. It reads the record held now, not the one the
+    /// refresh started from, so an attestation taken while the refresh ran
+    /// counts.
+    pub fn refresh_failed(&self, hash: &[u8; 32], now_us: u64) -> bool {
+        let known = self.verifier.knows_origins();
+        self.retry_at(hash, now_us.saturating_add(REFRESH_RETRY_US), |record| {
+            // While the node knows no origin, a dead attestation says nothing.
+            if !known {
+                return false;
+            }
+            let dead = !record.entries.is_empty() && self.best(record, now_us).is_none();
+            let before = std::mem::replace(&mut record.lapsed, dead);
+            dead && !before
+        })
+        .unwrap_or(false)
+    }
+
+    /// Put off the refresh of `hash`, whose blob the node holds, until `at_us`:
+    /// it could not run yet. The hash stays in the persistent store.
+    pub fn postpone(&self, hash: &[u8; 32], at_us: u64) {
+        self.retry_at(hash, at_us, |_| ());
+    }
+
+    /// Hold `hash` in the persistent store with its next refresh at `at`, and
+    /// run `then` on its record. `None` when the node holds no record of it.
+    fn retry_at<T>(
+        &self,
+        hash: &[u8; 32],
+        at: u64,
+        then: impl FnOnce(&mut Record) -> T,
+    ) -> Option<T> {
+        let (answer, namespaces) = {
+            let mut state = self.write();
+            let promoted = state.promote(hash);
+            let record = state.stored.get_mut(hash)?;
+            record.retry_at = Some(at);
+            let answer = then(record);
+            let namespaces = if promoted {
+                record.namespaces()
+            } else {
+                Vec::new()
+            };
+            (answer, namespaces)
         };
-        record.retry_at = Some(now_us.saturating_add(REFRESH_RETRY_US));
-        let outcome = if self.best(record, now_us).is_some() {
-            RefreshFailed::Live
-        } else if record.entries.is_empty() {
-            RefreshFailed::Gone
-        } else {
-            let first = !record.lapsed;
-            record.lapsed = true;
-            RefreshFailed::Lapsed { first }
-        };
-        let namespaces = if promoted {
-            record.namespaces()
-        } else {
-            Vec::new()
-        };
-        drop(state);
         self.sync(hash, namespaces);
-        outcome
+        Some(answer)
     }
 
     /// This hash's refresh jitter: up to a quarter of the attestation's
@@ -773,12 +804,13 @@ impl Attestations {
             .unwrap_or(0)
     }
 
-    /// A request in namespace `ns` asked for `hash`, which the node holds with
-    /// no valid attestation: queue the hash for a refresh ahead of the others,
-    /// which also asks the origins of `ns`. It does nothing while a valid one
-    /// is held, while the hash is queued, and while an earlier refresh makes it
-    /// wait. Beyond [`MAX_WANTED`] queued hashes a new one is dropped. While
-    /// the seat or registration snapshot is empty nothing is queued.
+    /// The node holds `hash` with no valid attestation: queue it for a refresh
+    /// ahead of the others. `ns` is the namespace of the request that asked for
+    /// it, whose origins the refresh also asks, or [`ANY_NAMESPACE`]. While an
+    /// earlier refresh makes the hash wait, this notes `ns` for the next one
+    /// and queues nothing. It does nothing while a valid attestation is held.
+    /// Beyond [`MAX_WANTED`] queued hashes a new one is dropped. While the seat
+    /// or registration snapshot is empty nothing is queued.
     pub fn want(&self, hash: [u8; 32], ns: NamespaceId) {
         if !self.verifier.knows_origins() {
             return;
@@ -786,26 +818,24 @@ impl Attestations {
         let now = now_us();
         {
             let mut state = self.write();
-            if let Some(record) = state.get_mut(&hash) {
-                if let Some(requested) = &mut record.requested {
-                    if *requested == ANY_NAMESPACE {
-                        *requested = ns;
-                    }
-                    return;
-                }
-                if self.best(record, now).is_some() || record.retry_at.is_some_and(|at| now < at) {
-                    return;
-                }
-            }
-            if state.requests.len() >= MAX_WANTED {
-                return;
-            }
+            let full = state.requests.len() >= MAX_WANTED;
             if state.get(&hash).is_none() {
+                if full {
+                    return;
+                }
                 state.memoize(hash, Record::default());
             }
-            if let Some(record) = state.get_mut(&hash) {
-                record.requested = Some(ns);
+            let Some(record) = state.get_mut(&hash) else {
+                return;
+            };
+            if self.best(record, now).is_some() {
+                return;
             }
+            record.request(ns);
+            if full || record.queued || record.retry_at.is_some_and(|at| now < at) {
+                return;
+            }
+            record.queued = true;
             state.requests.push_back(hash);
         }
         self.requested.notify_one();

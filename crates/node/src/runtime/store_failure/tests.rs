@@ -258,7 +258,7 @@ async fn a_storage_fault_of_the_final_flush_is_an_error_of_the_node() -> anyhow:
 #[tokio::test(flavor = "multi_thread")]
 async fn the_shutdown_writes_the_queued_attestation_files() -> anyhow::Result<()> {
     use crate::attestations::{ATTESTATIONS_DIR, Attestations};
-    use crate::dht::attestation::test_support::{attest, verifier};
+    use crate::dht::attestation::test_support::{attest, open_pipe, verifier};
 
     let dir = tempfile::tempdir()?;
     let attestations = Arc::new(Attestations::open(verifier(), dir.path(), None));
@@ -268,10 +268,9 @@ async fn the_shutdown_writes_the_queued_attestation_files() -> anyhow::Result<()
         dir.path().join(ATTESTATIONS_DIR).join(name)
     };
     // The temporary file of the first hash is a pipe, so the writer stops
-    // there until the test reads it.
+    // there until the test opens it.
     let pipe = path([1; 32]).with_extension("tmp");
-    let made = std::process::Command::new("mkfifo").arg(&pipe).status()?;
-    anyhow::ensure!(made.success());
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU)?;
     for hash in [[1; 32], [2; 32]] {
         anyhow::ensure!(attestations.keep(hash, attest(hash)));
     }
@@ -281,13 +280,52 @@ async fn the_shutdown_writes_the_queued_attestation_files() -> anyhow::Result<()
     handles.attestations = Arc::clone(&attestations);
     let reader = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(1));
-        std::fs::read(pipe)
+        open_pipe(&pipe)
     });
     end_node(cache, handles, ShutdownSignal::Sigint).await?;
     let written = path([2; 32]).exists();
-    let read = reader.join();
-    anyhow::ensure!(read.is_ok_and(|bytes| bytes.is_ok()));
+    let opened = reader.join();
+    anyhow::ensure!(opened.is_ok_and(|pipe| pipe.is_ok()));
     anyhow::ensure!(written, "the node ended before the second file was written");
+    Ok(())
+}
+
+/// Once a store is dead, an attestation file that cannot be written does not
+/// hold the shutdown past the deadline.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_store_bounds_the_attestation_flush() -> anyhow::Result<()> {
+    use crate::attestations::{ATTESTATIONS_DIR, Attestations};
+    use crate::dht::attestation::test_support::{attest, open_pipe, verifier};
+
+    let dir = tempfile::tempdir()?;
+    let attestations = Arc::new(Attestations::open(verifier(), dir.path(), None));
+    let hash = [1; 32];
+    let ns = attest(hash).namespace_id;
+    let name = format!("{}-{}", alloy::hex::encode(hash), alloy::hex::encode(ns));
+    // The temporary file is a pipe, so the writer stops there until the test
+    // opens it.
+    let pipe = dir
+        .path()
+        .join(ATTESTATIONS_DIR)
+        .join(name)
+        .with_extension("tmp");
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU)?;
+    anyhow::ensure!(attestations.keep(hash, attest(hash)));
+
+    let cache_dir = tempfile::tempdir()?;
+    let cache = CacheEngine::open(cache_dir.path(), Vec::new(), 16).await?;
+    let failure = StoreFailure::default();
+    failure.report("lane store", &"gone");
+    let mut handles = handles(Vec::new(), failure);
+    handles.attestations = Arc::clone(&attestations);
+    handles.deadline = Duration::from_millis(100);
+    let ended = end_node(cache, handles, ShutdownSignal::StoreFailed).await;
+    // Let the blocked flush end, so the test's runtime can.
+    let _reader = open_pipe(&pipe)?;
+    attestations.flush();
+    let err = ended.err().context("the node exits with success")?;
+    anyhow::ensure!(err.to_string().contains("lane store is dead"), "{err}");
     Ok(())
 }
 

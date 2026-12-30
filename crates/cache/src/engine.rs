@@ -1057,6 +1057,10 @@ pub struct AdmitControl<'a> {
     /// prefix, as a byte offset into the blob. It runs in the decode loop, so
     /// it must not block.
     pub on_progress: Option<&'a (dyn Fn(u64) + Send + Sync)>,
+    /// Called after each verified leaf that goes to the store, and not for one
+    /// that goes to the session. It runs in the decode loop, so it must not
+    /// block.
+    pub on_stored: Option<&'a (dyn Fn() + Send + Sync)>,
     /// An end the caller can lower while the admit streams, as a byte offset
     /// into the blob. Once the verified prefix reaches it, the admit stops.
     pub stop_at: Option<&'a AtomicU64>,
@@ -1089,6 +1093,7 @@ impl std::fmt::Debug for AdmitControl<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AdmitControl")
             .field("on_progress", &self.on_progress.is_some())
+            .field("on_stored", &self.on_stored.is_some())
             .field("stop_at", &self.stop_at)
             .field("store_budget", &self.store_budget)
             .finish()
@@ -5350,6 +5355,11 @@ impl CacheEngine {
                             break (rest.finish(), Ok(pairs), Ok(AdmitEnd::Drained));
                         }
                         if let Some(end) = leaf_end {
+                            if !router.passing
+                                && let Some(cb) = control.on_stored
+                            {
+                                cb();
+                            }
                             verified_end = verified_end.max(end);
                             if let Some(cb) = control.on_progress {
                                 cb(verified_end);

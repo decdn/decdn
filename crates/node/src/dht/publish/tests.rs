@@ -2553,3 +2553,106 @@ async fn a_small_partial_leaves_the_schedule_and_keeps_its_attestation() -> anyh
     assert_eq!(attestations.refresh_due(live.expires_at_us()), vec![root]);
     Ok(())
 }
+
+/// A held blob whose attestation is lost asks for a refresh as its publish
+/// finds none, with no client request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_blob_without_an_attestation_asks_for_one() -> anyhow::Result<()> {
+    let cache_dir = tempfile::tempdir()?;
+    let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
+    let hashes = insert_blobs(&cache, 1).await?;
+    let hash = *hashes.first().expect("one blob");
+    let attestations =
+        Attestations::in_memory(crate::dht::attestation::test_support::verifier(), None);
+    assert_eq!(attestation_for(&cache, &attestations, hash).await, None);
+    let due = attestations
+        .claim_requested(now_us())
+        .expect("the hash is queued");
+    assert_eq!(due.hash, *hash.as_bytes());
+    Ok(())
+}
+
+/// Run the loop over one due hash that has a live attestation, until the hash
+/// leaves the schedule. Returns the attestations and when the live one expires.
+async fn after_a_due_turn(
+    cache: &decdn_cache::CacheEngine,
+    hash: ContentHash,
+) -> anyhow::Result<(Arc<Attestations>, u64)> {
+    let publisher = Loop::start(cache, &[], &[hash], |scheduler, _| {
+        place(scheduler, hash, now_us() - micros(COLD_START_MAX));
+    })
+    .await?;
+    let attestations = Arc::clone(&publisher.attestations);
+    let expiry = attestations
+        .live(hash.as_bytes(), decdn_cache::ANY_NAMESPACE)
+        .expect("attested")
+        .expires_at_us();
+    assert!(eventually(|| publisher.scheduler.is_empty()).await);
+    // The loop drops the hash from the schedule before it settles its
+    // attestation, so wait for the loop to end.
+    publisher.stop().await;
+    Ok((attestations, expiry))
+}
+
+/// A due hash the node holds no byte of leaves the persistent store, and stays
+/// live, since garbage collection can still run behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_due_hash_the_node_lacks_leaves_the_persistent_store() -> anyhow::Result<()> {
+    let cache_dir = tempfile::tempdir()?;
+    let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
+    let hash = ContentHash::from_bytes([5; 32]);
+    let (attestations, expiry) = after_a_due_turn(&cache, hash).await?;
+    assert!(attestations.refresh_due(expiry).is_empty());
+    assert!(
+        attestations
+            .live(hash.as_bytes(), decdn_cache::ANY_NAMESPACE)
+            .is_some()
+    );
+    Ok(())
+}
+
+/// A due hash the node refuses loses its attestation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_due_hash_the_node_refuses_loses_its_attestation() -> anyhow::Result<()> {
+    let cache_dir = tempfile::tempdir()?;
+    let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
+    let hash = *insert_blobs(&cache, 1).await?.first().expect("one blob");
+    cache
+        .evict(iroh_blobs::Hash::from_bytes(*hash.as_bytes()))
+        .await?;
+    let (attestations, _) = after_a_due_turn(&cache, hash).await?;
+    assert_eq!(
+        attestations.live(hash.as_bytes(), decdn_cache::ANY_NAMESPACE),
+        None
+    );
+    Ok(())
+}
+
+/// A store fault at the due time is no proof that the blob is gone: the hash
+/// stays scheduled and its attestation stays in the persistent store.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_fault_at_the_due_time_keeps_the_attestation() -> anyhow::Result<()> {
+    let cache_dir = tempfile::tempdir()?;
+    let cache = decdn_cache::CacheEngine::open(cache_dir.path(), vec![], 16).await?;
+    let hash = *insert_blobs(&cache, 1).await?.first().expect("one blob");
+    cache.shutdown().await?;
+    let publisher = Loop::start(&cache, &[], &[hash], |scheduler, _| {
+        place(scheduler, hash, now_us() - micros(COLD_START_MAX));
+    })
+    .await?;
+    // The hash is in no queue while the loop looks at it, so wait until it is
+    // back with a later due time.
+    let scheduler = &publisher.scheduler;
+    let scheduled_again = || scheduler.lag(now_us()) == Duration::ZERO && !scheduler.is_empty();
+    assert!(eventually(scheduled_again).await);
+    let attestations = Arc::clone(&publisher.attestations);
+    publisher.stop().await;
+    let live = attestations
+        .live(hash.as_bytes(), decdn_cache::ANY_NAMESPACE)
+        .expect("still attested");
+    assert_eq!(
+        attestations.refresh_due(live.expires_at_us()),
+        vec![*hash.as_bytes()]
+    );
+    Ok(())
+}
