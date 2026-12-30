@@ -104,8 +104,8 @@ contract PaymentPoolTest is Test {
     uint64 internal constant DEPOSIT = 1000e6;
     uint64 internal constant SPENDING_CAP = 500e6;
     uint64 internal expiry; // far-future capability expiry, set in setUp
-    /// Vouchers-per-call for the marginal-gas benchmark pair
-    /// (`test_redeemMany_gas_NVouchers` / `test_redeemMany_gas_NPlus1Vouchers`).
+    /// Lanes in the smaller of the two calls each `test_redeemMany_gas_*`
+    /// benchmark subtracts; the larger has twice as many.
     uint256 internal constant REDEEM_MANY_GAS_BENCHMARK_N = 10;
 
     bytes32 internal constant CAPABILITY_TYPEHASH =
@@ -2481,10 +2481,9 @@ contract PaymentPoolTest is Test {
         return _signVoucherFor(address(pool), id, signer_, provider, amountEach, bytesEach, pk);
     }
 
-    /// @dev The `test_redeemMany_gas_*` benchmarks pin absolute gas against the
-    ///      optimized build. `forge coverage` compiles with the optimizer and
-    ///      `via_ir` off, which inflates every measurement tens of thousands of
-    ///      gas past the assertion tolerance. Under the coverage context the
+    /// @dev The `test_redeemMany_gas_*` benchmarks pin per-lane gas against the
+    ///      optimized `via_ir` build. `forge coverage` compiles with both off,
+    ///      which inflates every measurement past the assertion tolerance. Under the coverage context the
     ///      benchmarks skip; the `redeemMany` path they exercise stays covered
     ///      by the functional tests. Callers `return` on a `true` result.
     function _skipGasBenchmarkUnderCoverage() internal returns (bool) {
@@ -2495,112 +2494,98 @@ contract PaymentPoolTest is Test {
         return false;
     }
 
-    /// @dev Opens a fresh pool, primes `count` distinct signer lanes on it,
-    ///      redeems one voucher per lane in a single `redeemMany`, and pins
-    ///      that call's gas via `snapshotGasLastCall` (surfaced afterward in
-    ///      `contracts/.gas-snapshot` / `snapshots/PaymentPool.json` under
-    ///      `snapshotName`). Factored out purely to keep each call site's
-    ///      stack shallow enough for `solc` without `via_ir`.
-    function _redeemFreshLanesAndSnapshotGas(uint256 count, string memory snapshotName) internal returns (uint256) {
+    /// @dev Gas of one more lane in a `redeemMany`: the difference between a
+    ///      call with twice `REDEEM_MANY_GAS_BENCHMARK_N` lanes and one with
+    ///      `REDEEM_MANY_GAS_BENCHMARK_N`, per lane. `redeemGas(count)` returns
+    ///      the gas of one such call.
+    ///
+    ///      Every caller sets `isolate`, which runs each top-level call as its
+    ///      own transaction. The figure is then what the chain charges for the
+    ///      lane: every slot starts cold, whatever an earlier call touched, and
+    ///      calldata counts. The one-lane call before the two measured ones
+    ///      makes the provider's USDC balance and `pending` non-zero, so both
+    ///      measured calls pay the same for them. Every lane redeems a SEALED
+    ///      voucher (zero root, preimage and meter), the claim a finalized
+    ///      delivery leaves.
+    function _marginalLaneGas(function(uint256) internal returns (uint256) redeemGas) internal returns (uint256) {
+        redeemGas(1);
+        uint256 small = redeemGas(REDEEM_MANY_GAS_BENCHMARK_N);
+        uint256 large = redeemGas(2 * REDEEM_MANY_GAS_BENCHMARK_N);
+        return (large - small) / REDEEM_MANY_GAS_BENCHMARK_N;
+    }
+
+    /// @dev Registers `count` signers on a fresh pool, redeems one voucher per
+    ///      lane in each of `rounds` calls, and returns the gas of the last.
+    function _redeemRegisteredLanes(uint256 count, uint64 rounds) internal returns (uint256 gasUsed) {
         uint64 amount = 1e6;
         uint64 bytesDelivered = 100_000;
 
         bytes32 id = _open();
         (uint256[] memory pks, address[] memory signers) =
-            _primeLanes(id, uint256(keccak256(bytes(snapshotName))), count);
-        PaymentPoolBase.LaneVoucher[] memory vouchers = _lanesOf(id, pks, signers, amount, bytesDelivered);
+            _primeLanes(id, uint256(keccak256(abi.encode("registered", count))), count);
         PaymentPoolBase.CapabilityReg[] memory noCaps = new PaymentPoolBase.CapabilityReg[](0);
 
-        vm.prank(provider);
-        uint256 totalPaid = pool.redeemMany(_batch(id, noCaps, vouchers));
-        assertEq(totalPaid, count * uint256(amount), "every primed lane must actually settle");
-        // `snapshotGasLastCall` returns the measured gas of the call above (it
-        // also mirrors it into the gitignored `snapshots/PaymentPool.json`,
-        // which is not readable from tracked state) — capture the return so
-        // callers can pin it in a tracked assertion instead of relying on
-        // that file.
-        return vm.snapshotGasLastCall("PaymentPool", snapshotName);
+        for (uint64 round = 1; round <= rounds; round++) {
+            PaymentPoolBase.LaneVoucher[] memory vouchers =
+                _lanesOf(id, pks, signers, round * amount, round * bytesDelivered);
+            vm.prank(provider);
+            uint256 totalPaid = pool.redeemMany(_batch(id, noCaps, vouchers));
+            gasUsed = vm.snapshotGasLastCall("PaymentPool", "redeemMany_registered");
+            assertEq(totalPaid, count * uint256(amount), "every registered lane must actually settle");
+        }
     }
 
-    /// @notice Pins the on-chain gas of a `redeemMany` call redeeming
-    ///         N already-registered-capability vouchers, to validate
-    ///         `DEFAULT_REDEEM_MAX_VOUCHERS_PER_TX` (300,
-    ///         `crates/common/src/config/mod.rs`) against the block gas
-    ///         limit. Paired with `test_redeemMany_gas_NPlus1Vouchers` below;
-    ///         `gas(N+1) - gas(N)` (read from the two pinned
-    ///         `contracts/.gas-snapshot` entries after `forge snapshot`) is
-    ///         the marginal per-voucher cost.
-    ///
-    ///         **Why two test functions and not one measuring both calls:**
-    ///         `forge` gives every test function its own fresh EVM state, so
-    ///         each call below starts from a genuinely cold EIP-2929 access
-    ///         list — matching a real standalone on-chain `redeemMany` tx.
-    ///         A single test issuing both calls back-to-back was tried and
-    ///         rejected: the second call inherits the first's now-*warm*
-    ///         USDC balance and `pending` slots, making it artificially cheaper
-    ///         by tens of thousands of gas — enough to hide the true
-    ///         per-voucher marginal, or even flip its sign.
-    ///
-    ///         Every lane here is that lane's first-ever redeem — a
-    ///         cold-storage watermark write per voucher, the worst case a
-    ///         chunk of unrelated-client vouchers sees in production — so
-    ///         the marginal these two tests pin is a conservative
-    ///         (upper-bound) per-voucher cost. Capability registration for
-    ///         all N lanes happens in an earlier, unmeasured `redeemMany`
-    ///         call within the same test (`_primeLanes`), so this call's gas
-    ///         carries voucher-verify-and-settle cost only.
-    ///
-    ///         The Arbitrum One block gas limit used in this
-    ///         analysis (~32,000,000) is an external reference recorded from
-    ///         prior observation, NOT read live — this test has no RPC
-    ///         access. Confirm the current live limit via
-    ///         `eth_getBlockByNumber("latest")`'s `gasLimit` on the target
-    ///         network before leaning on it for a deploy decision.
-    function test_redeemMany_gas_NVouchers() public {
+    function _redeemNewLanes(uint256 count) internal returns (uint256) {
+        return _redeemRegisteredLanes(count, 1);
+    }
+
+    function _redeemReturningLanes(uint256 count) internal returns (uint256) {
+        return _redeemRegisteredLanes(count, 2);
+    }
+
+    /// @notice A registered signer's first redemption at this node: one
+    ///         signature check, one write to the signer's authorization and one
+    ///         new lane slot.
+    /// forge-config: default.isolate = true
+    function test_redeemMany_gas_newLane() public {
         if (_skipGasBenchmarkUnderCoverage()) return;
-        uint256 gasUsed = _redeemFreshLanesAndSnapshotGas(REDEEM_MANY_GAS_BENCHMARK_N, "redeemMany_marginal_N");
-        assertLt(gasUsed, 2_000_000, "sanity ceiling on a small fixed-N batch");
-        emit log_named_uint("redeemMany gas, N vouchers", gasUsed);
-        // Pins the per-call gas behind the registered-signer marginal that
-        // `DEFAULT_REDEEM_MAX_VOUCHERS_PER_TX`'s doc comment
-        // (crates/common/src/config/mod.rs) cites. Tolerance covers
-        // toolchain/compiler-version gas drift without masking a real
-        // regression.
-        //
-        // Every lane carries the three chain words and runs `_resolveClaim`.
-        // These lanes are all SEALED vouchers (zero root, zero preimage, zero
-        // meter), so the walk is empty and the three words are pure zero bytes,
-        // which is the cooperative path a finalized delivery actually redeems.
-        assertApproxEqAbs(gasUsed, 412_957, 5000, "redeemMany gas for N vouchers drifted from the pinned figure");
+        uint256 perLane = _marginalLaneGas(_redeemNewLanes);
+        emit log_named_uint("redeemMany gas per new lane", perLane);
+        assertApproxEqAbs(perLane, 39_731, 500, "per-lane gas drifted from the pinned figure");
     }
 
-    /// @notice Companion to `test_redeemMany_gas_NVouchers` — same setup,
-    ///         one more voucher. See that test's docstring for why this is a
-    ///         separate function rather than a second call inside it.
-    function test_redeemMany_gas_NPlus1Vouchers() public {
+    /// @notice A lane that redeemed before: as `test_redeemMany_gas_newLane`,
+    ///         with a write to an existing lane slot.
+    /// forge-config: default.isolate = true
+    function test_redeemMany_gas_returningLane() public {
         if (_skipGasBenchmarkUnderCoverage()) return;
-        uint256 gasUsed = _redeemFreshLanesAndSnapshotGas(REDEEM_MANY_GAS_BENCHMARK_N + 1, "redeemMany_marginal_Np1");
-        assertLt(gasUsed, 2_000_000, "sanity ceiling on a small fixed-N batch");
-        emit log_named_uint("redeemMany gas, N+1 vouchers", gasUsed);
-        // Tolerance covers toolchain/compiler-version gas drift without
-        // masking a real regression. See `test_redeemMany_gas_NVouchers` for
-        // what the per-lane figure covers.
-        assertApproxEqAbs(gasUsed, 448_355, 5000, "redeemMany gas for N+1 vouchers drifted from the pinned figure");
+        uint256 perLane = _marginalLaneGas(_redeemReturningLanes);
+        emit log_named_uint("redeemMany gas per returning lane", perLane);
+        assertApproxEqAbs(perLane, 22_631, 500, "per-lane gas drifted from the pinned figure");
     }
 
-    /// @dev Opens a fresh pool and, unlike `_redeemFreshLanesAndSnapshotGas`,
-    ///      does NOT pre-register the lanes' capabilities in a separate call.
-    ///      Every signer is brand-new: its `CapabilityReg` rides in the SAME
-    ///      measured `redeemMany` as its voucher, one owner-signed
-    ///      registration plus one cold voucher-verify-and-settle per lane —
-    ///      the realistic shape of this feature's target workload (millions
-    ///      of one-time payers, each a new signer registered on its single
-    ///      redemption). Pins the call's gas via `snapshotGasLastCall`, same
-    ///      as the registered-signer helper above.
-    function _redeemFirstTimeLanesAndSnapshotGas(uint256 count, string memory snapshotName) internal returns (uint256) {
+    /// @notice A one-time payer: its capability registers in the call that
+    ///         redeems its only voucher. The dearest lane, so the figure that
+    ///         sizes `DEFAULT_REDEEM_MAX_VOUCHERS_PER_TX` and the redemption
+    ///         floors (`crates/common/src/config/mod.rs`).
+    /// forge-config: default.isolate = true
+    function test_redeemMany_gas_firstTimeLane() public {
+        if (_skipGasBenchmarkUnderCoverage()) return;
+        uint256 perLane = _marginalLaneGas(_redeemFirstTimeLanes);
+        emit log_named_uint("redeemMany gas per first-time lane", perLane);
+        assertApproxEqAbs(perLane, 64_642, 500, "per-lane gas drifted from the pinned figure");
+
+        uint256 alone = _redeemFirstTimeLanes(1);
+        emit log_named_uint("redeemMany gas, one first-time lane alone", alone);
+        assertLt(alone, 2 * perLane, "a lone lane must cost less than two lanes of a batch");
+    }
+
+    /// @dev Redeems one voucher for each of `count` new signers on a fresh pool
+    ///      in the call that registers them, and returns its gas.
+    function _redeemFirstTimeLanes(uint256 count) internal returns (uint256) {
         uint64 amount = 1e6;
         uint64 bytesDelivered = 100_000;
-        uint256 seed = uint256(keccak256(bytes(snapshotName)));
+        uint256 seed = uint256(keccak256(abi.encode("first-time", count)));
 
         bytes32 id = _open();
         uint256[] memory pks = new uint256[](count);
@@ -2622,47 +2607,9 @@ contract PaymentPoolTest is Test {
 
         vm.prank(provider);
         uint256 totalPaid = pool.redeemMany(_batch(id, caps, vouchers));
+        uint256 gasUsed = vm.snapshotGasLastCall("PaymentPool", "redeemMany_firstTime");
         assertEq(totalPaid, count * uint256(amount), "every first-time lane must actually settle");
-        return vm.snapshotGasLastCall("PaymentPool", snapshotName);
-    }
-
-    /// @notice First-time-signer companion to `test_redeemMany_gas_NVouchers`:
-    ///         same N, but every lane's `CapabilityReg` rides in THIS
-    ///         measured call instead of an earlier unmeasured one — the
-    ///         realistic per-lane cost for a one-time payer whose capability
-    ///         is registered on its single redemption. See
-    ///         `test_redeemMany_gas_NVouchers`'s docstring for why this needs
-    ///         its own test function (fresh, cold EVM state) rather than a
-    ///         second call sharing a function with its N+1 companion.
-    function test_redeemMany_gas_firstTime_NVouchers() public {
-        if (_skipGasBenchmarkUnderCoverage()) return;
-        uint256 gasUsed = _redeemFirstTimeLanesAndSnapshotGas(REDEEM_MANY_GAS_BENCHMARK_N, "redeemMany_firstTime_N");
-        assertLt(gasUsed, 3_000_000, "sanity ceiling on a small fixed-N batch");
-        emit log_named_uint("redeemMany gas, first-time N vouchers", gasUsed);
-        // Pinned from an actual `forge test -vv` run on this branch. Includes
-        // N owner-signed capability registrations plus N cold voucher
-        // settlements in one call.
-        assertApproxEqAbs(
-            gasUsed, 697_736, 8000, "redeemMany gas for first-time N vouchers drifted from the pinned figure"
-        );
-    }
-
-    /// @notice Companion to `test_redeemMany_gas_firstTime_NVouchers` — same
-    ///         setup, one more first-time lane.
-    ///         `gas(firstTime N+1) - gas(firstTime N)` is the first-time
-    ///         marginal: the per-lane cost of this feature's target
-    ///         workload, where a one-time payer's capability registration
-    ///         and voucher settlement both land in its single redemption.
-    function test_redeemMany_gas_firstTime_NPlus1Vouchers() public {
-        if (_skipGasBenchmarkUnderCoverage()) return;
-        uint256 gasUsed =
-            _redeemFirstTimeLanesAndSnapshotGas(REDEEM_MANY_GAS_BENCHMARK_N + 1, "redeemMany_firstTime_Np1");
-        assertLt(gasUsed, 3_000_000, "sanity ceiling on a small fixed-N batch");
-        emit log_named_uint("redeemMany gas, first-time N+1 vouchers", gasUsed);
-        // Pinned from an actual `forge test -vv` run on this branch.
-        assertApproxEqAbs(
-            gasUsed, 761_699, 8000, "redeemMany gas for first-time N+1 vouchers drifted from the pinned figure"
-        );
+        return gasUsed;
     }
 
     // -----------------------------------------------------------------

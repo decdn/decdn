@@ -60,7 +60,7 @@ batch is **one-way**: it strips the bootstrap multisig's `PROPOSER_ROLE`, so it 
 schedule again, including its own reinstatement. Only the inheriting DAO could restore it,
 by vote.
 
-Compiled with solc `0.8.28`, EVM `cancun`, optimizer at 200 runs. CI pins Foundry to `v1.10.1`.
+Compiled with solc `0.8.28`, EVM `cancun`, optimizer at 200 runs. `PaymentPool` compiles through `via_ir`, every other contract without it, so verify it with `forge verify-contract --compilation-profile via-ir`. CI pins Foundry to `v1.10.1`.
 
 ## Build & test
 

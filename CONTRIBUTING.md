@@ -315,9 +315,13 @@ job (path-filtered to `contracts/**`) regenerates the snapshot under `FOUNDRY_PR
 contract change moves gas, regenerate the committed snapshot in the **same PR**:
 
 ```bash
-cd contracts && FOUNDRY_PROFILE=ci forge snapshot --snap .gas-snapshot
+cd contracts && FOUNDRY_PROFILE=ci forge snapshot --force --snap .gas-snapshot
 git add .gas-snapshot
 ```
+
+Use the pinned Foundry version, and keep `--force`: `via_ir` output varies with the set of files
+one compiler run takes, so an incremental build gives different gas for some tests. CI builds the
+whole tree for the same reason.
 
 The gate compares only the deterministic (non-fuzz) entries — lines containing `runs:`
 (fuzz mean/median, invariant call counts) are stripped before the diff. Foundry's fuzz μ/~ gas
@@ -338,6 +342,7 @@ CI (`.github/workflows/ci.yml`) runs Solidity jobs that fail on warnings local `
 
 - **`--deny warnings` is fatal under `FOUNDRY_PROFILE=ci`.** It covers both solc warnings AND forge-lint warnings. The most common solc trap is **W5740 (unreachable code) in OZ `ReentrancyGuard._nonReentrantAfter`** when a `nonReentrant` function body always reverts. Either drop `nonReentrant` on always-reverting stubs, or route the call through a TRULY-abstract function (no body) so solc can't propagate the revert. Virtual hooks with concrete bodies are NOT enough — solc inlines them at compile time.
 - **Forge-lint warnings** (`unsafe-typecast`, `erc20-unchecked-transfer`) are suppressed globally in `contracts/foundry.toml` `[lint] exclude_lints = [...]` because per-line waivers would be ~60 sites. The `bytes32("literal")` event-key casts and test-only ERC20 transfers are safe by construction.
+- **`PaymentPool` compiles through `via_ir`, the rest of the tree does not** (`compilation_restrictions` in `contracts/foundry.toml`). Every file that imports `PaymentPool.sol` compiles the same way. Two things follow. A contract imported by both kinds of file gets two artifacts (`X.default.json`, `X.via-ir.json`) and no `X.json`, so a test that imports `PaymentPool` and needs a contract the Rust fixtures load by path deploys it with `deployCode`. And `via_ir` may reuse a `block.timestamp` read across `vm.warp`, so such a test reads the time once, before the warp. To verify the deployed source, pass `--compilation-profile via-ir` to `forge verify-contract`.
 - **Slither directive placement matters.** `// slither-disable-next-line <detector>` must be the **immediate predecessor** of the target line — comments in between break the targeting. For `unused-return` on tuple destructuring, slither attributes the finding to the **enclosing function**, so the directive goes above the `function` declaration, not the call site.
 - **`forge fmt` vs `solhint` 120-char rule** can disagree by ±1 char on named-args revert calls. Positional args (`revert ParamOutOfBounds(value, floor, ceiling)`) are the safe tie-breaker.
 - **`emit` before `revert`** in always-reverting functions lets solc classify them as state-mutating (avoids the "function state mutability can be restricted to view" warning, which is also fatal under `--deny warnings`).
