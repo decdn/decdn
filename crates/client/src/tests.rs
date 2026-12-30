@@ -4,9 +4,10 @@ use decdn_bao_range::{IROH_BLOCK_SIZE, align_range, encode_verified_range};
 use bytes::Bytes;
 
 use super::{
-    Cumulative, HashMismatch, Healed, LocalPullFault, PoolContext, PoolLedger, U256,
-    UpstreamVoucherRejected, Voucher, VoucherRejectReason, WatermarkBundle, aligned_wire_len,
-    decode_to_vec, heal_watermark_desync, rejection_watermark, resumable_watermark,
+    ChainCommit, Cumulative, Fault, HashMismatch, Healed, LocalPullFault, MAX_BUNDLE_BYTES,
+    PoolContext, PoolLedger, U256, UpstreamVoucherRejected, Voucher, VoucherRejectReason,
+    WatermarkBundle, aligned_wire_len, classify, decode_to_vec, heal_watermark_desync,
+    rejection_watermark, resumable_watermark, sign_wire_voucher,
 };
 use std::assert_matches;
 
@@ -771,17 +772,17 @@ async fn a_sibling_amount_regression_after_the_reseed_is_stale() -> anyhow::Resu
     Ok(())
 }
 
-/// An `UnderFold` bundle that does not advance the ledger's amount cannot
-/// heal it, even when it is ahead on bytes: reseeding would re-sign an amount
-/// already spent. The rejection is terminal and the ledger is untouched.
+/// A payer that lost its records seeds its lane from the chain: the paid
+/// amount over zero bytes. A node whose lane is a zero anchor with every reveal
+/// redeemed refuses its first voucher `UnderFold` on bytes alone. The folded
+/// bundle is the payer's own claim, so the ledger rebases to it.
 #[tokio::test]
-async fn heal_leaves_a_bytes_only_under_fold_terminal() -> anyhow::Result<()> {
+async fn heal_rebases_a_chain_seeded_ledger_on_a_bytes_only_under_fold() -> anyhow::Result<()> {
     let (ctx, signer) = heal_test_ctx();
-    let seed = Cumulative {
-        bytes: U256::from(5_000u64),
+    let ledger = PoolLedger::new(Cumulative {
+        bytes: U256::ZERO,
         amount: U256::from(90u64),
-    };
-    let ledger = PoolLedger::new(seed);
+    });
     let err = rejected_with_bundle(
         VoucherRejectReason::UnderFold,
         &ctx,
@@ -789,10 +790,62 @@ async fn heal_leaves_a_bytes_only_under_fold_terminal() -> anyhow::Result<()> {
         (90, 9_000),
         Some(0),
     )?;
-    assert_eq!(heal(&err, &ctx, &ledger).await, None);
-    assert_eq!(ledger.committed(), seed);
-    assert_eq!(ledger.generation(), 0);
+    let claim = Cumulative {
+        bytes: U256::from(9_000u64),
+        amount: U256::from(90u64),
+    };
+    assert_eq!(heal(&err, &ctx, &ledger).await, Some(Healed::Rebased));
+    assert_eq!(ledger.committed(), claim);
+    assert_eq!(ledger.generation(), 1);
+    assert_eq!(ledger.take_unsaved_rebase(), Some(claim));
     Ok(())
+}
+
+/// No signature covers a bundle's byte count, so a node can state any. One
+/// that leaves no room on the wire for the lane's next bytes is refused, and
+/// the ledger does not move. The highest count accepted still leaves half the
+/// range.
+#[tokio::test]
+async fn a_bundle_with_an_implausible_byte_count_heals_nothing() -> anyhow::Result<()> {
+    let (ctx, signer) = heal_test_ctx();
+    let seed = Cumulative {
+        bytes: U256::from(5_000u64),
+        amount: U256::from(90u64),
+    };
+    let ledger = PoolLedger::new(seed);
+    let rejected = |bytes| {
+        rejected_with_bundle(
+            VoucherRejectReason::BytesRegression,
+            &ctx,
+            &signer,
+            (90, bytes),
+            Some(0),
+        )
+    };
+    for bytes in [u64::MAX, MAX_BUNDLE_BYTES + 1] {
+        let err = rejected(bytes)?;
+        assert_eq!(heal(&err, &ctx, &ledger).await, None, "{bytes} bytes");
+        assert_eq!(ledger.committed(), seed);
+        assert_matches!(classify(&err), Fault::Source);
+    }
+    assert_eq!(
+        heal(&rejected(MAX_BUNDLE_BYTES)?, &ctx, &ledger).await,
+        Some(Healed::Rebased)
+    );
+    Ok(())
+}
+
+/// A lane whose totals do not fit a voucher's wire width is that lane's fault:
+/// the fetch moves to another source instead of stopping.
+#[test]
+fn a_voucher_past_the_wire_width_faults_its_source_alone() {
+    let (ctx, _signer) = heal_test_ctx();
+    let past = Cumulative {
+        bytes: U256::from(u64::MAX) + U256::from(1u64),
+        amount: U256::from(90u64),
+    };
+    let signed = sign_wire_voucher(&ctx, past, ChainCommit::SEALED, 0);
+    assert_matches!(signed.as_ref().map_err(classify), Err(Fault::Source));
 }
 
 /// Small vouchers in flight after the payer rewound one the node kept: each

@@ -1371,8 +1371,8 @@ async fn a_non_lane_rejection_past_the_budget_is_never_scoped_to_the_source() {
 /// A voucher rejection that no heal takes ends the drive on the first open
 /// and acts as `Declined` from its source (ADR 005): an `Underpaid` with no
 /// bundle has no watermark to rebase to, a `BytesRegression` with no bundle
-/// is a single-signer fault, and a trailing proof whose bundle the ledger
-/// covers on amount but not on bytes cannot heal.
+/// is a single-signer fault, and a bundle whose unsigned byte count no lane
+/// reaches is not evidence.
 #[tokio::test]
 async fn a_rejection_no_heal_takes_declines_its_source() {
     fn bare(reason: VoucherRejectReason) -> anyhow::Error {
@@ -1390,12 +1390,13 @@ async fn a_rejection_no_heal_takes_declines_its_source() {
         ("bytes regression", |_| {
             bare(VoucherRejectReason::BytesRegression)
         }),
-        ("under-fold the ledger covers on amount only", |ctx| {
-            let mut err = underpaid(ctx, (90, 9_500), None);
-            if let Some(rejected) = err.downcast_mut::<UpstreamVoucherRejected>() {
-                rejected.reason = VoucherRejectReason::UnderFold;
-            }
-            err
+        ("a bundle with an implausible byte count", |ctx| {
+            rejected_with_bundle(
+                VoucherRejectReason::BytesRegression,
+                ctx,
+                (90, u64::MAX),
+                None,
+            )
         }),
     ];
     for (name, fault) in cases {
@@ -1422,6 +1423,29 @@ async fn a_rejection_no_heal_takes_declines_its_source() {
         );
         assert_eq!(opens, 1, "{name}: no retry");
     }
+}
+
+/// A payer that restored its lane from the chain holds the paid amount over zero
+/// bytes. The node's `UnderFold` on the byte axis costs it one reopen, and the
+/// blob lands.
+#[tokio::test]
+async fn a_chain_seeded_lane_heals_a_bytes_only_under_fold_and_completes() {
+    let ledger = Arc::new(PoolLedger::new(crate::Cumulative {
+        bytes: U256::ZERO,
+        amount: U256::from(90u64),
+    }));
+    let (result, _store, opens) = drive_through_faults(healthy_ctx(), &ledger, |ctx| {
+        vec![rejected_with_bundle(
+            VoucherRejectReason::UnderFold,
+            ctx,
+            (90, 9_000),
+            None,
+        )]
+    })
+    .await;
+    result.expect("the rebased lane completes the drive");
+    assert_eq!(opens, 2, "one reopen after the heal");
+    assert_eq!(ledger.generation(), 1, "the bundle rebased the ledger");
 }
 
 /// A lane never adds funds: a mid-stream `SpendingCapExhausted` on an

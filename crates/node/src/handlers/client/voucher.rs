@@ -680,9 +680,21 @@ impl ClientHandler {
                 // aggregate span it covers (`applied.*_delta()` is measured against
                 // the lane watermark, so it is order-independent).
                 //
+                // A lane with no paid bytes takes money that names none. A payer
+                // that lost its records restores the lane's paid amount from the
+                // chain, which holds no byte count, so against a node that lost
+                // the lane too its opening voucher states that amount over zero
+                // bytes. It credits nothing, and the bytes that follow are priced
+                // above it.
+                let prepaid = applied.bytes_delta().is_zero() && state.owed_bytes().is_zero();
+                let rate = if prepaid {
+                    Ok(())
+                } else {
+                    verify_rate(applied.amount_delta(), applied.bytes_delta(), rate_per_mb)
+                };
                 // Advertised-rate check (ADR 003 §Chunk Cadence). Match every
                 // `RateError` arm (#845) so a future variant is a build failure here.
-                match verify_rate(applied.amount_delta(), applied.bytes_delta(), rate_per_mb) {
+                match rate {
                     Ok(()) => {}
                     Err(RateError::Underpayment { .. }) => {
                         // `state` is the pre-advance lane, so the bundle reports the

@@ -2396,7 +2396,8 @@ pub(crate) fn voucher_signed_by(
 /// Extract a resumable, AUTHENTICATED [`WatermarkBundle`] from a pull error, or `None` if the
 /// error is not an `UpstreamVoucherRejected`, its reason is not
 /// [`VoucherRejectReason::is_watermark_gated`], it carries no bundle, the bundle fails
-/// [`WatermarkBundle::validate`] (malformed `last_signature` length), or either of the two
+/// [`WatermarkBundle::validate`] (malformed `last_signature` length), it states a byte count no
+/// lane reaches ([`byte_count_is_plausible`]), or either of the two
 /// security-critical checks fails: `last_signature` must recover to this client's OWN
 /// voucher-signing address over the bundle's anchor and chain section, and the bundle's `tip`
 /// must PROVE its `verified_index`, by hashing forward to the root that signature covers.
@@ -2435,7 +2436,19 @@ pub(crate) fn resumable_watermark<'a>(
     ) {
         return None;
     }
-    frontier_is_proved(bundle).then_some(bundle)
+    (frontier_is_proved(bundle) && byte_count_is_plausible(bundle)).then_some(bundle)
+}
+
+/// The highest lane byte count a bundle may state, its proved chunks included. It leaves half the
+/// `u64` range of a voucher's `bytes_delivered` for the bytes the lane pays for next.
+const MAX_BUNDLE_BYTES: u64 = u64::MAX / 2;
+
+/// Whether the byte count `bundle` states can be a real lane's ([`MAX_BUNDLE_BYTES`]).
+///
+/// No signature covers the count, and the ledger that adopts it adds every later byte to it. A
+/// count near `u64::MAX` would leave no voucher on the lane that fits the wire.
+fn byte_count_is_plausible(bundle: &WatermarkBundle) -> bool {
+    Cumulative::from(bundle).bytes <= U256::from(MAX_BUNDLE_BYTES)
 }
 
 /// How [`heal_watermark_desync`] resolved a rejection's authenticated watermark.
@@ -2446,9 +2459,10 @@ pub(crate) enum Healed {
     Reseeded,
     /// The bundle was BEHIND our committed watermark on `amount`, and the
     /// ledger moved to it: on `Underpaid`, we hold vouchers the node never
-    /// accepted ([`PoolLedger::rebase`]); on `BytesRegression` or `AmountRegression`, the
-    /// bundle is ahead of us on bytes, because the lane resumed below a voucher
-    /// the node holds ([`PoolLedger::rebase_ahead_on_bytes`]).
+    /// accepted ([`PoolLedger::rebase`]); on `BytesRegression`,
+    /// `AmountRegression` or `UnderFold`, the bundle is ahead of us on bytes,
+    /// because the lane resumed below a claim the node holds
+    /// ([`PoolLedger::rebase_ahead_on_bytes`]).
     Rebased,
     /// The ledger already covers this rejection's watermark: an `Underpaid` or
     /// `BytesRegression` for a voucher signed before the latest rebase, or an
@@ -2489,8 +2503,7 @@ pub(crate) fn rejection_watermark(err: &anyhow::Error, ctx: &PoolContext) -> Opt
 /// stream retries ([`Healed::Stale`]): either a sibling stream took the same
 /// rejection and healed first, or the ledger metered reveals under a root the
 /// node refused, which the heal retires. When it covers the amount but not the
-/// bytes, an `AmountRegression` rebases as a `BytesRegression` does. An
-/// `UnderFold` is terminal and logged at `warn!`.
+/// bytes, both rebase as a `BytesRegression` does.
 pub(crate) async fn heal_watermark_desync(
     err: &anyhow::Error,
     watermark: Cumulative,
@@ -2535,16 +2548,18 @@ pub(crate) async fn heal_watermark_desync(
 }
 
 /// Resolve a `BytesRegression` whose bundle does not advance our amount, or an
-/// `AmountRegression` whose bundle is also ahead of us on bytes.
+/// `AmountRegression` or `UnderFold` whose bundle is also ahead of us on bytes.
 ///
-/// A bundle ahead of us on bytes is our own voucher that the node holds and
-/// our ledger does not. Either the lane resumed from a lower anchor, typically
-/// the chain watermark after the payer's store lost the lane, or the payer
-/// rewound a refused voucher whose credit the node kept. The ledger priced its
-/// spans from that lower anchor, and each span rounds its amount up, so its
-/// amount passed the node's anchor while its bytes still trailed it. The rebase moves the ledger to the node's anchor
-/// ([`PoolLedger::rebase_ahead_on_bytes`]). The payer never pays more than it
-/// signed for, because the anchor is its own voucher.
+/// A bundle ahead of us on bytes is a claim of our own that the node holds and
+/// our ledger does not: a voucher, and the reveals proved on top of it. Either
+/// the lane resumed from a lower anchor, typically the chain watermark after
+/// the payer's store lost the lane, or the payer rewound a refused voucher
+/// whose credit the node kept. The chain watermark holds the paid amount and no
+/// byte count, so a lane seeded from it covers the claim's amount over zero
+/// bytes. A ledger that priced its spans from a lower anchor rounds each one
+/// up, so its amount also passes the claim while its bytes trail it. The rebase
+/// moves the ledger to the node's claim ([`PoolLedger::rebase_ahead_on_bytes`]).
+/// The payer never pays more than it signed for, because the claim is its own.
 ///
 /// A bundle the ledger already covers on both axes retries from the ledger
 /// ([`Healed::Stale`]). The rejected voucher trailed the ledger: a sibling
@@ -2596,9 +2611,8 @@ async fn heal_behind_on_bytes(
 
 /// Resolve a trailing-proof rejection (`UnderFold` or `AmountRegression`) whose
 /// folded bundle does not advance our amount. When our ledger covers its bytes
-/// too, the stream retries. When it covers the amount but not the bytes, an
-/// `AmountRegression` heals as a `BytesRegression` does
-/// ([`heal_behind_on_bytes`]), and an `UnderFold` is terminal.
+/// too, the stream retries. When it covers the amount but not the bytes, the
+/// rejection heals as a `BytesRegression` does ([`heal_behind_on_bytes`]).
 ///
 /// A covering ledger is in one of two states. Either a sibling stream took the
 /// same rejection and healed the lane first, or the ledger meters a root the
@@ -2617,24 +2631,13 @@ async fn heal_trailing_proof(
 ) -> Option<Healed> {
     let committed = ledger.committed();
     if committed.bytes < watermark.bytes {
-        if rejected.reason == VoucherRejectReason::AmountRegression {
-            return heal_behind_on_bytes(
-                rejected.reason,
-                watermark,
-                rejected.proof_generation,
-                ledger,
-            )
-            .await;
-        }
-        tracing::warn!(
-            bundle_amount = %watermark.amount,
-            bundle_bytes = %watermark.bytes,
-            committed_amount = %committed.amount,
-            committed_bytes = %committed.bytes,
-            "trailing-proof rejection carried a watermark our amount covers but our bytes \
-             do not; the ledger paid the amount but not the bytes"
-        );
-        return None;
+        return heal_behind_on_bytes(
+            rejected.reason,
+            watermark,
+            rejected.proof_generation,
+            ledger,
+        )
+        .await;
     }
     let retired = ledger.retire_unadopted_chain(watermark).await;
     log_covered(watermark, committed, retired);
@@ -4237,6 +4240,26 @@ async fn sign_and_write_voucher(
     chain: ChainCommit,
     stream_bytes: u64,
 ) -> anyhow::Result<()> {
+    let wire_voucher = sign_wire_voucher(ctx, next, chain, stream_bytes)?;
+    if let Some(evidence) = evidence {
+        evidence.note_voucher(&wire_voucher);
+    }
+    write_message(send, &ClientMessage::Voucher(wire_voucher)).await
+}
+
+/// Sign one voucher over `next`/`chain` in its wire form.
+///
+/// # Errors
+///
+/// A signer that fails is a [`LocalPullFault`]: it can pay no source. A total
+/// past the wire width carries no marker, because it is one lane's state and
+/// every other source can still be paid.
+fn sign_wire_voucher(
+    ctx: &PoolContext,
+    next: Cumulative,
+    chain: ChainCommit,
+    stream_bytes: u64,
+) -> anyhow::Result<decdn_protocol::Voucher> {
     let signed = Voucher {
         pool_id: ctx.pool_id,
         signer: ctx.client_signer.address(),
@@ -4249,12 +4272,9 @@ async fn sign_and_write_voucher(
     .sign(ctx.client_signer.as_ref(), &ctx.voucher_domain)
     .map_err(|e| anyhow::anyhow!("voucher signing failed: {e}").context(LocalPullFault))?;
     let mut wire_voucher = signed_to_wire_voucher(&signed)
-        .map_err(|e| anyhow::anyhow!("voucher exceeds wire width: {e}").context(LocalPullFault))?;
+        .map_err(|e| anyhow::anyhow!("voucher exceeds wire width: {e}"))?;
     wire_voucher.stream_bytes = stream_bytes;
-    if let Some(evidence) = evidence {
-        evidence.note_voucher(&wire_voucher);
-    }
-    write_message(send, &ClientMessage::Voucher(wire_voucher)).await
+    Ok(wire_voucher)
 }
 
 /// One stream's view of the lane's hash chain (ADR 003 §Concurrent Streams).

@@ -487,6 +487,14 @@ fn unknown_chain_note(chain_id: u64) -> String {
     )
 }
 
+/// The note that says who states the paid bytes.
+fn paid_note(summary: &ReceiptSummary) -> String {
+    format!(
+        "paid bytes: {} (stated by the client; no signature covers them)",
+        grouped(summary.paid.bytes)
+    )
+}
+
 /// `decdn receipt verify`: re-check the file's signatures offline.
 fn verify_file(args: &ReceiptVerifyArgs) -> anyhow::Result<()> {
     let receipt = load(&args.file)?;
@@ -503,6 +511,7 @@ fn verify_file(args: &ReceiptVerifyArgs) -> anyhow::Result<()> {
             "unproved_lanes": summary.unproved_lanes,
             "settled_lanes": summary.settled_lanes,
             "lanes": receipt.lanes.len(),
+            "client_stated_paid_bytes": summary.paid.bytes,
         });
         println!("{out}");
     } else if faults.is_empty() {
@@ -510,6 +519,7 @@ fn verify_file(args: &ReceiptVerifyArgs) -> anyhow::Result<()> {
             "receipt verified: {} node and {} payer signatures hold on chain {}",
             summary.node_signatures, summary.payer_signatures, receipt.chain.chain_id
         );
+        println!("{}", paid_note(&summary));
         if !chain_known {
             println!("{}", unknown_chain_note(receipt.chain.chain_id));
         }

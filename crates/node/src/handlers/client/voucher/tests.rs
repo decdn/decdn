@@ -506,6 +506,64 @@ fn a_rollover_short_on_bytes_is_rejected_with_the_resume_bundle() {
     assert_eq!(bundle.verified_index, LiveChainLane::VERIFIED_INDEX);
 }
 
+/// A payer and a node that both lost a lane start from the chain's paid amount
+/// and from nothing. The payer's opening voucher states that amount over zero
+/// bytes: the node takes it as the lane's anchor and credits no byte. On a lane
+/// that holds paid bytes, money that adds none still fails the rate check.
+#[test]
+fn an_empty_lane_takes_a_prepaid_anchor_and_a_paid_one_does_not() {
+    let mut lane = LiveChainLane::proved_to(0);
+    let root = B256::repeat_byte(0x6E);
+
+    let refused = lane.verify(
+        root,
+        lane.price,
+        lane.anchor_amount + lane.price,
+        lane.anchor_bytes,
+    );
+    assert!(
+        matches!(refused, Err(super::VerifyStop::Bail(_))),
+        "a lane with paid bytes refuses a voucher that adds none"
+    );
+
+    let key = lane.state.key();
+    lane.state = LaneState::hydrate(
+        key.pool_id,
+        key.signer,
+        key.provider,
+        U256::MAX,
+        u64::MAX,
+        U256::ZERO,
+        U256::ZERO,
+        None,
+        decdn_incentive::LaneChain::NONE,
+    );
+    let verified = lane
+        .verify(root, lane.price, lane.anchor_amount, 0)
+        .unwrap_or_else(|_| panic!("an empty lane takes the prepaid anchor"));
+    assert_eq!(verified.new_bytes, U256::ZERO, "it credits no byte");
+    assert_eq!(verified.next_state.last_amount(), lane.anchor_amount);
+    assert_eq!(verified.next_state.chain().chain_root, root);
+
+    // The next span is priced above the anchor.
+    lane.state = verified.next_state;
+    let chunk = decdn_incentive::chain::CHUNK_BYTES;
+    let paid = lane
+        .verify_sealed(lane.anchor_amount + lane.price, chunk)
+        .unwrap_or_else(|_| panic!("a full-price span verifies on the prepaid lane"));
+    assert_eq!(paid.new_bytes, U256::from(chunk));
+    assert!(
+        matches!(
+            lane.verify_sealed(lane.anchor_amount + U256::from(1u64), chunk),
+            Err(super::VerifyStop::Reject(
+                decdn_protocol::client::VoucherRejectReason::Underpaid,
+                Some(_)
+            ))
+        ),
+        "the anchor pays for none of the bytes that follow it"
+    );
+}
+
 /// #1735: signature validity is hoisted OUT of the per-lane lock. A voucher
 /// signed by the wrong key is rejected by the (lock-free) signature recovery
 /// — `verify_signer` against the lane's pinned signer — while the inside-lock

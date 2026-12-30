@@ -183,7 +183,7 @@ The chain index is a `u8` on the wire and a `uint8` at redemption, so the index 
 
 **Rollover.** A payer rolls a chain when it exhausts it, and may roll earlier. The new voucher's `amount` is `amount_old + verified_index × chunk_price` and its `bytes_delivered` is `bytes_old + verified_index × CHUNK_BYTES`, with a fresh independent `chain_root`. The index resets to 0. Folding less than `verified_index` discards value the node has proved. Folding more makes the payer sign for chunks whose preimages it has not released.
 
-**An under-folding rollover is rejected, not salvaged.** An under-fold is a voucher that opens a chain other than the live one while the live chain has proved reveals, with `amount` and `bytes_delivered` at or above the signed anchor but `amount` or `bytes_delivered` below the live claim. A voucher below the signed anchor, or a sealed voucher at exactly the signed anchor, is an ordering regression, not an under-fold. The node refuses an under-fold `UnderFold` and adopts nothing, and the rejection carries the watermark bundle. A payer under-folds only when it resumes from a watermark that trails the node's frontier. It folds the bundle and resumes. A payer that signs an `amount` that covers the claim and a `bytes_delivered` that does not cannot fold from the bundle, and the rejection is terminal.
+**An under-folding rollover is rejected, not salvaged.** An under-fold is a voucher that opens a chain other than the live one while the live chain has proved reveals, with `amount` and `bytes_delivered` at or above the signed anchor but `amount` or `bytes_delivered` below the live claim. A voucher below the signed anchor, or a sealed voucher at exactly the signed anchor, is an ordering regression, not an under-fold. The node refuses an under-fold `UnderFold` and adopts nothing, and the rejection carries the watermark bundle. A payer under-folds only when it resumes from a watermark that trails the node's frontier. It folds the bundle and resumes. A payer that restored the lane from the chain covers the claim on `amount` but not on `bytes_delivered`, because the chain holds no byte count. It rebases to the bundle and resumes.
 
 ### Credit Window
 
@@ -596,6 +596,8 @@ An owner, or a colluding sequencer or validator group, calls `closePool` and cen
 The pool enforces no price floor and reads no byte count. It settles each voucher's cumulative `amount` in full. The node protects its own revenue by checking that each voucher pays its quoted rate.
 
 `bytes_delivered` is the cumulative byte count that travels beside `amount`. No signature covers it and it never goes on-chain. It is monotone per lane, a rollover folds the retired chain's bytes into it, and each reveal extends it by `CHUNK_BYTES`. A payer that states too many bytes gets `Underpaid`, and one that states too few pays more than the quoted rate, so a false count costs only the payer.
+
+**A lane with no paid bytes accepts a prepaid amount.** A payer that restores a lane from the chain gets its paid amount and no byte count. If the node has no record of the lane, the first voucher states that amount over zero bytes. The node accepts it as the lane's anchor and credits no bytes. It prices the bytes that follow above that amount. On a lane that holds paid bytes, a voucher that raises `amount` and adds no bytes fails the rate check and ends the stream.
 
 ### FeeRouter Integration
 

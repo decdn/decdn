@@ -688,6 +688,17 @@ async fn tampering_with_each_signed_field_is_named() {
         ]
     ));
 
+    // No signature covers a byte count, so the paid bytes are the receipt's own
+    // statement. The claim still has to follow from the voucher it names.
+    let mut r = good.clone();
+    proof0(&mut r).voucher.bytes_delivered += 1;
+    assert!(matches!(
+        r.verify().as_slice(),
+        [ReceiptFault::Claim { .. }]
+    ));
+    proof0(&mut r).claim.bytes += 1;
+    assert_eq!(r.verify(), Vec::new());
+
     let mut r = good.clone();
     proof0(&mut r).reveal.as_mut().unwrap().index += 1;
     assert!(matches!(

@@ -113,6 +113,15 @@ fn hashes_and_addresses_print_cut() {
     assert_eq!(short_hex(&[0xab]), "0xab");
 }
 
+/// `verify` prints the paid bytes as the client's own statement.
+#[test]
+fn verify_labels_the_paid_bytes_as_client_stated() {
+    assert_eq!(
+        paid_note(&bundle_receipt(31_337).summary()),
+        "paid bytes: 21,000,000,000 (stated by the client; no signature covers them)"
+    );
+}
+
 #[test]
 fn the_block_names_what_landed_and_what_it_paid() {
     let text = rendered(

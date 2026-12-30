@@ -6,8 +6,8 @@
 //! payer-signed voucher the lane's cumulative claim rests on, and the deepest
 //! hash-chain preimage released under it. [`PullReceipt::verify`] re-checks
 //! every signature against the deployment the receipt names, with no network
-//! access. The rest of the receipt — the namespace, the wall-clock window, the
-//! watermark before the pull, and the size of an entry no response covers — is
+//! access. The rest of the receipt — the paid byte counts, the namespace, the
+//! wall-clock window, the watermark before the pull, and the entry sizes — is
 //! the client's own statement and proves nothing
 //! (`adr/appendix-pull-receipts.md`).
 //!
@@ -494,7 +494,8 @@ pub struct ReceiptProof {
     /// The deepest preimage released under `voucher`'s chain, if any.
     pub reveal: Option<ReceiptReveal>,
     /// `voucher.claim(reveal.index)`: stored for readers that do not compute
-    /// the redemption formula; [`PullReceipt::verify`] computes it again.
+    /// the redemption formula; [`PullReceipt::verify`] computes it again. The
+    /// signature and the reveal prove its amount. Its bytes are client-stated.
     pub claim: ReceiptAmount,
 }
 
@@ -566,7 +567,8 @@ impl ReceiptResponse {
 pub struct ReceiptVoucher {
     /// Cumulative amount, in token base units.
     pub amount: u64,
-    /// Cumulative bytes.
+    /// Cumulative bytes, as the client counts them. `signature` does not cover
+    /// them.
     pub bytes_delivered: u64,
     /// The hash chain the voucher opens, or zero when it seals.
     pub chain_root: B256,
@@ -648,7 +650,8 @@ pub struct ReceiptSummary {
     /// The bytes of every landed entry, a fetched manifest included. The
     /// client states them.
     pub landed_bytes: u64,
-    /// What every lane's claim adds past its prior watermark.
+    /// What every lane's claim adds past its prior watermark. The client states
+    /// the bytes.
     pub paid: ReceiptAmount,
     /// Each node's paid bytes and amount, in lane order, merged per provider.
     pub per_provider: Vec<(Address, ReceiptAmount)>,
@@ -872,11 +875,12 @@ impl PullReceipt {
     /// response covers has the size the response signed, that a complete
     /// receipt lists no unlanded hash, every voucher (signed by the lane's
     /// signer), every reveal (hashes forward to its voucher's root), and that
-    /// each stated claim is the one its voucher and reveal prove and does not
+    /// each stated claim is the one its voucher and reveal give and does not
     /// sit below the prior. The namespace, the window, the prior itself and
     /// the size of an entry no response covers are client-stated and are not
     /// checked; nor is a settlement, which `decdn receipt settle` reads from
-    /// the chain.
+    /// the chain. The paid bytes are client-stated too: the claim has to match
+    /// the voucher's byte count, which no signature covers.
     #[must_use]
     pub fn verify(&self) -> Vec<ReceiptFault> {
         let stream_dom =
