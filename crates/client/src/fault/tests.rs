@@ -18,7 +18,6 @@ fn rejected(reason: VoucherRejectReason) -> anyhow::Error {
     anyhow::Error::new(UpstreamVoucherRejected {
         reason,
         bundle: None,
-        proof_generation: None,
     })
 }
 

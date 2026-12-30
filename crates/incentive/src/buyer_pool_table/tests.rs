@@ -527,7 +527,7 @@ fn forget_if_pool_is_compare_and_delete() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// #838: a stale `advance_progress` reporting totals below the
+/// #838: a stale `advance_progress` reporting an amount below the
 /// committed watermark is rejected and leaves the committed watermark
 /// intact.
 #[test]
@@ -549,8 +549,8 @@ fn advance_progress_cannot_regress_committed_watermark() -> anyhow::Result<()> {
         s.owner,
         s.pool_id,
         lane,
-        progress.last_bytes - U256::from(1u64),
-        progress.last_amount,
+        progress.last_bytes,
+        progress.last_amount - U256::from(1u64),
     )?;
     anyhow::ensure!(
         matches!(outcome, AdvanceOutcome::Regressed(_)),
@@ -563,109 +563,6 @@ fn advance_progress_cannot_regress_committed_watermark() -> anyhow::Result<()> {
         stored.lane_progress(lane) == Some(progress),
         "committed watermark regressed"
     );
-    Ok(())
-}
-
-/// The byte count is the payer's own statistic, so an anchor behind the record
-/// on amount can count more bytes. The rebase overwrites the record with it all
-/// the same and advances to the totals.
-#[test]
-fn rebase_progress_takes_an_anchor_ahead_on_bytes() -> anyhow::Result<()> {
-    let (_d, db) = db()?;
-    let s = state(8);
-    tbl(&db).record(&s)?;
-    let lane = s
-        .lanes()
-        .next()
-        .map(|(k, _)| k)
-        .ok_or_else(|| anyhow::anyhow!("fixture has no lane"))?;
-    let progress = s
-        .lane_progress(lane)
-        .ok_or_else(|| anyhow::anyhow!("missing progress"))?;
-    let anchor = BuyerLaneProgress {
-        last_amount: progress.last_amount - U256::from(10u64),
-        last_bytes: progress.last_bytes + U256::from(4_000u64),
-    };
-    let totals = BuyerLaneProgress {
-        last_amount: progress.last_amount + U256::from(3u64),
-        last_bytes: anchor.last_bytes + U256::from(300u64),
-    };
-    let outcome = tbl(&db).rebase_progress(DEPLOYMENT, s.owner, s.pool_id, lane, anchor, totals)?;
-    anyhow::ensure!(
-        matches!(outcome, AdvanceOutcome::Advanced),
-        "a rebase must write, got {outcome:?}"
-    );
-    let stored = tbl(&db)
-        .get_by_owner(DEPLOYMENT, s.owner)?
-        .and_then(|row| row.lane_progress(lane))
-        .ok_or_else(|| anyhow::anyhow!("row vanished"))?;
-    anyhow::ensure!(stored == totals, "got {stored:?}");
-    Ok(())
-}
-
-/// A rebase overwrites the committed watermark DOWN (the ledger moved to the
-/// node's watermark), and keeps the same pool-id guard as an advance: it
-/// never clobbers a row replaced by a newer open.
-#[test]
-fn rebase_progress_overwrites_down_and_guards_the_pool() -> anyhow::Result<()> {
-    let (_d, db) = db()?;
-    let s = state(8);
-    tbl(&db).record(&s)?;
-    let lane = s
-        .lanes()
-        .next()
-        .map(|(k, _)| k)
-        .ok_or_else(|| anyhow::anyhow!("fixture has no lane"))?;
-    let progress = s
-        .lane_progress(lane)
-        .ok_or_else(|| anyhow::anyhow!("missing progress"))?;
-    let anchor = BuyerLaneProgress {
-        last_amount: progress.last_amount - U256::from(10u64),
-        last_bytes: progress.last_bytes - U256::from(10u64),
-    };
-    let totals = BuyerLaneProgress {
-        last_amount: anchor.last_amount + U256::from(3u64),
-        last_bytes: anchor.last_bytes + U256::from(3u64),
-    };
-
-    let wrong_pool = PoolId::repeat_byte(0xEE);
-    let outcome =
-        tbl(&db).rebase_progress(DEPLOYMENT, s.owner, wrong_pool, lane, anchor, totals)?;
-    anyhow::ensure!(
-        matches!(outcome, AdvanceOutcome::PoolMismatch),
-        "a rebase against a replaced pool must not write, got {outcome:?}"
-    );
-
-    let outcome = tbl(&db).rebase_progress(DEPLOYMENT, s.owner, s.pool_id, lane, anchor, totals)?;
-    anyhow::ensure!(
-        matches!(outcome, AdvanceOutcome::Advanced),
-        "a rebase must write, got {outcome:?}"
-    );
-    let stored = tbl(&db)
-        .get_by_owner(DEPLOYMENT, s.owner)?
-        .and_then(|row| row.lane_progress(lane))
-        .ok_or_else(|| anyhow::anyhow!("row vanished"))?;
-    anyhow::ensure!(
-        stored == totals,
-        "the rebase must overwrite down to the anchor and advance to the totals, got \
-         {stored:?}"
-    );
-
-    // Totals below the anchor record the anchor alone.
-    let low = BuyerLaneProgress {
-        last_amount: anchor.last_amount - U256::from(1u64),
-        last_bytes: anchor.last_bytes,
-    };
-    let outcome = tbl(&db).rebase_progress(DEPLOYMENT, s.owner, s.pool_id, lane, anchor, low)?;
-    anyhow::ensure!(
-        matches!(outcome, AdvanceOutcome::Advanced),
-        "got {outcome:?}"
-    );
-    let stored = tbl(&db)
-        .get_by_owner(DEPLOYMENT, s.owner)?
-        .and_then(|row| row.lane_progress(lane))
-        .ok_or_else(|| anyhow::anyhow!("row vanished"))?;
-    anyhow::ensure!(stored == anchor, "got {stored:?}");
     Ok(())
 }
 
@@ -1083,8 +980,8 @@ fn delegate_advance_creates_then_refuses_a_regression() -> anyhow::Result<()> {
             DEPLOYMENT,
             lane,
             BuyerLaneProgress {
-                last_amount: U256::from(30u64),
-                last_bytes: U256::from(150u64)
+                last_amount: U256::from(15u64),
+                last_bytes: U256::from(300u64)
             }
         )?,
         AdvanceOutcome::Regressed(_)
@@ -1099,41 +996,6 @@ fn delegate_advance_creates_then_refuses_a_regression() -> anyhow::Result<()> {
     );
     anyhow::ensure!(tbl(&db).get_by_pool_id(DEPLOYMENT, lane.pool_id)?.is_none());
     anyhow::ensure!(tbl(&db).get_by_owner(DEPLOYMENT, lane.signer)?.is_none());
-    Ok(())
-}
-
-/// A rebase overwrites the lane downward, with the pool-row rebase rule: a
-/// `totals` behind the anchor records the anchor alone.
-#[test]
-fn delegate_rebase_overwrites_down() -> anyhow::Result<()> {
-    let (_d, db) = db()?;
-    let lane = delegate_lane(0x11, 0x22, 0x33);
-    let _ = tbl(&db).advance_delegate_progress(
-        DEPLOYMENT,
-        lane,
-        BuyerLaneProgress {
-            last_amount: U256::from(50u64),
-            last_bytes: U256::from(500u64),
-        },
-    )?;
-    anyhow::ensure!(
-        tbl(&db).rebase_delegate_progress(
-            DEPLOYMENT,
-            lane,
-            progress(100, 10),
-            progress(120, 12)
-        )? == AdvanceOutcome::Advanced
-    );
-    anyhow::ensure!(
-        tbl(&db).delegate_lanes(DEPLOYMENT, lane.pool_id, lane.signer)?
-            == vec![(lane.provider, progress(120, 12))]
-    );
-    let _ =
-        tbl(&db).rebase_delegate_progress(DEPLOYMENT, lane, progress(100, 10), progress(90, 12))?;
-    anyhow::ensure!(
-        tbl(&db).delegate_lanes(DEPLOYMENT, lane.pool_id, lane.signer)?
-            == vec![(lane.provider, progress(100, 10))]
-    );
     Ok(())
 }
 
@@ -1312,10 +1174,9 @@ fn insert_raw_delegate_lane(db: &Database, lane: LaneKey, bytes: &[u8]) -> anyho
 
 /// A damaged delegate record fails the read and the advance loudly, naming
 /// the lane: undecodable bytes, a valid record with trailing bytes, and a
-/// record of another schema version. A rebase overwrites the record unread,
-/// so it replaces a damaged one, and the lane reads again.
+/// record of another schema version.
 #[test]
-fn a_damaged_delegate_record_fails_loudly_and_a_rebase_replaces_it() -> anyhow::Result<()> {
+fn a_damaged_delegate_record_fails_loudly() -> anyhow::Result<()> {
     let lane = delegate_lane(0x11, 0x22, 0x33);
     let valid = encode_delegate_lane(progress(0xdd, 0xbb))?;
     let mut trailing = valid.clone();
@@ -1343,19 +1204,6 @@ fn a_damaged_delegate_record_fails_loudly_and_a_rebase_replaces_it() -> anyhow::
                 (other, _) => anyhow::bail!("{bytes:02x?} read as {other:?}"),
             }
         }
-
-        anyhow::ensure!(
-            tbl(&db).rebase_delegate_progress(
-                DEPLOYMENT,
-                lane,
-                progress(0x10, 0x01),
-                progress(0x20, 0x02)
-            )? == AdvanceOutcome::Advanced
-        );
-        anyhow::ensure!(
-            tbl(&db).delegate_lanes(DEPLOYMENT, lane.pool_id, lane.signer)?
-                == vec![(lane.provider, progress(0x20, 0x02))]
-        );
     }
     Ok(())
 }
@@ -1374,10 +1222,7 @@ fn delegate_advance_accepts_equal_totals_and_refuses_a_lower_amount() -> anyhow:
     }
     anyhow::ensure!(matches!(
         tbl(&db).advance_delegate_progress(DEPLOYMENT, lane, progress(300, 19))?,
-        AdvanceOutcome::Regressed(BuyerProgressError::Regressed {
-            field: "amount",
-            ..
-        })
+        AdvanceOutcome::Regressed(_)
     ));
     Ok(())
 }

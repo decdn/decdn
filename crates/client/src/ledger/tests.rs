@@ -286,7 +286,6 @@ fn metered_ledger(seed: Cumulative) -> PoolLedger {
 fn voucher_proof(sent: Cumulative) -> StreamProof {
     StreamProof::Voucher {
         amount: sent.amount,
-        generation: 0,
     }
 }
 
@@ -655,7 +654,6 @@ fn under_fold() -> anyhow::Error {
     anyhow::Error::new(UpstreamVoucherRejected {
         reason: VoucherRejectReason::UnderFold,
         bundle: None,
-        proof_generation: None,
     })
 }
 
@@ -837,185 +835,6 @@ async fn reseed_refuses_a_bundle_that_does_not_advance_the_watermark() -> anyhow
     Ok(())
 }
 
-/// An `Underpaid` rejection says the ledger ran AHEAD of the node. `rebase`
-/// moves the committed watermark DOWN to the node's, retires the live chain,
-/// bumps the generation, and the next voucher builds on the node's anchor.
-#[tokio::test]
-async fn rebase_moves_the_watermark_down_to_the_nodes() -> anyhow::Result<()> {
-    let ledger = metered_ledger(Cumulative {
-        bytes: U256::from(9_000u64),
-        amount: U256::from(90u64),
-    });
-    ledger
-        .issue(0, 10, EpochAction::Open, |_n, _c| async { Ok(()) })
-        .await?;
-    assert!(ledger.chain_root().is_some());
-    let before = ledger.settlement();
-
-    let node = Cumulative {
-        amount: U256::from(60u64),
-        ..before
-    };
-    assert_eq!(
-        ledger.rebase(node.amount, Some(0)).await,
-        Rebase::Rebased { from: before }
-    );
-    assert_eq!(ledger.generation(), 1);
-    assert_eq!(ledger.committed(), node, "only the amount is the node's");
-    assert_eq!(
-        ledger.settlement(),
-        node,
-        "nothing stays armed above the node"
-    );
-    assert_eq!(ledger.chain_root(), None, "the old chain must not survive");
-
-    let (next, generation) = ledger
-        .issue_stamped(1_000, 10, EpochAction::Keep, |_n, _c| async { Ok(()) })
-        .await?;
-    assert_eq!(
-        generation, 1,
-        "vouchers after the rebase carry the new generation"
-    );
-    assert_eq!(next.amount, node.amount + min_payment_for(1_000, 10));
-    Ok(())
-}
-
-/// `rebase` refuses a bundle at or above the committed watermark (that is
-/// `reseed`'s case), treats an `Underpaid` for a voucher signed before the
-/// latest rebase as stale, and rebases again on a fresh divergence.
-#[tokio::test]
-async fn rebase_skips_stale_rejections_and_heals_fresh_ones() -> anyhow::Result<()> {
-    let seed = Cumulative {
-        bytes: U256::from(9_000u64),
-        amount: U256::from(90u64),
-    };
-    let ledger = PoolLedger::new(seed);
-    assert_eq!(
-        ledger.rebase(seed.amount, None).await,
-        Rebase::Refused,
-        "an echo"
-    );
-    assert_eq!(
-        ledger.rebase(U256::from(100u64), None).await,
-        Rebase::Refused,
-        "reseed's case"
-    );
-    assert_eq!(ledger.generation(), 0);
-    assert_eq!(ledger.committed(), seed);
-
-    let node = U256::from(60u64);
-    assert_matches!(ledger.rebase(node, Some(0)).await, Rebase::Rebased { .. });
-    let healed = ledger
-        .issue(1_000, 10, EpochAction::Keep, |_n, _c| async { Ok(()) })
-        .await?;
-
-    // A sibling's voucher signed under generation 0 is stale.
-    let stale = U256::from(50u64);
-    assert_eq!(ledger.rebase(stale, Some(0)).await, Rebase::Stale);
-    assert_eq!(
-        ledger.committed(),
-        healed,
-        "a stale rejection moves nothing"
-    );
-
-    // A voucher signed under generation 1 that still underpays is a fresh
-    // divergence, and heals again.
-    assert_matches!(ledger.rebase(stale, Some(1)).await, Rebase::Rebased { .. });
-    assert_eq!(ledger.committed().amount, stale);
-    assert_eq!(ledger.generation(), 2);
-    Ok(())
-}
-
-/// Two streams of a payer that trails the node draw `Underpaid` for vouchers
-/// signed from the same low ledger. The first rejection reseeds it, and the lane
-/// pays on. The second is about the ledger the reseed left, so it moves nothing:
-/// a rebase to its watermark would drop a voucher the node has since taken.
-#[tokio::test]
-async fn an_underpaid_from_before_a_reseed_moves_nothing() -> anyhow::Result<()> {
-    let ledger = PoolLedger::new(Cumulative::default());
-    let (_low, signed_under) = ledger
-        .issue_stamped(1_000, 10, EpochAction::Keep, |_n, _c| async { Ok(()) })
-        .await?;
-    let node = U256::from(60u64);
-    assert!(ledger.reseed(node));
-    let paid = ledger
-        .issue(1_000, 10, EpochAction::Keep, |_n, _c| async { Ok(()) })
-        .await?;
-    assert!(paid.amount > node);
-    assert_eq!(ledger.rebase(node, Some(signed_under)).await, Rebase::Stale);
-    assert_eq!(ledger.committed(), paid);
-    Ok(())
-}
-
-/// A rebase waits for a voucher already mid-send, so nothing signed from the
-/// old anchor can commit over the healed one.
-#[tokio::test]
-async fn rebase_waits_for_an_in_flight_voucher() -> anyhow::Result<()> {
-    let ledger = std::sync::Arc::new(PoolLedger::new(Cumulative {
-        bytes: U256::from(9_000u64),
-        amount: U256::from(90u64),
-    }));
-    let (release, parked) = tokio::sync::oneshot::channel::<()>();
-    let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
-    let sender = {
-        let ledger = std::sync::Arc::clone(&ledger);
-        tokio::spawn(async move {
-            ledger
-                .issue(1_000, 10, EpochAction::Keep, |_n, _c| async move {
-                    let _ = entered_tx.send(());
-                    let _ = parked.await;
-                    Ok(())
-                })
-                .await
-        })
-    };
-    entered.await?;
-
-    let node = U256::from(60u64);
-    let rebase = {
-        let ledger = std::sync::Arc::clone(&ledger);
-        tokio::spawn(async move { ledger.rebase(node, None).await })
-    };
-    tokio::task::yield_now().await;
-    assert!(!rebase.is_finished(), "the rebase must wait for the send");
-
-    let _ = release.send(());
-    let stale = sender.await??;
-    assert_matches!(rebase.await?, Rebase::Rebased { .. });
-    assert!(stale.amount > node);
-    assert_eq!(
-        ledger.committed().amount,
-        node,
-        "the healed anchor holds; the in-flight voucher did not commit over it"
-    );
-    Ok(())
-}
-
-/// The watermark a rebase moved down to is handed out exactly once, for the
-/// persist that records it with an overwrite.
-#[tokio::test]
-async fn the_unsaved_rebase_is_taken_once() {
-    let ledger = PoolLedger::new(Cumulative {
-        bytes: U256::from(9_000u64),
-        amount: U256::from(90u64),
-    });
-    assert_eq!(ledger.take_unsaved_rebase(), None);
-    let node = U256::from(60u64);
-    assert_matches!(ledger.rebase(node, None).await, Rebase::Rebased { .. });
-    assert_eq!(
-        ledger.take_unsaved_rebase().map(|anchor| anchor.amount),
-        Some(node)
-    );
-    assert_eq!(ledger.take_unsaved_rebase(), None);
-}
-
-/// The per-voucher price `next_voucher` charges for `bytes` at `rate`.
-fn min_payment_for(bytes: u64, rate: u64) -> U256 {
-    U256::from(bytes)
-        .saturating_mul(U256::from(rate))
-        .div_ceil(U256::from(MB_BYTES))
-}
-
 /// `SpendingCapExhausted` with NO bundle (a genuinely exhausted capability, nothing to
 /// resume from) must not be treated as self-healable — a caller checking
 /// `bundle.is_none()` sees the "give up / top up" signal. This pins the
@@ -1025,7 +844,6 @@ fn cap_exceeded_without_a_bundle_is_not_self_healable() -> anyhow::Result<()> {
     let err = anyhow::Error::new(UpstreamVoucherRejected {
         reason: VoucherRejectReason::SpendingCapExhausted,
         bundle: None,
-        proof_generation: None,
     });
     let upstream = err
         .downcast_ref::<UpstreamVoucherRejected>()
@@ -1203,65 +1021,6 @@ async fn paid_bytes_leaves_out_a_reseed_jump() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A rebase drops a seed that ran ahead of the node down to the node's
-/// watermark. The drop is not this run's, so the bytes paid on top of the
-/// rebased anchor are exactly what counts.
-#[tokio::test]
-async fn paid_bytes_leaves_out_a_rebase_drop() -> anyhow::Result<()> {
-    let seed = Cumulative {
-        bytes: U256::from(8_000u64),
-        amount: U256::from(80u64),
-    };
-    let ledger = PoolLedger::new(seed);
-    assert_matches!(
-        ledger.rebase(U256::from(50u64), Some(0)).await,
-        Rebase::Rebased { .. }
-    );
-    assert_eq!(ledger.paid_bytes(), U256::ZERO);
-    ledger
-        .issue(2_000, 10, EpochAction::Keep, |_n, _c| async { Ok(()) })
-        .await?;
-    assert_eq!(ledger.paid_bytes(), U256::from(2_000u64));
-    Ok(())
-}
-
-/// A rebase below what this ledger already paid drops the claims the node never
-/// accepted, whatever the seed: the count falls to the bytes the lane verified.
-/// The bytes signed again after it count once.
-#[tokio::test]
-async fn paid_bytes_after_a_rebase_below_the_run_is_seed_independent() -> anyhow::Result<()> {
-    for seed_bytes in [0u64, 8_000] {
-        let seed = Cumulative {
-            bytes: U256::from(seed_bytes),
-            amount: U256::from(seed_bytes / 100),
-        };
-        let ledger = PoolLedger::new(seed);
-        ledger
-            .issue(1_000, 10, EpochAction::Keep, |_n, _c| async { Ok(()) })
-            .await?;
-        assert_eq!(ledger.paid_bytes(), U256::from(1_000u64));
-        ledger.note_verified(200, 0);
-        assert_matches!(
-            ledger.rebase(seed.amount, Some(0)).await,
-            Rebase::Rebased { .. }
-        );
-        assert_eq!(
-            ledger.paid_bytes(),
-            U256::from(200u64),
-            "seed {seed_bytes}: only the verified bytes count"
-        );
-        ledger
-            .issue(800, 10, EpochAction::Keep, |_n, _c| async { Ok(()) })
-            .await?;
-        assert_eq!(
-            ledger.paid_bytes(),
-            U256::from(1_000u64),
-            "seed {seed_bytes}: the bytes signed again count once"
-        );
-    }
-    Ok(())
-}
-
 /// A `StreamEnd` that confirms an armed voucher counts its bytes as paid.
 #[tokio::test]
 async fn paid_bytes_counts_an_armed_voucher_once_confirmed() -> anyhow::Result<()> {
@@ -1337,63 +1096,6 @@ async fn wire_bytes_are_independent_of_paid_bytes() -> anyhow::Result<()> {
 
 const MIB: u64 = 1 << 20;
 
-/// A node that states an older watermark of ours cannot move the ledger below
-/// price times the bytes this lane verified from it.
-#[tokio::test]
-async fn a_rebase_never_moves_below_the_price_of_verified_bytes() -> anyhow::Result<()> {
-    let ledger = PoolLedger::new(Cumulative::default());
-    // 4 MiB paid at 10 base units per MiB.
-    ledger
-        .issue(4 * MIB, 10, EpochAction::Keep, |_n, _c| async { Ok(()) })
-        .await?;
-    ledger.note_wire(4 * MIB);
-    ledger.note_verified(4 * MIB, 10);
-    let paid = ledger.committed();
-
-    assert_matches!(
-        ledger.rebase(U256::from(10u64), Some(0)).await,
-        Rebase::Rebased { .. }
-    );
-    let floor = ledger.committed();
-    assert_eq!(floor.bytes, U256::from(4 * MIB), "bytes keep the floor");
-    assert_eq!(floor.amount, U256::from(40u64), "price of 4 MiB verified");
-    assert_eq!(floor, paid, "nothing verified is paid again");
-    Ok(())
-}
-
-/// The floor prices each verified byte at the rate of the stream that
-/// verified it: a later stream at another rate never re-prices the bytes an
-/// earlier stream verified.
-#[tokio::test]
-async fn the_verified_floor_prices_each_stream_at_its_own_rate() -> anyhow::Result<()> {
-    let ledger = PoolLedger::new(Cumulative::default());
-    // 4 MiB at 10 per MiB, then 1 MiB at 30 per MiB: 70 in all.
-    ledger
-        .issue(4 * MIB, 10, EpochAction::Keep, |_n, _c| async { Ok(()) })
-        .await?;
-    ledger
-        .issue(MIB, 30, EpochAction::Keep, |_n, _c| async { Ok(()) })
-        .await?;
-    ledger.note_wire(5 * MIB);
-    ledger.note_verified(4 * MIB, 10);
-    ledger.note_verified(MIB, 30);
-    let paid = ledger.committed();
-    assert_eq!(paid.amount, U256::from(70u64));
-
-    assert_matches!(
-        ledger.rebase(U256::from(10u64), Some(0)).await,
-        Rebase::Rebased { .. }
-    );
-    let floor = ledger.committed();
-    assert_eq!(floor.bytes, U256::from(5 * MIB));
-    assert_eq!(
-        floor.amount,
-        U256::from(70u64),
-        "each stream's bytes at its own rate, not 5 MiB at the latest rate (150)"
-    );
-    Ok(())
-}
-
 /// A lane with a shared track record, as two signers at one node would hold.
 fn lane_at(trust: &Arc<crate::payer_window::NodeTrust>) -> PoolLedger {
     let ledger = PoolLedger::new(Cumulative::default());
@@ -1412,8 +1114,8 @@ fn node() -> Arc<crate::payer_window::NodeTrust> {
 fn verified_bytes_feed_the_operator_record() {
     let trust = node();
     let (a, b) = (lane_at(&trust), lane_at(&trust));
-    a.note_verified(2 * MIB, 10);
-    b.note_verified(3 * MIB, 10);
+    a.trust().note_verified(2 * MIB);
+    b.trust().note_verified(3 * MIB);
     assert_eq!(trust.verified(), 5 * MIB);
     assert_eq!(trust.lost(), 0);
 }

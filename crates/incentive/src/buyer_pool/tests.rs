@@ -179,23 +179,37 @@ fn advance_lane_rejects_regression_and_leaves_state_unchanged() -> anyhow::Resul
     // advance past that before probing the regression cases below.
     base.advance_lane(lane, U256::from(5_000u64), U256::from(5_000u64))?;
 
-    // (reported (bytes, amount), expected regressed field).
-    let cases = [
-        ((U256::from(4_000u64), U256::from(6_000u64)), "bytes"),
-        ((U256::from(6_000u64), U256::from(4_000u64)), "amount"),
-    ];
-    for ((bytes, amount), expected_field) in cases {
-        let mut s = base.clone();
-        let err = s
-            .advance_lane(lane, bytes, amount)
-            .err()
-            .ok_or_else(|| anyhow::anyhow!("expected regression error for {expected_field}"))?;
-        anyhow::ensure!(
-            matches!(err, BuyerProgressError::Regressed { field, .. } if field == expected_field),
-            "wrong error variant/field: {err:?}"
-        );
-        anyhow::ensure!(s == base, "rejected advance must not mutate state");
-    }
+    let mut s = base.clone();
+    let err = s
+        .advance_lane(lane, U256::from(6_000u64), U256::from(4_000u64))
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("expected an amount regression"))?;
+    anyhow::ensure!(
+        err == BuyerProgressError::Regressed {
+            recorded: U256::from(5_000u64),
+            got: U256::from(4_000u64),
+        },
+        "wrong error: {err:?}"
+    );
+    anyhow::ensure!(s == base, "rejected advance must not mutate state");
+    Ok(())
+}
+
+/// The byte count is a statistic: a higher amount lands whatever bytes it
+/// reports, and the lane keeps the larger count.
+#[test]
+fn a_lower_byte_count_never_refuses_a_payment() -> anyhow::Result<()> {
+    let mut s = sample(1);
+    let lane = only_lane(&s);
+    s.advance_lane(lane, U256::from(5_000u64), U256::from(5_000u64))?;
+    s.advance_lane(lane, U256::from(10u64), U256::from(6_000u64))?;
+    anyhow::ensure!(
+        s.lane_progress(lane)
+            == Some(BuyerLaneProgress {
+                last_amount: U256::from(6_000u64),
+                last_bytes: U256::from(5_000u64),
+            })
+    );
     Ok(())
 }
 
@@ -275,32 +289,30 @@ fn advance_progress_rejects_regression_without_writing() -> anyhow::Result<()> {
     s.advance_lane(lane, U256::from(9_000u64), U256::from(9_000u64))?;
     store.record(&s)?;
 
-    // Each cumulative field's regression must surface through the
-    // wrapper as `AdvanceOutcome::Regressed` with the right field — and
-    // must NOT touch the committed watermark.
-    let cases = [
-        ((U256::from(8_999u64), U256::from(9_000u64)), "bytes"),
-        ((U256::from(9_000u64), U256::from(8_999u64)), "amount"),
-    ];
-    for ((bytes, amount), expected_field) in cases {
-        let outcome =
-            store.advance_progress(DEPLOYMENT, s.owner, s.pool_id, lane, bytes, amount)?;
-        anyhow::ensure!(
-            matches!(outcome, AdvanceOutcome::Regressed(BuyerProgressError::Regressed { field, .. }) if field == expected_field),
-            "expected {expected_field} regression, got {outcome:?}"
-        );
-        let stored = store
-            .get_by_owner(DEPLOYMENT, s.owner)?
-            .ok_or_else(|| anyhow::anyhow!("missing row"))?;
-        let progress = stored
-            .lane_progress(lane)
-            .ok_or_else(|| anyhow::anyhow!("missing lane"))?;
-        anyhow::ensure!(
-            progress.last_bytes == U256::from(9_000u64)
-                && progress.last_amount == U256::from(9_000u64),
-            "watermark regressed after rejecting {expected_field}"
-        );
-    }
+    // An amount regression must surface through the wrapper as
+    // `AdvanceOutcome::Regressed` — and must NOT touch the committed watermark.
+    let outcome = store.advance_progress(
+        DEPLOYMENT,
+        s.owner,
+        s.pool_id,
+        lane,
+        U256::from(9_001u64),
+        U256::from(8_999u64),
+    )?;
+    anyhow::ensure!(
+        matches!(outcome, AdvanceOutcome::Regressed(_)),
+        "expected a regression, got {outcome:?}"
+    );
+    let stored = store
+        .get_by_owner(DEPLOYMENT, s.owner)?
+        .ok_or_else(|| anyhow::anyhow!("missing row"))?;
+    let progress = stored
+        .lane_progress(lane)
+        .ok_or_else(|| anyhow::anyhow!("missing lane"))?;
+    anyhow::ensure!(
+        progress.last_bytes == U256::from(9_000u64) && progress.last_amount == U256::from(9_000u64),
+        "the committed watermark moved"
+    );
     Ok(())
 }
 
@@ -371,7 +383,7 @@ fn add_deposit_accumulates_committed_deposit() -> anyhow::Result<()> {
 }
 
 /// The in-memory store keeps delegate lanes with the redb table's rules: a
-/// monotone advance, the rebase rule, and a scan of one signer in one pool on
+/// monotone advance, and a scan of one signer in one pool on
 /// one deployment, ordered by provider. Delegate lanes touch no pool row.
 #[test]
 fn memory_store_delegate_lanes_match_the_table_rules() -> anyhow::Result<()> {
@@ -415,8 +427,8 @@ fn memory_store_delegate_lanes_match_the_table_rules() -> anyhow::Result<()> {
             DEPLOYMENT,
             lane(0x0a),
             BuyerLaneProgress {
-                last_amount: U256::from(9u64),
-                last_bytes: U256::ZERO
+                last_amount: U256::ZERO,
+                last_bytes: U256::from(9u64)
             }
         )?,
         AdvanceOutcome::Regressed(_)
@@ -431,14 +443,6 @@ fn memory_store_delegate_lanes_match_the_table_rules() -> anyhow::Result<()> {
         "got {lanes:?}"
     );
 
-    let _ = store.rebase_delegate_progress(DEPLOYMENT, lane(0xfb), at(1, 1), at(0, 5))?;
-    anyhow::ensure!(
-        store
-            .delegate_lanes(DEPLOYMENT, PoolId::repeat_byte(0x11), lane(0).signer)?
-            .get(1)
-            == Some(&(lane(0xfb).provider, at(1, 1))),
-        "a totals behind the anchor records the anchor"
-    );
     anyhow::ensure!(store.is_empty(), "delegate lanes wrote a pool row");
     Ok(())
 }

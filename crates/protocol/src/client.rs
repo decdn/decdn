@@ -1491,7 +1491,7 @@ impl VoucherRejectReason {
     /// only thing that could be wrong. [`Self::Underpaid`] and
     /// [`Self::UnderFold`] are the other two: a payer reaches them only through
     /// that same watermark divergence, and the bundle states the watermark it
-    /// has to rebase or fold to.
+    /// has to reseed to.
     /// Every other reason (`CapabilityExpired`, `PoolExhausted`,
     /// `SignerCapExhausted`, the chain reasons) and the signer/pool/provider
     /// mismatches are never eligible — a bundle would not help there, since the

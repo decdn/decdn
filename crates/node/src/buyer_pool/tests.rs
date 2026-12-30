@@ -1007,11 +1007,10 @@ fn mocked_service_on<P: Provider + Clone + 'static>(
     }
 }
 
-/// `record_progress` with a rebase anchor overwrites the lane record DOWN to
-/// the upstream's watermark and advances it to the totals; without an anchor
-/// the same lower totals are a superseded write that leaves the record alone.
+/// A `record_progress` below the recorded amount is a superseded write that
+/// leaves the record alone, and one above it advances the lane.
 #[tokio::test]
-async fn record_progress_overwrites_down_only_with_a_rebase_anchor() {
+async fn record_progress_only_moves_the_lane_up() {
     let owner = Address::repeat_byte(1);
     let signer = Arc::new(PrivateKeySigner::random());
     let pool_id = PoolId::from([0x5A; 32]);
@@ -1042,32 +1041,17 @@ async fn record_progress_overwrites_down_only_with_a_rebase_anchor() {
             .expect("lane record")
     };
 
-    let totals = BuyerLaneProgress {
-        last_amount: U256::from(65u64),
-        last_bytes: U256::from(600u64),
+    let totals = |amount: u64, bytes: u64| BuyerLaneProgress {
+        last_amount: U256::from(amount),
+        last_bytes: U256::from(bytes),
     };
-    svc.record_progress(provider, pool_id, ProgressWrite::Advance { totals })
+    svc.record_progress(provider, pool_id, ProgressWrite::new(totals(65, 600)))
         .expect("a superseded write is not an error");
-    assert_eq!(
-        lane_record().last_amount,
-        U256::from(90u64),
-        "without an anchor the write is monotone"
-    );
+    assert_eq!(lane_record(), totals(90, 900), "the write is monotone");
 
-    let anchor = BuyerLaneProgress {
-        last_amount: U256::from(60u64),
-        last_bytes: U256::from(500u64),
-    };
-    svc.record_progress(provider, pool_id, ProgressWrite::Rebase { anchor, totals })
-        .expect("the rebase write lands");
-    assert_eq!(
-        lane_record(),
-        BuyerLaneProgress {
-            last_amount: U256::from(65u64),
-            last_bytes: U256::from(600u64),
-        },
-        "overwritten down to the anchor, then advanced to the totals"
-    );
+    svc.record_progress(provider, pool_id, ProgressWrite::new(totals(95, 1_000)))
+        .expect("the advance lands");
+    assert_eq!(lane_record(), totals(95, 1_000));
 }
 
 /// The pull hot path reads the row keyed by its own deployment, so a row of
@@ -1683,17 +1667,6 @@ impl BuyerPoolStore for FailingStore {
     ) -> std::result::Result<AdvanceOutcome, StoreError> {
         Err(StoreError::Backend("advance_progress faulted".into()))
     }
-    fn rebase_progress(
-        &self,
-        _d: Deployment,
-        _owner: Address,
-        _pool_id: PoolId,
-        _lane: LaneKey,
-        _anchor: BuyerLaneProgress,
-        _totals: BuyerLaneProgress,
-    ) -> std::result::Result<AdvanceOutcome, StoreError> {
-        Err(StoreError::Backend("rebase_progress faulted".into()))
-    }
     fn seed_progress(
         &self,
         _d: Deployment,
@@ -1730,17 +1703,6 @@ impl BuyerPoolStore for FailingStore {
     ) -> std::result::Result<decdn_incentive::AdvanceOutcome, StoreError> {
         Err(StoreError::Backend(
             "advance_delegate_progress faulted".into(),
-        ))
-    }
-    fn rebase_delegate_progress(
-        &self,
-        _deployment: decdn_incentive::Deployment,
-        _lane: LaneKey,
-        _anchor: BuyerLaneProgress,
-        _totals: BuyerLaneProgress,
-    ) -> std::result::Result<decdn_incentive::AdvanceOutcome, StoreError> {
-        Err(StoreError::Backend(
-            "rebase_delegate_progress faulted".into(),
         ))
     }
 
@@ -1891,18 +1853,6 @@ impl BuyerPoolStore for WriteOnlyFault {
         self.0
             .advance_progress(d, owner, pool_id, lane, bytes, amount)
     }
-    fn rebase_progress(
-        &self,
-        d: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: LaneKey,
-        anchor: BuyerLaneProgress,
-        totals: BuyerLaneProgress,
-    ) -> std::result::Result<AdvanceOutcome, StoreError> {
-        self.0
-            .rebase_progress(d, owner, pool_id, lane, anchor, totals)
-    }
     fn seed_progress(
         &self,
         _d: Deployment,
@@ -1942,16 +1892,6 @@ impl BuyerPoolStore for WriteOnlyFault {
         totals: BuyerLaneProgress,
     ) -> std::result::Result<decdn_incentive::AdvanceOutcome, StoreError> {
         self.0.advance_delegate_progress(deployment, lane, totals)
-    }
-    fn rebase_delegate_progress(
-        &self,
-        deployment: decdn_incentive::Deployment,
-        lane: LaneKey,
-        anchor: BuyerLaneProgress,
-        totals: BuyerLaneProgress,
-    ) -> std::result::Result<decdn_incentive::AdvanceOutcome, StoreError> {
-        self.0
-            .rebase_delegate_progress(deployment, lane, anchor, totals)
     }
 
     fn lane_salt(&self) -> std::result::Result<decdn_incentive::lane_signer::LaneSalt, StoreError> {
@@ -2007,18 +1947,6 @@ impl BuyerPoolStore for ForgetFault {
         self.0
             .advance_progress(d, owner, pool_id, lane, bytes, amount)
     }
-    fn rebase_progress(
-        &self,
-        d: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: LaneKey,
-        anchor: BuyerLaneProgress,
-        totals: BuyerLaneProgress,
-    ) -> std::result::Result<AdvanceOutcome, StoreError> {
-        self.0
-            .rebase_progress(d, owner, pool_id, lane, anchor, totals)
-    }
     fn seed_progress(
         &self,
         d: Deployment,
@@ -2054,16 +1982,6 @@ impl BuyerPoolStore for ForgetFault {
         totals: BuyerLaneProgress,
     ) -> std::result::Result<decdn_incentive::AdvanceOutcome, StoreError> {
         self.0.advance_delegate_progress(deployment, lane, totals)
-    }
-    fn rebase_delegate_progress(
-        &self,
-        deployment: decdn_incentive::Deployment,
-        lane: LaneKey,
-        anchor: BuyerLaneProgress,
-        totals: BuyerLaneProgress,
-    ) -> std::result::Result<decdn_incentive::AdvanceOutcome, StoreError> {
-        self.0
-            .rebase_delegate_progress(deployment, lane, anchor, totals)
     }
 
     fn lane_salt(&self) -> std::result::Result<decdn_incentive::lane_signer::LaneSalt, StoreError> {

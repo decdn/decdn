@@ -5,8 +5,8 @@
 //! and lane as one future), so a durable write made inline there stops every
 //! lane for as long as the disk takes (#2211). These writes are also order
 //! sensitive across the whole command: an open that landed after a later
-//! fault would clear that fault's stamp, and a voucher watermark rebase
-//! replaces the lane row outright. One [`OrderedWrites`] per command
+//! fault would clear that fault's stamp, and a voucher watermark that landed
+//! after a newer one would be refused as a regression. One [`OrderedWrites`] per command
 //! therefore runs a lane's open and fault peer records and its watermark
 //! commits on the blocking pool, one at a time, in queue order. Other state
 //! writes do not go through it: `spawn_harvest`'s `record_sample`,

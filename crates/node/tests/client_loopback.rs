@@ -6467,7 +6467,7 @@ async fn closing_pool_stops_a_slow_payers_serve_miss_batch_between_proofs() -> a
 /// The pool drains as soon as the client has paid a voucher, and it drains to
 /// zero with `M = 0`, so the next re-check (ZERO interval) stops the stream.
 /// The client's ledger must cover the lane the node holds. Once the pool reads
-/// funded again, a resumed fetch on the same ledger completes with no rebase
+/// funded again, a resumed fetch on the same ledger completes with no
 /// heal. A client that dropped that last proof would sit one `chunk_price`
 /// below the node and draw `AmountRegression` (#2662).
 #[tokio::test(flavor = "multi_thread")]
@@ -6563,20 +6563,13 @@ async fn a_mid_stream_pool_exhausted_keeps_the_proofs_the_node_accepted() -> any
     );
 
     // Funded again: the resumed fetch continues the lane where the node left
-    // it. A heal would need a rejected voucher first: a rebase moves the
-    // generation, and a reseed does not.
+    // it. A heal would need a rejected voucher first.
     drained.store(false, std::sync::atomic::Ordering::Relaxed);
-    let generation = ledger.generation();
     let rejected_before = counter(&metrics, "decdn_serve_stream_voucher_rejected_total")?;
     let got = fetch(now_us())
         .await
         .map_err(|e| anyhow::anyhow!("resumed fetch: {e:#}"))?;
     anyhow::ensure!(got.as_ref() == payload.as_slice(), "resumed bytes match");
-    anyhow::ensure!(
-        ledger.generation() == generation,
-        "the resumed fetch needs no rebase: generation {generation} -> {}",
-        ledger.generation()
-    );
     anyhow::ensure!(
         counter(&metrics, "decdn_serve_stream_voucher_rejected_total")? == rejected_before,
         "the resumed fetch draws no voucher rejection, so no reseed either"
@@ -6637,8 +6630,8 @@ impl decdn_node::pool_view::PoolView for CachedDrainPoolView {
 /// reveal. The client keeps the reveal (`VoucherRejectReason::refuses_proof`).
 /// The node does not read it before it closes the stream, so its claim trails
 /// the client's ledger and never passes it. A resumed fetch on the same ledger
-/// folds the unread reveal into its first proof and completes with no rebase
-/// and no rejection.
+/// folds the unread reveal into its first proof and completes with no
+/// rejection.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pool_exhausted_between_root_voucher_and_reveal_resumes_without_heal()
 -> anyhow::Result<()> {
@@ -6707,17 +6700,11 @@ async fn a_pool_exhausted_between_root_voucher_and_reveal_resumes_without_heal()
 
     // Funded again: the resumed fetch's first reveal covers the unread one.
     drained.store(false, std::sync::atomic::Ordering::Relaxed);
-    let generation = ledger.generation();
     let rejected_before = counter(&metrics, "decdn_serve_stream_voucher_rejected_total")?;
     let got = fetch(now_us())
         .await
         .map_err(|e| anyhow::anyhow!("resumed fetch: {e:#}"))?;
     anyhow::ensure!(got.as_ref() == payload.as_slice(), "resumed bytes match");
-    anyhow::ensure!(
-        ledger.generation() == generation,
-        "the resumed fetch needs no rebase: generation {generation} -> {}",
-        ledger.generation()
-    );
     anyhow::ensure!(
         counter(&metrics, "decdn_serve_stream_voucher_rejected_total")? == rejected_before,
         "the resumed fetch draws no voucher rejection, so no reseed either"
@@ -12232,8 +12219,8 @@ async fn regressing_voucher_after_an_accepted_voucher_is_rejected() -> anyhow::R
 }
 
 /// An underpaying voucher after an accepted one draws `Underpaid` carrying the
-/// accepted watermark, so a payer whose local watermark ran ahead of the node's
-/// can rebase to it instead of wedging the lane. The watermark does not move.
+/// accepted watermark, so a payer whose local watermark trails the node's can
+/// reseed to it instead of wedging the lane. The watermark does not move.
 #[tokio::test(flavor = "multi_thread")]
 async fn underpaying_voucher_after_an_accepted_voucher_returns_the_watermark() -> anyhow::Result<()>
 {
