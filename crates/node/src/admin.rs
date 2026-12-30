@@ -151,9 +151,11 @@ pub struct AdminState {
     /// The operator Ethereum address this node runs under, attached via
     /// [`AdminState::with_operator_address`]. Sampled once at bring-up from the
     /// loaded eth keystore — the same value the node-id binding check derives —
-    /// so `admin_v1_status` can report it without an extra chain round-trip.
+    /// so `admin_v1_status` can report it, and `admin_v1_health` can look up
+    /// this node's own registration, without an extra chain round-trip.
     /// `None` (unit tests, and any build with no chain wiring) reports
-    /// `operator_address: None`, the honest answer when nothing supplied one.
+    /// `operator_address: None` and `registry_active: false`, the honest
+    /// answers when nothing supplied one.
     operator_address: Option<Address>,
     /// Settlement ledger, lane store and redeemer schedule backing
     /// `admin_v1_earnings` (#2598), attached via [`AdminState::with_earnings`].
@@ -457,21 +459,27 @@ impl AdminState {
         }
     }
 
-    /// Whether this node is in the on-chain participating set right now
-    /// (#1030), read from the same shared projection that feeds DHT admission
-    /// so the two can never disagree.
+    /// Whether this node's operator participates on-chain right now and claims
+    /// this node's id (#1030), read from the same shared projection that feeds
+    /// DHT admission. Admission asks about the `NodeId` alone; this asks about
+    /// the operator too, because any operator can claim any `NodeId`, and
+    /// another's claim is not this node's registration.
     ///
     /// Diagnostic only — nothing in the serve path consults it. See
     /// [`decdn_common::admin::HealthResponse::registry_active`] for why the
     /// daemon does not gate delivery on its own registration.
     ///
-    /// `false` when no set is attached: an unwired `AdminState` cannot confirm
-    /// registration, and the optimistic answer would claim something nothing
-    /// checked.
+    /// `false` when no set or no operator address is attached: an unwired
+    /// `AdminState` cannot confirm registration, and the optimistic answer
+    /// would claim something nothing checked.
     fn registry_active(&self) -> bool {
-        self.participating_set.as_ref().is_some_and(|set| {
-            set.is_active(&crate::dht::routing::NodeId::from_bytes(self.node_id))
-        })
+        self.participating_set
+            .as_ref()
+            .zip(self.operator_address.as_ref())
+            .is_some_and(|(set, operator)| {
+                let node = crate::dht::routing::NodeId::from_bytes(self.node_id);
+                set.is_operator_node(operator, &node)
+            })
     }
 
     /// Attach the bring-up node-id binding check so `admin_v1_health` can
@@ -564,10 +572,12 @@ impl AdminState {
     }
 
     /// Attach the operator Ethereum address so `admin_v1_status` can report the
-    /// wallet this node runs under. The production runtime calls this once after
-    /// `new` with the loaded eth signer's address (the same value the bring-up
-    /// binding check derives); without it, `status` reports
-    /// `operator_address: None`.
+    /// wallet this node runs under and `admin_v1_health` can tell this node's
+    /// registration from another operator's claim of its `NodeId`. The
+    /// production runtime calls this once after `new` with the loaded eth
+    /// signer's address (the same value the bring-up binding check derives);
+    /// without it, `status` reports `operator_address: None` and `health`
+    /// reports `registry_active: false`.
     #[must_use]
     pub const fn with_operator_address(mut self, operator_address: Address) -> Self {
         self.operator_address = Some(operator_address);

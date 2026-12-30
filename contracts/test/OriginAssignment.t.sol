@@ -865,31 +865,36 @@ contract OriginAssignmentTest is Test {
     // Namespace enumeration
     // -----------------------------------------------------------------
     //
-    // `getOrigins` reads the membership of one namespace. `assignedNamespaces`
-    // enumerates the key set, so a consumer learns which ids exist without
-    // replaying the seating events.
+    // `getOrigins` reads the membership of one namespace. `assignedOrigins`
+    // enumerates the key set with each id's membership, so a consumer reads
+    // every seat without a call for each namespace.
+
+    /// The ids of one `assignedOrigins` page.
+    function _ids(uint256 offset, uint256 limit) internal view returns (uint256[] memory ids) {
+        (ids,) = oa.assignedOrigins(offset, limit);
+    }
 
     /// Nothing seated yet enumerates as empty rather than reverting.
-    function test_assignedNamespaces_emptyBeforeAnySeat() public view {
+    function test_assignedOrigins_emptyBeforeAnySeat() public view {
         assertEq(oa.assignedNamespaceCount(), 0);
-        assertEq(oa.assignedNamespaces(0, 10).length, 0);
+        assertEq(_ids(0, 10).length, 0);
     }
 
     /// The namespace enters the index on its 0→1 transition — the first seat.
-    function test_assignedNamespaces_seatedOnFirstOrigin() public {
+    function test_assignedOrigins_seatedOnFirstOrigin() public {
         _vet(publisher);
         assertEq(oa.assignedNamespaceCount(), 0, "vetting alone seats nothing");
 
         _seat(opA);
 
         assertEq(oa.assignedNamespaceCount(), 1);
-        assertEq(oa.assignedNamespaces(0, 10)[0], NS);
+        assertEq(_ids(0, 10)[0], NS);
     }
 
     /// The key set tracks "has origins", not "was ever assigned": a second seat
     /// does not duplicate the key, it survives removal of one operator, and is
     /// withdrawn only when the last one goes.
-    function test_assignedNamespaces_withdrawnOnlyWhenSetEmpties() public {
+    function test_assignedOrigins_withdrawnOnlyWhenSetEmpties() public {
         _vetAndSeatBoth();
         assertEq(oa.assignedNamespaceCount(), 1, "two seats, one key");
 
@@ -905,7 +910,7 @@ contract OriginAssignmentTest is Test {
 
     /// The permissionless prune path must maintain the index too, or a fully
     /// pruned namespace would linger in the enumeration forever.
-    function test_assignedNamespaces_prunePathWithdrawsWhenEmptied() public {
+    function test_assignedOrigins_prunePathWithdrawsWhenEmptied() public {
         _vetAndSeatBoth();
         opReg.setRegistered(opA, false);
         opReg.setRegistered(opB, false);
@@ -918,7 +923,7 @@ contract OriginAssignmentTest is Test {
 
     /// Same pagination contract as the other enumeration views, including the
     /// `type(uint256).max` clamp.
-    function test_assignedNamespaces_pagination() public {
+    function test_assignedOrigins_pagination() public {
         _vet(publisher);
         registry.setNamespaceCount(publisher, 3);
         for (uint256 ns = 1; ns <= 3; ++ns) {
@@ -928,18 +933,18 @@ contract OriginAssignmentTest is Test {
         }
 
         assertEq(oa.assignedNamespaceCount(), 3);
-        assertEq(oa.assignedNamespaces(0, 2).length, 2);
-        assertEq(oa.assignedNamespaces(2, 2).length, 1);
-        assertEq(oa.assignedNamespaces(3, 1).length, 0);
-        assertEq(oa.assignedNamespaces(0, 0).length, 0);
-        assertEq(oa.assignedNamespaces(0, type(uint256).max).length, 3);
+        assertEq(_ids(0, 2).length, 2);
+        assertEq(_ids(2, 2).length, 1);
+        assertEq(_ids(3, 1).length, 0);
+        assertEq(_ids(0, 0).length, 0);
+        assertEq(_ids(0, type(uint256).max).length, 3);
     }
 
     /// Removal is swap-and-pop, so paging after one is where an off-by-one drops
     /// a namespace — and a dropped id is a namespace whose origins the node
     /// never learns at bootstrap. Asserted as a SET: order is explicitly not
     /// stable across mutations.
-    function test_assignedNamespaces_pagesCorrectlyAfterARemoval() public {
+    function test_assignedOrigins_pagesCorrectlyAfterARemoval() public {
         _vet(publisher);
         registry.setNamespaceCount(publisher, 3);
         for (uint256 ns = 1; ns <= 3; ++ns) {
@@ -952,12 +957,69 @@ contract OriginAssignmentTest is Test {
         oa.removeOrigin(2, opA);
 
         assertEq(oa.assignedNamespaceCount(), 2);
-        uint256 first = oa.assignedNamespaces(0, 1)[0];
-        uint256 second = oa.assignedNamespaces(1, 1)[0];
+        uint256 first = _ids(0, 1)[0];
+        uint256 second = _ids(1, 1)[0];
         assertTrue(first != second, "pages must not repeat an id");
         assertTrue(first == 1 || first == 3, "only 1 and 3 remain");
         assertTrue(second == 1 || second == 3, "only 1 and 3 remain");
-        assertEq(oa.assignedNamespaces(2, 1).length, 0);
+        assertEq(_ids(2, 1).length, 0);
+    }
+
+    /// Every entry equals the `getOrigins` read of its id, a suspended
+    /// namespace's empty one included, so a page stands for one read per id.
+    function test_assignedOrigins_matchesGetOrigins() public {
+        _vetAndSeatBoth();
+        for (uint256 ns = 2; ns <= 3; ++ns) {
+            registry.setOwner(ns, publisher);
+            vm.prank(publisher);
+            oa.addOrigin(ns, opC);
+        }
+        _grantEmergency();
+        _suspend(2);
+
+        (uint256[] memory ids, address[][] memory origins) = oa.assignedOrigins(0, 10);
+        assertEq(ids.length, 3, "a suspended namespace stays enumerated");
+        assertEq(origins.length, 3);
+        for (uint256 i = 0; i < 3; ++i) {
+            assertEq(ids[i], i + 1);
+            assertEq(origins[i], oa.getOrigins(ids[i]));
+        }
+        assertEq(origins[0].length, 2);
+        assertEq(origins[1].length, 0, "suspended seats do not count");
+        assertEq(origins[2].length, 1);
+
+        (ids, origins) = oa.assignedOrigins(2, 10);
+        assertEq(ids.length, 1, "limit clamps to the tail");
+        assertEq(ids[0], 3);
+        assertEq(origins[0][0], opC);
+    }
+
+    /// A node's full page of full namespaces, read cold, stays below 10M gas,
+    /// well inside the 50M an RPC provider commonly allows one `eth_call`.
+    /// `nodePage` is the page the node and the CLI ask for
+    /// (`ASSIGNED_ORIGINS_PAGE` in `crates/incentive`).
+    function test_assignedOrigins_fullPageGas() public {
+        uint256 nodePage = 256;
+        uint256 cap = oa.MAX_ORIGINS_PER_NAMESPACE();
+        _vet(publisher);
+        for (uint256 ns = 1; ns <= nodePage; ++ns) {
+            registry.setOwner(ns, publisher);
+            for (uint256 i = 0; i < cap; ++i) {
+                address op = address(uint160(ns * 1000 + i));
+                opReg.setRegistered(op, true);
+                vm.prank(publisher);
+                oa.addOrigin(ns, op);
+            }
+        }
+
+        vm.cool(address(oa));
+        uint256 g = gasleft();
+        (uint256[] memory ids, address[][] memory origins) = oa.assignedOrigins(0, nodePage);
+        g -= gasleft();
+        emit log_named_uint("assignedOrigins: gas of a full page", g);
+        assertEq(ids.length, nodePage);
+        assertEq(origins[nodePage - 1].length, cap);
+        assertLt(g, 10_000_000);
     }
 
     // -----------------------------------------------------------------

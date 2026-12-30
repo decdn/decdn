@@ -232,36 +232,19 @@ jobs:
     name: Verify release
     needs: tag
     runs-on: ubuntu-latest
-    # Mirrors ci.yml's workflow-level env. rust-cache hashes every
-    # `CARGO*`/`RUST*` variable into its restore key, so the `clippy` partition
-    # restored below only hits when this env matches the env at ci.yml's clippy
-    # rust-cache step. Change the two together.
     env:
       RUST_BACKTRACE: 1
+    # This job restores no compiler or package cache: other runs write those,
+    # and a maintainer signs what this run builds.
     steps:
-      # Full history and tags: the semver baseline below lists the prior
-      # release tags, and cargo-semver-checks checks out the chosen tag's
-      # commit. A shallow checkout has neither.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
           components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          # Reuse the `clippy` partition rather than a `release` one: the
-          # pre-release verification below runs the same
-          # `cargo clippy --workspace --all-targets` as ci.yml's clippy job, so
-          # the artifacts match. A `release` partition would never hit: a cache
-          # saved on a tag push is scoped to that tag, so no later release can
-          # restore it, and no job in ci.yml writes that key.
-          shared-key: clippy
-          save-if: false
 
       # Each pinned tool is a version the pinned install-action's manifest lists,
       # which is what makes it check the download's sha256. `fallback: none`
@@ -300,81 +283,6 @@ jobs:
       # builds fine in-tree and fails for every `cargo install` user).
       - name: Verify every crate packages and builds standalone
         run: cargo publish --workspace --dry-run --locked --allow-dirty
-
-      # Baseline = the highest v* tag that does not point at HEAD, rather than
-      # the crates.io registry baseline. Publishing is a post-signing step
-      # (publish-crates.yml) that can fail partway, so the registry is not a
-      # reliable record of the previous release — and the tag baseline needs
-      # no registry round-trip and works before the first publish. The first
-      # release has no prior tag, so semver-checks is skipped then (nothing to
-      # compare against).
-      - name: Determine semver baseline
-        id: baseline
-        env:
-          VERSION: ${{ needs.tag.outputs.version }}
-        run: |
-          # Highest v* tag that does NOT point at HEAD. The checkout is the
-          # tagged commit, so the release tag itself always points at HEAD;
-          # skipping tags on HEAD is what makes this resolve to the *previous*
-          # release rather than comparing the revision against itself.
-          HEAD_SHA=$(git rev-parse HEAD)
-          PREV=""
-          # A separate assignment, not `for t in $(...)`: `-e` aborts on a
-          # failed assignment but ignores a failed substitution in a `for`
-          # list, which would leave PREV empty and skip semver-checks exactly
-          # as if this were the first release.
-          TAGS=$(git tag --list 'v[0-9]*' --sort=-v:refname)
-          for t in $TAGS; do
-            # The glob is far looser than the version format below assumes, so
-            # apply the same strict semver filter used on the triggering tag.
-            # An odd tag like `v1.2` or `v0-wip` would otherwise become the
-            # baseline and feed garbage to the major/minor comparison.
-            [[ "${t#v}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || continue
-            # Capture rather than inlining: `-e` is suspended inside an `if`
-            # condition, so a rev-list failure on a dangling tag would yield an
-            # empty string, compare unequal, and silently become the baseline.
-            sha=$(git rev-list -n1 "$t") || {
-              echo "::error::cannot resolve tag $t"; exit 1; }
-            if [ "$sha" != "$HEAD_SHA" ]; then
-              PREV="$t"
-              break
-            fi
-          done
-          if [ -z "$PREV" ]; then
-            echo "has_baseline=false" >> "$GITHUB_OUTPUT"
-            echo "breaking=false" >> "$GITHUB_OUTPUT"
-            echo "No prior release tag; skipping semver-checks."
-            exit 0
-          fi
-          echo "rev=$PREV" >> "$GITHUB_OUTPUT"
-          echo "has_baseline=true" >> "$GITHUB_OUTPUT"
-
-          # A major bump is expected to break; so is a minor bump while the
-          # major is 0, which cargo treats as the breaking component for 0.x.
-          # Running semver-checks across either is noise, so skip it there.
-          PREV_VERSION="${PREV#v}"
-          CUR_MAJOR="${VERSION%%.*}"
-          PREV_MAJOR="${PREV_VERSION%%.*}"
-          CUR_MINOR=$(echo "$VERSION" | cut -d. -f2)
-          PREV_MINOR=$(echo "$PREV_VERSION" | cut -d. -f2)
-          if [ "$CUR_MAJOR" != "$PREV_MAJOR" ] ||
-             { [ "$CUR_MAJOR" = "0" ] && [ "$CUR_MINOR" != "$PREV_MINOR" ]; }; then
-            echo "breaking=true" >> "$GITHUB_OUTPUT"
-            echo "$PREV_VERSION -> $VERSION is a breaking bump; skipping semver-checks."
-          else
-            echo "breaking=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      # The action installs the `stable` toolchain and the newest
-      # cargo-semver-checks release on every run, so it always reads the
-      # current rustdoc JSON format. That download is not pinned; it runs under
-      # this job's read-only token.
-      - name: cargo semver-checks
-        if: ${{ steps.baseline.outputs.has_baseline == 'true' && steps.baseline.outputs.breaking == 'false' }}
-        uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2.10
-        with:
-          feature-group: default-features
-          baseline-rev: ${{ steps.baseline.outputs.rev }}
 
   # Created as a draft. Draft assets require authentication to download, so the
   # archives are not publicly reachable until sign-release.sh publishes them.
@@ -774,6 +682,19 @@ jobs:
         shell: bash
         run: printf '%s\n' "$GITHUB_SHA" > source-commit.txt
 
+      # The run's own copy of the two files, beside the image digests and SBOMs
+      # the later jobs keep. sign-release.sh compares the draft with these.
+      # `overwrite`, so a re-run of this job leaves one artifact of the name.
+      - name: Keep the manifest with the run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-manifest
+          path: |
+            artifacts/SHA256SUMS
+            artifacts/source-commit.txt
+          if-no-files-found: error
+          overwrite: true
+
       # A re-run of this job after the release is published must not replace
       # assets a maintainer has signed.
       - name: Upload to draft release
@@ -853,6 +774,9 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
+          # As for QEMU above: a buildx binary this action downloads does not
+          # come from the Actions cache.
+          cache-binary: false
           driver-opts: image=moby/buildkit:v0.33.1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
 
       # Each Linux artifact carries both archives; the unpack step below names
@@ -965,6 +889,8 @@ jobs:
           name: image-${{ matrix.target }}
           path: image/${{ matrix.target }}-image-digest.txt
           if-no-files-found: error
+          # As for release-manifest: sign-release.sh compares this copy too.
+          overwrite: true
 
   # Scans each pushed image by digest in the release package — the untagged
   # manifest is already there, it just has no tag pointing at it yet. A job of
@@ -1026,6 +952,8 @@ jobs:
           name: sbom-${{ matrix.target }}
           path: ${{ matrix.target }}-${{ needs.tag.outputs.version }}-sbom.spdx.json
           if-no-files-found: error
+          # As for release-manifest: sign-release.sh compares this copy too.
+          overwrite: true
 
   # Attaches every image's SBOM and digest file to the draft. Runs once all
   # images are pushed and scanned, and only `gh` holds its write token.

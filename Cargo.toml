@@ -225,7 +225,7 @@ cap-std = "4"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 indexmap = "2"
 rand = "0.10"
-rpassword = "7"
+rpassword = "8"
 url = "2"
 zeroize = "1"
 

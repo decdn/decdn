@@ -272,7 +272,7 @@ pub async fn self_lookup(
 /// such failure is a warning and later ones are debug lines, so an
 /// unreachable seed set does not flood the log. A node that leaves the set
 /// and joins again runs the self-lookup again. Each change of participation
-/// is logged, because it starts or stops the node's `Store` and
+/// is logged, because it starts or stops the node's `BatchStore` and
 /// bucket-refresh traffic.
 //
 // Flat per-tick state machine: leave, join, then lookup.
@@ -307,15 +307,15 @@ pub async fn run_join_lookup(
                 let active_now = participating_set.is_active(&self_node_id);
                 if was_active && !active_now {
                     tracing::warn!(
-                        "dht: this node left the participating set; it sends no Store, \
+                        "dht: this node left the participating set; it sends no BatchStore, \
                          self-lookup or bucket refresh until it participates again"
                     );
                     lookup_done = false;
                     warned = false;
                 } else if !was_active && active_now {
                     tracing::info!(
-                        "dht: this node joined the participating set; Store and bucket \
-                         refresh start at their next scheduled run"
+                        "dht: this node joined the participating set; BatchStore and \
+                         bucket refresh start at their next scheduled run"
                     );
                 }
                 was_active = active_now;

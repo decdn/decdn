@@ -675,7 +675,7 @@ pub async fn status(args: &cli::StatusArgs, global_config: Option<&Path>) -> any
         let body = StatusJson {
             status: &parsed,
             seat: match &seat {
-                Ok(s) => SeatRead::Ok(s.view()),
+                Ok(s) => SeatRead::Ok(Box::new(s.view())),
                 Err(reason) => SeatRead::Unavailable {
                     reason: reason.clone(),
                 },

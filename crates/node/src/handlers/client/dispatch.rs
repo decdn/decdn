@@ -973,10 +973,13 @@ impl ClientHandler {
                 }
             }
 
-            // The network miss path (ADR 005 § Discovery opens) runs only for a
+            // The network miss path (ADR 005 § Pull-through) runs only for a
             // requester that is not a participating operator: a node that pulls
             // for another node would chain proxies and close pull loops among
-            // partial holders. A participating operator, and any requester of a
+            // partial holders. The address the requester's binding proved
+            // decides, with the NodeId that address claims: a node binds each
+            // upstream open, and a NodeId claim alone is any operator's
+            // statement. A participating operator, and any requester of a
             // node with no pull-through wired, get a refusal at once, with no
             // pool, chain or upstream work: `NotFound`, or `InternalError` when
             // the own-origin probe above hit a fault (#1129). The refusal
@@ -985,7 +988,10 @@ impl ClientHandler {
             // blocks.
             let no_miss_path = match self.pull_through_origin.as_ref() {
                 None => Err(MissPath::NoPullThrough),
-                Some(origin) if origin.is_participating(client_node_id.0) => {
+                Some(origin)
+                    if verified_client
+                        .is_some_and(|op| origin.is_participating(&op, client_node_id.0)) =>
+                {
                     Err(MissPath::ParticipatingRequester)
                 }
                 Some(origin) => Ok(origin),

@@ -3,35 +3,39 @@
 //! When a hash becomes advertisable — a whole-blob commit, or a ranged
 //! admit that completes a discovery block
 //! ([`decdn_cache::CacheEngine::subscribe_inserts`]) — and has not announced
-//! yet, the scheduler eagerly publishes it to its K+3 closest peers with
-//! per-hash `StoreRequest`s (a size-1 batch buys nothing) and schedules its
-//! next republish. A hash that has announced waits for its cycle, which
+//! yet, the scheduler puts it ahead of every due record
+//! ([`RepublishScheduler::schedule_first`]), so the next drain cycle publishes
+//! it. A hash that has announced waits for its own due time, and that cycle
 //! carries its widened coverage.
 //!
 //! It sends only while this node participates (see [`run_republish`]).
 //!
-//! On a periodic per-record jittered timer the scheduler:
+//! On a 1 s tick, and at least [`CYCLE_MIN_SPACING`] after the previous
+//! cycle, the scheduler runs one drain cycle (ADR 022 §STORE Flow "Drain
+//! cycle"):
 //!
-//!  1. Drains every record whose republish window has come due. On a
-//!     tick where one has, it also drains the records due within
-//!     [`REPUBLISH_LOOKAHEAD`], in due order, while no receiver's set
-//!     passes [`LOOKAHEAD_RECEIVER_CAP`] (ADR 022 §STORE Flow "Drain
-//!     cycle"). It keeps those still held in the cache. Per-record jitter spreads due times so thinly that a
-//!     1 s tick alone holds about one hash; the look-ahead is what gives
-//!     a steady-state batch more than one.
+//!  1. Takes the due records in due order, and then the records due within
+//!     [`REPUBLISH_LOOKAHEAD`], while no receiver's set passes
+//!     [`RECEIVER_CYCLE_CAP`]. It keeps those still held in the cache.
+//!     Per-record jitter spreads due times so thinly that a 1 s tick alone
+//!     holds about one hash; the look-ahead is what gives a steady-state
+//!     batch more than one.
 //!  2. Groups the drained hashes by receiver — each hash's K+3 closest
 //!     peers — so all hashes bound for one receiver ride a single
-//!     `BatchStoreRequest { hashes, holder: self }`, split at the
-//!     [`MAX_BATCH_STORE_HASHES`] wire cap. This is one RPC per
+//!     `BatchStoreRequest { entries, holder: self }`: one RPC per
 //!     publisher-receiver pair per cycle (ADR 022 §STORE Flow Batched
-//!     STORE & §DHT Bandwidth Analysis). Every DHT node implements
-//!     `BatchStore`, so there is no per-hash fallback.
+//!     STORE).
 //!  3. Schedules the next republish at `now + uniform(30 min, 50 min)`
 //!     per ADR 022 §STORE Flow step 3. Jitter is drawn independently
 //!     per record so the next republish window for a given hash is
 //!     not predictable from outside the publisher. Taking a record early
 //!     only shortens its refresh gap: the draw keeps it at or below
 //!     50 min, and [`REPUBLISH_LOOKAHEAD`] keeps it at or above 25 min.
+//!     A backlog lengthens the gap by the time the record waits for its
+//!     turn (`RepublishScheduler::lag`).
+//!  4. Sends the batches of one cycle at least [`CYCLE_MIN_SPACING`] after
+//!     those of another, and retries a record that no receiver accepted
+//!     after a short, growing delay ([`RETRY_BASE`]).
 //!
 //! Cold-start (ADR 022 §Bootstrap "Cold-start re-publish scheduling"):
 //! a node booting with C cached blobs draws the first republish offset
@@ -53,13 +57,14 @@
 //! reason it is at boot.
 //!
 //! Implementation: a single tokio task drives all records via a
-//! `BinaryHeap<(due_at, hash)>` and a 1 s ticker. The heap is small (one
-//! entry per cached blob, capped by the cache's blob count). Sending does
-//! not hold the heap mutex; a drain cycle's batches go out in a spawned
-//! task so a slow receiver doesn't stall the rest of the schedule.
+//! `BinaryHeap<(due_at, hash)>`, a queue of new hashes and a 1 s ticker. Both
+//! are small (one live entry per cached blob, capped by the cache's blob
+//! count). Sending does not hold their mutex; a drain cycle's batches go out
+//! in a spawned task so a slow receiver doesn't stall the rest of the
+//! schedule.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -67,6 +72,7 @@ use decdn_client::Connections;
 use iroh::{EndpointAddr, PublicKey};
 use rand::RngExt;
 use tokio::sync::broadcast;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::attestations::Attestations;
@@ -74,6 +80,7 @@ use crate::dht::chain_projection::with_lock;
 use crate::dht::client;
 use crate::dht::participating_set::ParticipatingSet;
 use crate::dht::routing::{NodeId, RoutingTable};
+use crate::warn_throttle::WarnThrottle;
 use decdn_protocol::ContentHash;
 use decdn_protocol::Coverage;
 use decdn_protocol::OriginAttestation;
@@ -103,26 +110,83 @@ pub const COLD_START_MAX: Duration = Duration::from_mins(40);
 /// which caps the extra refresh load the look-ahead adds.
 pub const REPUBLISH_LOOKAHEAD: Duration = Duration::from_mins(5);
 
-/// The most hashes one receiver's set holds once the look-ahead has pulled
-/// records forward (ADR 022 §STORE Flow "Drain cycle"). A full batch fits the
-/// 40-token per-peer burst of ADR 022 §DHT Rate Limiting with 8 tokens to
-/// spare for the same publisher's lookups and eager `Store`s. Records already
-/// due are not held to it.
-pub const LOOKAHEAD_RECEIVER_CAP: usize = 32;
+/// The most hashes one drain cycle sends one receiver (ADR 022 §STORE Flow
+/// "Drain cycle"). A full batch fits the 40-token per-peer burst of ADR 022
+/// §DHT Rate Limiting with 8 tokens to spare for the same publisher's lookups.
+pub const RECEIVER_CYCLE_CAP: usize = 32;
 
-/// The shortest time between a drain cycle and a later cycle that pulls
-/// records forward (ADR 022 §STORE Flow "Drain cycle"). The per-receiver cap
-/// bounds one cycle, not two a second apart: after a backlog empties a
-/// receiver's per-peer bucket, a look-ahead batch on the next tick would find
-/// about 20 tokens and have its tail refused. At the 20-token/s per-peer
-/// refill, 2 s refill the whole 40-token burst.
-pub const LOOKAHEAD_MIN_SPACING: Duration = Duration::from_secs(2);
+/// The most new hashes one drain cycle sends one receiver while a refresh is
+/// overdue (ADR 022 §STORE Flow "Drain cycle"). New hashes go first, so
+/// without this bound a steady stream of them would hold every refresh back
+/// until the records expire.
+pub const NEW_HASH_SHARE: usize = RECEIVER_CYCLE_CAP / 2;
+
+/// The time between two drain cycles (ADR 022 §STORE Flow "Drain cycle"). The
+/// per-receiver cap bounds one cycle, not two a second apart: a receiver
+/// refuses the tail of a batch its per-peer bucket does not cover. At the
+/// 20-token/s per-peer refill, 2 s return more than the [`RECEIVER_CYCLE_CAP`]
+/// tokens a cycle takes. It spaces both the planning of cycles
+/// (`plan_cycle`) and the sending of their batches (`SendGate`).
+pub const CYCLE_MIN_SPACING: Duration = Duration::from_secs(2);
+
+/// How far below [`CYCLE_MIN_SPACING`] two cycles may lie. The 1 s ticker
+/// fires a few milliseconds early or late, so the second tick after a cycle
+/// can measure just under 2 s; without a tolerance that cycle waits a third
+/// second.
+const CYCLE_SPACING_TOLERANCE: Duration = Duration::from_millis(200);
+
+/// The delay before the first retry of a record that no receiver accepted (ADR
+/// 022 §STORE Flow "Retry"). Each retry waits twice as long as the one before
+/// it, plus a jitter of up to the same length again.
+pub const RETRY_BASE: Duration = Duration::from_mins(1);
+
+/// The retries a record gets before it waits for its ordinary republish. The
+/// fifth waits 16 to 32 minutes, so a sixth would come no earlier than that
+/// republish.
+pub const MAX_RETRIES: u32 = 5;
+
+/// How late the publisher may run before records expire at their receivers:
+/// the 1 h record TTL less the longest drawn republish gap.
+const LAG_WARN: Duration = Duration::from_mins(10);
+
+/// One line per window while the publisher runs later than [`LAG_WARN`].
+static LAG_WARN_THROTTLE: WarnThrottle = WarnThrottle::new(Duration::from_mins(10));
 
 // A record rescheduled at `now + STEADY_STATE_MIN` must fall outside the
 // look-ahead, or every cycle would pull it forward again.
 const _: () = assert!(REPUBLISH_LOOKAHEAD.as_secs() < STEADY_STATE_MIN.as_secs());
-// A look-ahead set fits in one `BatchStore`.
-const _: () = assert!(LOOKAHEAD_RECEIVER_CAP <= MAX_BATCH_STORE_HASHES);
+// A receiver's set fits in one `BatchStore`.
+const _: () = assert!(RECEIVER_CYCLE_CAP <= MAX_BATCH_STORE_HASHES);
+// New hashes and refreshes each keep a share of a cycle.
+const _: () = assert!(0 < NEW_HASH_SHARE && NEW_HASH_SHARE < RECEIVER_CYCLE_CAP);
+
+/// The authoritative due time of a new hash
+/// ([`RepublishScheduler::schedule_first`]): no wall-clock due time is this
+/// early.
+const NEW_DUE_US: u64 = 0;
+
+/// The turn in which a drain cycle offers a hash to its admission rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// A new hash, inside the share new hashes get ahead of the refreshes.
+    New,
+    /// A record whose due time has passed, or a new hash that takes the room
+    /// the due records left.
+    Due,
+    /// A record pulled forward from the look-ahead window.
+    Ahead,
+}
+
+impl Turn {
+    /// How many hashes a receiver's set may hold for this turn to add one.
+    /// New hashes come first, so their bound counts new hashes alone.
+    const fn receiver_cap(self) -> usize {
+        match self {
+            Self::New => NEW_HASH_SHARE,
+            Self::Due | Self::Ahead => RECEIVER_CYCLE_CAP,
+        }
+    }
+}
 
 /// Per-record scheduler entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,10 +214,89 @@ impl Ord for Entry {
     }
 }
 
-/// Schedule a single republish for `hash`. Used by the
-/// `subscribe_inserts` event loop and by cold-start startup.
-fn schedule_at(heap: &mut BinaryHeap<Reverse<Entry>>, hash: ContentHash, due_us: u64) {
-    heap.push(Reverse(Entry { due_us, hash }));
+/// The hashes that wait for a drain cycle. An entry in either queue counts
+/// only while the scheduler's authoritative due time agrees with it; any other
+/// is a tombstone.
+#[derive(Debug, Default)]
+struct Queue {
+    /// Hashes with a wall-clock due time, the earliest on top.
+    timed: BinaryHeap<Reverse<Entry>>,
+    /// New hashes in arrival order, each with its arrival time in
+    /// microseconds since `UNIX_EPOCH`.
+    new: VecDeque<(ContentHash, u64)>,
+}
+
+impl Queue {
+    /// Queue `hash` for `due_us`.
+    fn push(&mut self, hash: ContentHash, due_us: u64) {
+        self.timed.push(Reverse(Entry { due_us, hash }));
+    }
+
+    /// The new hash that has waited longest, and its arrival time.
+    fn first_new(&mut self, scheduled: &HashMap<ContentHash, u64>) -> Option<(ContentHash, u64)> {
+        while let Some(&(hash, since_us)) = self.new.front() {
+            if scheduled.get(&hash) == Some(&NEW_DUE_US) {
+                return Some((hash, since_us));
+            }
+            self.new.pop_front();
+        }
+        None
+    }
+
+    /// The live entry with the earliest due time.
+    fn first_timed(&mut self, scheduled: &HashMap<ContentHash, u64>) -> Option<Entry> {
+        while let Some(&Reverse(entry)) = self.timed.peek() {
+            if scheduled.get(&entry.hash) == Some(&entry.due_us) {
+                return Some(entry);
+            }
+            self.timed.pop();
+        }
+        None
+    }
+
+    /// Move new hashes into `cycle` until `admit` refuses one. Returns whether
+    /// it refused none.
+    fn take_new(
+        &mut self,
+        scheduled: &mut HashMap<ContentHash, u64>,
+        turn: Turn,
+        admit: &mut impl FnMut(&ContentHash, Turn) -> bool,
+        cycle: &mut Vec<ContentHash>,
+    ) -> bool {
+        while let Some((hash, _)) = self.first_new(scheduled) {
+            if !admit(&hash, turn) {
+                return false;
+            }
+            self.new.pop_front();
+            scheduled.remove(&hash);
+            cycle.push(hash);
+        }
+        true
+    }
+
+    /// Move the hashes due by `until_us` into `cycle`, in due order, until
+    /// `admit` refuses one. Returns whether it refused none.
+    fn take_timed(
+        &mut self,
+        scheduled: &mut HashMap<ContentHash, u64>,
+        until_us: u64,
+        turn: Turn,
+        admit: &mut impl FnMut(&ContentHash, Turn) -> bool,
+        cycle: &mut Vec<ContentHash>,
+    ) -> bool {
+        while let Some(Entry { due_us, hash }) = self.first_timed(scheduled) {
+            if due_us > until_us {
+                break;
+            }
+            if !admit(&hash, turn) {
+                return false;
+            }
+            self.timed.pop();
+            scheduled.remove(&hash);
+            cycle.push(hash);
+        }
+        true
+    }
 }
 
 /// Wall-clock now in microseconds since `UNIX_EPOCH`. Matches the
@@ -178,12 +321,11 @@ fn jitter_us(lo: Duration, hi: Duration) -> u64 {
     rng.random_range(lo_us..=hi_us)
 }
 
-/// Republish-scheduler handle. Owns the per-hash heap and the abort
-/// signal so the runtime can stop it on shutdown.
+/// Republish-scheduler handle. Owns the per-hash queues.
 ///
 /// # The authoritative-due invariant
 ///
-/// A `BinaryHeap` cannot remove or reschedule an interior entry, so any
+/// A `Queue` cannot remove or reschedule an interior entry, so any
 /// rescheduling leaves the old entry behind as a tombstone. `scheduled` is
 /// therefore the authority: it maps each live hash to the ONE `due_us` that
 /// counts, and `drain_cycle` discards a popped entry whose `due_us`
@@ -194,18 +336,19 @@ fn jitter_us(lo: Duration, hi: Duration) -> u64 {
 /// [`Self::unschedule`] followed by a later re-seed.
 #[allow(missing_debug_implementations)]
 pub struct RepublishScheduler {
-    heap: Arc<Mutex<BinaryHeap<Reverse<Entry>>>>,
+    queue: Arc<Mutex<Queue>>,
     /// Live hash -> its authoritative `due_us`. A hash absent here has no
-    /// live entry, whatever the heap still holds.
+    /// live entry, whatever the queues still hold.
     scheduled: Arc<Mutex<HashMap<ContentHash, u64>>>,
-    /// Hashes a peer accepted a `Store` with non-empty coverage for, from an
-    /// eager publish or a drain cycle's `BatchStore`. This, not
-    /// `scheduled`, is what dedupes the eager publish on cache events. A bulk
-    /// seed schedules hashes that have published nothing yet — a partial that
-    /// covered no block when the seed walked it — and the block it completes
-    /// before its due time must still publish at once. [`Self::unschedule`]
-    /// clears the mark.
+    /// Hashes a peer accepted a record for. This, not `scheduled`, is what
+    /// dedupes the first publish on cache events. A bulk seed schedules hashes
+    /// that have published nothing yet — a partial that covered no block when
+    /// the seed walked it — and the block it completes before its due time must
+    /// still publish at once. [`Self::unschedule`] clears the mark.
     announced: Arc<Mutex<HashSet<ContentHash>>>,
+    /// How many times in a row no peer accepted a record for a hash.
+    /// [`Self::mark_announced`] and [`Self::unschedule`] clear the count.
+    refusals: Arc<Mutex<HashMap<ContentHash, u32>>>,
 }
 
 impl RepublishScheduler {
@@ -213,9 +356,10 @@ impl RepublishScheduler {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            heap: Arc::new(Mutex::new(BinaryHeap::new())),
+            queue: Arc::new(Mutex::new(Queue::default())),
             scheduled: Arc::new(Mutex::new(HashMap::new())),
             announced: Arc::new(Mutex::new(HashSet::new())),
+            refusals: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -237,11 +381,58 @@ impl RepublishScheduler {
     /// superseding any due time it already has.
     ///
     /// A fresh draw per cycle is ADR 022 §STORE Flow step 3. Superseding is
-    /// safe because the displaced heap entry no longer matches the
+    /// safe because the displaced queue entry no longer matches the
     /// authoritative due time and `drain_cycle` discards it.
     pub fn schedule_steady(&self, hash: ContentHash) {
         let offset = jitter_us(STEADY_STATE_MIN, STEADY_STATE_MAX);
         self.schedule_with_offset(hash, offset);
+    }
+
+    /// Schedule `hash` as a new hash: ahead of the due records, within the
+    /// share new hashes get ([`NEW_HASH_SHARE`]). It supersedes any due time
+    /// the hash has. A hash that already waits as new keeps its place.
+    ///
+    /// The cache-event path uses this for a hash that has not announced. Due
+    /// now is not enough: a cycle drains in due order, so during a backlog a
+    /// hash due now waits behind every overdue record.
+    pub fn schedule_first(&self, hash: ContentHash) {
+        self.with_slots(|queue, scheduled| {
+            if scheduled.insert(hash, NEW_DUE_US) != Some(NEW_DUE_US) {
+                queue.new.push_back((hash, now_us()));
+            }
+        });
+    }
+
+    /// Bring `hash` forward after a cycle in which no peer accepted its
+    /// record: to [`RETRY_BASE`] from now after the first refusal in a row,
+    /// twice that after the second, and so on, each plus a jitter of up to the
+    /// same length again. After [`MAX_RETRIES`] retries it keeps its ordinary
+    /// due time, so peers that refuse every record are not asked at the retry
+    /// rate for ever.
+    ///
+    /// A hash that left the schedule stays out, and one that is due sooner
+    /// keeps its due time: a cache event may have named it since the cycle.
+    fn schedule_retry(&self, hash: ContentHash) {
+        let earlier = with_lock(&self.refusals, "dht republish refusals", |refusals| {
+            let count = refusals.entry(hash).or_insert(0);
+            let earlier = *count;
+            *count = count.saturating_add(1);
+            earlier
+        });
+        if earlier >= MAX_RETRIES {
+            return;
+        }
+        let delay = RETRY_BASE.saturating_mul(1 << earlier);
+        let offset = jitter_us(delay, delay.saturating_mul(2));
+        self.with_slots(|queue, scheduled| {
+            let due_us = now_us().saturating_add(offset);
+            if let Some(current) = scheduled.get_mut(&hash)
+                && *current > due_us
+            {
+                *current = due_us;
+                queue.push(hash, due_us);
+            }
+        });
     }
 
     /// Schedule `hash` with the steady-state jitter window (30–50 min) only if
@@ -255,15 +446,22 @@ impl RepublishScheduler {
         self.schedule_if_absent(hash, offset)
     }
 
-    /// Record that a peer accepted a `Store` with non-empty coverage for `hash`.
+    /// Record that a peer accepted a record for `hash`.
     pub fn mark_announced(&self, hash: ContentHash) {
         with_lock(&self.announced, "dht republish announced set", |a| {
             a.insert(hash);
         });
+        self.clear_refusals(&hash);
     }
 
-    /// Whether a peer accepted a `Store` with non-empty coverage for `hash`
-    /// since it was last unscheduled.
+    fn clear_refusals(&self, hash: &ContentHash) {
+        with_lock(&self.refusals, "dht republish refusals", |r| {
+            r.remove(hash);
+        });
+    }
+
+    /// Whether a peer accepted a record for `hash` since it was last
+    /// unscheduled.
     #[must_use]
     pub fn is_announced(&self, hash: &ContentHash) -> bool {
         with_lock(&self.announced, "dht republish announced set", |a| {
@@ -305,10 +503,10 @@ impl RepublishScheduler {
     /// Set `hash`'s authoritative due time to `now + offset_us`, replacing any
     /// existing one.
     fn schedule_with_offset(&self, hash: ContentHash, offset_us: u64) {
-        self.with_slots(offset_us, |heap, scheduled, due_us| {
+        self.with_slots(|queue, scheduled| {
+            let due_us = now_us().saturating_add(offset_us);
             scheduled.insert(hash, due_us);
-            schedule_at(heap, hash, due_us);
-            true
+            queue.push(hash, due_us);
         });
     }
 
@@ -319,88 +517,86 @@ impl RepublishScheduler {
     /// "was ever scheduled" — a hash the tick path just drained is absent
     /// again and re-seeds normally.
     fn schedule_if_absent(&self, hash: ContentHash, offset_us: u64) -> bool {
-        self.with_slots(offset_us, |heap, scheduled, due_us| {
+        self.with_slots(|queue, scheduled| {
             if scheduled.contains_key(&hash) {
                 return false;
             }
+            let due_us = now_us().saturating_add(offset_us);
             scheduled.insert(hash, due_us);
-            schedule_at(heap, hash, due_us);
+            queue.push(hash, due_us);
             true
         })
     }
 
-    /// Run `f` under both locks with a freshly computed due time.
+    /// Run `f` under both locks.
     ///
     /// Both guards are held across the read-and-push so a concurrent
     /// `drain_cycle` cannot act on a half-applied change. Acquired
-    /// heap-then-scheduled to match `drain_cycle`'s order — the reverse would
+    /// queue-then-scheduled to match `drain_cycle`'s order — the reverse would
     /// risk deadlocking against it, which is why the [`with_lock`] calls nest
     /// in that order rather than running side by side.
-    fn with_slots<F>(&self, offset_us: u64, f: F) -> bool
+    fn with_slots<F, R>(&self, f: F) -> R
     where
-        F: FnOnce(&mut BinaryHeap<Reverse<Entry>>, &mut HashMap<ContentHash, u64>, u64) -> bool,
+        F: FnOnce(&mut Queue, &mut HashMap<ContentHash, u64>) -> R,
     {
-        let due_us = now_us().saturating_add(offset_us);
-        with_lock(&self.heap, "dht republish heap", |heap| {
+        with_lock(&self.queue, "dht republish queue", |queue| {
             with_lock(
                 &self.scheduled,
                 "dht republish scheduled set",
-                |scheduled| f(heap, scheduled, due_us),
+                |scheduled| f(queue, scheduled),
             )
         })
     }
 
-    /// Drain one republish cycle: every hash whose authoritative due time has
-    /// passed, then — only if at least one has — the hashes due by
-    /// `horizon_us`, in due order, while `admit` accepts them.
+    /// Drain one republish cycle in four turns, while `admit` accepts:
     ///
-    /// `admit(hash, mandatory)` sees every live hash the cycle takes, plus the
-    /// one look-ahead hash it refuses. Every due hash reaches `admit` before
-    /// any look-ahead hash. `mandatory` is `true` for a hash already due: it
-    /// always drains, so `admit` must record it, and its answer is ignored.
-    /// For a look-ahead hash `admit` decides, and the first refusal ends the
-    /// cycle with that hash and every later one still scheduled. The
-    /// look-ahead never runs on its own: pulling hashes forward on a tick with
-    /// nothing due would only shift the whole schedule earlier and batch
-    /// nothing. A `horizon_us` at or below `now_us` turns it off.
+    /// 1. new hashes, in arrival order, as [`Turn::New`];
+    /// 2. hashes whose due time has passed, in due order, as [`Turn::Due`];
+    /// 3. more new hashes, as [`Turn::Due`], once no hash is overdue;
+    /// 4. hashes due by `horizon_us`, in due order, as [`Turn::Ahead`], if the
+    ///    cycle holds a hash already.
     ///
-    /// A popped entry counts only if `scheduled` still names that hash at
-    /// exactly that `due_us`. Anything else is a tombstone left by a
-    /// supersede or an unschedule, and is dropped without reaching `admit`.
+    /// A refusal in turn 1 ends that turn alone: the new hashes used their
+    /// share. A refusal in a later turn ends the cycle. The refused hash and
+    /// every later one stay scheduled, so the refused hash heads its queue in
+    /// the next cycle and no hash overtakes it. The look-ahead never runs on
+    /// its own: pulling hashes forward on a tick with nothing due would only
+    /// shift the whole schedule earlier and batch nothing. A `horizon_us` at
+    /// or below `now_us` turns it off.
+    ///
+    /// A tombstone left by a supersede or an unschedule is dropped without
+    /// reaching `admit`.
     fn drain_cycle<F>(&self, now_us: u64, horizon_us: u64, mut admit: F) -> Vec<ContentHash>
     where
-        F: FnMut(&ContentHash, bool) -> bool,
+        F: FnMut(&ContentHash, Turn) -> bool,
     {
-        let mut out = Vec::new();
-        with_lock(&self.heap, "dht republish heap", |heap| {
-            with_lock(
-                &self.scheduled,
-                "dht republish scheduled set",
-                |scheduled| {
-                    while let Some(Reverse(Entry { due_us, hash })) = heap.peek().copied() {
-                        if due_us > now_us.max(horizon_us) {
-                            break;
-                        }
-                        if scheduled.get(&hash) != Some(&due_us) {
-                            heap.pop();
-                            continue;
-                        }
-                        let mandatory = due_us <= now_us;
-                        if mandatory {
-                            admit(&hash, true);
-                        } else if out.is_empty() || !admit(&hash, false) {
-                            break;
-                        }
-                        heap.pop();
-                        out.push(hash);
-                        // Drop the live entry so the next `schedule_*` for this hash
-                        // re-adds it. The caller re-schedules after publishing.
-                        scheduled.remove(&hash);
-                    }
-                },
-            );
+        let mut cycle = Vec::new();
+        self.with_slots(|queue, scheduled| {
+            queue.take_new(scheduled, Turn::New, &mut admit, &mut cycle);
+            let room = queue.take_timed(scheduled, now_us, Turn::Due, &mut admit, &mut cycle)
+                && queue.take_new(scheduled, Turn::Due, &mut admit, &mut cycle);
+            if room && !cycle.is_empty() {
+                queue.take_timed(scheduled, horizon_us, Turn::Ahead, &mut admit, &mut cycle);
+            }
         });
-        out
+        cycle
+    }
+
+    /// How long the hash that waits longest for its turn has waited at
+    /// `now_us`: since its due time, or since its arrival for a new hash. Zero
+    /// when no hash waits.
+    ///
+    /// Every receiver expires a record one TTL after it arrived, so a lag past
+    /// [`LAG_WARN`] means records expire before their refresh.
+    fn lag(&self, now_us: u64) -> Duration {
+        let oldest = self.with_slots(|queue, scheduled| {
+            let new = queue.first_new(scheduled).map(|(_, since_us)| since_us);
+            let timed = queue.first_timed(scheduled).map(|entry| entry.due_us);
+            new.into_iter().chain(timed).min()
+        });
+        oldest.map_or(Duration::ZERO, |since_us| {
+            Duration::from_micros(now_us.saturating_sub(since_us))
+        })
     }
 
     /// Drain every hash whose authoritative due time has passed, with no
@@ -412,7 +608,7 @@ impl RepublishScheduler {
 
     /// Unschedule `hash` — used when the cache evicts the blob, or holds no
     /// whole block of it. Clears its announced mark, so the next cache event
-    /// for it publishes eagerly again.
+    /// for it goes ahead of the due records again.
     pub fn unschedule(&self, hash: &ContentHash) {
         with_lock(&self.scheduled, "dht republish scheduled set", |s| {
             s.remove(hash);
@@ -420,7 +616,8 @@ impl RepublishScheduler {
         with_lock(&self.announced, "dht republish announced set", |a| {
             a.remove(hash);
         });
-        // The heap entry is left in place; `drain_cycle` discards it, and a
+        self.clear_refusals(hash);
+        // The queue entry is left in place; `drain_cycle` discards it, and a
         // later re-schedule cannot resurrect it because its `due_us` will no
         // longer match the authoritative one.
     }
@@ -628,7 +825,7 @@ struct SweepOutcome {
 /// over the steady-state mean cycle instead of firing as one burst — ADR 022
 /// §Bootstrap makes the single-tick bulk republish non-conforming for exactly
 /// this reason, which is why the sweep goes through the scheduler and never
-/// calls [`publish_batch`] directly.
+/// calls [`Publisher::publish`] directly.
 async fn lag_sweep(
     cache: &decdn_cache::CacheEngine,
     relay_foreign_namespaces: bool,
@@ -698,8 +895,8 @@ struct SweepSlot<'a> {
 ///
 /// Detached, like the batch publish: the store walk costs one `status()` per
 /// blob, and running it on the `select!` loop would stall shutdown and the
-/// eager per-insert publishes. Cancelled on shutdown — the next lag, or the
-/// next boot, re-seeds.
+/// drain cycles. Cancelled on shutdown — the next lag, or the next boot,
+/// re-seeds.
 ///
 /// The cancellation is what keeps a clean restart quiet. The runtime cancels
 /// before it flushes the store, and the `select!` below is `biased` with
@@ -884,11 +1081,11 @@ async fn run_sweep_worker(
 }
 
 /// Long-running task: consumes a [`broadcast::Receiver<Hash>`] from
-/// the cache, drives the scheduler heap, and publishes each hash that has not
-/// announced yet with a `Store` to its K+3 closest peers and each drain cycle
-/// with one `BatchStore` per receiver. Exits on `stop`, or on a closed cache
-/// subscribe channel — which this task's own `CacheEngine`
-/// clone makes unreachable in practice.
+/// the cache, drives the scheduler, and publishes each drain cycle with
+/// one `BatchStore` per receiver. A cache event only schedules: a hash that
+/// has not announced goes ahead of the due records. Exits on `stop`, or on a
+/// closed cache subscribe channel — which this task's own `CacheEngine` clone
+/// makes unreachable in practice.
 ///
 /// `stop` is owned by the runtime, which cancels it before flushing the cache
 /// store. That ordering is what a detached lag sweep needs: the sweep selects
@@ -899,7 +1096,7 @@ async fn run_sweep_worker(
 /// Returns on shutdown so the runtime's `JoinSet` can drain it.
 ///
 /// It sends only while this node participates: every receiver refuses a
-/// `Store` from a node outside the participating set. A node that does not
+/// record from a node outside the participating set. A node that does not
 /// participate still schedules each inserted hash, and each tick still drops
 /// evicted hashes and reschedules held ones, so after a join each held hash
 /// publishes at its next due time.
@@ -926,6 +1123,15 @@ pub async fn run_republish(
     stop: CancellationToken,
 ) {
     let self_node_id = NodeId::from_bytes(*self_id.as_bytes());
+    let publisher = Arc::new(Publisher {
+        conns,
+        self_node_id,
+        cache: cache.clone(),
+        attestations: Arc::clone(&attestations),
+        scheduler: Arc::clone(&scheduler),
+        metrics: Arc::clone(&metrics),
+        gate: SendGate::default(),
+    });
     // One sweep at a time, with a queued re-run rather than a dropped request.
     // A lag is a symptom of sustained commit pressure, so `Lagged` commonly
     // repeats; see `spawn_lag_sweep` for the slot protocol.
@@ -933,7 +1139,7 @@ pub async fn run_republish(
     // Use a relatively short polling interval — the driver wakes on
     // cache-insert events, on the scheduler ticking, OR on the
     // shutdown signal. A 1-second poll keeps the worst-case latency
-    // between "hash became due" and "Store sent" bounded.
+    // between "hash became due" and its drain cycle bounded.
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     let mut last_cycle_us = None;
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -950,40 +1156,26 @@ pub async fn run_republish(
                 match insert {
                     Ok(hash) => {
                         let hash_bytes = ContentHash::from_bytes(*hash.as_bytes());
-                        // ADR 022 §STORE Flow steps 2–3: publish
-                        // *immediately* once the hash becomes advertisable
-                        // (step 2), with the next republish at `T +
-                        // uniform(30, 50) min` (step 3). Without the eager
-                        // publish a freshly-cached blob isn't discoverable
-                        // for up to 50 minutes.
+                        // ADR 022 §STORE Flow "Drain cycle": a hash that has
+                        // not announced goes ahead of the due records, or a
+                        // freshly cached blob isn't discoverable for up to 50
+                        // minutes. This arm only schedules, so a slow receiver
+                        // holds back neither the next event nor the next cycle.
                         //
-                        // Only a hash that has not announced yet publishes: a
-                        // ranged fill announces once per completed block, and
+                        // A ranged fill announces once per completed block, and
                         // an announced hash's coverage widens on its next
                         // cycle (ADR 022 §Content Records and TTL). A hash
                         // whose publish reached no peer stays unannounced, so
-                        // its next event retries.
+                        // its next event puts it ahead again.
                         //
                         // A node that does not participate sends nothing: the
-                        // hash stays unannounced and scheduled.
-                        scheduler.schedule_steady_if_absent(hash_bytes);
+                        // hash waits for a steady-state due time.
                         if !scheduler.is_announced(&hash_bytes)
                             && participating_set.is_active(&self_node_id)
                         {
-                            let accepted = publish_hash(
-                                &conns,
-                                self_node_id,
-                                &routing,
-                                &*participating_set,
-                                &cache,
-                                &attestations,
-                                hash_bytes,
-                            )
-                            .await;
-                            metrics.dht_store_published(accepted);
-                            if accepted > 0 {
-                                scheduler.mark_announced(hash_bytes);
-                            }
+                            scheduler.schedule_first(hash_bytes);
+                        } else {
+                            scheduler.schedule_steady_if_absent(hash_bytes);
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -1025,6 +1217,7 @@ pub async fn run_republish(
             _ = ticker.tick() => {
                 let (due, budget) =
                     plan_cycle(&scheduler, &routing, &*participating_set, now_us(), &mut last_cycle_us);
+                report_lag(scheduler.lag(now_us()), scheduler.len(), &metrics);
                 // ADR 022 §Content Records and TTL: "A node
                 // stops re-publishing when it evicts the blob." Keep only
                 // the still-held hashes; drop evicted ones from the
@@ -1060,9 +1253,10 @@ pub async fn run_republish(
                 if !held.is_empty() {
                     // Re-schedule with the steady-state jitter window first
                     // (ADR 022 §STORE Flow step 3 — fresh jitter draw per record per
-                    // cycle). The reschedule is independent of publish
-                    // outcome, so doing it before the publish lets the
-                    // publish run detached below.
+                    // cycle). Doing it before the publish lets the publish run
+                    // detached below, and an abandoned one still has its next
+                    // turn. A hash that no peer accepts comes forward again
+                    // once the publish ends.
                     for hash in &held {
                         scheduler.schedule_steady(*hash);
                     }
@@ -1075,55 +1269,53 @@ pub async fn run_republish(
                     // Batched STORE) rather than a per-hash fan-out — the
                     // cycle's hashes share receiver sets, which is exactly
                     // what batching folds into a single RPC. The sets are the
-                    // ones the drain admitted, so each look-ahead batch stays
-                    // within the cap. Fire it off the select loop: a slow
-                    // or unreachable receiver would otherwise hold the loop
-                    // for up to (chunks × DHT_CLIENT_TIMEOUT), delaying the
-                    // shutdown signal and eager cache-insert publishes. The
-                    // sweep is best-effort — abandoned on shutdown, retried
-                    // next cycle.
-                    //
-                    // A hash counts as announced only once a peer accepts it
-                    // with non-empty coverage. One that no peer took — no
-                    // routing peers yet, or every receiver refused — stays
-                    // eligible for the eager publish on its next cache event.
-                    let groups = budget.into_groups(&held.into_iter().collect());
-                    let conns = conns.clone();
-                    let cache_cloned = cache.clone();
-                    let attestations = Arc::clone(&attestations);
-                    let metrics = Arc::clone(&metrics);
-                    let scheduler = Arc::clone(&scheduler);
-                    tokio::spawn(async move {
-                        let outcome = publish_batch(
-                            &conns,
-                            self_node_id,
-                            &cache_cloned,
-                            &attestations,
-                            groups,
-                        )
-                        .await;
-                        metrics.dht_store_published(outcome.accepted);
-                        for hash in outcome.announced {
-                            scheduler.mark_announced(hash);
-                        }
-                    });
+                    // ones the drain admitted, so each batch stays within the
+                    // cap. Fire it off the select loop: a slow or unreachable
+                    // receiver would otherwise hold the loop for up to
+                    // DHT_CLIENT_TIMEOUT, delaying the shutdown signal and
+                    // every later cycle. The sweep is best-effort — abandoned
+                    // on shutdown.
+                    let groups = budget.into_groups(&held.iter().copied().collect());
+                    let publisher = Arc::clone(&publisher);
+                    tokio::spawn(async move { publisher.publish(held, groups).await });
                 }
             }
         }
     }
 }
 
+/// Publish how late the publisher runs, and warn once it is late enough for
+/// records to expire before their refresh.
+fn report_lag(lag: Duration, scheduled: usize, metrics: &crate::metrics::Metrics) {
+    metrics.dht_republish_lag(lag);
+    if lag >= LAG_WARN
+        && let Some(suppressed) = LAG_WARN_THROTTLE.admit()
+    {
+        tracing::warn!(
+            lag_secs = lag.as_secs(),
+            scheduled,
+            suppressed,
+            "dht republish: records wait too long for their turn and expire at the \
+             receivers before their refresh; this node holds more blobs than it can \
+             keep announced (ADR 022, STORE Flow)"
+        );
+    }
+}
+
 /// Plan one drain cycle at `now_us`: drain it from `scheduler` and group it by
 /// receiver (ADR 022 §STORE Flow "Drain cycle").
 ///
-/// The cycle takes the records due now and, while no receiver's set passes
-/// [`LOOKAHEAD_RECEIVER_CAP`], the ones due within [`REPUBLISH_LOOKAHEAD`].
-/// Per-record jitter spreads due times so thinly that a tick alone holds about
-/// one hash per receiver. The look-ahead is off when the previous non-empty
-/// cycle, recorded in `last_cycle_us`, is less than [`LOOKAHEAD_MIN_SPACING`]
-/// old.
+/// The cycle takes new hashes, the records due now and the ones due within
+/// [`REPUBLISH_LOOKAHEAD`] ([`RepublishScheduler::drain_cycle`]), until a
+/// receiver's set would pass [`RECEIVER_CYCLE_CAP`]. New hashes take at most
+/// [`NEW_HASH_SHARE`] of it while a record is overdue. Per-record jitter
+/// spreads due times so thinly that a tick alone holds about one hash per
+/// receiver. The cycle is empty when the previous non-empty cycle, recorded in
+/// `last_cycle_us`, is less than [`CYCLE_MIN_SPACING`] old, less
+/// [`CYCLE_SPACING_TOLERANCE`]. A `last_cycle_us` ahead of `now_us` means the
+/// wall clock stepped back, and does not hold the cycle.
 ///
-/// Lock order is heap → scheduled → routing: nothing takes a scheduler lock
+/// Lock order is queue → scheduled → routing: nothing takes a scheduler lock
 /// while it holds the routing table.
 fn plan_cycle(
     scheduler: &RepublishScheduler,
@@ -1133,19 +1325,19 @@ fn plan_cycle(
     last_cycle_us: &mut Option<u64>,
 ) -> (Vec<ContentHash>, ReceiverBudget) {
     let micros = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
-    let spaced = last_cycle_us
-        .is_none_or(|last| now_us.saturating_sub(last) >= micros(LOOKAHEAD_MIN_SPACING));
-    let horizon_us = if spaced {
-        now_us.saturating_add(micros(REPUBLISH_LOOKAHEAD))
-    } else {
-        now_us
-    };
+    let spacing_us = micros(CYCLE_MIN_SPACING.saturating_sub(CYCLE_SPACING_TOLERANCE));
     let mut budget = ReceiverBudget::default();
-    let drained = scheduler.drain_cycle(now_us, horizon_us, |hash, mandatory| {
+    if let Some(age_us) = last_cycle_us.and_then(|last| now_us.checked_sub(last))
+        && age_us < spacing_us
+    {
+        return (Vec::new(), budget);
+    }
+    let horizon_us = now_us.saturating_add(micros(REPUBLISH_LOOKAHEAD));
+    let drained = scheduler.drain_cycle(now_us, horizon_us, |hash, turn| {
         let receivers = with_lock(routing, "dht routing table", |table| {
             table.closest_active_unbounded(hash.as_bytes(), REPUBLISH_FANOUT, participating_set)
         });
-        budget.admit(*hash, &receivers, mandatory)
+        budget.admit(*hash, &receivers, turn)
     });
     if !drained.is_empty() {
         *last_cycle_us = Some(now_us);
@@ -1166,7 +1358,7 @@ fn plan_cycle(
 /// origin-held content as held (the serve path's own-origin tier) — so a
 /// filesystem or pinned-origin hash that was never imported would be
 /// answered as held at open time and yet dropped here at its first due time,
-/// publishing no `Store` at all. Both bulk seeds feed exactly that content
+/// publishing no record at all. Both bulk seeds feed exactly that content
 /// in, so a cache-only check silently discards what they schedule.
 ///
 /// A store error is `None`, never `Some(false)`: eviction is the only honest
@@ -1206,112 +1398,6 @@ async fn cache_still_holds(cache: &decdn_cache::CacheEngine, hash: &ContentHash)
     }
 }
 
-/// Send a `Store` to the K+3 closest peers for `hash` in parallel.
-/// Failures are logged at debug level — a missed receiver in this cycle
-/// will be retried on the next cycle (or on the next cold start).
-///
-/// `coverage` is derived once, up front — every receiver gets the same
-/// snapshot of what this node can currently serve for `hash` rather than a
-/// per-RPC re-derivation that could drift mid-fan-out. An empty coverage sends
-/// nothing: the record would advertise no block a requester can fetch. That
-/// covers a cache event for a hash the store no longer holds, a partial with no
-/// whole block, a coverage query that faulted, and the empty blob, which spans
-/// no block and is discoverable by a stream open alone (ADR 005 § Coverage
-/// consistency).
-///
-/// A hash with no live origin attestation sends nothing either (ADR 022
-/// § Origin Attestation): it stays scheduled, and publishes once the node
-/// pulls it from an attested upstream, or its operator takes an origin seat
-/// and its own backend holds the hash.
-///
-/// Returns how many peers accepted the record.
-async fn publish_hash(
-    conns: &Connections,
-    self_node_id: NodeId,
-    routing: &Arc<Mutex<RoutingTable>>,
-    participating_set: &dyn ParticipatingSet,
-    cache: &decdn_cache::CacheEngine,
-    attestations: &Attestations,
-    hash: ContentHash,
-) -> u64 {
-    let coverage = fetch_coverage(cache, hash).await;
-    if coverage.is_empty() {
-        return 0;
-    }
-    let Some(attestation) = attestation_for(cache, attestations, hash).await else {
-        return 0;
-    };
-    let targets: Vec<NodeId> = with_lock(routing, "dht routing table", |table| {
-        // ADR 022 §STORE Flow step 1 specifies K+3 (= 23) closest
-        // nodes — the three positions beyond K are overflow targets
-        // so an attacker suppressing receivers has to take down K+3
-        // hosts rather than K. The default `closest` caps at K (=
-        // wire `MAX_CLOSER_NODES`), which we MUST NOT use here;
-        // `closest_active_unbounded` returns up to `n` participating peers
-        // regardless of the wire cap.
-        table.closest_active_unbounded(hash.as_bytes(), REPUBLISH_FANOUT, participating_set)
-    });
-    if targets.is_empty() {
-        // No participating routing-table entries (boot before bootstrap, or
-        // every entry lapsed). Nothing to do this cycle; the scheduler will retry.
-        return 0;
-    }
-    let mut handles = Vec::with_capacity(targets.len());
-    for peer in targets {
-        let conns = conns.clone();
-        let coverage_cloned = coverage.clone();
-        let attestation = attestation.clone();
-        handles.push(tokio::spawn(async move {
-            let target_pk = match PublicKey::from_bytes(peer.as_bytes()) {
-                Ok(k) => k,
-                Err(e) => {
-                    tracing::warn!(
-                        peer = %peer,
-                        error = %e,
-                        "dht republish: routing-table peer not a valid public key"
-                    );
-                    return 0;
-                }
-            };
-            let addr = EndpointAddr::new(target_pk);
-            match client::store(
-                &conns,
-                addr,
-                hash,
-                self_node_id,
-                coverage_cloned,
-                attestation,
-            )
-            .await
-            {
-                Ok(ack) if ack.accepted => 1,
-                Ok(_) => {
-                    tracing::debug!(
-                        peer = %peer,
-                        hash = ?hash,
-                        "dht republish: peer rejected Store (not participating, over quota, etc)"
-                    );
-                    0
-                }
-                Err(e) => {
-                    tracing::debug!(
-                        peer = %peer,
-                        hash = ?hash,
-                        error = %e,
-                        "dht republish: Store request failed"
-                    );
-                    0
-                }
-            }
-        }));
-    }
-    let mut accepted = 0;
-    for h in handles {
-        accepted += h.await.unwrap_or(0);
-    }
-    accepted
-}
-
 /// Derive `hash`'s current [`Coverage`] from the cache, folding any store
 /// fault into [`Coverage::empty`] — a republish that can't answer the
 /// coverage question advertises nothing for this cycle rather than
@@ -1321,10 +1407,26 @@ async fn publish_hash(
 /// size of (ADR 005 § Bounded byte ranges), so it advertises none. The
 /// coverage is cut for the wire ([`Coverage::for_wire`]), so the record of a
 /// blob past `MAX_DISCOVERABLE_BLOB_BYTES` still decodes.
+///
+/// A hash in the origin-held index covers every block, cached or not: the node
+/// serves any block of it from its own origin (ADR 005 § Coverage
+/// consistency).
 async fn fetch_coverage(cache: &decdn_cache::CacheEngine, hash: ContentHash) -> Coverage {
     let h = iroh_blobs::Hash::from_bytes(*hash.as_bytes());
+    if let Some(size) = cache.origin_held_size(h) {
+        let blocks = decdn_protocol::num_blocks(size);
+        return Coverage::for_wire(blocks, 0..blocks);
+    }
     match cache.coverage_sized(h).await {
-        Ok((coverage, Some(size))) if cache.size_proof(h, size).await.is_some() => {
+        Ok((coverage, Some(size))) => {
+            if cache.size_proof(h, size).await.is_none() {
+                tracing::debug!(
+                    hash = ?hash,
+                    size,
+                    "dht republish: no size proof held; not advertising this cycle"
+                );
+                return Coverage::empty();
+            }
             Coverage::for_wire(decdn_protocol::num_blocks(size), coverage.covered_blocks())
         }
         Ok(_) => Coverage::empty(),
@@ -1332,7 +1434,7 @@ async fn fetch_coverage(cache: &decdn_cache::CacheEngine, hash: ContentHash) -> 
             tracing::debug!(
                 hash = ?hash,
                 error = %err.display_chain(),
-                "dht republish: coverage query faulted; publishing empty coverage this cycle"
+                "dht republish: coverage query faulted; not advertising this cycle"
             );
             Coverage::empty()
         }
@@ -1364,18 +1466,13 @@ async fn attestation_for(
     attestation
 }
 
-/// One republish cycle's `receiver → hashes` grouping, which is also the
-/// admission rule behind the look-ahead in
-/// [`RepublishScheduler::drain_cycle`].
+/// One drain cycle's `receiver → hashes` grouping, which is also the
+/// admission rule of [`RepublishScheduler::drain_cycle`].
 ///
 /// The grouping that admits a hash is the grouping that publishes it:
-/// [`publish_batch`] sends exactly these sets rather than asking the routing
+/// [`Publisher::publish`] sends exactly these sets rather than asking the routing
 /// table again. A peer that joins the table between the two steps cannot then
 /// collect uncharged hashes and push its batch past the cap.
-///
-/// A set holds at most `max(cap, due hashes)` because `drain_cycle` presents
-/// every due hash before any look-ahead hash; the type itself does not track
-/// the order.
 #[derive(Debug, Default)]
 struct ReceiverBudget {
     groups: HashMap<NodeId, Vec<ContentHash>>,
@@ -1383,16 +1480,21 @@ struct ReceiverBudget {
 
 impl ReceiverBudget {
     /// Add `hash` to the set of each of `receivers` — its K+3 closest peers
-    /// (ADR 022 §STORE Flow step 1). A `mandatory` hash is always added. A
-    /// look-ahead hash is added only if it has a receiver and no receiver's
-    /// set is already at [`LOOKAHEAD_RECEIVER_CAP`]; otherwise nothing is
-    /// added and the answer is `false`. With no receivers (boot before
-    /// bootstrap) the cycle publishes nothing, so pulling a record forward
-    /// would only spend its refresh.
-    fn admit(&mut self, hash: ContentHash, receivers: &[NodeId], mandatory: bool) -> bool {
-        let full =
-            |peer: &NodeId| self.groups.get(peer).map_or(0, Vec::len) >= LOOKAHEAD_RECEIVER_CAP;
-        if !mandatory && (receivers.is_empty() || receivers.iter().any(full)) {
+    /// (ADR 022 §STORE Flow step 1) — unless one of those sets is already at
+    /// the cap of `turn` ([`Turn::receiver_cap`]); then nothing is added and
+    /// the answer is `false`.
+    ///
+    /// A hash with no receivers (boot before bootstrap) publishes nothing. A
+    /// new or a due one is admitted all the same, so the due-time gate still
+    /// drops it once it is evicted. A look-ahead hash is refused: pulling it
+    /// forward would only spend its refresh.
+    fn admit(&mut self, hash: ContentHash, receivers: &[NodeId], turn: Turn) -> bool {
+        if receivers.is_empty() {
+            return turn != Turn::Ahead;
+        }
+        let cap = turn.receiver_cap();
+        let full = |peer: &NodeId| self.groups.get(peer).map_or(0, Vec::len) >= cap;
+        if receivers.iter().any(full) {
             return false;
         }
         for peer in receivers {
@@ -1415,140 +1517,191 @@ impl ReceiverBudget {
     }
 }
 
-/// Publish a cycle's `receiver → hashes` sets ([`ReceiverBudget::into_groups`])
-/// as one `BatchStore` per receiver, split at the [`MAX_BATCH_STORE_HASHES`]
-/// wire cap (ADR 022 §STORE Flow Batched STORE). Each receiver's batches run
-/// in their own task so a
-/// slow peer doesn't stall the rest of the sweep. A rejected hash (peer
-/// not participating, over quota) or a failed exchange is logged at debug — the
-/// record retries on the next cycle. Every DHT node implements
-/// `BatchStore`, so there is no per-hash fallback.
+/// Lets one cycle's batches out at a time, [`CYCLE_MIN_SPACING`] apart less
+/// [`CYCLE_SPACING_TOLERANCE`].
 ///
-/// Returns how many `(peer, hash)` records the peers accepted, and which
-/// hashes at least one peer accepted with non-empty coverage.
-async fn publish_batch(
-    conns: &Connections,
+/// [`plan_cycle`] spaces the planning. The sending needs its own spacing: a
+/// cycle builds its records first, which can read the node's origin, so a slow
+/// cycle would otherwise send together with the one planned after it and pass
+/// the receivers' per-peer burst.
+#[derive(Debug, Default)]
+struct SendGate {
+    /// When the last cycle passed. The lock is fair, so cycles pass in the
+    /// order they are ready.
+    last: tokio::sync::Mutex<Option<Instant>>,
+}
+
+impl SendGate {
+    /// Wait for this cycle's turn to send.
+    async fn pass(&self) {
+        let mut last = self.last.lock().await;
+        if let Some(at) = *last {
+            let spacing = CYCLE_MIN_SPACING.saturating_sub(CYCLE_SPACING_TOLERANCE);
+            tokio::time::sleep_until(at + spacing).await;
+        }
+        *last = Some(Instant::now());
+    }
+}
+
+/// What [`run_republish`] needs to publish a planned cycle, shared by the
+/// detached task of every cycle.
+struct Publisher {
+    conns: Connections,
     self_node_id: NodeId,
-    cache: &decdn_cache::CacheEngine,
-    attestations: &Attestations,
-    groups: HashMap<NodeId, Vec<ContentHash>>,
-) -> BatchOutcome {
-    if groups.is_empty() {
-        // No routing-table entries yet (e.g. boot before bootstrap).
-        // Nothing to do this cycle; the scheduler will retry.
-        return BatchOutcome::default();
-    }
-    // Derive each hash's coverage and attestation once, up front, and share
-    // them across every receiver's batch — the same rationale as
-    // `publish_hash`'s single snapshot: every receiver of a given hash this
-    // cycle sees the same record rather than a per-batch re-derivation that
-    // could drift. A hash without a valid attestation leaves every batch.
-    let hashes: HashSet<ContentHash> = groups.values().flatten().copied().collect();
-    let mut record_by_hash = HashMap::with_capacity(hashes.len());
-    for hash in hashes {
-        let coverage = fetch_coverage(cache, hash).await;
-        if let Some(attestation) = attestation_for(cache, attestations, hash).await {
-            record_by_hash.insert(hash, (coverage, attestation));
+    cache: decdn_cache::CacheEngine,
+    attestations: Arc<Attestations>,
+    scheduler: Arc<RepublishScheduler>,
+    metrics: Arc<crate::metrics::Metrics>,
+    gate: SendGate,
+}
+
+impl Publisher {
+    /// Publish a cycle: `held` is every hash it drained and still holds, and
+    /// `groups` the `receiver → hashes` sets ([`ReceiverBudget::into_groups`]).
+    /// Each receiver gets one `BatchStore` (ADR 022 §STORE Flow Batched STORE)
+    /// from its own task, so a slow peer doesn't stall the rest of the cycle.
+    ///
+    /// A hash counts as announced as soon as one peer accepts it. One that no
+    /// peer accepted — every receiver refused or failed, or the routing table
+    /// is still empty — is retried ([`RepublishScheduler::schedule_retry`]). A
+    /// record that only some receivers refused waits for its next republish.
+    ///
+    /// A hash with no record to send leaves every batch and is not retried
+    /// ([`Self::records`]).
+    async fn publish(&self, held: Vec<ContentHash>, groups: HashMap<NodeId, Vec<ContentHash>>) {
+        let addressed: HashSet<ContentHash> = groups.values().flatten().copied().collect();
+        // Derive each record once, up front, and share it across every
+        // receiver's batch, so every receiver of a hash sees the same one.
+        let records = Arc::new(self.records(&addressed).await);
+        let mut unaccepted: HashSet<ContentHash> = held
+            .into_iter()
+            .filter(|h| records.contains_key(h) || !addressed.contains(h))
+            .collect();
+        if !records.is_empty() {
+            self.gate.pass().await;
         }
-    }
-    let record_by_hash = Arc::new(record_by_hash);
-    let mut handles = Vec::with_capacity(groups.len());
-    for (peer, mut peer_hashes) in groups {
-        peer_hashes.retain(|h| record_by_hash.contains_key(h));
-        if peer_hashes.is_empty() {
-            continue;
+        let mut batches = tokio::task::JoinSet::new();
+        for (peer, mut hashes) in groups {
+            hashes.retain(|h| records.contains_key(h));
+            if !hashes.is_empty() {
+                let (conns, records) = (self.conns.clone(), Arc::clone(&records));
+                batches.spawn(send_batch(conns, self.self_node_id, peer, hashes, records));
+            }
         }
-        let conns = conns.clone();
-        let record_by_hash = Arc::clone(&record_by_hash);
-        handles.push(tokio::spawn(async move {
-            let target_pk = match PublicKey::from_bytes(peer.as_bytes()) {
-                Ok(k) => k,
-                Err(e) => {
-                    tracing::warn!(
-                        peer = %peer,
-                        error = %e,
-                        "dht republish: routing-table peer not a valid public key"
-                    );
-                    return (0, Vec::new());
-                }
-            };
-            let addr = EndpointAddr::new(target_pk);
-            let mut accepted: u64 = 0;
-            let mut announced = Vec::new();
-            for chunk in peer_hashes.chunks(MAX_BATCH_STORE_HASHES) {
-                let entries: Vec<(ContentHash, Coverage, OriginAttestation)> = chunk
-                    .iter()
-                    .filter_map(|h| {
-                        record_by_hash
-                            .get(h)
-                            .map(|(coverage, attestation)| (*h, coverage.clone(), attestation.clone()))
-                    })
-                    .collect();
-                match client::batch_store(
-                    &conns,
-                    addr.clone(),
-                    entries.clone(),
-                    self_node_id,
-                )
-                .await
-                {
-                    Ok(ack) => {
-                        announced.extend(announced_in_batch(&entries, &ack.results));
-                        let ok = ack.results.iter().filter(|accepted| **accepted).count();
-                        accepted += u64::try_from(ok).unwrap_or(u64::MAX);
-                        let rejected = ack.results.iter().filter(|accepted| !**accepted).count();
-                        if rejected > 0 {
-                            tracing::debug!(
-                                peer = %peer,
-                                rejected,
-                                batch = chunk.len(),
-                                "dht republish: peer rejected some batched Stores (not participating, over quota, etc)"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        tracing::debug!(
-                            peer = %peer,
-                            batch = chunk.len(),
-                            error = %e,
-                            "dht republish: BatchStore request failed"
-                        );
-                    }
+        while let Some(batch) = batches.join_next().await {
+            let accepted = batch.unwrap_or_default();
+            self.metrics
+                .dht_store_published(u64::try_from(accepted.len()).unwrap_or(u64::MAX));
+            for hash in accepted {
+                if unaccepted.remove(&hash) {
+                    self.scheduler.mark_announced(hash);
                 }
             }
-            (accepted, announced)
-        }));
+        }
+        if !unaccepted.is_empty() {
+            tracing::debug!(
+                hashes = unaccepted.len(),
+                "dht republish: no peer accepted these records; retrying them after a delay"
+            );
+        }
+        for hash in unaccepted {
+            self.scheduler.schedule_retry(hash);
+        }
     }
-    let mut outcome = BatchOutcome::default();
-    for h in handles {
-        let (accepted, announced) = h.await.unwrap_or_default();
-        outcome.accepted += accepted;
-        outcome.announced.extend(announced);
+
+    /// The record of each of `hashes` that has one.
+    ///
+    /// A hash with empty coverage has none: its record would advertise no
+    /// block a requester can fetch. That covers a partial with no whole block,
+    /// a coverage query that faulted, and the empty blob, which spans no block
+    /// and is discoverable by a stream open alone (ADR 005 § Coverage
+    /// consistency). A hash with no live origin attestation has none either
+    /// (ADR 022 § Origin Attestation): it stays scheduled, and publishes once
+    /// the node pulls it from an attested upstream, or its operator takes an
+    /// origin seat and its own backend holds the hash.
+    async fn records(&self, hashes: &HashSet<ContentHash>) -> Records {
+        let mut records = HashMap::with_capacity(hashes.len());
+        for &hash in hashes {
+            let coverage = fetch_coverage(&self.cache, hash).await;
+            if coverage.is_empty() {
+                continue;
+            }
+            if let Some(attestation) = attestation_for(&self.cache, &self.attestations, hash).await
+            {
+                records.insert(hash, (coverage, attestation));
+            }
+        }
+        records
     }
-    outcome
 }
 
-/// What one drain cycle's [`publish_batch`] achieved.
-#[derive(Debug, Default)]
-struct BatchOutcome {
-    /// `(peer, hash)` records the peers accepted.
-    accepted: u64,
-    /// Hashes at least one peer accepted with non-empty coverage.
-    announced: HashSet<ContentHash>,
-}
+/// What a cycle publishes for each of its hashes.
+type Records = HashMap<ContentHash, (Coverage, OriginAttestation)>;
 
-/// The hashes of `entries` that a `BatchStoreAck` accepted and whose entry
-/// advertised at least one block. `results` answers `entries` in request
-/// order; an entry it does not answer is not accepted.
-fn announced_in_batch<'a>(
-    entries: &'a [(ContentHash, Coverage, OriginAttestation)],
-    results: &'a [bool],
-) -> impl Iterator<Item = ContentHash> + 'a {
-    entries
+/// Send `peer` the records of `hashes` as one `BatchStore`, and return the
+/// hashes it accepted. The cycle cap holds the set to one batch.
+async fn send_batch(
+    conns: Connections,
+    self_node_id: NodeId,
+    peer: NodeId,
+    hashes: Vec<ContentHash>,
+    records: Arc<Records>,
+) -> Vec<ContentHash> {
+    let target_pk = match PublicKey::from_bytes(peer.as_bytes()) {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::warn!(
+                peer = %peer,
+                error = %e,
+                "dht republish: routing-table peer not a valid public key"
+            );
+            return Vec::new();
+        }
+    };
+    let entries: Vec<(ContentHash, Coverage, OriginAttestation)> = hashes
         .iter()
+        .filter_map(|h| {
+            records
+                .get(h)
+                .map(|(coverage, attestation)| (*h, coverage.clone(), attestation.clone()))
+        })
+        .collect();
+    let batch = hashes.len();
+    match client::batch_store(&conns, EndpointAddr::new(target_pk), entries, self_node_id).await {
+        Ok(ack) => {
+            let accepted = accepted_in_batch(hashes, &ack.results);
+            let rejected = batch.saturating_sub(accepted.len());
+            if rejected > 0 {
+                tracing::debug!(
+                    peer = %peer,
+                    rejected,
+                    batch,
+                    "dht republish: peer rejected some records (rate limit, origin attestation \
+                     not valid there, this node not participating there, or over quota)"
+                );
+            }
+            accepted
+        }
+        Err(e) => {
+            tracing::debug!(
+                peer = %peer,
+                batch,
+                error = %e,
+                "dht republish: BatchStore request failed"
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// The hashes of a batch that a `BatchStoreAck` accepted. `results` answers
+/// `hashes` in request order; a hash it does not answer is not accepted.
+fn accepted_in_batch(hashes: Vec<ContentHash>, results: &[bool]) -> Vec<ContentHash> {
+    hashes
+        .into_iter()
         .zip(results)
-        .filter(|((_, coverage, _), accepted)| **accepted && !coverage.is_empty())
-        .map(|((hash, _, _), _)| *hash)
+        .filter_map(|(hash, accepted)| accepted.then_some(hash))
+        .collect()
 }
 
 #[cfg(test)]

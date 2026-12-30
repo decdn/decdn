@@ -27,8 +27,9 @@ runs:
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: '24'
-        cache: pnpm
-        cache-dependency-path: ${{ inputs.root }}/crates/cli/dashboard/pnpm-lock.yaml
+        # The release archives and decdn-cli's .crate embed this build, so it
+        # restores no cache another run could have written.
+        package-manager-cache: false
     - name: Install the dashboard's dependencies
       env:
         ROOT: ${{ inputs.root }}

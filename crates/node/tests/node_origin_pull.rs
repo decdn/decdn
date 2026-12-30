@@ -43,8 +43,8 @@ use decdn_node::buyer_pool::{OpenReported, PoolOpenPending, PoolOpener};
 use decdn_node::dht::attestation::test_support;
 use decdn_node::dht::routing::{NodeId as DhtNodeId, RoutingTable};
 use decdn_node::dht::{
-    CachedCandidate, CandidateCache, ConfigParticipatingSet, NegativeCandidateCache,
-    OriginDirectory, ParticipatingSet, StaticOriginDirectory,
+    CachedCandidate, CandidateCache, ConfigParticipatingSet, InsertOutcome, NegativeCandidateCache,
+    OriginDirectory, ParticipatingSet, RecordStore, RecordStoreConfig, StaticOriginDirectory,
 };
 use decdn_node::handlers::timestamp_skew::now_us;
 use decdn_node::metrics::Metrics;
@@ -774,6 +774,9 @@ struct FixtureDiscovery {
     /// `find_providers` drops a non-participating holder, so every provider a test
     /// expects to be pulled from belongs here.
     participants: HashSet<DhtNodeId>,
+    /// The `NodeId` each participating operator address claims, for a test whose
+    /// requester is a node.
+    operators: HashMap<Address, DhtNodeId>,
     /// The origin directory's answer per namespace.
     directory: HashMap<U256, Vec<DhtNodeId>>,
     /// DHT servers to seed the routing table with, as `(id, socket)`. The
@@ -781,6 +784,8 @@ struct FixtureDiscovery {
     /// can dial it by id, and adds each to the participating operators: the lookup
     /// seeds only from participating routing peers.
     dht_peers: Vec<(iroh::PublicKey, std::net::SocketAddr)>,
+    /// The records peers published to this node itself.
+    own_records: Arc<Mutex<RecordStore>>,
     /// `NodeOriginConfig::open_fanout`: how many peers one discovery round may
     /// open.
     open_fanout: usize,
@@ -796,8 +801,10 @@ impl FixtureDiscovery {
     fn directory_only(providers: Vec<DhtNodeId>, namespace: U256) -> Self {
         Self {
             participants: providers.iter().copied().collect(),
+            operators: HashMap::new(),
             directory: HashMap::from([(namespace, providers)]),
             dht_peers: Vec::new(),
+            own_records: empty_record_store(),
             open_fanout: 5,
             max_rate_per_mb: 0,
         }
@@ -822,8 +829,10 @@ async fn build_origin_with_discovery(
 ) -> (NodeOrigin, CacheEngine, tempfile::TempDir) {
     let FixtureDiscovery {
         mut participants,
+        operators,
         directory,
         dht_peers,
+        own_records,
         open_fanout,
         max_rate_per_mb,
     } = discovery;
@@ -861,8 +870,10 @@ async fn build_origin_with_discovery(
             None,
         ),
         routing_table: Arc::new(Mutex::new(routing)),
-        participating_set: Arc::new(ConfigParticipatingSet::new(participants))
-            as Arc<dyn ParticipatingSet>,
+        record_store: own_records,
+        participating_set: Arc::new(
+            ConfigParticipatingSet::new(participants).with_operators(operators),
+        ) as Arc<dyn ParticipatingSet>,
         attestations: test_support::self_signing(),
         origin_directory: Arc::new(StaticOriginDirectory::new(directory))
             as Arc<dyn OriginDirectory>,
@@ -1031,6 +1042,7 @@ async fn build_origin_multi_hash(
             None,
         ),
         routing_table: Arc::new(Mutex::new(RoutingTable::new(b_dht))),
+        record_store: empty_record_store(),
         // Providers are participating operators, matching production (a candidate-cache HIT
         // re-checks `is_active`, so an empty set would make every cached provider
         // un-servable on a hit). `find_providers` still returns empty for them —
@@ -1565,6 +1577,7 @@ async fn large_blob_fills_via_streaming_pull() -> Result<()> {
         routing_table: Arc::new(Mutex::new(RoutingTable::new(DhtNodeId::from_bytes(
             *b_id.as_bytes(),
         )))),
+        record_store: empty_record_store(),
         participating_set: Arc::new(ConfigParticipatingSet::new(providers.into_iter().collect()))
             as Arc<dyn ParticipatingSet>,
         attestations: test_support::self_signing(),
@@ -11000,6 +11013,7 @@ async fn two_concurrent_pulls_to_one_provider_share_the_lane_ledger() -> Result<
         routing_table: Arc::new(Mutex::new(RoutingTable::new(DhtNodeId::from_bytes(
             *b_id.as_bytes(),
         )))),
+        record_store: empty_record_store(),
         participating_set: Arc::new(ConfigParticipatingSet::empty()) as Arc<dyn ParticipatingSet>,
         attestations: test_support::self_signing(),
         origin_directory: Arc::new(StaticOriginDirectory::new(HashMap::from([
@@ -12126,6 +12140,10 @@ impl ParticipatingSet for MutableParticipatingSet {
             .contains(node_id)
     }
 
+    fn is_operator_node(&self, _: &Address, _: &DhtNodeId) -> bool {
+        false
+    }
+
     fn active_nodes(&self) -> Vec<DhtNodeId> {
         self.active
             .lock()
@@ -12293,6 +12311,7 @@ async fn a_candidate_cache_hit_drops_a_provider_no_longer_admitted() -> Result<(
             None,
         ),
         routing_table: Arc::new(Mutex::new(RoutingTable::new(b_dht))),
+        record_store: empty_record_store(),
         participating_set: Arc::clone(&mutable_set) as Arc<dyn ParticipatingSet>,
         attestations: test_support::self_signing(),
         origin_directory: Arc::clone(&mutable_dir) as Arc<dyn OriginDirectory>,
@@ -13836,6 +13855,7 @@ async fn build_origin_economics(
             None,
         ),
         routing_table: Arc::new(Mutex::new(RoutingTable::new(b_dht))),
+        record_store: empty_record_store(),
         participating_set: Arc::new(participants) as Arc<dyn ParticipatingSet>,
         attestations: test_support::self_signing(),
         origin_directory: Arc::new(StaticOriginDirectory::new(dir)) as Arc<dyn OriginDirectory>,
@@ -14790,7 +14810,24 @@ async fn build_serving_node(
     holder_dials: &[(iroh::PublicKey, std::net::SocketAddr)],
     leaves: &[(B256, Address)],
     leaf_deposit: U256,
-) -> Result<(
+) -> Result<ServingNode> {
+    build_serving_node_with(
+        ab_pool_id,
+        s_buyer,
+        discovery,
+        candidate_cache,
+        holder_dials,
+        leaves,
+        leaf_deposit,
+        &[],
+    )
+    .await
+}
+
+/// What [`build_serving_node`] returns: S's handler, its dial target and
+/// endpoint, the buyer-progress log, its cache, its operator address, its
+/// metrics and its pull origin.
+type ServingNode = (
     Arc<decdn_node::handlers::client::ClientHandler>,
     EndpointAddr,
     iroh::Endpoint,
@@ -14799,7 +14836,20 @@ async fn build_serving_node(
     Address,
     Arc<Metrics>,
     Arc<NodeOrigin>,
-)> {
+);
+
+/// [`build_serving_node`] for an S that serves `free_peers` at a zero quote.
+#[allow(clippy::too_many_arguments)]
+async fn build_serving_node_with(
+    ab_pool_id: B256,
+    s_buyer: &Arc<PrivateKeySigner>,
+    discovery: FixtureDiscovery,
+    candidate_cache: CandidateCache,
+    holder_dials: &[(iroh::PublicKey, std::net::SocketAddr)],
+    leaves: &[(B256, Address)],
+    leaf_deposit: U256,
+    free_peers: &[iroh::PublicKey],
+) -> Result<ServingNode> {
     let s_sk = fresh_key();
     let s_id = s_sk.public();
     let s_eth = Arc::new(PrivateKeySigner::random());
@@ -14881,6 +14931,8 @@ async fn build_serving_node(
         |deps| {
             deps.pull_through = Some(Duration::from_secs(20));
             deps.pull_through_origin = Some(Arc::clone(&origin_s));
+            deps.free_peers
+                .store(Arc::new(free_peers.iter().copied().collect()));
             support::set_pool_view(deps, pool_view);
         },
     )?;
@@ -15124,36 +15176,17 @@ async fn two_partial_holders_assemble_over_the_real_paid_path() -> Result<()> {
     Ok(())
 }
 
-/// Spin up a DHT server whose record store names `holder` as a provider of
-/// `hash` with `coverage`, so a `find_providers` lookup through it returns
-/// exactly that one holder — the shape a ranged-fill partial announce leaves
-/// behind (#2188). Returns `(id, socket, endpoint, accept task)`.
-async fn spawn_dht_record_server(
+fn empty_record_store() -> Arc<Mutex<RecordStore>> {
+    Arc::new(Mutex::new(RecordStore::new(RecordStoreConfig::default())))
+}
+
+/// Store the record `holder` publishes for `hash` with `coverage` in `records`.
+fn insert_dht_record(
+    records: &Mutex<RecordStore>,
     hash: Hash,
     holder: DhtNodeId,
     coverage: Coverage,
-) -> Result<(
-    iroh::PublicKey,
-    std::net::SocketAddr,
-    iroh::Endpoint,
-    tokio::task::JoinHandle<()>,
-)> {
-    use decdn_node::dht::rate_limit::DhtRateLimitConfig;
-    use decdn_node::dht::{DhtRateLimiter, InsertOutcome, RecordStore, RecordStoreConfig};
-    use iroh::protocol::ProtocolHandler;
-
-    let sk = fresh_key();
-    let id = sk.public();
-    let metrics = Arc::new(Metrics::new());
-    let rate_limiter = Arc::new(DhtRateLimiter::new(
-        &DhtRateLimitConfig {
-            per_peer_rate_per_sec: 1e6,
-            per_peer_burst: u32::MAX,
-            max_tracked_per_peer: 4096,
-        },
-        Arc::clone(&metrics),
-    ));
-    let records = Arc::new(Mutex::new(RecordStore::new(RecordStoreConfig::default())));
+) -> Result<()> {
     let receive_us = u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -15178,6 +15211,42 @@ async fn spawn_dht_record_server(
         matches!(outcome, InsertOutcome::Inserted),
         "fixture record insert must succeed: {outcome:?}"
     );
+    Ok(())
+}
+
+/// Spin up a DHT server under `sk` whose record store holds `record`, a
+/// provider of `hash` with its coverage, so a `find_providers` lookup through
+/// it returns exactly that one holder — the shape a ranged-fill partial
+/// announce leaves behind (#2188). With no record it answers no provider.
+/// Returns `(id, socket, endpoint, accept task)`.
+async fn spawn_dht_record_server(
+    sk: iroh::SecretKey,
+    hash: Hash,
+    record: Option<(DhtNodeId, Coverage)>,
+) -> Result<(
+    iroh::PublicKey,
+    std::net::SocketAddr,
+    iroh::Endpoint,
+    tokio::task::JoinHandle<()>,
+)> {
+    use decdn_node::dht::DhtRateLimiter;
+    use decdn_node::dht::rate_limit::DhtRateLimitConfig;
+    use iroh::protocol::ProtocolHandler;
+
+    let id = sk.public();
+    let metrics = Arc::new(Metrics::new());
+    let rate_limiter = Arc::new(DhtRateLimiter::new(
+        &DhtRateLimitConfig {
+            per_peer_rate_per_sec: 1e6,
+            per_peer_burst: u32::MAX,
+            max_tracked_per_peer: 4096,
+        },
+        Arc::clone(&metrics),
+    ));
+    let records = empty_record_store();
+    if let Some((holder, coverage)) = record {
+        insert_dht_record(&records, hash, holder, coverage)?;
+    }
     let handler = Arc::new(decdn_node::handlers::dht::DhtHandler::with_routing(
         id,
         Arc::new(Mutex::new(RoutingTable::new(DhtNodeId::from_bytes(
@@ -15243,6 +15312,12 @@ enum DiscoveryCase {
     CachedSpanning,
     /// A DHT lookup returns O alone; the directory lists P.
     DhtSpanning,
+    /// The three DHT peers nearest the hash hold no record and the fourth
+    /// nearest names O; the directory lists P.
+    DhtFinalBatch,
+    /// S's own record store lists O, and it knows no DHT peer; the directory
+    /// lists P.
+    OwnRecordSpanning,
     /// The DHT is empty; the directory lists P, then O; one open per round.
     DirectoryPastFanout,
     /// The DHT is empty; the directory lists P and a dead peer D; no origin.
@@ -15258,6 +15333,8 @@ impl DiscoveryCase {
             Self::CachedSpanning => 0,
             Self::CachedPartial
             | Self::DhtSpanning
+            | Self::DhtFinalBatch
+            | Self::OwnRecordSpanning
             | Self::NoCoveringCandidate
             | Self::DeadOnly => 1,
             Self::DhtPartial | Self::DirectoryPastFanout => 2,
@@ -15324,15 +15401,19 @@ async fn serve_miss_discovery_case(case: DiscoveryCase, byte_len: u64) -> Result
         | DiscoveryCase::CachedSpanning => {
             vec![o_dht]
         }
-        DiscoveryCase::DhtSpanning => vec![p_dht],
+        DiscoveryCase::DhtSpanning
+        | DiscoveryCase::DhtFinalBatch
+        | DiscoveryCase::OwnRecordSpanning => vec![p_dht],
         DiscoveryCase::DirectoryPastFanout => vec![p_dht, o_dht],
         DiscoveryCase::NoCoveringCandidate => vec![p_dht, d_dht],
         DiscoveryCase::DeadOnly => vec![d_dht],
     };
     let mut discovery = FixtureDiscovery {
         participants: HashSet::from([p_dht, o_dht, d_dht]),
+        operators: HashMap::new(),
         directory: HashMap::from([(U256::ZERO, directory)]),
         dht_peers: Vec::new(),
+        own_records: empty_record_store(),
         open_fanout: if case == DiscoveryCase::DirectoryPastFanout {
             1
         } else {
@@ -15342,12 +15423,18 @@ async fn serve_miss_discovery_case(case: DiscoveryCase, byte_len: u64) -> Result
     };
     let candidate_cache = CandidateCache::new();
     let target = ContentHash::from_bytes(*hash.as_bytes());
-    let dht_record = match case {
-        DiscoveryCase::DhtPartial => Some((p_dht, partial.clone())),
-        DiscoveryCase::DhtSpanning => Some((o_dht, Coverage::full(2))),
+    // The record each DHT server holds, nearest the hash first.
+    let dht_records = match case {
+        DiscoveryCase::DhtPartial => vec![Some((p_dht, partial.clone()))],
+        DiscoveryCase::DhtSpanning => vec![Some((o_dht, Coverage::full(2)))],
+        DiscoveryCase::DhtFinalBatch => vec![None, None, None, Some((o_dht, Coverage::full(2)))],
+        DiscoveryCase::OwnRecordSpanning => {
+            insert_dht_record(&discovery.own_records, hash, o_dht, Coverage::full(2))?;
+            Vec::new()
+        }
         DiscoveryCase::CachedPartial => {
             candidate_cache.insert(target, vec![opened(p_dht, partial.clone())]);
-            None
+            Vec::new()
         }
         DiscoveryCase::CachedSpanning => {
             candidate_cache.insert(
@@ -15357,18 +15444,22 @@ async fn serve_miss_discovery_case(case: DiscoveryCase, byte_len: u64) -> Result
                     opened(o_dht, Coverage::full(2)),
                 ],
             );
-            None
+            Vec::new()
         }
         DiscoveryCase::DirectoryPastFanout
         | DiscoveryCase::NoCoveringCandidate
-        | DiscoveryCase::DeadOnly => None,
+        | DiscoveryCase::DeadOnly => Vec::new(),
     };
-    let mut dht_server = None;
-    if let Some((holder, coverage)) = dht_record {
+    let mut dht_keys: Vec<iroh::SecretKey> = dht_records.iter().map(|_| fresh_key()).collect();
+    dht_keys.sort_by_key(|sk| {
+        decdn_node::dht::routing::xor_distance_bytes(sk.public().as_bytes(), hash.as_bytes())
+    });
+    let mut dht_servers = Vec::new();
+    for (sk, record) in dht_keys.into_iter().zip(dht_records) {
         let (dht_id, dht_addr, dht_ep, dht_task) =
-            spawn_dht_record_server(hash, holder, coverage).await?;
+            spawn_dht_record_server(sk, hash, record).await?;
         discovery.dht_peers.push((dht_id, dht_addr));
-        dht_server = Some((dht_ep, dht_task));
+        dht_servers.push((dht_ep, dht_task));
     }
     // D has a registered operator address, so S opens it, and the open fails.
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -15579,17 +15670,9 @@ async fn serve_miss_discovery_case(case: DiscoveryCase, byte_len: u64) -> Result
         );
     }
 
-    match dht_server {
-        Some((dht_ep, dht_task)) => {
-            shutdown(
-                [task_s, task_p, task_o, dht_task],
-                [&leaf_ep, &ep_s, &ep_p, &ep_o, &dht_ep],
-            )
-            .await?;
-        }
-        None => {
-            shutdown([task_s, task_p, task_o], [&leaf_ep, &ep_s, &ep_p, &ep_o]).await?;
-        }
+    shutdown([task_s, task_p, task_o], [&leaf_ep, &ep_s, &ep_p, &ep_o]).await?;
+    for (dht_ep, dht_task) in dht_servers {
+        shutdown([dht_task], [&dht_ep]).await?;
     }
     Ok(())
 }
@@ -15612,6 +15695,20 @@ async fn a_spanning_candidate_cache_hit_serves_without_opening() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn spanning_dht_holders_skip_the_origin_supplement() -> Result<()> {
     serve_miss_discovery_case(DiscoveryCase::DhtSpanning, 0).await
+}
+
+/// A cache miss asks past the nearest DHT peers: when they hold no record of
+/// the hash, S still finds the holder the fourth nearest names.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_miss_the_nearest_dht_peers_cannot_answer_finds_a_holder_further_out() -> Result<()> {
+    serve_miss_discovery_case(DiscoveryCase::DhtFinalBatch, 0).await
+}
+
+/// S is one of the peers a holder publishes to, so it pulls from that holder
+/// with no other peer to ask.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holder_in_the_nodes_own_record_store_is_pulled_from() -> Result<()> {
+    serve_miss_discovery_case(DiscoveryCase::OwnRecordSpanning, 0).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -15829,8 +15926,10 @@ async fn holder_pull_case(case: HolderPull) -> Result<FirstHolderSeen> {
     let candidate_cache = CandidateCache::new();
     let discovery = FixtureDiscovery {
         participants: HashSet::from([f_dht, o_dht]),
+        operators: HashMap::new(),
         directory: HashMap::from([(U256::ZERO, vec![o_dht])]),
         dht_peers: Vec::new(),
+        own_records: empty_record_store(),
         open_fanout: 5,
         max_rate_per_mb: 0,
     };
@@ -15967,17 +16066,55 @@ async fn a_serve_miss_handshakes_with_the_first_runs_holder() -> Result<()> {
     Ok(())
 }
 
-/// S runs its network miss path only for a requester that is not a
-/// participating operator (ADR 005 § Discovery opens). A participant's request for a blob S lacks
-/// gets a signed `NotFound` at once and opens no upstream leg, so proxies never
-/// chain and partial holders never pull for each other (#2224). A client's
-/// request for the same blob opens S's upstream leg.
-#[tokio::test(flavor = "multi_thread")]
-#[allow(clippy::too_many_lines)]
-async fn a_participating_requester_gets_not_found_with_no_upstream_open() -> Result<()> {
+/// How the requester in [`opens_upstream_for`] opens its stream.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opens {
+    /// With the client binding of its operator address, paying on its lane.
+    Bound,
+    /// With no binding, as one of S's free peers: S quotes it zero, so it needs
+    /// no lane and proves no address.
+    UnboundFreePeer,
+}
+
+/// The longest a refusal in [`opens_upstream_for`] may take. S does no pool,
+/// chain or upstream work for one, so this only has to clear a slow runner.
+const REFUSAL_BUDGET: Duration = Duration::from_secs(5);
+
+/// Ask `target` for `hash` with no client binding, and return once the first
+/// response accepts. A refusal is an error that names its signed reason.
+async fn open_unbound(
+    ep: &iroh::Endpoint,
+    target: EndpointAddr,
+    pool_id: B256,
+    hash: Hash,
+) -> Result<()> {
+    let conn = ep.connect(target, ALPN_CLIENT).await?;
+    let (mut send, mut recv) = conn.open_bi().await?;
+    let req = StreamRequest {
+        hash: *hash.as_bytes(),
+        namespace_id: decdn_protocol::client::NO_NAMESPACE,
+        payment_pool: decdn_protocol::PoolAccount::eip155(CHAIN_ID, [0x34; 20]),
+        pool_id: pool_id.into(),
+        byte_offset: 0,
+        byte_len: 0,
+        timestamp_us: now_us(),
+    };
+    write_frame(&mut send, &encode_stream_request(&req, None)?).await?;
+    let (resp, ext) = read_client_response(&mut recv).await?;
+    anyhow::ensure!(resp.body.ok, "delivery refused: {:?}", ext.error());
+    Ok(())
+}
+
+/// Serve one requester's open for a blob S lacks. `claim` maps the requester's
+/// operator address and `NodeId` to the one participating operator in S's
+/// registry and the `NodeId` it claims. Returns whether S opened an upstream
+/// leg; a refusal must be a signed `NotFound` within [`REFUSAL_BUDGET`], with no
+/// upstream open.
+async fn opens_upstream_for(
+    opens: Opens,
+    claim: impl FnOnce(Address, DhtNodeId) -> Option<(Address, DhtNodeId)>,
+) -> Result<bool> {
     let (_block_guard, _payload, hash) = two_block_blob()?;
-    let ab_pool_id = B256::repeat_byte(0xA5);
-    let s_buyer = Arc::new(PrivateKeySigner::random());
 
     // Upstream U answers opens, then holds every client stream open unanswered,
     // so each of S's opens for the blob stays in progress for the whole test.
@@ -15988,102 +16125,146 @@ async fn a_participating_requester_gets_not_found_with_no_upstream_open() -> Res
     let task_u = spawn_a_counting_stalling_server(ep_u.clone(), Arc::clone(&u_streams));
     let u_dht = DhtNodeId::from_bytes(*u_id.as_bytes());
 
-    // Two leaves, each on its own lane at S: the participant is a participating
-    // operator (a node), the client is not.
-    let (participant_sk, participant_eth, participant_ch) = (
-        fresh_key(),
-        Arc::new(PrivateKeySigner::random()),
-        B256::repeat_byte(0x60),
-    );
-    let (client_sk, client_eth, client_ch) = (
-        fresh_key(),
-        Arc::new(PrivateKeySigner::random()),
-        B256::repeat_byte(0x61),
-    );
+    let requester_sk = fresh_key();
+    let requester_key = requester_sk.public();
+    let requester_id = B256::from(*requester_key.as_bytes());
+    let requester_eth = Arc::new(PrivateKeySigner::random());
+    let requester_pool = B256::repeat_byte(0x60);
     let mut discovery = FixtureDiscovery::directory_only(vec![u_dht], U256::ZERO);
-    discovery
-        .participants
-        .insert(DhtNodeId::from_bytes(*participant_sk.public().as_bytes()));
+    if let Some((operator, node_id)) = claim(
+        requester_eth.address(),
+        DhtNodeId::from_bytes(requester_id.0),
+    ) {
+        discovery.participants.insert(node_id);
+        discovery.operators.insert(operator, node_id);
+    }
 
+    let free_peers = match opens {
+        Opens::Bound => vec![],
+        Opens::UnboundFreePeer => vec![requester_key],
+    };
     let (handler_s, s_target, ep_s, _recorded, _cache_s, s_operator, s_metrics, _) =
-        build_serving_node(
-            ab_pool_id,
-            &s_buyer,
+        build_serving_node_with(
+            B256::repeat_byte(0xA5),
+            &Arc::new(PrivateKeySigner::random()),
             discovery,
             CandidateCache::new(),
             &[(u_id, addr_u)],
-            &[
-                (participant_ch, participant_eth.address()),
-                (client_ch, client_eth.address()),
-            ],
+            &[(requester_pool, requester_eth.address())],
             U256::from(DEPOSIT_MICRO_USDC),
+            &free_peers,
         )
         .await?;
     let task_s = spawn_server_concurrent(ep_s.clone(), handler_s);
+    let (ep_requester, _) = local_endpoint(requester_sk, vec![]).await?;
 
-    let (ep_participant, _) = local_endpoint(participant_sk.clone(), vec![]).await?;
-    let (ep_client, _) = local_endpoint(client_sk.clone(), vec![]).await?;
-
-    // The participant asks for the whole blob: refused at once, with no upstream
-    // open.
-    let refused = tokio::time::timeout(
-        Duration::from_secs(5),
-        leaf_paced_pull(
-            &ep_participant,
-            s_target.clone(),
-            B256::from(*participant_sk.public().as_bytes()),
-            &participant_eth,
-            s_operator,
-            participant_ch,
-            hash,
-            RATE,
-            None,
-        ),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("the participant's request was not answered at once"))?;
-    let err = refused
-        .err()
-        .ok_or_else(|| anyhow::anyhow!("the participant's request was served"))?;
-    anyhow::ensure!(
-        format!("{err:#}").contains("NotFound"),
-        "the refusal is a miss on the wire: {err:#}"
-    );
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    anyhow::ensure!(
-        u_streams.load(Ordering::SeqCst) == 0,
-        "the participant's request opened an upstream leg"
-    );
-    anyhow::ensure!(
-        counter_value(&s_metrics, "serve_stream_rejected_cache_miss_total")? == 1,
-        "the refusal counts as a cache miss"
-    );
-
-    // The client asks for the same blob: S opens its upstream leg.
-    let client = {
-        let (ep, target, eth) = (ep_client.clone(), s_target.clone(), Arc::clone(&client_eth));
-        let id = B256::from(*client_sk.public().as_bytes());
-        tokio::spawn(async move {
-            leaf_paced_pull(
-                &ep, target, id, &eth, s_operator, client_ch, hash, RATE, None,
+    let request = async {
+        match opens {
+            Opens::Bound => leaf_paced_pull(
+                &ep_requester,
+                s_target,
+                requester_id,
+                &requester_eth,
+                s_operator,
+                requester_pool,
+                hash,
+                RATE,
+                None,
             )
             .await
-        })
+            .map(|_| ()),
+            Opens::UnboundFreePeer => {
+                open_unbound(&ep_requester, s_target, requester_pool, hash).await
+            }
+        }
     };
-    tokio::time::timeout(Duration::from_secs(20), async {
+    let upstream_open = async {
         while u_streams.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    };
+    let asked_at = std::time::Instant::now();
+    let opened = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::select! {
+            () = upstream_open => Ok(true),
+            answer = request => {
+                let err = answer
+                    .err()
+                    .ok_or_else(|| anyhow::anyhow!("the request was served"))?;
+                anyhow::ensure!(
+                    format!("{err:#}").contains("NotFound"),
+                    "the refusal is a miss on the wire: {err:#}"
+                );
+                let took = asked_at.elapsed();
+                anyhow::ensure!(took < REFUSAL_BUDGET, "the refusal took {took:?}");
+                Ok(false)
+            }
+        }
     })
     .await
-    .map_err(|_| anyhow::anyhow!("the client's request opened no upstream leg"))?;
+    .map_err(|_| anyhow::anyhow!("no refusal and no upstream open"))??;
+    if !opened {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        anyhow::ensure!(
+            u_streams.load(Ordering::SeqCst) == 0,
+            "a refused request opened an upstream leg"
+        );
+        anyhow::ensure!(
+            counter_value(&s_metrics, "serve_stream_rejected_cache_miss_total")? == 1,
+            "the refusal counts as a cache miss"
+        );
+    }
+    shutdown([task_s, task_u], [&ep_requester, &ep_s, &ep_u]).await?;
+    Ok(opened)
+}
 
-    client.abort();
-    shutdown(
-        [task_s, task_u],
-        [&ep_participant, &ep_client, &ep_s, &ep_u],
-    )
-    .await?;
+/// S runs its network miss path only for a requester that is not a node
+/// (ADR 005 § Pull-through). A participating operator's node that asks for a
+/// blob S lacks gets a signed `NotFound` at once and opens no upstream leg, so
+/// proxies never chain and partial holders never pull for each other (#2224). A
+/// client's request for the same blob opens S's upstream leg.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_participating_requester_gets_not_found_with_no_upstream_open() -> Result<()> {
+    anyhow::ensure!(
+        !opens_upstream_for(Opens::Bound, |operator, node_id| Some((operator, node_id))).await?
+    );
+    anyhow::ensure!(opens_upstream_for(Opens::Bound, |_, _| None).await?);
+    Ok(())
+}
+
+/// A `NodeId` claim is its operator's statement alone. A client whose `NodeId` a
+/// participating operator claims signs with its own address, so S still serves
+/// it as a client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_whose_node_id_another_operator_claims_is_served() -> Result<()> {
+    let other = PrivateKeySigner::random().address();
+    anyhow::ensure!(opens_upstream_for(Opens::Bound, |_, node_id| Some((other, node_id))).await?);
+    Ok(())
+}
+
+/// A requester that proves no address is a client, whatever its `NodeId`: a
+/// free peer pays on no lane and may open with no binding, and S opens its
+/// upstream leg for it, also when a participating operator claims that
+/// `NodeId`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unbound_free_peer_is_served_as_a_client() -> Result<()> {
+    anyhow::ensure!(opens_upstream_for(Opens::UnboundFreePeer, |_, _| None).await?);
+    let operator = PrivateKeySigner::random().address();
+    anyhow::ensure!(
+        opens_upstream_for(Opens::UnboundFreePeer, |_, node_id| Some((
+            operator, node_id
+        )))
+        .await?
+    );
+    Ok(())
+}
+
+/// A participating operator that downloads from another `NodeId` than the one it
+/// claims, as with its operator key in a client, is a client there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_participating_operator_on_another_node_id_is_served() -> Result<()> {
+    let node = DhtNodeId::from_bytes([0x77; 32]);
+    anyhow::ensure!(opens_upstream_for(Opens::Bound, |operator, _| Some((operator, node))).await?);
     Ok(())
 }
 

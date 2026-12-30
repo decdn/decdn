@@ -8,8 +8,10 @@
 //!
 //! The group also owns the origin mismatch findings, since it reads the
 //! seats: a namespace the config backs that does not seat the operator, and
-//! a namespace that seats the operator with no backend. The Origins group
-//! checks only that each configured backend is reachable.
+//! a namespace that seats the operator with no backend. When only the seats
+//! cannot be read, the registry findings stay and `operator.origin_seats` says
+//! why. The Origins group checks only that each configured backend is
+//! reachable.
 //!
 //! The operator is `--address`, else the one the running daemon reports.
 
@@ -20,8 +22,8 @@ use decdn_common::config::ResolvedConfig;
 
 use super::{Finding, Report, Severity};
 use crate::commands::seat::{
-    ChainTarget, LOW_DEPOSIT_EPOCHS, Participation, Seat, backed_in_resolved, format_namespaces,
-    format_token, one_line,
+    ChainTarget, LOW_DEPOSIT_EPOCHS, Participation, Seat, SeatsUnread, backed_in_resolved,
+    format_namespaces, format_token, one_line,
 };
 
 /// The finding for `seat`.
@@ -38,7 +40,7 @@ pub(crate) fn classify_seat(seat: &Seat) -> Finding {
         format_token(seat.burn_per_epoch()),
         seat.effective_mbps,
         format_namespaces(&seat.origin.backed),
-        format_namespaces(&seat.origin.seated),
+        seat.origin.format_seated(),
     ));
     let (severity, title, remediation) = match seat.participation() {
         Participation::Unregistered => (
@@ -60,6 +62,16 @@ pub(crate) fn classify_seat(seat: &Seat) -> Finding {
                  (or `decdn node deposit rejoin` after a top-up)"
                     .to_owned()
             }),
+        ),
+        Participation::NoRun => (
+            Severity::Warn,
+            "operator is registered but not participating: lapsed, unless it is an origin"
+                .to_owned(),
+            Some(
+                "clear the operator.origin_seats finding to tell the two apart; an operator that \
+                 is no origin runs `decdn node deposit fund`"
+                    .to_owned(),
+            ),
         ),
         Participation::Participating | Participation::Joining if seat.low_deposit() => (
             Severity::Warn,
@@ -94,8 +106,28 @@ pub(crate) fn classify_seat(seat: &Seat) -> Finding {
     }
 }
 
+/// The finding for origin seats that could not be read. A contract from
+/// another version gets no advice to retry.
+pub(crate) fn classify_unread_seats(unread: &SeatsUnread) -> Finding {
+    let remediation = if unread.version_mismatch {
+        "use a `decdn` release that matches the deployed contracts, or correct \
+         blockchain.origin_assignment_address"
+    } else {
+        "retry; check the Chain findings and RPC provider limits"
+    };
+    Finding {
+        group: "Operator",
+        id: "operator.origin_seats",
+        severity: Severity::Warn,
+        title: "could not read the namespaces that seat this operator".into(),
+        detail: Some(unread.reason.clone()),
+        remediation: Some(remediation.into()),
+    }
+}
+
 /// The findings for namespaces the config backs and the chain does not seat,
-/// and the reverse; none when the two name the same namespaces.
+/// and the reverse; none when the two name the same namespaces, or when the
+/// seats are unread.
 /// `assignment_configured` is whether the config names the origin
 /// assignment contract: without it the node sees no seat at all.
 pub(crate) fn classify_origin_mismatch(seat: &Seat, assignment_configured: bool) -> Vec<Finding> {
@@ -144,6 +176,14 @@ pub(crate) fn classify_origin_mismatch(seat: &Seat, assignment_configured: bool)
             )),
         });
     }
+    findings
+}
+
+/// Every finding for a seat whose registry facts were read.
+fn seat_findings(seat: &Seat, assignment_configured: bool) -> Vec<Finding> {
+    let mut findings = vec![classify_seat(seat)];
+    findings.extend(seat.origin.seated.as_ref().err().map(classify_unread_seats));
+    findings.extend(classify_origin_mismatch(seat, assignment_configured));
     findings
 }
 
@@ -196,9 +236,8 @@ pub(crate) async fn check_seat(
     };
     match read.await {
         Ok(seat) => {
-            report.push(classify_seat(&seat));
             let configured = cfg.blockchain.origin_assignment_address.is_some();
-            for finding in classify_origin_mismatch(&seat, configured) {
+            for finding in seat_findings(&seat, configured) {
                 report.push(finding);
             }
         }

@@ -8,9 +8,9 @@
 //!   peer + the routing-table poisoning regression guard.
 //! - `FindValue` against an empty store (no providers + closer-nodes
 //!   only).
-//! - `Store` admission: holder/peer mismatch rejection, non-participating
-//!   rejection, and the full Store → `FindValue` round-trip for a participating
-//!   publisher.
+//! - `BatchStore` admission: holder/peer mismatch rejection, non-participating
+//!   rejection, the per-peer budget, and the full `BatchStore` → `FindValue`
+//!   round-trip for a participating publisher.
 //! - ADR 005 application error codes on malformed / unsupported /
 //!   rate-limited streams (the `error_codes` submodule).
 
@@ -73,6 +73,9 @@ impl AllParticipating {
 
 impl ParticipatingSet for AllParticipating {
     fn is_active(&self, _: &NodeId) -> bool {
+        true
+    }
+    fn is_operator_node(&self, _: &alloy::primitives::Address, _: &NodeId) -> bool {
         true
     }
     /// Returns empty — this helper is not enumerable. Any code that
@@ -695,7 +698,7 @@ mod error_codes {
             .open_bi()
             .await
             .map_err(|e| anyhow::anyhow!("open_bi: {e}"))?;
-        // Discriminant 0x55 (85) is far past DhtMessage's 8 declared variants —
+        // Discriminant 0x55 (85) is far past DhtMessage's 6 declared variants —
         // an unknown variant. The trailing bytes are irrelevant.
         let unknown = [0x55u8, 0x00, 0x00, 0x00];
         write_frame(&mut send, &unknown).await?;
@@ -750,9 +753,8 @@ mod error_codes {
     /// authenticated QUIC `NodeId` → `APP_ERR_MALFORMED_MESSAGE` (0x03),
     /// stream-close-without-ack. Per ADR 022 § STORE Flow (Cache Event → DHT
     /// Publish) the receiver rejects the **entire** batch with
-    /// `MALFORMED_MESSAGE` on a holder mismatch (distinct from the
-    /// per-hash `Store` path, which acks `accepted: false`): a batch
-    /// claiming an identity the connection cannot prove is malformed.
+    /// `MALFORMED_MESSAGE` on a holder mismatch: a batch claiming an
+    /// identity the connection cannot prove is malformed.
     /// `spin_up_dht_server` uses `AllParticipating`, so the participation filter would
     /// pass — the holder check is what fires.
     #[tokio::test(flavor = "multi_thread")]
@@ -931,12 +933,12 @@ mod store_admission {
     use super::*;
 
     /// Spin up a DHT server where the client is in the participating
-    /// set, then issue one `Store` — advertising a PARTIAL holder (only
+    /// set, then issue one `BatchStore` — advertising a PARTIAL holder (only
     /// discovery block 0 of a 3-block blob) — and one `FindValue`, and
     /// verify the stored holder AND its `Coverage` come back in
     /// `providers` (range-keyed discovery, ADR 039-adjacent).
     #[tokio::test(flavor = "multi_thread")]
-    #[allow(clippy::too_many_lines)] // Linear setup → Store → FindValue → assert flow; splitting into helpers loses the readable narrative.
+    #[allow(clippy::too_many_lines)] // Linear setup → BatchStore → FindValue → assert flow; splitting into helpers loses the readable narrative.
     async fn store_then_find_value_roundtrip_for_participating_publisher() -> anyhow::Result<()> {
         let server_sk = fresh_key();
         let server_id = server_sk.public();
@@ -970,7 +972,7 @@ mod store_admission {
         let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_DHT.to_vec()]).await?;
         let server_ep_bg = server_ep.clone();
         let accept_task = tokio::spawn(async move {
-            // Two streams on one connection: Store, then FindValue.
+            // Two streams on one connection: BatchStore, then FindValue.
             // Both call `handler.accept` which loops over `accept_bi`.
             if let Some(incoming) = server_ep_bg.accept().await {
                 let connecting = incoming
@@ -1003,11 +1005,13 @@ mod store_admission {
                 .open_bi()
                 .await
                 .map_err(|e| anyhow::anyhow!("open_bi store: {e}"))?;
-            let req = wire::DhtMessage::Store(wire::StoreRequest {
-                hash: target_hash,
+            let req = wire::DhtMessage::BatchStore(wire::BatchStoreRequest {
+                entries: vec![(
+                    target_hash,
+                    partial_coverage.clone(),
+                    test_support::attest(*target_hash.as_bytes()),
+                )],
                 holder: NodeId::from_bytes(*client_id.as_bytes()),
-                coverage: partial_coverage.clone(),
-                attestation: test_support::attest(*target_hash.as_bytes()),
             });
             let payload = encode_message(&req)?;
             write_frame(&mut s, &payload).await?;
@@ -1015,14 +1019,14 @@ mod store_admission {
             let frame = read_frame(&mut r, decdn_protocol::MAX_DHT_FRAME).await?;
             let (msg, _) = decode_message::<wire::DhtMessage>(&frame)?;
             let ack = match msg {
-                wire::DhtMessage::StoreAck(a) => a,
-                other => anyhow::bail!("expected StoreAck, got {other:?}"),
+                wire::DhtMessage::BatchStoreAck(a) => a,
+                other => anyhow::bail!("expected BatchStoreAck, got {other:?}"),
             };
-            assert!(
-                ack.accepted,
-                "participating publisher's Store must be accepted"
+            assert_eq!(
+                ack.results,
+                vec![true],
+                "a participating publisher's record must be accepted"
             );
-            assert_eq!(ack.hash, target_hash);
         }
 
         // FindValue should now surface the stored holder.
@@ -1070,207 +1074,23 @@ mod store_admission {
         shutdown([], [&server_ep]).await?;
         Ok(())
     }
-
-    /// `Store` from a non-participating publisher must be rejected — the
-    /// participating-set filter is the load-bearing admission check that
-    /// stops every randomly-rotating attacker `NodeId` from publishing
-    /// records.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn store_from_non_participating_publisher_is_rejected() -> anyhow::Result<()> {
-        let server_sk = fresh_key();
-        let server_id = server_sk.public();
-        let metrics = Arc::new(Metrics::new());
-        let limiter = permissive_limiter(&metrics);
-        let rate_limiter = permissive_dht_rate_limiter(&metrics);
-        let routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
-            *server_id.as_bytes(),
-        ))));
-
-        // Empty participating set ⇒ EVERY publisher is non-participating ⇒ every
-        // Store rejects. This is the "no operator opt-in" default.
-        let participating_set: Arc<dyn ParticipatingSet> =
-            Arc::new(decdn_node::dht::participating_set::ConfigParticipatingSet::empty());
-        let records = empty_record_store();
-
-        let handler = Arc::new(DhtHandler::with_routing(
-            server_id,
-            routing,
-            rate_limiter,
-            limiter,
-            Arc::clone(&metrics),
-            participating_set,
-            test_support::verifier(),
-            Arc::clone(&records),
-        ));
-        let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_DHT.to_vec()]).await?;
-        let server_ep_bg = server_ep.clone();
-        let accept_task = tokio::spawn(async move {
-            if let Some(incoming) = server_ep_bg.accept().await {
-                let connecting = incoming
-                    .accept()
-                    .map_err(|e| anyhow::anyhow!("accept: {e}"))?;
-                let conn = connecting
-                    .await
-                    .map_err(|e| anyhow::anyhow!("handshake: {e}"))?;
-                handler
-                    .accept(conn)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-            }
-            Ok::<_, anyhow::Error>(())
-        });
-        let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
-        let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
-        let conn = client_ep
-            .connect(target, ALPN_DHT)
-            .await
-            .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
-        let (mut s, mut r) = conn
-            .open_bi()
-            .await
-            .map_err(|e| anyhow::anyhow!("open_bi: {e}"))?;
-        let req = wire::DhtMessage::Store(wire::StoreRequest {
-            hash: ContentHash::from_bytes([0xCCu8; 32]),
-            holder: NodeId::from_bytes(*client_ep.id().as_bytes()),
-            coverage: Coverage::full(1),
-            attestation: test_support::attest([0xCCu8; 32]),
-        });
-        let payload = encode_message(&req)?;
-        write_frame(&mut s, &payload).await?;
-        s.finish()?;
-        let frame = read_frame(&mut r, decdn_protocol::MAX_DHT_FRAME).await?;
-        let (msg, _) = decode_message::<wire::DhtMessage>(&frame)?;
-        let ack = match msg {
-            wire::DhtMessage::StoreAck(a) => a,
-            other => anyhow::bail!("expected StoreAck, got {other:?}"),
-        };
-        assert!(
-            !ack.accepted,
-            "Store from non-participating publisher must NOT be accepted"
-        );
-        // Record store is still empty post-rejection.
-        assert!(records.lock().expect("records lock").is_empty());
-
-        conn.close(0u32.into(), b"bye");
-        shutdown([], [&client_ep]).await?;
-        support::reap("accept", accept_task).await??;
-        shutdown([], [&server_ep]).await?;
-        Ok(())
-    }
-
-    /// Lying-`holder` attack: an authenticated peer A sends
-    /// `Store { holder: B }` claiming to be a different participating node B.
-    /// The handler MUST reject this even when B is in the participating set,
-    /// because the QUIC handshake proves only A's identity, not B's.
-    /// Without this check a single participating Sybil could publish records
-    /// on behalf of every other participating operator.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn store_with_holder_not_authenticated_is_rejected() -> anyhow::Result<()> {
-        let server_sk = fresh_key();
-        let server_id = server_sk.public();
-        let metrics = Arc::new(Metrics::new());
-        let limiter = permissive_limiter(&metrics);
-        let rate_limiter = permissive_dht_rate_limiter(&metrics);
-        let routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
-            *server_id.as_bytes(),
-        ))));
-
-        // Both the client AND the fake `holder` (B) are participating, so the
-        // participation filter alone would let this through — the
-        // authenticated-NodeId check is what catches it.
-        let client_sk = fresh_key();
-        let client_id = client_sk.public();
-        let fake_holder: [u8; 32] = [0xBB; 32];
-        let mut active = std::collections::HashSet::new();
-        active.insert(NodeId::from_bytes(*client_id.as_bytes()));
-        active.insert(NodeId::from_bytes(fake_holder));
-        let participating_set: Arc<dyn ParticipatingSet> =
-            Arc::new(decdn_node::dht::participating_set::ConfigParticipatingSet::new(active));
-        let records = empty_record_store();
-
-        let handler = Arc::new(DhtHandler::with_routing(
-            server_id,
-            routing,
-            rate_limiter,
-            limiter,
-            Arc::clone(&metrics),
-            participating_set,
-            test_support::verifier(),
-            Arc::clone(&records),
-        ));
-        let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_DHT.to_vec()]).await?;
-        let server_ep_bg = server_ep.clone();
-        let accept_task = tokio::spawn(async move {
-            if let Some(incoming) = server_ep_bg.accept().await {
-                let connecting = incoming
-                    .accept()
-                    .map_err(|e| anyhow::anyhow!("accept: {e}"))?;
-                let conn = connecting
-                    .await
-                    .map_err(|e| anyhow::anyhow!("handshake: {e}"))?;
-                handler
-                    .accept(conn)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-            }
-            Ok::<_, anyhow::Error>(())
-        });
-        let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-        let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
-        let conn = client_ep
-            .connect(target, ALPN_DHT)
-            .await
-            .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
-        let (mut s, mut r) = conn
-            .open_bi()
-            .await
-            .map_err(|e| anyhow::anyhow!("open_bi: {e}"))?;
-        let req = wire::DhtMessage::Store(wire::StoreRequest {
-            hash: ContentHash::from_bytes([0xDDu8; 32]),
-            holder: NodeId::from_bytes(fake_holder), // != client_id
-            coverage: Coverage::full(1),
-            attestation: test_support::attest([0xDDu8; 32]),
-        });
-        let payload = encode_message(&req)?;
-        write_frame(&mut s, &payload).await?;
-        s.finish()?;
-        let frame = read_frame(&mut r, decdn_protocol::MAX_DHT_FRAME).await?;
-        let (msg, _) = decode_message::<wire::DhtMessage>(&frame)?;
-        let ack = match msg {
-            wire::DhtMessage::StoreAck(a) => a,
-            other => anyhow::bail!("expected StoreAck, got {other:?}"),
-        };
-        assert!(
-            !ack.accepted,
-            "Store with holder != authenticated NodeId must be rejected"
-        );
-        // Record store still empty — the rejection happened pre-insert.
-        assert!(records.lock().expect("records lock").is_empty());
-
-        conn.close(0u32.into(), b"bye");
-        shutdown([], [&client_ep]).await?;
-        support::reap("accept", accept_task).await??;
-        shutdown([], [&server_ep]).await?;
-        Ok(())
-    }
 }
 
 // ADR 022 § STORE Flow (Cache Event → DHT Publish) and § DHT Rate Limiting
 // (#648). The handler admits `BatchStore`: a single batch-level
 // holder check, then per-hash admission (rate limit + participation filter +
-// record-store insert) matching what `n` separate `Store`s would do,
-// with one `bool` per hash in request order.
+// record-store insert), with one `bool` per hash in request order.
 mod batch_store_admission {
     use super::*;
 
     /// Drive one `BatchStore` from `client_sk` against a freshly spun-up
     /// server whose participating set is exactly `{client}` and whose
-    /// rate limiter is `rate_cfg`. Returns the decoded ack plus the
-    /// server's record store so the caller can assert on inserted state.
+    /// rate limiter is `rate_cfg`. Returns the decoded ack plus the record
+    /// store the handler hands out, so the caller can assert on inserted state.
     #[allow(clippy::too_many_lines)]
     async fn run_batch_store(
         client_sk: SecretKey,
-        hashes: Vec<[u8; 32]>,
+        entries: Vec<(ContentHash, Coverage, wire::OriginAttestation)>,
         rate_cfg: DhtRateLimitConfig,
     ) -> anyhow::Result<(wire::BatchStoreAck, Arc<Mutex<RecordStore>>, Arc<Metrics>)> {
         let server_sk = fresh_key();
@@ -1279,10 +1099,6 @@ mod batch_store_admission {
         let limiter = permissive_limiter(&metrics);
         let rate_limiter = Arc::new(DhtRateLimiter::new(&rate_cfg, Arc::clone(&metrics)));
         let metrics_handle = Arc::clone(&metrics);
-        let routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
-            *server_id.as_bytes(),
-        ))));
-        let records = empty_record_store();
 
         let client_id = client_sk.public();
         let mut active = std::collections::HashSet::new();
@@ -1290,16 +1106,15 @@ mod batch_store_admission {
         let participating_set: Arc<dyn ParticipatingSet> =
             Arc::new(decdn_node::dht::participating_set::ConfigParticipatingSet::new(active));
 
-        let handler = Arc::new(DhtHandler::with_routing(
+        let handler = Arc::new(DhtHandler::new(
             server_id,
-            routing,
             rate_limiter,
             limiter,
             Arc::clone(&metrics),
             participating_set,
             test_support::verifier(),
-            Arc::clone(&records),
         ));
+        let records = handler.record_store();
         let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_DHT.to_vec()]).await?;
         let server_ep_bg = server_ep.clone();
         let accept_task = tokio::spawn(async move {
@@ -1328,7 +1143,7 @@ mod batch_store_admission {
             .await
             .map_err(|e| anyhow::anyhow!("open_bi: {e}"))?;
         let req = wire::DhtMessage::BatchStore(wire::BatchStoreRequest {
-            entries: hashes.into_iter().map(entry).collect(),
+            entries,
             holder: NodeId::from_bytes(*client_id.as_bytes()),
         });
         let payload = encode_message(&req)?;
@@ -1365,8 +1180,9 @@ mod batch_store_admission {
         let client_sk = fresh_key();
         let holder = NodeId::from_bytes(*client_sk.public().as_bytes());
         let hashes: Vec<[u8; 32]> = (1u8..=5).map(|i| [i; 32]).collect();
+        let entries = hashes.iter().copied().map(entry).collect();
         let (ack, records, _metrics) =
-            run_batch_store(client_sk, hashes.clone(), permissive_rate_cfg()).await?;
+            run_batch_store(client_sk, entries, permissive_rate_cfg()).await?;
         assert_eq!(
             ack.results,
             vec![true; 5],
@@ -1385,6 +1201,43 @@ mod batch_store_admission {
         Ok(())
     }
 
+    /// Each entry of a batch stands on its own attestation: one that signs
+    /// another hash is refused in its place, and the valid entries around it
+    /// are stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn batch_store_refuses_only_the_unattested_entry() -> anyhow::Result<()> {
+        let client_sk = fresh_key();
+        let holder = NodeId::from_bytes(*client_sk.public().as_bytes());
+        let hash = |b: u8| ContentHash::from_bytes([b; 32]);
+        let (_, coverage, for_another_hash) = entry([9; 32]);
+        let entries = vec![
+            entry([1; 32]),
+            (hash(2), coverage, for_another_hash),
+            entry([3; 32]),
+        ];
+        let (ack, records, metrics) =
+            run_batch_store(client_sk, entries, permissive_rate_cfg()).await?;
+        assert_eq!(ack.results, vec![true, false, true]);
+        let mut store = records.lock().expect("records lock");
+        let mut holders = |b: u8| -> Vec<NodeId> {
+            store
+                .providers_at(&hash(b), 0, |_, _| true)
+                .into_iter()
+                .map(|p| p.node)
+                .collect()
+        };
+        assert_eq!(holders(1), vec![holder]);
+        assert_eq!(holders(2), vec![]);
+        assert_eq!(holders(3), vec![holder]);
+        let text = metrics.encode().unwrap();
+        assert!(
+            text.lines()
+                .any(|l| l == "decdn_dht_store_rejected_unattested_total 1"),
+            "{text}"
+        );
+        Ok(())
+    }
+
     /// Boundary: a 1-hash batch (`extra = n - 1 = 0`, no stage-2
     /// tokens) admits exactly the single hash — the `n == 1` edge of the
     /// `k = 1 + min(b, n-1)` arithmetic.
@@ -1393,7 +1246,7 @@ mod batch_store_admission {
         let client_sk = fresh_key();
         let holder = NodeId::from_bytes(*client_sk.public().as_bytes());
         let (ack, records, _metrics) =
-            run_batch_store(client_sk, vec![[0x42u8; 32]], permissive_rate_cfg()).await?;
+            run_batch_store(client_sk, vec![entry([0x42u8; 32])], permissive_rate_cfg()).await?;
         assert_eq!(ack.results, vec![true]);
         assert!(
             records
@@ -1408,7 +1261,9 @@ mod batch_store_admission {
 
     /// A holder-mismatch batch is a deliberate protocol rejection: it
     /// bumps the specific `dht_store_rejected_holder_mismatch` counter and
-    /// closes the stream (MALFORMED), but must NOT inflate
+    /// closes the stream (MALFORMED) and stores nothing, even though the
+    /// claimed holder participates: the QUIC handshake proves only the
+    /// sender's identity. It must NOT inflate
     /// `dht_requests_failed`, which is reserved for post-admission internal
     /// failures (decode/write/timeout). Guards the dispatch-rejection →
     /// `Ok(())` path in `handle_one`.
@@ -1422,6 +1277,7 @@ mod batch_store_admission {
         let routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
             *server_id.as_bytes(),
         ))));
+        let records = empty_record_store();
         let handler = Arc::new(DhtHandler::with_routing(
             server_id,
             routing,
@@ -1430,7 +1286,7 @@ mod batch_store_admission {
             Arc::clone(&metrics),
             Arc::new(AllParticipating::new()),
             test_support::verifier(),
-            empty_record_store(),
+            Arc::clone(&records),
         ));
         let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_DHT.to_vec()]).await?;
         let server_ep_bg = server_ep.clone();
@@ -1474,6 +1330,10 @@ mod batch_store_admission {
         support::reap("accept", accept_task).await??;
         shutdown([], [&server_ep]).await?;
 
+        assert!(
+            records.lock().expect("records lock").is_empty(),
+            "the claimed holder participates, and still gets no record"
+        );
         let text = metrics.encode().unwrap();
         assert!(
             text.contains("decdn_dht_store_rejected_holder_mismatch_total 1"),
@@ -1486,7 +1346,7 @@ mod batch_store_admission {
         Ok(())
     }
 
-    /// Per-hash admission matches a single `Store` — a non-participating
+    /// A non-participating
     /// publisher's whole batch is acked `false` (the participating-set filter
     /// is applied per-hash; the batch-level holder is valid here).
     #[tokio::test(flavor = "multi_thread")]
@@ -1562,6 +1422,12 @@ mod batch_store_admission {
             vec![false, false],
             "a non-participating publisher's batch must be fully rejected per-hash"
         );
+        let text = metrics.encode().unwrap();
+        assert!(
+            text.lines()
+                .any(|l| l == "decdn_dht_store_rejected_non_participating_total 2"),
+            "each refused hash counts:\n{text}"
+        );
         assert!(records.lock().expect("records lock").is_empty());
         conn.close(0u32.into(), b"bye");
         shutdown([], [&client_ep]).await?;
@@ -1586,7 +1452,8 @@ mod batch_store_admission {
             per_peer_burst: 4,
             max_tracked_per_peer: 4096,
         };
-        let (ack, records, metrics) = run_batch_store(client_sk, hashes.clone(), rate_cfg).await?;
+        let entries = hashes.iter().copied().map(entry).collect();
+        let (ack, records, metrics) = run_batch_store(client_sk, entries, rate_cfg).await?;
         assert_eq!(
             ack.results,
             vec![true, true, true, true, false, false],

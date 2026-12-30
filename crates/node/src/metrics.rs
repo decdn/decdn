@@ -670,19 +670,19 @@ pub struct DecdnMetrics {
     /// failures without scraping debug-level logs. Operator-visible name:
     /// `decdn_dht_requests_failed_total`.
     pub dht_requests_failed: Counter,
-    /// `Store` rejected because `holder != authenticated NodeId` (ADR
-    /// 022 §STORE Flow line 140). This is the lying-`holder` attack
-    /// signal — a non-zero value means at least one peer is trying to
-    /// publish records on behalf of someone else's `NodeId`. Operator-
-    /// visible name: `decdn_dht_store_rejected_holder_mismatch_total`.
+    /// `BatchStore` rejected whole because `holder != authenticated NodeId`
+    /// (ADR 022 §STORE Flow), counted once per batch. A non-zero value means
+    /// at least one peer sent records that name another `NodeId` as their
+    /// holder. Operator-visible name:
+    /// `decdn_dht_store_rejected_holder_mismatch_total`.
     pub dht_store_rejected_holder_mismatch: Counter,
-    /// `Store` rejected because the holder is not in the participating
-    /// set (ADR 022 §STORE Flow line 140). Sustained growth from many
-    /// distinct holders without matching `decdn_dht_store_accepted`
-    /// growth is a Sybil-attempt indicator. Operator-visible name:
+    /// Record rejected because the holder is not in the participating
+    /// set (ADR 022 §STORE Flow). Sustained growth means publishers
+    /// outside the participating set keep sending records. Operator-visible
+    /// name:
     /// `decdn_dht_store_rejected_non_participating_total`.
     pub dht_store_rejected_non_participating: Counter,
-    /// `Store` rejected because its origin attestation does not recover to a
+    /// Record rejected because its origin attestation does not recover to a
     /// seated origin (ADR 022 § Origin Attestation): a holder advertising
     /// content no vetted origin served, or a record whose origin lost its
     /// seat. An attestation that is not live or carries a TTL out of bounds
@@ -714,14 +714,15 @@ pub struct DecdnMetrics {
     /// with a stale timestamp means the refresh loop stopped. Operator-visible
     /// name: `decdn_origin_seat_reseed_failures_total`.
     pub origin_seat_reseed_failures: Counter,
-    /// `Store` rejected because the publisher is at the per-publisher
-    /// quota (ADR 022 §Content Records and TTL — 200-record hard cap).
+    /// Record rejected because the publisher is at the per-publisher
+    /// quota (ADR 022 §Content Records and TTL — 100,000-record hard cap).
     /// Normal load shouldn't trip this. Operator-visible name:
     /// `decdn_dht_store_rejected_quota_total`.
     pub dht_store_rejected_quota: Counter,
-    /// `Store` admitted to the record store (newly inserted OR
-    /// refreshed). Pair with the three `dht_store_rejected_*` counters
-    /// to compute admission rate. Operator-visible name:
+    /// Record admitted to the record store (newly inserted OR
+    /// refreshed). Pair with the three per-record `dht_store_rejected_*`
+    /// counters (non-participating, unattested, quota) to compute
+    /// admission rate. Operator-visible name:
     /// `decdn_dht_store_accepted_total`.
     pub dht_store_accepted: Counter,
     /// `BatchStore` requests that passed stage-1 rate limiting and the
@@ -729,16 +730,17 @@ pub struct DecdnMetrics {
     /// per-hash admission (ADR 022 §STORE Flow Batched STORE, #648). The
     /// per-hash outcomes still land in the shared `dht_store_*` counters
     /// above, so this counts batches, not hashes — pair the two to see
-    /// average admitted batch size and batch adoption. Operator-visible
+    /// average admitted batch size. Operator-visible
     /// name: `decdn_dht_batch_store_received_total`.
     pub dht_batch_store_received: Counter,
     /// Hashes in a `BatchStore` acked `false` purely because the
     /// two-stage rate-limit budget was exhausted before reaching them
     /// (the `n - k` tail, ADR 022 § DHT Rate Limiting) — NOT
-    /// counted as a per-hash `Store` rejection because they were never
+    /// counted as a per-hash rejection because they were never
     /// processed. Sustained growth means publishers are sending batches
     /// larger than the per-peer burst allows in one window; the publisher
-    /// retries the tail. Operator-visible name:
+    /// sends a refused record again at its next re-publish, or sooner when no
+    /// receiver accepted it. Operator-visible name:
     /// `decdn_dht_batch_store_hashes_deferred_rate_limit_total`.
     pub dht_batch_store_hashes_deferred_rate_limit: Counter,
     /// Times the republisher lost its cache-commit event window — the
@@ -1046,7 +1048,7 @@ pub struct DecdnMetrics {
     pub settlement_ledger_skipped_rows: Counter,
     /// `decdn_operator_registry_resync_failures_total`: registry re-reads
     /// (`getParticipatingNodes` and the by-address rows) that could not read chain state and kept the
-    /// projections they already had. The participating set gates DHT `Store`
+    /// projections they already had. The participating set gates DHT `BatchStore`
     /// admission, so a persistently failing re-read leaves it stale. Pairs
     /// with the liveness gauge below. Field has no `_total` suffix because the
     /// `OpenMetrics` encoder appends it.
@@ -2424,6 +2426,12 @@ pub struct DecdnMetrics {
     /// `decdn_dht_store_published_total`: DHT `STORE` records a peer accepted
     /// from this node. A batched `STORE` adds one per accepted hash.
     pub dht_store_published: Counter,
+    /// `decdn_dht_republish_lag_seconds`: how long the record that waits longest
+    /// for its turn to be published has waited (ADR 022 §STORE Flow "Drain
+    /// cycle"). It stays within a few seconds while the publisher keeps up. Above
+    /// 600, records expire at their receivers before their refresh, so this node
+    /// holds more blobs than it can keep announced.
+    pub dht_republish_lag_seconds: Gauge,
     /// `decdn_dht_routing_table_size`: distinct entries in the local Kademlia
     /// routing table, set after bootstrap and on every bucket-refresh tick.
     pub dht_routing_table_size: Gauge,
@@ -3612,15 +3620,15 @@ recorders! {
     /// timeout, etc).
     dht_request_failed => dht_requests_failed.inc();
 
-    /// Record a `Store` rejected by the `holder != authenticated NodeId`
-    /// check (ADR 022 §STORE Flow line 140 — lying-holder attack).
+    /// Count a `BatchStore` rejected whole by the `holder != authenticated
+    /// NodeId` check (ADR 022 §STORE Flow), once per batch.
     dht_store_rejected_holder_mismatch => dht_store_rejected_holder_mismatch.inc();
 
-    /// Record a `Store` rejected by the participating-set filter (ADR 022
-    /// §STORE Flow line 140 — non-participating publisher).
+    /// Count a record rejected by the participating-set filter (ADR 022
+    /// §STORE Flow).
     dht_store_rejected_non_participating => dht_store_rejected_non_participating.inc();
 
-    /// Record a `Store` whose origin attestation is not valid (ADR 022
+    /// Count a record whose origin attestation is not valid (ADR 022
     /// § Origin Attestation).
     dht_store_rejected_unattested => dht_store_rejected_unattested.inc();
 
@@ -3634,11 +3642,11 @@ recorders! {
     /// the `warn!` in [`crate::origin_seat_watcher`].
     origin_seat_reseed_failure => origin_seat_reseed_failures.inc();
 
-    /// Record a `Store` rejected by the per-publisher quota (ADR 022
-    /// §Content Records and TTL — 200-record hard cap).
+    /// Count a record rejected by the per-publisher quota (ADR 022
+    /// §Content Records and TTL — 100,000-record hard cap).
     dht_store_rejected_quota => dht_store_rejected_quota.inc();
 
-    /// Record a `Store` admitted to the record store (newly inserted or
+    /// Count a record admitted to the record store (newly inserted or
     /// refreshed).
     dht_store_accepted => dht_store_accepted.inc();
 
@@ -3747,6 +3755,9 @@ recorders! {
     dht_lookup_dial_timeout => dht_lookup_dial_timeouts.inc();
     /// `count` peers accepted a `STORE` record from this node.
     dht_store_published(count: u64) => dht_store_published.inc_by(count);
+    /// Publish how long the record that waits longest for its turn has waited.
+    dht_republish_lag(lag: std::time::Duration) => dht_republish_lag_seconds
+        .set(i64::try_from(lag.as_secs()).unwrap_or(i64::MAX));
     /// Publish the routing table's entry count.
     dht_routing_table_size(entries: usize) => dht_routing_table_size.set(sat(entries));
     /// A bucket refresh failed.

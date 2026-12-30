@@ -99,7 +99,7 @@ The coverage bitmap holds at most 1,600 blocks (200 bytes, 100 GiB at 64 MiB). A
 
 #### Pull-through
 
-A node runs its network miss path only for a requester that is not a participating operator ([ADR 042 § Participation](042-participation-and-capacity-burn.md#participation)). The node knows the requester from the connection. A node that pulls for another node would let proxies chain, and partial holders that pull for each other would loop. Serving from the node's own origin backend is not a miss path, so an origin answers a node as it answers a client. There is no request flag.
+A node runs its network miss path only for a requester that is not a participating operator ([ADR 042 § Participation](042-participation-and-capacity-burn.md#participation)). The requester is a participating operator when two things are true. The address that its client identity binding proves ([§ Client identity binding](#client-identity-binding)) participates, and that address claims the connection's NodeId in the registry. A NodeId claim alone does not make the requester a node, because any operator can claim any NodeId ([ADR 016 § NodeId claims](016-contract-interactions.md#nodeid-claims)). A node signs the binding on each upstream open. A node that pulls for another node would let proxies chain, and partial holders that pull for each other would loop. Serving from the node's own origin backend is not a miss path, so an origin answers a node as it answers a client. There is no request flag.
 
 Before the first voucher, a node does this for an open, and nothing more:
 
@@ -550,7 +550,7 @@ Every message on every stream, on both ALPNs, is one frame:
 
 The length is a postcard varint (`u32`, continuation-bit encoding). The receiver reads the length, checks it against the ceiling of the read, allocates, reads exactly `len` bytes, and decodes the protocol enum from that slice.
 
-`StreamRequest` and `StreamResponse` carry an extension: a second postcard value after the enum value in the same frame (`StreamRequestExt`, `StreamResponseExt`). A frame with no bytes after the enum value carries the default extension, with every optional field absent. Every other `cdn/client/v1` message has no bytes after the enum value. `FindValueResponse` and `Store` in `cdn/dht/v1` carry an extension with no fields.
+`StreamRequest` and `StreamResponse` carry an extension: a second postcard value after the enum value in the same frame (`StreamRequestExt`, `StreamResponseExt`). A frame with no bytes after the enum value carries the default extension, with every optional field absent. Every other `cdn/client/v1` message has no bytes after the enum value. `FindValueResponse` in `cdn/dht/v1` carries an extension with no fields.
 
 #### Frame ceilings
 
@@ -575,12 +575,11 @@ Each ALPN has one top-level enum that wraps every message of the protocol. It is
 | --- | --- | --- |
 | 0 | `StreamRequest` | `FindValue` |
 | 1 | `StreamResponse` | `FindValueResponse` |
-| 2 | `ChunkData` | `Store` |
-| 3 | `Voucher` | `StoreAck` |
-| 4 | `ChunkPreimage` | `BatchStore` |
-| 5 | `StreamEnd` | `BatchStoreAck` |
-| 6 | `StreamError` | `FindNode` |
-| 7 | | `FindNodeResponse` |
+| 2 | `ChunkData` | `BatchStore` |
+| 3 | `Voucher` | `BatchStoreAck` |
+| 4 | `ChunkPreimage` | `FindNode` |
+| 5 | `StreamEnd` | `FindNodeResponse` |
+| 6 | `StreamError` | |
 
 A receiver that reads an unknown discriminant closes that stream with `UNSUPPORTED_MESSAGE` (`0x01`). The connection and its other streams are unaffected. A change to a message shape, an enum order or a signed field set changes every side in the same release.
 

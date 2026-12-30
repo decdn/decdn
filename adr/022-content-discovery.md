@@ -34,8 +34,6 @@ All DHT messages use the ALPN `cdn/dht/v1` over iroh QUIC, with the framing, fra
 enum DhtMessage {
     FindValue(FindValueRequest),
     FindValueResponse(FindValueResponse),
-    Store(StoreRequest),
-    StoreAck(StoreAck),
     BatchStore(BatchStoreRequest),
     BatchStoreAck(BatchStoreAck),
     FindNode(FindNodeRequest),
@@ -62,8 +60,8 @@ struct OriginAttestation {
     sig: Vec<u8>,            // 65-byte EIP-712 OriginAttestation signature
 }
 
-/// A provider record: a holder, the ranges it can serve from cache, and the
-/// origin attestation for the hash.
+/// A provider record: a holder, the blocks it serves, and the origin
+/// attestation for the hash.
 struct Provider {
     node: NodeId,
     coverage: Coverage,      // may be partial; empty is never published
@@ -77,22 +75,10 @@ struct FindValueResponse {
     closer_nodes: Vec<NodeId>, // K closest nodes to hash in responder's table
 }
 
-/// Publish a content record: "I hold these ranges of this hash"
-struct StoreRequest {
-    hash: Hash,
-    holder: NodeId,          // the node claiming to hold this hash
-    coverage: Coverage,      // the blocks it has verified; non-empty
-    attestation: OriginAttestation,
-}
-
-struct StoreAck {
-    hash: Hash,
-    accepted: bool,
-}
-
-/// Batched publication: many hashes from one holder to one receiver in a single RPC.
+/// Publish content records from one holder to one receiver: "I serve these
+/// ranges of each of these hashes"
 struct BatchStoreRequest {
-    entries: Vec<(Hash, Coverage, OriginAttestation)>, // ≤192 entries; one holder, many hashes
+    entries: Vec<(Hash, Coverage, OriginAttestation)>, // 1 to 192 entries; no coverage is empty
     holder: NodeId,          // single holder; checked once vs authenticated QUIC NodeId
 }
 
@@ -145,12 +131,12 @@ Content records are stored in-memory at the K nodes closest to the hash in keysp
 
 **Per-publisher quota and eviction.** The two caps compose as follows:
 
-- When publisher P is at its per-publisher cap, the receiver MUST reject new `StoreRequest`s from P with `StoreAck { accepted: false }`. P's further STOREs do not evict P's existing records, and no other publisher's records are evicted on P's behalf.
+- When publisher P is at its per-publisher cap, the receiver MUST reject each new record from P: its result in the `BatchStoreAck` is `false`. P's further STOREs do not evict P's existing records, and no other publisher's records are evicted on P's behalf.
 - When the global cap is reached but P is below its per-publisher cap, the receiver MUST evict the globally-oldest record (by receive time) to make room.
 
 The participating-operator filter is the security boundary against record spam: a publisher must participate to insert at all. The per-publisher cap is a fairness bound on top of it, so one publisher cannot dominate a receiver's store, and global eviction for below-quota inserts keeps the store open to newly participating publishers.
 
-A node **stops re-publishing** when it evicts the blob. Stale records self-expire within TTL; there is no retraction message. **TTL is anchored on the receiver's wall-clock at acceptance time:** the receiver sets `expiry_us = receive_us + record_ttl_us`. `StoreRequest` carries no sender-asserted timestamp, so record lifetime is independent of any clock the holder controls. Each re-publish replaces the stored expiry with one derived from its own `receive_us`. The re-publish also carries the holder's current `coverage`, so a partial holder that has filled more blocks advertises the wider set on its next cycle.
+A node **stops re-publishing** when it evicts the blob. Stale records self-expire within TTL; there is no retraction message. **TTL is anchored on the receiver's wall-clock at acceptance time:** the receiver sets `expiry_us = receive_us + record_ttl_us`. `BatchStoreRequest` carries no sender-asserted timestamp, so record lifetime is independent of any clock the holder controls. Each re-publish replaces the stored expiry with one derived from its own `receive_us`. The re-publish also carries the holder's current `coverage`, so a partial holder that has filled more blocks advertises the wider set on its next cycle.
 
 **Coverage in a record is a stale routing hint, never a serve commitment.** It lags the holder's live bitfield by up to one re-publish window. A requester uses it to prune which holders it opens for a range. The authoritative coverage is the one a discovery answer carries ([ADR 005 § Coverage consistency](005-protocol.md#coverage-consistency)). A false positive costs one wasted discovery open, and a false negative one missed candidate.
 
@@ -184,7 +170,7 @@ When an origin loses its seat in a namespace, every attestation that it signed i
 
 **TTL.** The origin picks the lifetime in its node config: default 43,200 s (12 h), bounds as in rule 5. A seated origin signs its configured TTL into each attestation, so every verifier agrees on the expiry. This needs no network constant and no on-chain parameter. A publisher picks the takedown latency of its content through the TTL that its origins sign.
 
-**Seated-origin set.** Each node keeps the set of `(namespace, operator)` pairs that hold an origin seat. The node reads `OriginAssignment.assignedNamespaces` and `getOrigins` for each namespace at one pinned block. It reads the whole set again every 10 minutes, and early when a lookup finds no seat, at most once a minute. The attestation check looks up the seat first, then the registration. The registry snapshot reads an origin with no run only after the seat set holds it. Thus the seat miss of a newly seated origin triggers the early read. An unknown key can cause the same miss, and the limit of one early read a minute bounds its cost. The node reads no event log. The node's origin directory reads its `namespace → operators` view from this set and makes no chain read of its own. The set fails closed: before the first successful read it is empty, and no attestation is valid. After that, a failed refresh keeps the last set.
+**Seated-origin set.** Each node keeps the set of `(namespace, operator)` pairs that hold an origin seat. The node pages `OriginAssignment.assignedOrigins` at one pinned block. One call returns up to 256 namespaces, each with its origins. The node reads the whole set again every 10 minutes, and early when a lookup finds no seat, at most once a minute. The attestation check looks up the seat first, then the registration. The registry snapshot reads an origin with no run only after the seat set holds it. Thus the seat miss of a newly seated origin triggers the early read. An unknown key can cause the same miss, and the limit of one early read a minute bounds its cost. The node reads no event log. The node's origin directory reads its `namespace → operators` view from this set and makes no chain read of its own. The set fails closed: before the first successful read it is empty, and no attestation is valid. After that, a failed refresh keeps the last set.
 
 **How a holder gets an attestation.**
 
@@ -216,38 +202,51 @@ A refresh runs only while the node holds the blob. When the held attestation exp
 
 #### STORE Flow (Cache Event → DHT Publish)
 
-When a node verifies its first 64 MiB block of blob H (on any verified partial, not only on `Complete`) and holds a live, valid origin attestation for H:
+**Origin-held list.** A node with an origin backend keeps a list of the blobs that the backend holds. The list has the blobs that a filesystem origin root lists, and the pinned hashes that any origin root holds. The node serves every block of a blob on the list from its backend, so it publishes a record that covers every block, whether the blob is in its cache or not. The node does not list the objects of an S3 or HTTP origin. For an object of such an origin that is not pinned, the node publishes only the blocks that its cache holds.
+
+When a node verifies its first 64 MiB block of blob H (on any verified partial, not only on `Complete`), or its origin-held list names H, and the node holds a live, valid origin attestation for H:
 
 1. Identify the K+3 closest nodes to H from the local routing table. The three positions beyond K are overflow targets: an attacker who forces record expiry by suppressing receivers must take down K+3 hosts rather than K.
-2. Send a `StoreRequest { hash: H, holder: self.node_id, coverage, attestation }` to each, where `coverage` is the holder's current block bitmap for H and `attestation` is the origin attestation that the holder stores for H.
+2. Send each of them the entry `(H, coverage, attestation)` in a `BatchStoreRequest` with `holder: self.node_id`. `coverage` is the bitmap of the blocks of H that the holder serves now, and `attestation` is the origin attestation that the holder stores for H. A holder that serves no block of H sends no entry for it.
 3. Schedule the next re-publish at `T + uniform(30 min, 50 min)`, where `T` is the time the publisher last sent this record. The jitter is drawn independently per record, so the next re-publish window for a hash is not predictable from outside the publisher.
 
-**Re-publish.** Re-publish repeats steps 1-3 with a fresh draw. A missed slot (for example, local downtime) fires at the next scheduler tick and is not back-filled. Each re-publish carries the attestation that the holder holds at that time. A holder whose attestation expired publishes nothing for the hash. A publisher may send a record up to 5 minutes before its drawn time to batch it with other records for the same receiver. The refresh gap of a record therefore stays between 25 and 50 minutes, inside the 1-hour TTL. Such a look-ahead batch charges one receiver at most 32 tokens, below the per-peer burst of 40 ([§ DHT Rate Limiting](#dht-rate-limiting)).
+**Re-publish.** Re-publish repeats steps 1-3 with a fresh draw. A missed slot (for example, local downtime) fires at the next scheduler tick and is not back-filled. Each re-publish carries the attestation that the holder holds at that time. A holder whose attestation expired publishes nothing for the hash. A publisher may send a record up to 5 minutes before its drawn time to batch it with other records for the same receiver. While the publisher has no backlog, the refresh gap of a record therefore stays between 25 and 50 minutes, inside the 1-hour TTL.
 
-**Batched STORE.** When a publisher has several hashes for the same receiver, it sends one `BatchStoreRequest { entries, holder }` instead of separate `StoreRequest`s. The receiver checks `holder == authenticated QUIC NodeId` once for the batch and applies the other admission rules per hash: the per-publisher quota with two-tier eviction, the participating-operator check, the origin attestation check and the rate limit. The reply is `BatchStoreAck { results }` with per-hash outcomes in request order. Receiver-anchored TTL uses one `receive_us` for the batch. The eager publish on a fresh cache event carries one hash and uses `StoreRequest`.
+**Drain cycle.** The publisher sends records in drain cycles. A cycle takes the due records in due order, groups them by receiver, and sends each receiver one batch. A hash that no receiver has accepted yet is a new hash. A new hash is due at once when a cache event names it, and new hashes go ahead of the due records. While a re-publish is overdue, new hashes take at most 16 of the 32 records that one cycle sends one receiver. The re-publishes keep the other 16, so a steady stream of new hashes does not stop them. Two rules hold every cycle inside the receiver's rate limit ([§ DHT Rate Limiting](#dht-rate-limiting)):
 
-A batch holds at most 192 entries. A full entry is at most 347 bytes: a hash, a coverage bitmap of at most 200 bytes and an attestation of at most 113 bytes on the wire. A full batch is therefore at most 66,659 bytes, inside `MAX_DHT_FRAME`. A receiver closes the stream of a batch with more than 192 entries with `MALFORMED_MESSAGE`. The publisher splits larger sets and does not back off.
+- One cycle sends one receiver at most 32 records. A full batch costs 32 tokens, below the per-peer burst of 40.
+- Two cycles are 2 seconds apart, less a small tolerance for the publisher's timer. The default refill returns the 32 tokens in that time. The publisher applies this gap when it takes the records of a cycle, and again when it sends the batches. A cycle that builds its records slowly therefore does not send together with the next cycle.
+
+The first due record that has a full receiver ends the cycle. That record and each later record stay due, and the next cycle starts with them. The order of due records therefore does not change, and each cycle of a backlog takes at least 32 records. The publisher does not wait for the answers to one cycle before it starts the next cycle, so a receiver that does not answer delays no other receiver.
+
+**Retry.** A record that no receiver accepted does not wait for its next re-publish. The publisher makes it due again after 1 to 2 minutes. Each further refusal in a row doubles this delay. After 5 retries, the record waits for its ordinary re-publish. A cache event for the hash puts it ahead of the due records again. A record that at least one receiver accepted is not retried.
+
+**Publish capacity.** The two rules let one publisher send one receiver 16 records per second. In a network with at most 23 other nodes, every record goes to every node, so 16 records per second is the limit of the publisher. At the mean interval of 40 minutes, this limit is about 38,000 blobs. A publisher with more blobs runs late. Up to about 57,000 blobs, it still refreshes each record inside the 1-hour TTL. With more blobs, records expire before their refresh, and lookups do not find those blobs until the next refresh. In a larger network, each receiver gets a share of the records, and the limit grows with the number of nodes. The publisher exports how late it runs as `decdn_dht_republish_lag_seconds`, and it logs a warning when a record waits 10 minutes or more.
+
+**Batched STORE.** `BatchStoreRequest { entries, holder }` is the only message that publishes a record. A publisher with one record for a receiver sends a batch of one entry. The receiver checks `holder == authenticated QUIC NodeId` once for the batch and applies the other admission rules per hash: the per-publisher quota with two-tier eviction, the participating-operator check, the origin attestation check and the rate limit. The reply is `BatchStoreAck { results }` with per-hash outcomes in request order. Receiver-anchored TTL uses one `receive_us` for the batch.
+
+A batch holds at most 192 entries. A full entry is at most 347 bytes: a hash, a coverage bitmap of at most 200 bytes and an attestation of at most 113 bytes on the wire. A full batch is therefore at most 66,659 bytes, inside `MAX_DHT_FRAME`. A receiver closes the stream of a batch with more than 192 entries with `MALFORMED_MESSAGE`. One publisher sends one receiver at most 32 entries in a batch (see **Drain cycle** above).
 
 The coverage bitmap is bounded at 200 bytes at decode: 1,600 blocks, a 100 GiB blob. A longer bitmap names more blocks than any advertisable blob spans and is rejected as `MALFORMED_MESSAGE`. A larger blob is published as a bundle of smaller whole-file blobs. The bound is on representation, not on serving: a node may hold and serve a larger blob, but it cannot advertise partial coverage for it. The bitmap carries no block count, so a receiver clamps bit interpretation to the blob's own block count at query time and ignores spurious high bits.
 
-The receiving node MUST reject any record whose `holder` does not equal the authenticated NodeId of the inbound QUIC connection. iroh's QUIC handshake authenticates the connection against that key, so the equality check binds the record to its holder without a per-record signature. This holds because only the holder publishes its records, directly to the K-closest nodes. The receiver MUST also verify that `holder` is in its cached participating set for the current epoch ([ADR 019](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow)), and reject a publisher outside it with `StoreAck { accepted: false }`. An address that claims a NodeId without its key cannot open a connection as that NodeId, so it cannot store under it. The receiver MUST also verify the record's origin attestation ([§ Origin Attestation](#origin-attestation)) and reject a record with an invalid attestation. The attestation is a seated origin's statement about the hash, so it stays valid when a holder other than the origin carries it. Receivers do **not** verify that the holder has the blob or that its `coverage` is accurate: that is the discovery open's job. A false STORE fails at the discovery open, and an inflated `coverage` wastes one requester's open, a reputation matter ([ADR 008](008-reputation.md#adr-008-reputation-system)). "Publisher" in this ADR means a node that publishes a DHT record. It is distinct from the on-chain content publisher ([ADR 002 § Publisher Identity and Namespaces](002-content-addressing.md#publisher-identity-and-namespaces)).
+The receiving node MUST reject a batch whose `holder` does not equal the authenticated NodeId of the inbound QUIC connection. It closes the stream of that batch with `MALFORMED_MESSAGE`. iroh's QUIC handshake authenticates the connection against that key, so the equality check binds the record to its holder without a per-record signature. This holds because only the holder publishes its records, directly to the K-closest nodes. The receiver MUST also verify that `holder` is in its cached participating set for the current epoch ([ADR 019](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow)), and reject every record of a publisher outside it: each result in the `BatchStoreAck` is `false`. An address that claims a NodeId without its key cannot open a connection as that NodeId, so it cannot store under it. The receiver MUST also verify the record's origin attestation ([§ Origin Attestation](#origin-attestation)) and reject a record with an invalid attestation. The attestation is a seated origin's statement about the hash, so it stays valid when a holder other than the origin carries it. Receivers do **not** verify that the holder has the blob or that its `coverage` is accurate: that is the discovery open's job. A false STORE fails at the discovery open, and an inflated `coverage` wastes one requester's open, a reputation matter ([ADR 008](008-reputation.md#adr-008-reputation-system)). "Publisher" in this ADR means a node that publishes a DHT record. It is distinct from the on-chain content publisher ([ADR 002 § Publisher Identity and Namespaces](002-content-addressing.md#publisher-identity-and-namespaces)).
 
 #### DHT Rate Limiting
 
 `cdn/dht/v1` inbound requests pass one token bucket for each peer **before** any routing-table lookup, quota check or response serialization. The limiter follows the same model as the `cdn/client/v1` limiter ([ADR 005 § Request rate limiting](005-protocol.md#request-rate-limiting)): the key is the source iroh `NodeId` on the QUIC connection. No bucket is shared between peers, because a `NodeId` is free and a few peers can drain a shared bucket. A peer that rotates its `NodeId` pays one handshake for each new burst. The default refill is 20 requests/sec and the default burst is 40. When the bucket is empty, the node closes the stream with `RATE_LIMITED`.
 
-Each admitted `FindValueRequest`, `FindNodeRequest` or `StoreRequest` costs one token, whatever its contents. Any QUIC client can open a `cdn/dht/v1` connection, and FIND_VALUE and FIND_NODE require no participation, so the limit fires before any work. A request is cheap (`FindValueRequest` is 65 bytes) and its response is expensive (a k-bucket walk and K closer-node entries), which makes unlimited DHT flooding economical.
+Each admitted `FindValueRequest` or `FindNodeRequest` costs one token, whatever its contents. Any QUIC client can open a `cdn/dht/v1` connection, and FIND_VALUE and FIND_NODE require no participation, so the limit fires before any work. A request is cheap (`FindValueRequest` is 65 bytes) and its response is expensive (a k-bucket walk and K closer-node entries), which makes unlimited DHT flooding economical.
 
-**Batch token accounting.** A `BatchStoreRequest` of `n` entries costs between 1 and `n` tokens. The frame costs 1 token before the receiver decodes the body. The receiver then checks the batch `holder` and charges up to `n − 1` more tokens, bounded by the remaining tokens of the peer. The first `k` entries that the tokens cover go through per-entry admission. The rest are `accepted: false` in the ack, and the publisher retries only those. A batch therefore does the same work per second as `n` separate `StoreRequest`s. A rate-limited STORE consumes no quota slot.
+**Batch token accounting.** A `BatchStoreRequest` of `n` entries costs between 1 and `n` tokens. The frame costs 1 token before the receiver decodes the body. The receiver then checks the batch `holder` and charges up to `n − 1` more tokens, bounded by the remaining tokens of the peer. The first `k` entries that the tokens cover go through per-entry admission. The rest are `false` in the ack. The publisher does not send a refused record again at once. If another receiver accepted the record, the publisher sends it to all K+3 receivers at the next re-publish. If no receiver accepted it, the publisher retries it after a delay (see **Retry** in [§ STORE Flow](#store-flow-cache-event--dht-publish)). A batch of `n` entries therefore does the same work per second as `n` batches of one entry. A rate-limited STORE consumes no quota slot.
 
 #### FIND_VALUE Flow (Cache Miss → DHT Lookup)
 
 When a node gets a cache miss for hash H and the candidate cache has no valid entry:
 
-1. Check local routing table for the α (=3) closest nodes to H.
+1. Read the node's own record store. A node that is among the closest nodes to H receives records for H, and no other node names them to it. The node's own live records start the provider set, and the lookup integrity invariants below apply to them. Then check the local routing table for the α (=3) closest nodes to H.
 2. Send parallel `FindValueRequest { hash: H }` to all α nodes.
 3. Iterate: each responder returns known providers (each a `Provider { node, coverage, attestation }`) or closer nodes (standard iterative Kademlia). Apply the lookup-integrity filters below to each response before incorporating it into the candidate set.
-4. Continue until providers are found or lookup converges (no closer nodes returned). The `FindValueRequest` carries no range: the query is hash-level, and coverage is response-side only. A requester seeking a specific range MAY drop providers whose (stale) `coverage` shows no overlap with it before the discovery opens; a requester composing a whole blob keeps them all.
+4. Continue until the lookup has K providers or converges (no closer nodes returned), for 4 rounds at most. A record goes to K+3 nodes and a round asks α of them, so a lookup can converge before it reaches a node that has the record. If the lookup converges before round 4 and no other node named a provider, the node asks up to 3α (=9) of the nearest nodes that it did not ask, in parallel, as one last round. It then stops, whatever they return. An attestation refresh ([§ Origin Attestation](#origin-attestation)) does not run this last round. The `FindValueRequest` carries no range: the query is hash-level, and coverage is response-side only. A requester seeking a specific range MAY drop providers whose (stale) `coverage` shows no overlap with it before the discovery opens; a requester composing a whole blob keeps them all.
 5. Randomize the surviving provider set, then send each provider a discovery open (`cdn/client/v1`, no voucher) to confirm live availability, measure latency, and read the holder's **fresh** coverage.
 6. Order the providers by unified node selection score ([ADR 001](001-network.md#node-selection-algorithm)) and give them to one acquire loop, which assigns disjoint ranges across the covering providers ([ADR 039](039-multi-source-parallel-fetch.md#adr-039-multi-source-parallel-fetch-scheduling-on-cdnclientv1)). A blob with one provider gets a lane set of size one. Deliver via `cdn/client/v1`.
 
@@ -296,7 +295,7 @@ On node startup:
 1. Build initial routing table from the on-chain registry's participating set for the current epoch (the same source nodes build their peer view from in [ADR 019](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow)).
 2. Issue `FindNode(self.node_id)` to initial peers: the standard Kademlia self-lookup that populates k-buckets.
 
-Step 2 runs only while the node participates. A receiver answers a `FindNode` from a node outside the participating set. It does not add that node to its routing table. It refuses the `Store` of that node. Upkeep traffic from that node therefore does not make other nodes learn it, and it costs the receivers work. The node accepts a cost too. No peer adds it, so no inbound traffic refreshes its routing table. Its table keeps the participants of step 1 and learns no participant that joins later. Its `FindValue` lookups start from that table. A node that does not participate does step 1. It sends no self-lookup, no `Store` and no bucket refresh. It reads its own participation every 30 seconds. When it joins, it runs the self-lookup. If a self-lookup reaches no peer, the node runs it again 30 seconds later. The node does not need a restart. Its `Store` traffic starts at the next scheduled re-publish of each held blob. Its bucket refresh starts at the next hourly tick. When the node leaves the participating set, its upkeep traffic stops. The node does `FindValue` lookups on a cache miss whether or not it participates.
+Step 2 runs only while the node participates. A receiver answers a `FindNode` from a node outside the participating set. It does not add that node to its routing table. It refuses the `BatchStore` of that node. Upkeep traffic from that node therefore does not make other nodes learn it, and it costs the receivers work. The node accepts a cost too. No peer adds it, so no inbound traffic refreshes its routing table. Its table keeps the participants of step 1 and learns no participant that joins later. Its `FindValue` lookups start from that table. A node that does not participate does step 1. It sends no self-lookup, no `BatchStore` and no bucket refresh. It reads its own participation every 30 seconds. When it joins, it runs the self-lookup. If a self-lookup reaches no peer, the node runs it again 30 seconds later. The node does not need a restart. Its `BatchStore` traffic starts at the next scheduled re-publish of each held blob. Its bucket refresh starts at the next hourly tick. When the node leaves the participating set, its upkeep traffic stops. The node does `FindValue` lookups on a cache miss whether or not it participates.
 
 The registry-seeded peer list participates in DHT lookups immediately, so there is no separate bootstrap window during which content discovery is unavailable. If a `FindValue` lookup returns no providers before k-buckets are populated, the on-chain origin directory provides the fallback.
 
