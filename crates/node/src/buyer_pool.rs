@@ -2178,7 +2178,6 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
     /// reuse (or a restart) resumes the `(signer, provider)` lane at the right
     /// cumulative `bytes` / `amount`. The buyer prices `cumulative = bytes × rate`
     /// from its own BLAKE3-verified bytes, so there is no nonce to track.
-    /// [`ProgressWrite`] says whether the write rebases the record down first.
     ///
     /// # Errors
     ///
@@ -2207,20 +2206,11 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
                 },
                 lane,
             )
-            .with_context(|| match write {
-                ProgressWrite::Rebase { anchor, .. } => format!(
-                    "rebase buyer pool lane progress down to the upstream watermark \
-                     (amount {}, bytes {}), then to (amount {}, bytes {})",
-                    anchor.last_amount, anchor.last_bytes, totals.last_amount, totals.last_bytes
-                ),
-                ProgressWrite::Advance { .. } => format!(
+            .with_context(|| {
+                format!(
                     "advance buyer pool lane progress to (amount {}, bytes {})",
                     totals.last_amount, totals.last_bytes
-                ),
-                _ => format!(
-                    "record buyer pool lane progress at (amount {}, bytes {})",
-                    totals.last_amount, totals.last_bytes
-                ),
+                )
             });
         match outcome? {
             AdvanceOutcome::Advanced => Ok(()),

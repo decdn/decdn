@@ -36,7 +36,7 @@ use crate::session::GovernanceChain;
 
 /// How many signed vouchers a lane keeps. A rejection rewinds the lane by one
 /// voucher, so an anchor this pull signed is one of the last few it signed.
-/// An anchor a reseed or rebase took from a node's watermark has no signature
+/// An anchor a reseed took from a node's watermark has no signature
 /// of this pull at all.
 const SIGNED_HISTORY: usize = 4;
 
@@ -206,7 +206,7 @@ impl ReceiptEvidence {
     /// The receipt lanes of every lane that paid during the pull.
     ///
     /// Each lane's prior watermark is its ledger's baseline: the seed it was
-    /// built from, moved by every reseed and rebase, so a jump to a node's
+    /// built from, moved by every reseed, so a jump to a node's
     /// watermark does not count as this pull's payment. A lane whose anchor
     /// did not move past its baseline, and that released no preimage, paid
     /// nothing and is left out; so is a lane whose baseline does not fit the

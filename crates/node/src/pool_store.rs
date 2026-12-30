@@ -1454,19 +1454,6 @@ impl BuyerPoolStore for BuyerPoolStoreHandle {
             .advance_progress(deployment, owner, pool_id, lane, bytes, amount)
     }
 
-    fn rebase_progress(
-        &self,
-        deployment: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: LaneKey,
-        anchor: BuyerLaneProgress,
-        totals: BuyerLaneProgress,
-    ) -> Result<AdvanceOutcome, StoreError> {
-        self.table()
-            .rebase_progress(deployment, owner, pool_id, lane, anchor, totals)
-    }
-
     fn seed_progress(
         &self,
         deployment: Deployment,
@@ -1508,17 +1495,6 @@ impl BuyerPoolStore for BuyerPoolStoreHandle {
     ) -> Result<AdvanceOutcome, StoreError> {
         self.table()
             .advance_delegate_progress(deployment, lane, totals)
-    }
-
-    fn rebase_delegate_progress(
-        &self,
-        deployment: Deployment,
-        lane: LaneKey,
-        anchor: BuyerLaneProgress,
-        totals: BuyerLaneProgress,
-    ) -> Result<AdvanceOutcome, StoreError> {
-        self.table()
-            .rebase_delegate_progress(deployment, lane, anchor, totals)
     }
 
     fn lane_salt(&self) -> Result<decdn_incentive::lane_signer::LaneSalt, StoreError> {

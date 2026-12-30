@@ -324,12 +324,7 @@ impl Buyer {
     /// stale watermark on the next run, and the provider rejects its vouchers.
     pub(crate) fn record_payments(&self, lanes: &[Lane]) {
         for lane in lanes {
-            // Take the rebase anchor before the settlement read, so the
-            // settlement is at or above it.
-            let anchor = lane.ledger.take_unsaved_rebase();
-            let progress =
-                VoucherProgress::from_cumulative(lane.ledger.settlement(), lane.prior_amount)
-                    .with_rebase_anchor(anchor);
+            let progress = VoucherProgress::from_ledger(&lane.ledger, lane.prior_amount);
             let Some(write) = ProgressWrite::of(&progress) else {
                 continue;
             };

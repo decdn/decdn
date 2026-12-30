@@ -315,7 +315,6 @@ fn rejected(reason: VoucherRejectReason, bundle: bool) -> anyhow::Error {
             chunk_price: 0,
             last_signature: Vec::new(),
         }),
-        proof_generation: None,
     })
 }
 

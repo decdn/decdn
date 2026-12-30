@@ -225,7 +225,6 @@ fn only_funding_needed_ends_the_whole_pull() {
     let rejected = anyhow::Error::new(crate::UpstreamVoucherRejected {
         reason: decdn_protocol::client::VoucherRejectReason::SpendingCapExhausted,
         bundle: None,
-        proof_generation: None,
     })
     .context("entry");
     assert!(!ends_the_pull(&rejected));

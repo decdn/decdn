@@ -376,7 +376,6 @@ async fn a_rejected_voucher_rewinds_the_proof_to_the_one_before() {
     let refused = issue(&ledger, &keys, 100, EpochAction::Keep).await;
     assert!(ledger.resolve_reject(StreamProof::Voucher {
         amount: refused.amount,
-        generation: 0,
     }));
     let lane = only_lane(&collector).await;
     let proof = proof(&lane);
@@ -455,27 +454,6 @@ async fn a_reseed_is_not_this_pulls_payment() {
         ReceiptAmount {
             amount: paid_before + RATE,
             bytes: 2 * CHUNK_BYTES,
-        }
-    );
-    assert_eq!(receipt_of(vec![lane], B256::ZERO, 0).verify(), Vec::new());
-}
-
-#[tokio::test]
-async fn a_rebase_below_the_seed_counts_the_re_signed_claims() {
-    let keys = Keys::new();
-    let (collector, ledger) = collected(&keys, cumulative(5_000, 10 * CHUNK_BYTES));
-    issue(&ledger, &keys, CHUNK_BYTES, EpochAction::Keep).await;
-    // The node accepted less than the seed: everything above its watermark is
-    // signed again by this ledger, and counts as this pull's payment.
-    ledger.rebase(U256::from(2_000u64), None).await;
-    issue(&ledger, &keys, CHUNK_BYTES, EpochAction::Keep).await;
-    let lane = only_lane(&collector).await;
-    assert_eq!(lane.prior.amount, 2_000);
-    assert_eq!(
-        lane.paid(),
-        ReceiptAmount {
-            amount: RATE,
-            bytes: CHUNK_BYTES,
         }
     );
     assert_eq!(receipt_of(vec![lane], B256::ZERO, 0).verify(), Vec::new());

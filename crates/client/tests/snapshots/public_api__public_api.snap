@@ -146,16 +146,6 @@ impl core::convert::From<decdn_client::buyer_pool::TopUpUnconfirmed> for decdn_c
 pub fn decdn_client::buyer_pool::EscrowUnconfirmed::from(decdn_client::buyer_pool::TopUpUnconfirmed) -> Self
 impl core::fmt::Display for decdn_client::buyer_pool::EscrowUnconfirmed
 pub fn decdn_client::buyer_pool::EscrowUnconfirmed::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-#[non_exhaustive] pub enum decdn_client::buyer_pool::ProgressWrite
-pub decdn_client::buyer_pool::ProgressWrite::Advance
-pub decdn_client::buyer_pool::ProgressWrite::Advance::totals: decdn_incentive::buyer_pool::BuyerLaneProgress
-pub decdn_client::buyer_pool::ProgressWrite::Rebase
-pub decdn_client::buyer_pool::ProgressWrite::Rebase::anchor: decdn_incentive::buyer_pool::BuyerLaneProgress
-pub decdn_client::buyer_pool::ProgressWrite::Rebase::totals: decdn_incentive::buyer_pool::BuyerLaneProgress
-impl decdn_client::buyer_pool::ProgressWrite
-pub fn decdn_client::buyer_pool::ProgressWrite::apply<S: decdn_incentive::buyer_pool::BuyerPoolStore + ?core::marker::Sized>(&self, &S, decdn_client::buyer_pool::WatermarkRow, decdn_incentive::lane::LaneKey) -> anyhow::Result<decdn_incentive::buyer_pool::AdvanceOutcome, decdn_incentive::store::StoreError>
-pub fn decdn_client::buyer_pool::ProgressWrite::of(&decdn_client::VoucherProgress) -> core::option::Option<Self>
-pub const fn decdn_client::buyer_pool::ProgressWrite::totals(&self) -> decdn_incentive::buyer_pool::BuyerLaneProgress
 #[non_exhaustive] pub enum decdn_client::buyer_pool::WatermarkRow
 pub decdn_client::buyer_pool::WatermarkRow::Delegated(decdn_incentive::deployment::Deployment)
 pub decdn_client::buyer_pool::WatermarkRow::Owned
@@ -188,6 +178,12 @@ pub fn decdn_client::buyer_pool::OwnedPayer::sole(alloc::sync::Arc<alloy_signer_
 impl core::fmt::Debug for decdn_client::buyer_pool::OwnedPayer
 pub fn decdn_client::buyer_pool::OwnedPayer::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::buyer_pool::PoolNotOpen
+pub struct decdn_client::buyer_pool::ProgressWrite
+impl decdn_client::buyer_pool::ProgressWrite
+pub fn decdn_client::buyer_pool::ProgressWrite::apply<S: decdn_incentive::buyer_pool::BuyerPoolStore + ?core::marker::Sized>(&self, &S, decdn_client::buyer_pool::WatermarkRow, decdn_incentive::lane::LaneKey) -> anyhow::Result<decdn_incentive::buyer_pool::AdvanceOutcome, decdn_incentive::store::StoreError>
+pub const fn decdn_client::buyer_pool::ProgressWrite::new(decdn_incentive::buyer_pool::BuyerLaneProgress) -> Self
+pub fn decdn_client::buyer_pool::ProgressWrite::of(&decdn_client::VoucherProgress) -> core::option::Option<Self>
+pub const fn decdn_client::buyer_pool::ProgressWrite::totals(&self) -> decdn_incentive::buyer_pool::BuyerLaneProgress
 pub struct decdn_client::buyer_pool::TopUpUnconfirmed
 pub decdn_client::buyer_pool::TopUpUnconfirmed::nonce: u64
 pub decdn_client::buyer_pool::TopUpUnconfirmed::tx: core::option::Option<alloy_primitives::aliases::TxHash>
@@ -969,7 +965,6 @@ pub fn decdn_client::PoolLedger::committed(&self) -> decdn_client::Cumulative
 pub fn decdn_client::PoolLedger::new(decdn_client::Cumulative) -> Self
 pub fn decdn_client::PoolLedger::paid_bytes(&self) -> alloy_primitives::aliases::U256
 pub fn decdn_client::PoolLedger::settlement(&self) -> decdn_client::Cumulative
-pub fn decdn_client::PoolLedger::take_unsaved_rebase(&self) -> core::option::Option<decdn_client::Cumulative>
 pub fn decdn_client::PoolLedger::trust(&self) -> &alloc::sync::Arc<decdn_client::payer_window::NodeTrust>
 pub fn decdn_client::PoolLedger::wire_bytes(&self) -> u64
 pub struct decdn_client::PoolReplaced
@@ -1100,16 +1095,13 @@ impl core::fmt::Debug for decdn_client::UpstreamRefused
 pub fn decdn_client::UpstreamRefused::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct decdn_client::UpstreamVoucherRejected
 pub decdn_client::UpstreamVoucherRejected::bundle: core::option::Option<decdn_protocol::client::WatermarkBundle>
-pub decdn_client::UpstreamVoucherRejected::proof_generation: core::option::Option<u64>
 pub decdn_client::UpstreamVoucherRejected::reason: decdn_protocol::client::VoucherRejectReason
 pub struct decdn_client::VoucherProgress
 impl decdn_client::VoucherProgress
 pub fn decdn_client::VoucherProgress::advanced(&self) -> core::option::Option<(alloy_primitives::aliases::U256, alloy_primitives::aliases::U256)>
 pub fn decdn_client::VoucherProgress::from_cumulative(decdn_client::Cumulative, alloy_primitives::aliases::U256) -> Self
 pub fn decdn_client::VoucherProgress::from_ledger(&decdn_client::PoolLedger, alloy_primitives::aliases::U256) -> Self
-pub const fn decdn_client::VoucherProgress::rebase_anchor(&self) -> core::option::Option<decdn_client::Cumulative>
 pub const fn decdn_client::VoucherProgress::totals(&self) -> (alloy_primitives::aliases::U256, alloy_primitives::aliases::U256)
-pub const fn decdn_client::VoucherProgress::with_rebase_anchor(self, core::option::Option<decdn_client::Cumulative>) -> Self
 pub const decdn_client::CREDENTIAL_SWAP_WAIT: core::time::Duration
 pub trait decdn_client::BlobCache: core::marker::Send + core::marker::Sync
 pub fn decdn_client::BlobCache::caches(&self) -> bool

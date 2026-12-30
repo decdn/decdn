@@ -1867,18 +1867,6 @@ impl BuyerPoolStore for ForgetFaults {
         self.0
             .advance_progress(d, owner, pool_id, lane, bytes, amount)
     }
-    fn rebase_progress(
-        &self,
-        d: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: decdn_incentive::LaneKey,
-        anchor: decdn_incentive::BuyerLaneProgress,
-        totals: decdn_incentive::BuyerLaneProgress,
-    ) -> Result<decdn_incentive::AdvanceOutcome, decdn_incentive::StoreError> {
-        self.0
-            .rebase_progress(d, owner, pool_id, lane, anchor, totals)
-    }
     fn seed_progress(
         &self,
         d: Deployment,
@@ -1915,16 +1903,6 @@ impl BuyerPoolStore for ForgetFaults {
         totals: decdn_incentive::BuyerLaneProgress,
     ) -> Result<decdn_incentive::AdvanceOutcome, decdn_incentive::StoreError> {
         self.0.advance_delegate_progress(deployment, lane, totals)
-    }
-    fn rebase_delegate_progress(
-        &self,
-        deployment: Deployment,
-        lane: decdn_incentive::LaneKey,
-        anchor: decdn_incentive::BuyerLaneProgress,
-        totals: decdn_incentive::BuyerLaneProgress,
-    ) -> Result<decdn_incentive::AdvanceOutcome, decdn_incentive::StoreError> {
-        self.0
-            .rebase_delegate_progress(deployment, lane, anchor, totals)
     }
 
     fn lane_salt(
@@ -2130,18 +2108,6 @@ impl BuyerPoolStore for WatchingStore {
         self.inner
             .advance_progress(d, owner, pool_id, lane, bytes, amount)
     }
-    fn rebase_progress(
-        &self,
-        d: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: decdn_incentive::LaneKey,
-        anchor: decdn_incentive::BuyerLaneProgress,
-        totals: decdn_incentive::BuyerLaneProgress,
-    ) -> Result<decdn_incentive::AdvanceOutcome, decdn_incentive::StoreError> {
-        self.inner
-            .rebase_progress(d, owner, pool_id, lane, anchor, totals)
-    }
     fn seed_progress(
         &self,
         d: Deployment,
@@ -2182,16 +2148,6 @@ impl BuyerPoolStore for WatchingStore {
     ) -> Result<decdn_incentive::AdvanceOutcome, decdn_incentive::StoreError> {
         self.inner
             .advance_delegate_progress(deployment, lane, totals)
-    }
-    fn rebase_delegate_progress(
-        &self,
-        deployment: Deployment,
-        lane: decdn_incentive::LaneKey,
-        anchor: decdn_incentive::BuyerLaneProgress,
-        totals: decdn_incentive::BuyerLaneProgress,
-    ) -> Result<decdn_incentive::AdvanceOutcome, decdn_incentive::StoreError> {
-        self.inner
-            .rebase_delegate_progress(deployment, lane, anchor, totals)
     }
     fn lane_salt(
         &self,

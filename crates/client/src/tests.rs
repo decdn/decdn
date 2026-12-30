@@ -402,7 +402,6 @@ fn resumable_watermark_rejects_a_frontier_the_tip_does_not_prove() -> anyhow::Re
     let err = anyhow::Error::new(UpstreamVoucherRejected {
         reason: VoucherRejectReason::AmountRegression,
         bundle: Some(bundle),
-        proof_generation: None,
     });
 
     anyhow::ensure!(
@@ -437,7 +436,6 @@ fn resumable_watermark_accepts_a_frontier_the_tip_proves() -> anyhow::Result<()>
     let err = anyhow::Error::new(UpstreamVoucherRejected {
         reason: VoucherRejectReason::AmountRegression,
         bundle: Some(bundle),
-        proof_generation: None,
     });
 
     let got = resumable_watermark(&err, &ctx)
@@ -479,7 +477,6 @@ fn resumable_watermark_rejects_a_bundle_not_signed_by_our_own_key() -> anyhow::R
     let err = anyhow::Error::new(UpstreamVoucherRejected {
         reason: VoucherRejectReason::AmountRegression,
         bundle: Some(bundle),
-        proof_generation: None,
     });
 
     anyhow::ensure!(
@@ -512,7 +509,6 @@ fn resumable_watermark_rejects_a_bundle_with_a_tampered_amount() -> anyhow::Resu
     let err = anyhow::Error::new(UpstreamVoucherRejected {
         reason: VoucherRejectReason::AmountRegression,
         bundle: Some(bundle),
-        proof_generation: None,
     });
 
     anyhow::ensure!(
@@ -540,7 +536,6 @@ fn resumable_watermark_accepts_a_bundle_genuinely_signed_by_our_own_key() -> any
     let err = anyhow::Error::new(UpstreamVoucherRejected {
         reason: VoucherRejectReason::AmountRegression,
         bundle: Some(bundle),
-        proof_generation: None,
     });
 
     let got = resumable_watermark(&err, &ctx).ok_or_else(|| {
@@ -553,13 +548,12 @@ fn resumable_watermark_accepts_a_bundle_genuinely_signed_by_our_own_key() -> any
 }
 
 /// Build an `UpstreamVoucherRejected` carrying a bundle genuinely signed by
-/// `signer` at `amount`, for a voucher signed under `proof_generation`.
+/// `signer` at `amount`.
 fn rejected_with_bundle(
     reason: VoucherRejectReason,
     ctx: &PoolContext,
     signer: &alloy::signers::local::PrivateKeySigner,
     amount: u64,
-    proof_generation: Option<u64>,
 ) -> anyhow::Result<anyhow::Error> {
     let bundle = signed_bundle(
         ctx.pool_id,
@@ -571,7 +565,6 @@ fn rejected_with_bundle(
     Ok(anyhow::Error::new(UpstreamVoucherRejected {
         reason,
         bundle: Some(bundle),
-        proof_generation,
     }))
 }
 
@@ -598,47 +591,33 @@ async fn heal(err: &anyhow::Error, ctx: &PoolContext, ledger: &PoolLedger) -> Op
     heal_watermark_desync(err, watermark, ledger).await
 }
 
-/// An authenticated `Underpaid` bundle BEHIND the ledger rebases it down to the
-/// node's watermark. A later `Underpaid` for a voucher signed before that
-/// rebase is stale: it retries and leaves the ledger alone.
+/// A trailing-proof bundle at or behind the ledger means the ledger already
+/// moved past the proof the node refused, for example because a sibling voucher
+/// committed first. The pull retries, and the ledger never moves down: a node
+/// that states an older watermark of ours does not make us sign it again.
 #[tokio::test]
-async fn heal_rebases_on_an_underpaid_bundle_behind_the_ledger() -> anyhow::Result<()> {
-    let (ctx, signer) = heal_test_ctx();
-    let ledger = PoolLedger::new(Cumulative {
-        bytes: U256::from(9_000u64),
-        amount: U256::from(90u64),
-    });
-    let err = rejected_with_bundle(VoucherRejectReason::Underpaid, &ctx, &signer, 60, Some(0))?;
-    assert_eq!(heal(&err, &ctx, &ledger).await, Some(Healed::Rebased));
-    assert_eq!(ledger.committed().amount, U256::from(60u64));
-
-    let stale = rejected_with_bundle(VoucherRejectReason::Underpaid, &ctx, &signer, 50, Some(0))?;
-    assert_eq!(heal(&stale, &ctx, &ledger).await, Some(Healed::Stale));
-    assert_eq!(ledger.committed().amount, U256::from(60u64));
-    Ok(())
-}
-
-/// Only `Underpaid` rebases down. An `AmountRegression` bundle behind the
-/// ledger means the ledger already moved past the proof the node refused:
-/// the pull retries and the ledger stays where it is.
-#[tokio::test]
-async fn an_amount_regression_behind_the_ledger_retries_without_a_rebase() -> anyhow::Result<()> {
+async fn a_trailing_proof_the_ledger_covers_retries_and_moves_nothing() -> anyhow::Result<()> {
     let (ctx, signer) = heal_test_ctx();
     let seed = Cumulative {
         bytes: U256::from(9_000u64),
         amount: U256::from(90u64),
     };
-    let ledger = PoolLedger::new(seed);
-    let err = rejected_with_bundle(
+    for reason in [
         VoucherRejectReason::AmountRegression,
-        &ctx,
-        &signer,
-        60,
-        Some(0),
-    )?;
-    assert_eq!(heal(&err, &ctx, &ledger).await, Some(Healed::Stale));
-    assert_eq!(ledger.generation(), 0);
-    assert_eq!(ledger.committed(), seed);
+        VoucherRejectReason::Underpaid,
+        VoucherRejectReason::UnderFold,
+    ] {
+        for bundle in [60, 90] {
+            let ledger = PoolLedger::new(seed);
+            let err = rejected_with_bundle(reason, &ctx, &signer, bundle)?;
+            assert_eq!(
+                heal(&err, &ctx, &ledger).await,
+                Some(Healed::Stale),
+                "{reason:?} at {bundle}"
+            );
+            assert_eq!(ledger.committed(), seed, "{reason:?} at {bundle}");
+        }
+    }
     Ok(())
 }
 
@@ -651,7 +630,7 @@ async fn heal_reseeds_on_an_under_fold_bundle_ahead_of_the_ledger() -> anyhow::R
         bytes: U256::from(5_000u64),
         amount: U256::from(60u64),
     });
-    let err = rejected_with_bundle(VoucherRejectReason::UnderFold, &ctx, &signer, 90, Some(0))?;
+    let err = rejected_with_bundle(VoucherRejectReason::UnderFold, &ctx, &signer, 90)?;
     assert_eq!(heal(&err, &ctx, &ledger).await, Some(Healed::Reseeded));
     assert_eq!(ledger.committed().amount, U256::from(90u64));
     Ok(())
@@ -667,8 +646,8 @@ async fn a_sibling_under_fold_after_the_reseed_is_stale() -> anyhow::Result<()> 
         bytes: U256::from(5_000u64),
         amount: U256::from(60u64),
     });
-    let first = rejected_with_bundle(VoucherRejectReason::UnderFold, &ctx, &signer, 90, Some(0))?;
-    let second = rejected_with_bundle(VoucherRejectReason::UnderFold, &ctx, &signer, 90, Some(0))?;
+    let first = rejected_with_bundle(VoucherRejectReason::UnderFold, &ctx, &signer, 90)?;
+    let second = rejected_with_bundle(VoucherRejectReason::UnderFold, &ctx, &signer, 90)?;
     assert_eq!(heal(&first, &ctx, &ledger).await, Some(Healed::Reseeded));
     assert_eq!(heal(&second, &ctx, &ledger).await, Some(Healed::Stale));
     assert_eq!(ledger.committed().amount, U256::from(90u64));
@@ -683,15 +662,8 @@ async fn a_sibling_under_fold_after_the_reseed_is_stale() -> anyhow::Result<()> 
 async fn a_sibling_amount_regression_after_the_reseed_is_stale() -> anyhow::Result<()> {
     let (ctx, signer) = heal_test_ctx();
     let ledger = PoolLedger::new(Cumulative::default());
-    let rejected = || {
-        rejected_with_bundle(
-            VoucherRejectReason::AmountRegression,
-            &ctx,
-            &signer,
-            90,
-            None,
-        )
-    };
+    let rejected =
+        || rejected_with_bundle(VoucherRejectReason::AmountRegression, &ctx, &signer, 90);
     assert_eq!(
         heal(&rejected()?, &ctx, &ledger).await,
         Some(Healed::Reseeded)
@@ -703,14 +675,13 @@ async fn a_sibling_amount_regression_after_the_reseed_is_stale() -> anyhow::Resu
 
 /// Streams of a payer that trails the node draw `Underpaid` for vouchers signed
 /// from the same low ledger. The first heal reseeds. The rest are about the
-/// ledger the reseed left, so they retry: a rebase would drop the vouchers the
-/// healed lane has paid since.
+/// ledger the reseed left, so they retry and keep the vouchers the healed lane
+/// has paid since.
 #[tokio::test]
 async fn a_sibling_underpaid_after_the_reseed_is_stale() -> anyhow::Result<()> {
     let (ctx, signer) = heal_test_ctx();
     let ledger = PoolLedger::new(Cumulative::default());
-    let rejected =
-        || rejected_with_bundle(VoucherRejectReason::Underpaid, &ctx, &signer, 90, Some(0));
+    let rejected = || rejected_with_bundle(VoucherRejectReason::Underpaid, &ctx, &signer, 90);
     assert_eq!(
         heal(&rejected()?, &ctx, &ledger).await,
         Some(Healed::Reseeded)
@@ -739,38 +710,6 @@ fn a_voucher_past_the_wire_width_faults_its_source_alone() {
     assert_matches!(signed.as_ref().map_err(classify), Err(Fault::Source));
 }
 
-/// An `AmountRegression` whose bundle the ledger covers says the rejected proof
-/// trailed the ledger, for example a sibling voucher committed past the node's
-/// anchor first. The pull retries from the ledger, which signs at or above the
-/// anchor, and nothing moves.
-#[tokio::test]
-async fn an_amount_regression_the_ledger_covers_retries_without_a_rebase() -> anyhow::Result<()> {
-    let (ctx, signer) = heal_test_ctx();
-    let seed = Cumulative {
-        bytes: U256::from(9_000u64),
-        amount: U256::from(90u64),
-    };
-    for bundle in [80, 90] {
-        let ledger = PoolLedger::new(seed);
-        let err = rejected_with_bundle(
-            VoucherRejectReason::AmountRegression,
-            &ctx,
-            &signer,
-            bundle,
-            Some(0),
-        )?;
-        assert_eq!(
-            heal(&err, &ctx, &ledger).await,
-            Some(Healed::Stale),
-            "{bundle}"
-        );
-        assert_eq!(ledger.committed(), seed, "{bundle}");
-        assert_eq!(ledger.generation(), 0, "{bundle}");
-        assert_eq!(ledger.take_unsaved_rebase(), None, "{bundle}");
-    }
-    Ok(())
-}
-
 /// A bundle not signed by our own key heals nothing, on `Underpaid` behind us or
 /// on an `AmountRegression` ahead of us: a node cannot move the payer's
 /// ledger to a watermark it never signed.
@@ -787,7 +726,7 @@ async fn heal_refuses_a_bundle_we_did_not_sign() -> anyhow::Result<()> {
         (VoucherRejectReason::AmountRegression, 120),
     ] {
         let ledger = PoolLedger::new(seed);
-        let err = rejected_with_bundle(reason, &ctx, &stranger, bundle, Some(0))?;
+        let err = rejected_with_bundle(reason, &ctx, &stranger, bundle)?;
         assert_eq!(heal(&err, &ctx, &ledger).await, None, "{reason:?}");
         assert_eq!(ledger.committed(), seed, "{reason:?}");
     }
