@@ -1106,8 +1106,8 @@ async fn build_chain_and_handlers(
     // against it directly.
     let operator_to_node = Arc::clone(&registry.operator_to_node);
     // The registrations the origin directory and the attestation check share:
-    // every operator with a run, plus the seated origins (they register with
-    // no deposit and never participate).
+    // every operator with a run, plus the seated origins (they need no
+    // run to register).
     let registered_operators =
         crate::dht::attestation::RegisteredOperators::new(Arc::clone(&operator_to_node));
     // Registry multiaddrs as an endpoint address lookup

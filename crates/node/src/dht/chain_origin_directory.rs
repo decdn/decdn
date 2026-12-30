@@ -9,7 +9,7 @@
 //!     → registry reverse projection (`operator → NodeId`): keep the
 //!       registered operators
 //!
-//! An origin registers with no deposit and never participates, so the
+//! Participation is optional for an origin, so the
 //! participating set does not filter origins. The attestation verifier applies
 //! the same registration rule.
 //!
