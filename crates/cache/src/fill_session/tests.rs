@@ -139,6 +139,34 @@ async fn load_awaits_then_resolves_on_capture_many() {
 }
 
 #[tokio::test]
+async fn one_batch_wakes_every_reader_parked_on_a_node() {
+    let session = FillSession::new(h(0xCF), TOTAL);
+    let tree = BaoTree::new(TOTAL, IROH_BLOCK_SIZE);
+    let node = tree
+        .pre_order_nodes_iter()
+        .find(|n| tree.pre_order_offset(*n).is_some())
+        .expect("an interior node exists");
+    let pair = (h(7), h(9));
+
+    let loads = [session.outboard_reader(), session.outboard_reader()]
+        .map(|mut reader| tokio::spawn(async move { reader.load(node).await }));
+    tokio::task::yield_now().await;
+    assert!(
+        loads.iter().all(|load| !load.is_finished()),
+        "both loads must park until the node is captured"
+    );
+    session.capture_many([(node, pair)]);
+    tokio::task::yield_now().await;
+    assert!(
+        loads.iter().all(tokio::task::JoinHandle::is_finished),
+        "the stored pair wakes both readers"
+    );
+    for load in loads {
+        assert_eq!(load.await.unwrap().unwrap(), Some(pair));
+    }
+}
+
+#[tokio::test]
 async fn a_batch_that_ends_in_a_leaf_wakes_a_parked_reader() {
     // An odd number of chunk groups, so the last node is a leaf with no hash pair.
     let total = 5 * 16 * 1024;

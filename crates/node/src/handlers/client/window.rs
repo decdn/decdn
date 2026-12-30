@@ -1145,7 +1145,7 @@ impl ClientHandler {
     /// part of this serve's range ([`held_seed_ranges`]) emits exactly the proof
     /// nodes the encoder loads for those spans, and its cost is bounded by the held
     /// part of the request, not by everything the node holds of the blob.
-    /// Idempotent (capture overwrites the same bytes), so EVERY serve leg — the
+    /// Idempotent (capture overwrites with the same pair), so EVERY serve leg — the
     /// owner AND each attached observer — seeds the held-range proof its own
     /// encoder reads, rather than an observer depending on the owner's
     /// seed-before-spawn ordering.

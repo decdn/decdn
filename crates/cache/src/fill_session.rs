@@ -67,8 +67,8 @@ use crate::error::{CacheResult, ErrorChain};
 
 /// iroh-blobs' block size — 16 KiB chunk groups (`2^4` 1 KiB chunks). Identical by
 /// construction to `decdn_bao_range::IROH_BLOCK_SIZE` and
-/// `iroh_blobs::store::IROH_BLOCK_SIZE`; the tree geometry (and thus which
-/// nodes carry a hash pair) must match the store's, since the captured hashes are the
+/// `iroh_blobs::store::IROH_BLOCK_SIZE`; the tree geometry (and thus which nodes
+/// carry a hash pair) must match the store's, since the captured hashes are the
 /// store's.
 const IROH_BLOCK_SIZE: BlockSize = BlockSize::from_chunk_log(4);
 
@@ -265,8 +265,8 @@ fn chain_has(
 /// every session for the hash references it, which is what makes partial-overlap
 /// proof-sourcing free: pull A (admitting `attach`) and pull B (admitting
 /// `remainder`) capture into the same map, and a serve leg for `R = attach ∪
-/// remainder` reads every node either supplied. Its memory follows
-/// the pairs captured so far, not the blob's size.
+/// remainder` reads every node either supplied. Its memory follows the pairs
+/// captured so far, not the blob's size.
 #[derive(Debug)]
 pub struct HashOutboard {
     tree: BaoTree,
@@ -276,7 +276,8 @@ pub struct HashOutboard {
     /// lock is never held across an await.
     pairs: StdMutex<BTreeMap<TreeNode, (blake3::Hash, blake3::Hash)>>,
     /// Notified once per [`Self::capture_many`] that stores a pair, so a parked
-    /// [`Outboard::load`] re-checks. Runtime-agnostic, so it crosses the pull/serve runtimes safely.
+    /// [`Outboard::load`] re-checks. Runtime-agnostic, so it crosses the pull/serve
+    /// runtimes safely.
     captured: Notify,
     /// Notified when ANY session for this hash ends or is cancelled, so a parked
     /// reader re-checks [`FillRegistry::range_still_live`] and fails a range no live
@@ -1010,9 +1011,9 @@ impl FillSession {
     }
 
     /// Capture one internal node's `(left, right)` hash pair into the per-hash
-    /// outboard. Idempotent; a leaf (no hash pair) is ignored. The admit
-    /// path captures through [`Self::capture_many`], which wakes parked readers once
-    /// per batch.
+    /// outboard. Idempotent; a leaf (no hash pair) is ignored. The caller
+    /// passes only a verified node of this blob's tree. The admit path captures through
+    /// [`Self::capture_many`], which wakes parked readers once per batch.
     pub fn capture(&self, node: TreeNode, pair: (blake3::Hash, blake3::Hash)) {
         self.capture_many([(node, pair)]);
     }
@@ -1021,7 +1022,7 @@ impl FillSession {
     /// parked serve legs once for the batch rather than once per node. The admit path
     /// hands each leaf's run of proof nodes here just before the leaf, so a serve leg
     /// reads a leaf's proof as soon as that leaf arrives, with at most one wake per
-    /// leaf.
+    /// leaf. The caller passes only verified nodes of this blob's tree.
     pub fn capture_many(
         &self,
         pairs: impl IntoIterator<Item = (TreeNode, (blake3::Hash, blake3::Hash))>,
