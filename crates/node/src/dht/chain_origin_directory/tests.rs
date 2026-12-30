@@ -73,7 +73,7 @@ async fn registration_is_applied_live() {
     assert_eq!(dir.lookup_origins(ns(7)).await, vec![nid(0xA)]);
 }
 
-/// An origin registers with no deposit and never participates, so a
+/// Participation is optional for an origin, so a
 /// registered seated operator resolves whatever the participating set says;
 /// an operator with no reverse binding does not.
 #[tokio::test]
