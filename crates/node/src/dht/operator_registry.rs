@@ -7,7 +7,7 @@
 //! pinned block, beside the per-operator participation history
 //! ([`Participation`]). That list holds the operators with a run only, because
 //! a registration costs just gas and an unbounded list of them would let anyone
-//! slow every node's read. An origin registers with no deposit and has no run,
+//! slow every node's read. An origin registers with no deposit and needs no run,
 //! so the snapshot also reads, by address, the registration of each seated
 //! origin ([`SeatedOriginSet`]) and of the node's own operator when the list
 //! does not hold them. The node re-reads that snapshot every
@@ -192,9 +192,8 @@ pub struct OwnOperator {
     /// Warn when the deposit covers fewer epochs than this
     /// (`blockchain.deposit_warn_epochs`).
     pub warn_epochs: u64,
-    /// The seated-origin set. An origin registers with no deposit and never
-    /// participates, so the check does not warn that a seated operator has no
-    /// run.
+    /// The seated-origin set. Participation is optional for an origin, so the
+    /// check does not warn that a seated operator has no run.
     pub seats: Arc<dyn SeatedOrigins>,
 }
 
