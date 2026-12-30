@@ -85,7 +85,7 @@ A client whose persisted peer store holds enough fresh peers does not send disco
 
 `coverage` is a sorted list of ranges of 64 MiB discovery blocks. Block `i` in a range means that the sender serves bytes `[i·64 MiB, min((i+1)·64 MiB, size))`. It states what the sender will serve:
 
-- A cache holder names its whole cached blocks. When it serves a requested span that it holds only in part, it also names the blocks that the span touches. When it holds more ranges than the list can carry, it names the largest ones, and always the one that holds the span it serves.
+- A cache holder names its whole cached blocks. When it serves a requested span that it holds only in part, it also names the blocks that the span touches. When it holds more ranges than the list can carry, it first names the ranges that meet the requested span, and then the others. It names the largest ranges first in each group. This rule applies when it serves the span and when it refuses it.
 - A node that serves the span from its origin backend with a proven size names every block, as one range. It knows the block count from the proven size, and it serves any block by reading it from its backend.
 - A node that is not an origin for the blob never names a block it does not serve.
 

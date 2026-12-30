@@ -307,15 +307,17 @@ impl Coverage {
 
     /// The coverage a sender puts on the wire: at most [`MAX_COVERAGE_RANGES`]
     /// of the ranges, the largest ones, and the lowest of those that tie. It
-    /// claims no block `self` does not cover. The range that holds `keep`
-    /// always stays, for an answer that serves that block.
+    /// claims no block `self` does not cover. The ranges that meet the blocks
+    /// in `span` rank before all others, for an answer to a request for those
+    /// blocks.
     #[must_use]
-    pub fn advertised(&self, keep: Option<u64>) -> Self {
+    pub fn advertised(&self, span: Option<&Range<u64>>) -> Self {
         let mut ranges = self.ranges.clone();
         if ranges.len() > MAX_COVERAGE_RANGES {
-            let kept = |r: &Range<u64>| keep.is_some_and(|block| r.contains(&block));
+            let meets =
+                |r: &Range<u64>| span.is_some_and(|s| r.start.max(s.start) < r.end.min(s.end));
             // A stable sort, so ranges of one length stay in block order.
-            ranges.sort_by_key(|r| (!kept(r), Reverse(r.end - r.start)));
+            ranges.sort_by_key(|r| (!meets(r), Reverse(r.end - r.start)));
             ranges.truncate(MAX_COVERAGE_RANGES);
             ranges.sort_unstable_by_key(|r| r.start);
         }

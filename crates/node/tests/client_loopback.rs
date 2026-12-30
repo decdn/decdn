@@ -14965,10 +14965,11 @@ async fn an_open_on_a_partial_answers_by_whether_it_covers_the_span() -> anyhow:
 }
 
 /// A partial that holds more runs of blocks than an answer names still names
-/// the run it serves, also when that run is its smallest, and the payer
-/// accepts the answer. Its refusals name the largest runs.
+/// the run a request meets, also when that run is its smallest, whether it
+/// serves or refuses the request, and the payer accepts the answer. The rest
+/// are its largest runs.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_fragmented_partial_names_the_run_it_serves() -> anyhow::Result<()> {
+async fn a_fragmented_partial_names_the_run_a_request_meets() -> anyhow::Result<()> {
     let group = decdn_cache::CHUNK_GROUP_BYTES;
     let _blocks = decdn_protocol::override_discovery_block_bytes_for_test(group);
     let max = u64::try_from(decdn_protocol::coverage::MAX_COVERAGE_RANGES)?;
@@ -14997,23 +14998,32 @@ async fn a_fragmented_partial_names_the_run_it_serves() -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
     let ext = binding_ext(&PrivateKeySigner::random(), client_node_id)?;
-    for (byte_offset, ok) in [(0, true), (2 * group, true), (group, false)] {
+    // Blocks `[first, first + count)`, where a count of 0 asks for the rest of
+    // the blob; whether the node serves them; whether it names block 0.
+    for (first, count, ok, names_block_0) in [
+        (0, 1, true, true),
+        (2, 1, true, false),
+        (1, 1, false, false),
+        (0, 2, false, true),
+        (0, 0, false, false),
+    ] {
+        let (byte_offset, byte_len) = (first * group, count * group);
         let req = StreamRequest {
             byte_offset,
-            byte_len: group,
+            byte_len,
             ..whole_blob_request(root)
         };
         let (_send, _recv, resp, resp_ext) = open_and_read_answer(&conn, &req, Some(&ext)).await?;
-        anyhow::ensure!(resp.body.ok == ok, "offset {byte_offset}");
+        anyhow::ensure!(resp.body.ok == ok, "blocks {first}+{count}");
         anyhow::ensure!(
-            resp_ext.consistent_with(&resp.body, byte_offset, group),
-            "offset {byte_offset}: {:?}",
+            resp_ext.consistent_with(&resp.body, byte_offset, byte_len),
+            "blocks {first}+{count}: {:?}",
             resp_ext.coverage
         );
         anyhow::ensure!(
             resp_ext.coverage.ranges().len() == usize::try_from(max)?
-                && resp_ext.coverage.covers(0) == (byte_offset == 0),
-            "only the answer that serves block 0 names it: {:?}",
+                && resp_ext.coverage.covers(0) == names_block_0,
+            "blocks {first}+{count}: {:?}",
             resp_ext.coverage
         );
     }

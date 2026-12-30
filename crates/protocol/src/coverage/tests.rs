@@ -144,19 +144,28 @@ fn a_fragmented_holder_advertises_its_largest_ranges() {
     let back: Coverage = postcard::from_bytes(&wire(sent.ranges())).expect("a receiver decodes it");
     assert_eq!(back, sent);
 
-    // The answer that serves a small run still names it.
-    let serving = held.advertised(Some(0));
-    assert_eq!(serving.ranges().len(), MAX_COVERAGE_RANGES);
-    assert_eq!(serving.ranges()[0], 0..1);
-    assert_eq!(serving.ranges()[1..], held.ranges()[5..]);
-    assert_eq!(held.advertised(Some(50)), sent, "a block it does not hold");
+    // An answer to a request that meets a small run names that run.
+    for span in [0..1, 0..50] {
+        let answer = held.advertised(Some(&span));
+        assert_eq!(answer.ranges().len(), MAX_COVERAGE_RANGES);
+        assert_eq!(answer.ranges()[0], 0..1);
+        assert_eq!(answer.ranges()[1..], held.ranges()[5..]);
+    }
+    // Every run the span meets ranks first, and the largest fill the rest.
+    let answer = held.advertised(Some(&(50..202)));
+    assert_eq!(answer.ranges()[..2], held.ranges()[1..3]);
+    assert_eq!(answer.ranges()[2..], held.ranges()[6..]);
+    // A span that meets no run, or every run, leaves the largest.
+    for span in [50..51, 1..100, 7..7, 0..u64::MAX] {
+        assert_eq!(held.advertised(Some(&span)), sent, "{span:?}");
+    }
 }
 
 #[test]
 fn a_coverage_within_the_maximum_is_advertised_whole() {
     let held = of([0, 2, 9]);
     assert_eq!(held.advertised(None), held);
-    assert_eq!(held.advertised(Some(2)), held);
+    assert_eq!(held.advertised(Some(&(2..3))), held);
 }
 
 #[test]
@@ -260,11 +269,17 @@ proptest! {
     }
 
     #[test]
-    fn an_advertised_coverage_decodes_and_keeps_its_block(a in model(), keep in 0..MODEL_BLOCKS) {
+    fn an_advertised_coverage_decodes_and_keeps_its_span(
+        a in model(),
+        start in 0..MODEL_BLOCKS,
+        len in 0..8u64,
+    ) {
         let held = of(a.iter().copied());
-        let sent = held.advertised(Some(keep));
+        // At most four runs meet a span this short, so the list keeps them all.
+        let sent = held.advertised(Some(&(start..start + len)));
+        let span = Coverage::from_ranges(Some(start..start + len));
         prop_assert!(sent.difference(&held).is_empty());
-        prop_assert_eq!(sent.covers(keep), held.covers(keep));
+        prop_assert_eq!(sent.intersection(&span), held.intersection(&span));
         prop_assert_eq!(sent.ranges().len(), held.ranges().len().min(MAX_COVERAGE_RANGES));
         prop_assert_eq!(decode(sent.ranges()), Ok(sent));
     }

@@ -172,7 +172,7 @@ pub fn decdn_protocol::client::parse_stream_response_ext(&[u8]) -> core::result:
 pub mod decdn_protocol::coverage
 pub struct decdn_protocol::coverage::Coverage
 impl decdn_protocol::coverage::Coverage
-pub fn decdn_protocol::coverage::Coverage::advertised(&self, core::option::Option<u64>) -> Self
+pub fn decdn_protocol::coverage::Coverage::advertised(&self, core::option::Option<&core::ops::range::Range<u64>>) -> Self
 pub fn decdn_protocol::coverage::Coverage::covers(&self, u64) -> bool
 pub fn decdn_protocol::coverage::Coverage::covers_byte_range(&self, u64, u64) -> bool
 pub fn decdn_protocol::coverage::Coverage::covers_range(&self, core::ops::range::Range<u64>) -> bool
@@ -549,7 +549,7 @@ impl core::fmt::Display for decdn_protocol::identity::ContentHash
 pub fn decdn_protocol::identity::ContentHash::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_protocol::Coverage
 impl decdn_protocol::coverage::Coverage
-pub fn decdn_protocol::coverage::Coverage::advertised(&self, core::option::Option<u64>) -> Self
+pub fn decdn_protocol::coverage::Coverage::advertised(&self, core::option::Option<&core::ops::range::Range<u64>>) -> Self
 pub fn decdn_protocol::coverage::Coverage::covers(&self, u64) -> bool
 pub fn decdn_protocol::coverage::Coverage::covers_byte_range(&self, u64, u64) -> bool
 pub fn decdn_protocol::coverage::Coverage::covers_range(&self, core::ops::range::Range<u64>) -> bool

@@ -79,7 +79,9 @@ impl ClientHandler {
 
     /// The coverage a miss of `req` that asks for no pull-through refuses
     /// with: the discovery blocks the store holds whole, so a partial holder
-    /// still reads as a holder of those blocks. The span the request asked
+    /// still reads as a holder of those blocks. When the store holds more runs
+    /// of blocks than an answer names, the runs that meet the requested span
+    /// rank first ([`Coverage::advertised`]). The span the request asked
     /// for is a miss, so the held blocks do not cover it; a coverage that
     /// would ([`decdn_protocol::client::StreamResponseExt::consistent_with`])
     /// is left out, and so is one a store read fails to give.
@@ -95,7 +97,14 @@ impl ClientHandler {
                 return Coverage::empty();
             }
         };
-        let coverage = held.advertised(None);
+        // The size is unknown here, so an open-ended request spans every block
+        // from its offset on.
+        let end = if req.byte_len == 0 {
+            u64::MAX
+        } else {
+            req.byte_offset.saturating_add(req.byte_len)
+        };
+        let coverage = held.advertised(Some(&byte_range_blocks(req.byte_offset, end)));
         let refusal = decdn_protocol::client::StreamResponseExt::refused(
             decdn_protocol::client::StreamError::NotFound,
             coverage.clone(),
@@ -145,9 +154,8 @@ impl ClientHandler {
                 .min(total_bytes)
         };
         let span = byte_range_blocks(req.byte_offset, end);
-        let first = span.start;
-        held.union(&Coverage::from_ranges(Some(span)))
-            .advertised(Some(first))
+        held.union(&Coverage::from_ranges(Some(span.clone())))
+            .advertised(Some(&span))
     }
 }
 

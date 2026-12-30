@@ -31,10 +31,10 @@
 //!
 //! `Coverage` and the proven size are exempt from that concern, not an
 //! exception to it: both ride the unsigned `StreamResponseExt`, outside the
-//! `operator_sig` set, so they carry no author. They ride the entry so a cache-hit candidate can still be
-//! range-planned against its coverage; without it a real
-//! partial holder would read as covering nothing on the hit path and be
-//! excluded from range assignment.
+//! `operator_sig` set, so they carry no author. They ride the entry so a
+//! cache-hit candidate can still be range-planned against its coverage;
+//! without it a real partial holder would read as covering nothing on the hit
+//! path and be excluded from range assignment.
 //!
 //! `reputation` is likewise NOT stored, for a different reason: it is a local,
 //! live value that moves on every pull outcome. Freezing it for the TTL would let a
@@ -208,7 +208,8 @@ impl CandidateCache {
     /// per provider, and holding a `std::sync::Mutex` guard across an await is
     /// exactly the hazard `clippy::await_holding_lock` exists for. At ≤10 small
     /// providers — each a triple plus a coverage of at most
-    /// [`decdn_protocol::coverage::MAX_COVERAGE_RANGES`] ranges — the clone is not worth arguing about.
+    /// [`decdn_protocol::coverage::MAX_COVERAGE_RANGES`] ranges — the clone is
+    /// not worth arguing about.
     #[must_use]
     pub fn get(&self, hash: &Hash) -> Option<Vec<CachedCandidate>> {
         let now = Instant::now();
