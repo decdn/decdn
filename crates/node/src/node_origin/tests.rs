@@ -500,51 +500,6 @@ fn only_our_own_fault_may_withhold_a_not_found() {
     );
 }
 
-/// A [`PullMiss::BelowMargin`] answers the same wire code as [`PullMiss::Clean`]:
-/// declining an unprofitable relay must not leak the serve-economics floor to the
-/// client as a distinct signal (that would let a client infer this node's buy
-/// ceiling by probing for the wire difference).
-#[test]
-fn below_margin_is_wire_identical_to_clean() {
-    // The serve miss answers `InternalError` only for a local fault.
-    assert!(!PullMiss::Clean.is_local_fault());
-    assert!(!PullMiss::BelowMargin.is_local_fault());
-}
-
-/// A [`PullMiss::BelowMargin`] never masks, and is never masked by, a
-/// [`PullMiss::LocalFault`] in the fold: `LocalFault` outranks everything else
-/// regardless of position, in both argument orders. A [`PullMiss::BelowMargin`]
-/// DOES outrank a plain [`PullMiss::Clean`], again in both orders, because the
-/// fold's job is to carry the strongest signal seen anywhere in the walk forward
-/// — losing a below-margin classification to a later clean miss would report a
-/// genuinely empty walk when an economics refusal actually happened partway
-/// through it.
-#[test]
-fn below_margin_never_masks_or_is_masked_by_a_local_fault() {
-    assert_eq!(
-        PullMiss::LocalFault.or(PullMiss::BelowMargin),
-        PullMiss::LocalFault,
-        "a local fault must survive being folded against a later economics refusal"
-    );
-    assert_eq!(
-        PullMiss::BelowMargin.or(PullMiss::LocalFault),
-        PullMiss::LocalFault,
-        "a local fault reached later in the walk must still win over an earlier \
-         economics refusal"
-    );
-    assert_eq!(
-        PullMiss::BelowMargin.or(PullMiss::Clean),
-        PullMiss::BelowMargin,
-        "an economics refusal must survive being folded against a later clean miss"
-    );
-    assert_eq!(
-        PullMiss::Clean.or(PullMiss::BelowMargin),
-        PullMiss::BelowMargin,
-        "an economics refusal reached later in the walk must still win over an \
-         earlier clean miss"
-    );
-}
-
 /// A local fault LATCHES across a walk: one candidate's fault is not erased by the next
 /// candidate's honest miss.
 ///
@@ -961,8 +916,9 @@ fn coverage_spans_for_the_empty_root_needs_one_admitted_holder() {
 }
 
 /// Each open drop lands in one trail count: a failed open is unreachable, a
-/// refusal from a peer that holds no block is absent, and every drop on this
-/// node's own policy is dropped. The fold copies the round's counts over the
+/// refusal from a peer that holds no block is absent, a quote above the buy
+/// ceiling is over the ceiling, and every drop on another policy of this node
+/// is dropped. The fold copies the round's counts over the
 /// trail and leaves the walk's own fields alone (#2366).
 #[test]
 fn each_open_drop_lands_in_one_trail_count() {
@@ -1000,7 +956,8 @@ fn each_open_drop_lands_in_one_trail_count() {
             opened: 7,
             unreachable: 1,
             absent: 1,
-            dropped: 6,
+            over_ceiling: 1,
+            dropped: 5,
             holders: 2,
             spans: true,
             handshakes: 1,

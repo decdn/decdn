@@ -378,13 +378,6 @@ pub(super) fn cfg_with_origins(
                 probation_target_pct: decdn_common::config::DEFAULT_TINYLFU_PROBATION_TARGET_PCT,
                 aging_halflife_sec: decdn_common::config::DEFAULT_TINYLFU_AGING_HALFLIFE_SEC,
             },
-            serve_economics: decdn_common::config::ResolvedServeEconomics {
-                policy: decdn_common::config::DEFAULT_SERVE_ECONOMICS_POLICY.to_string(),
-                discount_bps: decdn_common::config::DEFAULT_SERVE_ECONOMICS_DISCOUNT_BPS,
-                n_max: decdn_common::config::DEFAULT_SERVE_ECONOMICS_N_MAX,
-                warming_budget: decdn_common::config::DEFAULT_SERVE_ECONOMICS_WARMING_BUDGET,
-                warming_refill: decdn_common::config::DEFAULT_SERVE_ECONOMICS_WARMING_REFILL,
-            },
         },
         payment: ResolvedPayment {
             rate_per_mb: 10,
@@ -499,7 +492,7 @@ async fn build_cache_wires_the_origin_read_budget() {
 
 /// [`node_origin_config`] takes each `cache.node_pull_*` setting of the
 /// node-to-node pull from the resolved config, the stall window and the
-/// throughput floor included.
+/// throughput floor included, and the buy ceiling (ADR 041).
 #[test]
 fn node_origin_config_wires_the_pull_bounds() {
     let (_tmp, mut cfg) = cfg_with_origin(None);
@@ -507,61 +500,42 @@ fn node_origin_config_wires_the_pull_bounds() {
     cfg.cache.node_pull_timeout_sec = 11;
     cfg.cache.node_pull_stall_window_sec = 7;
     cfg.cache.node_pull_min_throughput_bps = 12_345;
+    cfg.cache.max_rate_per_mb = 42;
 
-    let built = node_origin_config(
-        &cfg,
-        crate::serve_economics::select_policy(&cfg.cache.serve_economics),
-        crate::fee_shares::OperatorShares::new(0),
-        None,
-        Arc::new(crate::warming_allowance::WarmingAllowance::new(0, 0)),
-    );
+    let built = node_origin_config(&cfg);
 
     assert_eq!(built.open_fanout, 3);
     assert_eq!(built.pull_timeout, Duration::from_secs(11));
     assert_eq!(built.stall_window, Duration::from_secs(7));
     assert_eq!(built.min_throughput_bps, 12_345);
+    assert_eq!(built.max_rate_per_mb, 42);
 }
 
-/// ADR 041 estimator decoupling: `cache.serve_economics.policy = "margin"`
-/// must build and wire the shared frequency estimator even when neither
-/// `cache.eviction_policy` nor `cache.admission_policy` is `"tinylfu"` —
-/// the `margin` policy's `n_hat` buy-ceiling input needs a heat signal
-/// independent of which cache policy is selected. Exercises the real
-/// production wiring function (`wire_cache_policies`), not a re-derivation
-/// of its condition.
+/// The shared frequency estimator is built and installed on the engine when a
+/// selector names `tinylfu`, and only then (ADR 040 § The hit signal and its
+/// shared estimator).
 #[tokio::test]
-async fn margin_policy_builds_estimator_without_tinylfu_cache_policy() {
-    let (_tmp, mut cfg) = cfg_with_origin(None);
-    assert_eq!(
-        cfg.cache.eviction_policy, "lru",
-        "test assumes the lru default"
-    );
-    assert_eq!(
-        cfg.cache.admission_policy, "always",
-        "test assumes the always-admit default"
-    );
-    cfg.cache.serve_economics.policy = "margin".to_string();
+async fn only_a_tinylfu_selector_builds_the_estimator() {
+    for (eviction, admission, want) in [
+        ("lru", "always", false),
+        ("tinylfu", "always", true),
+        ("lru", "tinylfu", true),
+    ] {
+        let (_tmp, mut cfg) = cfg_with_origin(None);
+        cfg.cache.eviction_policy = eviction.to_string();
+        cfg.cache.admission_policy = admission.to_string();
+        let cache = build_cache(&cfg, Arc::new(metrics::Metrics::new()))
+            .await
+            .expect("cache must construct");
 
-    let metrics_handle = Arc::new(metrics::Metrics::new());
-    let cache = build_cache(&cfg, metrics_handle)
-        .await
-        .expect("cache must construct");
-    assert!(
-        !cache.has_frequency_estimator(),
-        "no estimator before wiring runs"
-    );
+        let _eviction_policy = wire_cache_policies(&cfg.cache, &cache);
 
-    let (_eviction_policy, estimator) = wire_cache_policies(&cfg.cache, &cache);
-
-    assert!(
-        estimator.is_some(),
-        "margin serve-economics policy must build a frequency estimator even under \
-         lru eviction / always admission"
-    );
-    assert!(
-        cache.has_frequency_estimator(),
-        "the built estimator must be installed on the cache engine"
-    );
+        assert_eq!(
+            cache.has_frequency_estimator(),
+            want,
+            "eviction {eviction}, admission {admission}"
+        );
+    }
 }
 
 /// The conversion helper unwraps `SecretString` via `.expose()`.
@@ -2044,11 +2018,7 @@ async fn a_capacity_eviction_moves_the_attestation_to_the_memo() -> anyhow::Resu
     for hash in [own, relayed] {
         assert!(attestations.keep(hash, attest(hash)));
     }
-    let evicted = on_capacity_eviction(
-        cache,
-        Arc::new(crate::warming_allowance::WarmingAllowance::new(0, 0)),
-        Arc::clone(&attestations),
-    );
+    let evicted = on_capacity_eviction(cache, Arc::clone(&attestations));
     for hash in [own, relayed] {
         evicted(decdn_cache::Hash::from_bytes(hash));
         assert!(

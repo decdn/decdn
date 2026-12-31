@@ -148,12 +148,7 @@ async fn a_low_disk_ends_a_stalled_stream_without_pressure() -> anyhow::Result<(
 
     cache.set_low_disk(true);
     // The sampler of the runtime relieves the disk on each of its runs.
-    super::super::sample_load(
-        &shed,
-        &crate::warming_allowance::WarmingAllowance::new(1, 1),
-        &Metrics::new(),
-        &cache,
-    );
+    super::super::sample_load(&shed, &Metrics::new(), &cache);
     anyhow::ensure!(told_to_end(&first_wait).await, "stalled the longest");
     anyhow::ensure!(!told_to_end(&second_wait).await, "one run ends one stream");
     relieve(&cache, &shed);

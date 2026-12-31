@@ -110,14 +110,14 @@ fn refusal_line(refusal: MissRefusal, suppressed: Option<u64>) -> String {
 
 /// The refusal line is what an operator greps Loki for: it must name the
 /// hash, the requested range, the span's `reason` value and the path, at
-/// info. A pull-leg miss names its cause, so a buy-ceiling decline reads
+/// info. A pull-leg miss names its cause, so an upstream funding problem reads
 /// apart from an absent blob (#2282).
 #[test]
 fn a_miss_refusal_logs_one_info_line_with_hash_range_reason_path_and_cause() {
     let line = refusal_line(
         MissRefusal::new(
             false,
-            MissPath::PullLegMiss(clean_leg_miss(PullMiss::BelowMargin)),
+            MissPath::PullLegMiss(clean_leg_miss(PullMiss::Unfunded)),
         ),
         None,
     );
@@ -131,7 +131,7 @@ fn a_miss_refusal_logs_one_info_line_with_hash_range_reason_path_and_cause() {
     assert!(line.contains("byte_len=82251"), "{line}");
     assert!(line.contains("reason=\"cache_miss\""), "{line}");
     assert!(line.contains("path=\"pull_leg_miss\""), "{line}");
-    assert!(line.contains("cause=\"below_margin\""), "{line}");
+    assert!(line.contains("cause=\"unfunded\""), "{line}");
     assert!(line.contains("namespace_id=1"), "{line}");
     for absent in ["pull_offset=", "candidates=", "suppressed="] {
         assert!(!line.contains(absent), "unexpected `{absent}`: {line}");
@@ -140,18 +140,19 @@ fn a_miss_refusal_logs_one_info_line_with_hash_range_reason_path_and_cause() {
 
 /// A pull-leg miss names the walk that ended without a target (#2366): where
 /// the candidates came from, how many were skipped, opened, unreachable,
-/// absent or dropped, how many holders the round admitted and whether they
-/// span the blob, how many handshakes ran, and why the last one failed. A
-/// walk that ran no handshake records no `last_fault`.
+/// absent, over the buy ceiling or dropped, how many holders the round admitted
+/// and whether they span the blob, how many handshakes ran, and why the last
+/// one failed. A walk that ran no handshake records no `last_fault`.
 #[test]
 fn a_pull_leg_miss_logs_the_walk_that_found_no_target() {
     let trail = PullLegTrail {
         source: CandidateSource::Directory,
-        discovered: 1,
+        discovered: 2,
         skipped: 2,
-        opened: 1,
+        opened: 2,
         unreachable: 1,
         absent: 0,
+        over_ceiling: 1,
         dropped: 0,
         holders: 0,
         spans: false,
@@ -171,11 +172,12 @@ fn a_pull_leg_miss_logs_the_walk_that_found_no_target() {
     assert!(line.contains("cause=\"clean_miss\""), "{line}");
     assert!(line.contains("source=\"directory\""), "{line}");
     for field in [
-        "discovered=1",
+        "discovered=2",
         "skipped=2",
-        "opened=1",
+        "opened=2",
         "unreachable=1",
         "absent=0",
+        "over_ceiling=1",
         "dropped=0",
         "holders=0",
         "spans=false",
@@ -196,6 +198,7 @@ fn a_pull_leg_miss_names_the_fault_of_its_last_handshake() {
         opened: 3,
         unreachable: 0,
         absent: 1,
+        over_ceiling: 0,
         dropped: 0,
         holders: 2,
         spans: true,

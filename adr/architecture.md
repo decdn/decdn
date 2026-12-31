@@ -100,7 +100,7 @@ The governance model that sets the parameters, and the on-chain interaction map.
 
 ### Chapter 7: Operations
 
-Node onboarding, the node-local cache policy, and the refuse-to-serve gate.
+Node onboarding, the node-local cache policy, and the buy ceiling.
 
 1. [ADR 019: Node Onboarding and Bootstrapping Flow](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow)
 2. [ADR 040: Pluggable Cache Admission and Eviction Policies](040-cache-policy.md#adr-040-pluggable-cache-admission-and-eviction-policies)
@@ -147,7 +147,7 @@ Numeric per-ADR index.
 - **[ADR 038: Bao Verified-Range Streaming on cdn/client/v1](038-bao-verified-range-streaming.md#adr-038-bao-verified-range-streaming-on-cdnclientv1)**: verified byte ranges over bao.
 - **[ADR 039: Multi-Source Parallel Fetch Scheduling on cdn/client/v1](039-multi-source-parallel-fetch.md#adr-039-multi-source-parallel-fetch-scheduling-on-cdnclientv1)**: one acquire loop across holders.
 - **[ADR 040: Pluggable Cache Admission and Eviction Policies](040-cache-policy.md#adr-040-pluggable-cache-admission-and-eviction-policies)**: node-local cache admission and eviction.
-- **[ADR 041: Refuse-to-Serve Economics](041-refuse-to-serve.md#adr-041-refuse-to-serve-economics)**: a node declines unprofitable misses.
+- **[ADR 041: Refuse-to-Serve Economics](041-refuse-to-serve.md#adr-041-refuse-to-serve-economics)**: a node never pays more than it charges by default.
 - **[ADR 042: Participation and the Capacity Burn](042-participation-and-capacity-burn.md#adr-042-participation-and-the-capacity-burn)**: deposit pays a per-epoch capacity burn.
 
 ## Key Invariants

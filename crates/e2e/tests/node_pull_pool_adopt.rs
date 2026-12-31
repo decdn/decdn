@@ -62,7 +62,7 @@ const OVERALL_TIMEOUT: Duration = Duration::from_mins(5);
 const CHUNK_GROUP: usize = 16 * 1024;
 
 /// 0.001 USDC/MB, at the wire cap `MAX_RATE_PER_MB`, priced identically on both
-/// hops so the SERVER's upstream buy clears the ADR 041 margin gate.
+/// hops so the quote is at the SERVER's ADR 041 buy ceiling, its own sell rate.
 const RATE_PER_MB: u64 = 1000;
 
 /// The SERVER's buyer working deposit. Sized generously relative to both blobs

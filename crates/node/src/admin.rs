@@ -134,14 +134,6 @@ pub struct AdminState {
     /// [`BindingReport::unknown`] — the honest answer for a state that was
     /// never sampled, and the one the unit tests here construct.
     binding: BindingReport,
-    /// The SAME ADR 041 per-source warming allowance the buy loop debits, the
-    /// serve path credits, and the eviction driver forgets from, attached via
-    /// [`AdminState::with_warming`]. `admin_v1_evict` durably removes a blob
-    /// exactly like a governance takedown does, so it must also drop the
-    /// hash's `source_of` provenance tag — otherwise a re-admitted hash could
-    /// spuriously credit its old source. `None` (unit tests that don't wire
-    /// it) means the evict handler simply skips the forget.
-    warming: Option<Arc<crate::warming_allowance::WarmingAllowance>>,
     /// The origin attestations this node holds, so `admin_v1_evict` also drops
     /// the evicted hash's. `None` in a test that holds none.
     attestations: Option<Arc<crate::attestations::Attestations>>,
@@ -460,7 +452,6 @@ impl AdminState {
             buyer_wallet: None,
             earnings: None,
             binding: BindingReport::unknown(),
-            warming: None,
             attestations,
             participating_set: None,
             operator_address: None,
@@ -562,20 +553,6 @@ impl AdminState {
     #[must_use]
     pub fn with_earnings(mut self, earnings: EarningsHandles) -> Self {
         self.earnings = Some(earnings);
-        self
-    }
-
-    /// Attach the shared ADR 041 warming allowance so `admin_v1_evict` can
-    /// forget an evicted hash's `source_of` provenance tag (issue #1751
-    /// review). The production runtime calls this once after `new` with the
-    /// SAME `Arc` the buy loop, the eviction driver, and the warming-credit
-    /// aggregator share; without it, an admin evict leaves the tag in place.
-    #[must_use]
-    pub fn with_warming(
-        mut self,
-        warming: Arc<crate::warming_allowance::WarmingAllowance>,
-    ) -> Self {
-        self.warming = Some(warming);
         self
     }
 
@@ -701,11 +678,6 @@ impl AdminRpcServer for AdminRpcImpl {
                 .evict(hash)
                 .await
                 .map_err(|err| cache_error_to_rpc(&err))?;
-            // ADR 041: drop the warming tag for the evicted hash, so a later
-            // reuse of this slot can never credit a stale source's allowance.
-            if let Some(warming) = self.state.warming.as_ref() {
-                warming.forget(hash);
-            }
             if let Some(attestations) = self.state.attestations.as_ref() {
                 attestations.forget(hash.as_bytes());
             }
