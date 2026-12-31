@@ -497,6 +497,31 @@ async fn build_cache_wires_the_origin_read_budget() {
     assert_eq!(cache.origin_read_budget_parts(), None);
 }
 
+/// [`node_origin_config`] takes each `cache.node_pull_*` setting of the
+/// node-to-node pull from the resolved config, the stall window and the
+/// throughput floor included.
+#[test]
+fn node_origin_config_wires_the_pull_bounds() {
+    let (_tmp, mut cfg) = cfg_with_origin(None);
+    cfg.cache.node_pull_open_fanout = 3;
+    cfg.cache.node_pull_timeout_sec = 11;
+    cfg.cache.node_pull_stall_window_sec = 7;
+    cfg.cache.node_pull_min_throughput_bps = 12_345;
+
+    let built = node_origin_config(
+        &cfg,
+        crate::serve_economics::select_policy(&cfg.cache.serve_economics),
+        crate::fee_shares::OperatorShares::new(0),
+        None,
+        Arc::new(crate::warming_allowance::WarmingAllowance::new(0, 0)),
+    );
+
+    assert_eq!(built.open_fanout, 3);
+    assert_eq!(built.pull_timeout, Duration::from_secs(11));
+    assert_eq!(built.stall_window, Duration::from_secs(7));
+    assert_eq!(built.min_throughput_bps, 12_345);
+}
+
 /// ADR 041 estimator decoupling: `cache.serve_economics.policy = "margin"`
 /// must build and wire the shared frequency estimator even when neither
 /// `cache.eviction_policy` nor `cache.admission_policy` is `"tinylfu"` —
@@ -1992,4 +2017,48 @@ async fn rpc_healthy_is_seeded_once_the_preflight_passes() {
         "bring-up must fail after the preflight, not in it: {err:#}"
     );
     assert_eq!(node_metrics.rpc_healthy_value(), 1);
+}
+
+/// A capacity eviction takes the hash's attestation out of the persistent
+/// store, and the blob still serves under it until garbage collection. A hash
+/// the node's own origin holds keeps it stored: the node serves it from there.
+#[tokio::test]
+async fn a_capacity_eviction_moves_the_attestation_to_the_memo() -> anyhow::Result<()> {
+    use crate::dht::attestation::test_support::{attest, self_signing};
+
+    let tmp = tempfile::tempdir()?;
+    let origin_dir = tempfile::tempdir()?;
+    let meta = decdn_cache::test_util::meta_object(b"own", &["own"])?;
+    let meta_path = origin_dir.path().join(&meta.key);
+    std::fs::create_dir_all(meta_path.parent().expect("a key under .decdn"))?;
+    std::fs::write(meta_path, &meta.bytes)?;
+    std::fs::write(origin_dir.path().join("own"), b"own")?;
+    let origin: Arc<dyn decdn_cache::Origin> =
+        Arc::new(decdn_cache::FilesystemOrigin::new(origin_dir.path()).await?);
+    let cache =
+        CacheEngine::open(tmp.path(), vec![decdn_cache::test_util::root(origin)], 1).await?;
+    cache.rescan_origins().await;
+    let own = *decdn_cache::Hash::new(b"own").as_bytes();
+    let relayed = *cache.insert_blob(b"relayed".to_vec()).await?.as_bytes();
+    let attestations = self_signing();
+    for hash in [own, relayed] {
+        assert!(attestations.keep(hash, attest(hash)));
+    }
+    let evicted = on_capacity_eviction(
+        cache,
+        Arc::new(crate::warming_allowance::WarmingAllowance::new(0, 0)),
+        Arc::clone(&attestations),
+    );
+    for hash in [own, relayed] {
+        evicted(decdn_cache::Hash::from_bytes(hash));
+        assert!(
+            attestations
+                .live(&hash, decdn_cache::ANY_NAMESPACE)
+                .is_some()
+        );
+    }
+    // Only a stored hash comes due.
+    let expired = attest(own).expires_at_us();
+    assert_eq!(attestations.refresh_due(expired), vec![own]);
+    Ok(())
 }

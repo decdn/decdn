@@ -68,8 +68,8 @@ impl ClientHandler {
     /// Whether this node may serve `hash` for a request in `ns` (ADR 022
     /// § Origin Attestation): it holds a live, valid origin attestation for
     /// it ([`crate::attestations::Attestations::live`]), or its operator
-    /// holds an origin seat and signs its own now, one in each namespace whose
-    /// origin roots hold the hash. A seated origin re-signs from half the
+    /// holds an origin seat and signs its own now, in the namespaces whose origin
+    /// roots hold the hash ([`crate::attestations::Attestations::attest_own`]). A seated origin re-signs from half the
     /// lifetime on, and a failed re-sign falls back to the live attestation it
     /// holds. `true` for the empty blob, which carries no content to attest or
     /// take down, and when no attestation store is wired (tests without a
@@ -79,9 +79,10 @@ impl ClientHandler {
     /// presence-read budgets. Past them the live attestation stands.
     ///
     /// Every caller holds the blob or proved its own backend does. A `false`
-    /// therefore marks the hash wanted ([`crate::attestations::Attestations::want`]),
-    /// so a blob whose attestation was lost serves again once the DHT yields
-    /// one.
+    /// therefore asks for a refresh of the hash
+    /// ([`crate::attestations::Attestations::want`]), so a blob whose
+    /// attestation was lost or died serves again once the DHT or an origin
+    /// yields one.
     pub(super) async fn attested(&self, hash: Hash, ns: [u8; 32]) -> bool {
         let Some(attestations) = &self.attestations else {
             return true;
@@ -109,7 +110,7 @@ impl ClientHandler {
             }
         }
         if live.is_none() {
-            attestations.want(bytes);
+            attestations.want(bytes, ns);
         }
         live.is_some()
     }

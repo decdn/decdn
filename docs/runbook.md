@@ -999,8 +999,8 @@ namespaces = [7]
 A miss with a non-zero request namespace reads only the roots that list that
 namespace; a miss with no namespace reads every root. A seated origin signs one
 attestation per namespace that a root holding the hash lists and that it holds
-a seat in, so a root whose list misses the namespace neither serves nor attests
-there. The node serves from the publisher's own files, which the root's
+a seat in, in at most 4 namespaces per hash. A root whose list misses the
+namespace neither serves nor attests there. The node serves from the publisher's own files, which the root's
 `.decdn/{hh}/{H}.meta` objects name. A file changed or removed after the index
 ran is skipped for another path the same `.meta` names when it is missing or
 its first chunk group no longer verifies. A change past the first chunk group
@@ -1016,6 +1016,26 @@ store cannot be opened changes nothing and names the entry. After an upload, run
 `decdn origin index <root> <path>...` on the paths it wrote: it indexes the new
 content without reading the rest of the root. Run `decdn origin index <root>`
 with no path to drop the sources of files changed or deleted since.
+
+## Origin too slow
+
+**Symptoms:** clients' downloads of content that only this node's own origin holds
+end early, and a new request can end at the same place.
+
+**Detect:** `decdn_cache_origin_range_timeouts_total` climbs.
+
+**What it means:** one read from the origin, of the outboard or of a data window of
+at most 4 MiB, took longer than its budget: `cache.node_pull_stall_window_sec` plus
+the read's size at `cache.node_pull_min_throughput_bps`. The read fails and the
+client's stream ends. At the defaults (20 s and 65536) a 4 MiB read has 84 seconds,
+so an origin that delivers less than about 50 KiB/s does not keep up.
+`decdn config validate` prints both values on its `origin_read_budget` line.
+
+**Remediate:** check the origin backend and the link to it. If the origin is healthy
+but delivers less than about 50 KiB/s, lower `cache.node_pull_min_throughput_bps`
+below its rate and restart the node. `0` removes the bound, and then a stuck origin
+holds a fill until the client gives up. The same key is the floor for upstream nodes
+when node-to-node pull is on.
 
 ## Delivery hash mismatch
 

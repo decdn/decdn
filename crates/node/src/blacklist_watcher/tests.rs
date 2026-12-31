@@ -76,7 +76,11 @@ impl BlacklistReads for StillChain {
 async fn enforcer() -> anyhow::Result<(tempfile::TempDir, CacheEngine, Enforcer)> {
     let tmp = tempfile::tempdir()?;
     let cache = CacheEngine::open(tmp.path(), Vec::new(), 1).await?;
-    let enforcer = Enforcer::new(cache.clone(), Arc::new(WarmingAllowance::new(1000, 0)));
+    let enforcer = Enforcer::new(
+        cache.clone(),
+        Arc::new(WarmingAllowance::new(1000, 0)),
+        crate::dht::attestation::test_support::self_signing(),
+    );
     Ok((tmp, cache, enforcer))
 }
 
@@ -99,8 +103,28 @@ async fn enforcement_evicts_held_blobs_whose_tag_is_listed() -> anyhow::Result<(
     let listed = cache.insert_blob(b"listed".to_vec()).await?;
     let kept = cache.insert_blob(b"kept".to_vec()).await?;
 
+    let live = |hash: Hash| {
+        enforcer
+            .attestations
+            .live(hash.as_bytes(), decdn_cache::ANY_NAMESPACE)
+            .is_some()
+    };
+    for hash in [listed, kept] {
+        let attestation = crate::dht::attestation::test_support::attest(*hash.as_bytes());
+        assert!(enforcer.attestations.keep(*hash.as_bytes(), attestation));
+        assert!(live(hash));
+    }
+
     let mut state = listing(listed);
     assert!(enforcer.enforce(&state).await.is_empty());
+    let live = |hash: Hash| {
+        enforcer
+            .attestations
+            .live(hash.as_bytes(), decdn_cache::ANY_NAMESPACE)
+            .is_some()
+    };
+    assert!(!live(listed), "its attestation goes with it");
+    assert!(live(kept));
     assert!(cache.is_chain_denied(listed));
     assert!(cache.is_evicted(listed));
     assert!(!cache.refuses(kept));

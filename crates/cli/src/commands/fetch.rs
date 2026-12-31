@@ -1848,7 +1848,7 @@ pub(crate) async fn fetch_on(
         passes.start(pass_pool);
         let holders = sources.holders_from(&resolved);
         if first {
-            timings.set_holders_start(holders.len());
+            timings.set_holders_start(holders.iter().filter(|h| !h.standby).count());
         }
         // Set once no pass on another pool follows this one: the pass writes
         // to a stream, whose bytes cannot be taken back, or the blob itself is

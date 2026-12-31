@@ -64,7 +64,7 @@ mod size_proofs;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 
-pub use cache_store::{CacheStore, OnAdmitted};
+pub use cache_store::{CacheStore, OnAdmitted, OnStored};
 pub use circuit_breaker::{
     Admission, BreakerState, Clock, ManualClock, OriginBreaker, OriginOutcome, SystemClock,
 };

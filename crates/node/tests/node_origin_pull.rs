@@ -792,6 +792,9 @@ struct FixtureDiscovery {
     /// `NodeOriginConfig::max_rate_per_mb`: the absolute per-MB ceiling, `0`
     /// for none.
     max_rate_per_mb: u64,
+    /// The node's attestation store, for a test that reads it. `None` takes the
+    /// self-signing fixture.
+    attestations: Option<Arc<decdn_node::attestations::Attestations>>,
 }
 
 impl FixtureDiscovery {
@@ -807,6 +810,7 @@ impl FixtureDiscovery {
             own_records: empty_record_store(),
             open_fanout: 5,
             max_rate_per_mb: 0,
+            attestations: None,
         }
     }
 }
@@ -835,6 +839,7 @@ async fn build_origin_with_discovery(
         own_records,
         open_fanout,
         max_rate_per_mb,
+        attestations,
     } = discovery;
     let mut routing = RoutingTable::new(b_dht);
     for (peer_id, peer_addr) in dht_peers {
@@ -874,7 +879,7 @@ async fn build_origin_with_discovery(
         participating_set: Arc::new(
             ConfigParticipatingSet::new(participants).with_operators(operators),
         ) as Arc<dyn ParticipatingSet>,
-        attestations: test_support::self_signing(),
+        attestations: attestations.unwrap_or_else(test_support::self_signing),
         origin_directory: Arc::new(StaticOriginDirectory::new(directory))
             as Arc<dyn OriginDirectory>,
         buyer,
@@ -14865,6 +14870,7 @@ async fn build_serving_node_with(
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let s_metrics = Arc::new(Metrics::new());
     let (buyer, recorded) = stub_opener(ab_pool_id, s_buyer);
+    let attestations = discovery.attestations.clone();
     let (origin, _engine, _engine_tmp) = build_origin_with_discovery(
         &ep_s,
         DhtNodeId::from_bytes(*s_id.as_bytes()),
@@ -14932,6 +14938,9 @@ async fn build_serving_node_with(
             deps.free_peers
                 .store(Arc::new(free_peers.iter().copied().collect()));
             support::set_pool_view(deps, pool_view);
+            if attestations.is_some() {
+                deps.attestations = attestations;
+            }
         },
     )?;
     let target = EndpointAddr::new(s_id).with_ip_addr(addr_s);
@@ -15418,6 +15427,7 @@ async fn serve_miss_discovery_case(case: DiscoveryCase, byte_len: u64) -> Result
             5
         },
         max_rate_per_mb: 0,
+        attestations: None,
     };
     let candidate_cache = CandidateCache::new();
     let target = ContentHash::from_bytes(*hash.as_bytes());
@@ -15930,6 +15940,7 @@ async fn holder_pull_case(case: HolderPull) -> Result<FirstHolderSeen> {
         own_records: empty_record_store(),
         open_fanout: 5,
         max_rate_per_mb: 0,
+        attestations: None,
     };
     candidate_cache.insert(
         ContentHash::from_bytes(*hash.as_bytes()),
@@ -16868,5 +16879,165 @@ async fn many_concurrent_misses_share_one_upstream() -> Result<()> {
     );
 
     shutdown([task_a], [&ep_b, &ep_a]).await?;
+    Ok(())
+}
+
+/// A relay forwards its upstream's attestation in the signed answer of an open,
+/// and writes it to disk only once the client pays and the first verified bytes
+/// land (ADR 022 § Origin Attestation).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_persists_an_attestation_only_once_paid_bytes_land() -> Result<()> {
+    use decdn_node::attestations::{ATTESTATIONS_DIR, Attestations};
+
+    let payload = vec![0x6Eu8; usize::try_from(4 * CHUNK_BYTES)?];
+    let hash = support::register_payload(&payload);
+    let data_dir = tempfile::tempdir()?;
+    let relay = Arc::new(Attestations::open(
+        test_support::verifier(),
+        data_dir.path(),
+        None,
+    ));
+    let files = || -> Result<usize> {
+        Ok(std::fs::read_dir(data_dir.path().join(ATTESTATIONS_DIR))?.count())
+    };
+
+    let as_pool_id = B256::repeat_byte(0xC1);
+    let s_buyer = Arc::new(PrivateKeySigner::random());
+    let (a_id, a_addr, _, ep_a, task_a) =
+        spawn_node_a(&payload, as_pool_id, s_buyer.address()).await?;
+    let leaf_eth = Arc::new(PrivateKeySigner::random());
+    let leaf_pool_id = B256::repeat_byte(0xC2);
+    let discovery = FixtureDiscovery {
+        attestations: Some(Arc::clone(&relay)),
+        ..FixtureDiscovery::directory_only(
+            vec![DhtNodeId::from_bytes(*a_id.as_bytes())],
+            U256::ZERO,
+        )
+    };
+    let (handler_s, s_target, ep_s, _recorded, _cache, s_operator, _metrics, _origin) =
+        build_serving_node(
+            as_pool_id,
+            &s_buyer,
+            discovery,
+            CandidateCache::new(),
+            &[(a_id, a_addr)],
+            &[(leaf_pool_id, leaf_eth.address())],
+            U256::from(DEPOSIT_MICRO_USDC),
+        )
+        .await?;
+    let task_s = spawn_server(ep_s.clone(), handler_s);
+
+    let leaf_sk = fresh_key();
+    let leaf_node_id = B256::from(*leaf_sk.public().as_bytes());
+    let (leaf_ep, _) = local_endpoint(leaf_sk, vec![]).await?;
+    let mut leaf = leaf_opens_paid_stream(
+        &leaf_ep,
+        s_target,
+        leaf_node_id,
+        &leaf_eth,
+        leaf_pool_id,
+        hash,
+    )
+    .await?;
+    let any = decdn_cache::ANY_NAMESPACE;
+    anyhow::ensure!(
+        relay.live(hash.as_bytes(), any).is_some(),
+        "the open answered under the upstream's attestation"
+    );
+    relay.flush();
+    anyhow::ensure!(files()? == 0, "nobody paid, so no file");
+
+    leaf_sends_voucher(
+        &mut leaf.send,
+        &leaf_eth,
+        s_operator,
+        leaf_pool_id,
+        CHUNK_BYTES,
+        min_payment(CHUNK_BYTES, RATE),
+    )
+    .await?;
+    while leaf.delivered < CHUNK_BYTES {
+        match read_client(&mut leaf.recv).await? {
+            ClientMessage::ChunkData(chunk) => leaf.delivered += chunk.bytes().len() as u64,
+            other => anyhow::bail!("unexpected message mid-delivery: {other:?}"),
+        }
+    }
+    relay.flush();
+    anyhow::ensure!(files()? == 1, "the paid bytes landed");
+
+    leaf.conn.close(0u32.into(), b"done");
+    shutdown([task_a, task_s], [&leaf_ep, &ep_s, &ep_a]).await?;
+    let restarted = Attestations::open(test_support::verifier(), data_dir.path(), None);
+    anyhow::ensure!(restarted.live(hash.as_bytes(), any).is_some());
+    Ok(())
+}
+
+/// A paid pull whose bytes fail verification leaves the upstream's attestation
+/// in memory: only verified bytes write it to disk (ADR 022 § Origin
+/// Attestation).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_that_lands_no_verified_byte_persists_no_attestation() -> Result<()> {
+    use decdn_node::attestations::{ATTESTATIONS_DIR, Attestations};
+
+    let hash = support::register_payload([0x71u8; 4096]);
+    let data_dir = tempfile::tempdir()?;
+    let relay = Arc::new(Attestations::open(
+        test_support::verifier(),
+        data_dir.path(),
+        None,
+    ));
+    let as_pool_id = B256::repeat_byte(0xC3);
+    let s_buyer = Arc::new(PrivateKeySigner::random());
+    let (a_id, a_addr, _, ep_a, task_a) = spawn_lying_node_a(vec![0x72u8; 4096]).await?;
+    let leaf_eth = Arc::new(PrivateKeySigner::random());
+    let leaf_pool_id = B256::repeat_byte(0xC4);
+    let discovery = FixtureDiscovery {
+        attestations: Some(Arc::clone(&relay)),
+        ..FixtureDiscovery::directory_only(
+            vec![DhtNodeId::from_bytes(*a_id.as_bytes())],
+            U256::ZERO,
+        )
+    };
+    let (handler_s, s_target, ep_s, _recorded, _cache, s_operator, metrics, _origin) =
+        build_serving_node(
+            as_pool_id,
+            &s_buyer,
+            discovery,
+            CandidateCache::new(),
+            &[(a_id, a_addr)],
+            &[(leaf_pool_id, leaf_eth.address())],
+            U256::from(DEPOSIT_MICRO_USDC),
+        )
+        .await?;
+    let task_s = spawn_server(ep_s.clone(), handler_s);
+
+    let leaf_sk = fresh_key();
+    let leaf_node_id = B256::from(*leaf_sk.public().as_bytes());
+    let (leaf_ep, _) = local_endpoint(leaf_sk, vec![]).await?;
+    let outcome = leaf_paced_pull(
+        &leaf_ep,
+        s_target,
+        leaf_node_id,
+        &leaf_eth,
+        s_operator,
+        leaf_pool_id,
+        hash,
+        RATE,
+        None,
+    )
+    .await;
+    anyhow::ensure!(!outcome.is_ok_and(|o| o.hash_ok));
+    assert_counter(
+        &metrics,
+        "node_pull_through_upstream_verify_failed_total",
+        1,
+    )?;
+    let any = decdn_cache::ANY_NAMESPACE;
+    anyhow::ensure!(relay.live(hash.as_bytes(), any).is_some(), "still offered");
+    relay.flush();
+    let files = std::fs::read_dir(data_dir.path().join(ATTESTATIONS_DIR))?.count();
+    anyhow::ensure!(files == 0, "no verified byte landed, so no file");
+
+    shutdown([task_a, task_s], [&leaf_ep, &ep_s, &ep_a]).await?;
     Ok(())
 }

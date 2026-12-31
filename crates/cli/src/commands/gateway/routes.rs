@@ -95,8 +95,8 @@ const PURGE_KEY: &str = ".decdn/purge";
 const PURGE_SECS: u64 = 30;
 /// The longest purge object: a longer one is a read fault.
 const MAX_PURGE_BYTES: usize = 256;
-/// The most hosts whose purge object is watched. The lookup budget of
-/// [`super::custom_host`] keeps the hosts in use far below this.
+/// The most hosts whose purge object is watched. The lookup budgets of
+/// [`super::custom_host`] keep the hosts in use far below this.
 const MAX_WATCHED: usize = 4096;
 
 /// What a route object says.

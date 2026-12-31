@@ -1512,6 +1512,7 @@ async fn build_chain_and_handlers(
         },
         infra.cache.clone(),
         Arc::clone(&warming),
+        Arc::clone(&attestations),
         blacklist_ready_tx,
         &infra.node_metrics,
         chain_freshness,
@@ -1835,14 +1836,18 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         // ADR 041: the SAME warming allowance the buy loop debits and the serve
         // path credits. The driver forgets an evicted hash's tag, so a later
         // reuse of the slot never credits a stale source's allowance.
-        let warming = Arc::clone(&ch.warming);
+        let evicted = on_capacity_eviction(
+            infra.cache.clone(),
+            Arc::clone(&ch.warming),
+            Arc::clone(&ch.attestations),
+        );
         let driver = decdn_cache::eviction_driver::run(
             infra.cache.clone(),
             infra.node_metrics.cache_metrics(),
             params,
             infra.eviction_policy.clone(),
             move || decdn_common::disk::statvfs_target(&cache_dir).map(|space| space.avail),
-            move |hash| warming.forget(hash),
+            evicted,
             eviction_stop_rx,
         );
         let store_failure = infra.store_failure.clone();
@@ -1968,11 +1973,12 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         republish_stop.clone(),
     ));
 
-    // Origin attestation refresh (ADR 022 § Origin Attestation): from half
-    // its lifetime on, each held attestation is replaced from this node's own
-    // seat, the DHT, or a seated origin, so the node keeps serving and
-    // publishing what it holds. The DHT and origin sources need the
-    // node-to-node pull dependencies, provisioned once the buyer pool is up.
+    // Origin attestation refresh (ADR 022 § Origin Attestation): a held hash
+    // with no valid attestation, or with one past half its lifetime, gets a
+    // fresher one from this node's own seat, the DHT, or a seated origin, so
+    // the node keeps serving and publishing what it holds. The DHT and origin
+    // sources need the node-to-node pull dependencies, provisioned once the
+    // buyer pool is up.
     tasks.spawn(crate::node_origin::attestation_refresh::run(
         crate::node_origin::attestation_refresh::Refresher {
             attestations: Arc::clone(&ch.attestations),
@@ -2157,30 +2163,13 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     // identity binding under — reuses the serving-side `bind_domain` constructed
     // once above so an upstream verifies against an identical domain.
     let node_origin_bind_domain = ch.bind_domain.clone();
-    let node_origin_config = crate::node_origin::NodeOriginConfig {
-        open_fanout: cfg.cache.node_pull_open_fanout,
-        pull_timeout: std::time::Duration::from_secs(cfg.cache.node_pull_timeout_sec),
-        stall_window: std::time::Duration::from_secs(cfg.cache.node_pull_stall_window_sec),
-        min_throughput_bps: cfg.cache.node_pull_min_throughput_bps,
-        max_blob_size_bytes: cfg
-            .cache
-            .max_blob_size_mb
-            .saturating_mul(decdn_protocol::MB_BYTES),
-        max_rate_per_mb: cfg.cache.max_rate_per_mb,
-        // An upstream re-reads a live pool at this cadence, so a top-up shows
-        // there within it.
-        upstream_pool_refresh: crate::pool_view::POOL_REFRESH_INTERVAL,
-        lookup: crate::dht::LookupConfig::default(),
-        // ADR 041 buy-side profitability gate + its inputs: the policy object
-        // itself, the live operator fee-share cell, the shared ADR 040
-        // frequency estimator (when built), and this node's configured sell rate
-        // `P_sell` (`payment.rate_per_mb`).
-        serve_economics: ch.serve_economics.clone(),
-        operator_shares: ch.operator_shares.clone(),
-        frequency_estimator: infra.frequency_estimator.clone(),
-        sell_rate_base: cfg.payment.rate_per_mb,
-        warming: Arc::clone(&ch.warming),
-    };
+    let node_origin_config = node_origin_config(
+        cfg,
+        ch.serve_economics.clone(),
+        ch.operator_shares.clone(),
+        infra.frequency_estimator.clone(),
+        Arc::clone(&ch.warming),
+    );
     // Arc/handle clones for the task — the originals are used later in `run()`.
     let ep_for_buyer = infra.ep.clone();
     let eth_signer_for_buyer = Arc::clone(&infra.eth_signer);
@@ -2324,6 +2313,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
             reload_hook,
             Arc::clone(&drain_trigger),
             Arc::clone(&infra.node_metrics),
+            Some(Arc::clone(&ch.attestations)),
         )
         // DHT introspection for `admin_v1_status` (issue #741). All handles
         // are clones of state the DHT tasks already share — read-only here.
@@ -2573,6 +2563,7 @@ pub async fn run(
         store_failure: infra.store_failure,
         deadline: SHUTDOWN_DEADLINE,
         pool_state_stores: infra.pools.iter().map(PoolInfra::lane_store).collect(),
+        attestations: ch.attestations,
         node_metrics: infra.node_metrics,
         tasks: bg.tasks,
     };
@@ -2624,8 +2615,29 @@ struct ShutdownHandles<P: Provider + Clone + 'static> {
     /// How long each bounded step of the shutdown may take.
     deadline: Duration,
     pool_state_stores: Vec<Arc<dyn PoolStateStore>>,
+    /// The origin attestations, whose queued file changes the shutdown writes
+    /// out.
+    attestations: Arc<crate::attestations::Attestations>,
     node_metrics: Arc<metrics::Metrics>,
     tasks: JoinSet<()>,
+}
+
+/// What the eviction driver calls for each blob it evicts to make room. It
+/// drops the blob's warming tag (ADR 041), and moves its origin attestations
+/// out of the persistent store (ADR 022): the node serves the blob only until
+/// garbage collection. Content in the list of what its own origin holds stays,
+/// since the node serves that from there.
+fn on_capacity_eviction(
+    cache: CacheEngine,
+    warming: Arc<crate::warming_allowance::WarmingAllowance>,
+    attestations: Arc<crate::attestations::Attestations>,
+) -> impl Fn(decdn_cache::Hash) + Send + Sync + 'static {
+    move |hash| {
+        warming.forget(hash);
+        if cache.origin_held_size(hash).is_none() {
+            attestations.release(hash.as_bytes());
+        }
+    }
 }
 
 /// Shut `router` down, giving up after `deadline`. Returns whether the router
@@ -2703,6 +2715,7 @@ async fn shutdown<P: Provider + Clone + 'static>(
         store_failure,
         deadline,
         pool_state_stores,
+        attestations,
         node_metrics,
         mut tasks,
     } = handles;
@@ -2865,6 +2878,16 @@ async fn shutdown<P: Provider + Clone + 'static>(
         }
     }
     lane_flush_task.abort();
+
+    // Write out the attestation file changes still queued, so the next start
+    // holds what this process did.
+    let write_attestations = tokio::task::spawn_blocking(move || attestations.flush());
+    if let Some(Err(err)) = store_failure
+        .bound("origin attestation flush", deadline, write_attestations)
+        .await
+    {
+        tracing::error!(error = %err, "origin attestation flush failed");
+    }
 
     // Late admin stop (issue #604 `AfterRouter` path). The polling
     // client (`decdn node drain --wait`) needed admin to stay open
@@ -3484,6 +3507,41 @@ async fn build_origins(cfg: &ResolvedConfig) -> anyhow::Result<Vec<BuiltOrigin>>
         });
     }
     Ok(built)
+}
+
+/// The settings of the node-to-node pull, from resolved config and the ADR 041
+/// objects the node's other components share.
+fn node_origin_config(
+    cfg: &ResolvedConfig,
+    serve_economics: Arc<dyn crate::serve_economics::ServeEconomicsPolicy>,
+    operator_shares: crate::fee_shares::OperatorShares,
+    frequency_estimator: Option<Arc<dyn decdn_cache::FrequencyEstimator>>,
+    warming: Arc<crate::warming_allowance::WarmingAllowance>,
+) -> crate::node_origin::NodeOriginConfig {
+    crate::node_origin::NodeOriginConfig {
+        open_fanout: cfg.cache.node_pull_open_fanout,
+        pull_timeout: Duration::from_secs(cfg.cache.node_pull_timeout_sec),
+        stall_window: Duration::from_secs(cfg.cache.node_pull_stall_window_sec),
+        min_throughput_bps: cfg.cache.node_pull_min_throughput_bps,
+        max_blob_size_bytes: cfg
+            .cache
+            .max_blob_size_mb
+            .saturating_mul(decdn_protocol::MB_BYTES),
+        max_rate_per_mb: cfg.cache.max_rate_per_mb,
+        // An upstream re-reads a live pool at this cadence, so a top-up shows
+        // there within it.
+        upstream_pool_refresh: crate::pool_view::POOL_REFRESH_INTERVAL,
+        lookup: crate::dht::LookupConfig::default(),
+        // ADR 041 buy-side profitability gate + its inputs: the policy object
+        // itself, the live operator fee-share cell, the shared ADR 040
+        // frequency estimator (when built), and this node's configured sell rate
+        // `P_sell` (`payment.rate_per_mb`).
+        serve_economics,
+        operator_shares,
+        frequency_estimator,
+        sell_rate_base: cfg.payment.rate_per_mb,
+        warming,
+    }
 }
 
 /// Construct the cache engine from resolved config, with the backend of

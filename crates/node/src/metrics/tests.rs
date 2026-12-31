@@ -719,6 +719,17 @@ fn attestation_refresh_counters_start_at_zero_and_increment() {
 }
 
 #[test]
+fn the_attestation_refresh_backlog_is_the_last_value_set() {
+    let metrics = Metrics::new();
+    let name = "decdn_attestation_refresh_backlog";
+    assert!(has_metric_line(&metrics.encode().unwrap(), name, 0));
+    metrics.attestation_refresh_backlog(300);
+    metrics.attestation_refresh_backlog(12);
+    let text = metrics.encode().unwrap();
+    assert!(has_metric_line(&text, name, 12), "{text}");
+}
+
+#[test]
 fn load_shed_metrics_appear_in_scrape() {
     let metrics = Metrics::new();
     metrics.serve_stream_rejected_load_shed_hit();
