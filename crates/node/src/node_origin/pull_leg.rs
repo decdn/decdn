@@ -47,10 +47,10 @@ use super::backend_source::BackendSource;
 use super::miss_pull::run_pull_leg;
 use super::timed_source::{TimedReader, timed_open};
 use super::{
-    Discovery, EconGate, HeldOpen, NodeOrigin, NodeOriginDeps, OpenSpec, OpenStreams, OpenTally,
-    PullMiss, PullOutcome, bind_upstream_ctx, cached_candidates, classify_pool_open_arm,
-    classify_pull_failure, count_u16, coverage_spans, discover, discovery_ctx, economic_ceiling,
-    heat_of, lane_ledger, open_and_rank, record_backpressure_refusal, record_pool_open_failure,
+    Discovery, HeldOpen, NodeOrigin, NodeOriginDeps, OpenSpec, OpenStreams, OpenTally, PullMiss,
+    PullOutcome, bind_upstream_ctx, cached_candidates, classify_pool_open_arm,
+    classify_pull_failure, count_u16, coverage_spans, discover, discovery_ctx, lane_ledger,
+    lane_rate_ceiling, open_and_rank, record_backpressure_refusal, record_pool_open_failure,
 };
 use crate::dht::negative_cache::Hash as DhtHash;
 use crate::dht::routing::NodeId as DhtNodeId;
@@ -672,9 +672,11 @@ pub(crate) struct PullLegTrail {
     pub(crate) unreachable: u16,
     /// Opens refused by a peer that holds no block of the blob.
     pub(crate) absent: u16,
-    /// Opens dropped on this node's own policy: shed by the peer's rate
-    /// limiter, a refused timestamp, an answer that does not verify, a quote
-    /// above `max_rate_per_mb`, or a peer with no operator address.
+    /// Opens dropped because the peer quoted above the buy ceiling (ADR 041).
+    pub(crate) over_ceiling: u16,
+    /// Opens dropped on any other policy of this node: shed by the peer's rate
+    /// limiter, a refused timestamp, an answer that does not verify, or a peer
+    /// with no operator address.
     pub(crate) dropped: u16,
     /// Candidates the handshake walk has: admitted by the rounds, less the
     /// requester.
@@ -696,6 +698,7 @@ impl PullLegTrail {
         opened: 0,
         unreachable: 0,
         absent: 0,
+        over_ceiling: 0,
         dropped: 0,
         holders: 0,
         spans: false,
@@ -721,8 +724,8 @@ pub enum TestPull {
     /// The pull leg filled the whole blob into the cache.
     Filled,
     /// The pull leg open ended without a target. The string names the
-    /// [`PullMiss`] the serve answers with (`clean_miss`, `below_margin`,
-    /// `local_fault`, `funding_needed` or `unfunded`).
+    /// [`PullMiss`] the serve answers with (`clean_miss`, `local_fault`,
+    /// `funding_needed` or `unfunded`).
     Refused(&'static str),
     /// The pull leg opened, then ended before the blob was whole.
     Ended(String),
@@ -1107,23 +1110,6 @@ impl NodeOrigin {
             debug!("node-origin: pull-leg candidate has no answered operator; skipping");
             return Err(HandshakeFault::clean("no_address"));
         }
-        // ADR 041 buy-side gate: refuse a candidate quoting above this node's buy
-        // ceiling BEFORE opening or reusing the pool. A skip folds into the walk as
-        // `BelowMargin`.
-        let heat = heat_of(deps, hash_bytes);
-        // The lane's ceiling: the candidate's discovery quote, under the buy cap.
-        let rate_ceiling =
-            match economic_ceiling(deps, candidate.node_id.into(), heat, candidate.rate_per_mb) {
-                EconGate::Allow { rate_ceiling, .. } => {
-                    decdn_client::RateCeiling::quoted(rate_ceiling, candidate.rate_per_mb)
-                }
-                EconGate::Skip => {
-                    return Err(HandshakeFault {
-                        miss: PullMiss::BelowMargin,
-                        why: "below_margin",
-                    });
-                }
-            };
         let ctx = match deps
             .buyer
             .open_or_reuse_pool(provider_addr, POOL_OPEN_CALLER_BUDGET)
@@ -1169,7 +1155,7 @@ impl NodeOrigin {
             &deps.stream_domain,
             namespace_bytes,
             deps.config.max_blob_size_bytes,
-            rate_ceiling,
+            lane_rate_ceiling(deps, candidate),
             deadlines,
             Some(deps.connections.clone()),
         );

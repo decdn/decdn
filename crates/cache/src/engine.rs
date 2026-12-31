@@ -4058,12 +4058,13 @@ impl CacheEngine {
     }
 
     /// Is this hash quarantined because its stored bytes failed validation on
-    /// a serve export?
+    /// a serve?
     ///
     /// A hash mismatch or a short read over held content in
-    /// [`Self::export_bao_range_stream`] or [`Self::outboard_pairs`] quarantines
-    /// the hash. [`Self::refuses`] then withholds it from serving, announcing,
-    /// and re-acquisition. The engine drops its protecting tags, even when the
+    /// [`Self::export_bao_range_stream`] or [`Self::outboard_pairs`], or in a
+    /// serve's own encode ([`Self::quarantine_on_mismatch`]), quarantines the hash.
+    /// [`Self::refuses`] then withholds it from serving, announcing, and
+    /// re-acquisition. The engine drops its protecting tags, even when the
     /// hash is pinned: the pin does not keep corrupt bytes from GC. The
     /// quarantine lifts on the next [`Self::has`], [`Self::serve_audit`], or
     /// origin rescan that finds the store no longer holds the hash. The quarantine is in memory only.
@@ -4192,15 +4193,16 @@ impl CacheEngine {
         }
     }
 
-    /// Quarantine `hash` when the export error `cause` proves that held content
-    /// diverged from the root.
+    /// Quarantine `hash` when `cause` proves that held content diverged from the
+    /// root. `cause` ended a store export of `requested`, or a serve's own encode of
+    /// it from bytes this store returned.
     ///
     /// Three errors can prove it:
     /// - `LeafHashMismatch` and `ParentHashMismatch` fail the hash check.
     /// - `Io` with `UnexpectedEof` means a data or outboard file is shorter
     ///   than the size the store recorded. The same kind marks an export the
     ///   store stopped sending before its last item; that one is a store fault,
-    ///   not a short file, so [`export_cut_short`] leaves it out.
+    ///   not a short file, so `export_cut_short` leaves it out.
     ///
     /// Each counts only over content the store holds. A partial blob's data
     /// file is sparse, so an absent range reads back as zeros or ends early,
@@ -4211,7 +4213,7 @@ impl CacheEngine {
     /// location, so it counts only when the whole `requested` export range is
     /// present. Every other error is a store fault or an absent blob, not
     /// corruption.
-    async fn quarantine_on_mismatch(
+    pub async fn quarantine_on_mismatch(
         &self,
         hash: Hash,
         cause: &bao_tree::io::EncodeError,
@@ -4395,11 +4397,10 @@ impl CacheEngine {
         self.inner.frequency.store(Arc::new(Some(est)));
     }
 
-    /// Whether a shared frequency estimator is installed (ADR 040 / ADR 041).
-    /// Introspection for bring-up wiring tests: the estimator is shared by any
-    /// consumer that needs a heat signal — `tinylfu` eviction/admission and the
-    /// `margin` serve-economics policy — so this only reports whether *some*
-    /// consumer requested one, not which.
+    /// Whether a shared frequency estimator is installed (ADR 040).
+    /// Introspection for bring-up wiring tests: `tinylfu` eviction and admission
+    /// share the estimator, so this reports whether either requested one, not
+    /// which.
     #[cfg(any(test, feature = "test-util"))]
     #[must_use]
     pub fn has_frequency_estimator(&self) -> bool {
@@ -6190,20 +6191,18 @@ impl CacheEngine {
     ///
     /// The serve leg's shared outboard (ADR 038) is fed from these so it can drive
     /// a coherent whole-range bao encode while the pull fills the cache
-    /// incrementally. Call it for each range as it is admitted (and for the held
-    /// part of the serve's range at serve start). It reads and verifies every leaf
-    /// of `chunk_ranges`, so its cost grows with the held bytes it is given.
-    /// `export_bao` emits every proof `Parent` on the path to the range PLUS the
-    /// right-siblings covering
-    /// still-absent content, so the union over a front-to-back admit sequence is the
-    /// whole tree's internal nodes. Leaf data and the size header are skipped.
+    /// incrementally, for the content the node held before the pull. It reads and
+    /// verifies every leaf of `chunk_ranges` and collects every pair in memory, so
+    /// its cost grows with the held bytes it is given: a serve calls it for one
+    /// chunk group at a time. `export_bao` emits every proof `Parent` on the path
+    /// to the range; the pair of a parent includes the hash of a sibling over
+    /// still-absent content. Leaf data and the size header are skipped.
     ///
-    /// `chunk_ranges` must be PRESENT (a just-admitted or held range): the proof
-    /// nodes for absent siblings are emitted from the outboard regardless, but a
-    /// range whose own leaves are absent faults `export_bao`. On a partial blob
-    /// that fault can be a hash mismatch, because an absent range reads back as
-    /// zeros. The quarantine ignores a mismatch outside the present ranges, so
-    /// a precondition breach returns `Err` without withdrawing the hash.
+    /// `chunk_ranges` must be PRESENT: a range whose own leaves are absent faults
+    /// `export_bao`. On a partial blob that fault can be a hash mismatch, because an
+    /// absent range reads back as zeros. The quarantine ignores a mismatch outside
+    /// the present ranges, so a precondition breach returns `Err` without
+    /// withdrawing the hash.
     pub async fn outboard_pairs(
         &self,
         hash: Hash,

@@ -90,12 +90,10 @@ impl CoarseClock {
     /// last strong reference to it is dropped.
     ///
     /// The task holds only a [`Weak`](std::sync::Weak), so it is
-    /// **self-terminating** and needs no [`StopHandle`](crate::stop_handle::StopHandle)
-    /// wiring: once every [`ClientHandler`](crate::handlers::client::ClientHandler)
-    /// holding the clock is gone (runtime shutdown), the next `upgrade()` fails
-    /// and the loop exits — at most one `interval` later. It also owns no queue
-    /// and awaits no sender, so the detached-task hazard `StopHandle` exists to
-    /// prevent does not apply here.
+    /// **self-terminating** and needs no stop signal: once every
+    /// [`ClientHandler`](crate::handlers::client::ClientHandler) holding the
+    /// clock is gone (runtime shutdown), the next `upgrade()` fails and the loop
+    /// exits — at most one `interval` later.
     ///
     /// The first tick fires immediately (a fresh [`tokio::time::interval`] is
     /// ready at once), so the cell leaves its `0` sentinel as soon as the task is

@@ -1,12 +1,7 @@
 //! Operator fee share (basis points), read once at startup from the
 //! immutable `PaymentPool.operatorBps()`: the share of each redemption the
-//! redeemer receives in the same transaction. A single `Arc<AtomicU16>` shared
-//! by all clones. `(1 - f)` numerator for the serve-economics margin.
-
-use std::sync::{
-    Arc,
-    atomic::{AtomicU16, Ordering},
-};
+//! redeemer receives in the same transaction. The settlement ledger derives a
+//! row's gross figure from it.
 
 use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
@@ -18,33 +13,6 @@ use crate::chain_events::boot_retry::BootRetry;
 use crate::chain_events::timed;
 
 const BPS_DENOMINATOR: u64 = 10_000;
-
-/// Cloneable operator fee share. All clones share one atomic cell.
-#[derive(Clone, Debug)]
-pub struct OperatorShares {
-    bps: Arc<AtomicU16>,
-}
-
-impl OperatorShares {
-    /// Seed the cell, typically from the startup `operatorBps()` read.
-    #[must_use]
-    pub fn new(bps: u16) -> Self {
-        Self {
-            bps: Arc::new(AtomicU16::new(bps)),
-        }
-    }
-
-    /// Current operator fee share, in basis points.
-    #[must_use]
-    pub fn bps(&self) -> u16 {
-        self.bps.load(Ordering::Relaxed)
-    }
-
-    /// Publish a new operator share and return the one it replaces.
-    pub fn store(&self, bps: u16) -> u16 {
-        self.bps.swap(bps, Ordering::Relaxed)
-    }
-}
 
 /// Narrow the on-chain `operatorBps` to `u16` basis points.
 ///
@@ -67,9 +35,8 @@ pub fn operator_bps_from_raw(raw: U256, pool: &str) -> anyhow::Result<u16> {
 
 /// Read the pool's operator share at startup.
 ///
-/// Not fatal to boot: the serve-economics margin is an economic optimization,
-/// not a safety invariant, so a failure seeds `floor_bps` and the node still
-/// comes up. The read retries transient errors on `boot`'s shared deadline,
+/// Not fatal to boot: the share sizes a figure the ledger reports, not a
+/// payment, so a failure returns `floor_bps` and the node still comes up. The read retries transient errors on `boot`'s shared deadline,
 /// bounded by the per-call RPC timeout. A deterministic error falls back at
 /// once.
 pub(crate) async fn seed_from_chain<P: Provider + Clone>(

@@ -10318,213 +10318,6 @@ async fn bound_client_fetch_triggers_reactive_origin_pull_through() -> anyhow::R
     Ok(())
 }
 
-/// ADR 041: the buy-side serve-economics gate (the `margin` policy's buy
-/// ceiling + the per-source [`decdn_node::warming_allowance::WarmingAllowance`])
-/// lives ONLY on `NodeOrigin`'s peer-candidate relay path — the buy loop that
-/// decides what to pay ANOTHER node. It is never consulted on the own-namespace
-/// path: filling from this node's OWN configured origin is not a purchase, so
-/// there is nothing to gate.
-///
-/// The source's warming allowance is drained to fully spent and the operator
-/// fee share pinned at 0 bps before the fetch — settings that, under the
-/// `margin` policy, refuse EVERY peer-relay candidate at any positive quote —
-/// yet the own-origin fetch still serves the blob intact, proving the own-
-/// namespace path never reads either.
-#[tokio::test(flavor = "multi_thread")]
-async fn own_namespace_miss_ignores_serve_economics_gate() -> anyhow::Result<()> {
-    let payload = vec![0x9Eu8; 64 * 1024];
-    let (cache, hash, cache_metrics, _origin_tmp, _cache_tmp) =
-        empty_cache_with_fs_origin(&payload).await?;
-    let (store, signer, deposit) = seeded_store()?;
-
-    let server_sk = fresh_key();
-    let server_id = server_sk.public();
-    let server_eth = operator_signer();
-    let metrics = Arc::new(Metrics::new());
-    let limiter = permissive_limiter(&metrics);
-
-    // The most restrictive possible ADR 041 settings: an arbitrary source's
-    // warming allowance fully drained, and a 0 bps operator fee share (so even
-    // the amortized "safe" floor collapses to 0). If the own-origin path
-    // consulted either, this fetch would refuse.
-    let warming = Arc::new(decdn_node::warming_allowance::WarmingAllowance::new(
-        1000, 0,
-    ));
-    warming.debit_speculative(
-        decdn_node::warming_allowance::SourceId::from_bytes([0xAAu8; 32]),
-        decdn_cache::Hash::from_bytes([0xBBu8; 32]),
-        u64::MAX,
-    );
-    anyhow::ensure!(
-        !warming.available(decdn_node::warming_allowance::SourceId::from_bytes(
-            [0xAAu8; 32]
-        )),
-        "precondition: the source must read as fully spent"
-    );
-
-    let handler = build_handler_limited_configured(
-        server_id,
-        &server_eth,
-        &metrics,
-        limiter,
-        cache,
-        store.clone(),
-        RATE_PER_MB,
-        16,
-        |deps| {
-            deps.pull_through = Some(Duration::from_secs(20));
-            deps.warming_credit = Arc::new(
-                decdn_node::warming_allowance::DirectWarmingCreditSink::new(Arc::clone(&warming)),
-            );
-            support::set_operator_shares(deps, decdn_node::fee_shares::OperatorShares::new(0));
-        },
-    )?;
-    let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
-    let server_task = spawn_server(server_ep.clone(), handler);
-    let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
-
-    let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
-    let ctx = pool_context(&client_ep, Arc::clone(&signer), deposit);
-
-    let got = stream_fetch(
-        &client_ep,
-        target,
-        &ctx,
-        &stream_domain(),
-        *hash.as_bytes(),
-        0,
-        now_us(),
-        Duration::from_secs(20),
-    )
-    .await?;
-    anyhow::ensure!(
-        got.as_ref() == payload.as_slice(),
-        "delivered bytes mismatch"
-    );
-    // The own-namespace path taken: one read of the node's own origin.
-    assert_one_own_origin_read(&cache_metrics, &payload)?;
-
-    shutdown([server_task], [&client_ep, &server_ep]).await?;
-    Ok(())
-}
-
-/// ADR 041: a completed serve credits the warming source through the SHIPPED
-/// path — the bounded channel and background aggregator the runtime wires — not
-/// just through the inline test sink.
-///
-/// Every other ADR 041 test here reads the ledger synchronously and so uses
-/// `DirectWarmingCreditSink`. That leaves the shipped chain
-/// (`credit_warming_serve` -> resolve the source -> `try_send` -> aggregator ->
-/// `credit_source`) proven by unit tests alone: an aggregator that never drained
-/// would keep every one of them green. This drives that chain end-to-end over a
-/// real paid fetch, and polls because the apply is asynchronous by design.
-///
-/// Scope: the test builds its own deps and spawns its own aggregator, so it
-/// covers the chain, not the runtime's wiring of it. Two things outside this
-/// test cover that instead. `build_chain_and_handlers` names every
-/// `ClientHandlerDeps` field in one exhaustive literal, so dropping the
-/// `warming_credit` line is a missing-field compile error rather than a silent
-/// fall back to `NoopWarmingCreditSink`. And a node that did fall back would
-/// enqueue nothing and so drop nothing, which is why
-/// `decdn_warming_credits_applied_total` exists beside the drop counter: on a
-/// live node the two read together tell "no credits lost" apart from "no
-/// credits at all".
-#[tokio::test(flavor = "multi_thread")]
-async fn a_completed_serve_credits_the_source_through_the_background_aggregator()
--> anyhow::Result<()> {
-    const SOURCE: decdn_node::warming_allowance::SourceId =
-        decdn_node::warming_allowance::SourceId::from_bytes([0xA1u8; 32]);
-    const OP_BPS: u16 = 6000;
-    const BUDGET: u64 = 1_000_000;
-
-    let payload = vec![0x5Cu8; 64 * 1024];
-    let (cache, hash, _cache_metrics, _origin_tmp, _cache_tmp) =
-        empty_cache_with_fs_origin(&payload).await?;
-    let (store, signer, deposit) = seeded_store()?;
-
-    let server_sk = fresh_key();
-    let server_id = server_sk.public();
-    let server_eth = operator_signer();
-    let metrics = Arc::new(Metrics::new());
-    let limiter = permissive_limiter(&metrics);
-
-    // Tag the blob to SOURCE with a speculative debit of the whole budget: the
-    // source reads as spent until a serve credits it, and any positive margin
-    // makes it available again. So `available` flips exactly when the aggregator
-    // applies the credit, which is the signal this test waits on.
-    let warming = Arc::new(decdn_node::warming_allowance::WarmingAllowance::new(
-        BUDGET, 0,
-    ));
-    warming.debit_speculative(SOURCE, hash, BUDGET);
-    anyhow::ensure!(
-        !warming.available(SOURCE),
-        "precondition: the speculative buy must leave the source spent"
-    );
-
-    let (warming_credit, creditor) = decdn_node::warming_allowance::spawn_warming_creditor(
-        Arc::clone(&warming),
-        Arc::clone(&metrics),
-    );
-
-    let handler = build_handler_limited_configured(
-        server_id,
-        &server_eth,
-        &metrics,
-        limiter,
-        cache,
-        store.clone(),
-        RATE_PER_MB,
-        16,
-        |deps| {
-            deps.pull_through = Some(Duration::from_secs(20));
-            deps.warming_credit = warming_credit;
-            support::set_operator_shares(deps, decdn_node::fee_shares::OperatorShares::new(OP_BPS));
-        },
-    )?;
-    let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
-    let server_task = spawn_server(server_ep.clone(), handler);
-    let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
-
-    let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
-    let ctx = pool_context(&client_ep, Arc::clone(&signer), deposit);
-
-    let got = stream_fetch(
-        &client_ep,
-        target,
-        &ctx,
-        &stream_domain(),
-        *hash.as_bytes(),
-        0,
-        now_us(),
-        Duration::from_secs(20),
-    )
-    .await?;
-    anyhow::ensure!(
-        got.as_ref() == payload.as_slice(),
-        "delivered bytes mismatch"
-    );
-
-    let mut credited = false;
-    for _ in 0..500 {
-        if warming.available(SOURCE) {
-            credited = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    anyhow::ensure!(
-        credited,
-        "the serve credit never reached the ledger through the channel sink"
-    );
-
-    anyhow::ensure!(
-        creditor.shutdown().await.is_ok(),
-        "the aggregator must exit cleanly"
-    );
-    shutdown([server_task], [&client_ep, &server_ep]).await?;
-    Ok(())
-}
-
 /// #1115 control: the SAME setup WITHOUT a client binding is refused. An
 /// unauthenticated request names no lane, so the own-origin spine's admission
 /// refuses it at the first proof, before the spine reads the outboard or any
@@ -16695,10 +16488,9 @@ async fn only_a_credited_stream_refreshes_recency() -> anyhow::Result<()> {
     fx.shutdown().await
 }
 
-/// The first credit starts the fill, and the node checks the part of the blob it
-/// holds before it pulls the rest. A part that fails the check withdraws the
-/// blob, so the stream ends as a takedown: not a node fault, and no origin
-/// egress.
+/// The node checks the part of the blob it holds as it serves it. A chunk group
+/// that fails the check withdraws the blob, so the stream ends there as a
+/// takedown, not as a node fault, and the corrupt group never goes out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_corrupt_held_part_ends_the_credited_stream_as_a_takedown() -> anyhow::Result<()> {
     use std::io::{Seek, SeekFrom, Write};
@@ -16707,7 +16499,7 @@ async fn a_corrupt_held_part_ends_the_credited_stream_as_a_takedown() -> anyhow:
     let total = 64 * group;
     let held = 16 * group;
     let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
-    let (cache, hash, cache_metrics, _origin_tmp, cache_tmp) =
+    let (cache, hash, _cache_metrics, _origin_tmp, cache_tmp) =
         empty_cache_with_fs_origin(&plaintext).await?;
     let blob = (&root, plaintext.as_slice(), &outboard);
     admit_span(&cache, blob, 0, held).await?;
@@ -16725,8 +16517,21 @@ async fn a_corrupt_held_part_ends_the_credited_stream_as_a_takedown() -> anyhow:
     file.sync_all()?;
 
     release(&mut send, 1).await?;
-    let read = tokio::time::timeout(Duration::from_secs(8), read_client_msg(&mut recv)).await?;
-    anyhow::ensure!(read.is_err(), "a takedown resets the stream, got {read:?}");
+    let mut got: u64 = 0;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(8), read_client_msg(&mut recv)).await? {
+            Ok(ClientMessage::ChunkData(chunk)) => {
+                got = got.saturating_add(chunk.bytes().len() as u64);
+            }
+            Ok(other) => anyhow::bail!("a takedown resets the stream, got {other:?}"),
+            Err(_reset) => break,
+        }
+    }
+    // The sound groups before it, plus their proof nodes, are the most that goes out.
+    anyhow::ensure!(
+        got < held / 2 + group,
+        "the corrupt group must not go out, got {got} wire bytes"
+    );
     anyhow::ensure!(fx.cache.refuses(hash), "the held part failed its check");
     anyhow::ensure!(
         eventually(Duration::from_secs(5), || {
@@ -16739,10 +16544,6 @@ async fn a_corrupt_held_part_ends_the_credited_stream_as_a_takedown() -> anyhow:
     anyhow::ensure!(
         counter(&fx.metrics, "decdn_serve_stream_node_fault_total")? == 0,
         "a takedown is not a node fault"
-    );
-    anyhow::ensure!(
-        cache_metrics.pull_through_bytes.get() == 0,
-        "a withdrawn blob costs no origin egress"
     );
     fx.await_nothing_held(hash, "after the takedown").await?;
     fx.shutdown().await

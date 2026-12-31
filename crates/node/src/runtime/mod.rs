@@ -45,7 +45,6 @@ use crate::metrics;
 use crate::payment_settlement::PoolSettlementService;
 use crate::pool_store::PersistentPoolStateStore;
 use crate::router::{HandshakeLimits, Router};
-use crate::stop_handle::StopHandle;
 use alloy::network::EthereumWallet;
 use alloy::primitives::{Address, U256};
 use alloy::providers::{Provider, ProviderBuilder};
@@ -186,12 +185,10 @@ const _: () = assert!(QUIC_INBOUND_STREAM_RECEIVE_WINDOW <= QUIC_INBOUND_RECEIVE
 const _: () = assert!(QUIC_PULL_STREAM_RECEIVE_WINDOW <= QUIC_PULL_RECEIVE_WINDOW);
 const _: () = assert!(QUIC_PULL_RECEIVE_WINDOW >= QUIC_INBOUND_RECEIVE_WINDOW);
 
-/// The startup fallback for the operator fee-share seed (ADR 041) when
-/// `PaymentPool.operatorBps()` cannot be read: a conservative UNDER-estimate of
-/// the reference deployment's 6000 bps, which only makes the `margin`
-/// serve-economics policy's buy ceiling more conservative (it assumes MORE
-/// future serve revenue is skimmed by fees than the pool actually takes),
-/// never a griefing surface.
+/// The operator fee share the settlement ledger uses when
+/// `PaymentPool.operatorBps()` cannot be read at startup. It sizes only the
+/// gross figure of a ledger row. It is below the reference deployment's 9000
+/// bps, so a row written on it overstates the gross.
 const OPERATOR_BPS_FLOOR: u16 = 4000;
 
 /// The most of the boot deadline the best-effort fee-share reads may spend on
@@ -415,18 +412,15 @@ where
 /// stalled stream.
 fn sample_load(
     shed: &crate::load_shed::LoadShedController,
-    warming: &crate::warming_allowance::WarmingAllowance,
     metrics: &metrics::Metrics,
     cache: &CacheEngine,
 ) {
     let bps = shed.sample_egress(EGRESS_EWMA_INTERVAL.as_secs());
     metrics.load_shed_egress_bps(i64::try_from(bps).unwrap_or(i64::MAX));
     metrics.load_shed_pressure_active(shed.pressure_active());
-    // Live concurrency against the shed high-water mark (#load-shed
-    // telemetry), and how many upstream sources warming has cut off
-    // (ADR 041), sampled on the same interval as the egress EWMA.
+    // Live concurrency against the shed high-water mark, sampled on the same
+    // interval as the egress EWMA.
     metrics.load_shed_streams_in_flight(shed.node_in_flight());
-    metrics.warming_sources_blocked(warming.blocked_source_count());
     low_disk::relieve(cache, shed);
 }
 
@@ -515,12 +509,6 @@ struct Infra {
     /// Injected into the eviction driver at spawn time
     /// ([`spawn_background_tasks`]); the engine itself never chooses a policy.
     eviction_policy: Arc<dyn decdn_cache::EvictionPolicy>,
-    /// Shared ADR 040 frequency estimator, when built (`cache.eviction_policy`
-    /// / `cache.admission_policy` == `"tinylfu"`, or `cache.serve_economics.policy`
-    /// == `"margin"`). `None` when no consumer needs it. Threaded into
-    /// [`crate::node_origin::NodeOriginConfig`] at spawn time
-    /// ([`spawn_background_tasks`]) as the ADR 041 `margin` policy's heat input.
-    frequency_estimator: Option<Arc<dyn decdn_cache::FrequencyEstimator>>,
     ep: Endpoint,
     /// One pooled `cdn/dht/v1` connection per peer, shared by every outbound
     /// DHT call (bootstrap, bucket refresh, republish, lookups). Every dial
@@ -698,9 +686,8 @@ async fn build_infra(
     reload_state.attach_cache(Some(cache.clone()));
     reload_state.attach_origins(origins);
 
-    // Admission/eviction policy selection (ADR 040) plus the ADR 041 estimator
-    // decoupling (see `wire_cache_policies`).
-    let (eviction_policy, estimator) = wire_cache_policies(&cfg.cache, &cache);
+    // Admission/eviction policy selection (ADR 040).
+    let eviction_policy = wire_cache_policies(&cfg.cache, &cache);
 
     let retry = cfg.cache.origin_retry;
     tracing::info!(
@@ -768,7 +755,6 @@ async fn build_infra(
         pull_through_origin,
         cache,
         eviction_policy,
-        frequency_estimator: estimator,
         ep,
         dht_conns,
         pull_conns,
@@ -937,27 +923,6 @@ struct ChainHandlers<P: Provider + Clone + 'static> {
     /// handle: the binding only moves by an explicit operator transaction, so
     /// there is nothing live to keep.
     binding_report: crate::binding_check::BindingReport,
-    /// ADR 041 buy-side profitability gate policy, selected from
-    /// `cache.serve_economics.policy`.
-    serve_economics: Arc<dyn crate::serve_economics::ServeEconomicsPolicy>,
-    /// The operator share (basis points) the buy-side serve-economics gate
-    /// prices future serve revenue at: the lowest `operatorBps()` of the
-    /// accepted pools, the conservative choice when a serve may be paid on any
-    /// of them.
-    operator_shares: crate::fee_shares::OperatorShares,
-    /// ADR 041 per-source warming allowance. The SAME `Arc` the eviction path
-    /// holds (to forget a dropped hash's tag) and the warming-credit aggregator
-    /// applies serve credits to, threaded to
-    /// [`crate::node_origin::NodeOriginConfig`] for the buy-side debit. The
-    /// client handler reaches it only through a
-    /// [`crate::warming_allowance::WarmingCreditSink`], never directly.
-    warming: Arc<crate::warming_allowance::WarmingAllowance>,
-    /// Stop handle for the ADR 041 warming-credit aggregator. Cancelled after
-    /// the router drains on shutdown so the aggregator flushes the credits
-    /// already queued by in-flight serves, then awaited — held rather than
-    /// detached so a task that died shows up as a join error instead of as
-    /// credits that quietly stop landing.
-    warming_creditor: StopHandle,
 }
 
 /// One accepted pool's settlement inputs, built beside its serve route and
@@ -1206,7 +1171,7 @@ async fn build_chain_and_handlers(
     // tasks can all operate on the same instance.
     let dht_routing = dht_handler.routing_table();
 
-    // Operator fee-share seed per pool (ADR 041): the immutable
+    // Operator fee share per pool, for the settlement ledger: the immutable
     // `PaymentPool.operatorBps()`, read on the pool's own payment chain. Unlike
     // the fail-closed reads, it is not fatal to boot: a failure falls back to
     // `OPERATOR_BPS_FLOOR` and the node still comes up. The reads retry on a
@@ -1226,30 +1191,10 @@ async fn build_chain_and_handlers(
         tracing::info!(
             pool = %pool.deployment.pool_account(),
             bps,
-            "seeded the pool's operator fee share for serve-economics"
+            "read the pool's operator fee share for the settlement ledger"
         );
-        pool_shares.push(crate::fee_shares::OperatorShares::new(bps));
+        pool_shares.push(bps);
     }
-    let operator_shares = crate::fee_shares::OperatorShares::new(
-        pool_shares
-            .iter()
-            .map(crate::fee_shares::OperatorShares::bps)
-            .min()
-            .unwrap_or(OPERATOR_BPS_FLOOR),
-    );
-
-    // ADR 041 buy-side profitability gate for cache-miss relay legs. Node-local,
-    // config-selectable; `off` disables the economic ceiling entirely.
-    let serve_economics = crate::serve_economics::select_policy(&cfg.cache.serve_economics);
-
-    // ADR 041 per-source warming allowance, bounding the loss from speculative
-    // above-floor buys per upstream source. Built once and shared by the buy loop
-    // (debit), the serve path (credit realized margin), and the eviction path
-    // (forget a dropped hash's tag).
-    let warming = Arc::new(crate::warming_allowance::WarmingAllowance::new(
-        cfg.cache.serve_economics.warming_budget,
-        cfg.cache.serve_economics.warming_refill,
-    ));
 
     // Bring-up self-check: is the key we are about to serve under the one bound
     // to this operator on-chain? A node that answers "no" is UNROUTABLE (peers
@@ -1325,7 +1270,7 @@ async fn build_chain_and_handlers(
     let mut settlement_wiring = Vec::with_capacity(infra.pools.len());
     let mut admin_pools = Vec::with_capacity(infra.pools.len());
     let mut earnings_pools = Vec::with_capacity(infra.pools.len());
-    for (pool, shares) in infra.pools.iter().zip(pool_shares) {
+    for (pool, operator_bps) in infra.pools.iter().zip(pool_shares) {
         // Redeem-hint channel (#327), created outside
         // `PoolSettlementService::bootstrap` so the sender rides the pool's
         // route while the service takes the receiver.
@@ -1388,32 +1333,19 @@ async fn build_chain_and_handlers(
         // accrued claim is planned into a chunk promptly rather than waiting
         // the self-tick.
         route.redeem_hint = Some(redeem_tx.clone());
-        route.operator_shares = shares.clone();
         routes.push(route);
         settlement_wiring.push(SettlementWiring {
             wallet_provider,
             view: resolving_pool_view,
             redeem_tx,
             redeem_rx,
-            operator_bps: shares.bps(),
+            operator_bps,
         });
     }
-    // ADR 041 serve-credit inputs: a non-blocking sink in front of the SAME warming
-    // allowance the buy loop debits and the eviction path forgets, plus the live
-    // operator fee-share cell. The background aggregator behind the sink is what
-    // keeps a serve's final step off the bucket lock the buy loop takes. Eviction
-    // shares the allowance but not that lock — `forget` touches the tag map only.
-    let (warming_credit, warming_creditor) = crate::warming_allowance::spawn_warming_creditor(
-        Arc::clone(&warming),
-        Arc::clone(&infra.node_metrics),
-    );
     // One exhaustive literal, never a setter chain (#1254). Every field is named
     // here, so adding one to `ClientHandlerDeps` fails this call site rather than
     // defaulting silently, and deleting a wiring line is a missing-field error
-    // instead of a live node that quietly runs the inert default. That matters
-    // most for the economic hooks: a dropped `warming_credit` degrades to
-    // `NoopWarmingCreditSink` and a dropped `operator_shares` to a zero share,
-    // and both lose money on a real node while every test stays green.
+    // instead of a live node that quietly runs the inert default.
     let client_deps = crate::handlers::client::ClientHandlerDeps {
         node_id: infra.secret_key.public(),
         metrics: Arc::clone(&infra.node_metrics),
@@ -1438,7 +1370,6 @@ async fn build_chain_and_handlers(
         frame_target_bytes: cfg.payment.frame_target_bytes,
         idle_timeout: None,
         pool_recheck_interval: None,
-        warming_credit,
         // Origin-only policy (#1759): backend-authoritative own/foreign decision.
         relay_foreign_namespaces: cfg.cache.relay_foreign_namespaces,
         coarse_clock: Some(coarse_clock),
@@ -1511,7 +1442,6 @@ async fn build_chain_and_handlers(
             extra_regions: cfg.content.regions.clone(),
         },
         infra.cache.clone(),
-        Arc::clone(&warming),
         Arc::clone(&attestations),
         blacklist_ready_tx,
         &infra.node_metrics,
@@ -1618,10 +1548,6 @@ async fn build_chain_and_handlers(
         earnings_pools,
         blacklist_ready_rx,
         binding_report,
-        serve_economics,
-        operator_shares,
-        warming,
-        warming_creditor,
     })
 }
 
@@ -1764,11 +1690,10 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     // While the free disk is low it also ends one stalled stream per run.
     let egress_ewma_stop_tx = {
         let shed = Arc::clone(&ch.shed_controller);
-        let warming = Arc::clone(&ch.warming);
         let metrics = Arc::clone(&infra.node_metrics);
         let cache = infra.cache.clone();
         spawn_periodic(&mut tasks, "egress_ewma", EGRESS_EWMA_INTERVAL, move || {
-            sample_load(&shed, &warming, &metrics, &cache);
+            sample_load(&shed, &metrics, &cache);
         })
     };
 
@@ -1833,14 +1758,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
             tick: Duration::from_secs(cfg.cache.eviction_tick_secs),
         };
         let cache_dir = cfg.cache.cache_dir.clone();
-        // ADR 041: the SAME warming allowance the buy loop debits and the serve
-        // path credits. The driver forgets an evicted hash's tag, so a later
-        // reuse of the slot never credits a stale source's allowance.
-        let evicted = on_capacity_eviction(
-            infra.cache.clone(),
-            Arc::clone(&ch.warming),
-            Arc::clone(&ch.attestations),
-        );
+        let evicted = on_capacity_eviction(infra.cache.clone(), Arc::clone(&ch.attestations));
         let driver = decdn_cache::eviction_driver::run(
             infra.cache.clone(),
             infra.node_metrics.cache_metrics(),
@@ -2163,13 +2081,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     // identity binding under — reuses the serving-side `bind_domain` constructed
     // once above so an upstream verifies against an identical domain.
     let node_origin_bind_domain = ch.bind_domain.clone();
-    let node_origin_config = node_origin_config(
-        cfg,
-        ch.serve_economics.clone(),
-        ch.operator_shares.clone(),
-        infra.frequency_estimator.clone(),
-        Arc::clone(&ch.warming),
-    );
+    let node_origin_config = node_origin_config(cfg);
     // Arc/handle clones for the task — the originals are used later in `run()`.
     let ep_for_buyer = infra.ep.clone();
     let eth_signer_for_buyer = Arc::clone(&infra.eth_signer);
@@ -2367,10 +2279,6 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         // so an operator can read the wallet the node runs under without
         // grepping the bring-up log.
         .with_operator_address(infra.eth_signer.address())
-        // ADR 041: the SAME warming allowance the buy loop debits, the serve
-        // path credits, and the eviction driver forgets from, so
-        // `admin_v1_evict` can also drop a hash's provenance tag on removal.
-        .with_warming(Arc::clone(&ch.warming))
         // Live ADR 019 §Phase 4 registry state (#1030). The same `Arc` the serve
         // gate reads, so `decdn node health` cannot report a node as servable
         // while `serve_stream` is refusing it — and an operator who has just run
@@ -2558,7 +2466,6 @@ pub async fn run(
         chain_sync_stop: ch.chain_sync_stop,
         chain_sync_tasks: ch.chain_sync_tasks,
         payment_services: ch.payment_services,
-        warming_creditor: ch.warming_creditor,
         lane_flush_task: infra.lane_flush_task,
         store_failure: infra.store_failure,
         deadline: SHUTDOWN_DEADLINE,
@@ -2602,10 +2509,6 @@ struct ShutdownHandles<P: Provider + Clone + 'static> {
     chain_sync_tasks: Vec<tokio::task::JoinHandle<()>>,
     /// One settlement service per accepted pool.
     payment_services: Vec<PoolSettlementService<P>>,
-    /// The ADR 041 warming-credit aggregator, cancelled once the router has
-    /// drained and awaited in the drain phase so the serve credits already
-    /// queued land in the ledger before the runtime returns.
-    warming_creditor: StopHandle,
     /// Periodic lane-store flush timer, aborted below after one final durable
     /// flush of every pool's lane store.
     lane_flush_task: tokio::task::JoinHandle<()>,
@@ -2623,17 +2526,14 @@ struct ShutdownHandles<P: Provider + Clone + 'static> {
 }
 
 /// What the eviction driver calls for each blob it evicts to make room. It
-/// drops the blob's warming tag (ADR 041), and moves its origin attestations
-/// out of the persistent store (ADR 022): the node serves the blob only until
-/// garbage collection. Content in the list of what its own origin holds stays,
-/// since the node serves that from there.
+/// moves the blob's origin attestations out of the persistent store (ADR 022):
+/// the node serves the blob only until garbage collection. Content in the list
+/// of what its own origin holds stays, since the node serves that from there.
 fn on_capacity_eviction(
     cache: CacheEngine,
-    warming: Arc<crate::warming_allowance::WarmingAllowance>,
     attestations: Arc<crate::attestations::Attestations>,
 ) -> impl Fn(decdn_cache::Hash) + Send + Sync + 'static {
     move |hash| {
-        warming.forget(hash);
         if cache.origin_held_size(hash).is_none() {
             attestations.release(hash.as_bytes());
         }
@@ -2710,7 +2610,6 @@ async fn shutdown<P: Provider + Clone + 'static>(
         chain_sync_stop,
         chain_sync_tasks,
         payment_services,
-        warming_creditor,
         lane_flush_task,
         store_failure,
         deadline,
@@ -2828,13 +2727,6 @@ async fn shutdown<P: Provider + Clone + 'static>(
     store_failure
         .bound("chain refresh stop", deadline, chain_sync)
         .await;
-    // The router has drained, so no further serves complete and the ADR 041
-    // warming-credit aggregator receives no further credits. Let it apply what
-    // is already queued and exit; it is awaited in the drain phase below so a
-    // completed serve's credit is not lost to shutdown timing. The early cancel
-    // overlaps that tail with the settlement and store teardown between here
-    // and the drain; the `shutdown().await` there cancels again as a no-op.
-    warming_creditor.cancel();
 
     // Redeem on shutdown (#327): now that the router has drained, no further
     // vouchers arrive and the persisted lane state is final. A pool is
@@ -2938,29 +2830,14 @@ async fn shutdown<P: Provider + Clone + 'static>(
     let watchdog_abort = rpc_watchdog_handle
         .as_ref()
         .map(tokio::task::JoinHandle::abort_handle);
-    // The warming-credit aggregator also lives outside `tasks`: cancelled
-    // above, awaited in the drain, aborted if the drain overruns.
-    let warming_creditor_abort = warming_creditor.abort_handle();
 
     let drain = async {
         while let Some(result) = tasks.join_next().await {
             log_join_result(result, "shutdown");
         }
-        // Stop-and-await the aggregator so the runtime doesn't return while it
-        // is still applying its tail, and so that a task that died earlier in
-        // the run surfaces here as a join error rather than as credits that
-        // silently stopped landing. `StopHandle::shutdown` cancels before it
-        // joins (a no-op after the early cancel above), so the join cannot hang
-        // on the sinks the client handler holds; a panic surfaces at `warn` and
-        // a cancellation at `debug`, matching how every other drained task is
-        // logged.
-        log_join_result(
-            warming_creditor.shutdown().await,
-            "warming-creditor-shutdown",
-        );
         // Await the RPC watchdog. We signalled it via oneshot above, so
         // a healthy run resolves cleanly here. A panic surfaces as a
-        // warning; cancellation is silent (same as the aggregator).
+        // warning; cancellation is silent.
         if let Some(handle) = rpc_watchdog_handle
             && let Err(err) = handle.await
             && !err.is_cancelled()
@@ -2973,7 +2850,7 @@ async fn shutdown<P: Provider + Clone + 'static>(
     } else {
         tracing::warn!(
             ?deadline,
-            out_of_joinset_aborts = usize::from(watchdog_abort.is_some()) + 1,
+            out_of_joinset_aborts = usize::from(watchdog_abort.is_some()),
             "graceful shutdown timed out; aborting remaining tasks",
         );
         tasks.abort_all();
@@ -2985,17 +2862,6 @@ async fn shutdown<P: Provider + Clone + 'static>(
         if let Some(abort) = &watchdog_abort {
             abort.abort();
         }
-        // Aborting the aggregator mid-drain discards the still-queued warming
-        // credits. Conservative in the same direction as a `Full` drop — the
-        // affected sources stay more negative than reality until the time refill
-        // catches up — and the allowance is in-memory bookkeeping a restart
-        // rebuilds anyway.
-        tracing::warn!(
-            event = "warming_creditor_aborted",
-            "warming-credit aggregator aborted at shutdown deadline; \
-             queued serve credits are lost"
-        );
-        warming_creditor_abort.abort();
         let reap = async {
             while let Some(result) = tasks.join_next().await {
                 log_join_result(result, "abort");
@@ -3351,27 +3217,17 @@ fn log_join_result(result: Result<(), tokio::task::JoinError>, phase: &'static s
     }
 }
 
-/// Admission/eviction policy selection (ADR 040) plus the ADR 041 estimator
-/// decoupling. One shared frequency estimator feeds both the engine's
-/// hit-signal sink and whichever policy objects need it; the engine itself
-/// owns no policy knowledge beyond the estimator handle. The ADR 041 `margin`
-/// serve-economics policy also consumes the estimator's heat signal (as its
-/// buy-ceiling `n_hat` input), independent of which cache eviction/admission
-/// policy is selected — so a node running plain `lru`/`always` cache policy
-/// with `margin` serve economics still needs the estimator built and wired
-/// into the cache. Returns the selected eviction policy and the estimator
-/// itself (`None` when no consumer requested one) — callers thread the latter
-/// on to `Infra::frequency_estimator` for the ADR 041 buy-side gate.
+/// Admission/eviction policy selection (ADR 040). One shared frequency
+/// estimator feeds both the engine's hit-signal sink and whichever policy
+/// objects need it; the engine itself owns no policy knowledge beyond the
+/// estimator handle. The estimator is built only when a selector names
+/// `tinylfu`. Returns the selected eviction policy.
 fn wire_cache_policies(
     cache_cfg: &decdn_common::config::resolved::ResolvedCache,
     cache: &CacheEngine,
-) -> (
-    Arc<dyn decdn_cache::EvictionPolicy>,
-    Option<Arc<dyn decdn_cache::FrequencyEstimator>>,
-) {
-    let want_estimator = cache_cfg.eviction_policy == "tinylfu"
-        || cache_cfg.admission_policy == "tinylfu"
-        || cache_cfg.serve_economics.policy == "margin";
+) -> Arc<dyn decdn_cache::EvictionPolicy> {
+    let want_estimator =
+        cache_cfg.eviction_policy == "tinylfu" || cache_cfg.admission_policy == "tinylfu";
     let estimator: Option<Arc<dyn decdn_cache::FrequencyEstimator>> = want_estimator.then(|| {
         Arc::new(decdn_cache::policy::tinylfu::TinyLfuEstimator::new(
             cache_cfg.tinylfu.sketch_bytes,
@@ -3422,7 +3278,7 @@ fn wire_cache_policies(
         );
     }
 
-    (eviction_policy, estimator)
+    eviction_policy
 }
 
 /// One resolved origin entry and the backend built for it. The config reload
@@ -3509,15 +3365,8 @@ async fn build_origins(cfg: &ResolvedConfig) -> anyhow::Result<Vec<BuiltOrigin>>
     Ok(built)
 }
 
-/// The settings of the node-to-node pull, from resolved config and the ADR 041
-/// objects the node's other components share.
-fn node_origin_config(
-    cfg: &ResolvedConfig,
-    serve_economics: Arc<dyn crate::serve_economics::ServeEconomicsPolicy>,
-    operator_shares: crate::fee_shares::OperatorShares,
-    frequency_estimator: Option<Arc<dyn decdn_cache::FrequencyEstimator>>,
-    warming: Arc<crate::warming_allowance::WarmingAllowance>,
-) -> crate::node_origin::NodeOriginConfig {
+/// The settings of the node-to-node pull, from resolved config.
+fn node_origin_config(cfg: &ResolvedConfig) -> crate::node_origin::NodeOriginConfig {
     crate::node_origin::NodeOriginConfig {
         open_fanout: cfg.cache.node_pull_open_fanout,
         pull_timeout: Duration::from_secs(cfg.cache.node_pull_timeout_sec),
@@ -3532,15 +3381,6 @@ fn node_origin_config(
         // there within it.
         upstream_pool_refresh: crate::pool_view::POOL_REFRESH_INTERVAL,
         lookup: crate::dht::LookupConfig::default(),
-        // ADR 041 buy-side profitability gate + its inputs: the policy object
-        // itself, the live operator fee-share cell, the shared ADR 040
-        // frequency estimator (when built), and this node's configured sell rate
-        // `P_sell` (`payment.rate_per_mb`).
-        serve_economics,
-        operator_shares,
-        frequency_estimator,
-        sell_rate_base: cfg.payment.rate_per_mb,
-        warming,
     }
 }
 

@@ -158,7 +158,6 @@ fn handles(
         chain_sync_stop: CancellationToken::new(),
         chain_sync_tasks: Vec::new(),
         payment_services: Vec::new(),
-        warming_creditor: StopHandle::spawn(|_| async {}),
         lane_flush_task: tokio::spawn(async {}),
         store_failure,
         deadline: SHUTDOWN_DEADLINE,

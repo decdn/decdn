@@ -845,13 +845,6 @@ impl ClientHandler {
         // though the two legs run concurrently. One sighting per served blob, regardless
         // of range or interval count.
         self.cache.observe_hit(hash);
-        // ADR 041: credit the realized operator margin back to the source that
-        // speculatively warmed this blob (a no-op for an untagged / non-speculative
-        // hash), on the same clean-completion edge as the ADR 040 hit sighting.
-        // A free stream pays nothing, so it credits no margin.
-        if let Some(payer) = &stream.payer {
-            self.credit_warming_serve(payer.lane_key.deployment, hash, delivered);
-        }
         Ok(ServeEnd::Completed { bytes: delivered })
     }
 }

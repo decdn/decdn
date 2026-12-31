@@ -969,9 +969,7 @@ fn resolve_cache_rejects_an_undersized_sketch() {
     );
 
     // Validation does not consult the policy selectors (ADR 040
-    // §Configuration surface). For `sketch_bytes` the selectors are not even
-    // the only gate: the default `serve_economics.policy = "margin"` builds
-    // the same estimator, so an `always` node runs this sketch for real.
+    // §Configuration surface).
     let inert = sized(MIN_TINYLFU_SKETCH_BYTES - 1, "always")
         .unwrap_or_else(|| "resolved without error".to_string());
     assert!(
@@ -996,69 +994,54 @@ fn resolve_cache_rejects_zero_pull_timeout() {
     );
 }
 
-/// Parse a `[cache...]` TOML snippet and resolve it into a [`ResolvedCache`],
-/// the same round trip an operator's config file goes through.
-fn resolve_from_toml(toml_str: &str) -> anyhow::Result<ResolvedCache> {
-    let file: FileConfig = toml::from_str(toml_str)?;
-    let cli = empty_cache_args();
-    resolve_cache(&cli, file.cache.as_ref(), Path::new("/data-dir"))
+/// ADR 041: with no `cache.max_rate_per_mb`, the buy ceiling is the resolved
+/// `payment.rate_per_mb`, whether that is the default, the file's or the flag's.
+#[test]
+fn buy_ceiling_defaults_to_the_sell_rate() -> anyhow::Result<()> {
+    let dir = data_dir_with_keystore()?;
+    let mut args = run_args_with_data_dir(dir.path());
+    let base = complete_toml_body();
+
+    let path = write_minimal_toml(&dir, base)?;
+    let (resolved, _notices) = resolve_config(Some(&path), &args)?;
+    assert_eq!(resolved.payment.rate_per_mb, DEFAULT_RATE_PER_MB);
+    assert_eq!(resolved.cache.max_rate_per_mb, DEFAULT_RATE_PER_MB);
+
+    let path = write_minimal_toml(&dir, &format!("{base}[payment]\nrate_per_mb = 25\n"))?;
+    let (resolved, _notices) = resolve_config(Some(&path), &args)?;
+    assert_eq!(resolved.cache.max_rate_per_mb, 25);
+
+    args.payment.rate_per_mb = Some(40);
+    let (resolved, _notices) = resolve_config(Some(&path), &args)?;
+    assert_eq!(resolved.cache.max_rate_per_mb, 40);
+    Ok(())
 }
 
-/// `[cache.serve_economics]` defaults to the `"margin"` policy (ADR 041) with
-/// a 50% discount and an `n_max` of 64, even with no table present.
+/// ADR 041: an explicit `cache.max_rate_per_mb` wins over the sell rate, higher
+/// or lower. `0` is literal: it is a ceiling of zero, not "no ceiling".
 #[test]
-fn serve_economics_defaults_to_margin() {
-    let resolved = resolve_from_toml("").expect("empty config resolves");
-    assert_eq!(resolved.serve_economics.policy, "margin");
-    assert_eq!(resolved.serve_economics.discount_bps, 5000);
-    assert_eq!(resolved.serve_economics.n_max, 64);
-    assert_eq!(resolved.serve_economics.warming_budget, 5_000_000);
-    assert_eq!(resolved.serve_economics.warming_refill, 58);
-}
-
-/// An unknown `cache.serve_economics.policy` name is a config error at load
-/// time — never a silent fallback to `"margin"`.
-#[test]
-fn unknown_serve_economics_policy_is_rejected() {
-    let toml = "[cache.serve_economics]\npolicy = \"bogus\"\n";
-    let err = resolve_from_toml(toml).expect_err("unknown policy rejected");
-    assert!(err.to_string().contains("cache.serve_economics.policy"));
-}
-
-/// `discount` must fall within `(0.0, 1.0]`: `0.0` would give away
-/// everything for free (defeating the margin gate) and anything above `1.0`
-/// is not a discount.
-#[test]
-fn serve_economics_discount_out_of_range_is_rejected() {
-    for bad in ["0.0", "1.5"] {
-        let toml = format!("[cache.serve_economics]\ndiscount = {bad}\n");
-        assert!(
-            resolve_from_toml(&toml).is_err(),
-            "discount {bad} must be rejected"
-        );
+fn explicit_buy_ceiling_wins_over_the_sell_rate() -> anyhow::Result<()> {
+    let dir = data_dir_with_keystore()?;
+    let mut args = run_args_with_data_dir(dir.path());
+    let base = complete_toml_body();
+    for explicit in [0, 5, 100] {
+        let path = write_minimal_toml(
+            &dir,
+            &format!("{base}[payment]\nrate_per_mb = 25\n[cache]\nmax_rate_per_mb = {explicit}\n"),
+        )?;
+        let (resolved, _notices) = resolve_config(Some(&path), &args)?;
+        assert_eq!(resolved.cache.max_rate_per_mb, explicit);
+        assert_eq!(resolved.payment.rate_per_mb, 25);
     }
-}
 
-/// `n_max = 0` is rejected rather than clamped: it would leave no room for
-/// any speculative warming source.
-#[test]
-fn serve_economics_n_max_zero_is_rejected() {
-    let toml = "[cache.serve_economics]\nn_max = 0\n";
-    assert!(
-        resolve_from_toml(toml).is_err(),
-        "n_max = 0 must be rejected"
+    args.cache.max_rate_per_mb = Some(7);
+    let path = write_minimal_toml(&dir, &format!("{base}[cache]\nmax_rate_per_mb = 100\n"))?;
+    let (resolved, _notices) = resolve_config(Some(&path), &args)?;
+    assert_eq!(
+        resolved.cache.max_rate_per_mb, 7,
+        "the flag wins over the file"
     );
-}
-
-/// `warming_budget = 0` is rejected rather than silently disabling warming:
-/// the operator must set `policy = \"off\"` to opt out explicitly.
-#[test]
-fn serve_economics_warming_budget_zero_is_rejected() {
-    let toml = "[cache.serve_economics]\nwarming_budget = 0\n";
-    assert!(
-        resolve_from_toml(toml).is_err(),
-        "warming_budget = 0 must be rejected"
-    );
+    Ok(())
 }
 
 // The FS arm of `resolve_origin` calls `expand_tilde` so a TOML like
@@ -1734,7 +1717,13 @@ fn resolve_cache_accepts_duplicate_origins_without_erroring() -> anyhow::Result<
         ..Default::default()
     };
     let mut bag = ConfigDiagnostics::new();
-    let resolved = resolve_cache_into(&cli, Some(&toml), Path::new("/tmp"), &mut bag);
+    let resolved = resolve_cache_into(
+        &cli,
+        Some(&toml),
+        Path::new("/tmp"),
+        DEFAULT_RATE_PER_MB,
+        &mut bag,
+    );
     let notices = bag.take_notices();
     bag.into_result()?;
     anyhow::ensure!(
@@ -2300,7 +2289,13 @@ fn pinned_and_denied_hash_collision_is_rejected() -> anyhow::Result<()> {
         ..types::ContentConfig::default()
     };
     let mut bag = ConfigDiagnostics::new();
-    let cache = resolve_cache_into(&cli, Some(&cache_file), Path::new("/tmp"), &mut bag);
+    let cache = resolve_cache_into(
+        &cli,
+        Some(&cache_file),
+        Path::new("/tmp"),
+        DEFAULT_RATE_PER_MB,
+        &mut bag,
+    );
     let content = resolve_content_into(Some(&content_file), &mut bag);
     bag.into_result()?; // each section parses fine on its own
 
@@ -2330,7 +2325,13 @@ fn disjoint_pinned_and_denied_hashes_are_accepted() -> anyhow::Result<()> {
         ..types::ContentConfig::default()
     };
     let mut bag = ConfigDiagnostics::new();
-    let cache = resolve_cache_into(&cli, Some(&cache_file), Path::new("/tmp"), &mut bag);
+    let cache = resolve_cache_into(
+        &cli,
+        Some(&cache_file),
+        Path::new("/tmp"),
+        DEFAULT_RATE_PER_MB,
+        &mut bag,
+    );
     let content = resolve_content_into(Some(&content_file), &mut bag);
     bag.into_result()?;
     ensure_no_hash_pinned_and_denied(&cache, &content)?;
@@ -2418,7 +2419,13 @@ fn resolve_cache_user_agent_invalid_falls_back_to_default() {
         ..types::CacheConfig::default()
     };
     let mut bag = ConfigDiagnostics::new();
-    let resolved = resolve_cache_into(&cli, Some(&file), Path::new("/tmp"), &mut bag);
+    let resolved = resolve_cache_into(
+        &cli,
+        Some(&file),
+        Path::new("/tmp"),
+        DEFAULT_RATE_PER_MB,
+        &mut bag,
+    );
     assert!(
         bag.has_field("cache.user_agent"),
         "expected cache.user_agent problem to be recorded"

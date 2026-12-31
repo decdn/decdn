@@ -71,7 +71,7 @@ const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::HEAVY;
 const CHUNK_GROUP: usize = 16 * 1024;
 
 /// 0.001 USDC/MB, at the wire cap `MAX_RATE_PER_MB`, priced identically on every
-/// hop so the SERVER's upstream buy clears the ADR 041 margin gate.
+/// hop so the quote is at the SERVER's ADR 041 buy ceiling, its own sell rate.
 const RATE_PER_MB: u64 = 1000;
 
 /// The SERVER's buyer working deposit on #1: what its leg-1 pool escrows.

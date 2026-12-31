@@ -378,7 +378,7 @@ fn sample_resolved(overrides: impl FnOnce(&mut ResolvedConfig)) -> ResolvedConfi
             cache_size_mb: 10_240,
             disk_headroom_mb: 8192,
             max_blob_size_mb: 1_024,
-            max_rate_per_mb: 0,
+            max_rate_per_mb: 10,
             origins: Vec::new(),
             pinned_hashes: decdn_cache::PinnedHashes::empty(),
             origin_retry: decdn_cache::RetryPolicy::default(),
@@ -411,13 +411,6 @@ fn sample_resolved(overrides: impl FnOnce(&mut ResolvedConfig)) -> ResolvedConfi
                 promotion_threshold: decdn_common::config::DEFAULT_TINYLFU_PROMOTION_THRESHOLD,
                 probation_target_pct: decdn_common::config::DEFAULT_TINYLFU_PROBATION_TARGET_PCT,
                 aging_halflife_sec: decdn_common::config::DEFAULT_TINYLFU_AGING_HALFLIFE_SEC,
-            },
-            serve_economics: decdn_common::config::ResolvedServeEconomics {
-                policy: decdn_common::config::DEFAULT_SERVE_ECONOMICS_POLICY.to_string(),
-                discount_bps: decdn_common::config::DEFAULT_SERVE_ECONOMICS_DISCOUNT_BPS,
-                n_max: decdn_common::config::DEFAULT_SERVE_ECONOMICS_N_MAX,
-                warming_budget: decdn_common::config::DEFAULT_SERVE_ECONOMICS_WARMING_BUDGET,
-                warming_refill: decdn_common::config::DEFAULT_SERVE_ECONOMICS_WARMING_REFILL,
             },
         },
         payment: ResolvedPayment {

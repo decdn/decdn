@@ -1364,13 +1364,6 @@ impl RuntimeReloadState {
                         decdn_common::config::DEFAULT_TINYLFU_PROBATION_TARGET_PCT,
                     aging_halflife_sec: decdn_common::config::DEFAULT_TINYLFU_AGING_HALFLIFE_SEC,
                 },
-                serve_economics: decdn_common::config::ResolvedServeEconomics {
-                    policy: decdn_common::config::DEFAULT_SERVE_ECONOMICS_POLICY.to_string(),
-                    discount_bps: decdn_common::config::DEFAULT_SERVE_ECONOMICS_DISCOUNT_BPS,
-                    n_max: decdn_common::config::DEFAULT_SERVE_ECONOMICS_N_MAX,
-                    warming_budget: decdn_common::config::DEFAULT_SERVE_ECONOMICS_WARMING_BUDGET,
-                    warming_refill: decdn_common::config::DEFAULT_SERVE_ECONOMICS_WARMING_REFILL,
-                },
             },
             // Placeholder rate — `payment.*` is restart-required.
             payment: ResolvedPayment {
@@ -1776,7 +1769,6 @@ const fn cache_has_restart_required_field(c: &decdn_common::config::types::Cache
         eviction_policy,
         admission_policy,
         tinylfu,
-        serve_economics,
     } = c;
     cache_dir.is_some()
         || cache_size_mb.is_some()
@@ -1818,10 +1810,6 @@ const fn cache_has_restart_required_field(c: &decdn_common::config::types::Cache
         || eviction_policy.is_some()
         || admission_policy.is_some()
         || tinylfu.is_some()
-        // Refuse-to-serve economics (ADR 041) is wired once at bring-up
-        // alongside the admission/eviction policy objects; changing it
-        // requires a restart.
-        || serve_economics.is_some()
 }
 
 #[cfg(test)]

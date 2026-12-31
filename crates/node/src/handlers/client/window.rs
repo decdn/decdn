@@ -1,13 +1,11 @@
 //! Window-paced pull-through serve path (#856, ADR 037).
 
 use alloy::primitives::U256;
-use bao_tree::ChunkRanges;
 
 use super::admission::{Admitted, DeferredAdmission};
 use super::credit::SendGuards;
 use super::dispatch::range_out_of_bounds;
 use super::outcome::{ServeEnd, ServeStop};
-use super::serve_encoder::{encoded_ranges, serve_end};
 use super::serve_leg::MissStream;
 
 use crate::metrics::FirstByteClock;
@@ -18,26 +16,6 @@ use super::{
     MissRefusal, NodeOrigin, RecvStream, SendStream, ServeRejectReason, StreamRequest,
     WINDOW_PULL_FALLBACK_DEADLINE,
 };
-
-/// The held chunk ranges whose proof a serve-miss for `[offset, +len)` seeds:
-/// `present` clipped to the chunk-group-aligned ranges the serve leg encodes.
-///
-/// The coherent encoder loads only the proof nodes whose spans meet those
-/// ranges. A held range outside them needs no seed, and `outboard_pairs` reads
-/// and verifies every leaf it exports, so an unclipped seed re-hashes every byte
-/// the node holds of the blob at each stream start. The ranges come from the
-/// same [`serve_end`] and [`encoded_ranges`] the serve leg and its encoder use,
-/// so the seed and the encode cannot disagree about the span. A span with no
-/// bytes (an offset at or past the end) seeds nothing.
-fn held_seed_ranges(present: &ChunkRanges, offset: u64, len: u64, total_bytes: u64) -> ChunkRanges {
-    let end = serve_end(offset, len, total_bytes);
-    match encoded_ranges(offset, end, total_bytes) {
-        Ok(ranges) => present & &ranges,
-        // The encoder fails this same span with the same error before it loads
-        // any proof, so a seed for it would go unread.
-        Err(_) => ChunkRanges::empty(),
-    }
-}
 
 /// Release every lease of a serve-miss. A last-out release cancels the pull, if
 /// one still runs, and hands back the session's parked pull-thread handle for
@@ -63,15 +41,14 @@ async fn release_leases(leases: Vec<decdn_cache::ObserverLease>) {
 }
 
 impl ClientHandler {
-    /// End an owning serve-miss for a hash the engine refuses once its held-range
-    /// seeding is done, as any other in-flight takedown ends
+    /// End an owning serve-miss for a hash the engine refuses by the time its pull
+    /// would start, as any other in-flight takedown ends
     /// ([`Self::terminate_for_takedown`]).
     ///
-    /// `seed_held_outboard` validates the held ranges inside the request. When they
-    /// fail, the engine quarantines the hash. A takedown can also land between
-    /// dispatch and this point. Either way the serve leg can never deliver the hash
-    /// (`covers_locally` refuses it). Spawning the pull would pay upstream or origin
-    /// egress for bytes that never go on the wire, so the owner skips it.
+    /// A takedown or a quarantine can land between dispatch and this point. The
+    /// serve leg can then never deliver the hash (`covers_locally` refuses it).
+    /// Spawning the pull would pay upstream or origin egress for bytes that never
+    /// go on the wire, so the owner skips it.
     async fn end_withdrawn_fill(
         send: &mut SendStream,
         recv: &mut RecvStream,
@@ -580,13 +557,6 @@ impl ClientHandler {
                 .await;
         }
 
-        // Seed the shared per-hash outboard with proof for the held ranges inside
-        // this serve's range, which no pull admits (`seed_held_outboard`;
-        // idempotent). OUTSIDE the claim lock, so awaits are safe. Every serve leg
-        // seeds, so its encoder is self-sufficient regardless of owner/attach
-        // ordering.
-        self.seed_held_outboard(hash, &serve_session, req, total_bytes)
-            .await;
         if pull_range.is_some() && self.cache.refuses(hash) {
             return Ok(Self::end_withdrawn_fill(
                 &mut send,
@@ -897,11 +867,6 @@ impl ClientHandler {
             stream.fills_from_own_origin();
         }
 
-        // Seed the shared per-hash outboard with proof for the held ranges inside
-        // this serve's range, which no pull admits. OUTSIDE the claim lock;
-        // idempotent, so every serve leg is self-sufficient.
-        self.seed_held_outboard(hash, &serve_session, req, total_bytes)
-            .await;
         if pull_range.is_some() && self.cache.refuses(hash) {
             return Ok(Self::end_withdrawn_fill(
                 &mut send,
@@ -1135,63 +1100,6 @@ impl ClientHandler {
             first_uncovered_chunk: uncovered.boundaries().first().map(|c| c.0),
         })
     }
-
-    /// Seed the shared fill session's outboard with proof nodes for ranges this
-    /// node ALREADY holds. The pull leg captures only ranges it ADMITS, but a
-    /// range-minimized serve-miss can start with held ranges, which it reads
-    /// locally (ADR 037 § Node serving: window-paced pull-through); their proof nodes are never admitted, so a coherent encoder
-    /// that `load`s a held span's node would otherwise park until the pull ends and
-    /// then fail "outboard node never captured". `outboard_pairs` over the held
-    /// part of this serve's range ([`held_seed_ranges`]) emits exactly the proof
-    /// nodes the encoder loads for those spans, and its cost is bounded by the held
-    /// part of the request, not by everything the node holds of the blob.
-    /// Idempotent (capture overwrites with the same pair), so EVERY serve leg — the
-    /// owner AND each attached observer — seeds the held-range proof its own
-    /// encoder reads, rather than an observer depending on the owner's
-    /// seed-before-spawn ordering.
-    ///
-    /// Best-effort: a store fault skips the seed and logs it, because the encoder
-    /// then fails later on a proof node it cannot load, and that error names
-    /// neither the seed nor its cause.
-    async fn seed_held_outboard(
-        &self,
-        hash: Hash,
-        session: &Arc<decdn_cache::FillSession>,
-        req: &StreamRequest,
-        total_bytes: u64,
-    ) {
-        let present = match self.cache.present_ranges(hash).await {
-            Ok(present) => present,
-            Err(err) => {
-                tracing::warn!(
-                    %hash,
-                    error = %err.display_chain(),
-                    "serve-miss: cannot read the held ranges; the serve may park on \
-                     held-span proof"
-                );
-                return;
-            }
-        };
-        let held = held_seed_ranges(
-            present.chunk_ranges(),
-            req.byte_offset,
-            req.byte_len,
-            total_bytes,
-        );
-        if held.is_empty() {
-            return;
-        }
-        match self.cache.outboard_pairs(hash, &held).await {
-            // Seed the whole held-range proof under one wake, not one per node.
-            Ok(pairs) => session.capture_many(pairs),
-            Err(err) => tracing::warn!(
-                %hash,
-                error = %err.display_chain(),
-                "serve-miss: held-range outboard seed failed; the serve may park on \
-                 held-span proof"
-            ),
-        }
-    }
 }
 
 /// The uniform serve shape [`plan_serve`] resolves a [`decdn_cache::FillClaim`] into:
@@ -1243,7 +1151,3 @@ fn plan_serve(claim: decdn_cache::FillClaim, req: &StreamRequest) -> ServePlan {
         }
     }
 }
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // tests
-mod tests;

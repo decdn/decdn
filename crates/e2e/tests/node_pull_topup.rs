@@ -27,12 +27,10 @@
 //!
 //!   * the SERVER's `buyer_working_deposit_micro_usdc` is shrunk BELOW the blob's
 //!     wire cost, so its upstream pull exhausts the deposit mid-stream; and
-//!   * both hops price at the same rate, because the ADR 041 buy-margin gate
-//!     (`serve_economics.policy = "margin"`, the default) caps the SERVER's
-//!     upstream buy at its own sell rate — a higher provider rate is refused as
-//!     below-margin, so raising only the provider's rate cannot force the
-//!     exhaustion. The blob is made expensive by size, not by an
-//!     asymmetric rate.
+//!   * both hops price at the same rate, because the SERVER's default buy ceiling
+//!     (ADR 041) is its own sell rate — a higher provider rate is refused, so
+//!     raising only the provider's rate cannot force the exhaustion. The blob is
+//!     made expensive by size, not by an asymmetric rate.
 //!
 //! Gated behind `anvil-e2e` (off by default). Requires `anvil` + `forge` on
 //! `PATH` and a prior build of the `decdn-node` binary:
@@ -74,10 +72,8 @@ const OVERALL_TIMEOUT: Duration = Duration::from_secs(300);
 const CHUNK_GROUP: usize = 16 * 1024;
 
 /// 0.001 USDC/MB (1000 µUSDC/MB, at the wire cap `MAX_RATE_PER_MB`), priced
-/// identically on BOTH hops. The ADR 041 buy-margin gate
-/// (`serve_economics.policy = "margin"`, the default) caps the SERVER's upstream
-/// buy at its own sell rate, so an equal provider rate clears the gate in the
-/// market regime while a higher one would be refused as below-margin.
+/// identically on BOTH hops. The SERVER's default buy ceiling (ADR 041) is its
+/// own sell rate, so it buys at an equal provider rate and refuses a higher one.
 ///
 /// The rate, the provider's refundable floor `M` ([`POOL_MIN_REMAINING`]), and
 /// the SERVER's working deposit ([`SERVER_WORKING_DEPOSIT`]) are sized together
@@ -119,11 +115,7 @@ const SERVER_BUYER_USDC: u64 = 1_000_000_000;
 
 /// The blob under test: 9 MiB of content. At [`RATE_PER_MB`] its whole-blob wire
 /// cost (content + interleaved bao proof, ADR 038) is ~9040 `µUSDC` — strictly above
-/// the 8000 `µUSDC` working deposit, so the pull must top up. The buy clears the ADR
-/// 041 margin gate in the market regime: the SERVER checks the provider's warming
-/// allowance (`serve_economics.warming_budget`, 5 USDC, starting full) before each
-/// pull run and debits it only after the run, and the warm-up's 1 MB debit
-/// (1000 `µUSDC`) leaves it positive when the blob's pull starts.
+/// the 8000 `µUSDC` working deposit, so the pull must top up.
 const BLOB_BYTES: usize = 9 * 1024 * 1024;
 
 /// Deterministic pseudo-random blob spanning many chunk groups, so a delivery
@@ -249,7 +241,7 @@ async fn run() -> anyhow::Result<()> {
 
     // The SERVER: an empty participating cache node whose misses use paid node-to-node
     // pull-through. It is given the provider as an iroh discovery peer, priced at
-    // the same rate as the provider (so its buy clears the ADR 041 margin gate),
+    // the same rate as the provider (so the quote is at its ADR 041 buy ceiling),
     // and its buyer working deposit is shrunk below the blob's wire cost so the
     // upstream pull must top up through its funding recovery step. Finally it is funded as a buyer so
     // that top-up can actually escrow USDC.

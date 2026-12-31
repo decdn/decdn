@@ -370,29 +370,6 @@ struct RpcMethodLabels {
     method: RpcMethod,
 }
 
-/// Which buy-ceiling regime an ADR 041 serve-economics refusal was decided
-/// under, dispatched to the matching sibling counter by
-/// [`Metrics::serve_economics_refused`].
-///
-/// Not a metric label: per `adr/appendix-observability.md` § Reason splits the
-/// convention is sibling counters, and the two regimes have distinct operator
-/// remedies. `Warming` means the source still had allowance, so the ceiling was
-/// the market price `max(sell, amortized)` and the market itself is above it —
-/// the market is too hot to relay into. `Amortized` means the source's warming
-/// allowance is spent (or warming is off), so the ceiling had already dropped
-/// to the grief-proof floor — the node's own sell rate or margin config is too
-/// tight. The regime is also emitted as a structured `debug!` field at the
-/// refusal site so a single event carries the candidate rate and ceiling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ServeEconomicsRegime {
-    /// The source had warming allowance: the ceiling was the market price and
-    /// the market is above it.
-    Warming,
-    /// The source's warming allowance is spent (or warming is off): the ceiling
-    /// was the amortized floor and this node's serve economics are too tight.
-    Amortized,
-}
-
 /// deCDN-specific counters and gauges surfaced at `/metrics`.
 ///
 /// The group name becomes the metric-name prefix, so fields appear as
@@ -832,26 +809,6 @@ pub struct DecdnMetrics {
     /// `decdn_redemption_reconcile_failures_total`. Operator-visible name:
     /// `decdn_redeem_hints_parked_total`.
     pub redeem_hints_parked: Counter,
-    /// ADR 041 warming serve credits dropped before they reached the ledger,
-    /// counted once per dropped credit. Either the bounded aggregator queue was
-    /// full (`try_send` → `Full`) or the aggregator was gone (`Closed`). A drop
-    /// is conservative — it leaves the source's ledger lower than reality,
-    /// never higher — so it can only block speculative warming,
-    /// never over-fund it. But a sustained non-zero rate means warming is being
-    /// throttled by lost bookkeeping rather than by real losses, and a rate that
-    /// tracks the serve rate exactly means the aggregator task is gone and every
-    /// source will drift to blocked. Operator-visible name:
-    /// `decdn_warming_credits_dropped_total`.
-    pub warming_credits_dropped: Counter,
-    /// ADR 041 warming serve credits the aggregator applied to a source ledger.
-    /// The success sibling of `warming_credits_dropped`, and the reason a zero
-    /// drop count means something: zero drops beside zero applies is a node
-    /// whose serve path never reached the ledger at all — an unwired
-    /// [`crate::warming_allowance::WarmingCreditSink`] leaves the inert
-    /// `NoopWarmingCreditSink` in place, which drops nothing because it enqueues
-    /// nothing. A node serving tagged blobs must show this climbing.
-    /// Operator-visible name: `decdn_warming_credits_applied_total`.
-    pub warming_credits_applied: Counter,
     /// Redemption steps that failed: a `redeemMany` chunk that reverted
     /// on-chain or that the RPC refused at `send`, a lane whose plan failed,
     /// or a hint-path lane that could not be read from the lane store. An
@@ -1213,44 +1170,17 @@ pub struct DecdnMetrics {
     /// provider's reputation. A sustained rate
     /// means this node's ceiling is below the content it is trying to warm.
     pub node_pull_too_large: Counter,
-    /// `decdn_node_pull_rate_above_ceiling_total` (#1375): an upstream signed a
-    /// `StreamResponse` quoting a per-MB rate above this node's effective buyer
-    /// ceiling (the configured `cache.max_rate_per_mb`, lowered by the
-    /// serve-economics buy cap when one applies), so the buyer refused before
-    /// paying any voucher. Sibling of [`Self::node_pull_too_large`]: a buyer-side
+    /// `decdn_node_pull_rate_above_ceiling_total` (ADR 041): an upstream signed a
+    /// `StreamResponse` quoting a per-MB rate above this node's buy ceiling
+    /// (`cache.max_rate_per_mb`, by default `payment.rate_per_mb`), on a
+    /// discovery open or on a pull's stream, so the node refused before paying
+    /// any voucher. Sibling of [`Self::node_pull_too_large`]: a buyer-side
     /// policy decision that does NOT tar the provider, because the ceiling is this
-    /// node's own policy. A sustained rate is the operator's signal that the
+    /// node's own policy. A miss with no upstream under the ceiling answers the
+    /// client `NotFound`, so the price reason shows only here and in the
+    /// refusal's log line. A sustained rate is the operator's signal that the
     /// upstreams it finds quote above what it is configured to pay.
     pub node_pull_rate_above_ceiling: Counter,
-    /// `decdn_serve_economics_refused_total` (ADR 041): candidates existed for a
-    /// cache-miss buy but every one quoted above this node's serve-economics buy
-    /// ceiling, so the buyer declined an unprofitable relay rather than paying for
-    /// bytes it cannot resell for a margin. Sibling of
-    /// [`Self::node_pull_rate_above_ceiling`]: a buyer-side policy decision, so it
-    /// does not tar the provider's reputation. The node still signs the client a
-    /// `NotFound` for this — the pricing floor never reaches the wire — so a
-    /// sustained rate is visible only here, and means this node's serve economics
-    /// (or the market it is buying into) are too tight to relay profitably.
-    ///
-    /// The aggregate over both regime siblings below, mirroring the
-    /// `pool_open_failures_*` shape: bumped on every refusal beside the regime
-    /// counter, so a dashboard can rate the total and drill into the split.
-    pub serve_economics_refused: Counter,
-    /// `decdn_serve_economics_refused_warming_total` (ADR 041): the subset of
-    /// [`Self::serve_economics_refused`] where the source still had warming
-    /// allowance, so the ceiling was the market price `max(sell, amortized)` and
-    /// the market itself is above it. Remedy: the market is too hot to relay
-    /// into — there is no local config fix, so it is dashboard-only. See
-    /// [`ServeEconomicsRegime`].
-    pub serve_economics_refused_warming: Counter,
-    /// `decdn_serve_economics_refused_amortized_total` (ADR 041): the subset of
-    /// [`Self::serve_economics_refused`] where the source's warming allowance was
-    /// spent (or warming is off), so the ceiling was already the amortized floor.
-    /// Remedy: this node's own sell rate or margin config is too tight. A rising
-    /// split toward this regime is the operator-actionable one, and the one the
-    /// reference `DecdnServeEconomicsTooTight` alert fires on. See
-    /// [`ServeEconomicsRegime`].
-    pub serve_economics_refused_amortized: Counter,
     /// `decdn_node_pull_timeout_total` (#857): a buyer→upstream pull hit one of this node's
     /// own deadlines. Like a pool-open failure this is a buyer-side condition (a possibly
     /// mis-sized local budget), NOT evidence the provider is unreachable, so it does NOT tar
@@ -2230,20 +2160,6 @@ pub struct DecdnMetrics {
     /// stores no more bytes, refuses cache misses and keeps serving hits. A
     /// probe that fails counts as not low.
     pub disk_low: Gauge,
-    /// `decdn_warming_speculative_blocked_total` (ADR 041): times an above-floor
-    /// (speculative) warming buy was downgraded to the amortized floor because
-    /// the upstream source's per-source allowance was spent. Counted only when
-    /// warming is enabled (`warming_budget > 0`), so a node with warming off does
-    /// not report every source as blocked. A sustained rate means one or more
-    /// sources are being griefed down — pair it with
-    /// [`Self::warming_sources_blocked`] for how many.
-    pub warming_speculative_blocked: Counter,
-    /// `decdn_warming_sources_blocked` (ADR 041): how many upstream sources
-    /// currently hold no warming allowance (spent ledger, refill projected
-    /// forward), sampled beside the egress EWMA. A rising gauge with a rising
-    /// [`Self::warming_speculative_blocked`] is warming being throttled by real
-    /// per-source losses; either at zero means warming is unconstrained.
-    pub warming_sources_blocked: Gauge,
 
     // ---- Chain-state refresh liveness ----
     /// `decdn_operator_registry_last_resync_timestamp_seconds`: Unix time
@@ -2764,20 +2680,6 @@ impl Metrics {
         }
     }
 
-    /// Record an ADR 041 serve-economics refusal: bumps the
-    /// `decdn_serve_economics_refused_total` aggregate and the matching regime
-    /// sibling. Enum-dispatch shape of [`Self::pool_open_failure_by_reason`];
-    /// both counters are plain siblings on `self.decdn`, so they export at zero
-    /// from a fresh registry without pre-materialization. Pairs with the
-    /// structured `debug!` at the refusal site in [`crate::node_origin`].
-    pub fn serve_economics_refused(&self, regime: ServeEconomicsRegime) {
-        self.decdn.serve_economics_refused.inc();
-        match regime {
-            ServeEconomicsRegime::Warming => self.decdn.serve_economics_refused_warming.inc(),
-            ServeEconomicsRegime::Amortized => self.decdn.serve_economics_refused_amortized.inc(),
-        };
-    }
-
     /// Record a load-shed refusal broken out by cause into its sibling counter
     /// (`decdn_load_shed_refused_*_total`). Per `adr/appendix-observability.md`
     /// § Reason splits each shed reason is a sibling, not a label, because the
@@ -3025,17 +2927,6 @@ recorders! {
     /// A redeem hint was dropped because its lane is parked after a chain
     /// fault on the hint path (#2340). The next sweep retries the lane.
     redeem_hint_parked => redeem_hints_parked.inc();
-
-    /// An ADR 041 warming serve credit was dropped before it reached the ledger
-    /// — the bounded aggregator queue was full, or the aggregator was gone. The
-    /// drop is conservative (the source ledger stays lower than reality), but a
-    /// sustained rate throttles speculative warming.
-    warming_credit_dropped => warming_credits_dropped.inc();
-
-    /// An ADR 041 warming serve credit reached the ledger. Paired with
-    /// `warming_credit_dropped` so an operator can tell "no credits dropped"
-    /// from "no credits at all".
-    warming_credit_applied => warming_credits_applied.inc();
 
     /// A redemption step failed: a `redeemMany` chunk reverted or was refused
     /// at `send`, or a lane could not be planned or loaded. Pairs with the
@@ -3421,14 +3312,6 @@ recorders! {
     /// Publish node-wide serves in flight, sampled from the shed controller
     /// beside the egress EWMA. `u32 -> i64` is lossless.
     load_shed_streams_in_flight(n: u32) => load_shed_streams_in_flight.set(i64::from(n));
-
-    /// Record an above-floor warming buy downgraded to the amortized floor
-    /// because the source's per-source allowance was spent (ADR 041).
-    warming_speculative_blocked => warming_speculative_blocked.inc();
-
-    /// Publish how many upstream sources currently hold no warming allowance
-    /// (ADR 041), sampled beside the egress EWMA.
-    warming_sources_blocked(n: usize) => warming_sources_blocked.set(sat(n));
 
     /// The credit-paced serve loop paused the upstream pull at the lane's
     /// credit frontier (plus `PULL_AHEAD_BYTES`) to wait for the downstream

@@ -179,17 +179,13 @@ pub struct PoolRoute {
     /// accrued claim advanced; sent on every accepted voucher. `None` when no
     /// settlement service is wired.
     pub redeem_hint: Option<mpsc::Sender<LaneKey>>,
-    /// The pool's operator share (`PaymentPool.operatorBps()`), the `(1 − f)`
-    /// numerator the ADR 041 serve credit realizes. Zero (tests) credits
-    /// nothing.
-    pub operator_shares: crate::fee_shares::OperatorShares,
     /// The voucher and capability EIP-712 domain of [`Self::deployment`].
     voucher_domain: Eip712Domain,
 }
 
 impl PoolRoute {
-    /// A route for `deployment` over `store`, with no pool view, no redeem
-    /// hint and a zero operator share; the runtime sets each.
+    /// A route for `deployment` over `store`, with no pool view and no redeem
+    /// hint; the runtime sets each.
     #[must_use]
     pub fn new(deployment: Deployment, store: Arc<dyn PoolStateStore>) -> Self {
         Self {
@@ -197,7 +193,6 @@ impl PoolRoute {
             store,
             pool_view: None,
             redeem_hint: None,
-            operator_shares: crate::fee_shares::OperatorShares::new(0),
             voucher_domain: deployment.voucher_domain(),
         }
     }
@@ -709,11 +704,10 @@ enum MissPath {
     CoverageGate(CoverageShortfall),
     /// The pull leg open ended without a target, for the reason the
     /// [`PullMiss`](crate::node_origin::PullMiss) names: no reachable provider
-    /// or every candidate declined (`clean_miss`), every candidate quoted above
-    /// the buy ceiling (`below_margin`), a fault in this node (`local_fault`),
-    /// this node's own wallet unable to fund a pool (`funding_needed`), or every
-    /// candidate refusing this node's funding with no recovery step left
-    /// (`unfunded`). It carries the walk's
+    /// at or below the buy ceiling, or every candidate declined (`clean_miss`),
+    /// a fault in this node (`local_fault`), this node's own wallet unable to
+    /// fund a pool (`funding_needed`), or every candidate refusing this node's
+    /// funding with no recovery step left (`unfunded`). It carries the walk's
     /// [`PullLegTrail`](crate::node_origin::PullLegTrail), which the refusal's
     /// log line records (#2366).
     PullLegMiss(crate::node_origin::PullLegMiss),
@@ -884,17 +878,6 @@ pub struct ClientHandlerDeps {
     /// [`crate::pool_view::POOL_RECHECK_INTERVAL`]; a shorter value is set at
     /// construction only by tests, so a drain case need not wait a real interval.
     pub pool_recheck_interval: Option<Duration>,
-    /// ADR 041 serve-credit boundary in front of the per-source warming
-    /// allowance — the ledger the buy loop
-    /// ([`crate::node_origin::NodeOriginConfig`]) debits and eviction forgets. On
-    /// each clean serve the handler enqueues the realized operator margin for the
-    /// source that speculatively warmed the blob (a no-op for an untagged /
-    /// non-speculative hash), so the stream task never waits on the ledger lock.
-    /// Defaults to the inert [`crate::warming_allowance::NoopWarmingCreditSink`];
-    /// the runtime overwrites it with the channel sink from
-    /// [`crate::warming_allowance::spawn_warming_creditor`], and a handler left
-    /// with the default simply applies no warming credit.
-    pub warming_credit: Arc<dyn crate::warming_allowance::WarmingCreditSink>,
     /// Origin-only policy (#1759). When `false`, `serve_stream` declines any
     /// hash its own backend does not hold — including a cache HIT for a
     /// foreign hash — before any discovery, lane accounting, or spend. `true`
@@ -964,7 +947,6 @@ impl ClientHandlerDeps {
             frame_target_bytes: decdn_common::config::DEFAULT_FRAME_TARGET_BYTES,
             idle_timeout: None,
             pool_recheck_interval: None,
-            warming_credit: Arc::new(crate::warming_allowance::NoopWarmingCreditSink),
             relay_foreign_namespaces: decdn_common::config::DEFAULT_RELAY_FOREIGN_NAMESPACES,
             coarse_clock: None,
             redeem_interval_secs: decdn_common::config::DEFAULT_REDEEM_INTERVAL_SECS,
@@ -1220,10 +1202,6 @@ pub struct ClientHandler {
     /// [`crate::pool_view::POOL_RECHECK_INTERVAL`]; a shorter value is set at
     /// construction via [`ClientHandlerDeps`] only by tests.
     pool_recheck_interval: Option<Duration>,
-    /// ADR 041 serve-credit sink in front of the per-source warming allowance the
-    /// buy loop and eviction share. Enqueues the realized operator margin on each
-    /// clean serve (a no-op for an untagged hash) without taking the ledger lock.
-    warming_credit: Arc<dyn crate::warming_allowance::WarmingCreditSink>,
     /// Origin-only policy (#1759), set at construction via
     /// [`ClientHandlerDeps::relay_foreign_namespaces`]. Read by the gate at the
     /// top of `serve_stream`.
@@ -1331,7 +1309,6 @@ impl ClientHandler {
             pool_recheck_stale_warn: WarnThrottle::new(Self::POOL_RECHECK_STALE_WARN_INTERVAL),
             idle_timeout: deps.idle_timeout,
             pool_recheck_interval: deps.pool_recheck_interval,
-            warming_credit: deps.warming_credit,
             relay_foreign_namespaces: deps.relay_foreign_namespaces,
             // A handler with no clock wired (tests) reads the live wall clock on
             // every call.
@@ -1344,19 +1321,6 @@ impl ClientHandler {
         })
     }
 
-    /// ADR 041 serve credit: return the realized operator margin to the source that
-    /// speculatively warmed `hash`, for a clean serve of `served_bytes`. The credit
-    /// is `(operator_bps / 10_000) · P_sell · MB(served_bytes)`, matching the
-    /// buy-loop debit's units. A no-op for an untagged hash (own-namespace or
-    /// non-speculative), so calling it unconditionally on every serve is correct.
-    ///
-    /// The arithmetic runs here and the ledger update is handed to the wired
-    /// [`crate::warming_allowance::WarmingCreditSink`], so this — the stream
-    /// task's last act on a clean completion — costs whatever that sink costs.
-    /// The runtime's channel sink is one tag-map shard read and one bounded
-    /// `try_send`, and never waits on the bucket lock the buy loop takes, which
-    /// is what the sink contract requires of anything on this path. The
-    /// operator share is that of the pool the serve was paid on.
     /// The rate this node quotes `peer`: zero for a peer in
     /// `payment.free_peers`, `rate_per_mb` for every other peer (ADR 005 §
     /// Quote rules). The public rate is never zero, so a zero quote marks a
@@ -1367,19 +1331,6 @@ impl ClientHandler {
         } else {
             self.rate_per_mb
         }
-    }
-
-    fn credit_warming_serve(&self, deployment: Deployment, hash: Hash, served_bytes: u64) {
-        let operator_bps = self
-            .pool_route(deployment)
-            .map_or(0, |route| route.operator_shares.bps());
-        let sell_rate = self.rate_per_mb;
-        let margin_per_mb = sell_rate
-            .saturating_mul(u64::from(operator_bps))
-            .saturating_div(10_000);
-        let mb = served_bytes.div_ceil(decdn_protocol::MB_BYTES);
-        self.warming_credit
-            .credit(hash, mb.saturating_mul(margin_per_mb));
     }
 
     /// The wall-clock cadence for the mid-stream pool-solvency re-check (ADR 003

@@ -71,12 +71,10 @@ counts as one sighting, not two. The engine never reads the estimate; reading
 it is a policy act.
 
 This section is the canonical home of the shared estimator. The node builds
-one estimator when either selector names `tinylfu`, and also when
-`cache.serve_economics.policy` is `margin`, the default
-([ADR 041 § The buy ceiling](041-refuse-to-serve.md#the-buy-ceiling)). Every
-reader gets the same instance: admission's instant segment choice, eviction's
-sweep-time ranking and promotion, and the buy ceiling's heat input all read one
-frequency signal. A default node therefore runs a live sketch.
+one estimator when either selector names `tinylfu`, and none otherwise. A
+default node therefore runs no sketch. Every reader gets the same instance:
+admission's instant segment choice and eviction's sweep-time ranking and
+promotion read one frequency signal.
 
 The shipped estimator is W-TinyLFU, implemented in-tree with no external
 dependency: a count-min sketch that ages by halving its counters, sized to a
@@ -162,7 +160,7 @@ disk_headroom_mb = 8192         # free disk kept on the cache_dir volume (defaul
 admission_policy = "always"     # "always" | "tinylfu"   (default "always")
 eviction_policy  = "lru"        # "lru"    | "tinylfu"   (default "lru")
 
-[cache.tinylfu]                 # sketch_bytes is live on a default node; see below
+[cache.tinylfu]                 # used only when a selector names "tinylfu"
 sketch_bytes         = 262144   # minimum 16384
 promotion_threshold  = 2
 probation_target_pct = 10
@@ -172,10 +170,10 @@ aging_halflife_sec   = 600
 `node` owns the name-to-implementation mapping and validates the selectors.
 `cache` exports the traits and implementations and makes no selection
 itself. An unknown selector name is a config error at load; there is no
-silent fallback. `promotion_threshold` and `probation_target_pct` resolve but
-stay unused when neither selector names `tinylfu`.
+silent fallback. The `[cache.tinylfu]` values resolve but stay unused when
+neither selector names `tinylfu`.
 
-`sketch_bytes` sizes the shared estimator, which a default node builds
+`sketch_bytes` sizes the shared estimator
 ([§ The hit signal and its shared estimator](#the-hit-signal-and-its-shared-estimator)).
 Its floor holds the sketch's over-report rate low. The default holds it below
 1 percent for about 25000 live blobs, and a node that holds more blobs needs a
@@ -395,7 +393,7 @@ retention.
 3. `tinylfu` eviction and probationary admission are available behind
    `cache.eviction_policy` and `cache.admission_policy`; both default off.
 4. When the node builds the frequency estimator, one shared instance feeds
-   every reader: admission, eviction and the buy ceiling.
+   every reader: admission and eviction.
 5. Probationary footprint is capped by `probation_target_pct`. Promotion
    happens on a member's `promotion_threshold`-th sighting. The hot working
    set survives a cold scan.

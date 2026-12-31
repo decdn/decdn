@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use alloy::primitives::{Bytes, U256};
 use alloy::providers::ProviderBuilder;
 use alloy::providers::mock::Asserter;
@@ -8,15 +10,6 @@ use crate::chain_events::boot_retry::BOOT_CHAIN_RETRY_BUDGET;
 use crate::metrics::Metrics;
 
 const FLOOR: u16 = 4000;
-
-/// `store` hands back the share it replaced.
-#[test]
-fn store_returns_the_replaced_share() {
-    let shares = OperatorShares::new(6000);
-    assert_eq!(shares.store(6000), 6000);
-    assert_eq!(shares.store(4000), 6000);
-    assert_eq!(shares.bps(), 4000);
-}
 
 fn retries(metrics: &Metrics) -> u64 {
     let text = metrics.encode().unwrap();
@@ -123,12 +116,4 @@ fn raw_share_narrows_to_bps() {
     );
     assert!(operator_bps_from_raw(U256::from(10_001u64), "0xpool").is_err());
     assert!(operator_bps_from_raw(U256::MAX, "0xpool").is_err());
-}
-
-#[test]
-fn cell_round_trips_and_is_shared_across_clones() {
-    let cell = OperatorShares::new(6000);
-    let clone = cell.clone();
-    cell.store(4000);
-    assert_eq!(clone.bps(), 4000);
 }
