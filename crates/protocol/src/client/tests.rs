@@ -1,6 +1,6 @@
 use super::*;
 use crate::Coverage;
-use crate::coverage::MAX_COVERAGE_BYTES;
+use crate::coverage::MAX_COVERAGE_RANGES;
 use crate::framing::{decode_message, encode_message, read_frame, write_frame};
 use std::assert_matches;
 
@@ -466,8 +466,8 @@ fn stream_response_wire_format_is_stable() -> Result<(), Box<dyn std::error::Err
     expected_framed.push(2u8); // size_proof length prefix
     expected_framed.extend_from_slice(&[0x11, 0x22]); // size_proof bytes
     expected_framed.push(0u8); // origin_attestation = None
-    expected_framed.push(1u8); // coverage length prefix
-    expected_framed.push(0b1u8); // coverage: block 0
+    expected_framed.push(1u8); // coverage range count
+    expected_framed.extend_from_slice(&[0, 1]); // coverage: blocks 0..1
     expected_framed.push(0u8); // payment_pools = None
     assert_eq!(framed, expected_framed);
 
@@ -1115,7 +1115,7 @@ fn stream_response_ext_coverage_roundtrip() -> Result<(), Box<dyn std::error::Er
         StreamResponseExt::served(
             crate::SizeProof::new(5, vec![0x11])?,
             None,
-            Coverage::from_block_indices(9, [0, 8].into_iter()),
+            Coverage::from_ranges([0..1, 8..9]),
         ),
         StreamResponseExt::refused(StreamError::NotFound, Coverage::full(2)),
         StreamResponseExt::refused(StreamError::Unfunded, Coverage::empty()),
@@ -1159,7 +1159,7 @@ fn consistent_with_accepts_a_served_answer_that_covers_the_span() {
     );
     assert!(full.consistent_with(&body, block, 1), "one byte of block 1");
     // A partial holder serves a span inside the blocks it covers.
-    let partial = served_ext(3, Coverage::from_block_indices(3, [1].into_iter()));
+    let partial = served_ext(3, Coverage::from_ranges(Some(1..2)));
     assert!(
         partial.consistent_with(&body, block, block),
         "exactly block 1"
@@ -1169,7 +1169,7 @@ fn consistent_with_accepts_a_served_answer_that_covers_the_span() {
         "inside block 1"
     );
     // A span past the end is cut at the proven size.
-    let tail = served_ext(3, Coverage::from_block_indices(3, [2].into_iter()));
+    let tail = served_ext(3, Coverage::from_ranges(Some(2..3)));
     assert!(
         tail.consistent_with(&body, 2 * block, 5 * block),
         "cut at the end"
@@ -1181,7 +1181,7 @@ fn consistent_with_accepts_a_served_answer_that_covers_the_span() {
 fn consistent_with_rejects_a_served_answer_that_does_not_cover_the_span() {
     let block = crate::discovery_block_bytes();
     let body = body_for([7u8; 32], true);
-    let partial = served_ext(3, Coverage::from_block_indices(3, [1].into_iter()));
+    let partial = served_ext(3, Coverage::from_ranges(Some(1..2)));
     assert!(
         !partial.consistent_with(&body, 0, 0),
         "whole blob, one block"
@@ -1212,10 +1212,8 @@ fn consistent_with_accepts_a_refusal_that_does_not_cover_the_span() {
     assert!(empty.consistent_with(&body, 0, 0));
     assert!(empty.consistent_with(&body, block, block));
     // A partial holder advertises the blocks it holds outside the span.
-    let hint = StreamResponseExt::refused(
-        StreamError::NotFound,
-        Coverage::from_block_indices(3, [0, 2].into_iter()),
-    );
+    let hint =
+        StreamResponseExt::refused(StreamError::NotFound, Coverage::from_ranges([0..1, 2..3]));
     assert!(
         hint.consistent_with(&body, block, block),
         "block 1 is not held"
@@ -1233,10 +1231,8 @@ fn consistent_with_accepts_a_refusal_that_does_not_cover_the_span() {
 fn consistent_with_rejects_a_refusal_that_covers_the_span() {
     let block = crate::discovery_block_bytes();
     let body = body_for([7u8; 32], false);
-    let hint = StreamResponseExt::refused(
-        StreamError::NotFound,
-        Coverage::from_block_indices(3, [0, 2].into_iter()),
-    );
+    let hint =
+        StreamResponseExt::refused(StreamError::NotFound, Coverage::from_ranges([0..1, 2..3]));
     assert!(!hint.consistent_with(&body, 0, block), "block 0 is held");
     assert!(
         !hint.consistent_with(&body, 2 * block + 7, 1),
@@ -1261,52 +1257,41 @@ fn consistent_with_reads_ok_alone_for_the_empty_root() {
     assert!(!claimed.consistent_with(&body_for(EMPTY_ROOT, false), 0, 0));
 }
 
-/// A served answer for a blob past `MAX_DISCOVERABLE_BLOB_BYTES` carries the
-/// wire-cut coverage: it encodes, decodes, and agrees with the signed body for
-/// a span at the start, a span across the wire bound and a span wholly past
-/// it.
+/// The coverage rule judges every span of a blob of any size: an answer for a
+/// 2^58-byte blob and for the largest one encodes, decodes, and agrees with the
+/// signed body exactly where its coverage covers the span.
 #[test]
-fn a_blob_past_the_coverage_bound_answers_with_a_decodable_coverage()
+fn a_huge_blob_answers_with_a_coverage_the_rule_judges_at_every_offset()
 -> Result<(), Box<dyn std::error::Error>> {
-    let size = 2 * crate::coverage::MAX_DISCOVERABLE_BLOB_BYTES;
-    let blocks = crate::num_blocks(size);
-    assert!(blocks > crate::coverage::MAX_COVERAGE_BLOCKS);
-    let ext = StreamResponseExt::served(
-        crate::SizeProof::new(size, Vec::new())?,
-        None,
-        Coverage::for_wire(blocks, 0..blocks),
-    );
-    let buf = encode_stream_response(&sample_response(), Some(&ext))?;
-    let (_, remainder) = postcard::take_from_bytes::<ClientMessage>(&buf)?;
-    let decoded = parse_stream_response_ext(remainder)?;
-    assert_eq!(decoded, ext);
+    for size in [1 << 58, u64::MAX] {
+        let blocks = crate::num_blocks(size);
+        let served = |coverage| -> Result<_, Box<dyn std::error::Error>> {
+            let ext =
+                StreamResponseExt::served(crate::SizeProof::new(size, Vec::new())?, None, coverage);
+            let buf = encode_stream_response(&sample_response(), Some(&ext))?;
+            let (_, remainder) = postcard::take_from_bytes::<ClientMessage>(&buf)?;
+            let decoded = parse_stream_response_ext(remainder)?;
+            assert_eq!(decoded, ext);
+            Ok(decoded)
+        };
+        let body = sample_body();
+        let whole = served(Coverage::full(blocks))?;
+        assert!(whole.consistent_with(&body, 0, 0), "the whole blob");
+        assert!(whole.consistent_with(&body, 0, 1), "the first byte");
+        assert!(whole.consistent_with(&body, size - 1, 1), "the last byte");
+        assert!(
+            !whole.consistent_with(&body, size, 0),
+            "a span with no byte of the blob"
+        );
 
-    let body = sample_body();
-    let wire_end = u64::from(crate::coverage::MAX_COVERAGE_BLOCKS) * crate::discovery_block_bytes();
-    assert!(decoded.consistent_with(&body, 0, 0), "the whole blob");
-    assert!(decoded.consistent_with(&body, 0, 1), "the first byte");
-    assert!(
-        decoded.consistent_with(&body, wire_end - 1, 2),
-        "across the bound"
-    );
-    assert!(
-        decoded.consistent_with(&body, wire_end, 0),
-        "the tail past the bound"
-    );
-    assert!(decoded.consistent_with(&body, size - 1, 1), "the last byte");
-    assert!(
-        !decoded.consistent_with(&body, size, 0),
-        "a span with no byte of the blob"
-    );
-
-    // Inside the bound the rule still binds: a served answer that does not
-    // cover a span there disagrees.
-    let thin = StreamResponseExt::served(
-        crate::SizeProof::new(size, Vec::new())?,
-        None,
-        Coverage::for_wire(blocks, 1..blocks),
-    );
-    assert!(!thin.consistent_with(&body, 0, 1), "block 0 is not covered");
+        let partial = served(Coverage::from_ranges(Some(1..blocks - 1)))?;
+        assert!(!partial.consistent_with(&body, 0, 1), "block 0");
+        assert!(!partial.consistent_with(&body, size - 1, 1), "the tail");
+        assert!(
+            partial.consistent_with(&body, size / 2, 1),
+            "a block it holds"
+        );
+    }
     Ok(())
 }
 
@@ -1412,14 +1397,17 @@ async fn client_message_full_stack_roundtrip() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-/// The largest coverage bitmap a receiver decodes: [`MAX_COVERAGE_BYTES`]
-/// bytes, every block set.
+/// The largest coverage a receiver decodes: [`MAX_COVERAGE_RANGES`] ranges at
+/// the highest block indices.
 fn widest_coverage() -> Result<Coverage, Box<dyn std::error::Error>> {
-    let coverage = Coverage::full(u32::try_from(MAX_COVERAGE_BYTES * 8)?);
+    let coverage = Coverage::from_ranges((1..=MAX_COVERAGE_RANGES as u64).map(|i| {
+        let start = crate::num_blocks(u64::MAX) - 2 * i;
+        start..start + 1
+    }));
     assert_eq!(
         postcard::to_allocvec(&coverage)?.len(),
-        MAX_COVERAGE_BYTES + 2,
-        "the bitmap at the cap, behind its two-byte length prefix"
+        1 + MAX_COVERAGE_RANGES * 12,
+        "a one-byte count, then two six-byte varints for each range"
     );
     Ok(coverage)
 }
@@ -1439,7 +1427,7 @@ fn widest_bundle() -> WatermarkBundle {
 
 /// The widest legitimate `StreamResponse` fits [`MAX_STREAM_RESPONSE_FRAME`]
 /// (ADR 005 § Frame ceilings): a served outcome with a full size proof, an
-/// origin attestation, a full [`MAX_COVERAGE_BYTES`] coverage bitmap and
+/// origin attestation, a coverage of [`MAX_COVERAGE_RANGES`] ranges and
 /// eight full-width payment pools. The widest refusal is far smaller. The
 /// payer reads every response against that ceiling. Both sizes are pinned
 /// exactly so the headroom stays visible.
@@ -1492,8 +1480,8 @@ fn stream_response_frame_ceiling_holds_the_largest_response()
         }),
     )?
     .len();
-    assert_eq!(response_len, 6299, "served StreamResponse at full width");
-    assert_eq!(refusal_len, 1961, "refusal StreamResponse at full width");
+    assert_eq!(response_len, 6290, "served StreamResponse at full width");
+    assert_eq!(refusal_len, 1952, "refusal StreamResponse at full width");
     assert!(refusal_len < response_len);
     assert!(response_len > MAX_CLIENT_CONTROL_FRAME as usize);
     assert!(

@@ -83,19 +83,19 @@ A client whose persisted peer store holds enough fresh peers does not send disco
 
 #### Coverage consistency
 
-`coverage` is a bitmap of 64 MiB discovery blocks: bit `i` set means the sender serves bytes `[i·64 MiB, min((i+1)·64 MiB, size))`. It states what the sender will serve:
+`coverage` is a sorted list of ranges of 64 MiB discovery blocks. Block `i` in a range means that the sender serves bytes `[i·64 MiB, min((i+1)·64 MiB, size))`. It states what the sender will serve:
 
-- A cache holder names its whole cached blocks. When it serves a requested span that it holds only in part, it also names the blocks that the span touches.
-- A node that serves the span from its origin backend with a proven size sets every bit. It knows the block count from the proven size, and it serves any block by reading it from its backend.
+- A cache holder names its whole cached blocks. When it serves a requested span that it holds only in part, it also names the blocks that the span touches. When it holds more ranges than the list can carry, it first names the ranges that meet the requested span, and then the others. It names the largest ranges first in each group. This rule applies when it serves the span and when it refuses it.
+- A node that serves the span from its origin backend with a proven size names every block, as one range. It knows the block count from the proven size, and it serves any block by reading it from its backend.
 - A node that is not an origin for the blob never names a block it does not serve.
 
-No signature covers `coverage`. It is a hint, and it decides no payment. No decision that needs an attributable author reads it, and every serve stays attributable through the signed `ok` over `H`. The requester checks the bitmap against the signed body and the requested span. It drops an answer where they disagree, as it drops an answer with a bad signature, and it does not score the peer for it:
+No signature covers `coverage`. It is a hint, and it decides no payment. No decision that needs an attributable author reads it, and every serve stays attributable through the signed `ok` over `H`. The requester checks the coverage against the signed body and the requested span. It drops an answer where they disagree, as it drops an answer with a bad signature, and it does not score the peer for it:
 
 - An `ok: true` answer covers every block that the span touches below the proven size.
 - An `ok: false` answer has an empty coverage, or a coverage that does not cover the span.
 - The answer for the empty blob has an empty coverage. The empty blob spans zero blocks, so the requester reads `ok` alone. It keys this case on the hash it asked for, which the signature covers, not on a size.
 
-The coverage bitmap holds at most 1,600 blocks (200 bytes, 100 GiB at 64 MiB). A longer bitmap is malformed. A block at or past the block count of the proven size is unknown, not present, and the check ignores it. The DHT record carries the same bitmap as a stale hint ([ADR 022 § Range-keyed partial-holder discovery](022-content-discovery.md#range-keyed-partial-holder-discovery)).
+A coverage holds at most 16 ranges (193 bytes), and a whole blob is one range at any size. A list that is longer, out of order, or that has an empty, overlapping or adjacent range is malformed. A block at or past the block count of the proven size does not exist, and the requester ignores it. The DHT record carries the same list as a stale hint ([ADR 022 § Range-keyed partial-holder discovery](022-content-discovery.md#range-keyed-partial-holder-discovery)).
 
 #### Pull-through
 
@@ -559,11 +559,11 @@ Each read has a frame ceiling. The receiver refuses a length prefix above the ce
 | Ceiling | Value | Reads | Largest legitimate message |
 | --- | --- | --- | --- |
 | `MAX_CLIENT_CONTROL_FRAME` | 4 KiB | `StreamRequest`, `Voucher` and `ChunkPreimage`, which the node reads | `StreamRequest` with a binding, a capability and a payment pool: 474 B |
-| `MAX_STREAM_RESPONSE_FRAME` | 8 KiB | `StreamResponse`, which the payer reads | `StreamResponse` with a full size proof, an origin attestation, a coverage bitmap and 8 payment pools: 6,299 B. The widest refusal is 1,971 B |
+| `MAX_STREAM_RESPONSE_FRAME` | 8 KiB | `StreamResponse`, which the payer reads | `StreamResponse` with a full size proof, an origin attestation, a full coverage and 8 payment pools: 6,290 B. The widest refusal is 1,952 B |
 | `MAX_CHUNK_FRAME` | 1,048,580 B | Every node → payer frame after `StreamResponse` | `ChunkData` with one `CHUNK_BYTES` payload |
-| `MAX_DHT_FRAME` | 72 KiB | Every `cdn/dht/v1` read, request and response | `BatchStoreRequest` with 192 entries, each with a full coverage bitmap and origin attestation: 66,659 B. The widest response is a full `FindValueResponse`: 18,025 B |
+| `MAX_DHT_FRAME` | 72 KiB | Every `cdn/dht/v1` read, request and response | `BatchStoreRequest` with 192 entries, each with a full coverage and origin attestation: 64,931 B. The widest response is a full `FindValueResponse`: 17,575 B |
 
-The sizes use 65-byte EOA signatures (every signature on the wire is one), full-width varints, 200-byte coverage bitmaps and 170-byte pool accounts. A message that needs more than its ceiling is a wire change that updates the ceiling and this table together. `ChunkData` payloads are sender-sized, so the frame length is what delimits one payload from the next, and `MAX_CHUNK_FRAME` is the only ceiling on a payload.
+The sizes use 65-byte EOA signatures (every signature on the wire is one), full-width varints, 193-byte coverages and 170-byte pool accounts. A message that needs more than its ceiling is a wire change that updates the ceiling and this table together. `ChunkData` payloads are sender-sized, so the frame length is what delimits one payload from the next, and `MAX_CHUNK_FRAME` is the only ceiling on a payload.
 
 **Memory bound.** Inbound connections use QUIC receive windows of 128 KiB per stream and 1 MiB per connection. A peer never sends bulk data on a connection that it opens to a node. The node receives bulk data only on the `cdn/client/v1` connections it dials to pull from an upstream, which use 16 MiB per stream and 64 MiB per connection, and it keeps at most 64 MiB of unacknowledged sent data on one connection. With the connection pools at the default cap of 256 ([§ Connection lifetime](#connection-lifetime)), stalled peers pin at most 512 MiB of unread transport data (512 connections × 1 MiB), 200 MiB of `cdn/client/v1` reader buffers (256 × 100 streams × 8 KiB) and 18 MiB of `cdn/dht/v1` reader buffers (256 × 72 KiB). A peer must send these bytes to pin them, so the cost grows with its bandwidth. An operator with less memory lowers `security.max_concurrent_handlers`. The value `0` removes the caps and with them this bound. Unfinished handshakes are not in this bound ([§ Connection lifetime](#connection-lifetime)).
 
@@ -596,7 +596,7 @@ QUIC application error codes on both ALPNs:
 | `0x00` | `NO_ERROR` | Normal stream or connection close. Also used for transport-level conditions that are not protocol faults: read timeout, short read, peer reset, mid-frame EOF. A peer that observes `0x00` after a partial exchange MUST NOT apply the protocol-fault treatment of `0x03`. |
 | `0x01` | `UNSUPPORTED_MESSAGE` | Received an unknown protocol enum variant. |
 | `0x02` | `MESSAGE_TOO_LARGE` | Received a length prefix above the frame ceiling of the read. The node sends it when it refuses a request read. A reader that refuses a later frame on an open stream ends the stream without this code. |
-| `0x03` | `MALFORMED_MESSAGE` | The frame failed decoding: a postcard or varint error. Transport read failures (truncation, peer reset) are `0x00` instead. The node also sends it for a client binding that fails to verify ([§ Client identity binding](#client-identity-binding)), and for a `BatchStoreRequest` over 192 entries or a coverage bitmap over 200 bytes. |
+| `0x03` | `MALFORMED_MESSAGE` | The frame failed decoding: a postcard or varint error. Transport read failures (truncation, peer reset) are `0x00` instead. The node also sends it for a client binding that fails to verify ([§ Client identity binding](#client-identity-binding)), and for a `BatchStoreRequest` over 192 entries or a malformed coverage ([§ Coverage consistency](#coverage-consistency)). |
 | `0x04` | `TIMESTAMP_SKEW` | The request's `timestamp_us` differs from the node's clock by more than 30 seconds ([§ Signer binding](#signer-binding)). The node sends it as `RESET_STREAM` on `cdn/client/v1`, before it signs anything. The usual cause is the requester's clock; if only one node refuses, that node's clock is wrong. Peers MUST NOT apply the `0x03` treatment to it. A pulling node records no reputation outcome for it and suppresses the `(peer, hash)` pair for a short window. |
 | `0x10` | `RATE_LIMITED` | A concurrency cap or a rate limiter refused the connection or the stream, or a node ended a stalled stream in a write or a stalled connection, under load or on a low disk ([§ Stalled streams](#stalled-streams)), or a client left no room for the last message of a stream. A node that sheds a whole connection sends `CONNECTION_CLOSE`, with a short layer label in the reason bytes (for example `global-full`, `per_peer`) so peers can pick a backoff. A node that sheds one stream on an open connection sends `RESET_STREAM`, which carries no reason bytes. Peers SHOULD back off before reconnecting, and MUST NOT treat it as a protocol error. A pulling node records no reputation outcome for it, as for a `NotFound` refusal. It asks the peer again after a short wait, or suppresses the `(peer, hash)` pair for a short window. |
 

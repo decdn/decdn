@@ -463,8 +463,8 @@ async fn large_multi_block_gap_seeds_about_one_span_per_holder() -> anyhow::Resu
 
 /// Build a `Coverage` sized for `n` discovery blocks with exactly `blocks`
 /// covered: the same shorthand `coverage_plan`'s own tests use.
-fn cov(n: u32, blocks: &[u32]) -> Coverage {
-    Coverage::from_block_indices(n, blocks.iter().copied())
+fn cov(n: u64, blocks: &[u64]) -> Coverage {
+    Coverage::from_ranges(blocks.iter().map(|&b| b..b + 1)).intersection(&Coverage::full(n))
 }
 
 /// A lane's coverage logs as inclusive block runs, a lone block as itself.
@@ -986,7 +986,6 @@ fn one_victim_work(total: u64, coverage: &Coverage) -> super::Work {
         no_uncovered: vec![false; 3],
         front_first: false,
         hash: [0; 32],
-        coverage_reach: u64::MAX,
     }
 }
 
@@ -8533,22 +8532,51 @@ async fn a_size_opens_lane_adopts_its_primed_pull_beside_a_lane_that_builds_at_o
     Ok(())
 }
 
-/// A lane without a answered bitmap covers the blocks up to the requested
-/// reach, not the whole proven size: a 1 MiB window of a 2^60-byte blob
-/// sizes a one-block bitmap.
+/// A blob of any proven size costs the work state the same: the lanes of
+/// whole-blob holders cover it with one range each, and a plan, a pick and a
+/// steal over all of it, or over its last bytes, end at once in one piece per
+/// lane. A walk over the 2^32 blocks of the smaller size takes minutes in a
+/// debug build, so nextest's slow-test limit fails it.
 #[test]
-fn whole_blob_coverage_stops_at_the_requested_reach() {
-    let want = super::Want::new(&[(0, MIB)], 1 << 60);
-    let mut work = super::Work::new(std::collections::VecDeque::new(), [0; 32], false);
-    work.set_coverage_reach(want.reach());
-    assert_eq!(want.reach(), MIB);
-    let coverage = work.whole_coverage(1 << 60);
-    assert_eq!(coverage.covered_blocks().count(), 1);
-    let slot = work.add_lane(None, 1 << 60);
-    assert_eq!(work.coverage[slot].covered_blocks().count(), 1);
-    // A tail runs to the end of the blob, so it covers every block.
-    let tail = super::Want::new(&[(0, 0)], 3 * MIB);
-    assert_eq!(tail.reach(), 3 * MIB);
+fn a_huge_blob_plans_and_steals_in_a_few_ranges() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    for total in [1u64 << 58, 1 << 63] {
+        let tail_start = total - MIB;
+        for (want, what) in [((0, 0), "the whole blob"), ((tail_start, 0), "its tail")] {
+            let want = super::Want::new(&[want], total);
+            let &(start, len) = want.ranges.first().context("one range")?;
+            let missing = decdn_bao_range::align_range(start, len, total)?
+                .chunk_ranges()
+                .clone();
+            let mut work = super::Work::new(std::collections::VecDeque::new(), [0; 32], false);
+            let holed = Coverage::from_ranges([0..5, 7..num_blocks(total)]);
+            let slots = work.seed(&missing, total, &[None, None, Some(holed.clone())])?;
+            assert_eq!(work.coverage[slots[0]].ranges().len(), 1);
+            assert!(
+                work.pending.len() <= 6,
+                "{what}: {} pieces",
+                work.pending.len()
+            );
+            assert!(!work.uncovered(total));
+
+            let runs = [(start, len)];
+            for &slot in &slots {
+                let coverage = work.coverage[slot].clone();
+                work.pick(slot, total, &coverage, true, &runs)?
+                    .with_context(|| format!("{what}: slot {slot} has a piece"))?;
+            }
+            work.pending.clear();
+            work.clear(slots[0])?;
+            let full = Coverage::full(num_blocks(total));
+            assert_eq!(
+                work.pick(slots[0], total, &full, true, &runs)?.is_some(),
+                len > MIB,
+                "{what}: only a long range is worth a steal"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A partial holder's coverage, as discovery reads it off a `NotFound`
@@ -8557,10 +8585,9 @@ fn whole_blob_coverage_stops_at_the_requested_reach() {
 #[test]
 fn a_partial_holders_coverage_steers_its_lanes_pick() -> anyhow::Result<()> {
     let total = 4 * DISCOVERY_BLOCK_BYTES;
-    let partial = Coverage::from_block_indices(4, [0, 1].into_iter());
+    let partial = cov(4, &[0, 1]);
     let full = Coverage::full(4);
     let mut work = super::Work::new(std::collections::VecDeque::new(), [0; 32], false);
-    work.set_coverage_reach(total);
     let all = decdn_bao_range::align_range(0, 0, total)?
         .chunk_ranges()
         .clone();

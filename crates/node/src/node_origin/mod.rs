@@ -153,11 +153,11 @@ fn record_upstream_timestamp_rejected(
 /// the blob (#1506).
 ///
 /// A served answer proves the blob size, and that size pins how many blocks
-/// the blob has. Such a holder's coverage bits past that count are ignored,
-/// because an untrusted wire bitmap may set spurious high bits (see
-/// `Coverage`). A partial holder's refusal proves no size, so its blocks join
-/// the union as they stand. The union spans the blob only once some holder has
-/// proved a size, and only the blocks below that size count.
+/// the blob has. Such a holder's blocks past that count are ignored, because
+/// an untrusted wire coverage may name any block (see `Coverage`). A partial
+/// holder's refusal proves no size, so its blocks join the union as they
+/// stand. The union spans the blob only once some holder has proved a size, and
+/// only the blocks below that size count.
 ///
 /// A refusal that covers every block below the proven size contradicts
 /// itself: a node that holds every block serves the blob. Its receiver could
@@ -177,12 +177,12 @@ struct CoverageUnionTracker {
     /// only when `empty_root` is set.
     holders: usize,
     /// Covered discovery blocks of the holders that proved a size.
-    blocks: std::collections::BTreeSet<u32>,
+    blocks: decdn_protocol::Coverage,
     /// The coverage of each holder that proved no size, judged against
     /// `target` in [`Self::spans`].
     sizeless: Vec<decdn_protocol::Coverage>,
     /// The largest block count any holder has proved for this blob.
-    target: u32,
+    target: u64,
 }
 
 impl CoverageUnionTracker {
@@ -191,7 +191,7 @@ impl CoverageUnionTracker {
         Self {
             empty_root: hash_bytes == decdn_protocol::EMPTY_ROOT,
             holders: 0,
-            blocks: std::collections::BTreeSet::new(),
+            blocks: decdn_protocol::Coverage::empty(),
             sizeless: Vec::new(),
             target: 0,
         }
@@ -215,12 +215,8 @@ impl CoverageUnionTracker {
         };
         let holder_blocks = decdn_protocol::num_blocks(bytes);
         self.target = self.target.max(holder_blocks);
-        self.blocks.extend(
-            candidate
-                .coverage
-                .covered_blocks()
-                .filter(|&block| block < holder_blocks),
-        );
+        let blob = decdn_protocol::Coverage::full(holder_blocks);
+        self.blocks = self.blocks.union(&candidate.coverage.intersection(&blob));
     }
 
     /// Every block `0..target` is in the union. False while no holder has
@@ -230,15 +226,12 @@ impl CoverageUnionTracker {
         if self.empty_root {
             return self.holders > 0;
         }
-        let consistent: Vec<&decdn_protocol::Coverage> = self
-            .sizeless
+        // With no size proved the span is empty, and no coverage covers it.
+        self.sizeless
             .iter()
-            .filter(|coverage| !(0..self.target).all(|block| coverage.covers(block)))
-            .collect();
-        self.target > 0
-            && (0..self.target).all(|block| {
-                self.blocks.contains(&block) || consistent.iter().any(|c| c.covers(block))
-            })
+            .filter(|coverage| !coverage.covers_range(0..self.target))
+            .fold(self.blocks.clone(), |union, coverage| union.union(coverage))
+            .covers_range(0..self.target)
     }
 }
 

@@ -25,14 +25,15 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use alloy::primitives::{Address, U256};
-use decdn_protocol::Coverage;
 use decdn_protocol::client::{StreamError, VoucherRejectReason};
+use decdn_protocol::{Coverage, byte_range_blocks};
 use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::UpstreamRefused;
 use crate::fault::{Fault, LaneBuildFault, classify};
 use crate::health::PeerHealth;
+use crate::refused_blocks::RefusedBlocks;
 use crate::source::{BlobSource, SourceFuture, SourceStream};
 use crate::streamer::StreamCandidate;
 
@@ -488,22 +489,22 @@ pub struct SourceSet<'p, P: SourceProvider> {
     /// it). Each one serves only the blocks it covers until then.
     no_pull_through: HashMap<Address, Instant>,
     /// Each discovered partial holder's `NotFound` answers for ranges inside its
-    /// coverage, keyed by every discovery block the refused part of a range
-    /// touches, with the time of the last one counted. Answers within
-    /// [`crate::health::COOL_BASE`] of the last one count once, a count whose
-    /// last answer is [`PULL_THROUGH_BAR`] old starts again, and a verified
-    /// byte in the block clears it ([`SourceSet::record_covered_served`]). So
-    /// transient refusals (load shed, a stale chain view) do not add up.
-    covered_not_found: HashMap<(Address, u32), (u32, Option<Instant>)>,
-    /// Blocks each discovered partial holder advertised but refused
-    /// [`ABSENT_AFTER_NOT_FOUND`] times, each with the time its drop ends
-    /// ([`PULL_THROUGH_BAR`] after the refusal that set it). Its coverage
-    /// claim for them is likely stale (evicted, or a record wider than its
-    /// store), so they leave its coverage until then, rediscovery included.
-    stale_blocks: HashMap<Address, HashMap<u32, Instant>>,
+    /// coverage, counted for every discovery block the refused part of a range
+    /// touches ([`RefusedBlocks::refuse`]). A verified byte in the block clears
+    /// its count ([`SourceSet::record_covered_served`]), so transient refusals
+    /// (load shed, a stale chain view) do not add up. A block refused
+    /// [`ABSENT_AFTER_NOT_FOUND`] times is dropped for [`PULL_THROUGH_BAR`]:
+    /// the coverage claim for it is likely stale (evicted, or a record wider
+    /// than its store), so it leaves the holder's coverage until then,
+    /// rediscovery included.
+    refused_blocks: HashMap<Address, RefusedBlocks>,
     /// The coverage each holder with a dropped block last advertised: what
     /// its coverage returns to as each drop ends.
     advertised: HashMap<Address, Coverage>,
+    /// How many discovery blocks the blob has, by its proven size; `u64::MAX`
+    /// before a size is proven. Every coverage in the set ends at it
+    /// ([`Self::clip_coverage`]).
+    blocks: u64,
     /// How many times in a row each discovered partial holder has been barred
     /// from pull-through. A first bar can come from transient refusals that
     /// also read as `NotFound` (load shed, a stale chain view), so only a
@@ -579,9 +580,9 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             pull_through_refused_at: HashMap::new(),
             pull_through_served_at: HashMap::new(),
             no_pull_through: HashMap::new(),
-            covered_not_found: HashMap::new(),
-            stale_blocks: HashMap::new(),
+            refused_blocks: HashMap::new(),
             advertised: HashMap::new(),
+            blocks: u64::MAX,
             pull_through_bars: HashMap::new(),
             declined_pull_through: HashSet::new(),
             covered_only: false,
@@ -606,6 +607,18 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     pub const fn covered_only(mut self) -> Self {
         self.covered_only = true;
         self
+    }
+
+    /// Cut every coverage in the set, and each one that joins later, to the
+    /// blob's `blocks` discovery blocks. An answer's coverage is unsigned, and a
+    /// refusal proves no size, so it may name blocks past the blob's end.
+    pub(crate) fn clip_coverage(&mut self, blocks: u64) {
+        self.blocks = blocks;
+        let blob = Coverage::full(blocks);
+        let held = self.holders.iter_mut().filter_map(|h| h.coverage.as_mut());
+        for coverage in held.chain(self.advertised.values_mut()) {
+            *coverage = coverage.intersection(&blob);
+        }
     }
 
     /// The provider seam, borrowed for as long as the set's provider lives, so
@@ -1195,33 +1208,11 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
         // stealer's, and a refusal of it counts on the stealer's lane.
         let refused_from = range.offset.saturating_add(range.verified);
         let refused_end = range.offset.saturating_add(range.len);
-        let until = at.checked_add(PULL_THROUGH_BAR).unwrap_or(at);
-        let mut dropped = Vec::new();
-        for block in blocks_of(refused_from, refused_end) {
-            let (count, last_at) = self
-                .covered_not_found
-                .entry((provider, block))
-                .or_insert((0, None));
-            match *last_at {
-                // One burst (the own stream and its extras refused together, or
-                // one load-shed moment) counts once.
-                Some(last) if at < last + crate::health::COOL_BASE => continue,
-                Some(last) if last + PULL_THROUGH_BAR <= at => *count = 0,
-                _ => {}
-            }
-            *count = count.saturating_add(1);
-            *last_at = Some(at);
-            if *count >= ABSENT_AFTER_NOT_FOUND
-                && self
-                    .stale_blocks
-                    .entry(provider)
-                    .or_default()
-                    .insert(block, until)
-                    .is_none()
-            {
-                dropped.push(block);
-            }
-        }
+        let dropped = self
+            .refused_blocks
+            .entry(provider)
+            .or_default()
+            .refuse(&byte_range_blocks(refused_from, refused_end), at);
         if dropped.is_empty() {
             return;
         }
@@ -1229,7 +1220,7 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
         tracing::info!(
             %provider,
             %hash,
-            blocks = ?dropped,
+            blocks = %crate::scheduler::block_runs(&dropped),
             "a partial holder keeps refusing blocks its coverage claims; dropping them from \
              its coverage for a while"
         );
@@ -1244,10 +1235,11 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     /// own coverage: it holds those blocks after all, so their counts of
     /// covered refusals clear.
     pub(crate) fn record_covered_served(&mut self, provider: Address, ranges: &[(u64, u64)]) {
+        let Some(refused) = self.refused_blocks.get_mut(&provider) else {
+            return;
+        };
         for &(offset, len) in ranges {
-            for block in blocks_of(offset, offset.saturating_add(len)) {
-                self.covered_not_found.remove(&(provider, block));
-            }
+            refused.served(&byte_range_blocks(offset, offset.saturating_add(len)));
         }
     }
 
@@ -1260,8 +1252,10 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
         if self.holder(provider).is_some_and(|h| h.coverage.is_none()) {
             return;
         }
-        let stale = self.stale_blocks.get(&provider);
-        let narrowed = without_blocks(advertised, |b| stale.is_some_and(|s| s.contains_key(&b)));
+        let narrowed = match self.refused_blocks.get(&provider) {
+            Some(refused) => advertised.difference(&refused.dropped()),
+            None => advertised.clone(),
+        };
         if let Some(holder) = self.holders.iter_mut().find(|h| h.provider == provider) {
             holder.coverage = Some(narrowed);
         }
@@ -1318,28 +1312,18 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             self.no_pull_through.remove(&provider);
             self.pull_through_not_found.remove(&provider);
         }
-        let mut restored = Vec::new();
-        for (&provider, blocks) in &mut self.stale_blocks {
-            let before = blocks.len();
-            blocks.retain(|&block, until| {
-                let keep = *until > now;
-                if !keep {
-                    self.covered_not_found.remove(&(provider, block));
-                }
-                keep
-            });
-            if blocks.len() != before {
-                restored.push(provider);
-            }
-        }
+        let restored: Vec<Address> = self
+            .refused_blocks
+            .iter_mut()
+            .filter_map(|(&provider, refused)| refused.expire(now).then_some(provider))
+            .collect();
         for provider in restored {
             self.narrow(provider);
             if self
-                .stale_blocks
+                .refused_blocks
                 .get(&provider)
-                .is_some_and(HashMap::is_empty)
+                .is_none_or(|refused| refused.dropped().is_empty())
             {
-                self.stale_blocks.remove(&provider);
                 self.advertised.remove(&provider);
             }
         }
@@ -1694,23 +1678,27 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     ///
     /// A standby ([`Holder::standby`]) never replaces an ordinary source.
     fn merge(&mut self, holders: Vec<Holder>) {
+        let blob = Coverage::full(self.blocks);
         for mut holder in holders {
             let known = self.holder(holder.provider);
             if holder.standby && known.is_some_and(|known| !known.standby) {
                 continue;
             }
+            holder.coverage = holder.coverage.map(|c| c.intersection(&blob));
             if holder.coverage.is_none() {
                 let provider = holder.provider;
-                self.stale_blocks.remove(&provider);
+                self.refused_blocks.remove(&provider);
                 self.advertised.remove(&provider);
-                self.covered_not_found.retain(|(p, _), _| *p != provider);
             }
-            if let (Some(coverage), Some(stale)) = (
-                holder.coverage.as_ref(),
-                self.stale_blocks.get(&holder.provider),
-            ) {
+            let dropped = self
+                .refused_blocks
+                .get(&holder.provider)
+                .map(RefusedBlocks::dropped)
+                .filter(|dropped| !dropped.is_empty());
+            if let (Some(coverage), Some(dropped)) = (holder.coverage.as_ref(), dropped) {
+                let narrowed = coverage.difference(&dropped);
                 self.advertised.insert(holder.provider, coverage.clone());
-                holder.coverage = Some(without_blocks(coverage, |b| stale.contains_key(&b)));
+                holder.coverage = Some(narrowed);
             }
             if holder.discovered_holder {
                 self.absent.remove(&holder.provider);
@@ -1737,36 +1725,13 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     }
 }
 
-/// The discovery blocks the byte range `[start, end)` touches; none for an
-/// empty range.
-fn blocks_of(start: u64, end: u64) -> std::ops::Range<u32> {
-    if start >= end {
-        return 0..0;
-    }
-    let block_bytes = decdn_protocol::discovery_block_bytes();
-    let block_of = |offset: u64| u32::try_from(offset / block_bytes).unwrap_or(u32::MAX);
-    block_of(start)..block_of(end - 1).saturating_add(1)
-}
-
-/// `coverage` less the blocks `dropped` names.
-fn without_blocks(coverage: &Coverage, dropped: impl Fn(u32) -> bool) -> Coverage {
-    let num_blocks = coverage
-        .covered_blocks()
-        .last()
-        .map_or(0, |b| b.saturating_add(1));
-    Coverage::from_block_indices(
-        num_blocks,
-        coverage.covered_blocks().filter(|&b| !dropped(b)),
-    )
-}
-
 /// Whether coverage `new` holds a block `old` does not. `None` is the whole
 /// blob.
 fn covers_more(new: Option<&Coverage>, old: Option<&Coverage>) -> bool {
     match (new, old) {
         (_, None) => false,
         (None, Some(_)) => true,
-        (Some(new), Some(old)) => new.covered_blocks().any(|block| !old.covers(block)),
+        (Some(new), Some(old)) => !new.difference(old).is_empty(),
     }
 }
 

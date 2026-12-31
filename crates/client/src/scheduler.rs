@@ -851,7 +851,7 @@ struct Work {
     /// Per-lane block coverage: what a lane prefers to pick, and the only
     /// ranges it steals from ([`Work::pick`]).
     coverage: Vec<Coverage>,
-    /// `measured[i]` is `true` when lane `i`'s coverage is a answered bitmap.
+    /// `measured[i]` is `true` when lane `i`'s coverage is an answered one.
     /// A lane without one holds the whole blob, so a later answer
     /// ([`Work::set_coverage`]) leaves its coverage whole.
     measured: Vec<bool>,
@@ -877,17 +877,12 @@ struct Work {
     front_first: bool,
     /// The blob the work fetches. Steal logs name it.
     hash: [u8; 32],
-    /// The furthest byte the requested ranges reach ([`Want::reach`]). A lane
-    /// without a answered bitmap covers the blocks up to it, not the whole
-    /// proven size, so a small window of a huge blob sizes no huge bitmap.
-    coverage_reach: u64,
 }
 
 impl Work {
     /// A work-state for blob `hash` with no lanes and `pending` queued.
     const fn new(pending: VecDeque<AlignedRange>, hash: [u8; 32], front_first: bool) -> Self {
         Self {
-            coverage_reach: u64::MAX,
             pending,
             in_flight: Vec::new(),
             live: Vec::new(),
@@ -902,18 +897,6 @@ impl Work {
             front_first,
             hash,
         }
-    }
-
-    /// Set the furthest byte the requested ranges reach (see
-    /// [`Self::coverage_reach`]).
-    const fn set_coverage_reach(&mut self, reach: u64) {
-        self.coverage_reach = reach;
-    }
-
-    /// The coverage of a lane that holds the whole blob of `total_bytes`:
-    /// every block up to the requested reach.
-    fn whole_coverage(&self, total_bytes: u64) -> Coverage {
-        Coverage::full(num_blocks(total_bytes.min(self.coverage_reach)))
     }
 
     /// Record `provider` as the payee worker slot `slot` fetches from.
@@ -956,7 +939,7 @@ impl Work {
     }
 
     /// Give a new lane a stable slot, alive and holding nothing. Returns the
-    /// slot. `coverage` is the lane's answered bitmap, or `None` for a lane that
+    /// slot. `coverage` is the lane's answered one, or `None` for a lane that
     /// holds the whole blob of `total_bytes`.
     fn add_lane(&mut self, coverage: Option<Coverage>, total_bytes: u64) -> usize {
         let slot = self.in_flight.len();
@@ -964,7 +947,7 @@ impl Work {
         self.push_unit_state();
         self.alive.push(true);
         self.measured.push(coverage.is_some());
-        let coverage = coverage.unwrap_or_else(|| self.whole_coverage(total_bytes));
+        let coverage = coverage.unwrap_or_else(|| Coverage::full(num_blocks(total_bytes)));
         self.coverage.push(coverage);
         self.lane_of.push(slot);
         self.extra.push(false);
@@ -1697,22 +1680,18 @@ impl Work {
 /// `coverage`'s covered discovery blocks as inclusive runs, `0-22,42-66`, for
 /// a log line; `none` when it covers no block.
 pub(crate) fn block_runs(coverage: &Coverage) -> String {
-    let mut runs: Vec<(u32, u32)> = Vec::new();
-    for block in coverage.covered_blocks() {
-        match runs.last_mut() {
-            Some((_, end)) if end.checked_add(1) == Some(block) => *end = block,
-            _ => runs.push((block, block)),
-        }
-    }
-    if runs.is_empty() {
+    if coverage.is_empty() {
         return "none".to_owned();
     }
-    runs.iter()
-        .map(|&(start, end)| {
-            if start == end {
+    coverage
+        .ranges()
+        .iter()
+        .map(|run| {
+            let (start, last) = (run.start, run.end.saturating_sub(1));
+            if start == last {
                 start.to_string()
             } else {
-                format!("{start}-{end}")
+                format!("{start}-{last}")
             }
         })
         .collect::<Vec<_>>()
@@ -2685,15 +2664,6 @@ impl Want {
             .collect();
         Self { ranges }
     }
-
-    /// The furthest byte the fitted ranges reach: the end of the last range.
-    fn reach(&self) -> u64 {
-        self.ranges
-            .iter()
-            .map(|&(start, len)| start.saturating_add(len))
-            .max()
-            .unwrap_or(0)
-    }
 }
 
 /// Releases every started lane's [`LaneLease`] when [`acquire`] returns or is
@@ -2779,19 +2749,19 @@ fn has_work<P: SourceProvider>(
     total_bytes: u64,
 ) -> bool {
     work.has_work_for(
-        &holder_coverage(holder, work, total_bytes),
+        &holder_coverage(holder, total_bytes),
         total_bytes,
         !sources.no_pull_through(holder.provider),
     )
 }
 
-/// `holder`'s coverage, or, for a holder of the whole blob of `total_bytes`,
-/// every block up to the requested reach ([`Work::whole_coverage`]).
-fn holder_coverage(holder: &Holder, work: &Work, total_bytes: u64) -> Coverage {
+/// `holder`'s coverage, or every block for a holder of the whole blob of
+/// `total_bytes`.
+fn holder_coverage(holder: &Holder, total_bytes: u64) -> Coverage {
     holder
         .coverage
         .clone()
-        .unwrap_or_else(|| work.whole_coverage(total_bytes))
+        .unwrap_or_else(|| Coverage::full(num_blocks(total_bytes)))
 }
 
 /// Whether no work left lies inside the coverage of a holder barred from
@@ -2809,7 +2779,7 @@ fn only_uncovered_left<P: SourceProvider>(
         .holders()
         .iter()
         .filter(|h| sources.no_pull_through(h.provider) && !sources.left_fetch(h.provider))
-        .all(|h| !work.has_work_for(&holder_coverage(h, work, total_bytes), total_bytes, false))
+        .all(|h| !work.has_work_for(&holder_coverage(h, total_bytes), total_bytes, false))
 }
 
 /// Whether every byte of `ranges` is present. With no lane running nothing is
@@ -3280,6 +3250,7 @@ where
     // another size gives way to it.
     store.prove_size(c0);
     let bound = store.total_bytes();
+    sources.clip_coverage(num_blocks(bound));
     let want = Want::new(ranges, bound);
     let missing = missing_chunks(store, &want.ranges).await?;
     let mut pending = VecDeque::new();
@@ -3302,9 +3273,7 @@ where
     // a leg in flight on another stream is not yet held. Work that could pass
     // the cap therefore runs one stream at a time: one lane, no extra streams.
     let one_stream = cap > 0 && needs > cap;
-    let mut first_work = Work::new(pending, hash, env.pacing.is_some());
-    first_work.set_coverage_reach(want.reach());
-    let work = AsyncMutex::new(first_work);
+    let work = AsyncMutex::new(Work::new(pending, hash, env.pacing.is_some()));
     let progress_wake = Notify::new();
 
     // The pool deposit every lane draws on, as the loop last saw it. Each built
@@ -3851,7 +3820,7 @@ where
                 let building: Vec<Coverage> = connecting_set
                     .iter()
                     .filter_map(|&provider| sources.holder(provider))
-                    .map(|holder| holder_coverage(holder, &w, total_bytes))
+                    .map(|holder| holder_coverage(holder, total_bytes))
                     .collect();
                 let uncovered = w.uncovered_beside(total_bytes, &building);
                 drop(w);

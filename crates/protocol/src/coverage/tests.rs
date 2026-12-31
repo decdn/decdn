@@ -1,4 +1,23 @@
+use std::collections::BTreeSet;
+
+use proptest::prelude::*;
+
 use super::*;
+
+/// A coverage of exactly `blocks`.
+fn of(blocks: impl IntoIterator<Item = u64>) -> Coverage {
+    Coverage::from_ranges(blocks.into_iter().map(|b| b..b + 1))
+}
+
+/// The postcard form of `ranges` as a peer would send it, valid or not: a
+/// one-field struct encodes as its field.
+fn wire(ranges: &[Range<u64>]) -> Vec<u8> {
+    postcard::to_allocvec(ranges).expect("postcard serialize")
+}
+
+fn decode(ranges: &[Range<u64>]) -> Result<Coverage, postcard::Error> {
+    postcard::from_bytes(&wire(ranges))
+}
 
 #[test]
 fn full_covers_every_block_in_range_and_nothing_past_it() {
@@ -10,93 +29,143 @@ fn full_covers_every_block_in_range_and_nothing_past_it() {
 }
 
 #[test]
-fn from_block_indices_covers_exactly_the_given_set() {
-    let cov = Coverage::from_block_indices(4, [0, 2].into_iter());
-    assert!(cov.covers(0));
+fn from_ranges_sorts_merges_and_drops_empty_ranges() {
+    let cov = Coverage::from_ranges([7..9, 2..4, 5..5, 4..5, 8..12, 0..1]);
+    assert_eq!(cov.ranges(), &[0..1, 2..5, 7..12]);
     assert!(!cov.covers(1));
-    assert!(cov.covers(2));
-    assert!(!cov.covers(3));
+    assert!(cov.covers(4));
+    assert!(!cov.covers(5));
 }
 
 #[test]
 fn empty_is_empty() {
     assert!(Coverage::empty().is_empty());
     assert!(Coverage::default().is_empty());
+    assert!(Coverage::full(0).is_empty());
     assert!(!Coverage::full(1).is_empty());
 }
 
 #[test]
-fn num_blocks_zero_for_empty_blob() {
+fn num_blocks_counts_every_block_of_a_blob_of_any_size() {
     assert_eq!(num_blocks(0), 0);
     assert_eq!(num_blocks(1), 1);
     assert_eq!(num_blocks(DISCOVERY_BLOCK_BYTES), 1);
     assert_eq!(num_blocks(DISCOVERY_BLOCK_BYTES + 1), 2);
+    assert_eq!(num_blocks(1 << 58), 1 << 32);
+    assert_eq!(num_blocks(u64::MAX), 1 << 38);
 }
 
 #[test]
-fn num_blocks_saturates_past_u32() {
-    assert_eq!(num_blocks(u64::MAX), u32::MAX);
-    assert_eq!(
-        num_blocks(DISCOVERY_BLOCK_BYTES * (u64::from(u32::MAX) + 1)),
-        u32::MAX
-    );
-}
-
-#[test]
-fn covered_blocks_walks_set_bits_in_order() {
-    let cov = Coverage::from_block_indices(20, [3, 5, 17].into_iter());
-    assert_eq!(cov.covered_blocks().collect::<Vec<_>>(), vec![3, 5, 17]);
-}
-
-#[test]
-fn out_of_range_indices_in_the_input_set_are_dropped() {
-    let cov = Coverage::from_block_indices(4, [0, 4, 100].into_iter());
-    assert!(cov.covers(0));
-    assert!(!cov.covers(4), "block 4 is out of range for num_blocks=4");
-    assert_eq!(cov.covered_blocks().collect::<Vec<_>>(), vec![0]);
+fn range_at_is_the_whole_run_around_a_block() {
+    let cov = Coverage::from_ranges([2..5, 9..10]);
+    assert_eq!(cov.range_at(1), None);
+    assert_eq!(cov.range_at(2), Some(&(2..5)));
+    assert_eq!(cov.range_at(4), Some(&(2..5)));
+    assert_eq!(cov.range_at(5), None);
+    assert_eq!(cov.range_at(9), Some(&(9..10)));
+    assert_eq!(cov.range_at(10), None);
 }
 
 #[test]
 fn postcard_round_trips() {
-    let cov = Coverage::from_block_indices(20, [3, 5, 17].into_iter());
-    let bytes = postcard::to_allocvec(&cov).expect("postcard serialize");
-    let back: Coverage = postcard::from_bytes(&bytes).expect("postcard deserialize");
-    assert_eq!(cov, back);
-
-    let empty = Coverage::empty();
-    let bytes = postcard::to_allocvec(&empty).expect("postcard serialize");
-    let back: Coverage = postcard::from_bytes(&bytes).expect("postcard deserialize");
-    assert_eq!(empty, back);
+    for cov in [
+        Coverage::empty(),
+        of([3, 5, 17]),
+        Coverage::full(num_blocks(1 << 58)),
+        Coverage::full(num_blocks(u64::MAX)),
+    ] {
+        let bytes = postcard::to_allocvec(&cov).expect("postcard serialize");
+        let back: Coverage = postcard::from_bytes(&bytes).expect("postcard deserialize");
+        assert_eq!(cov, back);
+    }
 }
 
 #[test]
-fn max_coverage_bytes_matches_max_discoverable_blob() {
-    // 100 GiB / 64 MiB = 1600 blocks, bit-packed at 8/byte = 200 bytes.
-    assert_eq!(MAX_COVERAGE_BYTES, 200);
+fn a_whole_blob_encodes_as_one_range_at_any_size() {
+    assert_eq!(wire(Coverage::full(1).ranges()), [1, 0, 1]);
+    let widest = Coverage::full(num_blocks(u64::MAX));
+    assert_eq!(wire(widest.ranges()).len(), 1 + 1 + 6);
+}
+
+/// The bound [`MAX_COVERAGE_RANGES`] states: the most ranges, each bound as
+/// wide as decode accepts, encode in 193 bytes.
+#[test]
+fn the_widest_coverage_that_decodes_is_193_bytes() {
+    let widest = Coverage::from_ranges((1..=MAX_COVERAGE_RANGES as u64).map(|i| {
+        let end = MAX_BLOCKS + 2 - 2 * i;
+        end - 1..end
+    }));
+    let bytes = wire(widest.ranges());
+    assert_eq!(bytes.len(), 193);
+    let back: Coverage = postcard::from_bytes(&bytes).expect("the widest coverage decodes");
+    assert_eq!(back, widest);
 }
 
 #[test]
-fn deserialize_accepts_bitmap_at_the_cap() {
-    // A single-field struct postcard-encodes identically to its `Vec<u8>`
-    // field, so an at-cap byte vector is a valid at-cap `Coverage`.
-    let at_cap = vec![0xFFu8; MAX_COVERAGE_BYTES];
-    let bytes = postcard::to_allocvec(&at_cap).expect("postcard serialize");
-    let back: Coverage = postcard::from_bytes(&bytes).expect("at-cap coverage must decode");
-    assert_eq!(back.blocks.len(), MAX_COVERAGE_BYTES);
+fn decode_refuses_a_malformed_list() {
+    let cases: [(&str, &[(u64, u64)]); 8] = [
+        ("unsorted", &[(4, 6), (0, 2)]),
+        ("overlapping", &[(0, 4), (3, 6)]),
+        ("repeated", &[(0, 4), (0, 4)]),
+        ("adjacent", &[(0, 4), (4, 6)]),
+        ("empty", &[(3, 3)]),
+        ("inverted", &[(5, 3)]),
+        ("past the largest blob", &[(0, MAX_BLOCKS + 1)]),
+        ("past every index", &[(0, u64::MAX)]),
+    ];
+    for (why, bounds) in cases {
+        let ranges: Vec<Range<u64>> = bounds.iter().map(|&(start, end)| start..end).collect();
+        assert!(decode(&ranges).is_err(), "{why}: {ranges:?}");
+    }
+    assert!(decode(&[0..4, 5..6]).is_ok(), "one block apart");
 }
 
 #[test]
-fn deserialize_rejects_oversized_bitmap() {
-    // One byte past the cap describes a blob larger than
-    // MAX_DISCOVERABLE_BLOB_BYTES and must fail at decode rather than be
-    // stored — this is the memory-amplification guard.
-    let oversized = vec![0u8; MAX_COVERAGE_BYTES + 1];
-    let bytes = postcard::to_allocvec(&oversized).expect("postcard serialize");
-    let decoded: Result<Coverage, _> = postcard::from_bytes(&bytes);
+fn decode_refuses_more_ranges_than_the_maximum() {
+    let ranges = |n: u64| (0..n).map(|i| 2 * i..2 * i + 1).collect::<Vec<_>>();
+    let max = MAX_COVERAGE_RANGES as u64;
+    assert!(decode(&ranges(max)).is_ok());
+    assert!(decode(&ranges(max + 1)).is_err());
+}
+
+/// A holder of more runs than the wire carries advertises the largest, and
+/// every block it advertises is one it holds.
+#[test]
+fn a_fragmented_holder_advertises_its_largest_ranges() {
+    // Run `i` is `i + 1` blocks long, so the first four are the smallest.
+    let runs = MAX_COVERAGE_RANGES as u64 + 4;
+    let held = Coverage::from_ranges((0..runs).map(|i| 100 * i..100 * i + i + 1));
+    let sent = held.advertised(None);
+    assert_eq!(sent.ranges(), &held.ranges()[4..]);
     assert!(
-        decoded.is_err(),
-        "oversized coverage bitmap must be rejected"
+        sent.difference(&held).is_empty(),
+        "it claims only held blocks"
     );
+    let back: Coverage = postcard::from_bytes(&wire(sent.ranges())).expect("a receiver decodes it");
+    assert_eq!(back, sent);
+
+    // An answer to a request that meets a small run names that run.
+    for span in [0..1, 0..50] {
+        let answer = held.advertised(Some(&span));
+        assert_eq!(answer.ranges().len(), MAX_COVERAGE_RANGES);
+        assert_eq!(answer.ranges()[0], 0..1);
+        assert_eq!(answer.ranges()[1..], held.ranges()[5..]);
+    }
+    // Every run the span meets ranks first, and the largest fill the rest.
+    let answer = held.advertised(Some(&(50..202)));
+    assert_eq!(answer.ranges()[..2], held.ranges()[1..3]);
+    assert_eq!(answer.ranges()[2..], held.ranges()[6..]);
+    // A span that meets no run, or every run, leaves the largest.
+    for span in [50..51, 1..100, 7..7, 0..u64::MAX] {
+        assert_eq!(held.advertised(Some(&span)), sent, "{span:?}");
+    }
+}
+
+#[test]
+fn a_coverage_within_the_maximum_is_advertised_whole() {
+    let held = of([0, 2, 9]);
+    assert_eq!(held.advertised(None), held);
+    assert_eq!(held.advertised(Some(&(2..3))), held);
 }
 
 #[test]
@@ -119,7 +188,7 @@ fn byte_range_blocks_spans_every_block_the_range_touches() {
 #[test]
 fn covers_byte_range_needs_every_touched_block() {
     let block = discovery_block_bytes();
-    let cov = Coverage::from_block_indices(4, [1, 2].into_iter());
+    let cov = of([1, 2]);
     assert!(cov.covers_byte_range(block, 3 * block));
     assert!(cov.covers_byte_range(block + 7, block + 8));
     assert!(
@@ -134,32 +203,95 @@ fn covers_byte_range_needs_every_touched_block() {
 }
 
 #[test]
-fn covers_byte_range_is_false_past_the_bitmap() {
+fn covers_byte_range_is_false_past_the_last_range() {
     let block = discovery_block_bytes();
     let cov = Coverage::full(8);
     assert!(cov.covers_byte_range(0, 8 * block));
-    assert!(
-        !cov.covers_byte_range(0, 8 * block + 1),
-        "block 8 is past the bitmap"
-    );
-    assert!(
-        !cov.covers_byte_range(0, u64::MAX),
-        "a huge range ends at the bitmap bound"
-    );
+    assert!(!cov.covers_byte_range(0, 8 * block + 1), "block 8");
+    assert!(!cov.covers_byte_range(0, u64::MAX), "a huge range");
+    assert!(Coverage::full(num_blocks(u64::MAX)).covers_byte_range(0, u64::MAX));
 }
 
-#[test]
-fn for_wire_cuts_the_bitmap_at_the_wire_bound() -> Result<(), postcard::Error> {
-    let blocks = MAX_COVERAGE_BLOCKS * 2;
-    let cov = Coverage::for_wire(blocks, 0..blocks);
-    assert!(cov.covers(MAX_COVERAGE_BLOCKS - 1));
-    assert!(!cov.covers(MAX_COVERAGE_BLOCKS), "past the wire bound");
-    let decoded: Coverage = postcard::from_bytes(&postcard::to_allocvec(&cov)?)?;
-    assert_eq!(decoded, cov, "a receiver decodes it");
-    assert_eq!(
-        Coverage::for_wire(3, [0, 2].into_iter()),
-        Coverage::from_block_indices(3, [0, 2].into_iter()),
-        "a blob inside the bound is unchanged"
-    );
-    Ok(())
+/// The reference model: the set of covered blocks, over a few small indices so
+/// ranges often touch, overlap and nest.
+const MODEL_BLOCKS: u64 = 48;
+
+fn model() -> impl Strategy<Value = BTreeSet<u64>> {
+    // Short runs, so a set can hold more ranges than the wire carries.
+    prop::collection::vec((0..MODEL_BLOCKS, 1..4u64), 0..24).prop_map(|runs| {
+        runs.into_iter()
+            .flat_map(|(start, len)| start..(start + len).min(MODEL_BLOCKS))
+            .collect()
+    })
+}
+
+/// The blocks `cov` covers, after a check that its ranges are in the one valid
+/// form.
+fn blocks_of(cov: &Coverage) -> BTreeSet<u64> {
+    assert!(cov.ranges().iter().all(|r| !r.is_empty()));
+    assert!(cov.ranges().windows(2).all(|w| w[0].end < w[1].start));
+    cov.ranges().iter().cloned().flatten().collect()
+}
+
+proptest! {
+    #[test]
+    fn set_operations_match_a_set_of_blocks(a in model(), b in model()) {
+        let (x, y) = (of(a.iter().copied()), of(b.iter().copied()));
+        prop_assert_eq!(&blocks_of(&x), &a);
+        prop_assert_eq!(blocks_of(&x.union(&y)), a.union(&b).copied().collect());
+        prop_assert_eq!(
+            blocks_of(&x.intersection(&y)),
+            a.intersection(&b).copied().collect()
+        );
+        prop_assert_eq!(
+            blocks_of(&x.difference(&y)),
+            a.difference(&b).copied().collect()
+        );
+        prop_assert_eq!(x.is_empty(), a.is_empty());
+    }
+
+    #[test]
+    fn queries_match_a_set_of_blocks(a in model(), start in 0..MODEL_BLOCKS, len in 0..8u64) {
+        let cov = of(a.iter().copied());
+        prop_assert_eq!(cov.covers(start), a.contains(&start));
+        prop_assert_eq!(
+            cov.covers_range(start..start + len),
+            len > 0 && (start..start + len).all(|block| a.contains(&block))
+        );
+        let run = cov.range_at(start).cloned();
+        prop_assert_eq!(run.is_some(), a.contains(&start));
+        if let Some(run) = run {
+            prop_assert!(run.contains(&start));
+            prop_assert!(run.clone().all(|block| a.contains(&block)));
+            prop_assert!(!a.contains(&run.end));
+            prop_assert!(run.start == 0 || !a.contains(&(run.start - 1)));
+        }
+    }
+
+    #[test]
+    fn an_advertised_coverage_decodes_and_keeps_its_span(
+        a in model(),
+        start in 0..MODEL_BLOCKS,
+        len in 0..8u64,
+    ) {
+        let held = of(a.iter().copied());
+        // At most four runs meet a span this short, so the list keeps them all.
+        let sent = held.advertised(Some(&(start..start + len)));
+        let span = Coverage::from_ranges(Some(start..start + len));
+        prop_assert!(sent.difference(&held).is_empty());
+        prop_assert_eq!(sent.intersection(&span), held.intersection(&span));
+        prop_assert_eq!(sent.ranges().len(), held.ranges().len().min(MAX_COVERAGE_RANGES));
+        prop_assert_eq!(decode(sent.ranges()), Ok(sent));
+    }
+
+    /// Decode accepts a list exactly when it is the canonical form of its
+    /// blocks and short enough.
+    #[test]
+    fn decode_accepts_only_the_canonical_list(
+        raw in prop::collection::vec((0..12u64, 0..12u64), 0..4)
+    ) {
+        let ranges: Vec<Range<u64>> = raw.into_iter().map(|(start, end)| start..end).collect();
+        let canonical = Coverage::from_ranges(ranges.iter().cloned());
+        prop_assert_eq!(decode(&ranges).is_ok(), canonical.ranges() == ranges.as_slice());
+    }
 }

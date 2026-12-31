@@ -7,7 +7,7 @@ fn fixture(ok: bool, total_bytes: Option<u64>) -> ProbeAnswer {
         ok,
         rate_per_mb: 10,
         total_bytes,
-        coverage_blocks: usize::from(ok),
+        coverage_blocks: u64::from(ok),
         timestamp_us: 1_700_000_000_000_000,
         rtt_ms: 12.5,
         operator_sig: vec![0xCD; OPERATOR_SIG_LEN],

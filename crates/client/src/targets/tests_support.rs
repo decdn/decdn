@@ -30,9 +30,9 @@ pub(crate) fn holder(seed: u8, rtt_ms: f64) -> discovery::DiscoveredHolder {
 /// different measured coverage: the targets, then each holder's node.
 pub(crate) fn two_holder_targets() -> (ResolvedTargets, NodeCandidate, NodeCandidate) {
     let mut a = holder(1, 10.0);
-    a.coverage = decdn_protocol::Coverage::from_block_indices(4, [0, 1].into_iter());
+    a.coverage = decdn_protocol::Coverage::from_ranges(Some(0..2));
     let mut b = holder(2, 20.0);
-    b.coverage = decdn_protocol::Coverage::from_block_indices(4, [2, 3].into_iter());
+    b.coverage = decdn_protocol::Coverage::from_ranges(Some(2..4));
     let (node_a, node_b) = (a.candidate.clone(), b.candidate.clone());
     // Distinct rates, so a test that keys a rate to the wrong node fails.
     let samples = vec![

@@ -126,23 +126,18 @@ pub(crate) const fn planned_len(len: u64, max_blob_size_bytes: u64) -> u64 {
     if len == 0 || len > reach { reach } else { len }
 }
 
-/// The chunks of `gap` that no coverage in `coverages` holds, for a blob of
-/// `total_bytes`. The serve leg checks it before `ok: true`, so a gap no
-/// candidate can fill is refused rather than committed and truncated.
+/// The chunks of `gap` that no coverage in `coverages` holds. The serve leg
+/// checks it before `ok: true`, so a gap no candidate can fill is refused
+/// rather than committed and truncated.
 pub(crate) fn uncovered(
     gap: &bao_tree::ChunkRanges,
-    total_bytes: u64,
     coverages: &[decdn_protocol::Coverage],
 ) -> bao_tree::ChunkRanges {
     let block_chunks = decdn_protocol::discovery_block_bytes() / CHUNK_BYTES;
+    let chunk = |block: u64| bao_tree::ChunkNum(block.saturating_mul(block_chunks));
     let mut covered = bao_tree::ChunkRanges::empty();
-    for block in 0..decdn_protocol::num_blocks(total_bytes) {
-        if coverages.iter().any(|c| c.covers(block)) {
-            let start = u64::from(block).saturating_mul(block_chunks);
-            covered |= bao_tree::ChunkRanges::from(
-                bao_tree::ChunkNum(start)..bao_tree::ChunkNum(start.saturating_add(block_chunks)),
-            );
-        }
+    for blocks in coverages.iter().flat_map(decdn_protocol::Coverage::ranges) {
+        covered |= bao_tree::ChunkRanges::from(chunk(blocks.start)..chunk(blocks.end));
     }
     gap.difference(&covered)
 }

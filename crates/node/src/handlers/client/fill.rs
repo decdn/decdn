@@ -79,13 +79,15 @@ impl ClientHandler {
 
     /// The coverage a miss of `req` that asks for no pull-through refuses
     /// with: the discovery blocks the store holds whole, so a partial holder
-    /// still reads as a holder of those blocks. The span the request asked
+    /// still reads as a holder of those blocks. When the store holds more runs
+    /// of blocks than an answer names, the runs that meet the requested span
+    /// rank first ([`Coverage::advertised`]). The span the request asked
     /// for is a miss, so the held blocks do not cover it; a coverage that
     /// would ([`decdn_protocol::client::StreamResponseExt::consistent_with`])
     /// is left out, and so is one a store read fails to give.
     pub(super) async fn miss_coverage(&self, hash: Hash, req: &StreamRequest) -> Coverage {
-        let (held, size) = match self.cache.coverage_sized(hash).await {
-            Ok(sized) => sized,
+        let held = match self.cache.coverage(hash).await {
+            Ok(held) => held,
             Err(e) => {
                 tracing::debug!(
                     %hash,
@@ -95,10 +97,14 @@ impl ClientHandler {
                 return Coverage::empty();
             }
         };
-        let Some(size) = size else {
-            return Coverage::empty();
+        // The size is unknown here, so an open-ended request spans every block
+        // from its offset on.
+        let end = if req.byte_len == 0 {
+            u64::MAX
+        } else {
+            req.byte_offset.saturating_add(req.byte_len)
         };
-        let coverage = Coverage::for_wire(num_blocks(size), held.covered_blocks());
+        let coverage = held.advertised(Some(&byte_range_blocks(req.byte_offset, end)));
         let refusal = decdn_protocol::client::StreamResponseExt::refused(
             decdn_protocol::client::StreamError::NotFound,
             coverage.clone(),
@@ -123,8 +129,9 @@ impl ClientHandler {
     /// The node holds every byte of the span ([`Self::partial_hit_size`]), but
     /// the span can hold only part of a block, and the store counts a block
     /// only when it holds all of it. The span's blocks keep the answer
-    /// covering what it serves. A store read that fails leaves the span's
-    /// blocks alone.
+    /// covering what it serves, also when the store holds more runs of blocks
+    /// than an answer names ([`Coverage::advertised`]). A store read that fails
+    /// leaves the span's blocks alone.
     pub(super) async fn partial_hit_coverage(
         &self,
         hash: Hash,
@@ -146,16 +153,15 @@ impl ClientHandler {
                 .saturating_add(req.byte_len)
                 .min(total_bytes)
         };
-        let span = byte_range_blocks(req.byte_offset, end).filter_map(|i| u32::try_from(i).ok());
-        Coverage::for_wire(num_blocks(total_bytes), held.covered_blocks().chain(span))
+        let span = byte_range_blocks(req.byte_offset, end);
+        held.union(&Coverage::from_ranges(Some(span.clone())))
+            .advertised(Some(&span))
     }
 }
 
 /// The coverage a node answers with when it serves every block of a
 /// `total_bytes`-byte blob: a complete hit, an own-origin fill or a
-/// pull-through. Cut at the wire bound ([`Coverage::for_wire`]), so a blob
-/// past `MAX_DISCOVERABLE_BLOB_BYTES` still gets an answer the payer decodes.
+/// pull-through.
 pub(super) fn full_coverage(total_bytes: u64) -> Coverage {
-    let blocks = num_blocks(total_bytes);
-    Coverage::for_wire(blocks, 0..blocks)
+    Coverage::full(num_blocks(total_bytes))
 }
