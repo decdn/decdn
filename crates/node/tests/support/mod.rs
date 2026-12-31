@@ -657,16 +657,6 @@ pub(crate) fn set_pool_view(
     }
 }
 
-/// Set the operator share of the handler's one pool.
-pub(crate) fn set_operator_shares(
-    deps: &mut ClientHandlerDeps,
-    shares: decdn_node::fee_shares::OperatorShares,
-) {
-    if let Some(pool) = deps.pools.first_mut() {
-        pool.operator_shares = shares;
-    }
-}
-
 /// The required-deps [`ClientHandlerDeps`] shared by the builders — every
 /// optional wiring hook left `None`. Callers set the optionals they need.
 #[allow(clippy::too_many_arguments)]

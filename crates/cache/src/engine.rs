@@ -4395,11 +4395,10 @@ impl CacheEngine {
         self.inner.frequency.store(Arc::new(Some(est)));
     }
 
-    /// Whether a shared frequency estimator is installed (ADR 040 / ADR 041).
-    /// Introspection for bring-up wiring tests: the estimator is shared by any
-    /// consumer that needs a heat signal — `tinylfu` eviction/admission and the
-    /// `margin` serve-economics policy — so this only reports whether *some*
-    /// consumer requested one, not which.
+    /// Whether a shared frequency estimator is installed (ADR 040).
+    /// Introspection for bring-up wiring tests: `tinylfu` eviction and admission
+    /// share the estimator, so this reports whether either requested one, not
+    /// which.
     #[cfg(any(test, feature = "test-util"))]
     #[must_use]
     pub fn has_frequency_estimator(&self) -> bool {

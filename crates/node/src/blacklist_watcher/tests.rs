@@ -78,7 +78,6 @@ async fn enforcer() -> anyhow::Result<(tempfile::TempDir, CacheEngine, Enforcer)
     let cache = CacheEngine::open(tmp.path(), Vec::new(), 1).await?;
     let enforcer = Enforcer::new(
         cache.clone(),
-        Arc::new(WarmingAllowance::new(1000, 0)),
         crate::dht::attestation::test_support::self_signing(),
     );
     Ok((tmp, cache, enforcer))

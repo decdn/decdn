@@ -88,8 +88,7 @@ enum Pulled {
     /// The pull leg filled the whole blob into the cache.
     Filled,
     /// The pull leg ended without the blob, for a reason that is not this
-    /// node's fault: a clean miss, a candidate above the buy ceiling, a
-    /// funding gap, or a fill that ended short.
+    /// node's fault: a clean miss, a funding gap, or a fill that ended short.
     Missed,
 }
 
@@ -789,8 +788,7 @@ struct FixtureDiscovery {
     /// `NodeOriginConfig::open_fanout`: how many peers one discovery round may
     /// open.
     open_fanout: usize,
-    /// `NodeOriginConfig::max_rate_per_mb`: the absolute per-MB ceiling, `0`
-    /// for none.
+    /// `NodeOriginConfig::max_rate_per_mb`: the buy ceiling (ADR 041).
     max_rate_per_mb: u64,
     /// The node's attestation store, for a test that reads it. `None` takes the
     /// self-signing fixture.
@@ -809,7 +807,7 @@ impl FixtureDiscovery {
             dht_peers: Vec::new(),
             own_records: empty_record_store(),
             open_fanout: 5,
-            max_rate_per_mb: 0,
+            max_rate_per_mb: u64::MAX,
             attestations: None,
         }
     }
@@ -909,16 +907,6 @@ async fn build_origin_with_discovery(
             // only ever spent when a test deliberately withholds settlement.
             upstream_pool_refresh: Duration::from_millis(50),
             lookup: decdn_node::dht::LookupConfig::default(),
-            serve_economics: std::sync::Arc::new(decdn_node::serve_economics::OffPolicy),
-            operator_shares: decdn_node::fee_shares::OperatorShares::new(6000),
-            frequency_estimator: None,
-            sell_rate_base: 0,
-            // A budget far larger than any test's buy cost, so these fixtures warm
-            // freely and the ADR 041 gate never changes their behaviour.
-            warming: std::sync::Arc::new(decdn_node::warming_allowance::WarmingAllowance::new(
-                1_000_000_000,
-                0,
-            )),
         },
         ledgers: Arc::new(decdn_node::buyer_ledgers::BuyerLedgers::default()),
         wedged_providers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -1073,22 +1061,12 @@ async fn build_origin_multi_hash(
             stall_window: stall_timeout,
             min_throughput_bps: 0,
             max_blob_size_bytes: 0,
-            max_rate_per_mb: 0,
+            max_rate_per_mb: u64::MAX,
             // Short, so a post-recovery settle wait cannot dominate a test's wall
             // clock. The fixtures accept the re-open immediately, so the window is
             // only ever spent when a test deliberately withholds settlement.
             upstream_pool_refresh: Duration::from_millis(50),
             lookup: decdn_node::dht::LookupConfig::default(),
-            serve_economics: std::sync::Arc::new(decdn_node::serve_economics::OffPolicy),
-            operator_shares: decdn_node::fee_shares::OperatorShares::new(6000),
-            frequency_estimator: None,
-            sell_rate_base: 0,
-            // A budget far larger than any test's buy cost, so these fixtures warm
-            // freely and the ADR 041 gate never changes their behaviour.
-            warming: std::sync::Arc::new(decdn_node::warming_allowance::WarmingAllowance::new(
-                1_000_000_000,
-                0,
-            )),
         },
         ledgers: Arc::new(decdn_node::buyer_ledgers::BuyerLedgers::default()),
         wedged_providers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -1605,19 +1583,9 @@ async fn large_blob_fills_via_streaming_pull() -> Result<()> {
             stall_window: DEFAULT_TEST_PULL_DEADLINES.1,
             min_throughput_bps: 0,
             max_blob_size_bytes: 0,
-            max_rate_per_mb: 0,
+            max_rate_per_mb: u64::MAX,
             upstream_pool_refresh: Duration::from_millis(50),
             lookup: decdn_node::dht::LookupConfig::default(),
-            serve_economics: std::sync::Arc::new(decdn_node::serve_economics::OffPolicy),
-            operator_shares: decdn_node::fee_shares::OperatorShares::new(6000),
-            frequency_estimator: None,
-            sell_rate_base: 0,
-            // A budget far larger than any test's buy cost, so these fixtures warm
-            // freely and the ADR 041 gate never changes their behaviour.
-            warming: std::sync::Arc::new(decdn_node::warming_allowance::WarmingAllowance::new(
-                1_000_000_000,
-                0,
-            )),
         },
         ledgers: Arc::new(decdn_node::buyer_ledgers::BuyerLedgers::default()),
         wedged_providers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -11044,22 +11012,12 @@ async fn two_concurrent_pulls_to_one_provider_share_the_lane_ledger() -> Result<
             stall_window: DEFAULT_TEST_PULL_DEADLINES.1,
             min_throughput_bps: 0,
             max_blob_size_bytes: 0,
-            max_rate_per_mb: 0,
+            max_rate_per_mb: u64::MAX,
             // Short, so a post-recovery settle wait cannot dominate a test's wall
             // clock. The fixtures accept the re-open immediately, so the window is
             // only ever spent when a test deliberately withholds settlement.
             upstream_pool_refresh: Duration::from_millis(50),
             lookup: decdn_node::dht::LookupConfig::default(),
-            serve_economics: std::sync::Arc::new(decdn_node::serve_economics::OffPolicy),
-            operator_shares: decdn_node::fee_shares::OperatorShares::new(6000),
-            frequency_estimator: None,
-            sell_rate_base: 0,
-            // A budget far larger than any test's buy cost, so these fixtures warm
-            // freely and the ADR 041 gate never changes their behaviour.
-            warming: std::sync::Arc::new(decdn_node::warming_allowance::WarmingAllowance::new(
-                1_000_000_000,
-                0,
-            )),
         },
         ledgers: Arc::new(decdn_node::buyer_ledgers::BuyerLedgers::default()),
         wedged_providers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -12339,22 +12297,12 @@ async fn a_candidate_cache_hit_drops_a_provider_no_longer_admitted() -> Result<(
             stall_window: DEFAULT_TEST_PULL_DEADLINES.1,
             min_throughput_bps: 0,
             max_blob_size_bytes: 0,
-            max_rate_per_mb: 0,
+            max_rate_per_mb: u64::MAX,
             // Short, so a post-recovery settle wait cannot dominate a test's wall
             // clock. The fixtures accept the re-open immediately, so the window is
             // only ever spent when a test deliberately withholds settlement.
             upstream_pool_refresh: Duration::from_millis(50),
             lookup: decdn_node::dht::LookupConfig::default(),
-            serve_economics: std::sync::Arc::new(decdn_node::serve_economics::OffPolicy),
-            operator_shares: decdn_node::fee_shares::OperatorShares::new(6000),
-            frequency_estimator: None,
-            sell_rate_base: 0,
-            // A budget far larger than any test's buy cost, so these fixtures warm
-            // freely and the ADR 041 gate never changes their behaviour.
-            warming: std::sync::Arc::new(decdn_node::warming_allowance::WarmingAllowance::new(
-                1_000_000_000,
-                0,
-            )),
         },
         ledgers: Arc::new(decdn_node::buyer_ledgers::BuyerLedgers::default()),
         wedged_providers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -13814,720 +13762,330 @@ async fn a_long_pull_recovers_again_after_verified_progress() -> Result<()> {
 }
 
 // ===========================================================================
-// ADR 041 — buy-side serve-economics gate + warming allowance.
+// ADR 041 — the buy ceiling.
 // ===========================================================================
 
-/// Provision B's `NodeOrigin` exactly like [`build_origin_with_discovery_caches`] but
-/// with a caller-chosen ADR 041 serve-economics policy, operator fee-share, base
-/// sell rate, and a SHARED [`decdn_node::warming_allowance::WarmingAllowance`] the
-/// test seeds/spends before the miss. Live open + fresh caches, single provider.
-/// `frequency_estimator` lets a test pin the `margin` policy's heat input
-/// directly (standing in for the real observe-on-serve heat signal) instead of
-/// driving real traffic to raise it; `None` reads cold (heat 0) like production
-/// with no admission/eviction policy consuming an estimator.
-#[allow(clippy::too_many_arguments, clippy::expect_used)]
-async fn build_origin_economics(
-    ep_b: &iroh::Endpoint,
-    b_dht: DhtNodeId,
-    buyer: Arc<dyn PoolOpener>,
-    local_rep: &Arc<LocalReputation>,
-    metrics: &Arc<Metrics>,
-    providers: Vec<DhtNodeId>,
-    serve_economics: Arc<dyn decdn_node::serve_economics::ServeEconomicsPolicy>,
-    operator_bps: u16,
-    sell_rate_base: u64,
-    warming: Arc<decdn_node::warming_allowance::WarmingAllowance>,
-    frequency_estimator: Option<Arc<dyn decdn_cache::FrequencyEstimator>>,
-) -> (NodeOrigin, CacheEngine, tempfile::TempDir) {
-    let participants = ConfigParticipatingSet::new(providers.iter().copied().collect());
-    let mut dir = HashMap::new();
-    dir.insert(U256::ZERO, providers);
-    let (engine, engine_tmp) = throwaway_engine()
-        .await
-        .expect("throwaway engine for the economics fixture");
-    let origin = NodeOrigin::new();
-    origin.provision(NodeOriginDeps {
-        endpoint: ep_b.clone(),
-        connections: decdn_client::Connections::with_options(
-            ep_b.clone(),
-            decdn_protocol::ALPN_CLIENT,
-            Some(tokio::runtime::Handle::current()),
-            None,
-        ),
-        dht_connections: decdn_client::Connections::with_options(
-            ep_b.clone(),
-            decdn_protocol::ALPN_DHT,
-            Some(tokio::runtime::Handle::current()),
-            None,
-        ),
-        routing_table: Arc::new(Mutex::new(RoutingTable::new(b_dht))),
-        record_store: empty_record_store(),
-        participating_set: Arc::new(participants) as Arc<dyn ParticipatingSet>,
-        attestations: test_support::self_signing(),
-        origin_directory: Arc::new(StaticOriginDirectory::new(dir)) as Arc<dyn OriginDirectory>,
-        buyer,
-        buyer_pool: buyer_pool(),
-        self_id: b_dht,
-        stream_domain: stream_domain(),
-        bind_domain: binding_dom(),
-        local_rep: Arc::clone(local_rep),
-        negative_cache: NegativeCandidateCache::new(),
-        candidate_cache: CandidateCache::new(),
-        metrics: Arc::clone(metrics),
-        registry_regions: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
-        config: NodeOriginConfig {
-            open_fanout: 5,
-            // Generous by intent, like [`DEFAULT_TEST_PULL_DEADLINES`]: a loaded
-            // runner must not end a pull this fixture is not measuring.
-            pull_timeout: DEFAULT_TEST_PULL_DEADLINES.0,
-            stall_window: DEFAULT_TEST_PULL_DEADLINES.1,
-            min_throughput_bps: 0,
-            max_blob_size_bytes: 0,
-            max_rate_per_mb: 0,
-            upstream_pool_refresh: Duration::from_millis(50),
-            lookup: decdn_node::dht::LookupConfig::default(),
-            serve_economics,
-            operator_shares: decdn_node::fee_shares::OperatorShares::new(operator_bps),
-            frequency_estimator,
-            sell_rate_base,
-            warming,
-        },
-        ledgers: Arc::new(decdn_node::buyer_ledgers::BuyerLedgers::default()),
-        wedged_providers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        engine: engine.clone(),
-    });
-    (origin, engine, engine_tmp)
+/// What one upstream of a [`CeilingNode`] charges node B.
+#[derive(Clone, Copy)]
+enum Quote {
+    /// This rate per MB.
+    Rate(u64),
+    /// Zero: the upstream lists node B in its `payment.free_peers`.
+    FreePeer,
 }
 
-// ===========================================================================
-// ADR 041 — integration + adversarial coverage.
-// ===========================================================================
-
-/// A frequency estimator pinned to one fixed value, so a test can drive the
-/// `margin` policy's heat input directly (`N̂ = clamp(round(discount·heat), 1,
-/// n_max)`) rather than having to generate enough real observe-on-serve traffic
-/// to earn it. Standing in for "heat is already this high", not a production
-/// shortcut — the production rule (heat rises only from real serves) is
-/// untouched by this fixture.
-#[derive(Debug)]
-struct FixedHeat(u32);
-
-impl decdn_cache::FrequencyEstimator for FixedHeat {
-    fn observe(&self, _hash: Hash) {}
-
-    fn estimate(&self, _hash: Hash) -> u32 {
-        self.0
-    }
+/// Node B with a buy ceiling, over upstreams that each hold one blob whole. B
+/// counts the blob as popular: its frequency estimator has seen hundreds of
+/// hits.
+struct CeilingNode {
+    hash: Hash,
+    origin: NodeOrigin,
+    engine: CacheEngine,
+    b_id: iroh::PublicKey,
+    ep_b: iroh::Endpoint,
+    addr_b: std::net::SocketAddr,
+    b_metrics: Arc<Metrics>,
+    /// Each upstream's operator, in the order of the quotes.
+    operators: Vec<Address>,
+    recorded: Arc<Mutex<Vec<ProgressEntry>>>,
+    upstreams: Vec<(tokio::task::JoinHandle<()>, iroh::Endpoint)>,
+    _dirs: Vec<tempfile::TempDir>,
 }
 
-/// Attack A (over-market loss bound): a malicious upstream quotes AT the
-/// `margin` policy's amortized ceiling itself, with `heat` pinned (via
-/// [`FixedHeat`], standing in for the real observe-on-serve heat signal) so `N̂ =
-/// n_max`. At exactly that price the buy is NOT flagged speculative — the quote
-/// sits AT the amortized floor, not above it — so the warming allowance is
-/// never touched by this buy at all. That untracked zone is exactly what this
-/// test bounds directly against the real ledger, rather than against
-/// `WarmingAllowance` state that the attack never reaches.
-///
-/// Only ONE resale is realized (one downstream client fetch), so the buyer's
-/// measured loss — what B paid A minus the operator margin B recovered on that
-/// one resale — must not exceed `(operator_bps / 10_000) · P_sell · (n_max − 1)`
-/// per whole MB of wire delivered: the gap between paying for `n_max` expected
-/// resales (the heat-implied justification for the price) and recovering the
-/// margin of just one.
-#[tokio::test(flavor = "multi_thread")]
-#[allow(clippy::expect_used, clippy::too_many_lines)]
-async fn attack_a_over_market_loss_is_bounded() -> Result<()> {
-    const N_MAX: u32 = 64;
-    const DISCOUNT_BPS: u32 = 5000;
-    // round(0.5 * 128) == 64 == N_MAX: pins N_hat exactly at the clamp ceiling.
-    const HEAT: u32 = 128;
-    const OP_BPS: u16 = 6000;
-    // P_sell per MB. Kept well under `MAX_RATE_PER_MB` (1000) so the amortized
-    // ceiling below stays a quotable wire rate: the attack quotes AT that
-    // ceiling, so it must be <= the wire cap or the quote could never be signed.
-    const SELL: u64 = 25;
-    // amortized = op_bps * n_max * sell / 10_000 — the ceiling a malicious
-    // upstream can quote AT without ever tripping the speculative flag.
-    // = 6000 * 64 * 25 / 10_000 = 960, under the 1000 wire cap.
-    const QUOTE_A: u64 = (OP_BPS as u64) * (N_MAX as u64) * SELL / 10_000;
-    const LEDGER_DEPOSIT: u64 = 1_000_000_000;
+impl CeilingNode {
+    /// Bring up one upstream per entry of `quotes`, and node B with
+    /// `cache.max_rate_per_mb` resolved to `ceiling`.
+    async fn start(quotes: &[Quote], ceiling: u64) -> Result<Self> {
+        let payload = vec![0xADu8; PAYLOAD_LEN];
+        let hash = support::register_payload(&payload);
+        let b_sk = fresh_key();
+        let b_id = b_sk.public();
+        let (ep_b, addr_b) = local_endpoint(b_sk, vec![ALPN_CLIENT.to_vec()]).await?;
+        let b_buyer = Arc::new(PrivateKeySigner::random());
+        let pool_id = B256::repeat_byte(0xA9);
+        let domains = HandlerDomains {
+            stream_dom: stream_domain(),
+            voucher: voucher_dom(),
+            binding: binding_dom(),
+        };
 
-    let payload = vec![0xADu8; PAYLOAD_LEN];
-    let hash = support::register_payload(&payload);
-    let total_bytes = u64::try_from(PAYLOAD_LEN).unwrap_or(u64::MAX);
-
-    // --- Node A: the malicious upstream, quoting the ceiling exactly. -------
-    let (cache_a, hash_a, _tmp_a) = cache_with_blob(&payload).await?;
-    anyhow::ensure!(hash_a == hash, "fixture hash mismatch");
-    let a_sk = fresh_key();
-    let a_id = a_sk.public();
-    let a_eth = Arc::new(PrivateKeySigner::random());
-    let b_buyer = Arc::new(PrivateKeySigner::random());
-    let ab_pool_id = B256::repeat_byte(0xA9);
-    let store_a = Arc::new(MemoryPoolStateStore::new());
-    store_a.record(&LaneState::hydrate(
-        ab_pool_id,
-        b_buyer.address(),
-        a_eth.address(),
-        U256::from(LEDGER_DEPOSIT),
-        u64::MAX,
-        U256::ZERO,
-        None,
-        decdn_incentive::LaneChain::NONE,
-    ))?;
-    let a_metrics = Arc::new(Metrics::new());
-    let a_limiter = permissive_limiter(&a_metrics);
-    let domains = HandlerDomains {
-        stream_dom: stream_domain(),
-        voucher: voucher_dom(),
-        binding: binding_dom(),
-    };
-    let handler_a = build_handler_full(
-        a_id,
-        &a_eth,
-        &a_metrics,
-        a_limiter,
-        cache_a,
-        store_a as Arc<dyn PoolStateStore>,
-        QUOTE_A,
-        &domains,
-        16,
-    )?;
-    let (ep_a, addr_a) = local_endpoint(a_sk, vec![ALPN_CLIENT.to_vec()]).await?;
-    let task_a = spawn_a_server(ep_a.clone(), handler_a);
-
-    // --- Node B: buys via NodeOrigin with heat pinned to N_MAX. -------------
-    let b_sk = fresh_key();
-    let b_id = b_sk.public();
-    let (ep_b, addr_b) = local_endpoint(b_sk, vec![ALPN_CLIENT.to_vec()]).await?;
-    learn_addr(&ep_b, EndpointAddr::new(a_id).with_ip_addr(addr_a)).await?;
-
-    let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
-    let b_metrics = Arc::new(Metrics::new());
-    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
-    let warming = Arc::new(decdn_node::warming_allowance::WarmingAllowance::new(
-        LEDGER_DEPOSIT,
-        0,
-    ));
-    let serve_economics = Arc::new(decdn_node::serve_economics::MarginPolicy::new(
-        DISCOUNT_BPS,
-        N_MAX,
-    )) as Arc<dyn decdn_node::serve_economics::ServeEconomicsPolicy>;
-    let recorded: Arc<Mutex<Vec<ProgressEntry>>> = Arc::new(Mutex::new(Vec::new()));
-    let buyer = Arc::new(StubOpener {
-        pool_id: ab_pool_id,
-        deposit: U256::from(LEDGER_DEPOSIT),
-        signer: Arc::clone(&b_buyer),
-        voucher_domain: voucher_dom(),
-        recorded: Arc::clone(&recorded),
-    }) as Arc<dyn PoolOpener>;
-    let (origin, engine, _engine_tmp) = build_origin_economics(
-        &ep_b,
-        DhtNodeId::from_bytes(*b_id.as_bytes()),
-        buyer,
-        &local_rep,
-        &b_metrics,
-        providers,
-        serve_economics,
-        OP_BPS,
-        SELL,
-        Arc::clone(&warming),
-        Some(Arc::new(FixedHeat(HEAT)) as Arc<dyn decdn_cache::FrequencyEstimator>),
-    )
-    .await;
-
-    // The pull leg runs the FULL buy and admits the bytes into B's cache —
-    // needed here so the downstream resale below actually has something to
-    // serve.
-    let bought = tokio::time::timeout(Duration::from_secs(20), pull(&origin, hash))
-        .await
-        .map_err(|_| anyhow::anyhow!("origin fetch never returned"))?
-        .map_err(|e| anyhow::anyhow!("origin fetch: {e}"))?;
-    anyhow::ensure!(
-        matches!(bought, Pulled::Filled),
-        "the attack quotes AT the ceiling; the gate must admit it, got {bought:?}"
-    );
-    anyhow::ensure!(
-        support::fetch_blob(&engine, hash).await?.as_ref() == payload.as_slice(),
-        "B's cache must hold the bought bytes"
-    );
-
-    // --- Downstream: ONE real client resells the blob at market. ------------
-    let b_eth = Arc::new(PrivateKeySigner::random());
-    let client_signer = Arc::new(PrivateKeySigner::random());
-    let b_pool_id = B256::repeat_byte(0xB9);
-    let store_b = Arc::new(MemoryPoolStateStore::new());
-    let b_lane = decdn_incentive::LaneKey {
-        pool_id: b_pool_id,
-        signer: client_signer.address(),
-        provider: b_eth.address(),
-    };
-    store_b.record(&LaneState::hydrate(
-        b_pool_id,
-        client_signer.address(),
-        b_eth.address(),
-        U256::from(LEDGER_DEPOSIT),
-        u64::MAX,
-        U256::ZERO,
-        None,
-        decdn_incentive::LaneChain::NONE,
-    ))?;
-    let handler_b = build_handler_full_configured(
-        b_id,
-        &b_eth,
-        &b_metrics,
-        permissive_limiter(&b_metrics),
-        engine,
-        store_b.clone() as Arc<dyn PoolStateStore>,
-        SELL,
-        &domains,
-        16,
-        |deps| {
-            deps.warming_credit = Arc::new(
-                decdn_node::warming_allowance::DirectWarmingCreditSink::new(Arc::clone(&warming)),
-            );
-            support::set_operator_shares(deps, decdn_node::fee_shares::OperatorShares::new(OP_BPS));
-        },
-    )?;
-    let task_b = spawn_server(ep_b.clone(), handler_b);
-
-    let client_sk = fresh_key();
-    let client_id = client_sk.public();
-    let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-    let target_b = EndpointAddr::new(b_id).with_ip_addr(addr_b);
-    let binding = decdn_client::sign_client_binding(
-        &client_signer,
-        B256::from(*client_id.as_bytes()),
-        &binding_dom(),
-    )?;
-    let ctx_client_to_b = PoolContext {
-        pool_id: b_pool_id,
-        provider: b_eth.address(),
-        deposit: U256::from(LEDGER_DEPOSIT),
-        client_signer: Arc::clone(&client_signer),
-        voucher_domain: voucher_dom(),
-        prior_bytes_delivered: U256::ZERO,
-        prior_amount: U256::ZERO,
-        client_binding: Some(binding),
-        capability: None,
-    };
-    let got = decdn_client::stream_fetch(
-        &client_ep,
-        target_b,
-        &ctx_client_to_b,
-        &stream_domain(),
-        *hash.as_bytes(),
-        0,
-        now_us(),
-        Duration::from_secs(20),
-    )
-    .await?;
-    anyhow::ensure!(got.as_ref() == payload.as_slice(), "resale bytes mismatch");
-
-    // --- Measure: what B paid A, vs. the margin it recovered on the resale. --
-    let paid_out = progress_log(&recorded)?
-        .last()
-        .copied()
-        .map(|(_, _, amount)| amount)
-        .ok_or_else(|| anyhow::anyhow!("B never recorded a payment to A"))?;
-    let paid_in = store_b
-        .get(b_lane)?
-        .ok_or_else(|| anyhow::anyhow!("B<->client lane vanished"))?
-        .last_amount();
-    let margin_recovered = paid_in.saturating_mul(U256::from(OP_BPS)) / U256::from(10_000u64);
-    let loss = paid_out.saturating_sub(margin_recovered);
-
-    let wire = support::bao_wire_len_whole(total_bytes);
-    let mb_wire = wire.div_ceil(MB_BYTES);
-    let bound = U256::from(OP_BPS) * U256::from(SELL) * U256::from(u64::from(N_MAX) - 1)
-        / U256::from(10_000u64)
-        * U256::from(mb_wire);
-    anyhow::ensure!(
-        loss <= bound,
-        "Attack A loss bound violated: paid_out {paid_out}, paid_in {paid_in}, margin \
-         recovered {margin_recovered}, measured loss {loss} > bound {bound} \
-         (op_bps/10_000 * sell * (n_max-1) * {mb_wire} MB)"
-    );
-    // Sanity: the attack IS lossy — else the bound above is vacuous.
-    anyhow::ensure!(
-        loss > U256::ZERO,
-        "the attack must be genuinely lossy for the bound above to mean anything, \
-         got paid_out {paid_out}, margin_recovered {margin_recovered}"
-    );
-
-    shutdown([task_a, task_b], [&client_ep, &ep_b, &ep_a]).await?;
-    Ok(())
-}
-
-/// One ADR 041 Attack-B cycle: source `a_sk` (its identity persists across
-/// calls that clone the same key in, so its warming bucket persists too) holds
-/// a blob distinguished by `salt` (distinct content ⇒ distinct hash and pool
-/// ids), quoted at `quote`. B buys it through `NodeOrigin` sharing `warming`
-/// with the caller, then — only if the buy was admitted — serves it downstream
-/// to `serves` distinct one-shot clients from the SAME cache (no re-buy: the
-/// blob is already admitted).
-///
-/// Returns `(admitted, metrics)`: `admitted` is whether the buy was let
-/// through ([`pull`]'s `Pulled::Filled`); a refused buy
-/// skips serving (there is nothing bought to serve). [`pull`] collapses
-/// `PullMiss::BelowMargin` and a clean miss to the same wire-identical
-/// `NotFound`, so a caller that needs to confirm a refusal was specifically the
-/// ADR 041 gate (not e.g. an unrelated transport fault) reads `metrics`'
-/// `serve_economics_refused_total` back.
-#[allow(
-    clippy::too_many_arguments,
-    clippy::expect_used,
-    clippy::too_many_lines
-)]
-async fn attack_b_attempt(
-    a_sk: iroh::SecretKey,
-    salt: u8,
-    quote: u64,
-    sell: u64,
-    op_bps: u16,
-    discount_bps: u32,
-    n_max: u32,
-    warming: &Arc<decdn_node::warming_allowance::WarmingAllowance>,
-    serves: u32,
-) -> Result<(bool, Arc<Metrics>)> {
-    const LEDGER_DEPOSIT: u64 = 1_000_000_000;
-    let payload = vec![salt; PAYLOAD_LEN];
-    let hash = support::register_payload(&payload);
-
-    let (cache_a, hash_a, _tmp_a) = cache_with_blob(&payload).await?;
-    anyhow::ensure!(hash_a == hash, "fixture hash mismatch");
-    let a_id = a_sk.public();
-    let a_eth = Arc::new(PrivateKeySigner::random());
-    let b_buyer = Arc::new(PrivateKeySigner::random());
-    let ab_pool_id = B256::repeat_byte(salt);
-    let store_a = Arc::new(MemoryPoolStateStore::new());
-    store_a.record(&LaneState::hydrate(
-        ab_pool_id,
-        b_buyer.address(),
-        a_eth.address(),
-        U256::from(LEDGER_DEPOSIT),
-        u64::MAX,
-        U256::ZERO,
-        None,
-        decdn_incentive::LaneChain::NONE,
-    ))?;
-    let a_metrics = Arc::new(Metrics::new());
-    let a_limiter = permissive_limiter(&a_metrics);
-    let domains = HandlerDomains {
-        stream_dom: stream_domain(),
-        voucher: voucher_dom(),
-        binding: binding_dom(),
-    };
-    let handler_a = build_handler_full(
-        a_id,
-        &a_eth,
-        &a_metrics,
-        a_limiter,
-        cache_a,
-        store_a as Arc<dyn PoolStateStore>,
-        quote,
-        &domains,
-        16,
-    )?;
-    let (ep_a, addr_a) = local_endpoint(a_sk, vec![ALPN_CLIENT.to_vec()]).await?;
-    let task_a = spawn_a_server(ep_a.clone(), handler_a);
-
-    let b_sk = fresh_key();
-    let b_id = b_sk.public();
-    let (ep_b, addr_b) = local_endpoint(b_sk, vec![ALPN_CLIENT.to_vec()]).await?;
-    learn_addr(&ep_b, EndpointAddr::new(a_id).with_ip_addr(addr_a)).await?;
-
-    let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
-    let b_metrics = Arc::new(Metrics::new());
-    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
-    let serve_economics = Arc::new(decdn_node::serve_economics::MarginPolicy::new(
-        discount_bps,
-        n_max,
-    )) as Arc<dyn decdn_node::serve_economics::ServeEconomicsPolicy>;
-    let buyer = Arc::new(StubOpener {
-        pool_id: ab_pool_id,
-        deposit: U256::from(LEDGER_DEPOSIT),
-        signer: Arc::clone(&b_buyer),
-        voucher_domain: voucher_dom(),
-        recorded: Arc::new(Mutex::new(Vec::new())),
-    }) as Arc<dyn PoolOpener>;
-    let (origin, engine, _engine_tmp) = build_origin_economics(
-        &ep_b,
-        DhtNodeId::from_bytes(*b_id.as_bytes()),
-        buyer,
-        &local_rep,
-        &b_metrics,
-        providers,
-        serve_economics,
-        op_bps,
-        sell,
-        Arc::clone(warming),
-        None,
-    )
-    .await;
-
-    // The pull leg runs the full buy and admits the bytes into
-    // B's cache, needed so a refused-vs-admitted
-    // flood attempt can go on to actually serve downstream when admitted.
-    // Whether a refusal was specifically the ADR 041 gate (`BelowMargin`, wire-
-    // identical to a clean miss) is read back from `serve_economics_refused`,
-    // since `pull` maps both to `Pulled::Missed`.
-    let bought = tokio::time::timeout(Duration::from_secs(20), pull(&origin, hash))
-        .await
-        .map_err(|_| anyhow::anyhow!("origin fetch never returned"))?
-        .map_err(|e| anyhow::anyhow!("origin fetch: {e}"))?;
-    let admitted = matches!(bought, Pulled::Filled);
-
-    if admitted && serves > 0 {
-        let b_eth = Arc::new(PrivateKeySigner::random());
-        let store_b = Arc::new(MemoryPoolStateStore::new());
-        let mut lanes = Vec::new();
-        for i in 0..serves {
-            let client_signer = Arc::new(PrivateKeySigner::random());
-            let mut pool_id_bytes = [0u8; 32];
-            pool_id_bytes[0] = salt;
-            pool_id_bytes[1] = u8::try_from(i).unwrap_or(0xFF);
-            let pool_id = B256::from(pool_id_bytes);
-            store_b.record(&LaneState::hydrate(
+        let mut providers = Vec::new();
+        let mut operators = Vec::new();
+        let mut upstreams = Vec::new();
+        let mut dirs = Vec::new();
+        for quote in quotes {
+            let (cache, _, dir) = cache_with_blob(&payload).await?;
+            let sk = fresh_key();
+            let id = sk.public();
+            let eth = Arc::new(PrivateKeySigner::random());
+            let store = MemoryPoolStateStore::new();
+            store.record(&LaneState::hydrate(
                 pool_id,
-                client_signer.address(),
-                b_eth.address(),
-                U256::from(LEDGER_DEPOSIT),
+                b_buyer.address(),
+                eth.address(),
+                U256::from(DEPOSIT_MICRO_USDC),
                 u64::MAX,
                 U256::ZERO,
                 None,
                 decdn_incentive::LaneChain::NONE,
             ))?;
-            lanes.push((pool_id, client_signer));
+            let metrics = Arc::new(Metrics::new());
+            let (rate, free_peers) = match *quote {
+                Quote::Rate(rate) => (rate, HashSet::new()),
+                Quote::FreePeer => (RATE, HashSet::from([b_id])),
+            };
+            let handler = build_handler_full_configured(
+                id,
+                &eth,
+                &metrics,
+                permissive_limiter(&metrics),
+                cache,
+                Arc::new(store),
+                rate,
+                &domains,
+                16,
+                |deps| deps.free_peers.store(Arc::new(free_peers)),
+            )?;
+            let (ep, addr) = local_endpoint(sk, vec![ALPN_CLIENT.to_vec()]).await?;
+            upstreams.push((spawn_a_server(ep.clone(), handler), ep));
+            learn_addr(&ep_b, EndpointAddr::new(id).with_ip_addr(addr)).await?;
+            providers.push(DhtNodeId::from_bytes(*id.as_bytes()));
+            operators.push(eth.address());
+            dirs.push(dir);
         }
-        let handler_b = build_handler_full_configured(
-            b_id,
-            &b_eth,
+
+        let b_metrics = Arc::new(Metrics::new());
+        let (buyer, recorded) = stub_opener(pool_id, &b_buyer);
+        let (origin, engine, engine_dir) = build_origin_with_discovery(
+            &ep_b,
+            DhtNodeId::from_bytes(*b_id.as_bytes()),
+            buyer,
+            &Arc::new(LocalReputation::new(LocalReputationConfig::default())?),
             &b_metrics,
-            permissive_limiter(&b_metrics),
+            FixtureDiscovery {
+                max_rate_per_mb: ceiling,
+                ..FixtureDiscovery::directory_only(providers, U256::ZERO)
+            },
+            DEFAULT_TEST_PULL_DEADLINES.0,
+            DEFAULT_TEST_PULL_DEADLINES.1,
+            0,
+            NegativeCandidateCache::new(),
+            CandidateCache::new(),
+        )
+        .await;
+        dirs.push(engine_dir);
+        engine.set_frequency_estimator(Arc::new(
+            decdn_cache::policy::tinylfu::TinyLfuEstimator::new(262_144),
+        ));
+        for _ in 0..200 {
+            engine.observe_hit(hash);
+        }
+        Ok(Self {
+            hash,
+            origin,
             engine,
-            store_b as Arc<dyn PoolStateStore>,
-            sell,
-            &domains,
+            b_id,
+            ep_b,
+            addr_b,
+            b_metrics,
+            operators,
+            recorded,
+            upstreams,
+            _dirs: dirs,
+        })
+    }
+
+    /// Run B's pull leg for the blob.
+    async fn buy(&self) -> Result<TestPull> {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            self.origin.pull_for_test(self.hash),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("the pull never returned"))
+    }
+
+    /// The most B has signed to each upstream, in the order of the quotes.
+    fn paid(&self) -> Result<Vec<U256>> {
+        let log = progress_log(&self.recorded)?;
+        Ok(self
+            .operators
+            .iter()
+            .map(|operator| {
+                log.iter()
+                    .filter(|(provider, _, _)| provider == operator)
+                    .map(|(_, _, amount)| *amount)
+                    .max()
+                    .unwrap_or(U256::ZERO)
+            })
+            .collect())
+    }
+
+    async fn stop(self) -> Result<()> {
+        shutdown([], [&self.ep_b]).await?;
+        for (task, ep) in self.upstreams {
+            shutdown([task], [&ep]).await?;
+        }
+        Ok(())
+    }
+}
+
+/// ADR 041: a node buys at or below its ceiling and never above it, however
+/// popular the blob is. The refusal is the clean miss a blob with no holder
+/// gets, and pays nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quote_is_bought_only_at_or_below_the_ceiling() -> Result<()> {
+    for (quote, ceiling, bought) in [
+        (RATE, RATE, true),
+        (RATE + 1, RATE, false),
+        (RATE + 1, RATE * 2, true),
+        (RATE, RATE / 2, false),
+        (RATE / 2, RATE, true),
+        (1, 0, false),
+    ] {
+        let case = format!("quote {quote}, ceiling {ceiling}");
+        let node = CeilingNode::start(&[Quote::Rate(quote)], ceiling).await?;
+        let got = node.buy().await?;
+        let paid = node.paid()?;
+        if bought {
+            anyhow::ensure!(got == TestPull::Filled, "{case}: got {got:?}");
+            anyhow::ensure!(paid.iter().all(|p| *p > U256::ZERO), "{case}: {paid:?}");
+        } else {
+            anyhow::ensure!(
+                got == TestPull::Refused("clean_miss"),
+                "{case}: got {got:?}"
+            );
+            anyhow::ensure!(paid == [U256::ZERO], "{case}: {paid:?}");
+        }
+        assert_counter(
+            &node.b_metrics,
+            "node_pull_rate_above_ceiling_total",
+            u64::from(!bought),
+        )?;
+        node.stop().await?;
+    }
+    Ok(())
+}
+
+/// A source above the ceiling does not keep the node from a cheaper one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cheaper_source_is_bought_beside_one_above_the_ceiling() -> Result<()> {
+    let node = CeilingNode::start(&[Quote::Rate(RATE * 3), Quote::Rate(RATE / 2)], RATE).await?;
+    let got = node.buy().await?;
+    anyhow::ensure!(got == TestPull::Filled, "got {got:?}");
+    let paid = node.paid()?;
+    anyhow::ensure!(
+        matches!(paid.as_slice(), [dear, cheap] if dear.is_zero() && !cheap.is_zero()),
+        "only the cheaper source is paid, got {paid:?}"
+    );
+    node.stop().await
+}
+
+/// A zero quote (`payment.free_peers` on the upstream) is taken under any
+/// ceiling, a ceiling of zero included, and pays nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zero_quote_is_taken_under_any_ceiling() -> Result<()> {
+    for ceiling in [RATE, 0] {
+        let node = CeilingNode::start(&[Quote::FreePeer], ceiling).await?;
+        let got = node.buy().await?;
+        anyhow::ensure!(got == TestPull::Filled, "ceiling {ceiling}: got {got:?}");
+        anyhow::ensure!(node.paid()? == [U256::ZERO], "a free pull pays nothing");
+        node.stop().await?;
+    }
+    Ok(())
+}
+
+/// When every source quotes above the ceiling, the client gets the signed
+/// `NotFound` that a blob with no holder gets, so the refusal does not show
+/// the node's price limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_reads_not_found_when_every_source_is_above_the_ceiling() -> Result<()> {
+    let over = [Quote::Rate(RATE + 1), Quote::Rate(RATE * 2)];
+    for quotes in [&over[..], &[]] {
+        let mut node = CeilingNode::start(quotes, RATE).await?;
+        let b_eth = Arc::new(PrivateKeySigner::random());
+        let client_signer = Arc::new(PrivateKeySigner::random());
+        let pool_id = B256::repeat_byte(0xB9);
+        let store = MemoryPoolStateStore::new();
+        store.record(&LaneState::hydrate(
+            pool_id,
+            client_signer.address(),
+            b_eth.address(),
+            U256::from(DEPOSIT_MICRO_USDC),
+            u64::MAX,
+            U256::ZERO,
+            None,
+            decdn_incentive::LaneChain::NONE,
+        ))?;
+        let origin = Arc::new(std::mem::take(&mut node.origin));
+        let handler = build_handler_full_configured(
+            node.b_id,
+            &b_eth,
+            &node.b_metrics,
+            permissive_limiter(&node.b_metrics),
+            node.engine.clone(),
+            Arc::new(store),
+            RATE,
+            &HandlerDomains {
+                stream_dom: stream_domain(),
+                voucher: voucher_dom(),
+                binding: binding_dom(),
+            },
             16,
             |deps| {
-                deps.warming_credit =
-                    Arc::new(decdn_node::warming_allowance::DirectWarmingCreditSink::new(
-                        Arc::clone(warming),
-                    ));
-                support::set_operator_shares(
-                    deps,
-                    decdn_node::fee_shares::OperatorShares::new(op_bps),
-                );
+                deps.pull_through = Some(Duration::from_secs(20));
+                deps.pull_through_origin = Some(origin);
             },
         )?;
-        let task_b = spawn_server(ep_b.clone(), handler_b);
-        for (i, (pool_id, client_signer)) in lanes.into_iter().enumerate() {
-            let client_sk = fresh_key();
-            let client_id = client_sk.public();
-            let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-            let target_b = EndpointAddr::new(b_id).with_ip_addr(addr_b);
-            let binding = decdn_client::sign_client_binding(
+        let server = spawn_server(node.ep_b.clone(), handler);
+
+        let client_sk = fresh_key();
+        let client_id = client_sk.public();
+        let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
+        let ctx = PoolContext {
+            pool_id,
+            provider: b_eth.address(),
+            deposit: U256::from(DEPOSIT_MICRO_USDC),
+            client_signer: Arc::clone(&client_signer),
+            voucher_domain: voucher_dom(),
+            prior_bytes_delivered: U256::ZERO,
+            prior_amount: U256::ZERO,
+            client_binding: Some(decdn_client::sign_client_binding(
                 &client_signer,
                 B256::from(*client_id.as_bytes()),
                 &binding_dom(),
-            )?;
-            let ctx = PoolContext {
-                pool_id,
-                provider: b_eth.address(),
-                deposit: U256::from(LEDGER_DEPOSIT),
-                client_signer: Arc::clone(&client_signer),
-                voucher_domain: voucher_dom(),
-                prior_bytes_delivered: U256::ZERO,
-                prior_amount: U256::ZERO,
-                client_binding: Some(binding),
-                capability: None,
-            };
-            let got = decdn_client::stream_fetch(
-                &client_ep,
-                target_b,
-                &ctx,
-                &stream_domain(),
-                *hash.as_bytes(),
-                0,
-                now_us().saturating_add(i as u64),
-                Duration::from_secs(20),
-            )
-            .await?;
-            anyhow::ensure!(
-                got.as_ref() == payload.as_slice(),
-                "resale #{i} bytes mismatch"
-            );
-            shutdown([], [&client_ep]).await?;
-        }
-        shutdown([task_a, task_b], [&ep_b, &ep_a]).await?;
-        return Ok((admitted, b_metrics));
-    }
-
-    shutdown([task_a], [&ep_b, &ep_a]).await?;
-    Ok((admitted, b_metrics))
-}
-
-/// Attack B (per-source dud-flood bound + vindication): (a) flooding distinct
-/// at-market one-hit blobs from ONE source spends its warming allowance `B`
-/// down by each dud's loss. A single dud does not cut the source off — the
-/// budget covers it — but once the duds exhaust `B`, every FURTHER at-market
-/// cold buy from that same source refuses `BelowMargin` rather than buying. The
-/// buys run one at a time here, so exactly one buy overshoots zero; concurrent
-/// pulls from one source can each overshoot (see
-/// `WarmingAllowance::debit_speculative`). A second, independent source is
-/// completely untouched by the first source's flood. (b) A blob re-served twice
-/// from a source refunds its buy (serve-vindicated), so an honest, popular
-/// source keeps warming even from a mostly-spent allowance.
-#[tokio::test(flavor = "multi_thread")]
-#[allow(clippy::expect_used, clippy::too_many_lines)]
-async fn attack_b_dud_flood_is_bounded_and_vindication_works() -> Result<()> {
-    const N_MAX: u32 = 64;
-    const DISCOUNT_BPS: u32 = 5000;
-    const OP_BPS: u16 = 6000;
-    const SELL: u64 = 1000;
-    // heat 0 -> n_hat 1 -> amortized 600; a market quote of 1000 sits ABOVE the
-    // amortized floor, so a fresh (warm) source's buy is flagged speculative and
-    // debited the full buy cost — the regime this attack lives in.
-    const QUOTE_MARKET: u64 = 1000;
-    // `B` is exactly ONE market buy of the 1.5 MiB `PAYLOAD_LEN` blob, billed as
-    // 2 whole MB: a buy debits 1000·2 = 2000, and each downstream serve credits
-    // 600·2 = 1200.
-    // One dud served once leaves 1200 (still warm); a second, unserved dud
-    // takes the source to -800 (spent).
-    const BUDGET: u64 = 2000;
-
-    let warming = Arc::new(decdn_node::warming_allowance::WarmingAllowance::new(
-        BUDGET, 0,
-    ));
-
-    // Source A: the first buy is a dud — bought at market, served exactly once.
-    let src1_sk = fresh_key();
-    let src1_id = decdn_node::warming_allowance::SourceId::from_bytes(*src1_sk.public().as_bytes());
-    let (first_admitted, _) = attack_b_attempt(
-        src1_sk.clone(),
-        0xB1,
-        QUOTE_MARKET,
-        SELL,
-        OP_BPS,
-        DISCOUNT_BPS,
-        N_MAX,
-        &warming,
-        1,
-    )
-    .await?;
-    anyhow::ensure!(
-        first_admitted,
-        "the first (dud) at-market buy from a fresh source must be admitted"
-    );
-    anyhow::ensure!(
-        warming.available(src1_id),
-        "one dud (bought at market, served once) costs only its fee skim; the budget \
-         covers it and the source keeps warming"
-    );
-
-    // A second dud from the same source is still admitted, and it spends the
-    // budget: the source now reads as spent.
-    let (second_dud_admitted, _) = attack_b_attempt(
-        src1_sk.clone(),
-        0xB2,
-        QUOTE_MARKET,
-        SELL,
-        OP_BPS,
-        DISCOUNT_BPS,
-        N_MAX,
-        &warming,
-        0,
-    )
-    .await?;
-    anyhow::ensure!(
-        second_dud_admitted,
-        "a dud while the source's allowance is still positive must be admitted"
-    );
-    anyhow::ensure!(
-        !warming.available(src1_id),
-        "the duds must exhaust the budget and cut the source off"
-    );
-
-    // Flood: further distinct cold blobs from the SAME, spent source refuse
-    // BelowMargin at the amortized floor rather than buying — the loss stops.
-    for salt in [0xB3u8, 0xB4u8] {
-        let (flood_admitted, flood_metrics) = attack_b_attempt(
-            src1_sk.clone(),
-            salt,
-            QUOTE_MARKET,
-            SELL,
-            OP_BPS,
-            DISCOUNT_BPS,
-            N_MAX,
-            &warming,
+            )?),
+            capability: None,
+        };
+        let refused = decdn_client::stream_fetch(
+            &client_ep,
+            EndpointAddr::new(node.b_id).with_ip_addr(node.addr_b),
+            &ctx,
+            &stream_domain(),
+            *node.hash.as_bytes(),
             0,
+            now_us(),
+            Duration::from_secs(20),
         )
-        .await?;
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("the node must refuse"))?;
         anyhow::ensure!(
-            !flood_admitted,
-            "a further at-market cold buy from a spent source must refuse (salt {salt:#x})"
+            refused
+                .downcast_ref::<decdn_client::UpstreamRefused>()
+                .is_some_and(|r| *r.error() == StreamError::NotFound),
+            "{} sources: got {refused:#}",
+            quotes.len()
         );
-        assert_counter(&flood_metrics, "serve_economics_refused_total", 1)?;
+        assert_counter(
+            &node.b_metrics,
+            "node_pull_rate_above_ceiling_total",
+            quotes.len() as u64,
+        )?;
+
+        shutdown([server], [&client_ep]).await?;
+        node.stop().await?;
     }
-
-    // An independent second source: untouched by A's flood.
-    let src2_sk = fresh_key();
-    let src2_id = decdn_node::warming_allowance::SourceId::from_bytes(*src2_sk.public().as_bytes());
-    anyhow::ensure!(
-        warming.available(src2_id),
-        "an independent source must read available before it is ever touched"
-    );
-    let (second_admitted, _) = attack_b_attempt(
-        src2_sk,
-        0xC1,
-        QUOTE_MARKET,
-        SELL,
-        OP_BPS,
-        DISCOUNT_BPS,
-        N_MAX,
-        &warming,
-        0,
-    )
-    .await?;
-    anyhow::ensure!(
-        second_admitted,
-        "a second source's allowance must be untouched by another source's flood"
-    );
-
-    // (b) Vindication: a THIRD source that earlier duds already spent down to
-    // 500 buys once (-1500) and is served TWICE. One serve alone leaves it at
-    // -300 (spent), so only the second serve's credit (+900) keeps it warming.
-    let src3_sk = fresh_key();
-    let src3_id = decdn_node::warming_allowance::SourceId::from_bytes(*src3_sk.public().as_bytes());
-    warming.debit_speculative(
-        src3_id,
-        decdn_cache::Hash::from_bytes([0xD0u8; 32]),
-        BUDGET - 500,
-    );
-    anyhow::ensure!(
-        warming.available(src3_id),
-        "precondition: the earlier duds leave the source warm"
-    );
-    let (vindicated_admitted, _) = attack_b_attempt(
-        src3_sk,
-        0xD1,
-        QUOTE_MARKET,
-        SELL,
-        OP_BPS,
-        DISCOUNT_BPS,
-        N_MAX,
-        &warming,
-        2,
-    )
-    .await?;
-    anyhow::ensure!(vindicated_admitted, "the vindication buy must be admitted");
-    anyhow::ensure!(
-        warming.available(src3_id),
-        "a blob re-served twice must refund its buy and keep the source warming"
-    );
-
     Ok(())
 }
 
@@ -15530,7 +15088,7 @@ async fn serve_miss_discovery_case(case: DiscoveryCase, byte_len: u64) -> Result
         } else {
             5
         },
-        max_rate_per_mb: 0,
+        max_rate_per_mb: u64::MAX,
         attestations: None,
     };
     let candidate_cache = CandidateCache::new();
@@ -16043,7 +15601,7 @@ async fn holder_pull_case(case: HolderPull) -> Result<FirstHolderSeen> {
         dht_peers: Vec::new(),
         own_records: empty_record_store(),
         open_fanout: 5,
-        max_rate_per_mb: 0,
+        max_rate_per_mb: u64::MAX,
         attestations: None,
     };
     candidate_cache.insert(

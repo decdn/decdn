@@ -601,10 +601,10 @@ pub(super) fn record_stream_error(detail: impl std::fmt::Display) {
 /// refusal. `reason` is the same snake-case value the `serve_stream` span
 /// records; `namespace_id` is the request's, as a decimal. A pull-leg miss adds
 /// its `cause` and the walk's trail (`source`, `discovered`, `skipped`,
-/// `opened`, `unreachable`, `absent`, `dropped`, `holders`, `spans`,
-/// `handshakes`, `last_fault`; #2366); a coverage-gate refusal adds the pull
-/// range, the candidate count and the first uncovered chunk; a throttled line
-/// adds the count of lines it `suppressed`. An absent field is not recorded.
+/// `opened`, `unreachable`, `absent`, `over_ceiling`, `dropped`, `holders`,
+/// `spans`, `handshakes`, `last_fault`; #2366); a coverage-gate refusal adds the
+/// pull range, the candidate count and the first uncovered chunk; a throttled
+/// line adds the count of lines it `suppressed`. An absent field is not recorded.
 fn log_miss_refusal(req: &StreamRequest, refusal: MissRefusal, suppressed: Option<u64>) {
     let leg = match refusal.path {
         MissPath::PullLegMiss(leg) => Some(leg),
@@ -629,6 +629,7 @@ fn log_miss_refusal(req: &StreamRequest, refusal: MissRefusal, suppressed: Optio
         opened = trail.map(|t| t.opened),
         unreachable = trail.map(|t| t.unreachable),
         absent = trail.map(|t| t.absent),
+        over_ceiling = trail.map(|t| t.over_ceiling),
         dropped = trail.map(|t| t.dropped),
         holders = trail.map(|t| t.holders),
         spans = trail.map(|t| t.spans),

@@ -262,8 +262,11 @@ pub fn write_validate_summary<W: std::io::Write>(
         resolved.cache.max_blob_size_mb
     )?;
     match resolved.cache.max_rate_per_mb {
-        0 => writeln!(w, "  max_rate_per_mb:          unlimited (buyer)")?,
-        n => writeln!(w, "  max_rate_per_mb:          {n} (buyer ceiling)")?,
+        0 => writeln!(
+            w,
+            "  max_rate_per_mb:          0 (buys only at a zero quote)"
+        )?,
+        n => writeln!(w, "  max_rate_per_mb:          {n} (buy ceiling)")?,
     }
     match resolved.cache.gc_interval_sec {
         0 => writeln!(w, "  gc_interval_sec:          disabled")?,
@@ -1037,7 +1040,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # cache_size_mb = 102400                  # UPPER bound on the cache; the eviction driver clamps it down to keep disk_headroom_mb free on the volume (#1930). Set it large to let free disk size the cache.
 # disk_headroom_mb = 8192                  # free disk (MiB) the eviction driver keeps unused on the cache_dir volume, defended against ANY process (#1930); default 8 GiB. A value below 2 GiB, 0 included, keeps 2 GiB: below that the node stores nothing and refuses cache misses
 # max_blob_size_mb = 51200             # cap on the bytes of one blob held (an own-origin blob over it streams the rest from the origin unstored; a pull-through serves any offset while the bytes held fit); unset => 50 GB capped to cache_size_mb. Must be <= cache_size_mb; 0 = unlimited
-# max_rate_per_mb = 0                      # buyer-side per-MB rate ceiling for paid cache-miss pulls (USDC base units); 0 = unlimited (#1375). Refuses a provider quote above the lower of this and the rate the candidate quoted at discovery, before paying. A buyer-side ceiling only; the node never bounds its own sell rate
+# max_rate_per_mb = 10                     # the most this node pays another node per MB on a cache miss (USDC base units, ADR 041); unset => payment.rate_per_mb, so the node never pays more than it charges. An explicit value wins, higher or lower; 0 buys only from a node that quotes this one zero
 # pinned_hashes = []                       # blob hashes (hex) exempted from LRU eviction (#276)
 # user_agent = "decdn-node/<version>"      # User-Agent on HTTP origin pull-through (#435); default embeds the crate version
 # Pull-through origin (singular). Mutually exclusive with the plural [[cache.origins]] form below.
@@ -1103,17 +1106,11 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # node_pull_min_throughput_bps = 65536     # minimum sustained upstream throughput (bytes/sec) over node_pull_stall_window_sec (#1797); catches a slow-drip wedge. 0 = idle detection only (one byte per window). The abort is requester-local and does not score the upstream's reputation. With no other source, the pull and the requester's stream end, and this node asks that upstream for the blob again only after 30 s. Also the average throughput each own-origin range-pull read (the outboard or one data window) must sustain after that head start, 0 = those reads unbounded; lower it if your own origin delivers less than about 50 KiB/s
 # eviction_policy = "lru"                  # ADR 040: "lru" or "tinylfu"; restart-required
 # admission_policy = "always"              # ADR 040: "always" or "tinylfu"; restart-required
-# [cache.tinylfu]                          # W-TinyLFU tuning (ADR 040); promotion_threshold/probation_target_pct apply only under a "tinylfu" selector, but sketch_bytes also sizes the serve_economics "margin" heat estimator (the default), so it is live on a stock node
+# [cache.tinylfu]                          # W-TinyLFU tuning (ADR 040); applies only under a "tinylfu" selector
 # sketch_bytes = 262144                    # count-min sketch size, shared by admission and eviction; minimum 16384
 # promotion_threshold = 2                  # prior sightings before a probation member promotes to main
 # probation_target_pct = 10                # % of cache_size_mb the probation segment is capped to; bounds [1,50]
 # aging_halflife_sec = 600                 # reserved: not yet consulted by the shipped sketch (fixed observation-count window)
-# [cache.serve_economics]                  # refuse-to-serve economics (ADR 041)
-# policy = "margin"                        # "off" or "margin"
-# discount = 0.5                           # (0.0, 1.0]; discount applied to the sell price for the margin gate
-# n_max = 64                               # max concurrent speculative-warming sources; >= 1
-# warming_budget = 5000000                 # per-source warming allowance, in payment base units; > 0
-# warming_refill = 58                      # per-source allowance refill rate, base units/sec; 0 disables time-based refill
 
 [payment]
 # rate_per_mb = 10

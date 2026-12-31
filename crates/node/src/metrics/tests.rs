@@ -791,67 +791,6 @@ fn load_shed_refused_counters_start_at_zero_and_increment_per_reason() {
     }
 }
 
-#[test]
-fn serve_economics_refused_splits_by_regime_and_bumps_the_aggregate() {
-    // Mirrors the `pool_open_failures_*` shape: an aggregate plus regime
-    // siblings, all exported at zero from a fresh registry. Each refusal
-    // bumps the aggregate and exactly one regime sibling.
-    let metrics = Metrics::new();
-    let text = metrics.encode().unwrap();
-    for name in [
-        "decdn_serve_economics_refused_total",
-        "decdn_serve_economics_refused_warming_total",
-        "decdn_serve_economics_refused_amortized_total",
-    ] {
-        assert!(
-            has_metric_line(&text, name, 0),
-            "{name} not at zero:\n{text}"
-        );
-    }
-
-    metrics.serve_economics_refused(ServeEconomicsRegime::Warming);
-    metrics.serve_economics_refused(ServeEconomicsRegime::Amortized);
-    metrics.serve_economics_refused(ServeEconomicsRegime::Amortized);
-    let text = metrics.encode().unwrap();
-    assert!(
-        has_metric_line(&text, "decdn_serve_economics_refused_total", 3),
-        "aggregate must sum both regimes:\n{text}"
-    );
-    assert!(
-        has_metric_line(&text, "decdn_serve_economics_refused_warming_total", 1),
-        "{text}"
-    );
-    assert!(
-        has_metric_line(&text, "decdn_serve_economics_refused_amortized_total", 2),
-        "{text}"
-    );
-}
-
-#[test]
-fn warming_block_metrics_start_at_zero_and_increment() {
-    let metrics = Metrics::new();
-    let text = metrics.encode().unwrap();
-    assert!(
-        has_metric_line(&text, "decdn_warming_speculative_blocked_total", 0),
-        "{text}"
-    );
-    assert!(
-        has_metric_line(&text, "decdn_warming_sources_blocked", 0),
-        "{text}"
-    );
-    metrics.warming_speculative_blocked();
-    metrics.warming_sources_blocked(4);
-    let text = metrics.encode().unwrap();
-    assert!(
-        has_metric_line(&text, "decdn_warming_speculative_blocked_total", 1),
-        "{text}"
-    );
-    assert!(
-        has_metric_line(&text, "decdn_warming_sources_blocked", 4),
-        "{text}"
-    );
-}
-
 /// Every counter and gauge this node exposes for stream outcomes, byte
 /// volume, on-chain transactions, DHT health and operator-path failures
 /// exports at zero from a fresh registry, so an alert or a rate over it
@@ -954,51 +893,6 @@ fn stream_outcomes_split_by_direction() {
     ] {
         assert!(text.lines().any(|l| l == line), "missing {line}:\n{text}");
     }
-}
-
-#[test]
-fn warming_credits_dropped_metric_starts_at_zero_and_increments() {
-    // ADR 041. Exposed at zero on a fresh registry so an alert can be
-    // written against it before the first drop ever happens, and bumped once
-    // per credit that never reached the ledger. A rate that tracks the serve
-    // rate means the aggregator is gone and warming will stop node-wide.
-    let metrics = Metrics::new();
-    let text = metrics.encode().unwrap();
-    assert!(
-        has_metric_line(&text, "decdn_warming_credits_dropped_total", 0),
-        "warming-credit-dropped counter should be exposed at zero on a fresh registry:\n{text}"
-    );
-
-    metrics.warming_credit_dropped();
-
-    let text = metrics.encode().unwrap();
-    assert!(
-        has_metric_line(&text, "decdn_warming_credits_dropped_total", 1),
-        "expected one dropped-warming-credit event:\n{text}"
-    );
-}
-
-#[test]
-fn warming_credits_applied_metric_starts_at_zero_and_increments() {
-    // ADR 041. The success sibling of the dropped counter: an operator
-    // reading zero drops needs this to tell a healthy node from one whose
-    // serve path never reached the ledger. A handler left with
-    // `NoopWarmingCreditSink` enqueues nothing, so it drops nothing — both
-    // counters sit at zero and only this one makes that legible.
-    let metrics = Metrics::new();
-    let text = metrics.encode().unwrap();
-    assert!(
-        has_metric_line(&text, "decdn_warming_credits_applied_total", 0),
-        "warming-credit-applied counter should be exposed at zero on a fresh registry:\n{text}"
-    );
-
-    metrics.warming_credit_applied();
-
-    let text = metrics.encode().unwrap();
-    assert!(
-        has_metric_line(&text, "decdn_warming_credits_applied_total", 1),
-        "expected one applied warming credit:\n{text}"
-    );
 }
 
 #[test]

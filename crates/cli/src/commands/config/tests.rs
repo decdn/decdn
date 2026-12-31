@@ -210,7 +210,6 @@ fn default_config_template_covers_every_wired_field() {
         eviction_policy,
         admission_policy,
         tinylfu,
-        serve_economics,
     } = &config::types::CacheConfig::default();
     let cache = [
         ("cache_dir =", cache_dir.is_none()),
@@ -275,7 +274,6 @@ fn default_config_template_covers_every_wired_field() {
         ("eviction_policy =", eviction_policy.is_none()),
         ("admission_policy =", admission_policy.is_none()),
         ("[cache.tinylfu]", tinylfu.is_none()),
-        ("[cache.serve_economics]", serve_economics.is_none()),
     ];
 
     let config::types::PaymentConfig {
