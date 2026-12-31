@@ -200,6 +200,220 @@ async fn a_faulted_pull_still_streams_the_held_prefix() {
     );
 }
 
+/// Spans of a blob, each as `(first group, group count)`.
+type Spans<'a> = &'a [(u64, u64)];
+
+/// A blob the node holds in part before a serve of the whole blob owns its fill.
+/// Nothing captured the proof of the held groups.
+struct PartlyHeld {
+    engine: CacheEngine,
+    tmp: tempfile::TempDir,
+    root: [u8; 32],
+    plaintext: Vec<u8>,
+    outboard: Bytes,
+    total: u64,
+    session: Arc<FillSession>,
+    _lease: decdn_cache::ObserverLease,
+}
+
+impl PartlyHeld {
+    async fn new(total: u64, held: Spans<'_>) -> Self {
+        let (root, plaintext, outboard) = synth_blob(total as usize);
+        let hash = Hash::from(root);
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = CacheEngine::open(tmp.path(), vec![], 64).await.unwrap();
+        for (first, count) in held {
+            let len = (count * G).min(total - first * G);
+            let (ranges, wire) = range_wire(root, &plaintext, &outboard, total, first * G, len);
+            engine
+                .admit_bao_stream(hash, ranges, total, MemReader { wire }, None)
+                .await
+                .map_err(|(_reader, e)| e)
+                .expect("admit held range");
+        }
+        let FillClaim::Owner { session, lease } = engine.claim_fill(hash, 0, 0, total, || {
+            FillSession::new(bao_tree::blake3::Hash::from(root), total)
+        }) else {
+            panic!("the sole claimant owns its whole request");
+        };
+        Self {
+            engine,
+            tmp,
+            root,
+            plaintext,
+            outboard,
+            total,
+            session,
+            _lease: lease,
+        }
+    }
+
+    /// A serve of `[0, end)`.
+    fn serve(&self, end: u64) -> CoherentFrameProducer {
+        let store = NodeRangedStore::new(self.engine.clone(), Hash::from(self.root), self.total);
+        CoherentFrameProducer::new(store, Arc::clone(&self.session), 0, end, self.total).unwrap()
+    }
+
+    /// Land `count` groups from group `first` through the live fill.
+    async fn pull(&self, first: u64, count: u64) {
+        admit(
+            &self.engine,
+            Hash::from(self.root),
+            self.root,
+            &self.plaintext,
+            &self.outboard,
+            self.total,
+            first * G,
+            (count * G).min(self.total - first * G),
+            &self.session,
+        )
+        .await;
+    }
+
+    /// The verified encoding of `[0, end)`.
+    fn encoding(&self, end: u64) -> Bytes {
+        range_wire(
+            self.root,
+            &self.plaintext,
+            &self.outboard,
+            self.total,
+            0,
+            end,
+        )
+        .1
+    }
+}
+
+/// A serve over a mix of held and missing groups, in either order, delivers the
+/// range's own encoding as soon as the missing groups land. The fill never ends
+/// here, so a proof node of held content that waited for it would hang the serve.
+/// Each case splits a pair of groups between held and missing content.
+#[tokio::test]
+async fn held_and_missing_groups_serve_in_any_order() {
+    // 16 whole groups and a short tail group.
+    let total = 16 * G + 100;
+    let cases: [(Spans<'_>, Spans<'_>); 4] = [
+        // A held prefix and a missing tail.
+        (&[(0, 7)], &[(7, 10)]),
+        // A missing head and a held rest.
+        (&[(7, 10)], &[(0, 7)]),
+        // Alternating, with a held subtree no pulled group's path meets.
+        (&[(0, 3), (8, 4), (16, 1)], &[(3, 5), (12, 4)]),
+        (&[(3, 5), (12, 4)], &[(0, 3), (8, 4), (16, 1)]),
+    ];
+    for (held, missing) in cases {
+        let fx = PartlyHeld::new(total, held).await;
+        let serve = tokio::spawn(drain(fx.serve(total)));
+        for (first, count) in missing {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert!(!serve.is_finished(), "the serve waits for its missing part");
+            fx.pull(*first, *count).await;
+        }
+        let served = tokio::time::timeout(std::time::Duration::from_secs(20), serve)
+            .await
+            .unwrap_or_else(|_| panic!("held {held:?}: the serve hangs"))
+            .expect("serve task")
+            .expect("the serve completes");
+        assert_eq!(served, fx.encoding(total).as_ref(), "held {held:?}");
+    }
+}
+
+/// A stream that ends early on a large partial blob has read for proof only about
+/// what it was served, not what the node holds of the request.
+#[tokio::test]
+async fn an_abandoned_serve_reads_only_about_what_it_served() {
+    const MIB: u64 = 1024 * 1024;
+    let total = 16 * MIB;
+    let held = total / G - 1;
+    let fx = PartlyHeld::new(total, &[(0, held)]).await;
+    let mut producer = fx.serve(total);
+    assert_eq!(
+        fx.session.proof_bytes_read(),
+        0,
+        "an unpolled serve reads nothing"
+    );
+
+    let first = producer.next_frame(64 * 1024).await.unwrap().unwrap();
+    let before_first_frame = fx.session.proof_bytes_read();
+    assert!(
+        before_first_frame <= MIB / 4,
+        "the first frame waits for a small proof read, got {before_first_frame} bytes"
+    );
+    let second = producer.next_frame(MIB as usize).await.unwrap().unwrap();
+    let served = (first.len() + second.len()) as u64;
+    drop(producer);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let read = fx.session.proof_bytes_read();
+    assert!(
+        read <= served + MIB,
+        "served {served} bytes but read {read} for proof"
+    );
+}
+
+/// Concurrent serves of one hash each deliver the whole encoding, and a proof node
+/// that one of them read from the store serves every later one.
+#[tokio::test]
+async fn concurrent_serves_share_the_proof_of_held_content() {
+    let total = 64 * G;
+    let fx = PartlyHeld::new(total, &[(0, 48)]).await;
+    let a = tokio::spawn(drain(fx.serve(total)));
+    let b = tokio::spawn(drain(fx.serve(total)));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    fx.pull(48, 16).await;
+    let whole = fx.encoding(total);
+    for serve in [a, b] {
+        let served = tokio::time::timeout(std::time::Duration::from_secs(20), serve)
+            .await
+            .expect("a concurrent serve hangs")
+            .expect("serve task")
+            .expect("the serve completes");
+        assert_eq!(served, whole.as_ref());
+    }
+
+    let read = fx.session.proof_bytes_read();
+    let served = drain(fx.serve(total))
+        .await
+        .expect("the third serve completes");
+    assert_eq!(served, whole.as_ref());
+    assert_eq!(
+        fx.session.proof_bytes_read(),
+        read,
+        "every proof node is already captured"
+    );
+}
+
+/// The pull captures the pair over a held group when it fetches the group's
+/// sibling, so no proof read checks the held group. The encode still finds that
+/// its bytes are corrupt, and withdraws the hash.
+#[tokio::test]
+async fn a_corrupt_held_group_found_by_the_encode_quarantines_the_hash() {
+    use std::io::{Seek, SeekFrom, Write};
+    let total = 8 * G;
+    let fx = PartlyHeld::new(total, &[(2, 1)]).await;
+    fx.pull(0, 2).await;
+    fx.pull(3, 5).await;
+    let hash = Hash::from(fx.root);
+    let data = fx
+        .tmp
+        .path()
+        .join("data")
+        .join(format!("{}.data", hash.to_hex()));
+    let mut file = std::fs::OpenOptions::new().write(true).open(data).unwrap();
+    file.seek(SeekFrom::Start(2 * G)).unwrap();
+    file.write_all(&[0u8; 1024]).unwrap();
+    file.sync_all().unwrap();
+
+    let err = drain(fx.serve(total))
+        .await
+        .expect_err("the corrupt group must not be served");
+    assert_eq!(
+        fx.session.proof_bytes_read(),
+        0,
+        "the pull captured every proof node: {err:#}"
+    );
+    assert!(fx.engine.is_quarantined(hash), "{err:#}");
+}
+
 /// An encode fault is terminal, and a second call must say so rather than report
 /// the range as delivered.
 ///

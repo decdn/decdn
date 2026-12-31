@@ -22,6 +22,11 @@
 //! captured yet — racing the registry-wide fill liveness so a fill that dies (or a
 //! genuinely missing node after a clean pull) fails the serve rather than hanging.
 //!
+//! No pull captures the proof of content the node held before it, so a load reads
+//! such a node from the store as the encode reaches it, one chunk group of content
+//! per read. The read captures into the same shared outboard, so concurrent serves
+//! of one hash share it.
+//!
 //! # The outboard is per-HASH, shared by every fill of that hash
 //!
 //! A blob is BLAKE3-addressed, so its tree geometry — and thus every captured
@@ -58,12 +63,14 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError, Weak};
 use bao_tree::io::fsm::Outboard;
 use bao_tree::{BaoTree, BlockSize, ChunkNum, ChunkRanges, TreeNode, blake3};
 use decdn_bao_range::align_range_clamped;
+use futures_util::StreamExt;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::Hash;
 use crate::engine::CacheEngine;
 use crate::error::{CacheResult, ErrorChain};
+use crate::serve_store::PresentRangeWatch;
 
 /// iroh-blobs' block size — 16 KiB chunk groups (`2^4` 1 KiB chunks). Identical by
 /// construction to `decdn_bao_range::IROH_BLOCK_SIZE` and
@@ -284,6 +291,10 @@ pub struct HashOutboard {
     /// pull will fill. Shared as an `Arc` so a data reader on the node side can hold
     /// an owned handle without naming this cache-private type.
     liveness: Arc<Notify>,
+    /// The chunks of held content the store read for proof
+    /// ([`StoreProofs::capture`]). A test hook.
+    #[cfg(any(test, feature = "test-util"))]
+    proof_chunks_read: AtomicU64,
 }
 
 impl HashOutboard {
@@ -296,6 +307,8 @@ impl HashOutboard {
             pairs: StdMutex::new(BTreeMap::new()),
             captured: Notify::new(),
             liveness: Arc::new(Notify::new()),
+            #[cfg(any(test, feature = "test-util"))]
+            proof_chunks_read: AtomicU64::new(0),
         })
     }
 
@@ -594,8 +607,9 @@ pub struct FillSession {
     /// legs waiting on each other. Shares one wakeup with
     /// `served_paid`, so a parked pull wakes on either.
     serve_demand: Demand,
-    /// The chunk ranges THIS fill will produce — exactly the bytes this pull
-    /// fetches (its `missing_ranges ∩ R`). [`FillRegistry::range_still_live`]
+    /// The chunk ranges THIS fill answers for: its request, or the remainder a mixed
+    /// claim owns, the parts the store already holds included. The pull fetches only
+    /// the missing parts. [`FillRegistry::range_still_live`]
     /// intersects a reader's node range against the union of all live sessions'
     /// `covered` to decide whether to keep awaiting or fail. Set at registration via
     /// [`Self::set_covered`]; defaults to [`ChunkRanges::all`] so a session built but
@@ -863,6 +877,17 @@ impl FillSession {
         self.observers.load(Ordering::Acquire)
     }
 
+    /// The bytes of held content the store has read for proof, for every serve of
+    /// this hash since its first live fill. A test hook.
+    #[cfg(any(test, feature = "test-util"))]
+    #[must_use]
+    pub fn proof_bytes_read(&self) -> u64 {
+        self.outboard()
+            .proof_chunks_read
+            .load(Ordering::Relaxed)
+            .saturating_mul(CHUNK_BYTES)
+    }
+
     /// Whether the pull has been cancelled because the last observer left.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
@@ -888,8 +913,8 @@ impl FillSession {
     /// Mint a serve-side [`SessionOutboardReader`] over this hash's shared outboard.
     /// The reader snapshots the (already-adopted) outboard and holds this session so
     /// its termination race can reach the registry. A serve path attaches the store
-    /// ([`SessionOutboardReader::with_store_fallback`]); without it, a load of a node
-    /// no live fill captures fails.
+    /// ([`SessionOutboardReader::with_store`]); without it, a load of a node over
+    /// content no live fill fetches waits for that fill to end, then fails.
     #[must_use]
     pub fn outboard_reader(self: &Arc<Self>) -> SessionOutboardReader {
         SessionOutboardReader {
@@ -1054,11 +1079,11 @@ impl FillSession {
 }
 
 /// Serve-side [`Outboard`] over a hash's shared [`HashOutboard`]. Its
-/// [`Outboard::load`] awaits a not-yet-captured node, racing the registry-wide fill
-/// liveness for the no-hang guarantee: once no live fill still covers the node's
-/// byte range, it reads the node from the local store when the reader carries a
-/// store fallback ([`Self::with_store_fallback`]), and fails when that cannot
-/// supply it. Minted via [`FillSession::outboard_reader`].
+/// [`Outboard::load`] reads a not-yet-captured node from the local store when the
+/// store holds content under it ([`Self::with_store`]), and otherwise awaits its
+/// capture, racing the registry-wide fill liveness for the no-hang guarantee: once
+/// no live fill still covers the node's byte range and the store cannot supply the
+/// node, the load fails. Minted via [`FillSession::outboard_reader`].
 #[derive(Debug)]
 pub struct SessionOutboardReader {
     session: Arc<FillSession>,
@@ -1072,53 +1097,102 @@ pub struct SessionOutboardReader {
     /// stands this value via its [`DemandSlot`] only once it is
     /// starved of encoded bytes ([`Self::parked_on`]).
     parked_on: Arc<AtomicU64>,
-    /// The local store, read for a node no live fill will capture
-    /// ([`Self::with_store_fallback`]). `None` fails such a load.
-    store: Option<StoreFallback>,
+    /// The local store, read for a node over held content ([`Self::with_store`]).
+    /// Without it only a capture resolves a load.
+    store: Option<StoreProofs>,
 }
 
-/// The local store a [`SessionOutboardReader`] reads a node's pair from when no
-/// live fill will capture it.
-#[derive(Debug)]
-struct StoreFallback {
+/// The local store a [`SessionOutboardReader`] reads the pair of a node over held
+/// content from. A pull captures only what it fetches, so the proof of content the
+/// node held before the pull comes from here.
+struct StoreProofs {
     engine: CacheEngine,
-    /// The store's present chunks of the hash as last read. A node they already
-    /// meet needs no fresh read.
+    /// The store's present chunks of the hash as last reported by `watch`, or by
+    /// [`Self::refresh`].
     present: ChunkRanges,
+    /// The live watch that keeps `present` current while a load parks, so no park
+    /// reads the present ranges from the store. Open once the store holds content
+    /// of the blob.
+    watch: Option<PresentRangeWatch>,
 }
 
-impl StoreFallback {
-    /// Capture into `outboard` the pairs `export_bao` emits for ONE chunk group the
-    /// store holds under a node of chunk range `node_range`: every parent on the
-    /// group's proof path, the node among them, plus the right-siblings over
-    /// absent content. The store reads and verifies at most that one group's
-    /// leaves, however much content the node spans. Captures nothing when the
-    /// store holds nothing under the node. Returns whether the export yielded any
+impl std::fmt::Debug for StoreProofs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreProofs")
+            .field("present", &self.present)
+            .field("watching", &self.watch.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl StoreProofs {
+    /// Open the present-range watch unless it is open. `present` then holds the
+    /// store's current ranges. A store that holds nothing of the blob has nothing
+    /// to watch yet, so the next call tries again.
+    async fn watch(&mut self, hash: Hash) -> CacheResult<()> {
+        if self.watch.is_none() {
+            self.refresh(hash).await?;
+            if !self.present.is_empty() {
+                self.watch = Some(self.engine.observe_present_ranges(hash).await?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Read `present` from the store.
+    async fn refresh(&mut self, hash: Hash) -> CacheResult<()> {
+        self.present = self
+            .engine
+            .present_ranges(hash)
+            .await?
+            .chunk_ranges()
+            .clone();
+        Ok(())
+    }
+
+    /// Resolve once the watch reports the store's present ranges again. Pends for
+    /// ever without an open watch.
+    async fn changed(&mut self) {
+        match self.watch.as_mut() {
+            Some(watch) => match watch.next().await {
+                Some(present) => self.present = present,
+                None => self.watch = None, // ended: the next load pass opens it again
+            },
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Capture into `outboard` the pairs `export_bao` emits for ONE chunk group,
+    /// the first the store holds under a node of chunk range `node_range`: every
+    /// parent on the group's proof path, the node among them. The store reads and
+    /// verifies at most that one group, however much content the node spans, so the
+    /// cost of a serve's proof follows what it encodes. Captures nothing when
+    /// `present` has nothing under the node. Returns whether the export yielded any
     /// pairs.
+    ///
+    /// Takes `&mut self` because `watch` is `Send` but not `Sync`, and the serve
+    /// future that holds this borrow across the store read must be `Send`.
     async fn capture(
         &mut self,
+        hash: Hash,
         outboard: &HashOutboard,
         node_range: &ChunkRanges,
     ) -> CacheResult<bool> {
-        let hash = Hash::from_bytes(*outboard.root.as_bytes());
-        if (node_range & &self.present).is_empty() {
-            self.present = self
-                .engine
-                .present_ranges(hash)
-                .await?
-                .chunk_ranges()
-                .clone();
-        }
         let held = node_range & &self.present;
         let Some(first) = held.boundaries().first().copied() else {
             return Ok(false);
         };
         let group_chunks = 1u64 << IROH_BLOCK_SIZE.chunk_log();
         let group_start = first.0 / group_chunks * group_chunks;
-        let group = ChunkRanges::from(
-            ChunkNum(group_start)..ChunkNum(group_start.saturating_add(group_chunks)),
-        );
-        let pairs = self.engine.outboard_pairs(hash, &(&held & &group)).await?;
+        let group = &held
+            & &ChunkRanges::from(
+                ChunkNum(group_start)..ChunkNum(group_start.saturating_add(group_chunks)),
+            );
+        #[cfg(any(test, feature = "test-util"))]
+        outboard
+            .proof_chunks_read
+            .fetch_add(chunk_span(&group), Ordering::Relaxed);
+        let pairs = self.engine.outboard_pairs(hash, &group).await?;
         let exported = !pairs.is_empty();
         outboard.capture_many(pairs);
         Ok(exported)
@@ -1126,16 +1200,15 @@ impl StoreFallback {
 }
 
 impl SessionOutboardReader {
-    /// Read a node no live fill will capture from `engine`, the local store, before
-    /// failing the load. The store can hold content under such a node: a pull that
-    /// faulted landed part of its range first, or an earlier fill stored it. The
-    /// store's outboard then holds the node's pair. Without the fallback such a
-    /// load fails.
+    /// Read a node over content that `engine`, the local store, holds from the
+    /// store. No pull captures such a node when the content was held before the
+    /// pull began, and a pull that faulted may have landed part of its range.
     #[must_use]
-    pub fn with_store_fallback(mut self, engine: CacheEngine) -> Self {
-        self.store = Some(StoreFallback {
+    pub fn with_store(mut self, engine: CacheEngine) -> Self {
+        self.store = Some(StoreProofs {
             engine,
             present: ChunkRanges::empty(),
+            watch: None,
         });
         self
     }
@@ -1148,24 +1221,51 @@ impl SessionOutboardReader {
         Arc::clone(&self.parked_on)
     }
 
-    /// Log a node the store fallback supplied. After a failed pull, or once
-    /// every covering pull ended, the store is the expected source: debug. After
-    /// this session's own pull completed cleanly, the pull should have captured
-    /// the node itself, so the fallback covers a capture defect: warn.
-    fn log_store_hit(&self, node: TreeNode) {
-        let hash = self.outboard.root;
-        if matches!(self.session.outcome(), Some(Ok(()))) {
-            tracing::warn!(
-                %hash,
-                ?node,
-                "a clean pull never captured an outboard node; read it from the store"
-            );
-        } else {
-            tracing::debug!(
-                %hash,
-                ?node,
-                "read an outboard node no live fill will capture from the store"
-            );
+    /// Read `node` from the store. `None` when the store
+    /// holds nothing under it, or the reader carries no store. A pair that a pull
+    /// captures during the read is returned too, whatever the read came to.
+    ///
+    /// While a live fill covers the node (`live`), what the store holds comes from
+    /// the present-range watch. That can lag the store, but the watch wakes the
+    /// parked load once it catches up. A dead range gets no later wake, so there a
+    /// node the last report does not cover is checked against the store itself.
+    async fn load_from_store(
+        &mut self,
+        node: TreeNode,
+        live: bool,
+    ) -> io::Result<Option<(blake3::Hash, blake3::Hash)>> {
+        let Some(store) = self.store.as_mut() else {
+            return Ok(self.outboard.try_load(node));
+        };
+        let hash = Hash::from_bytes(*self.outboard.root.as_bytes());
+        let node_range = &ChunkRanges::from(node.chunk_range());
+        let read = async {
+            if live {
+                store.watch(hash).await?;
+            } else if (node_range & &store.present).is_empty() {
+                store.refresh(hash).await?;
+            }
+            store.capture(hash, &self.outboard, node_range).await
+        }
+        .await;
+        if let Some(pair) = self.outboard.try_load(node) {
+            return Ok(Some(pair));
+        }
+        match read {
+            Ok(false) => Ok(None),
+            Ok(true) => Err(io::Error::other(format!(
+                "the store holds content under outboard node {node:?} but its export did \
+                 not yield the node"
+            ))),
+            Err(err) if live => Err(io::Error::other(format!(
+                "the store read for outboard node {node:?} failed: {}",
+                ErrorChain::new(&err)
+            ))),
+            Err(err) => Err(io::Error::other(format!(
+                "{}; the store read for it failed: {}",
+                self.dead_range_error(node),
+                ErrorChain::new(&err)
+            ))),
         }
     }
 
@@ -1202,12 +1302,14 @@ impl Outboard for SessionOutboardReader {
             return Ok(None); // leaf: bao_tree sources this from the data reader
         }
         let node_range = ChunkRanges::from(node.chunk_range());
+        // The wakers borrow this handle, not `self`, which the store read needs.
+        let outboard = Arc::clone(&self.outboard);
         loop {
             // Register the wakers BEFORE inspecting shared state, so a capture /
             // fill-end recorded concurrently cannot slip between the check and the
             // await.
-            let captured = self.outboard.captured.notified();
-            let liveness = self.outboard.liveness.notified();
+            let captured = outboard.captured.notified();
+            let liveness = outboard.liveness.notified();
             tokio::pin!(captured);
             tokio::pin!(liveness);
             captured.as_mut().enable();
@@ -1217,42 +1319,18 @@ impl Outboard for SessionOutboardReader {
                 return Ok(Some(pair));
             }
 
-            // Not captured yet. If no live fill still covers this node's range, no
-            // pull will capture the node — decide now. A clean end may lag one
-            // capture behind the outcome, so re-check once. Then read the node
-            // from the store, which may hold content under it that a fill landed
-            // before it ended, and fail only when the store cannot supply it.
-            if !self.session.range_still_live(&node_range) {
-                if let Some(pair) = self.outboard.try_load(node) {
-                    return Ok(Some(pair));
-                }
-                let exported = match self.store.as_mut() {
-                    Some(fallback) => fallback.capture(&self.outboard, &node_range).await,
-                    None => Ok(false),
-                };
-                match exported {
-                    Ok(exported) => {
-                        if let Some(pair) = self.outboard.try_load(node) {
-                            if exported {
-                                self.log_store_hit(node);
-                            }
-                            return Ok(Some(pair));
-                        }
-                        if exported {
-                            return Err(io::Error::other(format!(
-                                "the store holds content under outboard node {node:?} but \
-                                 its export did not yield the node"
-                            )));
-                        }
-                    }
-                    Err(err) => {
-                        return Err(io::Error::other(format!(
-                            "{}; the store read for it failed: {}",
-                            self.dead_range_error(node),
-                            ErrorChain::new(&err)
-                        )));
-                    }
-                }
+            // Not captured yet. Read the node from the store before parking: a live
+            // fill covers its whole request, held content included, but captures
+            // only what it fetches, so a node over held content can have no other
+            // source. A node the pull captures during that read is found here too,
+            // or by the waker registered above.
+            let live = self.session.range_still_live(&node_range);
+            if let Some(pair) = self.load_from_store(node, live).await? {
+                return Ok(Some(pair));
+            }
+            // No live fill covers the node and the store holds nothing under it, so
+            // nothing will supply it.
+            if !live {
                 return Err(self.dead_range_error(node));
             }
 
@@ -1263,11 +1341,19 @@ impl Outboard for SessionOutboardReader {
             self.parked_on
                 .store(node_start.saturating_add(1), Ordering::Relaxed);
 
-            // Await the next capture or a liveness change, then re-check.
+            // Await the next capture, a liveness change or new content in the store,
+            // then re-check.
+            let store_changed = async {
+                match self.store.as_mut() {
+                    Some(store) => store.changed().await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 () = liveness.as_mut() => {}
                 () = captured.as_mut() => {}
+                () = store_changed => {}
             }
         }
     }

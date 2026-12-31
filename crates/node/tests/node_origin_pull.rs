@@ -7914,16 +7914,14 @@ async fn window_pull_through_refuses_an_offset_at_the_proven_size() -> Result<()
 }
 
 /// A BOUNDED peer serve-miss (leaf→B→A) over a B that already holds ranges both
-/// inside and outside the request (#2205). B seeds the shared outboard only from
-/// the held part of its own aligned range. The held groups 4-7 form one whole
+/// inside and outside the request (#2205). The held groups 4-7 form one whole
 /// subtree, so that subtree's inner proof nodes lie on no path to a pulled group:
-/// only the seed supplies them, and without them the encoder parks and the serve
-/// fails when the pull ends. The held head and tail groups lie outside the request
-/// and need no seed. The leaf still gets its range byte-exact, and B buys less than
-/// the whole aligned span from A, since it never re-buys the held groups.
+/// only B's store supplies them, and without them the encoder parks and the serve
+/// fails when the pull ends. The leaf gets its range byte-exact, and B buys less
+/// than the whole aligned span from A, since it never re-buys the held groups.
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)]
-async fn window_pull_through_bounded_miss_seeds_only_the_held_ranges_inside_it() -> Result<()> {
+async fn window_pull_through_bounded_miss_reads_the_proof_of_the_held_ranges() -> Result<()> {
     const G: u64 = 16 * 1024;
     let payload: Vec<u8> = (0..PAYLOAD_LEN)
         .map(|i| u8::try_from(i % 251).unwrap_or(0))
