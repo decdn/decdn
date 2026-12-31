@@ -3787,6 +3787,7 @@ async fn admit_bao_stream_until_reports_each_chunk_group_and_drains() {
             None,
             crate::AdmitControl {
                 on_progress: Some(&on_progress),
+                on_stored: None,
                 stop_at: None,
                 store_budget: None,
             },
@@ -3826,6 +3827,7 @@ async fn admit_bao_stream_until_refuses_a_controlled_multi_span_admit() {
             None,
             crate::AdmitControl {
                 on_progress: None,
+                on_stored: None,
                 stop_at: Some(&stop_at),
                 store_budget: None,
             },
@@ -3863,6 +3865,7 @@ async fn admit_bao_stream_until_stops_at_a_lowered_end_and_keeps_the_prefix() {
             None,
             crate::AdmitControl {
                 on_progress: None,
+                on_stored: None,
                 stop_at: Some(&stop_at),
                 store_budget: None,
             },
@@ -3909,6 +3912,7 @@ async fn admit_bao_stream_until_hands_leaves_past_the_store_budget_to_the_sessio
             Some(&session),
             crate::AdmitControl {
                 on_progress: Some(&on_progress),
+                on_stored: None,
                 stop_at: None,
                 store_budget: Some(2 * group + group / 2),
             },
@@ -3972,6 +3976,7 @@ async fn admit_bao_stream_until_with_a_zero_budget_stores_nothing_new() {
             Some(&session),
             crate::AdmitControl {
                 on_progress: None,
+                on_stored: None,
                 stop_at: None,
                 store_budget: Some(0),
             },
@@ -4138,6 +4143,7 @@ async fn admit_bao_stream_until_stores_no_proof_of_a_leaf_past_its_budget() {
                 Some(&session),
                 crate::AdmitControl {
                     on_progress: None,
+                    on_stored: None,
                     stop_at: None,
                     store_budget: Some(0),
                 },

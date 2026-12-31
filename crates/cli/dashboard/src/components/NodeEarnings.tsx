@@ -1,5 +1,5 @@
 import type { EarningsResponse, Part } from "../api";
-import { formatBytes, formatUsdc, formatWhen, shortHex } from "../format";
+import { formatUsdc, formatWhen, shortHex } from "../format";
 import { earningsRows } from "../view";
 import { Cell, PartPanel, Table } from "./Panel";
 
@@ -54,15 +54,12 @@ export function NodeEarnings(props: {
     >
       {(e) => (
         <div className="flex flex-col gap-3">
-          <Table
-            head={["Period", "Net", "Gross", "Bytes settled", "Settlements"]}
-          >
+          <Table head={["Period", "Net", "Gross", "Settlements"]}>
             {earningsRows(e).map((r) => (
               <tr key={r.label}>
                 <Cell>{r.label}</Cell>
                 <Cell>{formatUsdc(r.period.net_micro_usdc)} USDC</Cell>
                 <Cell>{formatUsdc(r.period.gross_micro_usdc)} USDC</Cell>
-                <Cell>{formatBytes(r.period.bytes_settled)}</Cell>
                 <Cell>{r.period.settlements}</Cell>
               </tr>
             ))}

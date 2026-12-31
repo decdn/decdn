@@ -185,7 +185,6 @@ async fn ranged_paid_pull(
             signer: client_eth.address(),
             provider,
             amount,
-            bytes_delivered: U256::from(paid),
             chain_root: B256::ZERO,
             chunk_price: U256::ZERO,
         }
@@ -365,7 +364,6 @@ async fn partial_serve_within_cached_range_serves_without_any_fill() -> anyhow::
         U256::from(10_000_000u64),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -506,7 +504,6 @@ async fn partial_serve_mixed_range_pulls_only_the_missing_group() -> anyhow::Res
         provider,
         U256::from(10_000_000u64),
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,

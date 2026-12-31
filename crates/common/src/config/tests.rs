@@ -718,6 +718,19 @@ fn resolve_cache_rejects_zero_stall_window() {
     );
 }
 
+/// A node with no `cache.node_pull_min_throughput_bps` holds each upstream to
+/// 64 KiB/s: 1.25 MiB in each default stall window.
+#[test]
+fn resolve_cache_defaults_the_pull_floor_to_64_kib_per_second() -> anyhow::Result<()> {
+    let resolved = resolve_cache(&empty_cache_args(), None, Path::new("/data-dir"))?;
+    assert_eq!(resolved.node_pull_min_throughput_bps, 65_536);
+    assert_eq!(
+        resolved.node_pull_min_throughput_bps * resolved.node_pull_stall_window_sec,
+        5 * 256 * 1024
+    );
+    Ok(())
+}
+
 /// The eviction hysteresis gap is structural (#1173): `target_pct` must sit
 /// at least 5 points below `high_water_pct`, else the driver thrashes on
 /// writes hovering near the trigger.

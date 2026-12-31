@@ -134,6 +134,8 @@ pub(super) struct Payer {
     pub(super) lane_key: LaneId,
     /// The lane.
     pub(super) lane: Arc<Mutex<LaneDeliveryState>>,
+    /// The rate the stream was quoted, which prices the credit it claims.
+    pub(super) rate_per_mb: u64,
 }
 
 /// A stream that passed admission: the lane it pays on and the checks that run
@@ -494,7 +496,11 @@ impl ClientHandler {
             .send_guards(&lane, adm.req.namespace_id, adm.proof_accepted, hold)
             .await;
         Ok(Admitted {
-            payer: Some(Payer { lane_key, lane }),
+            payer: Some(Payer {
+                lane_key,
+                lane,
+                rate_per_mb: adm.rate_per_mb,
+            }),
             guards,
         })
     }

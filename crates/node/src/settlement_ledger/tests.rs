@@ -3,7 +3,7 @@ use alloy::rpc::types::Log;
 use alloy::sol_types::SolEvent;
 use decdn_incentive::Deployment;
 use decdn_incentive::erc20::Erc20;
-use decdn_incentive::payment_pool::PaymentPool;
+use decdn_incentive::payment_pool::{PaymentPool, pack_settled_lane};
 
 use super::*;
 
@@ -69,21 +69,14 @@ fn transfer(token: Address, from: Address, to: Address, value: u64, log_index: u
     log(token, event.encode_log_data(), log_index)
 }
 
-/// A `PoolRedeemed` from `pool` for `provider`, one lane per `bytes` entry.
-fn pool_redeemed(pool: Address, provider: Address, bytes: &[u64], log_index: u64) -> Log {
+/// The `PoolRedeemed` a paying `redeemMany` emits beside its transfer.
+fn pool_redeemed(log_index: u64) -> Log {
     let event = PaymentPool::PoolRedeemed {
         poolId: B256::repeat_byte(0x11),
-        provider,
-        lanes: bytes
-            .iter()
-            .map(|&bytes_paid| PaymentPool::LaneSettled {
-                signer: Address::repeat_byte(0x5A),
-                newPaidCumulative: 1_000,
-                bytesPaid: bytes_paid,
-            })
-            .collect(),
+        provider: OPERATOR,
+        lanes: vec![pack_settled_lane(Address::repeat_byte(0x5A), 1_000)],
     };
-    log(pool, event.encode_log_data(), log_index)
+    log(POOL, event.encode_log_data(), log_index)
 }
 
 mod recorder {
@@ -119,7 +112,7 @@ mod recorder {
         let rec = recorder(ledger.clone());
         let mut paid = transfer(USDC, POOL, OPERATOR, 600, 2);
         paid.block_timestamp = Some(1_700_000_123);
-        let logs = vec![pool_redeemed(POOL, OPERATOR, &[4_096], 0), paid];
+        let logs = vec![pool_redeemed(0), paid];
         rec.record_landed(&provider, &receipt(Some(900), logs))
             .await;
         let rows = ledger.load_settlements().expect("ledger");
@@ -129,7 +122,6 @@ mod recorder {
         assert_eq!(row.landed_at_unix, 1_700_000_123);
         assert_eq!(row.net_micro_usdc, 600);
         assert_eq!(row.gross_micro_usdc, 1_000);
-        assert_eq!(row.bytes_delivered, 4_096);
     }
 
     #[tokio::test]
@@ -154,10 +146,7 @@ mod recorder {
         let tx = B256::repeat_byte(0x55);
         let mut paid = transfer(USDC, POOL, OPERATOR, 600, 2);
         paid.block_timestamp = Some(1_700_000_123);
-        let mined = receipt(
-            Some(900),
-            vec![pool_redeemed(POOL, OPERATOR, &[4_096], 0), paid],
-        );
+        let mined = receipt(Some(900), vec![pool_redeemed(0), paid]);
         let asserter = Asserter::new();
         asserter.push_success(&Some(mined));
         let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());

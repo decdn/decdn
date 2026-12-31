@@ -18,7 +18,6 @@ fn rejected(reason: VoucherRejectReason) -> anyhow::Error {
     anyhow::Error::new(UpstreamVoucherRejected {
         reason,
         bundle: None,
-        proof_generation: None,
     })
 }
 
@@ -50,11 +49,9 @@ fn an_unhealed_rejection_scopes_to_its_source() {
     for reason in [
         VoucherRejectReason::BadSignature,
         VoucherRejectReason::WrongSigner,
-        VoucherRejectReason::BytesRegression,
         VoucherRejectReason::Underpaid,
         VoucherRejectReason::UnderFold,
         VoucherRejectReason::AmountRegression,
-        VoucherRejectReason::ClaimOverflow,
     ] {
         assert_eq!(classify(&rejected(reason)), Fault::Source, "{reason:?}");
         assert_eq!(
@@ -406,6 +403,7 @@ fn only_a_delivery_failure_blames_the_source() {
         (
             anyhow::Error::new(crate::PullStalled {
                 after: Duration::from_secs(1),
+                floor_bps: 0,
             }),
             Fault::Source,
             Cause::Stalled,
@@ -524,4 +522,22 @@ fn an_export_destination_fault_ends_only_its_entry() {
             "{err:#}"
         );
     }
+}
+
+/// A stall under a throughput floor names the rate the upstream missed, and one
+/// with no floor names the silence.
+#[test]
+fn a_stall_names_the_floor_it_missed() {
+    let stalled = |floor_bps| crate::PullStalled {
+        after: std::time::Duration::from_secs(20),
+        floor_bps,
+    };
+    assert_eq!(
+        stalled(65_536).to_string(),
+        "upstream stalled: under the minimum of 65536 bytes/s over 20s"
+    );
+    assert_eq!(
+        stalled(0).to_string(),
+        "upstream stalled: no progress for 20s"
+    );
 }

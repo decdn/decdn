@@ -58,3 +58,16 @@ async fn payment_pause_is_not_charged_to_sender() {
     f.resume(t0 + Duration::from_secs(35));
     assert_eq!(v, FloorVerdict::Ok);
 }
+
+/// The error of a floor that fired names its own window and rate.
+#[test]
+fn a_stall_carries_the_floor_that_fired() {
+    let cfg = FloorConfig {
+        window: Duration::from_secs(20),
+        floor_bps: 65_536,
+    };
+    let floor = ThroughputFloor::new(cfg, Arc::new(AtomicU64::new(0)), Instant::now());
+    let stalled = floor.stalled();
+    assert_eq!(stalled.after, Duration::from_secs(20));
+    assert_eq!(stalled.floor_bps, 65_536);
+}

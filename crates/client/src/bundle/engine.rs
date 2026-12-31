@@ -910,6 +910,26 @@ impl PullRun {
     }
 }
 
+/// `holders`, the ones a pass pays, unless all are standbys
+/// ([`crate::Holder::standby`]) and a holder is `routed_elsewhere`
+/// ([`PullCtx::routed_elsewhere`]).
+///
+/// # Errors
+///
+/// Every holder takes another pool: a standby is no holder.
+fn payable(
+    holders: Vec<crate::Holder>,
+    routed_elsewhere: impl FnOnce() -> bool,
+) -> anyhow::Result<Vec<crate::Holder>> {
+    if holders.iter().all(|h| h.standby) && routed_elsewhere() {
+        return Err(anyhow!(
+            "every holder of this entry takes payment through another pool; that pool's \
+             pass fetches it"
+        ));
+    }
+    Ok(holders)
+}
+
 /// The pool replacement that ended `run`, when a funding recovery step opened
 /// a new pool and the pass was not interrupted: the one the rest runs again
 /// against. Any other replacement runs nothing again: a sibling entry's step
@@ -1864,20 +1884,15 @@ impl<P: Provider + Clone> PullCtx<P> {
     ///
     /// # Errors
     ///
-    /// Every holder takes another pool ([`Self::routed_elsewhere`]).
+    /// Every holder takes another pool ([`payable`]).
     fn payable_holders(
         &self,
         sources: &LaneSources<'_, P>,
         targets: &ResolvedTargets,
     ) -> anyhow::Result<Vec<crate::Holder>> {
-        let holders = sources.holders_from(targets);
-        if holders.is_empty() && self.routed_elsewhere(targets) {
-            return Err(anyhow!(
-                "every holder of this entry takes payment through another pool; that pool's \
-                 pass fetches it"
-            ));
-        }
-        Ok(holders)
+        payable(sources.holders_from(targets), || {
+            self.routed_elsewhere(targets)
+        })
     }
 
     /// Fill blob `hash` into `store` through the acquire loop, across

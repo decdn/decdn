@@ -187,7 +187,6 @@ fn delegated_spending_cap_exhausted_gets_the_owner_remedy_hint() {
     let err = anyhow::Error::new(UpstreamVoucherRejected {
         reason: decdn_protocol::client::VoucherRejectReason::SpendingCapExhausted,
         bundle: None,
-        proof_generation: None,
     });
     let annotated = super::annotate_delegated_exhaustion(err);
     assert!(
@@ -208,7 +207,6 @@ fn delegated_drained_signer_gets_the_fresh_capability_remedy() {
         anyhow::Error::new(UpstreamVoucherRejected {
             reason: decdn_protocol::client::VoucherRejectReason::SignerCapExhausted,
             bundle: None,
-            proof_generation: None,
         }),
     ] {
         let annotated = format!("{:#}", super::annotate_delegated_exhaustion(err));
@@ -274,7 +272,6 @@ fn delegated_capability_expired_gets_the_owner_remedy_hint() {
     let err = anyhow::Error::new(UpstreamVoucherRejected {
         reason: decdn_protocol::client::VoucherRejectReason::CapabilityExpired,
         bundle: None,
-        proof_generation: None,
     });
     let annotated = super::annotate_delegated_exhaustion(err);
     assert!(
@@ -290,7 +287,6 @@ fn delegated_pool_exhausted_gets_the_owner_remedy_hint() {
     let err = anyhow::Error::new(UpstreamVoucherRejected {
         reason: decdn_protocol::client::VoucherRejectReason::PoolExhausted,
         bundle: None,
-        proof_generation: None,
     });
     let annotated = super::annotate_delegated_exhaustion(err);
     assert!(

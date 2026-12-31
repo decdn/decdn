@@ -111,7 +111,7 @@ fn lane_ledger_reconciles_shared_deposit_upward_on_reuse() {
     );
 }
 
-fn rebase_store_fixture() -> anyhow::Result<(
+fn lane_store_fixture() -> anyhow::Result<(
     tempfile::TempDir,
     RedbBuyerPoolStore,
     Address,
@@ -142,7 +142,7 @@ fn rebase_store_fixture() -> anyhow::Result<(
     Ok((dir, store, owner, pool_id, lane))
 }
 
-/// The deployment the rebase fixture's pool row lives on.
+/// The deployment the lane fixture's pool row lives on.
 const FIXTURE_DEPLOYMENT: Deployment = Deployment {
     chain_id: 421_614,
     payment_pool: Address::repeat_byte(0x7B),
@@ -314,50 +314,34 @@ fn settle_on_drop_runs_only_when_dropped_armed() {
     assert_eq!(settled.get(), 1, "a returned drive settles on its own path");
 }
 
-/// `persist_watermark` overwrites the lane record down to a rebase anchor and
-/// advances it to the ledger's totals, even below what the record holds. A
-/// persist without an anchor is a monotone advance again, so a lower totals
-/// snapshot cannot move the record down.
+/// `persist_watermark` is monotone in the amount. A run that reseeded past the
+/// record saves its higher amount even when it counts fewer bytes, and a lower
+/// amount moves nothing.
 #[test]
-fn persist_watermark_overwrites_once_on_a_rebase() -> anyhow::Result<()> {
-    let (_dir, store, owner, pool_id, lane) = rebase_store_fixture()?;
-    let anchor = Cumulative {
-        bytes: U256::from(100u64),
-        amount: U256::from(60u64),
+fn persist_watermark_follows_the_amount() -> anyhow::Result<()> {
+    let (_dir, store, owner, pool_id, lane) = lane_store_fixture()?;
+    let persist = |bytes: u64, amount: u64| {
+        let totals = Cumulative {
+            bytes: U256::from(bytes),
+            amount: U256::from(amount),
+        };
+        let progress = VoucherProgress::from_cumulative(totals, U256::ZERO);
+        persist_watermark(&store, owned(owner), lane, &progress);
+        lane_record(&store, pool_id, lane).map(|got| (got.last_bytes, got.last_amount))
     };
-    let totals = Cumulative {
-        bytes: U256::from(200u64),
-        amount: U256::from(70u64),
-    };
-    let progress = VoucherProgress::from_cumulative(totals, U256::from(90u64))
-        .with_rebase_anchor(Some(anchor));
-    persist_watermark(&store, owned(owner), lane, &progress);
-    let got = lane_record(&store, pool_id, lane)?;
     assert_eq!(
-        (got.last_bytes, got.last_amount),
-        (totals.bytes, totals.amount)
+        persist(200, 95)?,
+        (U256::from(500u64), U256::from(95u64)),
+        "the amount rises and the larger byte count stays"
     );
-
-    let lower = Cumulative {
-        bytes: U256::from(150u64),
-        amount: U256::from(65u64),
-    };
-    let progress = VoucherProgress::from_cumulative(lower, U256::ZERO);
-    persist_watermark(&store, owned(owner), lane, &progress);
-    let got = lane_record(&store, pool_id, lane)?;
-    assert_eq!(
-        (got.last_bytes, got.last_amount),
-        (totals.bytes, totals.amount),
-        "without an anchor the persist is monotone"
-    );
+    assert_eq!(persist(900, 94)?, (U256::from(500u64), U256::from(95u64)));
     Ok(())
 }
 
 /// A lane built twice on one shared ledger commits once per entry; a lane
 /// on its own ledger keeps its own write. The one write takes the lowest
-/// baseline of the ledger's handles: a sibling's rebase moved the store
-/// from 90 to 70 between the two builds, and the ledger settled at 80, so
-/// the advance from 70 to 80 still persists.
+/// baseline of the ledger's handles, so the ledger's 80 persists as an advance
+/// from 70.
 #[test]
 fn duplicate_lane_handles_commit_once_from_the_lowest_baseline() {
     let handle = |ledger: &Arc<PoolLedger>, provider: u8, prior: u64| FaceLaneHandle {
@@ -404,76 +388,41 @@ fn hold(writes: &OrderedWrites) -> std::sync::mpsc::Sender<()> {
     release
 }
 
-/// One lane's write of `totals` over baseline `prior`, rebased to `anchor`.
-fn lane_write(
-    lane: LaneKey,
-    totals: (u64, u64),
-    prior: u64,
-    anchor: Option<(u64, u64)>,
-) -> LaneWrite {
-    let cum = |(bytes, amount): (u64, u64)| Cumulative {
+/// One lane's write of `totals` over baseline `prior`.
+fn lane_write(lane: LaneKey, (bytes, amount): (u64, u64), prior: u64) -> LaneWrite {
+    let totals = Cumulative {
         bytes: U256::from(bytes),
         amount: U256::from(amount),
     };
     (
         lane,
-        VoucherProgress::from_cumulative(cum(totals), U256::from(prior))
-            .with_rebase_anchor(anchor.map(cum)),
+        VoucherProgress::from_cumulative(totals, U256::from(prior)),
     )
 }
 
-/// Two entries settle one lane: the first read takes the ledger's rebase
-/// (down to 60, totals 70), the second a newer advance to 80. They land
-/// in that order, so the rebase never replaces the newer row.
+/// Two entries settle one lane: writes queued behind a slow one land in the
+/// order the ledger was read, and the newer advance is what stays.
 #[tokio::test]
-async fn a_rebase_read_first_never_lands_over_a_newer_advance() -> anyhow::Result<()> {
-    let (_dir, store, owner, pool_id, lane) = rebase_store_fixture()?;
+async fn queued_watermark_writes_land_in_order() -> anyhow::Result<()> {
+    let (_dir, store, owner, pool_id, lane) = lane_store_fixture()?;
     let store: Arc<dyn BuyerPoolStore> = Arc::new(store);
     let writes = OrderedWrites::default();
     let release = hold(&writes);
-    let rebase = lane_write(lane, (200, 70), 90, Some((100, 60)));
+    let first = lane_write(lane, (600, 95), 90);
     drop(queue_watermark_writes(
         &writes,
         &store,
         owned(owner),
-        vec![rebase],
+        vec![first],
     ));
-    let advance = lane_write(lane, (300, 80), 70, None);
-    let landed = queue_watermark_writes(&writes, &store, owned(owner), vec![advance]);
+    let second = lane_write(lane, (700, 99), 95);
+    let landed = queue_watermark_writes(&writes, &store, owned(owner), vec![second]);
     release.send(())?;
     tokio::time::timeout(Duration::from_secs(10), landed).await??;
     let got = lane_record(store.as_ref(), pool_id, lane)?;
     assert_eq!(
         (got.last_bytes, got.last_amount),
-        (U256::from(300u64), U256::from(80u64))
-    );
-    Ok(())
-}
-
-/// Two entries settle one lane: the first read is an advance to 95 from
-/// before the node refused it, the second the rebase down to 60 (totals
-/// 70). They land in that order, so the refused watermark never returns.
-#[tokio::test]
-async fn a_stale_advance_read_first_never_lands_over_a_rebase() -> anyhow::Result<()> {
-    let (_dir, store, owner, pool_id, lane) = rebase_store_fixture()?;
-    let store: Arc<dyn BuyerPoolStore> = Arc::new(store);
-    let writes = OrderedWrites::default();
-    let release = hold(&writes);
-    let advance = lane_write(lane, (600, 95), 90, None);
-    drop(queue_watermark_writes(
-        &writes,
-        &store,
-        owned(owner),
-        vec![advance],
-    ));
-    let rebase = lane_write(lane, (200, 70), 90, Some((100, 60)));
-    let landed = queue_watermark_writes(&writes, &store, owned(owner), vec![rebase]);
-    release.send(())?;
-    tokio::time::timeout(Duration::from_secs(10), landed).await??;
-    let got = lane_record(store.as_ref(), pool_id, lane)?;
-    assert_eq!(
-        (got.last_bytes, got.last_amount),
-        (U256::from(200u64), U256::from(70u64))
+        (U256::from(700u64), U256::from(99u64))
     );
     Ok(())
 }
@@ -483,7 +432,7 @@ async fn a_stale_advance_read_first_never_lands_over_a_rebase() -> anyhow::Resul
 /// dropping: the runtime waits for the blocking pool as it shuts down.
 #[test]
 fn a_detached_settle_lands_by_runtime_shutdown() -> anyhow::Result<()> {
-    let (_dir, store, owner, pool_id, lane) = rebase_store_fixture()?;
+    let (_dir, store, owner, pool_id, lane) = lane_store_fixture()?;
     let store: Arc<dyn BuyerPoolStore> = Arc::new(store);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -492,7 +441,7 @@ fn a_detached_settle_lands_by_runtime_shutdown() -> anyhow::Result<()> {
     runtime.block_on(async {
         let writes = OrderedWrites::default();
         writes.queue(|| std::thread::sleep(Duration::from_millis(100)));
-        let advance = lane_write(lane, (600, 95), 90, None);
+        let advance = lane_write(lane, (600, 95), 90);
         drop(queue_watermark_writes(
             &writes,
             &store,
@@ -509,20 +458,6 @@ fn a_detached_settle_lands_by_runtime_shutdown() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The multi-source path carries each lane's own rebase anchor.
-#[test]
-fn multi_lane_watermarks_carry_the_rebase_anchor() {
-    let anchor = Cumulative {
-        bytes: U256::from(50u64),
-        amount: U256::from(60u64),
-    };
-    let mut lane = lane_wm(1, 0xA1, 200, 100, 70);
-    lane.rebase_anchor = Some(anchor);
-    let out = super::multi_lane_watermarks(&[lane]);
-    assert_eq!(out[0].1.rebase_anchor(), Some(anchor));
-    assert_eq!(out[0].1.totals(), (U256::from(100u64), U256::from(70u64)));
-}
-
 // ---- per-lane watermarks on the multi-source path ----
 
 fn lane_wm(pool: u8, provider: u8, prior: u64, bytes: u64, amount: u64) -> LaneWatermark {
@@ -535,7 +470,6 @@ fn lane_wm(pool: u8, provider: u8, prior: u64, bytes: u64, amount: u64) -> LaneW
             bytes: U256::from(bytes),
             amount: U256::from(amount),
         },
-        rebase_anchor: None,
     }
 }
 
@@ -608,7 +542,7 @@ fn multi_lane_watermarks_report_no_advance_for_an_untouched_lane() {
 }
 
 /// A delegated lane's watermark lands in the delegate lanes of its
-/// deployment: advanced, then moved down by a rebase. A delegate owns no pool
+/// deployment. A delegate owns no pool
 /// row, so the same write as an owner's would land nowhere.
 #[test]
 fn persist_watermark_records_a_delegated_lane() -> anyhow::Result<()> {
@@ -653,25 +587,6 @@ fn persist_watermark_records_a_delegated_lane() -> anyhow::Result<()> {
                     last_bytes: paid.bytes,
                 },
             )]
-    );
-
-    let anchor = Cumulative {
-        bytes: U256::from(100u64),
-        amount: U256::from(60u64),
-    };
-    let progress = VoucherProgress::from_cumulative(anchor, U256::from(70u64))
-        .with_rebase_anchor(Some(anchor));
-    persist_watermark(&store, WatermarkRow::Delegated(deployment), lane, &progress);
-    anyhow::ensure!(
-        recorded(&store)?
-            == vec![(
-                lane.provider,
-                BuyerLaneProgress {
-                    last_amount: anchor.amount,
-                    last_bytes: anchor.bytes,
-                },
-            )],
-        "a rebase moves the delegate lane down"
     );
     Ok(())
 }

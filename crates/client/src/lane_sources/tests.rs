@@ -129,6 +129,7 @@ fn a_node_with_no_answered_operator_is_no_holder() {
     };
     let targets = crate::targets::ResolvedTargets {
         candidates: vec![node(1, Address::ZERO), node(2, Address::repeat_byte(2))],
+        standbys: Vec::new(),
         coverage_by_node: std::collections::HashMap::new(),
         samples: Vec::new(),
         answers: Vec::new(),
@@ -142,11 +143,11 @@ fn a_node_with_no_answered_operator_is_no_holder() {
         last_resort: false,
         config_fault: None,
     };
-    let mut nodes = std::collections::HashMap::new();
+    let mut nodes = super::Nodes::default();
     let holders = holders_from(&targets, &no_stream(), &mut nodes);
     let providers: Vec<_> = holders.iter().map(|h| h.provider).collect();
     assert_eq!(providers, vec![Address::repeat_byte(2)]);
-    assert!(!nodes.contains_key(&Address::ZERO));
+    assert!(nodes.get(&Address::ZERO).is_none());
 }
 
 /// Two nodes of one operator yield one holder: the nearer one by rank.
@@ -161,6 +162,7 @@ fn one_operator_yields_one_holder_the_nearer_by_rank() {
     let (near, far) = (node(1), node(2));
     let targets = crate::targets::ResolvedTargets {
         candidates: vec![near.clone(), far],
+        standbys: Vec::new(),
         coverage_by_node: std::collections::HashMap::new(),
         samples: Vec::new(),
         answers: Vec::new(),
@@ -174,7 +176,7 @@ fn one_operator_yields_one_holder_the_nearer_by_rank() {
         last_resort: false,
         config_fault: None,
     };
-    let mut nodes = std::collections::HashMap::new();
+    let mut nodes = super::Nodes::default();
     let holders = holders_from(&targets, &no_stream(), &mut nodes);
     assert_eq!(holders.len(), 1, "one holder per operator");
     assert!(
@@ -191,7 +193,7 @@ fn one_operator_yields_one_holder_the_nearer_by_rank() {
 #[test]
 fn holders_carry_coverage_and_rtt_and_index_their_nodes() {
     let (targets, a, b) = crate::targets::tests_support::two_holder_targets();
-    let mut nodes = std::collections::HashMap::new();
+    let mut nodes = super::Nodes::default();
     let holders = holders_from(&targets, &no_stream(), &mut nodes);
     assert_eq!(holders.len(), 2);
     assert!(
@@ -199,7 +201,7 @@ fn holders_carry_coverage_and_rtt_and_index_their_nodes() {
             .iter()
             .any(|h| h.provider == a.operator && h.rank > 0.0)
     );
-    assert!(nodes.contains_key(&b.operator));
+    assert!(nodes.get(&b.operator).is_some());
     let a_holder = holders
         .iter()
         .find(|h| h.provider == a.operator)
@@ -233,6 +235,7 @@ fn a_holder_with_a_stream_starts_first() {
             (proxy.node_id, 2.0, 9, proxy.operator),
         ],
         candidates: vec![proxy.clone(), partial.clone(), served.clone()],
+        standbys: Vec::new(),
         coverage_by_node: std::collections::HashMap::from([
             (served.node_id, covered.clone()),
             (partial.node_id, covered),
@@ -254,11 +257,7 @@ fn a_holder_with_a_stream_starts_first() {
             .find(|h| h.provider == who.operator)
             .map(|h| h.rank)
     };
-    let holders = holders_from(
-        &targets,
-        &no_stream(),
-        &mut std::collections::HashMap::new(),
-    );
+    let holders = holders_from(&targets, &no_stream(), &mut super::Nodes::default());
     assert_eq!(
         rtt_of(&holders, &partial),
         Some(5.0),
@@ -267,11 +266,7 @@ fn a_holder_with_a_stream_starts_first() {
     assert_eq!(rtt_of(&holders, &served), Some(15.0));
 
     let with_stream = std::collections::HashSet::from([served.node_id]);
-    let holders = holders_from(
-        &targets,
-        &with_stream,
-        &mut std::collections::HashMap::new(),
-    );
+    let holders = holders_from(&targets, &with_stream, &mut super::Nodes::default());
     let (served_rtt, partial_rtt) = (rtt_of(&holders, &served), rtt_of(&holders, &partial));
     assert_eq!(served_rtt, Some(15.0));
     assert!(
@@ -323,8 +318,9 @@ fn late_holder(seed: u8, rtt_ms: f64) -> crate::targets::OpenOutcome {
     )
 }
 
-/// Late non-holders join only as warming proxies against the best holder
-/// known so far, and a late holder lowers that best.
+/// A late non-holder joins as a warming proxy when the rule picks it against
+/// the best holder known so far, and as a standby otherwise. A late holder
+/// lowers that best.
 #[test]
 fn late_join_applies_the_warming_rule() {
     use super::{LateJoin, late_join};
@@ -333,14 +329,106 @@ fn late_join_applies_the_warming_rule() {
         late_join(late_non_holder(1, 120.0), &mut best, warming(true)),
         Some(LateJoin::Proxy(_))
     ));
-    assert!(late_join(late_non_holder(2, 190.0), &mut best, warming(true)).is_none());
-    assert!(late_join(late_non_holder(3, 120.0), &mut best, warming(false)).is_none());
+    assert!(matches!(
+        late_join(late_non_holder(2, 190.0), &mut best, warming(true)),
+        Some(LateJoin::Standby(_))
+    ));
+    assert!(matches!(
+        late_join(late_non_holder(3, 120.0), &mut best, warming(false)),
+        Some(LateJoin::Standby(_))
+    ));
     assert!(matches!(
         late_join(late_holder(4, 100.0), &mut best, warming(true)),
         Some(LateJoin::Holder(_))
     ));
     assert!((best - 100.0).abs() < f64::EPSILON);
-    assert!(late_join(late_non_holder(5, 120.0), &mut best, warming(true)).is_none());
+    assert!(matches!(
+        late_join(late_non_holder(5, 120.0), &mut best, warming(true)),
+        Some(LateJoin::Standby(_))
+    ));
+}
+
+/// A late non-holder of a new operator stands by at its measured RTT. A late
+/// holder of the same operator takes its place, node included, and a later
+/// non-holder of that operator changes nothing.
+#[test]
+fn a_late_holder_takes_its_operators_standby_place() -> anyhow::Result<()> {
+    let mut nodes = super::Nodes::default();
+    let mut best = 200.0_f64;
+    let mut answer = |nodes: &mut super::Nodes, outcome| {
+        super::late_join(outcome, &mut best, warming(false))
+            .and_then(|join| super::admit_late(nodes, join, false))
+    };
+    let standby = answer(&mut nodes, late_non_holder(4, 120.0))
+        .ok_or_else(|| anyhow::anyhow!("a non-holder stands by"))?;
+    assert!(standby.standby && !standby.discovered_holder && standby.coverage.is_none());
+    assert!((standby.rank - 120.0).abs() < f64::EPSILON);
+    assert!(nodes.get(&standby.provider).is_some(), "connect finds it");
+    assert!(
+        answer(&mut nodes, late_non_holder(4, 90.0)).is_none(),
+        "one node per operator"
+    );
+
+    let holder = answer(&mut nodes, late_holder(4, 180.0))
+        .ok_or_else(|| anyhow::anyhow!("the holder joins"))?;
+    assert!(!holder.standby && holder.discovered_holder);
+    assert!(answer(&mut nodes, late_non_holder(4, 90.0)).is_none());
+    assert!(nodes.standbys.is_empty());
+    Ok(())
+}
+
+/// The nodes that stand by follow the holders, one per operator, each at its
+/// RTT. An operator with a holder has no standby, and a standby never
+/// replaces the node its holder's lane dials.
+#[test]
+fn standbys_follow_the_holders_one_per_operator() {
+    let node = |seed: u8, operator: u8| crate::discovery::NodeCandidate {
+        node_id: iroh::SecretKey::from_bytes(&[seed; 32]).public(),
+        operator: Address::repeat_byte(operator),
+        region_hint: None,
+        multiaddrs: alloy::primitives::Bytes::new(),
+    };
+    let (mut targets, near, far) = crate::targets::tests_support::two_holder_targets();
+    let stands_by = node(0x51, 0x51);
+    let same_operator = crate::discovery::NodeCandidate {
+        operator: near.operator,
+        ..node(0x52, 0x52)
+    };
+    targets
+        .samples
+        .push((stands_by.node_id, 7.0, 1, stands_by.operator));
+    targets.standbys = vec![same_operator, stands_by.clone(), node(0x53, 0x51)];
+    let mut nodes = super::Nodes::default();
+    let holders = holders_from(&targets, &no_stream(), &mut nodes);
+    let seen: Vec<_> = holders.iter().map(|h| (h.provider, h.standby)).collect();
+    assert_eq!(
+        seen,
+        vec![
+            (near.operator, false),
+            (far.operator, false),
+            (stands_by.operator, true)
+        ]
+    );
+    assert!(
+        holders
+            .iter()
+            .filter(|h| h.standby)
+            .all(|h| !h.discovered_holder
+                && h.coverage.is_none()
+                && (h.rank - 7.0).abs() < f64::EPSILON)
+    );
+    assert_eq!(nodes.get(&near.operator), Some(&near));
+    assert_eq!(nodes.get(&stands_by.operator), Some(&stands_by));
+
+    // A later answer names the standby's node as a holder, and a third one
+    // names it as a non-holder again.
+    targets.candidates = vec![stands_by.clone()];
+    targets.standbys = Vec::new();
+    holders_from(&targets, &no_stream(), &mut nodes);
+    targets.candidates = Vec::new();
+    targets.standbys = vec![node(0x53, 0x51)];
+    assert!(holders_from(&targets, &no_stream(), &mut nodes).is_empty());
+    assert_eq!(nodes.get(&stands_by.operator), Some(&stands_by));
 }
 
 /// A late node of an operator the set already has never replaces the
@@ -355,7 +443,8 @@ fn a_late_node_joins_only_for_a_new_operator() -> anyhow::Result<()> {
         region_hint: None,
         multiaddrs: alloy::primitives::Bytes::new(),
     };
-    let mut nodes = std::collections::HashMap::from([(near.operator, near.clone())]);
+    let mut nodes = super::Nodes::default();
+    nodes.insert(near.clone());
     let mut best = 200.0_f64;
 
     let Some(LateJoin::Holder(same_operator)) =
@@ -363,7 +452,7 @@ fn a_late_node_joins_only_for_a_new_operator() -> anyhow::Result<()> {
     else {
         anyhow::bail!("a late holder joins");
     };
-    assert!(admit_late(&mut nodes, LateJoin::Holder(same_operator)).is_none());
+    assert!(admit_late(&mut nodes, LateJoin::Holder(same_operator), false).is_none());
     assert_eq!(nodes.get(&near.operator), Some(&near));
 
     let Some(LateJoin::Holder(other)) =
@@ -371,9 +460,9 @@ fn a_late_node_joins_only_for_a_new_operator() -> anyhow::Result<()> {
     else {
         anyhow::bail!("a late holder joins");
     };
-    let holder = admit_late(&mut nodes, LateJoin::Holder(other));
+    let holder = admit_late(&mut nodes, LateJoin::Holder(other), false);
     assert!(holder.as_ref().is_some_and(|h| h.discovered_holder));
-    assert!(nodes.contains_key(&Address::repeat_byte(6)));
+    assert!(nodes.get(&Address::repeat_byte(6)).is_some());
     Ok(())
 }
 
@@ -409,6 +498,7 @@ fn a_rediscovery_refreshes_an_operators_node() {
     let targets = |n: crate::discovery::NodeCandidate| crate::targets::ResolvedTargets {
         samples: vec![(n.node_id, 1.0, 4, n.operator)],
         candidates: vec![n],
+        standbys: Vec::new(),
         coverage_by_node: std::collections::HashMap::new(),
         answers: Vec::new(),
         pinned: false,
@@ -421,7 +511,7 @@ fn a_rediscovery_refreshes_an_operators_node() {
         last_resort: false,
         config_fault: None,
     };
-    let mut nodes = std::collections::HashMap::new();
+    let mut nodes = super::Nodes::default();
     holders_from(&targets(node(1)), &no_stream(), &mut nodes);
     holders_from(&targets(node(2)), &no_stream(), &mut nodes);
     assert_eq!(
@@ -433,7 +523,7 @@ fn a_rediscovery_refreshes_an_operators_node() {
 /// The first claim of `targets`, counting the header-only opens it makes.
 async fn claim_of(targets: &crate::targets::ResolvedTargets) -> anyhow::Result<(u64, usize)> {
     let opens = std::sync::atomic::AtomicUsize::new(0);
-    let mut nodes = std::collections::HashMap::new();
+    let mut nodes = super::Nodes::default();
     let holders = holders_from(targets, &no_stream(), &mut nodes);
     let claim = super::first_claim_or_open(targets.size_hint, holders, |holders| {
         opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -482,7 +572,7 @@ async fn a_pinned_node_without_a_hint_opens_for_the_header() -> anyhow::Result<(
 fn a_pinned_node_is_a_discovered_holder() {
     let (mut targets, _, _) = crate::targets::tests_support::two_holder_targets();
     targets.coverage_by_node.clear();
-    let mut nodes = std::collections::HashMap::new();
+    let mut nodes = super::Nodes::default();
     assert!(
         holders_from(&targets, &no_stream(), &mut nodes)
             .iter()
@@ -897,6 +987,7 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
     let (on_a, on_b, no_hint) = (node(1), node(2), node(3));
     let targets = crate::targets::ResolvedTargets {
         candidates: vec![on_a.clone(), on_b.clone(), no_hint.clone()],
+        standbys: vec![node(5)],
         coverage_by_node: HashMap::new(),
         samples: Vec::new(),
         answers: Vec::new(),
@@ -907,12 +998,23 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
         pool_hints: HashMap::from([
             (on_a.node_id, vec![pool_a.deployment.pool_account()]),
             (on_b.node_id, vec![pool_b.deployment.pool_account()]),
+            (node(5).node_id, vec![pool_b.deployment.pool_account()]),
         ]),
         refuted: Vec::new(),
         holds_none: false,
         last_resort: false,
         config_fault: None,
     };
+    // A standby paid through pool B alone.
+    let standby_on_b = crate::Holder {
+        provider: Address::repeat_byte(4),
+        coverage: None,
+        rank: 1.0,
+        discovered_holder: false,
+        last_resort: false,
+        standby: true,
+    };
+    let b_hint = [pool_b.deployment.pool_account()];
     assert_eq!(targets.first_pass(&passes), pool_a.deployment);
 
     // The holders the pass on `pool` pays, and whether it may ask origins.
@@ -965,7 +1067,29 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
             &recovery,
         );
         passes.start(pool.deployment);
+        assert_eq!(
+            sources.pays(&standby_on_b, Some(&b_hint)),
+            pool.deployment == pool_b.deployment,
+            "a standby is paid in its own pool's pass"
+        );
+        assert_eq!(passes.next(), None, "and asks for no pass");
         let holders = sources.holders_from(&targets);
+        let late = sources.register_late(
+            super::LateJoin::Standby(crate::discovery::WarmingCandidate {
+                node_id: node(6).node_id,
+                operator: Address::repeat_byte(6),
+                rtt_ms: 1.0,
+                multiaddrs: alloy::primitives::Bytes::new(),
+                payment_pools: Some(b_hint.to_vec()),
+            }),
+            None,
+            false,
+        );
+        assert_eq!(
+            late.is_some(),
+            pool.deployment == pool_b.deployment,
+            "late standby"
+        );
         Ok((
             holders.iter().map(|h| h.provider).collect(),
             sources.has_origins(),
@@ -980,7 +1104,10 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
     );
     // Pass B: the holder routed to B alone, and the last pass.
     assert_eq!(passes.next(), Some(pool_b.deployment));
-    assert_eq!(providers_in_pass(&pool_b)?, (vec![on_b.operator], true));
+    assert_eq!(
+        providers_in_pass(&pool_b)?,
+        (vec![on_b.operator, Address::repeat_byte(5)], true)
+    );
     assert_eq!(passes.next(), None);
     ep.close().await;
     Ok(())
@@ -1694,6 +1821,53 @@ async fn a_late_holder_joins_with_its_answered_coverage() -> anyhow::Result<()> 
     Ok(())
 }
 
+/// A first open that ends before every answer is in leaves the rest: the
+/// acquire loop that follows it takes them.
+#[tokio::test]
+async fn answers_left_by_one_reader_reach_the_next() -> anyhow::Result<()> {
+    use futures_util::StreamExt as _;
+
+    use crate::SourceProvider as _;
+
+    let fx = LaneFixture::delegated(0).await?;
+    let deps = fx.deps(0)?;
+    let sources = fx.sources(&deps);
+    *sources
+        .late
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(crate::targets::LateOpens {
+        tail: Box::pin(futures_util::stream::iter(vec![
+            (late_holder(6, 100.0), None),
+            (late_holder(7, 90.0), None),
+        ])),
+        best_holder_rtt_ms: 200.0,
+        last_resort: false,
+        warming: warming(true),
+    });
+    let mut joined = Vec::new();
+    for _reader in 0..2 {
+        let mut arrivals = sources
+            .arrivals()
+            .ok_or_else(|| anyhow::anyhow!("the round has answers left"))?;
+        let next = tokio::time::timeout(std::time::Duration::from_secs(10), arrivals.next());
+        joined.extend(next.await?.map(|holder| holder.provider));
+    }
+    anyhow::ensure!(
+        joined == vec![Address::repeat_byte(6), Address::repeat_byte(7)],
+        "{joined:?}"
+    );
+    let mut last = sources
+        .arrivals()
+        .ok_or_else(|| anyhow::anyhow!("the round's end is still to read"))?;
+    let end = tokio::time::timeout(std::time::Duration::from_secs(10), last.next());
+    anyhow::ensure!(end.await?.is_none());
+    drop(last);
+    anyhow::ensure!(sources.arrivals().is_none(), "the round is over");
+    drop(sources);
+    fx.ep.close().await;
+    Ok(())
+}
+
 /// A built lane's ceiling is its node's discovery quote under the fetch's
 /// `--max-rate-per-mb`: the splice from the deps and the answer through
 /// `build_fresh` and `lane_source` into the [`crate::PeerSource`] the lane
@@ -1713,6 +1887,7 @@ async fn a_built_lane_carries_the_fetch_rate_ceiling() -> anyhow::Result<()> {
     };
     let targets = crate::targets::ResolvedTargets {
         candidates: vec![candidate.clone()],
+        standbys: Vec::new(),
         coverage_by_node: std::collections::HashMap::new(),
         samples: vec![(candidate.node_id, 10.0, 7, candidate.operator)],
         answers: Vec::new(),
@@ -1781,6 +1956,7 @@ async fn a_built_lane_seeds_from_the_watermark_writes_queued_before_it() -> anyh
     };
     let targets = crate::targets::ResolvedTargets {
         candidates: vec![candidate.clone()],
+        standbys: Vec::new(),
         coverage_by_node: std::collections::HashMap::new(),
         samples: vec![(candidate.node_id, 10.0, 7, candidate.operator)],
         answers: Vec::new(),
@@ -1962,6 +2138,7 @@ async fn a_lane_built_on_the_runs_context_presents_the_swapped_capability() -> a
     };
     let targets = crate::targets::ResolvedTargets {
         candidates: vec![candidate.clone()],
+        standbys: Vec::new(),
         coverage_by_node: std::collections::HashMap::new(),
         samples: vec![(candidate.node_id, 10.0, 7, candidate.operator)],
         answers: Vec::new(),
@@ -2062,7 +2239,8 @@ async fn an_origin_joins_last_and_stays_out_of_the_peer_store() -> anyhow::Resul
 }
 
 /// An origin that answers after its round ended joins as a last resort too,
-/// with no peer-store sample.
+/// with no peer-store sample. One that lacks the blob does not join: it would
+/// otherwise be a standby, which comes before every origin.
 #[tokio::test]
 async fn a_late_origin_joins_last() -> anyhow::Result<()> {
     use crate::SourceProvider as _;
@@ -2072,24 +2250,34 @@ async fn a_late_origin_joins_last() -> anyhow::Result<()> {
     let sources = fx.sources(&deps);
     let round = crate::targets::ResolvedTargets {
         late: crate::targets::LateSlot::new(crate::targets::LateOpens {
-            tail: Box::pin(futures_util::stream::iter(vec![(
-                late_holder(6, 100.0),
-                None,
-            )])),
+            tail: Box::pin(futures_util::stream::iter(vec![
+                (late_non_holder(7, 90.0), None),
+                (late_holder(6, 100.0), None),
+            ])),
             best_holder_rtt_ms: 200.0,
             warming: warming(false),
             last_resort: false,
         }),
+        standbys: vec![crate::discovery::NodeCandidate {
+            node_id: iroh::SecretKey::from_bytes(&[8; 32]).public(),
+            operator: Address::repeat_byte(8),
+            region_hint: None,
+            multiaddrs: alloy::primitives::Bytes::new(),
+        }],
         ..crate::targets::ResolvedTargets::none()
     }
     .into_last_resort();
     anyhow::ensure!(sources.holders_from(&round).is_empty());
-    let joined = sources
+    let joined: Vec<_> = sources
         .arrivals()
         .ok_or_else(|| anyhow::anyhow!("the late slot holds a round"))?
-        .next()
+        .map(|h| (h.provider, h.last_resort, h.standby))
+        .collect()
         .await;
-    anyhow::ensure!(joined.is_some_and(|h| h.last_resort));
+    anyhow::ensure!(
+        joined == [(Address::repeat_byte(6), true, false)],
+        "{joined:?}"
+    );
     anyhow::ensure!(sources.answers.lock().is_ok_and(|a| a.is_empty()));
     drop(sources);
     fx.ep.close().await;
@@ -2177,6 +2365,74 @@ async fn a_fetch_with_no_origins_to_ask_says_why() -> anyhow::Result<()> {
     deps.namespace_id = ns;
     let sources = fx.sources(&deps);
     anyhow::ensure!(!sources.has_origins() && sources.origins_note().is_none());
+    drop(sources);
+    fx.ep.close().await;
+    Ok(())
+}
+
+/// An answer that joins nobody does not end the round: the answers after it
+/// are still read.
+#[tokio::test]
+async fn an_unreachable_node_does_not_end_the_round() -> anyhow::Result<()> {
+    use futures_util::StreamExt as _;
+
+    use crate::SourceProvider as _;
+
+    let fx = LaneFixture::delegated(0).await?;
+    let deps = fx.deps(0)?;
+    let sources = fx.sources(&deps);
+    *sources.lock_late() = Some(crate::targets::LateOpens {
+        tail: Box::pin(futures_util::stream::iter(vec![
+            (crate::targets::OpenOutcome::Unreachable, None),
+            (late_holder(7, 90.0), None),
+        ])),
+        best_holder_rtt_ms: 200.0,
+        warming: warming(false),
+        last_resort: false,
+    });
+    let mut arrivals = sources
+        .arrivals()
+        .ok_or_else(|| anyhow::anyhow!("a round"))?;
+    let joined = arrivals.next().await.map(|holder| holder.provider);
+    anyhow::ensure!(joined == Some(Address::repeat_byte(7)), "{joined:?}");
+    drop(arrivals);
+    drop(sources);
+    fx.ep.close().await;
+    Ok(())
+}
+
+/// A late standby and a late warming proxy are held to the quote of their
+/// discovery answer, as a node that answered inside the round is.
+#[tokio::test]
+async fn a_late_non_holders_quote_is_its_ceiling() -> anyhow::Result<()> {
+    use futures_util::StreamExt as _;
+
+    use crate::SourceProvider as _;
+
+    let fx = LaneFixture::delegated(0).await?;
+    let deps = fx.deps(0)?;
+    let sources = fx.sources(&deps);
+    *sources.lock_late() = Some(crate::targets::LateOpens {
+        tail: Box::pin(futures_util::stream::iter(vec![
+            (late_non_holder(6, 100.0), None),
+            (late_non_holder(7, 190.0), None),
+        ])),
+        best_holder_rtt_ms: 200.0,
+        warming: warming(true),
+        last_resort: false,
+    });
+    let joined: Vec<_> = sources
+        .arrivals()
+        .ok_or_else(|| anyhow::anyhow!("a round"))?
+        .map(|holder| (holder.provider, holder.standby))
+        .collect()
+        .await;
+    let (proxy, standby) = (Address::repeat_byte(6), Address::repeat_byte(7));
+    anyhow::ensure!(joined == [(proxy, false), (standby, true)], "{joined:?}");
+    for provider in [proxy, standby] {
+        let quoted = sources.rate_ceiling(provider).first_quote();
+        anyhow::ensure!(quoted == Some(1), "{provider}: {quoted:?}");
+    }
     drop(sources);
     fx.ep.close().await;
     Ok(())

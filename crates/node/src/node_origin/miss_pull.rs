@@ -179,6 +179,7 @@ impl Terms {
             rank,
             discovered_holder: true,
             last_resort: false,
+            standby: false,
         }
     }
 }
@@ -682,9 +683,13 @@ pub(crate) async fn run_pull_leg(
     };
     let total_bytes = proven.get();
 
+    // The first verified bytes that go to the cache store move the hash's
+    // attestation to the persistent store (ADR 022 § Origin Attestation).
+    let attestations = Arc::clone(&deps.attestations);
     let admit_store = CacheStore::new(engine, hash, total_bytes)
         .with_session(Some(Arc::clone(&session)))
-        .on_admitted(super::counting_received(&deps.metrics));
+        .on_admitted(super::counting_received(&deps.metrics))
+        .on_stored(Arc::new(move || attestations.landed(&hash_bytes)));
     let pacer = CreditPacer {
         paid_base: session.served_start(),
     };

@@ -309,14 +309,12 @@ fn rejected(reason: VoucherRejectReason, bundle: bool) -> anyhow::Error {
         reason,
         bundle: bundle.then(|| decdn_protocol::client::WatermarkBundle {
             amount: 0,
-            bytes_delivered: 0,
             chain_root: [0; 32],
             verified_index: 0,
             tip: [0; 32],
             chunk_price: 0,
             last_signature: Vec::new(),
         }),
-        proof_generation: None,
     })
 }
 
@@ -638,6 +636,7 @@ fn our_deadline_and_their_silence_get_opposite_verdicts() {
     .context("pull from candidate");
     let theirs = anyhow::Error::new(PullStalled {
         after: Duration::from_secs(20),
+        floor_bps: 0,
     })
     .context("pull from candidate");
     assert_eq!(cause_of(&ours), Cause::OurDeadline);

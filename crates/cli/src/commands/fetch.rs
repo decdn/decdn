@@ -1341,7 +1341,7 @@ enum PayerKey {
     /// there is one. The first use of the payer loads it, before any
     /// discovery open, and every later use reuses it.
     Keystore {
-        delegation: Option<Delegation>,
+        delegation: Option<Box<Delegation>>,
         loaded: tokio::sync::OnceCell<(Arc<alloy::signers::local::PrivateKeySigner>, PayerKeys)>,
     },
     /// A key in hand, the capability issued to it, and the contract of the
@@ -1378,7 +1378,7 @@ impl Payer {
     pub(crate) fn keystore(delegation: Option<Delegation>) -> Self {
         Self {
             key: PayerKey::Keystore {
-                delegation,
+                delegation: delegation.map(Box::new),
                 loaded: tokio::sync::OnceCell::new(),
             },
             ledgers: None,
@@ -1525,11 +1525,11 @@ impl Payer {
         owner: Option<alloy::primitives::Address>,
     ) -> anyhow::Result<PoolRoute> {
         match &self.key {
-            PayerKey::Held { pool, .. }
-            | PayerKey::Keystore {
-                delegation: Some(Delegation { pool, .. }),
+            PayerKey::Held { pool, .. } => Ok(PoolRoute::single(*pool)),
+            PayerKey::Keystore {
+                delegation: Some(delegation),
                 ..
-            } => Ok(PoolRoute::single(*pool)),
+            } => Ok(PoolRoute::single(delegation.pool)),
             PayerKey::Keystore {
                 delegation: None, ..
             } => PoolRoute::for_buyer(&host.chain.config, host.store.as_ref(), owner),
@@ -1864,7 +1864,7 @@ pub(crate) async fn fetch_on(
         passes.start(pass_pool);
         let holders = sources.holders_from(&resolved);
         if first {
-            timings.set_holders_start(holders.len());
+            timings.set_holders_start(holders.iter().filter(|h| !h.standby).count());
         }
         // A fetch dropped by Ctrl-C queues every lane's vouchers for recording too.
         let on_drop = SettleOnDrop::new(|| sources.persist_watermarks_detached());

@@ -792,6 +792,9 @@ struct FixtureDiscovery {
     /// `NodeOriginConfig::max_rate_per_mb`: the absolute per-MB ceiling, `0`
     /// for none.
     max_rate_per_mb: u64,
+    /// The node's attestation store, for a test that reads it. `None` takes the
+    /// self-signing fixture.
+    attestations: Option<Arc<decdn_node::attestations::Attestations>>,
 }
 
 impl FixtureDiscovery {
@@ -807,6 +810,7 @@ impl FixtureDiscovery {
             own_records: empty_record_store(),
             open_fanout: 5,
             max_rate_per_mb: 0,
+            attestations: None,
         }
     }
 }
@@ -835,6 +839,7 @@ async fn build_origin_with_discovery(
         own_records,
         open_fanout,
         max_rate_per_mb,
+        attestations,
     } = discovery;
     let mut routing = RoutingTable::new(b_dht);
     for (peer_id, peer_addr) in dht_peers {
@@ -874,7 +879,7 @@ async fn build_origin_with_discovery(
         participating_set: Arc::new(
             ConfigParticipatingSet::new(participants).with_operators(operators),
         ) as Arc<dyn ParticipatingSet>,
-        attestations: test_support::self_signing(),
+        attestations: attestations.unwrap_or_else(test_support::self_signing),
         origin_directory: Arc::new(StaticOriginDirectory::new(directory))
             as Arc<dyn OriginDirectory>,
         buyer,
@@ -1253,7 +1258,6 @@ async fn node_origin_pull_chains_reactive_origin_via_client_binding() -> Result<
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -1351,7 +1355,6 @@ async fn node_origin_pull_fills_and_records_reputation() -> Result<()> {
         a_eth.address(),
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -1510,7 +1513,6 @@ async fn large_blob_fills_via_streaming_pull() -> Result<()> {
         a_eth.address(),
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -2272,7 +2274,6 @@ async fn node_origin_pull_falls_through_a_stalled_candidate() -> Result<()> {
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -2444,7 +2445,6 @@ async fn wedged_open_does_not_starve_the_candidate_loop() -> Result<()> {
         a_eth.address(),
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -4955,7 +4955,6 @@ async fn silent_upstreams_do_not_starve_the_candidate_loop() -> Result<()> {
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -5234,7 +5233,6 @@ async fn node_origin_not_found_refusal_does_not_tar_upstream() -> Result<()> {
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -5266,7 +5264,6 @@ async fn node_origin_not_found_refusal_does_not_tar_upstream() -> Result<()> {
         a_eth.address(),
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -5594,7 +5591,6 @@ async fn node_origin_oversized_blob_aborts_on_received_bytes_without_scoring() -
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -5698,7 +5694,6 @@ async fn empty_blob_fetch_at_ceiling(ceiling: u64) -> Result<()> {
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -5800,7 +5795,6 @@ async fn node_origin_over_ceiling_rate_is_rejected_without_scoring() -> Result<(
         a_eth.address(),
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -5920,7 +5914,6 @@ async fn node_origin_reused_lane_resumes_voucher_progress() -> Result<()> {
         a_eth.address(),
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -6063,7 +6056,6 @@ async fn node_origin_persist_failure_still_delivers_and_is_counted() -> Result<(
         a_eth.address(),
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -6326,7 +6318,6 @@ async fn leaf_pay(
         signer: leaf_eth.address(),
         provider,
         amount,
-        bytes_delivered: U256::from(paid_wire),
         chain_root: B256::ZERO,
         chunk_price: U256::ZERO,
     }
@@ -6334,7 +6325,7 @@ async fn leaf_pay(
     .map_err(|e| anyhow::anyhow!("sign voucher: {e}"))?;
     write_client(
         send,
-        &ClientMessage::Voucher(support::wire_voucher_with_share(&signed)?),
+        &ClientMessage::Voucher(support::wire_voucher_with_share(&signed, paid_wire)?),
     )
     .await
 }
@@ -6777,7 +6768,6 @@ async fn build_node_b_with_store(
             *leaf_deposit,
             u64::MAX,
             U256::ZERO,
-            U256::ZERO,
             None,
             decdn_incentive::LaneChain::NONE,
         ))?;
@@ -6878,7 +6868,6 @@ async fn spawn_node_a_metered(
         a_eth.address(),
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -8586,15 +8575,10 @@ struct ScriptedLane {
     /// The root the lane meters against. Tracked because it is what decides
     /// whether an incoming voucher retires the frontier or merely re-states it.
     root: B256,
-    /// The lane-cumulative wire bytes the live root's anchoring voucher pays for.
-    /// Each reveal on that root adds one `CHUNK_BYTES` on top.
-    anchor_bytes: u64,
-    /// The lane-cumulative wire bytes the proofs so far pay for.
-    paid_bytes: u64,
-    /// The lane-cumulative wire bytes of that payment some stream has claimed.
-    /// `paid_bytes − claimed_bytes` is what a stream's next proof can still
+    /// The part of the claim some stream has drawn credit for.
+    /// `claim() − drawn` is what a stream's next proof can still
     /// draw (ADR 003 § Credit Window).
-    claimed_bytes: u64,
+    drawn: U256,
 }
 
 impl ScriptedLane {
@@ -8639,7 +8623,6 @@ impl ScriptedLane {
                 // An already-satisfied voucher does not move the node's watermark,
                 // so take the high-water mark rather than whatever this one carries.
                 self.anchor = self.anchor.max(U256::from(v.amount));
-                self.anchor_bytes = self.anchor_bytes.max(v.bytes_delivered);
                 self.price = U256::from(v.chunk_price);
             }
             ClientMessage::ChunkPreimage(p) => {
@@ -8649,20 +8632,19 @@ impl ScriptedLane {
             }
             _ => return false,
         }
-        let chained = CHUNK_BYTES.saturating_mul(u64::from(self.index));
-        self.paid_bytes = self
-            .paid_bytes
-            .max(self.anchor_bytes.saturating_add(chained));
         self.claim() > before
     }
 
-    /// Claim up to `want` bytes of the lane's payment for one stream, and
-    /// return the bytes granted: never more than the lane has paid and no
-    /// stream has claimed, as the node's `LaneDeliveryState::claim` does.
+    /// Draw credit for `want` bytes at [`RATE`] for one stream, and return the
+    /// bytes granted: all of them when the lane holds their price undrawn, as
+    /// the node's `LaneDeliveryState::covers` asks, and none otherwise.
     fn claim_for_stream(&mut self, want: u64) -> u64 {
-        let granted = want.min(self.paid_bytes.saturating_sub(self.claimed_bytes));
-        self.claimed_bytes = self.claimed_bytes.saturating_add(granted);
-        granted
+        let cost = decdn_incentive::min_payment(want, RATE);
+        if self.claim().saturating_sub(self.drawn) < cost {
+            return 0;
+        }
+        self.drawn = self.drawn.saturating_add(cost);
+        want
     }
 }
 
@@ -9143,14 +9125,14 @@ async fn leaf_opens_paid_stream(
     })
 }
 
-/// Sign a sealed voucher from the leaf for `(bytes_delivered, amount)` and write
-/// it to B.
+/// Sign a sealed voucher from the leaf for `amount`, assign its stream the bytes
+/// that bring the lane to `lane_bytes` paid, and write it to B.
 async fn leaf_sends_voucher(
     send: &mut iroh::endpoint::SendStream,
     leaf_eth: &Arc<PrivateKeySigner>,
     provider: Address,
     pool_id: B256,
-    bytes_delivered: u64,
+    lane_bytes: u64,
     amount: U256,
 ) -> Result<()> {
     let signed = Voucher {
@@ -9158,7 +9140,6 @@ async fn leaf_sends_voucher(
         signer: leaf_eth.address(),
         provider,
         amount,
-        bytes_delivered: U256::from(bytes_delivered),
         chain_root: B256::ZERO,
         chunk_price: U256::ZERO,
     }
@@ -9166,7 +9147,7 @@ async fn leaf_sends_voucher(
     .map_err(|e| anyhow::anyhow!("sign voucher: {e}"))?;
     write_client(
         send,
-        &ClientMessage::Voucher(support::wire_voucher_with_share(&signed)?),
+        &ClientMessage::Voucher(support::wire_voucher_with_share(&signed, lane_bytes)?),
     )
     .await
 }
@@ -9738,7 +9719,6 @@ async fn leaf_opens_chain(
         signer: leaf_eth.address(),
         provider,
         amount: U256::ZERO,
-        bytes_delivered: U256::ZERO,
         chain_root: decdn_incentive::root_from_seed(LEAF_CHAIN_SEED),
         chunk_price: U256::from(RATE),
     }
@@ -10975,7 +10955,6 @@ async fn two_concurrent_pulls_to_one_provider_share_the_lane_ledger() -> Result<
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -11205,7 +11184,6 @@ async fn a_second_fetch_inside_the_ttl_skips_discovery_entirely() -> Result<()> 
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -11316,7 +11294,6 @@ async fn a_fetch_past_the_ttl_opens_again() -> Result<()> {
         a_eth.address(),
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -11550,7 +11527,6 @@ async fn a_partial_cached_budget_falls_through_to_the_cold_path_and_meters_once(
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -11666,7 +11642,6 @@ async fn a_candidate_cache_hit_still_honours_the_negative_cache() -> Result<()> 
         a_eth.address(),
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -11985,7 +11960,6 @@ async fn a_candidate_cache_hit_still_honours_the_wedged_provider_filter() -> Res
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -12261,7 +12235,6 @@ async fn a_candidate_cache_hit_drops_a_provider_no_longer_admitted() -> Result<(
         a_eth.address(),
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -13999,7 +13972,6 @@ async fn attack_a_over_market_loss_is_bounded() -> Result<()> {
         U256::from(LEDGER_DEPOSIT),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -14096,7 +14068,6 @@ async fn attack_a_over_market_loss_is_bounded() -> Result<()> {
         b_eth.address(),
         U256::from(LEDGER_DEPOSIT),
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -14237,7 +14208,6 @@ async fn attack_b_attempt(
         U256::from(LEDGER_DEPOSIT),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -14324,7 +14294,6 @@ async fn attack_b_attempt(
                 b_eth.address(),
                 U256::from(LEDGER_DEPOSIT),
                 u64::MAX,
-                U256::ZERO,
                 U256::ZERO,
                 None,
                 decdn_incentive::LaneChain::NONE,
@@ -14737,7 +14706,6 @@ async fn spawn_holder_on(
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -14904,6 +14872,7 @@ async fn build_serving_node_with(
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let s_metrics = Arc::new(Metrics::new());
     let (buyer, recorded) = stub_opener(ab_pool_id, s_buyer);
+    let attestations = discovery.attestations.clone();
     let (origin, _engine, _engine_tmp) = build_origin_with_discovery(
         &ep_s,
         DhtNodeId::from_bytes(*s_id.as_bytes()),
@@ -14933,7 +14902,6 @@ async fn build_serving_node_with(
             s_eth.address(),
             leaf_deposit,
             u64::MAX,
-            U256::ZERO,
             U256::ZERO,
             None,
             decdn_incentive::LaneChain::NONE,
@@ -14972,6 +14940,9 @@ async fn build_serving_node_with(
             deps.free_peers
                 .store(Arc::new(free_peers.iter().copied().collect()));
             support::set_pool_view(deps, pool_view);
+            if attestations.is_some() {
+                deps.attestations = attestations;
+            }
         },
     )?;
     let target = EndpointAddr::new(s_id).with_ip_addr(addr_s);
@@ -15166,37 +15137,31 @@ async fn two_partial_holders_assemble_over_the_real_paid_path() -> Result<()> {
         signer: s_buyer.address(),
         provider: b_eth,
     };
-    let a_delivered = store_a
+    let a_paid = store_a
         .get(lane_a)?
         .ok_or_else(|| anyhow::anyhow!("holder A lane vanished"))?
-        .last_bytes_delivered();
-    let b_delivered = store_b
+        .owed();
+    let b_paid = store_b
         .get(lane_b)?
         .ok_or_else(|| anyhow::anyhow!("holder B lane vanished"))?
-        .last_bytes_delivered();
+        .owed();
 
     // Each holder is paid ONLY for its own block's wire: A the [0, block) range,
     // B the [block, total) range — never the whole blob (#1506). Bao meters
-    // WIRE (content + interleaved proof), so compare against each range's own
-    // verified-stream encoding.
-    let a_wire =
-        u64::try_from(honest_bao_wire_range(&payload, 0, block)?.len()).unwrap_or(u64::MAX);
-    let b_wire =
-        u64::try_from(honest_bao_wire_range(&payload, block, 0)?.len()).unwrap_or(u64::MAX);
-    let whole_wire =
-        u64::try_from(honest_bao_wire_range(&payload, 0, 0)?.len()).unwrap_or(u64::MAX);
+    // WIRE (content + interleaved proof), so compare against the price of each
+    // range's own verified-stream encoding.
+    let price = |offset: u64, len: u64| -> Result<U256> {
+        let wire = honest_bao_wire_range(&payload, offset, len)?.len();
+        Ok(decdn_incentive::min_payment(u64::try_from(wire)?, RATE))
+    };
+    let (a_price, b_price) = (price(0, block)?, price(block, 0)?);
     anyhow::ensure!(
-        a_delivered == U256::from(a_wire),
-        "holder A must be paid for exactly block 0's wire ({a_wire}), got {a_delivered}"
+        a_paid == a_price,
+        "holder A must be paid for exactly block 0's wire ({a_price}), got {a_paid}"
     );
     anyhow::ensure!(
-        b_delivered == U256::from(b_wire),
-        "holder B must be paid for exactly block 1's wire ({b_wire}), got {b_delivered}"
-    );
-    anyhow::ensure!(
-        a_delivered < U256::from(whole_wire) && b_delivered < U256::from(whole_wire),
-        "neither holder may be paid for the whole blob: A={a_delivered}, B={b_delivered}, \
-         whole={whole_wire}"
+        b_paid == b_price,
+        "holder B must be paid for exactly block 1's wire ({b_price}), got {b_paid}"
     );
 
     // S's buyer side persisted a watermark for BOTH providers on the one shared
@@ -15464,6 +15429,7 @@ async fn serve_miss_discovery_case(case: DiscoveryCase, byte_len: u64) -> Result
             5
         },
         max_rate_per_mb: 0,
+        attestations: None,
     };
     let candidate_cache = CandidateCache::new();
     let target = ContentHash::from_bytes(*hash.as_bytes());
@@ -15657,7 +15623,7 @@ async fn serve_miss_discovery_case(case: DiscoveryCase, byte_len: u64) -> Result
                 provider: o_eth,
             })?
             .ok_or_else(|| anyhow::anyhow!("origin lane vanished"))?
-            .last_bytes_delivered();
+            .owed();
         anyhow::ensure!(
             o_delivered > U256::ZERO,
             "the origin must have served the block the partial holder lacks"
@@ -15692,7 +15658,7 @@ async fn serve_miss_discovery_case(case: DiscoveryCase, byte_len: u64) -> Result
         // it takes the leaf's voucher: the lane does not move, and the same
         // money buys the block P covers.
         assert_counter(&s_metrics, "vouchers_received_total", 0)?;
-        support::rewind_signed_bytes(leaf_eth.address());
+        support::rewind_paid_bytes(leaf_eth.address());
         // One coverage block, as `two_block_blob` sizes it.
         let block = 16 * 1024;
         let retried = leaf_paced_pull_ranged(
@@ -15976,6 +15942,7 @@ async fn holder_pull_case(case: HolderPull) -> Result<FirstHolderSeen> {
         own_records: empty_record_store(),
         open_fanout: 5,
         max_rate_per_mb: 0,
+        attestations: None,
     };
     candidate_cache.insert(
         ContentHash::from_bytes(*hash.as_bytes()),
@@ -16028,7 +15995,7 @@ async fn holder_pull_case(case: HolderPull) -> Result<FirstHolderSeen> {
                 signer: s_buyer.address(),
                 provider,
             })?
-            .map_or(U256::ZERO, |lane| lane.last_bytes_delivered()))
+            .map_or(U256::ZERO, |lane| lane.owed()))
     };
     anyhow::ensure!(
         paid(&store_o, o_eth)? > U256::ZERO,
@@ -16454,12 +16421,12 @@ async fn sole_coverer_refusal_is_retried(leaves: usize) -> Result<()> {
         signer: s_buyer.address(),
         provider: b_eth,
     };
-    let b_delivered = store_b
+    let b_paid = store_b
         .get(lane_b)?
         .ok_or_else(|| anyhow::anyhow!("holder B lane vanished"))?
-        .last_bytes_delivered();
+        .owed();
     anyhow::ensure!(
-        b_delivered > U256::ZERO,
+        b_paid > U256::ZERO,
         "B must have served block 1 on the retry"
     );
 
@@ -16705,7 +16672,6 @@ async fn spawn_fs_origin_node(
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -16835,7 +16801,6 @@ async fn many_concurrent_misses_share_one_upstream() -> Result<()> {
         U256::from(DEPOSIT_MICRO_USDC),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -16916,5 +16881,165 @@ async fn many_concurrent_misses_share_one_upstream() -> Result<()> {
     );
 
     shutdown([task_a], [&ep_b, &ep_a]).await?;
+    Ok(())
+}
+
+/// A relay forwards its upstream's attestation in the signed answer of an open,
+/// and writes it to disk only once the client pays and the first verified bytes
+/// land (ADR 022 § Origin Attestation).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_persists_an_attestation_only_once_paid_bytes_land() -> Result<()> {
+    use decdn_node::attestations::{ATTESTATIONS_DIR, Attestations};
+
+    let payload = vec![0x6Eu8; usize::try_from(4 * CHUNK_BYTES)?];
+    let hash = support::register_payload(&payload);
+    let data_dir = tempfile::tempdir()?;
+    let relay = Arc::new(Attestations::open(
+        test_support::verifier(),
+        data_dir.path(),
+        None,
+    ));
+    let files = || -> Result<usize> {
+        Ok(std::fs::read_dir(data_dir.path().join(ATTESTATIONS_DIR))?.count())
+    };
+
+    let as_pool_id = B256::repeat_byte(0xC1);
+    let s_buyer = Arc::new(PrivateKeySigner::random());
+    let (a_id, a_addr, _, ep_a, task_a) =
+        spawn_node_a(&payload, as_pool_id, s_buyer.address()).await?;
+    let leaf_eth = Arc::new(PrivateKeySigner::random());
+    let leaf_pool_id = B256::repeat_byte(0xC2);
+    let discovery = FixtureDiscovery {
+        attestations: Some(Arc::clone(&relay)),
+        ..FixtureDiscovery::directory_only(
+            vec![DhtNodeId::from_bytes(*a_id.as_bytes())],
+            U256::ZERO,
+        )
+    };
+    let (handler_s, s_target, ep_s, _recorded, _cache, s_operator, _metrics, _origin) =
+        build_serving_node(
+            as_pool_id,
+            &s_buyer,
+            discovery,
+            CandidateCache::new(),
+            &[(a_id, a_addr)],
+            &[(leaf_pool_id, leaf_eth.address())],
+            U256::from(DEPOSIT_MICRO_USDC),
+        )
+        .await?;
+    let task_s = spawn_server(ep_s.clone(), handler_s);
+
+    let leaf_sk = fresh_key();
+    let leaf_node_id = B256::from(*leaf_sk.public().as_bytes());
+    let (leaf_ep, _) = local_endpoint(leaf_sk, vec![]).await?;
+    let mut leaf = leaf_opens_paid_stream(
+        &leaf_ep,
+        s_target,
+        leaf_node_id,
+        &leaf_eth,
+        leaf_pool_id,
+        hash,
+    )
+    .await?;
+    let any = decdn_cache::ANY_NAMESPACE;
+    anyhow::ensure!(
+        relay.live(hash.as_bytes(), any).is_some(),
+        "the open answered under the upstream's attestation"
+    );
+    relay.flush();
+    anyhow::ensure!(files()? == 0, "nobody paid, so no file");
+
+    leaf_sends_voucher(
+        &mut leaf.send,
+        &leaf_eth,
+        s_operator,
+        leaf_pool_id,
+        CHUNK_BYTES,
+        min_payment(CHUNK_BYTES, RATE),
+    )
+    .await?;
+    while leaf.delivered < CHUNK_BYTES {
+        match read_client(&mut leaf.recv).await? {
+            ClientMessage::ChunkData(chunk) => leaf.delivered += chunk.bytes().len() as u64,
+            other => anyhow::bail!("unexpected message mid-delivery: {other:?}"),
+        }
+    }
+    relay.flush();
+    anyhow::ensure!(files()? == 1, "the paid bytes landed");
+
+    leaf.conn.close(0u32.into(), b"done");
+    shutdown([task_a, task_s], [&leaf_ep, &ep_s, &ep_a]).await?;
+    let restarted = Attestations::open(test_support::verifier(), data_dir.path(), None);
+    anyhow::ensure!(restarted.live(hash.as_bytes(), any).is_some());
+    Ok(())
+}
+
+/// A paid pull whose bytes fail verification leaves the upstream's attestation
+/// in memory: only verified bytes write it to disk (ADR 022 § Origin
+/// Attestation).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_that_lands_no_verified_byte_persists_no_attestation() -> Result<()> {
+    use decdn_node::attestations::{ATTESTATIONS_DIR, Attestations};
+
+    let hash = support::register_payload([0x71u8; 4096]);
+    let data_dir = tempfile::tempdir()?;
+    let relay = Arc::new(Attestations::open(
+        test_support::verifier(),
+        data_dir.path(),
+        None,
+    ));
+    let as_pool_id = B256::repeat_byte(0xC3);
+    let s_buyer = Arc::new(PrivateKeySigner::random());
+    let (a_id, a_addr, _, ep_a, task_a) = spawn_lying_node_a(vec![0x72u8; 4096]).await?;
+    let leaf_eth = Arc::new(PrivateKeySigner::random());
+    let leaf_pool_id = B256::repeat_byte(0xC4);
+    let discovery = FixtureDiscovery {
+        attestations: Some(Arc::clone(&relay)),
+        ..FixtureDiscovery::directory_only(
+            vec![DhtNodeId::from_bytes(*a_id.as_bytes())],
+            U256::ZERO,
+        )
+    };
+    let (handler_s, s_target, ep_s, _recorded, _cache, s_operator, metrics, _origin) =
+        build_serving_node(
+            as_pool_id,
+            &s_buyer,
+            discovery,
+            CandidateCache::new(),
+            &[(a_id, a_addr)],
+            &[(leaf_pool_id, leaf_eth.address())],
+            U256::from(DEPOSIT_MICRO_USDC),
+        )
+        .await?;
+    let task_s = spawn_server(ep_s.clone(), handler_s);
+
+    let leaf_sk = fresh_key();
+    let leaf_node_id = B256::from(*leaf_sk.public().as_bytes());
+    let (leaf_ep, _) = local_endpoint(leaf_sk, vec![]).await?;
+    let outcome = leaf_paced_pull(
+        &leaf_ep,
+        s_target,
+        leaf_node_id,
+        &leaf_eth,
+        s_operator,
+        leaf_pool_id,
+        hash,
+        RATE,
+        None,
+    )
+    .await;
+    anyhow::ensure!(!outcome.is_ok_and(|o| o.hash_ok));
+    assert_counter(
+        &metrics,
+        "node_pull_through_upstream_verify_failed_total",
+        1,
+    )?;
+    let any = decdn_cache::ANY_NAMESPACE;
+    anyhow::ensure!(relay.live(hash.as_bytes(), any).is_some(), "still offered");
+    relay.flush();
+    let files = std::fs::read_dir(data_dir.path().join(ATTESTATIONS_DIR))?.count();
+    anyhow::ensure!(files == 0, "no verified byte landed, so no file");
+
+    shutdown([task_a, task_s], [&leaf_ep, &ep_s, &ep_a]).await?;
     Ok(())
 }

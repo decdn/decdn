@@ -187,10 +187,9 @@ impl ClientHandler {
     ///
     /// # Errors
     ///
-    /// A client disconnect, a rate-check bail, a store or encode fault, or a broken
+    /// A client disconnect, a store or encode fault, or a broken
     /// accounting invariant. The peer-attributable errors carry
-    /// [`PeerFault`](super::wire::PeerFault) or
-    /// [`ClientPaymentFault`](super::wire::ClientPaymentFault); the rest reach the
+    /// [`PeerFault`](super::wire::PeerFault); the rest reach the
     /// dispatch sink's `error!` as node faults. An error after a proof credited
     /// bytes also carries [`PaidProgress`](super::wire::PaidProgress), and one
     /// after a frame followed the request carries

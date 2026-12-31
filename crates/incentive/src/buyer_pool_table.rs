@@ -228,17 +228,6 @@ struct StoredDelegateLane {
     last_bytes: [u8; 32],
 }
 
-/// One delegate-lane write: a monotone advance checked against the recorded
-/// lane, or a rebase that overwrites it unread.
-#[derive(Debug, Clone, Copy)]
-enum DelegateWrite {
-    Advance(BuyerLaneProgress),
-    Rebase {
-        anchor: BuyerLaneProgress,
-        totals: BuyerLaneProgress,
-    },
-}
-
 /// The delegate-lane key prefix for `signer` in `pool_id` on `deployment`.
 fn delegate_signer_prefix(
     deployment: Deployment,
@@ -861,29 +850,6 @@ impl<'a> BuyerPoolTable<'a> {
         })
     }
 
-    /// Atomically overwrite `lane`'s committed progress in `owner`'s pool
-    /// ([`BuyerPoolState::rebase_lane`]), inside the same single write
-    /// transaction and owner-index CAS as [`Self::advance_progress`].
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::Backend`] / [`StoreError::Codec`] on I/O or codec
-    /// failure.
-    pub fn rebase_progress(
-        &self,
-        deployment: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: LaneKey,
-        anchor: BuyerLaneProgress,
-        totals: BuyerLaneProgress,
-    ) -> Result<AdvanceOutcome, StoreError> {
-        self.write_lane(deployment, owner, pool_id, |state| {
-            state.rebase_lane(lane, anchor, totals);
-            Ok(())
-        })
-    }
-
     /// Atomically record `lane`'s on-chain watermark in `owner`'s pool
     /// ([`BuyerPoolState::seed_lane`]), inside the same single write
     /// transaction and owner-index CAS as [`Self::advance_progress`].
@@ -928,8 +894,8 @@ impl<'a> BuyerPoolTable<'a> {
         Ok((mapped != pool_id.0).then_some(false))
     }
 
-    /// The shared body of [`Self::advance_progress`],
-    /// [`Self::seed_progress`] and [`Self::rebase_progress`]: owner-index CAS, then `apply` to the
+    /// The shared body of [`Self::advance_progress`] and
+    /// [`Self::seed_progress`]: owner-index CAS, then `apply` to the
     /// committed row and write it back, all in one durable write transaction.
     fn write_lane(
         &self,
@@ -1154,60 +1120,20 @@ impl<'a> BuyerPoolTable<'a> {
         lane: LaneKey,
         totals: BuyerLaneProgress,
     ) -> Result<AdvanceOutcome, StoreError> {
-        self.write_delegate_lane(deployment, lane, DelegateWrite::Advance(totals))
-    }
-
-    /// Atomically overwrite the delegate lane `lane` on `deployment` with
-    /// `anchor` and advance it to `totals` (the rule of
-    /// [`BuyerPoolState::rebase_lane`]), inside one durable write transaction.
-    /// Creates the table and the lane if absent. The recorded lane is not
-    /// read, so the overwrite also replaces a record that cannot be decoded.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::Backend`] / [`StoreError::Codec`] on I/O or codec
-    /// failure.
-    pub fn rebase_delegate_progress(
-        &self,
-        deployment: Deployment,
-        lane: LaneKey,
-        anchor: BuyerLaneProgress,
-        totals: BuyerLaneProgress,
-    ) -> Result<AdvanceOutcome, StoreError> {
-        self.write_delegate_lane(deployment, lane, DelegateWrite::Rebase { anchor, totals })
-    }
-
-    /// The shared body of [`Self::advance_delegate_progress`] and
-    /// [`Self::rebase_delegate_progress`]: compute the lane's new progress
-    /// (an advance reads the committed lane first) and write it, all in one
-    /// durable write transaction.
-    fn write_delegate_lane(
-        &self,
-        deployment: Deployment,
-        lane: LaneKey,
-        write: DelegateWrite,
-    ) -> Result<AdvanceOutcome, StoreError> {
         let key = delegate_key(deployment, lane);
         let write_txn = self.begin_durable_write()?;
         {
             let mut table = write_txn
                 .open_table(DELEGATE_LANE_TABLE)
                 .map_err(|err| StoreError::Backend(format!("open_table (delegate): {err}")))?;
-            let progress = match write {
-                DelegateWrite::Advance(totals) => {
-                    let recorded = table
-                        .get(&key)
-                        .map_err(|err| StoreError::Backend(format!("get (delegate): {err}")))?
-                        .map(|guard| decode_delegate_lane(lane, guard.value()))
-                        .transpose()?;
-                    match BuyerLaneProgress::advanced(recorded, totals) {
-                        Ok(progress) => progress,
-                        Err(err) => return Ok(AdvanceOutcome::Regressed(err)),
-                    }
-                }
-                DelegateWrite::Rebase { anchor, totals } => {
-                    BuyerLaneProgress::rebased(anchor, totals)
-                }
+            let recorded = table
+                .get(&key)
+                .map_err(|err| StoreError::Backend(format!("get (delegate): {err}")))?
+                .map(|guard| decode_delegate_lane(lane, guard.value()))
+                .transpose()?;
+            let progress = match BuyerLaneProgress::advanced(recorded, totals) {
+                Ok(progress) => progress,
+                Err(err) => return Ok(AdvanceOutcome::Regressed(err)),
             };
             let encoded = encode_delegate_lane(progress)?;
             table

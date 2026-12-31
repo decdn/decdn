@@ -144,7 +144,8 @@ _decdn.www.example.com  TXT    "ns=7"
 
 `https://www.example.com/` then serves namespace 7 as `https://7.decdn.link/` does, paid by
 a capability scoped to `www.example.com`. The gateway caches each answer for up to 5
-minutes. To keep a growing bucket's own paths, the record can also name a routes root,
+minutes. When it cannot refresh an answer, it serves the old one for up to 5 minutes more.
+To keep a growing bucket's own paths, the record can also name a routes root,
 `"ns=7 routes=https://routes.example.net/www"`, that `decdn origin routes` keeps in step
 with the indexed bucket; a path's route then answers before the pointer's bundle. Its
 `--cache-control` and `--copy-cache-control` flags set the `Cache-Control` that the gateway

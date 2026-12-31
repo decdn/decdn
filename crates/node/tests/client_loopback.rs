@@ -32,7 +32,7 @@
 //! server the client-side detection tests drive the real [`stream_fetch`]
 //! against. Covered here: an underpaying voucher draws `Underpaid` (carrying the
 //! accepted watermark once there is one) and advances no watermark; a `BadSignature` and a watermark-regression
-//! (`BytesRegression`) proof arriving *after* an accepted voucher are both
+//! (`AmountRegression`) proof arriving *after* an accepted voucher are both
 //! rejected in band while the accepted watermark survives; the per-connection
 //! stream-cap sheds an over-cap stream with a bare QUIC reset and no signed
 //! `StreamResponse`; the buyer rejects a server that over-sends past the promised
@@ -169,7 +169,6 @@ fn fresh_lane(signer: Address, cap: U256) -> LaneState {
         operator_addr(),
         cap,
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -326,7 +325,6 @@ async fn client_delivery_roundtrip_advances_lane_state() -> anyhow::Result<()> {
         deposit,
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -380,11 +378,10 @@ async fn client_delivery_roundtrip_advances_lane_state() -> anyhow::Result<()> {
     // ADR 038: metered quantity is bao wire bytes
     let wire = support::bao_wire_len_whole(payload.len() as u64);
     anyhow::ensure!(
-        only.last_bytes_delivered() == U256::from(wire),
-        "bytes_delivered: {} (expected {wire})",
-        only.last_bytes_delivered()
+        only.last_amount() == min_payment(wire, RATE_PER_MB),
+        "amount: {} (expected the price of {wire} bytes)",
+        only.last_amount()
     );
-    anyhow::ensure!(only.last_amount() > U256::ZERO, "amount must be non-zero");
 
     // The real serve path records its end once on its span: completed, with the
     // bytes it wrote and the join keys the requester's spans carry. The server
@@ -512,7 +509,6 @@ async fn two_hashes_reuse_one_warm_connection() -> anyhow::Result<()> {
         deposit,
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -564,7 +560,6 @@ async fn two_hashes_reuse_one_warm_connection() -> anyhow::Result<()> {
         .first()
         .ok_or_else(|| anyhow::anyhow!("no persisted lane after hash A"))?;
     let ctx_b = PoolContext {
-        prior_bytes_delivered: lane_a.last_bytes_delivered(),
         prior_amount: lane_a.last_amount(),
         ..ctx
     };
@@ -620,7 +615,6 @@ async fn peer_source_legs_share_one_connection_across_a_refusal() -> anyhow::Res
         operator_addr(),
         deposit,
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -927,7 +921,6 @@ async fn restarted_sub_chunk_transfer(earlier: u64) -> anyhow::Result<()> {
         let mut ctx = pool_context(&client_ep, Arc::clone(&signer), deposit);
         if let Some(lane) = store.load_all()?.first() {
             ctx.prior_amount = lane.last_amount();
-            ctx.prior_bytes_delivered = lane.last_bytes_delivered();
         }
         let got = fetch(ctx, now_us(), Duration::from_secs(20)).await?;
         anyhow::ensure!(got.as_ref() == payload.as_slice());
@@ -1169,31 +1162,16 @@ async fn admit_with_first_frames(
     Ok(received)
 }
 
-/// Sign a single cumulative voucher paying for `bytes_delivered` bytes and
+/// Sign a single cumulative voucher paying for `lane_bytes` bytes and
 /// write it to `send`. Acceptance is implicit — the node sends no ack, it
 /// just advances `paid` and (if the wider window has room) keeps delivering.
 async fn pay_cumulative(
     send: &mut SendStream,
     signer: &PrivateKeySigner,
-    bytes_delivered: u64,
+    lane_bytes: u64,
 ) -> anyhow::Result<()> {
-    let amount = min_payment(bytes_delivered, RATE_PER_MB);
-    let voucher = Voucher {
-        pool_id: pool_id(),
-        signer: signer.address(),
-        provider: operator_addr(),
-        amount,
-        bytes_delivered: U256::from(bytes_delivered),
-        chain_root: B256::ZERO,
-        chunk_price: U256::ZERO,
-    }
-    .sign(signer, &payment_domain())
-    .map_err(|e| anyhow::anyhow!("sign voucher: {e}"))?;
-    write_client_msg(
-        send,
-        &ClientMessage::Voucher(support::wire_voucher_with_share(&voucher)?),
-    )
-    .await
+    let amount = min_payment(lane_bytes, RATE_PER_MB);
+    send_signed_voucher(send, signer, lane_bytes, amount).await
 }
 
 /// The payer's per-lane seed for the `PayWord` tests. A real seed is derived per
@@ -1214,14 +1192,12 @@ async fn open_chain(
     root: B256,
     chunk_price: u64,
     amount: U256,
-    bytes_delivered: u64,
 ) -> anyhow::Result<()> {
     let voucher = Voucher {
         pool_id: pool_id(),
         signer: signer.address(),
         provider: operator_addr(),
         amount,
-        bytes_delivered: U256::from(bytes_delivered),
         chain_root: root,
         chunk_price: U256::from(chunk_price),
     }
@@ -1348,7 +1324,7 @@ async fn a_released_preimage_pays_for_a_chunk_and_resumes_delivery() -> anyhow::
     // Anchor this stream to the chain, then pay a chunk with a reveal. The
     // anchor voucher itself credits nothing — it re-asserts a cumulative of zero
     // — so the node keeps waiting until the reveal lands.
-    open_chain(&mut send, &signer, chain_root(), RATE_PER_MB, U256::ZERO, 0).await?;
+    open_chain(&mut send, &signer, chain_root(), RATE_PER_MB, U256::ZERO).await?;
     assert_parked_awaiting_voucher(&mut recv).await?;
     release(&mut send, 1).await?;
 
@@ -1430,7 +1406,7 @@ async fn a_preimage_at_index_zero_is_refused() -> anyhow::Result<()> {
     let ext = binding_ext(&signer, client_node_id)?;
     let (mut send, mut recv) = open_paid_stream(&conn, *hash.as_bytes(), Some(&ext)).await?;
 
-    open_chain(&mut send, &signer, chain_root(), RATE_PER_MB, U256::ZERO, 0).await?;
+    open_chain(&mut send, &signer, chain_root(), RATE_PER_MB, U256::ZERO).await?;
     release(&mut send, 0).await?;
     expect_reject(&mut recv, VoucherRejectReason::ChainIndexZero).await?;
 
@@ -1469,7 +1445,7 @@ async fn a_preimage_inside_the_expiry_margin_is_refused() -> anyhow::Result<()> 
     let (mut send, mut recv) = open_paid_stream(&conn, *hash.as_bytes(), Some(&ext)).await?;
 
     // The anchor voucher lands before the margin.
-    open_chain(&mut send, &signer, chain_root(), RATE_PER_MB, U256::ZERO, 0).await?;
+    open_chain(&mut send, &signer, chain_root(), RATE_PER_MB, U256::ZERO).await?;
     anyhow::ensure!(
         unix_now()? < cutoff,
         "the anchor must land before the margin"
@@ -1516,7 +1492,7 @@ async fn a_foreign_preimage_is_refused() -> anyhow::Result<()> {
     let ext = binding_ext(&signer, client_node_id)?;
     let (mut send, mut recv) = open_paid_stream(&conn, *hash.as_bytes(), Some(&ext)).await?;
 
-    open_chain(&mut send, &signer, chain_root(), RATE_PER_MB, U256::ZERO, 0).await?;
+    open_chain(&mut send, &signer, chain_root(), RATE_PER_MB, U256::ZERO).await?;
     write_client_msg(
         &mut send,
         &ClientMessage::ChunkPreimage(decdn_protocol::client::ChunkPreimage {
@@ -1582,7 +1558,7 @@ async fn a_chain_opened_below_the_quoted_rate_is_refused() -> anyhow::Result<()>
 
     // A tenth of the quote — the governance-floor price against a node quoting
     // ten times it.
-    open_chain(&mut send, &signer, chain_root(), 1, U256::ZERO, 0).await?;
+    open_chain(&mut send, &signer, chain_root(), 1, U256::ZERO).await?;
     expect_reject(&mut recv, VoucherRejectReason::ChunkPriceMismatch).await?;
     // The node logs before it writes the frame, so the line is already there.
     assert_one_reject_line(&spans, &signer, "ChunkPriceMismatch", false)?;
@@ -1619,7 +1595,6 @@ async fn a_sealed_voucher_carrying_a_price_is_refused() -> anyhow::Result<()> {
         B256::ZERO,
         RATE_PER_MB,
         min_payment(HARNESS_INTERVAL_BYTES, RATE_PER_MB),
-        HARNESS_INTERVAL_BYTES,
     )
     .await?;
     expect_reject(&mut recv, VoucherRejectReason::ChunkPriceMismatch).await?;
@@ -1659,24 +1634,8 @@ async fn two_streams_on_one_lane_converge_on_the_deepest_index() -> anyhow::Resu
 
     // Each stream anchors ITSELF to the epoch — a sibling having done so is not
     // enough, because a bare reveal is placed against the stream it arrives on.
-    open_chain(
-        &mut send_a,
-        &signer,
-        chain_root(),
-        RATE_PER_MB,
-        U256::ZERO,
-        0,
-    )
-    .await?;
-    open_chain(
-        &mut send_b,
-        &signer,
-        chain_root(),
-        RATE_PER_MB,
-        U256::ZERO,
-        0,
-    )
-    .await?;
+    open_chain(&mut send_a, &signer, chain_root(), RATE_PER_MB, U256::ZERO).await?;
+    open_chain(&mut send_b, &signer, chain_root(), RATE_PER_MB, U256::ZERO).await?;
 
     // A skips ahead; B then offers indices already covered, and finally a deeper
     // one. The already-covered reveals are benign, not rejections.
@@ -1748,15 +1707,7 @@ async fn a_below_frontier_reveal_claims_its_own_chunk_and_never_more_than_the_la
     // The fast sibling anchors and pays with a DEEP index, advancing the lane
     // frontier to 5: the lane is paid five chunks. The reveal pays A one chunk,
     // and A parks for its next proof.
-    open_chain(
-        &mut send_a,
-        &signer,
-        chain_root(),
-        RATE_PER_MB,
-        U256::ZERO,
-        0,
-    )
-    .await?;
+    open_chain(&mut send_a, &signer, chain_root(), RATE_PER_MB, U256::ZERO).await?;
     release(&mut send_a, 5).await?;
     read_exact_chunks(&mut recv_a, HARNESS_INTERVAL_BYTES).await?;
     assert_parked_awaiting_voucher(&mut recv_a).await?;
@@ -1764,15 +1715,7 @@ async fn a_below_frontier_reveal_claims_its_own_chunk_and_never_more_than_the_la
     // B anchors and pays with BELOW-frontier reveals. Each folds nothing into the
     // lane's payment, yet each claims one chunk of the four the lane holds
     // unclaimed, so B is sent four chunks.
-    open_chain(
-        &mut send_b,
-        &signer,
-        chain_root(),
-        RATE_PER_MB,
-        U256::ZERO,
-        0,
-    )
-    .await?;
+    open_chain(&mut send_b, &signer, chain_root(), RATE_PER_MB, U256::ZERO).await?;
     for index in 1..=4 {
         release(&mut send_b, index).await?;
     }
@@ -1877,7 +1820,7 @@ async fn overtaken_reveals_each_pay_their_chunk() -> anyhow::Result<()> {
 
     // The deepest reveal overtakes the nine below it: the lane is paid for ten
     // chunks at once, and each reveal still claims one for this stream.
-    open_chain(&mut send, &signer, chain_root(), RATE_PER_MB, U256::ZERO, 0).await?;
+    open_chain(&mut send, &signer, chain_root(), RATE_PER_MB, U256::ZERO).await?;
     release(&mut send, FUNDED_INTERVALS).await?;
     for index in 1..FUNDED_INTERVALS {
         release(&mut send, index).await?;
@@ -2198,7 +2141,6 @@ async fn idle_fixture_with_cache(
         U256::from(10_000_000u64),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -2334,10 +2276,8 @@ impl StalledDelivery {
             signer: signer.address(),
             provider: operator_addr(),
             // Exactly the advertised-rate minimum for the bytes served, which
-            // clears the handler's exact per-delta `verify_rate`. The
-            // node applies no cumulative rate-floor check.
+            // is exactly what the handler prices the voucher's share at.
             amount: settled.amount,
-            bytes_delivered: U256::from(settled.wire_bytes),
             chain_root: B256::ZERO,
             chunk_price: U256::ZERO,
         }
@@ -2358,39 +2298,24 @@ impl StalledDelivery {
         Ok((Instant::now(), settled))
     }
 
-    /// Sign and send a voucher carrying an explicit cumulative
-    /// `(bytes_delivered, amount)`, then read and return the node's next message.
+    /// Sign and send a voucher carrying an explicit cumulative `amount`, then
+    /// read and return the node's next message.
     /// Unlike [`Self::pay_and_finish`] this hands the caller an arbitrary
     /// watermark, so a test can inject a malformed or out-of-order voucher and
-    /// assert how the node rejects it. The voucher's share is this stream's whole
+    /// assert how the node takes it. The voucher's share is this stream's whole
     /// delivery.
     async fn send_cumulative_voucher(
         &mut self,
         signer: &PrivateKeySigner,
-        bytes_delivered: u64,
         amount: U256,
     ) -> anyhow::Result<ClientMessage> {
         // One closing voucher pays this whole stream.
         let share = self.wire_bytes;
-        self.send_cumulative_voucher_sharing(signer, bytes_delivered, amount, share)
-            .await
-    }
-
-    /// [`Self::send_cumulative_voucher`], with the voucher assigning `share`
-    /// bytes of the lane's payment to this stream (`stream_bytes`).
-    async fn send_cumulative_voucher_sharing(
-        &mut self,
-        signer: &PrivateKeySigner,
-        bytes_delivered: u64,
-        amount: U256,
-        share: u64,
-    ) -> anyhow::Result<ClientMessage> {
         let voucher = Voucher {
             pool_id: pool_id(),
             signer: signer.address(),
             provider: operator_addr(),
             amount,
-            bytes_delivered: U256::from(bytes_delivered),
             chain_root: B256::ZERO,
             chunk_price: U256::ZERO,
         }
@@ -2513,9 +2438,9 @@ async fn active_delivery_stream_defers_idle_close() -> anyhow::Result<()> {
         .first()
         .ok_or_else(|| anyhow::anyhow!("no persisted lane"))?;
     anyhow::ensure!(
-        only.last_bytes_delivered() == U256::from(blob.wire_bytes),
-        "bytes_delivered: {} (expected {})",
-        only.last_bytes_delivered(),
+        only.last_amount() == min_payment(blob.wire_bytes, RATE_PER_MB),
+        "amount: {} (expected the price of {} bytes)",
+        only.last_amount(),
         blob.wire_bytes
     );
 
@@ -2665,10 +2590,10 @@ async fn idle_clock_re_arms_after_each_completed_stream() -> anyhow::Result<()> 
         .first()
         .ok_or_else(|| anyhow::anyhow!("no persisted lane"))?;
     anyhow::ensure!(
-        only.last_bytes_delivered() == U256::from(totals.wire_bytes),
-        "bytes_delivered: {} (expected {})",
-        only.last_bytes_delivered(),
-        totals.wire_bytes
+        only.last_amount() == totals.amount,
+        "amount: {} (expected {})",
+        only.last_amount(),
+        totals.amount
     );
     anyhow::ensure!(
         metric_line_present(&fx.metrics.encode()?, "decdn_client_idle_close_total 1"),
@@ -2744,18 +2669,16 @@ async fn concurrent_streams_all_finish_before_idle_clock_arms() -> anyhow::Resul
          completion, expected at least {floor:?}"
     );
 
-    let expected_wire_bytes = blob_a
-        .wire_bytes
-        .checked_add(blob_b.wire_bytes)
-        .ok_or_else(|| anyhow::anyhow!("expected wire-byte total overflow"))?;
+    let expected_amount =
+        min_payment(blob_a.wire_bytes, RATE_PER_MB) + min_payment(blob_b.wire_bytes, RATE_PER_MB);
     let persisted = fx.store.load_all()?;
     let only = persisted
         .first()
         .ok_or_else(|| anyhow::anyhow!("no persisted lane"))?;
     anyhow::ensure!(
-        only.last_bytes_delivered() == U256::from(expected_wire_bytes),
-        "persisted bytes: {}, expected {expected_wire_bytes}",
-        only.last_bytes_delivered(),
+        only.last_amount() == expected_amount,
+        "persisted amount: {}, expected {expected_amount}",
+        only.last_amount(),
     );
     anyhow::ensure!(
         metric_line_present(&fx.metrics.encode()?, "decdn_client_idle_close_total 1"),
@@ -2767,24 +2690,19 @@ async fn concurrent_streams_all_finish_before_idle_clock_arms() -> anyhow::Resul
 }
 
 /// ADR 005 §Payment lanes and concurrent streams: two same-lane streams share
-/// ONE aggregate byte counter and ONE cumulative-voucher watermark. Two
+/// ONE cumulative-voucher watermark. Two
 /// deliveries run on one `(pool_id, signer, provider)` lane — each blob is under
 /// a single chunk, so neither stream crosses the 1 MiB
-/// `CHUNK_BYTES` boundary alone, but their combined wire bytes do — so
-/// the SHARED lane counter is what carries the crossing. Both serve legs sit
-/// parked at their closing voucher on the one lane, then settle in the REVERSE of
-/// their open order. The node reconstructs each voucher's cumulative
-/// `bytes_delivered` from the shared counter plus that stream's own delivered
-/// delta, so the final persisted watermark is the exact aggregate no matter which
+/// `CHUNK_BYTES` boundary alone, but their combined wire bytes do. Both serve
+/// legs sit parked at their closing voucher on the one lane, then settle in the
+/// REVERSE of their open order. Each voucher's `amount` is the lane's cumulative,
+/// so the final persisted watermark is the exact aggregate no matter which
 /// stream is paid first (#1689).
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_same_lane_streams_aggregate_across_the_chunk_boundary() -> anyhow::Result<()> {
     // Each blob is under one chunk, so a single stream yields just one
-    // (closing) voucher; their sum clears the interval, so only the shared lane
-    // counter crosses the boundary — the aggregate-accounting path under test.
-    // Each blob is under ONE chunk on its own, so neither crosses the boundary
-    // by itself — but together they do, which is exactly the lane-aggregate
-    // accounting under test.
+    // (closing) voucher. Together they cross the boundary, which is the
+    // lane-aggregate accounting under test.
     let payload_a = vec![0x71u8; 768 * 1024];
     let payload_b = vec![0x82u8; 512 * 1024];
     // A generous idle window: the test settles promptly and asserts nothing about
@@ -2796,7 +2714,7 @@ async fn concurrent_same_lane_streams_aggregate_across_the_chunk_boundary() -> a
 
     // The preconditions the test's meaning rests on: each stream stays under one
     // interval (so neither crosses the boundary on its own), yet their aggregate
-    // clears it (so the shared counter must).
+    // clears it.
     anyhow::ensure!(
         blob_a.wire_bytes < CHUNK_BYTES && blob_b.wire_bytes < CHUNK_BYTES,
         "each blob must stay under one chunk: a={}, b={}, chunk={}",
@@ -2841,9 +2759,7 @@ async fn concurrent_same_lane_streams_aggregate_across_the_chunk_boundary() -> a
     .await?;
 
     // Out-of-order settlement: pay stream B (opened SECOND) first, then A. The
-    // cumulative watermark is threaded in PAYMENT order, not open order — the node
-    // steps the shared counter by each stream's own delivered delta, so B's
-    // voucher reconstructs to `wire_b` and A's to `wire_b + wire_a`.
+    // cumulative watermark is threaded in PAYMENT order, not open order.
     let (_b_completed_at, after_b) = stalled_b
         .pay_and_finish(&fx.client_signer, VoucherTotals::default())
         .await?;
@@ -2854,8 +2770,8 @@ async fn concurrent_same_lane_streams_aggregate_across_the_chunk_boundary() -> a
         blob_b.wire_bytes,
     );
 
-    // A's cumulative voucher is where the shared counter crosses the 1 MiB
-    // boundary (from `wire_b` to `wire_b + wire_a`).
+    // A's cumulative voucher is where the lane crosses the 1 MiB boundary (from
+    // `wire_b` to `wire_b + wire_a`).
     let (_a_completed_at, after_a) = stalled_a.pay_and_finish(&fx.client_signer, after_b).await?;
     anyhow::ensure!(
         after_a.wire_bytes == aggregate_wire,
@@ -2876,11 +2792,6 @@ async fn concurrent_same_lane_streams_aggregate_across_the_chunk_boundary() -> a
         .first()
         .ok_or_else(|| anyhow::anyhow!("no persisted lane"))?;
     anyhow::ensure!(
-        only.last_bytes_delivered() == U256::from(aggregate_wire),
-        "shared lane watermark: {} (expected the {aggregate_wire}-byte aggregate)",
-        only.last_bytes_delivered(),
-    );
-    anyhow::ensure!(
         only.last_amount() == after_a.amount,
         "cumulative amount: {} (expected {})",
         only.last_amount(),
@@ -2891,21 +2802,16 @@ async fn concurrent_same_lane_streams_aggregate_across_the_chunk_boundary() -> a
     Ok(())
 }
 
-/// A SKIP-AHEAD voucher — one whose cumulative `bytes_delivered` assumes
-/// another same-lane stream's bytes are already settled, sent before that
-/// stream is paid — is accepted. The voucher's cumulative bytes come from the
-/// WIRE (ADR 005 § Payment lanes and concurrent streams), self-described and signed by the
-/// client, so the node verifies it directly against the lane's pinned signer
-/// instead of reconstructing a per-stream cumulative from the shared lane
-/// counter plus this stream's delivered delta. Such a reconstruction would make
-/// a skip-ahead voucher recover a different address than it was signed under;
-/// with the wire value verified directly, settlement does not depend on the
-/// order concurrent same-lane streams pay in.
+/// A SKIP-AHEAD voucher — one whose cumulative `amount` assumes another
+/// same-lane stream is already settled, sent before that stream is paid — is
+/// accepted (ADR 005 § Payment lanes and concurrent streams). The voucher
+/// describes itself, so settlement does not depend on the order concurrent
+/// same-lane streams pay in.
 #[tokio::test(flavor = "multi_thread")]
 async fn skip_ahead_voucher_on_a_concurrent_lane_is_accepted() -> anyhow::Result<()> {
     // Both blobs sit under one chunk, so each stream has a single
-    // closing voucher; their sizes differ so a skip-ahead cumulative cannot
-    // coincidentally match the reconstructed per-stream value.
+    // closing voucher; their sizes differ so the aggregate cannot
+    // coincidentally match one stream's own price.
     let payload_a = vec![0x71u8; 512 * 1024];
     let payload_b = vec![0x82u8; 384 * 1024];
     let idle = Duration::from_secs(30);
@@ -2922,9 +2828,9 @@ async fn skip_ahead_voucher_on_a_concurrent_lane_is_accepted() -> anyhow::Result
     let ext = binding_ext(&fx.client_signer, client_node_id)?;
 
     // Both streams deliver fully and park at their closing voucher; nothing is
-    // paid yet, so the shared lane counter is still 0. Stream A is left parked
-    // (never paid) for the whole test — its bytes are exactly what B's skip-ahead
-    // voucher wrongly assumes are already on the lane.
+    // paid yet, so the lane is still owed 0. Stream A is left parked
+    // (never paid) for the whole test — its price is exactly what B's skip-ahead
+    // voucher wrongly assumes is already on the lane.
     let _stalled_a = stall_delivery_at_closing_voucher(
         &conn,
         *blob_a.hash.as_bytes(),
@@ -2940,23 +2846,18 @@ async fn skip_ahead_voucher_on_a_concurrent_lane_is_accepted() -> anyhow::Result
     )
     .await?;
 
-    // On stream B, pay a voucher that SKIPS AHEAD: its cumulative bytes/amount
-    // assume A's bytes are already on the lane, even though A has not been paid.
-    let skip_ahead_bytes = blob_a
-        .wire_bytes
-        .checked_add(blob_b.wire_bytes)
-        .ok_or_else(|| anyhow::anyhow!("skip-ahead wire-byte overflow"))?;
+    // On stream B, pay a voucher that SKIPS AHEAD: its cumulative amount assumes
+    // A is already on the lane, even though A has not been paid.
     let skip_ahead_amount = min_payment(blob_a.wire_bytes, RATE_PER_MB)
         .checked_add(min_payment(blob_b.wire_bytes, RATE_PER_MB))
         .ok_or_else(|| anyhow::anyhow!("skip-ahead amount overflow"))?;
 
     let reply = stalled_b
-        .send_cumulative_voucher(&fx.client_signer, skip_ahead_bytes, skip_ahead_amount)
+        .send_cumulative_voucher(&fx.client_signer, skip_ahead_amount)
         .await?;
 
-    // Self-describing bytes: B's voucher carries the aggregate cumulative it
-    // was signed over, so the node verifies it directly and advances the lane
-    // watermark to A+B — the skip-ahead voucher is accepted, not WrongSigner.
+    // B's voucher carries the aggregate cumulative it was signed over, so the
+    // node verifies it directly and advances the lane watermark to A+B.
     match reply {
         ClientMessage::StreamError(err) => {
             anyhow::bail!("skip-ahead voucher must be accepted, got StreamError {err:?}")
@@ -2973,9 +2874,9 @@ async fn skip_ahead_voucher_on_a_concurrent_lane_is_accepted() -> anyhow::Result
         .first()
         .ok_or_else(|| anyhow::anyhow!("lane state must persist after an accepted voucher"))?;
     anyhow::ensure!(
-        only.last_bytes_delivered() == U256::from(skip_ahead_bytes),
+        only.last_amount() == skip_ahead_amount,
         "an accepted skip-ahead voucher lands the aggregate watermark, got {}",
-        only.last_bytes_delivered(),
+        only.last_amount(),
     );
 
     shutdown([fx.server_task], [&client_ep, &fx.server_ep]).await?;
@@ -3020,16 +2921,10 @@ async fn lower_voucher_after_higher_sibling_is_already_satisfied() -> anyhow::Re
 
     // Settle the aggregate (A+B) on stream B first — the "higher" voucher. It
     // assigns only B's bytes to B, so A's share stays unclaimed on the lane.
-    let agg_bytes = blob_a.wire_bytes + blob_b.wire_bytes;
     let agg_amount =
         min_payment(blob_a.wire_bytes, RATE_PER_MB) + min_payment(blob_b.wire_bytes, RATE_PER_MB);
     let reply_b = stalled_b
-        .send_cumulative_voucher_sharing(
-            &fx.client_signer,
-            agg_bytes,
-            agg_amount,
-            blob_b.wire_bytes,
-        )
+        .send_cumulative_voucher(&fx.client_signer, agg_amount)
         .await?;
     anyhow::ensure!(
         !matches!(reply_b, ClientMessage::StreamError(_)),
@@ -3041,11 +2936,9 @@ async fn lower_voucher_after_higher_sibling_is_already_satisfied() -> anyhow::Re
     // kill — and it claims A's share of the payment the aggregate made, so A is
     // served.
     let reply_a = stalled_a
-        .send_cumulative_voucher_sharing(
+        .send_cumulative_voucher(
             &fx.client_signer,
-            blob_a.wire_bytes,
             min_payment(blob_a.wire_bytes, RATE_PER_MB),
-            blob_a.wire_bytes,
         )
         .await?;
     anyhow::ensure!(
@@ -3059,9 +2952,9 @@ async fn lower_voucher_after_higher_sibling_is_already_satisfied() -> anyhow::Re
         .first()
         .ok_or_else(|| anyhow::anyhow!("lane state must persist"))?;
     anyhow::ensure!(
-        only.last_bytes_delivered() == U256::from(agg_bytes),
+        only.last_amount() == agg_amount,
         "watermark must stay at the aggregate, got {}",
-        only.last_bytes_delivered(),
+        only.last_amount(),
     );
 
     shutdown([fx.server_task], [&client_ep, &fx.server_ep]).await?;
@@ -3103,7 +2996,6 @@ async fn empty_blob_delivery(max_blob_size_bytes: u64) -> anyhow::Result<()> {
         operator_addr(),
         deposit,
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -3156,9 +3048,9 @@ async fn empty_blob_delivery(max_blob_size_bytes: u64) -> anyhow::Result<()> {
         .first()
         .ok_or_else(|| anyhow::anyhow!("no persisted lane"))?;
     anyhow::ensure!(
-        only.last_bytes_delivered() == U256::ZERO,
-        "0 bytes delivered, got {}",
-        only.last_bytes_delivered()
+        only.last_amount() == U256::ZERO,
+        "the empty blob costs nothing, got {}",
+        only.last_amount()
     );
 
     shutdown([server_task], [&client_ep, &server_ep]).await?;
@@ -3213,7 +3105,6 @@ async fn tracked_watermark_survives_post_ack_error() -> anyhow::Result<()> {
         operator_addr(),
         deposit,
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -3341,7 +3232,6 @@ async fn accepted_voucher_advances_lane_activity_clock() -> anyhow::Result<()> {
         deposit,
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -3430,7 +3320,6 @@ async fn client_reused_lane_resumes() -> anyhow::Result<()> {
         deposit,
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -3479,15 +3368,14 @@ async fn client_reused_lane_resumes() -> anyhow::Result<()> {
     // size, not the payload content length.
     let wire = support::bao_wire_len_whole(payload.len() as u64);
     anyhow::ensure!(
-        s1.last_bytes_delivered() == U256::from(wire),
-        "stream-1 bytes: {} (expected {wire})",
-        s1.last_bytes_delivered()
+        s1.last_amount() == min_payment(wire, RATE_PER_MB),
+        "stream-1 amount: {} (expected the price of {wire} bytes)",
+        s1.last_amount()
     );
 
     // Stream 2: resume from the lane's advanced state. Each `stream_fetch`
     // opens a fresh connection, so the resume request re-sends the binding.
     let ctx2 = PoolContext {
-        prior_bytes_delivered: s1.last_bytes_delivered(),
         prior_amount: s1.last_amount(),
         ..pool_context(&client_ep, Arc::clone(&client_signer), deposit)
     };
@@ -3510,9 +3398,9 @@ async fn client_reused_lane_resumes() -> anyhow::Result<()> {
         .first()
         .ok_or_else(|| anyhow::anyhow!("no persisted lane"))?;
     anyhow::ensure!(
-        s2.last_bytes_delivered() == U256::from(2 * wire),
-        "cumulative bytes: {}",
-        s2.last_bytes_delivered()
+        s2.last_amount() == s1.last_amount() + min_payment(wire, RATE_PER_MB),
+        "cumulative amount: {}",
+        s2.last_amount()
     );
 
     shutdown([server_task], [&client_ep, &server_ep]).await?;
@@ -3550,7 +3438,6 @@ async fn client_restart_with_stale_watermark_heals_and_resumes() -> anyhow::Resu
         operator_addr(),
         deposit,
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -3599,9 +3486,9 @@ async fn client_restart_with_stale_watermark_heals_and_resumes() -> anyhow::Resu
         .ok_or_else(|| anyhow::anyhow!("no persisted lane"))?;
     let wire = support::bao_wire_len_whole(payload.len() as u64);
     anyhow::ensure!(
-        s1.last_bytes_delivered() == U256::from(wire),
-        "stream-1 advanced the node lane to {wire}, got {}",
-        s1.last_bytes_delivered()
+        s1.last_amount() == min_payment(wire, RATE_PER_MB),
+        "stream-1 advanced the node lane by {wire} bytes, got {}",
+        s1.last_amount()
     );
 
     // Stream 2: the RESTARTED client. `prior_* = 0` models a crash before the
@@ -3638,19 +3525,13 @@ async fn client_restart_with_stale_watermark_heals_and_resumes() -> anyhow::Resu
 }
 
 /// The mirror of [`client_restart_with_stale_watermark_heals_and_resumes`]: the
-/// client's persisted watermark is AHEAD of the node's lane, carrying bytes the
-/// node never accepted a voucher for (a voucher committed optimistically on send
-/// and then refused). Every span the client signs then pays below the quoted
-/// rate over the node's watermark, so the node answers `Underpaid` with that
-/// watermark. The client verifies it against its own signature, rebases down to
-/// it, and completes — against a real handler, whose bundle carries the lane's
-/// real chain state.
-///
-/// The 8s budget is below the node's proof-wait backstop (10s with no transport
-/// progress, `VOUCHER_READ_TIMEOUT`), so the heal must fire on the rejection
-/// itself, not on a proof-wait fault.
+/// client's persisted watermark is AHEAD of the node's lane, by a voucher it
+/// committed optimistically on send and the node never read. Every voucher it
+/// signs next pays for its span and more, so the node takes each one and
+/// refuses none. The client's own byte count, which no voucher carries, changes
+/// nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn client_ahead_of_the_node_rebases_and_resumes() -> anyhow::Result<()> {
+async fn client_ahead_of_the_node_pays_on_with_no_rejection() -> anyhow::Result<()> {
     let payload: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
 
@@ -3663,7 +3544,6 @@ async fn client_ahead_of_the_node_rebases_and_resumes() -> anyhow::Result<()> {
         operator_addr(),
         deposit,
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -3707,14 +3587,14 @@ async fn client_ahead_of_the_node_rebases_and_resumes() -> anyhow::Result<()> {
     let node_lane = store
         .load_all()?
         .first()
-        .map(|l| (l.last_amount(), l.last_bytes_delivered()))
+        .map(LaneState::owed)
         .ok_or_else(|| anyhow::anyhow!("no persisted lane"))?;
 
-    // Stream 2: the client believes it paid one base unit more for many more
-    // bytes than the node accepted — every span it signs from there underpays.
+    // Stream 2: the client believes it paid one base unit more, for many more
+    // bytes, than the node accepted.
     let mut ctx2 = pool_context(&client_ep, Arc::clone(&client_signer), deposit);
-    ctx2.prior_amount = node_lane.0 + U256::from(1u64);
-    ctx2.prior_bytes_delivered = node_lane.1 + U256::from(64u64 * 1024 * 1024);
+    ctx2.prior_amount = node_lane + U256::from(1u64);
+    ctx2.prior_bytes_delivered = U256::from(64u64 * 1024 * 1024);
     let got2 = stream_fetch(
         &client_ep,
         target,
@@ -3728,20 +3608,23 @@ async fn client_ahead_of_the_node_rebases_and_resumes() -> anyhow::Result<()> {
     .await?;
     anyhow::ensure!(
         got2.as_ref() == payload.as_slice(),
-        "the client ahead of the node must rebase and recover the full blob, got {} of {} \
-         bytes",
+        "the client ahead of the node must fetch the full blob, got {} of {} bytes",
         got2.len(),
         payload.len()
     );
-    let healed = store
+    let after = store
         .load_all()?
         .first()
-        .map(|l| (l.last_amount(), l.last_bytes_delivered()))
+        .map(LaneState::owed)
         .ok_or_else(|| anyhow::anyhow!("no persisted lane"))?;
+    let wire = support::bao_wire_len_whole(payload.len() as u64);
     anyhow::ensure!(
-        healed.0 > node_lane.0 && healed.1 > node_lane.1,
-        "the node must credit the healed stream from its own watermark: {node_lane:?} -> \
-         {healed:?}"
+        after == node_lane + U256::from(1u64) + min_payment(wire, RATE_PER_MB),
+        "the lane holds the client's own cumulative: {node_lane} -> {after}"
+    );
+    anyhow::ensure!(
+        counter(&metrics, "decdn_serve_stream_voucher_rejected_total")? == 0,
+        "a client ahead of the node draws no rejection"
     );
 
     shutdown([server_task], [&client_ep, &server_ep]).await?;
@@ -3903,7 +3786,6 @@ fn lane_with_proved_frontier(
 
     let price = decdn_incentive::min_payment(CHUNK_BYTES, RATE_PER_MB);
     let anchor_amount = price * U256::from(3u64);
-    let anchor_bytes = U256::from(3 * CHUNK_BYTES);
     let chain_seed = B256::repeat_byte(0x5E);
     let chain = decdn_incentive::LaneChain {
         chain_root: root_from_seed(chain_seed),
@@ -3916,7 +3798,6 @@ fn lane_with_proved_frontier(
         signer: signer.address(),
         provider: operator_addr(),
         amount: anchor_amount,
-        bytes_delivered: anchor_bytes,
         chain_root: chain.chain_root,
         chunk_price: price,
     }
@@ -3928,7 +3809,6 @@ fn lane_with_proved_frontier(
         deposit,
         u64::MAX,
         anchor_amount,
-        anchor_bytes,
         Some(anchor.signature.as_bytes()),
         chain,
     ))
@@ -3952,7 +3832,6 @@ async fn resume_under_a_live_chain(above_anchor: u64) -> anyhow::Result<()> {
     let deposit = U256::from(1_000_000_000u64);
     let lane = lane_with_proved_reveals(&client_signer, deposit)?;
     let anchor_amount = lane.last_amount();
-    let anchor_bytes = lane.last_bytes_delivered();
     let store = Arc::new(MemoryPoolStateStore::new());
     store.record(&lane)?;
 
@@ -3981,7 +3860,6 @@ async fn resume_under_a_live_chain(above_anchor: u64) -> anyhow::Result<()> {
     // the node proved.
     let mut ctx = pool_context(&client_ep, Arc::clone(&client_signer), deposit);
     ctx.prior_amount = anchor_amount + U256::from(above_anchor);
-    ctx.prior_bytes_delivered = anchor_bytes;
     let got = stream_fetch(
         &client_ep,
         target,
@@ -4016,6 +3894,57 @@ async fn resume_under_a_live_chain(above_anchor: u64) -> anyhow::Result<()> {
     anyhow::ensure!(
         counter(&metrics, "decdn_serve_stream_voucher_rejected_total")? == 1,
         "the heal costs exactly one rejected voucher"
+    );
+
+    shutdown([server_task], [&client_ep, &server_ep]).await?;
+    Ok(())
+}
+
+/// A payer that lost its records restores its lane from the amount the chain
+/// paid, with no byte count. The node redeemed every reveal it holds, so the
+/// amount is the lane's whole claim: the payer opens a fresh chain over it and
+/// the node refuses nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payer_restored_from_the_chain_draws_no_rejection() -> anyhow::Result<()> {
+    let payload: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    let signer = Arc::new(PrivateKeySigner::random());
+    let deposit = U256::from(1_000_000_000u64);
+    let lane = lane_with_proved_reveals(&signer, deposit)?;
+    let store: Arc<dyn PoolStateStore> = Arc::new(MemoryPoolStateStore::new());
+    store.record(&lane)?;
+    let (target, _server_eth, server_ep, server_task, metrics) =
+        spawn_handler_server_with_metrics(cache, Arc::clone(&store), RATE_PER_MB, 16).await?;
+    let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
+
+    let mut ctx = pool_context(&client_ep, Arc::clone(&signer), deposit);
+    ctx.prior_amount = lane.owed();
+    let got = stream_fetch(
+        &client_ep,
+        target,
+        &ctx,
+        &stream_domain(),
+        *hash.as_bytes(),
+        0,
+        now_us(),
+        Duration::from_secs(8),
+    )
+    .await?;
+    anyhow::ensure!(got.as_ref() == payload.as_slice(), "the blob lands");
+    let after = store
+        .load_all()?
+        .first()
+        .map(LaneState::owed)
+        .ok_or_else(|| anyhow::anyhow!("no persisted lane"))?;
+    let wire = support::bao_wire_len_whole(payload.len() as u64);
+    anyhow::ensure!(
+        after == lane.owed() + min_payment(wire, RATE_PER_MB),
+        "the payer pays for this blob and nothing else: {} -> {after}",
+        lane.owed()
+    );
+    anyhow::ensure!(
+        counter(&metrics, "decdn_serve_stream_voucher_rejected_total")? == 0,
+        "an amount that matches the node's draws no rejection"
     );
 
     shutdown([server_task], [&client_ep, &server_ep]).await?;
@@ -4066,7 +3995,6 @@ async fn an_unadopted_chain_past_the_bundle_is_retired_and_the_pull_completes() 
 
     let mut ctx = pool_context(&client_ep, Arc::clone(&client_signer), deposit);
     ctx.prior_amount = lane.last_amount();
-    ctx.prior_bytes_delivered = lane.last_bytes_delivered();
     let got = stream_fetch(
         &client_ep,
         target,
@@ -4148,13 +4076,12 @@ async fn an_amount_regression_on_a_trailing_reveal_heals_and_the_pull_completes(
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
     let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
 
-    // One whole chunk BELOW the signed anchor on both axes: the resumed
+    // One whole chunk BELOW the signed anchor: the resumed
     // process lost its last persisted chunk, so its opening voucher REGRESSES
     // the lane's amount rather than merely under-folding the chain.
     let chunk_price = min_payment(CHUNK_BYTES, RATE_PER_MB);
     let mut ctx = pool_context(&client_ep, Arc::clone(&client_signer), deposit);
     ctx.prior_amount = lane.last_amount() - chunk_price;
-    ctx.prior_bytes_delivered = lane.last_bytes_delivered() - U256::from(CHUNK_BYTES);
     let got = stream_fetch(
         &client_ep,
         target,
@@ -4313,7 +4240,6 @@ async fn client_byte_offset_returns_suffix_multi_group() -> anyhow::Result<()> {
         deposit,
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -4378,9 +4304,9 @@ async fn client_byte_offset_returns_suffix_multi_group() -> anyhow::Result<()> {
         "a multi-group range must carry proof parents (wire {wire} > content {content_suffix})"
     );
     anyhow::ensure!(
-        only.last_bytes_delivered() == U256::from(wire),
-        "bytes_delivered should be the aligned bao wire size {wire}, got {}",
-        only.last_bytes_delivered()
+        only.last_amount() == min_payment(wire, RATE_PER_MB),
+        "the lane should be owed the aligned bao wire size {wire}, got {}",
+        only.last_amount()
     );
 
     shutdown([server_task], [&client_ep, &server_ep]).await?;
@@ -4403,7 +4329,6 @@ async fn client_byte_offset_returns_suffix() -> anyhow::Result<()> {
         operator_addr(),
         deposit,
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -4460,9 +4385,9 @@ async fn client_byte_offset_returns_suffix() -> anyhow::Result<()> {
     // ADR 038: metered quantity is bao wire bytes (serve aligns up to the 16 KiB group)
     let wire = support::bao_wire_len(payload.len() as u64, offset, 0);
     anyhow::ensure!(
-        only.last_bytes_delivered() == U256::from(wire),
-        "bytes_delivered should be the aligned bao wire size {wire}, got {}",
-        only.last_bytes_delivered()
+        only.last_amount() == min_payment(wire, RATE_PER_MB),
+        "the lane should be owed the aligned bao wire size {wire}, got {}",
+        only.last_amount()
     );
 
     shutdown([server_task], [&client_ep, &server_ep]).await?;
@@ -4804,7 +4729,6 @@ async fn client_underfunded_pool_is_refused_pre_serve() -> anyhow::Result<()> {
         deposit,
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -4856,9 +4780,8 @@ async fn client_underfunded_pool_is_refused_pre_serve() -> anyhow::Result<()> {
         .first()
         .ok_or_else(|| anyhow::anyhow!("the seeded lane must still be persisted"))?;
     anyhow::ensure!(
-        state.last_bytes_delivered() == U256::ZERO && state.last_amount() == U256::ZERO,
-        "a refused request must deliver zero bytes; got {} bytes / {} owed",
-        state.last_bytes_delivered(),
+        state.last_amount() == U256::ZERO,
+        "a refused request must owe nothing; got {} owed",
         state.last_amount()
     );
 
@@ -4886,7 +4809,6 @@ async fn client_sub_interval_blob_serves_below_one_interval_cost() -> anyhow::Re
         operator_addr(),
         deposit,
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -4923,7 +4845,7 @@ async fn client_sub_interval_blob_serves_below_one_interval_cost() -> anyhow::Re
 
 /// The #1516 gate reserves remaining HEADROOM, not the gross deposit. Both
 /// deposit authorities — `LaneState::advance_presigned` off-chain and
-/// `PaymentPool._applyVoucher` on-chain — compare the *cumulative*
+/// `PaymentPool.redeemMany` on-chain — compare the *cumulative*
 /// voucher amount, so a long-lived lane that has already claimed most of its
 /// cap has almost nothing left to spend. Here the gross deposit (100) is ten
 /// times the window's cost and would sail through a gross-deposit check, while
@@ -4943,7 +4865,6 @@ async fn client_spent_down_pool_is_refused_pre_serve() -> anyhow::Result<()> {
         U256::from(100u64),
         u64::MAX,
         U256::from(95u64),
-        U256::from(9_961_472u64),
         Some([0x22; 65]),
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -5012,7 +4933,6 @@ async fn client_resumed_range_is_priced_on_the_tail_not_the_whole_blob() -> anyh
         U256::from(5u64),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -5077,7 +4997,6 @@ async fn client_headroom_equal_to_the_ceiling_is_served() -> anyhow::Result<()> 
         operator_addr(),
         window_cost,
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -5144,7 +5063,6 @@ async fn client_store_record_failure_aborts_the_stream() -> anyhow::Result<()> {
         deposit,
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -5195,9 +5113,9 @@ async fn client_store_record_failure_aborts_the_stream() -> anyhow::Result<()> {
         .get(lane_key(client_signer.address()))?
         .ok_or_else(|| anyhow::anyhow!("lane row missing"))?;
     anyhow::ensure!(
-        persisted.last_bytes_delivered() == U256::ZERO,
+        persisted.last_amount() == U256::ZERO,
         "a failed record must not advance the watermark, got {}",
-        persisted.last_bytes_delivered()
+        persisted.last_amount()
     );
 
     shutdown([server_task], [&client_ep, &server_ep]).await?;
@@ -5222,7 +5140,6 @@ async fn fetch_on_a_lane_expiring_at(
         operator_addr(),
         deposit,
         expiry,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -5376,7 +5293,6 @@ fn seeded_store() -> anyhow::Result<(Arc<dyn PoolStateStore>, Arc<PrivateKeySign
         operator_addr(),
         deposit,
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -5717,7 +5633,6 @@ async fn a_closing_pool_is_unfunded_to_its_lane_and_not_found_to_anyone_else() -
         operator_addr(),
         U256::from(10_000_000u64),
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -6069,7 +5984,6 @@ async fn drained_pool_stops_a_paid_stream() -> anyhow::Result<()> {
         U256::from(10_000_000u64),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -6172,7 +6086,6 @@ async fn drained_pool_stops_a_paid_serve_miss_stream() -> anyhow::Result<()> {
         U256::from(10_000_000u64),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -6267,7 +6180,6 @@ fn closing_pool_store(signer: &PrivateKeySigner) -> anyhow::Result<Arc<dyn PoolS
         operator_addr(),
         U256::from(10_000_000u64),
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -6555,7 +6467,7 @@ async fn closing_pool_stops_a_slow_payers_serve_miss_batch_between_proofs() -> a
 /// The pool drains as soon as the client has paid a voucher, and it drains to
 /// zero with `M = 0`, so the next re-check (ZERO interval) stops the stream.
 /// The client's ledger must cover the lane the node holds. Once the pool reads
-/// funded again, a resumed fetch on the same ledger completes with no rebase
+/// funded again, a resumed fetch on the same ledger completes with no
 /// heal. A client that dropped that last proof would sit one `chunk_price`
 /// below the node and draw `AmountRegression` (#2662).
 #[tokio::test(flavor = "multi_thread")]
@@ -6651,20 +6563,13 @@ async fn a_mid_stream_pool_exhausted_keeps_the_proofs_the_node_accepted() -> any
     );
 
     // Funded again: the resumed fetch continues the lane where the node left
-    // it. A heal would need a rejected voucher first: a rebase moves the
-    // generation, and a reseed does not.
+    // it. A heal would need a rejected voucher first.
     drained.store(false, std::sync::atomic::Ordering::Relaxed);
-    let generation = ledger.generation();
     let rejected_before = counter(&metrics, "decdn_serve_stream_voucher_rejected_total")?;
     let got = fetch(now_us())
         .await
         .map_err(|e| anyhow::anyhow!("resumed fetch: {e:#}"))?;
     anyhow::ensure!(got.as_ref() == payload.as_slice(), "resumed bytes match");
-    anyhow::ensure!(
-        ledger.generation() == generation,
-        "the resumed fetch needs no rebase: generation {generation} -> {}",
-        ledger.generation()
-    );
     anyhow::ensure!(
         counter(&metrics, "decdn_serve_stream_voucher_rejected_total")? == rejected_before,
         "the resumed fetch draws no voucher rejection, so no reseed either"
@@ -6725,8 +6630,8 @@ impl decdn_node::pool_view::PoolView for CachedDrainPoolView {
 /// reveal. The client keeps the reveal (`VoucherRejectReason::refuses_proof`).
 /// The node does not read it before it closes the stream, so its claim trails
 /// the client's ledger and never passes it. A resumed fetch on the same ledger
-/// folds the unread reveal into its first proof and completes with no rebase
-/// and no rejection.
+/// folds the unread reveal into its first proof and completes with no
+/// rejection.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pool_exhausted_between_root_voucher_and_reveal_resumes_without_heal()
 -> anyhow::Result<()> {
@@ -6795,17 +6700,11 @@ async fn a_pool_exhausted_between_root_voucher_and_reveal_resumes_without_heal()
 
     // Funded again: the resumed fetch's first reveal covers the unread one.
     drained.store(false, std::sync::atomic::Ordering::Relaxed);
-    let generation = ledger.generation();
     let rejected_before = counter(&metrics, "decdn_serve_stream_voucher_rejected_total")?;
     let got = fetch(now_us())
         .await
         .map_err(|e| anyhow::anyhow!("resumed fetch: {e:#}"))?;
     anyhow::ensure!(got.as_ref() == payload.as_slice(), "resumed bytes match");
-    anyhow::ensure!(
-        ledger.generation() == generation,
-        "the resumed fetch needs no rebase: generation {generation} -> {}",
-        ledger.generation()
-    );
     anyhow::ensure!(
         counter(&metrics, "decdn_serve_stream_voucher_rejected_total")? == rejected_before,
         "the resumed fetch draws no voucher rejection, so no reseed either"
@@ -7036,7 +6935,6 @@ async fn setup_recheck_holder_and_driven(
         operator_addr(),
         U256::from(10_000_000u64),
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -8937,7 +8835,6 @@ async fn a_stale_stream_on_a_warm_connection_is_typed_and_refused_alone() -> any
         let mut ctx = pool_context(&client_ep, Arc::clone(&signer), deposit);
         if let Some(lane) = store.load_all()?.first() {
             ctx.prior_amount = lane.last_amount();
-            ctx.prior_bytes_delivered = lane.last_bytes_delivered();
         }
         Ok(ctx)
     };
@@ -9076,7 +8973,7 @@ impl CapabilityClient {
         self.ledger
             .issue(0, RATE_PER_MB, open, |cum, commit| {
                 let root = commit.chain_root;
-                open_chain(&mut send, &self.signer, root, RATE_PER_MB, cum.amount, 0)
+                open_chain(&mut send, &self.signer, root, RATE_PER_MB, cum.amount)
             })
             .await?;
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -9471,16 +9368,16 @@ async fn client_concurrent_same_lane_both_succeed() -> anyhow::Result<()> {
     );
 
     // The node's persisted watermark matches the ledger: the lane applied every
-    // voucher in order, ending at the same cumulative bytes.
+    // voucher in order, ending at the same cumulative amount.
     let persisted = store.load_all()?;
     let only = persisted
         .first()
         .ok_or_else(|| anyhow::anyhow!("no persisted lane"))?;
     anyhow::ensure!(
-        only.last_bytes_delivered() == total_bytes,
-        "persisted bytes_delivered: {} (expected {})",
-        only.last_bytes_delivered(),
-        total_bytes
+        only.owed() == final_cum.amount,
+        "persisted amount: {} (expected {})",
+        only.owed(),
+        final_cum.amount
     );
 
     shutdown([server_task], [&client_ep, &server_ep]).await?;
@@ -9491,7 +9388,7 @@ async fn client_concurrent_same_lane_both_succeed() -> anyhow::Result<()> {
 /// multi-chunk fetches share one ledger, so their reveals, re-anchors, rolls and
 /// closing vouchers all land on one lane and fold one another's frontiers. A
 /// second round runs over the lane the first left behind. Every voucher folds
-/// what the lane proved on both axes, so the node rejects none. A false
+/// what the lane proved, so the node rejects none. A false
 /// `UnderFold` can heal through the bundle and still pass the fetch, so the
 /// test checks the reject counter as well as the bytes.
 #[tokio::test(flavor = "multi_thread")]
@@ -9654,7 +9551,6 @@ async fn client_not_found_is_refused() -> anyhow::Result<()> {
         deposit,
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -9748,7 +9644,6 @@ async fn register_lane_is_idempotent_and_preserves_watermark() -> anyhow::Result
         U256::from(10_000_000u64),
         u64::MAX,
         U256::from(4_321u64),
-        U256::from(2_048u64),
         Some([0x11; 65]),
         decdn_incentive::LaneChain::NONE,
     );
@@ -9778,11 +9673,10 @@ async fn register_lane_is_idempotent_and_preserves_watermark() -> anyhow::Result
         .get(lane_key(client))?
         .ok_or_else(|| anyhow::anyhow!("lane vanished"))?;
     anyhow::ensure!(
-        after.last_bytes_delivered() == U256::from(2_048u64),
-        "re-observed registration reset the watermark bytes to {} (reopened #527 replay window)",
-        after.last_bytes_delivered()
+        after.last_amount() == U256::from(4_321u64),
+        "re-observed registration reset the watermark to {} (reopened #527 replay window)",
+        after.last_amount()
     );
-    anyhow::ensure!(after.last_amount() == U256::from(4_321u64));
     Ok(())
 }
 
@@ -11585,16 +11479,17 @@ async fn cache_hit_refused_under_egress_saturation() -> anyhow::Result<()> {
 // stream. Both extend the honest scaffolding above rather than duplicating it.
 // ---------------------------------------------------------------------------
 
-/// Sign a cumulative voucher carrying an explicit `(bytes_delivered, amount)` and
+/// Sign a cumulative voucher for an explicit `amount`, assign its stream the
+/// bytes that bring the lane to `lane_bytes` paid, and
 /// write it to `send`. Unlike [`pay_cumulative`] (which prices `amount` at the
-/// quoted rate) this hands the caller both fields, so a test can inject a voucher
-/// that regresses or diverges from the lane watermark. Signed correctly by the
+/// quoted rate) this hands the caller both, so a test can inject a voucher
+/// that regresses or underpays. Signed correctly by the
 /// lane's pinned key, so the node's signature recovery passes and the reject is
 /// decided by the watermark checks.
 async fn send_signed_voucher(
     send: &mut SendStream,
     signer: &PrivateKeySigner,
-    bytes_delivered: u64,
+    lane_bytes: u64,
     amount: U256,
 ) -> anyhow::Result<()> {
     let voucher = Voucher {
@@ -11602,7 +11497,6 @@ async fn send_signed_voucher(
         signer: signer.address(),
         provider: operator_addr(),
         amount,
-        bytes_delivered: U256::from(bytes_delivered),
         chain_root: B256::ZERO,
         chunk_price: U256::ZERO,
     }
@@ -11610,7 +11504,7 @@ async fn send_signed_voucher(
     .map_err(|e| anyhow::anyhow!("sign voucher: {e}"))?;
     write_client_msg(
         send,
-        &ClientMessage::Voucher(support::wire_voucher_with_share(&voucher)?),
+        &ClientMessage::Voucher(support::wire_voucher_with_share(&voucher, lane_bytes)?),
     )
     .await
 }
@@ -11626,15 +11520,14 @@ async fn send_signed_voucher(
 async fn send_unrecoverable_voucher(
     send: &mut SendStream,
     signer: &PrivateKeySigner,
-    bytes_delivered: u64,
+    lane_bytes: u64,
 ) -> anyhow::Result<()> {
-    let amount = min_payment(bytes_delivered, RATE_PER_MB);
+    let amount = min_payment(lane_bytes, RATE_PER_MB);
     let voucher = Voucher {
         pool_id: pool_id(),
         signer: signer.address(),
         provider: operator_addr(),
         amount,
-        bytes_delivered: U256::from(bytes_delivered),
         chain_root: B256::ZERO,
         chunk_price: U256::ZERO,
     }
@@ -11701,7 +11594,7 @@ async fn assert_stream_reset(recv: &mut RecvStream, code: u32) -> anyhow::Result
     }
 }
 
-/// An underpaying closing voucher (correct cumulative bytes, an amount far below
+/// An underpaying closing voucher (the stream's whole share, an amount far below
 /// the quoted-rate minimum) stops delivery with a clean `Underpaid` rejection
 /// (ADR 003 §Chunk Cadence). The lane has accepted no voucher yet, so there
 /// is no watermark to hand back and the rejection carries no bundle. The money
@@ -11739,7 +11632,7 @@ async fn underpaying_closing_voucher_fails_the_stream_and_credits_nothing() -> a
         "fixture must owe more than one base unit for the underpay to be unambiguous"
     );
     let reply = stalled
-        .send_cumulative_voucher(&fx.client_signer, blob.wire_bytes, U256::from(1u64))
+        .send_cumulative_voucher(&fx.client_signer, U256::from(1u64))
         .await?;
     anyhow::ensure!(
         matches!(
@@ -11756,11 +11649,6 @@ async fn underpaying_closing_voucher_fails_the_stream_and_credits_nothing() -> a
     // watermark stays at zero, so the underpaid bytes cannot be settled later.
     let persisted = fx.store.load_all()?;
     if let Some(lane) = persisted.first() {
-        anyhow::ensure!(
-            lane.last_bytes_delivered() == U256::ZERO,
-            "an underpaid stream must not advance the lane watermark, got {}",
-            lane.last_bytes_delivered()
-        );
         anyhow::ensure!(
             lane.last_amount() == U256::ZERO,
             "an underpaid stream must credit no amount, got {}",
@@ -11919,7 +11807,7 @@ async fn a_reveal_on_a_dropped_lane_stops_the_stream_and_leaves_no_row() -> anyh
         .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
     let ext = binding_ext(&signer, B256::from(*client_ep.id().as_bytes()))?;
     let (mut send, mut recv) = open_paid_stream(&conn, *hash.as_bytes(), Some(&ext)).await?;
-    open_chain(&mut send, &signer, chain_root(), RATE_PER_MB, U256::ZERO, 0).await?;
+    open_chain(&mut send, &signer, chain_root(), RATE_PER_MB, U256::ZERO).await?;
     release(&mut send, 1).await?;
     read_exact_chunks(&mut recv, HARNESS_INTERVAL_BYTES).await?;
 
@@ -12075,9 +11963,9 @@ async fn bad_signature_after_an_accepted_voucher_is_rejected() -> anyhow::Result
         .first()
         .ok_or_else(|| anyhow::anyhow!("no persisted lane after an accepted voucher"))?;
     anyhow::ensure!(
-        lane.last_bytes_delivered() == U256::from(HARNESS_INTERVAL_BYTES),
+        lane.last_amount() == min_payment(HARNESS_INTERVAL_BYTES, RATE_PER_MB),
         "the accepted watermark must survive the reject, got {}",
-        lane.last_bytes_delivered()
+        lane.last_amount()
     );
 
     // The stop counts once, as a rejected voucher.
@@ -12092,36 +11980,21 @@ async fn bad_signature_after_an_accepted_voucher_is_rejected() -> anyhow::Result
     Ok(())
 }
 
-/// A voucher that raises the amount but adds no bytes fails the rate check
-/// (`ZeroBytes`): a client payment fault, which ends the stream and counts once
-/// as a rejected voucher even though a voucher already paid (#2073).
+/// A voucher that raises the amount and assigns no bytes to its stream is money
+/// ahead of any span: the node takes it, credits nothing, and keeps the stream
+/// for the voucher that spends it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_zero_byte_voucher_after_paying_counts_as_rejected() -> anyhow::Result<()> {
-    let spans = support::capture_spans();
+async fn a_voucher_with_no_share_is_money_the_next_one_spends() -> anyhow::Result<()> {
     let mut fx = drive_to_second_interval_awaiting_voucher().await?;
 
-    // Interval 1 is paid. Re-sign its byte count at a higher amount.
-    let amount = min_payment(HARNESS_INTERVAL_BYTES, RATE_PER_MB) + U256::from(1u64);
+    // Interval 1 is paid. Pay for interval 2 without assigning it.
+    let amount = min_payment(2 * HARNESS_INTERVAL_BYTES, RATE_PER_MB);
     send_signed_voucher(&mut fx.send, &fx.signer, HARNESS_INTERVAL_BYTES, amount).await?;
+    assert_parked_awaiting_voucher(&mut fx.recv).await?;
 
-    // A rate-check bail drops the stream with no in-band reject frame, which is
-    // what tells it apart from a `VoucherRejected` stop.
-    match tokio::time::timeout(Duration::from_secs(10), read_client_msg(&mut fx.recv)).await {
-        Err(_elapsed) => anyhow::bail!("the node kept the stream open after a zero-byte voucher"),
-        Ok(Ok(other)) => anyhow::bail!("expected the stream to drop, got {other:?}"),
-        Ok(Err(_)) => {}
-    }
-    support::assert_inbound_failures_attributed(&fx.metrics, 1).await?;
-    anyhow::ensure!(
-        counter(&fx.metrics, "decdn_serve_stream_voucher_rejected_total")? == 1,
-        "a rate-check bail is a rejected voucher"
-    );
-    anyhow::ensure!(
-        counter(&fx.metrics, "decdn_serve_stream_client_abandoned_total")? == 0,
-        "a rate-check bail after payment is not an abandon"
-    );
-    // No frame names the cause, so the INFO line is the only record of it.
-    assert_one_reject_line(&spans, &fx.signer, "RateCheck", false)?;
+    // The same amount again, now assigning interval 2 to this stream.
+    send_signed_voucher(&mut fx.send, &fx.signer, 2 * HARNESS_INTERVAL_BYTES, amount).await?;
+    read_exact_chunks(&mut fx.recv, HARNESS_INTERVAL_BYTES).await?;
 
     fx.conn.close(0u32.into(), b"done");
     shutdown([fx.server_task], [&fx.client_ep, &fx.server_ep]).await?;
@@ -12293,18 +12166,16 @@ async fn an_unreadable_request_is_reset_and_counted() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A watermark-regressing proof after an accepted voucher — same signed amount as
-/// the accepted watermark but MORE bytes claimed, the single-signer divergence of
-/// #1699 rule 4 — is rejected `BytesRegression` with the accepted watermark. A
-/// payer whose ledger trails the node's signs such a voucher for its next blob at
-/// the same price, and it can only reseed from the bundle. The accepted
-/// watermark is unmoved.
+/// A voucher that repeats the accepted amount but assigns new bytes to its
+/// stream finds no money unclaimed, and is rejected `AmountRegression` with the
+/// accepted watermark. A payer whose ledger trails the node's signs such a
+/// voucher for its next blob at the same price, and it can only reseed from the
+/// bundle. The accepted watermark is unmoved.
 #[tokio::test(flavor = "multi_thread")]
 async fn regressing_voucher_after_an_accepted_voucher_is_rejected() -> anyhow::Result<()> {
     let mut fx = drive_to_second_interval_awaiting_voucher().await?;
 
-    // Same money as the accepted interval-1 voucher, but claiming twice the bytes:
-    // same amount + more bytes is a divergent fault, not a benign supersede.
+    // Same money as the accepted interval-1 voucher, assigning interval 2.
     let accepted_amount = min_payment(HARNESS_INTERVAL_BYTES, RATE_PER_MB);
     send_signed_voucher(
         &mut fx.send,
@@ -12320,18 +12191,16 @@ async fn regressing_voucher_after_an_accepted_voucher_is_rejected() -> anyhow::R
         match msg {
             ClientMessage::ChunkData(_) => {}
             ClientMessage::StreamError(StreamError::VoucherRejected {
-                reason: VoucherRejectReason::BytesRegression,
+                reason: VoucherRejectReason::AmountRegression,
                 bundle: Some(bundle),
             }) => break bundle,
-            other => anyhow::bail!("expected BytesRegression with the watermark, got {other:?}"),
+            other => anyhow::bail!("expected AmountRegression with the watermark, got {other:?}"),
         }
     };
     anyhow::ensure!(
-        U256::from(bundle.amount) == accepted_amount
-            && bundle.bytes_delivered == HARNESS_INTERVAL_BYTES,
-        "the bundle must report the accepted watermark, got ({}, {})",
-        bundle.amount,
-        bundle.bytes_delivered
+        U256::from(bundle.amount) == accepted_amount,
+        "the bundle must report the accepted watermark, got {}",
+        bundle.amount
     );
 
     let persisted = fx.store.load_all()?;
@@ -12339,9 +12208,9 @@ async fn regressing_voucher_after_an_accepted_voucher_is_rejected() -> anyhow::R
         .first()
         .ok_or_else(|| anyhow::anyhow!("no persisted lane after an accepted voucher"))?;
     anyhow::ensure!(
-        lane.last_bytes_delivered() == U256::from(HARNESS_INTERVAL_BYTES),
+        lane.last_amount() == accepted_amount,
         "the accepted watermark must not move on a regression reject, got {}",
-        lane.last_bytes_delivered()
+        lane.last_amount()
     );
 
     fx.conn.close(0u32.into(), b"done");
@@ -12350,8 +12219,8 @@ async fn regressing_voucher_after_an_accepted_voucher_is_rejected() -> anyhow::R
 }
 
 /// An underpaying voucher after an accepted one draws `Underpaid` carrying the
-/// accepted watermark, so a payer whose local watermark ran ahead of the node's
-/// can rebase to it instead of wedging the lane. The watermark does not move.
+/// accepted watermark, so a payer whose local watermark trails the node's can
+/// reseed to it instead of wedging the lane. The watermark does not move.
 #[tokio::test(flavor = "multi_thread")]
 async fn underpaying_voucher_after_an_accepted_voucher_returns_the_watermark() -> anyhow::Result<()>
 {
@@ -12381,11 +12250,9 @@ async fn underpaying_voucher_after_an_accepted_voucher_returns_the_watermark() -
         }
     };
     anyhow::ensure!(
-        U256::from(bundle.amount) == accepted_amount
-            && bundle.bytes_delivered == HARNESS_INTERVAL_BYTES,
-        "the bundle must report the accepted watermark, got ({}, {})",
-        bundle.amount,
-        bundle.bytes_delivered
+        U256::from(bundle.amount) == accepted_amount,
+        "the bundle must report the accepted watermark, got {}",
+        bundle.amount
     );
 
     let persisted = fx.store.load_all()?;
@@ -12393,9 +12260,9 @@ async fn underpaying_voucher_after_an_accepted_voucher_returns_the_watermark() -
         .first()
         .ok_or_else(|| anyhow::anyhow!("no persisted lane after an accepted voucher"))?;
     anyhow::ensure!(
-        lane.last_bytes_delivered() == U256::from(HARNESS_INTERVAL_BYTES),
+        lane.last_amount() == min_payment(HARNESS_INTERVAL_BYTES, RATE_PER_MB),
         "the accepted watermark must not move on an underpay, got {}",
-        lane.last_bytes_delivered()
+        lane.last_amount()
     );
 
     fx.conn.close(0u32.into(), b"done");
@@ -12583,7 +12450,7 @@ async fn sliver_vouchers_exhaust_the_per_chunk_proof_budget() -> anyhow::Result<
 /// A spent proof budget rejects `AmountRegression` carrying the lane's accepted
 /// watermark (#2877). Before the reject frame, the stream ended bare on a spent
 /// budget, so a restarted payer on a lane whose credit fell short of one frame
-/// retried its stale chain forever. The bundle's amount and bytes are the last
+/// retried its stale chain forever. The bundle's amount is that of the last
 /// voucher the node accepted — here the eighth sliver — so the payer reseeds
 /// from the node's true state and resumes.
 #[tokio::test(flavor = "multi_thread")]
@@ -12617,12 +12484,10 @@ async fn a_spent_proof_budget_rejects_amount_regression_with_the_bundle() -> any
     };
     // The bundle reports the accepted watermark: every sliver was accepted, so
     // it is the eighth sliver's cumulative, not the pre-sliver interval.
-    let watermark_bytes = HARNESS_INTERVAL_BYTES + PROOF_BUDGET * SUB_FRAME_SLIVER_BYTES;
     anyhow::ensure!(
-        U256::from(bundle.amount) == amount && bundle.bytes_delivered == watermark_bytes,
-        "the bundle must report the accepted watermark ({amount}, {watermark_bytes}), got ({}, {})",
-        bundle.amount,
-        bundle.bytes_delivered
+        U256::from(bundle.amount) == amount,
+        "the bundle must report the accepted watermark {amount}, got {}",
+        bundle.amount
     );
     // The reject is in band and the stream then finishes cleanly.
     assert_stream_finished(&mut fx.recv).await?;
@@ -14053,9 +13918,9 @@ async fn voucher_read_timeout_ends_a_parked_delivery() -> anyhow::Result<()> {
     let persisted = fx.store.load_all()?;
     if let Some(lane) = persisted.first() {
         anyhow::ensure!(
-            lane.last_bytes_delivered() == U256::ZERO,
+            lane.last_amount() == U256::ZERO,
             "a timed-out delivery must advance no watermark, got {}",
-            lane.last_bytes_delivered()
+            lane.last_amount()
         );
     }
 
@@ -14144,10 +14009,10 @@ async fn a_payer_that_stops_reading_faults_at_the_no_progress_timeout() -> anyho
     let persisted = fx.store.load_all()?;
     if let Some(lane) = persisted.first() {
         anyhow::ensure!(
-            lane.last_bytes_delivered() == U256::from(ADMIT_PAY_BYTES),
+            lane.last_amount() == min_payment(ADMIT_PAY_BYTES, RATE_PER_MB),
             "the stalled delivery must advance the watermark by the admitting voucher \
              alone, got {}",
-            lane.last_bytes_delivered()
+            lane.last_amount()
         );
     }
 
@@ -16261,7 +16126,6 @@ impl HoldFixture {
             chain_root(),
             RATE_PER_MB,
             U256::ZERO,
-            0,
         )
         .await?;
         anyhow::ensure!(
@@ -16593,8 +16457,8 @@ async fn a_spent_reveal_on_a_credited_stream_draws_the_watermark() -> anyhow::Re
 }
 
 /// A closing voucher can advance the lane and still not pay its whole stream:
-/// its payer rewound a voucher the node kept the credit of, so part of its bytes
-/// are already claimed. The node rejects it with the watermark rather than take
+/// its payer rewound a voucher the node kept the credit of, so part of its money
+/// is already claimed. The node rejects it with the watermark rather than take
 /// it and wait for a proof the payer does not owe.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_advancing_voucher_that_cannot_pay_its_share_draws_the_watermark() -> anyhow::Result<()>
@@ -16613,7 +16477,6 @@ async fn an_advancing_voucher_that_cannot_pay_its_share_draws_the_watermark() ->
                 signer: signer.address(),
                 provider: operator_addr(),
                 amount: min_payment(bytes, RATE_PER_MB),
-                bytes_delivered: U256::from(bytes),
                 chain_root: B256::ZERO,
                 chunk_price: U256::ZERO,
             }
@@ -16644,12 +16507,12 @@ async fn an_advancing_voucher_that_cannot_pay_its_share_draws_the_watermark() ->
     let _second = closing(send, wire).await?;
     match tokio::time::timeout(Duration::from_secs(8), read_client_msg(&mut recv)).await?? {
         ClientMessage::StreamError(StreamError::VoucherRejected {
-            reason: VoucherRejectReason::AmountRegression,
+            reason: VoucherRejectReason::Underpaid,
             bundle: Some(bundle),
         }) => anyhow::ensure!(
-            bundle.bytes_delivered == small,
+            U256::from(bundle.amount) == min_payment(small, RATE_PER_MB),
             "the bundle reports the lane before the rejected voucher, got {}",
-            bundle.bytes_delivered
+            bundle.amount
         ),
         other => anyhow::bail!("expected the watermark, got {other:?}"),
     }
@@ -16680,15 +16543,7 @@ async fn an_uncredited_stream_counts_against_its_clients_cap() -> anyhow::Result
     )
     .await?;
     anyhow::ensure!(resp.body.ok, "the open answers before admission");
-    open_chain(
-        &mut send,
-        &fx.signer,
-        chain_root(),
-        RATE_PER_MB,
-        U256::ZERO,
-        0,
-    )
-    .await?;
+    open_chain(&mut send, &fx.signer, chain_root(), RATE_PER_MB, U256::ZERO).await?;
     match tokio::time::timeout(Duration::from_secs(8), read_client_msg(&mut recv)).await?? {
         ClientMessage::StreamError(StreamError::NotFound) => {}
         other => anyhow::bail!("the client's second stream must be shed, got {other:?}"),
@@ -17359,15 +17214,7 @@ async fn a_seated_origin_serves_its_own_backend_on_a_full_node() -> anyhow::Resu
     let (mut send, mut recv, resp, _) =
         open_and_read_answer(fx.warm.connection(), &req, Some(&fx.ext)).await?;
     anyhow::ensure!(resp.body.ok, "the open answers before admission");
-    open_chain(
-        &mut send,
-        &fx.signer,
-        chain_root(),
-        RATE_PER_MB,
-        U256::ZERO,
-        0,
-    )
-    .await?;
+    open_chain(&mut send, &fx.signer, chain_root(), RATE_PER_MB, U256::ZERO).await?;
     release(&mut send, 1).await?;
     let got = read_to_stream_end(&mut recv).await?;
     anyhow::ensure!(
@@ -17627,20 +17474,19 @@ async fn a_low_disk_ends_a_stalled_stream_on_an_unpressured_node() -> anyhow::Re
     fx.shutdown().await
 }
 
-/// Send the lane's voucher for `bytes_delivered` again, claiming `share` of the
-/// bytes it pays for and no stream has claimed yet.
+/// Send the lane's voucher for `lane_bytes` again, claiming the price of
+/// `share` bytes out of the money no stream has claimed yet.
 async fn pay_share(
     send: &mut SendStream,
     signer: &PrivateKeySigner,
-    bytes_delivered: u64,
+    lane_bytes: u64,
     share: u64,
 ) -> anyhow::Result<()> {
     let voucher = Voucher {
         pool_id: pool_id(),
         signer: signer.address(),
         provider: operator_addr(),
-        amount: min_payment(bytes_delivered, RATE_PER_MB),
-        bytes_delivered: U256::from(bytes_delivered),
+        amount: min_payment(lane_bytes, RATE_PER_MB),
         chain_root: B256::ZERO,
         chunk_price: U256::ZERO,
     }
@@ -17753,4 +17599,169 @@ async fn a_slow_fill_stalls_no_stream() -> anyhow::Result<()> {
     read_exact_chunks(&mut recv, HARNESS_INTERVAL_BYTES).await?;
     fx.ensure_stalled_ends(0).await?;
     fx.shutdown().await
+}
+
+/// Prebuilt lanes whose discovery finds no source.
+struct UndiscoverableSources<'a>(decdn_client::StaticSources<decdn_client::PeerSource<'a>>);
+
+impl<'a> decdn_client::SourceProvider for UndiscoverableSources<'a> {
+    type Source = decdn_client::PeerSource<'a>;
+
+    fn discover(
+        &self,
+        _hash: [u8; 32],
+    ) -> decdn_client::SourceFuture<'_, Vec<decdn_client::Holder>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn connect<'b>(
+        &'b self,
+        holder: &'b decdn_client::Holder,
+        ended: &'b tokio_util::sync::CancellationToken,
+    ) -> decdn_client::SourceFuture<'b, decdn_client::StreamCandidate<Self::Source>> {
+        self.0.connect(holder, ended)
+    }
+}
+
+/// A paid lane to `target` on `ctx`, and the ledger that counts what it pays.
+fn peer_lane<'a>(
+    client_ep: &'a Endpoint,
+    domain: &'a Eip712Domain,
+    target: EndpointAddr,
+    ctx: PoolContext,
+) -> anyhow::Result<(
+    decdn_client::StreamCandidate<decdn_client::PeerSource<'a>>,
+    Arc<PoolLedger>,
+)> {
+    let ledger = Arc::new(ctx.new_ledger());
+    let ctx = Arc::new(std::sync::Mutex::new(ctx));
+    let source = decdn_client::PeerSource::new(
+        client_ep,
+        target,
+        Arc::clone(&ctx),
+        Arc::clone(&ledger),
+        domain,
+        decdn_protocol::client::NO_NAMESPACE,
+        0,
+        decdn_client::RateCeiling::new(u64::MAX),
+        PullDeadlines::new(Duration::from_secs(1), Duration::from_secs(10), 0)?,
+        None,
+    );
+    let lane = decdn_client::StreamCandidate::new(source, ctx, Arc::clone(&ledger));
+    Ok((lane, ledger))
+}
+
+/// A node that answers a discovery open `NotFound` is a standby beside the
+/// blob's one holder. The holder is gone when the fetch starts, and the blob
+/// is in the node's origin by then, so the fetch completes from the standby and
+/// pays it alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_missed_serves_as_a_standby() -> anyhow::Result<()> {
+    use decdn_client::{
+        AcquireEnv, AcquireTarget, BudgetPacer, ClientRangedStore, FakeFunder, Holder,
+        RangedStore as _, Recovery, RecoveryGate, SourceSet, StaticSources, StopPolicy,
+    };
+
+    let payload = vec![0x4Fu8; 3 * 1024 * 1024];
+    let total = payload.len() as u64;
+    let hash = Hash::new(&payload);
+    let (cache, _other, _cache_metrics, origin_tmp, _cache_tmp) =
+        empty_cache_with_fs_origin(b"another blob").await?;
+    // The node reads its origin again for the fetch, in place of answering from
+    // the miss it remembers.
+    cache.set_origin_probe_config(decdn_cache::origin_probe::OriginProbePolicy {
+        negative_ttl: Duration::from_millis(1),
+        ..Default::default()
+    });
+    let (store, signer, deposit) = seeded_store()?;
+    let (standby_target, standby_operator, standby_ep, standby_task, _metrics) =
+        spawn_pull_through_server(cache, store).await?;
+
+    let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
+    let conn = client_ep
+        .connect(standby_target.clone(), ALPN_CLIENT)
+        .await
+        .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
+    let ext = binding_ext(&signer, B256::from(*client_ep.id().as_bytes()))?;
+    let request = whole_blob_request(*hash.as_bytes());
+    let (_, miss) = open_expecting_refusal_with(&conn, &request, Some(&ext)).await?;
+    anyhow::ensure!(
+        miss.error() == Some(&StreamError::NotFound) && miss.coverage.is_empty(),
+        "the node lacks the blob when it is asked: {miss:?}"
+    );
+    conn.close(0u32.into(), b"done");
+    support::seed_origin_object(origin_tmp.path(), &payload)?;
+
+    let gone_key = fresh_key();
+    let gone_id = gone_key.public();
+    let (gone_ep, gone_addr) = local_endpoint(gone_key, vec![ALPN_CLIENT.to_vec()]).await?;
+    gone_ep.close().await;
+    let gone_operator = Address::repeat_byte(0x77);
+
+    let domain = stream_domain();
+    let lane = |target, provider| {
+        let ctx = PoolContext {
+            provider,
+            ..pool_context(&client_ep, Arc::clone(&signer), deposit)
+        };
+        peer_lane(&client_ep, &domain, target, ctx)
+    };
+    let gone_target = EndpointAddr::new(gone_id).with_ip_addr(gone_addr);
+    let (gone_lane, gone_ledger) = lane(gone_target, gone_operator)?;
+    let (standby_lane, standby_ledger) = lane(standby_target, standby_operator)?;
+    let lanes = StaticSources::new(vec![gone_lane, standby_lane])?;
+    let holders = lanes
+        .holders()
+        .into_iter()
+        .map(|holder| Holder {
+            standby: holder.provider == standby_operator,
+            discovered_holder: holder.provider != standby_operator,
+            ..holder
+        })
+        .collect();
+    let provider = UndiscoverableSources(lanes);
+    let mut sources = SourceSet::new(&provider, *hash.as_bytes(), Arc::default(), holders);
+
+    let out = tempfile::tempdir()?;
+    let dest = out.path().join("blob");
+    let blob = ClientRangedStore::on_disk(&out.path().join("blob.decdn"), *hash.as_bytes(), total)
+        .await?
+        .exporting_to(dest.clone());
+    let stop = StopPolicy::new(false, Some(Duration::from_secs(30)), Arc::default());
+    decdn_client::acquire(
+        AcquireTarget {
+            store: &blob,
+            hash: *hash.as_bytes(),
+            total_bytes: decdn_client::ProvenSize::assume_for_tests(total),
+            ranges: &[(0, total)],
+        },
+        &mut sources,
+        &AcquireEnv {
+            pacer: &BudgetPacer::new(),
+            funder: &FakeFunder::new(Recovery::Unavailable),
+            recovery: &RecoveryGate::new(),
+            credentials: None,
+            max_lanes: 4,
+            stop: &stop,
+            on_progress: None,
+            ledgers: None,
+            pacing: None,
+            max_blob_bytes: 0,
+            run: None,
+        },
+    )
+    .await?;
+    blob.finalize().await?;
+
+    anyhow::ensure!(std::fs::read(&dest)? == payload, "the blob completes");
+    anyhow::ensure!(
+        standby_ledger.committed().bytes >= U256::from(total),
+        "the standby is paid for what it served"
+    );
+    anyhow::ensure!(
+        gone_ledger.committed().bytes == U256::ZERO,
+        "the holder that is gone is paid nothing"
+    );
+    shutdown([standby_task], [&client_ep, &standby_ep]).await?;
+    Ok(())
 }

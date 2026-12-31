@@ -97,7 +97,6 @@ impl Keys {
             signer: self.payer.address(),
             provider: self.node.address(),
             amount: next.amount,
-            bytes_delivered: next.bytes,
             chain_root: commit.chain_root,
             chunk_price: commit.chunk_price,
         }
@@ -378,7 +377,6 @@ async fn a_rejected_voucher_rewinds_the_proof_to_the_one_before() {
     let refused = issue(&ledger, &keys, 100, EpochAction::Keep).await;
     assert!(ledger.resolve_reject(StreamProof::Voucher {
         amount: refused.amount,
-        generation: 0,
     }));
     let lane = only_lane(&collector).await;
     let proof = proof(&lane);
@@ -431,8 +429,7 @@ async fn a_reseed_is_not_this_pulls_payment() {
     let (collector, ledger) = collected(&keys, cumulative(100, 100));
     let first = issue(&ledger, &keys, CHUNK_BYTES, EpochAction::Keep).await;
     // The node holds a higher watermark from another data dir's pulls.
-    let jump = cumulative(10_000, 20 * CHUNK_BYTES);
-    assert!(ledger.reseed(jump));
+    assert!(ledger.reseed(U256::from(10_000u64)));
     let lane = only_lane(&collector).await;
     assert!(
         lane.proof.is_none(),
@@ -453,23 +450,13 @@ async fn a_reseed_is_not_this_pulls_payment() {
     // count as paid.
     issue(&ledger, &keys, CHUNK_BYTES, EpochAction::Keep).await;
     let lane = only_lane(&collector).await;
-    assert_eq!(lane.paid().amount, paid_before + RATE);
-    assert_eq!(receipt_of(vec![lane], B256::ZERO, 0).verify(), Vec::new());
-}
-
-#[tokio::test]
-async fn a_rebase_below_the_seed_counts_the_re_signed_claims() {
-    let keys = Keys::new();
-    let (collector, ledger) = collected(&keys, cumulative(5_000, 10 * CHUNK_BYTES));
-    issue(&ledger, &keys, CHUNK_BYTES, EpochAction::Keep).await;
-    // The node accepted less than the seed: everything above its watermark is
-    // signed again by this ledger, and counts as this pull's payment.
-    let floor = cumulative(2_000, 4 * CHUNK_BYTES);
-    ledger.rebase(floor, None).await;
-    issue(&ledger, &keys, CHUNK_BYTES, EpochAction::Keep).await;
-    let lane = only_lane(&collector).await;
-    assert_eq!(lane.prior, ReceiptAmount::try_from(floor).unwrap());
-    assert_eq!(lane.paid().amount, RATE);
+    assert_eq!(
+        lane.paid(),
+        ReceiptAmount {
+            amount: paid_before + RATE,
+            bytes: 2 * CHUNK_BYTES,
+        }
+    );
     assert_eq!(receipt_of(vec![lane], B256::ZERO, 0).verify(), Vec::new());
 }
 
@@ -561,7 +548,7 @@ async fn a_merge_does_not_count_the_second_ledgers_reseed() {
     let mid = issue(&first, &keys, CHUNK_BYTES, EpochAction::Keep).await;
     let second = Arc::new(PoolLedger::new(mid));
     collector.attach((&governance(), deployment()), keys.key(), &second);
-    assert!(second.reseed(cumulative(10_000, 20 * CHUNK_BYTES)));
+    assert!(second.reseed(U256::from(10_000u64)));
     issue(&second, &keys, CHUNK_BYTES, EpochAction::Keep).await;
     let lane = only_lane(&collector).await;
     assert_eq!(
@@ -688,6 +675,12 @@ async fn tampering_with_each_signed_field_is_named() {
             ReceiptFault::Claim { .. }
         ]
     ));
+
+    // No voucher carries a byte count, so the paid bytes are the receipt's own
+    // statement.
+    let mut r = good.clone();
+    proof0(&mut r).claim.bytes += 1;
+    assert_eq!(r.verify(), Vec::new());
 
     let mut r = good.clone();
     proof0(&mut r).reveal.as_mut().unwrap().index += 1;
@@ -917,19 +910,11 @@ fn a_lane_is_settled_once_a_redemption_reaches_its_claim() {
 fn a_claim_at_a_reveal_index_adds_one_chunk_per_reveal() {
     let voucher = ReceiptVoucher {
         amount: 10,
-        bytes_delivered: 0,
         chain_root: root_from_seed(B256::repeat_byte(0x77)),
         chunk_price: RATE,
         signature: Bytes::new(),
     };
-    let index = 4;
-    assert_eq!(
-        voucher.claim(index),
-        Some(ReceiptAmount {
-            amount: 10 + 4 * RATE,
-            bytes: 4 * CHUNK_BYTES,
-        })
-    );
+    assert_eq!(voucher.claim(4), Some(10 + 4 * RATE));
 }
 
 #[test]
@@ -959,7 +944,6 @@ fn the_json_schema_is_pinned() {
         proof: Some(ReceiptProof {
             voucher: ReceiptVoucher {
                 amount: 40,
-                bytes_delivered: 50,
                 chain_root: B256::repeat_byte(0x05),
                 chunk_price: 10,
                 signature: Bytes::from_static(&[0xbb]),
@@ -1031,7 +1015,6 @@ fn the_json_schema_is_pinned() {
             "proof": {
                 "voucher": {
                     "amount": 40,
-                    "bytes_delivered": 50,
                     "chain_root": b("05"),
                     "chunk_price": 10,
                     "signature": "0xbb",

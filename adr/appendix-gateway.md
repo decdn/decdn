@@ -302,7 +302,8 @@ gateway reads the `TXT` records at `_decdn.<host>`. When they name one
 namespace, the gateway serves that namespace on the host as `<ns>.<host>`
 serves it: the bundle its pointer names, at the root. The [challenge](#challenge)
 and the clearance cookie apply per host, as on every host. Otherwise the
-request gets 403, as an unknown `Host`.
+request gets 403, as an unknown `Host`. It gets 429 when the lookup budget
+is spent.
 
 Each party proves what it controls. The domain's owner states the namespace
 and the routes root, in DNS. The namespace's owner states the bundle, with
@@ -319,13 +320,36 @@ hostname that resolves to the gateway.
   route answers it, and the namespace's pointer answers a path that has no
   route.
 - **Cache.** The gateway keeps an answer that names a namespace for 5
-  minutes. It keeps an answer that names none, or a failed lookup, for 1
-  minute. A changed or removed record takes effect within that time. The
-  cache holds at most 4096 hosts.
-- **Budget.** The gateway makes at most 120 lookups per minute for hosts that
-  its cache does not answer. A request past the budget gets 429 with
-  `Retry-After`. Thus a flood of made-up `Host` values gives the resolver a
-  bounded load.
+  minutes. It keeps an answer that names none for 1 minute. The cache holds at
+  most 4096 answers. This number includes the expired answers.
+- **Known hosts.** A known host is a host whose cached answer names a
+  namespace, and is fresh or expired less than 5 minutes ago. The first
+  request after the expiry refreshes the answer, and waits for it. One refresh
+  runs at a time for each host. Other requests get the expired answer.
+- **Changed records.** A changed or removed record takes effect at the first
+  refresh after the expiry. When DNS gives no answer, the gateway serves the
+  expired answer, and tries again after 1 minute. When the refresh budget is
+  spent, the gateway serves the expired answer, and tries again in the next
+  minute. It serves an expired answer for at most 5 minutes. Thus the gateway
+  stops serving an old answer at most 10 minutes after it read the answer. The
+  host is then an unknown name. The new record takes effect at the next lookup
+  that reads it. The TTL of the record adds to this time, because a DNS
+  resolver can keep the old record until the TTL ends.
+- **Unknown names.** Every other name is an unknown name. The gateway refuses
+  an unknown name for 1 minute when its record names no namespace, when it has
+  no record, or when DNS gives no answer. A request on the name gets 403, and
+  `/_host` answers 404.
+- **Budget.** The gateway makes at most 60 lookups per minute for unknown
+  names, and at most 60 refreshes per minute for known hosts. `Host` values
+  and `/_host` queries for unknown names cannot spend the refreshes. An
+  unknown name past its budget gets 429 with `Retry-After`. A known host does
+  not. Thus a flood of made-up `Host` values gives the resolver a bounded
+  load, and takes no refresh from a known host.
+- **Limits of the refresh budget.** All known hosts share the refresh budget.
+  A party that controls many names with valid records can spend it. A known
+  host becomes an unknown name when a refresh finds no namespace. It also does
+  so when no refresh gets an answer from DNS in the 5 minutes after the
+  expiry. This includes a host that gets no request in that time.
 - **Payment.** A capability scoped to the host pays for every request on
   it: a path's [route](#routes), or the bundle that the namespace's pointer
   names. The namespace is a routing hint for the pull. It authorizes
@@ -336,10 +360,11 @@ hostname that resolves to the gateway.
 - **Certificates.** The proxy terminates TLS for a custom host, with a
   certificate that it requests on demand. Before it requests one, it asks the
   gateway `GET /_host?domain=<name>` on the bare host. The answer is 200 with
-  `{"host", "namespace"}` when the name's record names a namespace, 404 when
-  it names none or the name is in the gateway's own domain, and 429 when the
-  lookups are spent. Thus the proxy requests certificates only for hostnames
-  whose owners named a namespace.
+  `{"host", "namespace"}` when the name's record names a namespace. The answer
+  is 404 when the record names none, or when the name is in the gateway's own
+  domain. The answer is 429 when the name is an unknown name and the lookups
+  for unknown names are spent. Thus the proxy requests certificates only for
+  hostnames whose owners named a namespace.
 
 `--namespace <ns>` keeps its meaning for the gateway's own bare host. A
 loopback gateway has no custom hosts.

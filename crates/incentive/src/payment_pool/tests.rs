@@ -3,7 +3,9 @@ use alloy::sol_types::{SolError, SolEvent};
 
 use alloy::sol_types::SolCall;
 
-use super::{PaymentPool, to_pool_u64};
+use super::{
+    PaymentPool, pack_settled_lane, pack_terms, to_pool_u64, unpack_settled_lane, unpack_terms,
+};
 
 /// Pins the `PoolRedeemed` event signature (and therefore its topic-0
 /// selector) to `contracts/src/PaymentPool.sol`'s field list, so a drift
@@ -17,7 +19,7 @@ use super::{PaymentPool, to_pool_u64};
 fn pool_redeemed_signature_matches_contract() {
     assert_eq!(
         PaymentPool::PoolRedeemed::SIGNATURE,
-        "PoolRedeemed(bytes32,address,(address,uint64,uint64)[])"
+        "PoolRedeemed(bytes32,address,uint256[])"
     );
 }
 
@@ -41,23 +43,15 @@ fn pool_redeemed_indexed_layout_matches_contract() {
         poolId: pool_id,
         provider,
         lanes: vec![
-            PaymentPool::LaneSettled {
-                signer: signer_a,
-                newPaidCumulative: 3_000,
-                bytesPaid: 2_000,
-            },
-            PaymentPool::LaneSettled {
-                signer: signer_b,
-                newPaidCumulative: 7_000,
-                bytesPaid: 5_000,
-            },
+            pack_settled_lane(signer_a, 3_000),
+            pack_settled_lane(signer_b, u64::MAX),
         ],
     };
     let log = event.encode_log_data();
 
     // topic0 (selector) + exactly the 2 indexed params. `signer` is per
-    // lane now, so it cannot be a topic — a node keys the lane from the
-    // decoded entry instead.
+    // lane, so it cannot be a topic: a node keys the lane from the decoded
+    // entry instead.
     assert_eq!(log.topics().len(), 3);
     assert_eq!(
         log.topics().first(),
@@ -67,21 +61,40 @@ fn pool_redeemed_indexed_layout_matches_contract() {
     assert_eq!(log.topics().get(2), Some(&provider.into_word()));
 
     // The dynamic array is head-encoded (offset, then length, then the
-    // static entries), so the whole payload is 2 framing words plus 3
-    // words per lane — which is the shape the per-lane log cost rests on.
-    assert_eq!(log.data.len(), 32 * (2 + 3 * 2));
+    // static entries), so the whole payload is 2 framing words plus one
+    // word per lane — which is the shape the per-lane log cost rests on.
+    assert_eq!(log.data.len(), 32 * (2 + 2));
 
     // Round-trip through the decoder recovers the same lanes, proving the
     // topic/data split above is exactly what a receipt decoder reads.
     let decoded = PaymentPool::PoolRedeemed::decode_log_data(&log).unwrap();
     assert_eq!(decoded.poolId, pool_id);
     assert_eq!(decoded.provider, provider);
-    assert_eq!(decoded.lanes.len(), 2);
-    assert_eq!(decoded.lanes[0].signer, signer_a);
-    assert_eq!(decoded.lanes[0].newPaidCumulative, 3_000);
-    assert_eq!(decoded.lanes[0].bytesPaid, 2_000);
-    assert_eq!(decoded.lanes[1].signer, signer_b);
-    assert_eq!(decoded.lanes[1].newPaidCumulative, 7_000);
+    let lanes: Vec<_> = decoded
+        .lanes
+        .iter()
+        .copied()
+        .map(unpack_settled_lane)
+        .collect();
+    assert_eq!(
+        lanes,
+        [
+            (signer_a, U256::from(3_000u64)),
+            (signer_b, U256::from(u64::MAX))
+        ]
+    );
+}
+
+/// The `terms` word puts the expiry in the low 64 bits and the cap above it,
+/// where the contract reads them.
+#[test]
+fn the_terms_word_puts_the_cap_above_the_expiry() {
+    let terms = pack_terms(7, u64::MAX);
+    let word = terms.to_be_bytes::<32>();
+    assert_eq!(word[24..], [0xFF; 8]);
+    assert_eq!(word[23], 7);
+    assert!(word[..23].iter().all(|b| *b == 0));
+    assert_eq!(unpack_terms(terms), (7, u64::MAX));
 }
 
 /// Pins the `ClaimsRejected` signature to `contracts/src/PaymentPoolBase.sol`:
@@ -90,7 +103,7 @@ fn pool_redeemed_indexed_layout_matches_contract() {
 fn claims_rejected_signature_matches_contract() {
     assert_eq!(
         PaymentPool::ClaimsRejected::SIGNATURE,
-        "ClaimsRejected(address,(bytes32,address,uint8)[])"
+        "ClaimsRejected(address,(bytes32,uint256,uint8)[])"
     );
 }
 
@@ -101,19 +114,18 @@ fn claims_rejected_signature_matches_contract() {
 fn claims_rejected_layout_round_trips() {
     let provider = Address::repeat_byte(0x33);
     let pool_id = B256::repeat_byte(0x11);
-    let signer = Address::repeat_byte(0x22);
     let event = PaymentPool::ClaimsRejected {
         provider,
         items: vec![
             PaymentPool::Rejected {
                 poolId: pool_id,
-                signer: Address::ZERO,
+                index: U256::ZERO,
                 reason: PaymentPool::RejectReason::PoolClosed,
             },
             PaymentPool::Rejected {
                 poolId: pool_id,
-                signer,
-                reason: PaymentPool::RejectReason::ClaimOverflow,
+                index: U256::from(4u64),
+                reason: PaymentPool::RejectReason::InvalidVoucherSignature,
             },
         ],
     };
@@ -122,8 +134,9 @@ fn claims_rejected_layout_round_trips() {
     assert_eq!(log.topics().get(1), Some(&provider.into_word()));
     // Offset and length words, then three words per item.
     assert_eq!(log.data.len(), 32 * (2 + 3 * 2));
-    // The last item's reason word carries `ClaimOverflow`, the sixth variant.
-    assert_eq!(log.data.last(), Some(&5));
+    // The last item's reason word carries `InvalidVoucherSignature`, the third
+    // variant.
+    assert_eq!(log.data.last(), Some(&2));
 
     let decoded = PaymentPool::ClaimsRejected::decode_log_data(&log).unwrap();
     assert_eq!(decoded.provider, provider);
@@ -132,10 +145,10 @@ fn claims_rejected_layout_round_trips() {
         decoded.items[0].reason,
         PaymentPool::RejectReason::PoolClosed
     ));
-    assert_eq!(decoded.items[1].signer, signer);
+    assert_eq!(decoded.items[1].index, U256::from(4u64));
     assert!(matches!(
         decoded.items[1].reason,
-        PaymentPool::RejectReason::ClaimOverflow
+        PaymentPool::RejectReason::InvalidVoucherSignature
     ));
 }
 
@@ -327,11 +340,6 @@ fn read_surface_struct_layouts_match_contract() {
         "Authorization(uint64 cap,uint64 expiry,uint64 spent)",
         "getAuthorization"
     );
-    assert_eq!(
-        PaymentPool::Lane::eip712_encode_type(),
-        "Lane(uint64 amount,uint64 bytesDelivered)",
-        "getWatermark / getWatermarks"
-    );
 }
 
 /// The same pin for the two structs `redeemMany` takes as calldata. A
@@ -342,11 +350,11 @@ fn redeem_call_struct_layouts_match_contract() {
 
     assert_eq!(
         PaymentPool::CapabilityReg::eip712_encode_type(),
-        "CapabilityReg(address signer,uint64 spendingCap,uint64 expiry,bytes32 r,bytes32 vs)"
+        "CapabilityReg(uint256 terms,bytes32 r,bytes32 vs)"
     );
     assert_eq!(
         PaymentPool::LaneVoucher::eip712_encode_type(),
-        "LaneVoucher(address signer,uint64 cumulative,uint64 bytesDelivered,bytes32 r,bytes32 vs,bytes32 chainRoot,bytes32 preimage,uint256 chainMeter)"
+        "LaneVoucher(uint256 claim,bytes32 r,bytes32 vs,bytes32 preimage)"
     );
 }
 
@@ -490,6 +498,14 @@ fn signer_authorization_is_raised_field_by_field() {
     assert_eq!(auth.raised_by(90, 50), registered(90, 100));
     assert_eq!(auth.raised_by(10, 200), registered(40, 200));
     assert_eq!(auth.raised_by(10, 50), auth);
+    assert_eq!(
+        auth.raised_by(u64::MAX, u64::MAX),
+        registered(
+            crate::capability::MAX_REGISTERED_CAP,
+            crate::capability::MAX_REGISTERED_EXPIRY
+        ),
+        "wider terms land as the largest the contract stores"
+    );
     assert_eq!(
         SignerAuthorization::Unregistered.raised_by(90, 200),
         SignerAuthorization::Unregistered

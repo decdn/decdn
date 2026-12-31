@@ -147,7 +147,6 @@ async fn handler_over_http_origin_capped(
             U256::from(10_000_000u64),
             u64::MAX, // expiry: far future, never expires in-test
             U256::ZERO,
-            U256::ZERO,
             None,
             decdn_incentive::LaneChain::NONE,
         ))?;
@@ -372,7 +371,6 @@ impl RangedPull {
             signer: self.client_eth.address(),
             provider: self.provider,
             amount,
-            bytes_delivered: U256::from(paid),
             chain_root: B256::ZERO,
             chunk_price: U256::ZERO,
         }
@@ -3068,7 +3066,6 @@ async fn span_capped_floor_accepts_a_small_range_a_window_poor_pool() -> anyhow:
         U256::from(10_000_000u64),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -3584,7 +3581,6 @@ async fn handler_two_pools_over_http_origin(
             U256::from(10_000_000u64),
             u64::MAX,
             U256::ZERO,
-            U256::ZERO,
             None,
             decdn_incentive::LaneChain::NONE,
         ))?;
@@ -3699,7 +3695,6 @@ async fn mid_blob_open_behind_a_paying_owners_frontier_attaches() -> anyhow::Res
             server_eth.address(),
             U256::from(10_000_000u64),
             u64::MAX,
-            U256::ZERO,
             U256::ZERO,
             None,
             decdn_incentive::LaneChain::NONE,
@@ -4305,7 +4300,6 @@ async fn an_underfunded_own_origin_open_is_refused_at_admission_and_reads_no_ran
         U256::from(10_000_000u64),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -4379,7 +4373,6 @@ async fn an_underfunded_own_origin_open_is_refused_at_admission_and_reads_no_ran
         signer: client_eth.address(),
         provider,
         amount: U256::from(1u64),
-        bytes_delivered: U256::from(64 * 1024u64),
         chain_root: B256::ZERO,
         chunk_price: U256::ZERO,
     }

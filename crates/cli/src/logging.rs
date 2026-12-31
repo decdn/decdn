@@ -211,4 +211,6 @@ impl std::io::Write for SuspendingWriter {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
 mod tests;

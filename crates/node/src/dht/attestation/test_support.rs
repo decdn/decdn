@@ -100,3 +100,15 @@ static STAMP_US: LazyLock<u64> = LazyLock::new(crate::handlers::timestamp_skew::
 pub fn attest(hash: [u8; 32]) -> OriginAttestation {
     attest_at(hash, *STAMP_US)
 }
+
+/// Open the pipe at `path` for reading, and wait for no writer. A writer that
+/// waits for a reader then goes on, while the answer lives.
+#[cfg(all(test, unix))]
+pub(crate) fn open_pipe(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    std::fs::File::options()
+        .read(true)
+        .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+        .open(path)
+}

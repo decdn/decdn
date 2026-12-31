@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use decdn_client::buyer_pool::{
     EscrowUnconfirmed, OpenUnconfirmed, TopUpUnconfirmed, UnconfirmedEscrows, UntrackedEscrow,
 };
-use decdn_client::{GaveUp, OriginsNote};
+use decdn_client::{GaveUp, OriginsNote, SourcesDeclined};
 
 /// The error a command returns when Ctrl-C stopped it. `main` prints
 /// [`stop_message`] and exits with status 130 (128 + SIGINT), the shell
@@ -202,8 +202,10 @@ fn in_flight(err: &anyhow::Error) -> Option<String> {
 /// error. The advice to run the command again, after a Ctrl-C or a give-up,
 /// names the [`ResumeFrom`] directory when the error carries one. An
 /// `openPool` or `topUp` in flight or untracked replaces that advice, because a
-/// re-run before it is reconciled escrows again. A give-up says on a line of
-/// its own what the namespace's origins did ([`OriginsNote`]).
+/// re-run before it is reconciled escrows again. A give-up also names, each on
+/// a line of its own, why nodes left the fetch ([`SourcesDeclined`]), which can
+/// be what the user has to fix, and what the namespace's origins did
+/// ([`OriginsNote`]).
 #[must_use]
 pub fn stop_message(err: &anyhow::Error) -> Option<String> {
     let in_flight = in_flight(err);
@@ -223,10 +225,15 @@ pub fn stop_message(err: &anyhow::Error) -> Option<String> {
         (None, Some(ResumeFrom(dir))) => resume_from(gave_up, dir),
         (None, None) => gave_up.to_string(),
     };
-    Some(match err.downcast_ref::<OriginsNote>() {
-        Some(origins) => format!("{line}\n{origins}"),
-        None => line,
-    })
+    let declined = err
+        .downcast_ref::<SourcesDeclined>()
+        .map(ToString::to_string);
+    let origins = err.downcast_ref::<OriginsNote>().map(ToString::to_string);
+    let lines: Vec<String> = std::iter::once(line)
+        .chain(declined)
+        .chain(origins)
+        .collect();
+    Some(lines.join("\n"))
 }
 
 /// The give-up line with its re-run advice naming `dir`: `no progress for 10m;

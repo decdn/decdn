@@ -513,3 +513,22 @@ fn the_immediate_exit_names_untracked_escrows() {
     );
     assert!(exit_lines(&UnconfirmedEscrows::default()).is_empty());
 }
+
+/// A give-up names why nodes left the fetch, then what the origins did, below
+/// the advice to run it again, and keeps its exit status.
+#[test]
+fn a_give_up_names_why_nodes_declined() {
+    let declined = decdn_client::SourcesDeclined {
+        reasons: vec![decdn_client::source_set::DeclineReason::ClockSkew],
+    };
+    let err = gave_up()
+        .context(declined)
+        .context(OriginsNote("1 origin(s) were asked too".to_owned()));
+    let err = name_resume_dir::<()>(Err(err), Path::new("/abs/dir")).unwrap_err();
+    assert_eq!(
+        stop_message(&err).unwrap(),
+        "no progress for 10m; rerun from /abs/dir to resume\nnodes left this fetch: one refused \
+         this machine's request timestamp; check this machine's clock\n1 origin(s) were asked too"
+    );
+    assert_eq!(stop_exit(&err), Some(GAVE_UP_EXIT));
+}

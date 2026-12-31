@@ -1672,10 +1672,9 @@ fn lane_progress(bytes: u64, amount: u64) -> decdn_incentive::BuyerLaneProgress 
     }
 }
 
-/// Progress that neither advanced past its seed nor rebased has nothing to
-/// write.
+/// Progress that did not advance past its seed has nothing to write.
 #[test]
-fn progress_write_is_none_without_an_advance_or_an_anchor() {
+fn progress_write_is_none_without_an_advance() {
     let progress = crate::VoucherProgress::from_cumulative(cum(500, 50), U256::from(50u64));
     assert_eq!(super::ProgressWrite::of(&progress), None);
 }
@@ -1686,24 +1685,7 @@ fn progress_write_advances_past_the_seed() {
     let progress = crate::VoucherProgress::from_cumulative(cum(600, 65), U256::from(50u64));
     assert_eq!(
         super::ProgressWrite::of(&progress),
-        Some(super::ProgressWrite::Advance {
-            totals: lane_progress(600, 65)
-        })
-    );
-}
-
-/// A pending anchor is written as a rebase even when the totals did not
-/// advance: the write exists to move the record down.
-#[test]
-fn progress_write_rebases_a_pending_anchor_without_an_advance() {
-    let progress = crate::VoucherProgress::from_cumulative(cum(500, 50), U256::from(50u64))
-        .with_rebase_anchor(Some(cum(400, 40)));
-    assert_eq!(
-        super::ProgressWrite::of(&progress),
-        Some(super::ProgressWrite::Rebase {
-            anchor: lane_progress(400, 40),
-            totals: lane_progress(500, 50),
-        })
+        Some(super::ProgressWrite::new(lane_progress(600, 65)))
     );
 }
 

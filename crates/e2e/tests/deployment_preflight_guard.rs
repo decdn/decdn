@@ -105,8 +105,7 @@ async fn run() -> anyhow::Result<()> {
     let paid_before = poll(REDEEM, || async {
         let paid =
             e2e_assert::read_watermark(chain.admin(), payment_pool, pool_id, signer, provider)
-                .await?
-                .amount;
+                .await?;
         Ok((paid > 0).then_some(paid))
     })
     .await?
@@ -184,8 +183,7 @@ async fn run() -> anyhow::Result<()> {
     poll(REDEEM, || async {
         let paid =
             e2e_assert::read_watermark(chain.admin(), payment_pool, pool_id, signer, provider)
-                .await?
-                .amount;
+                .await?;
         Ok((paid > paid_before).then_some(paid))
     })
     .await?

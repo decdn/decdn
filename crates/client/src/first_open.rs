@@ -15,10 +15,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use alloy::primitives::{Address, U256};
+use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -28,15 +28,19 @@ use crate::fault::{Fault, classify};
 use crate::ledgers::LaneLedgers;
 use crate::recovery::{RecoveryGate, SwapStep, after_step};
 use crate::scheduler::{
-    Connecting, connect_future, drain_builds, fold_late_escrow, key_spend, sleep_until_opt,
+    Connecting, connect_future, drain_builds, fold_late_escrow, key_spend, next_opt,
+    sleep_until_opt,
 };
-use crate::source::{Funder, SourceFuture};
+use crate::source::{Funder, SourceFuture, SourceStream};
 use crate::source_set::{BUILD_RETRY_BASE, Holder, NoAffordableSource, SourceProvider, SourceSet};
 use crate::stop::StopPolicy;
 use crate::streamer::StreamCandidate;
 
 /// Run `open` on one source of `sources` at a time, nearest first, until one
-/// answers, and return that source's provider and answer.
+/// answers, and return that source's provider and answer. A standby
+/// ([`Holder::standby`]) is tried only when no other source can be, and it
+/// holds none back: another source that can start meanwhile is tried beside
+/// it, and the first answer wins.
 ///
 /// Each source's lane is built through [`SourceProvider::connect`] on first
 /// use and stays cached in `sources`. A build error is chain-side: it backs
@@ -47,12 +51,15 @@ use crate::streamer::StreamCandidate;
 /// retry wait (`BUILD_RETRY_BASE`).
 /// When no source can start, discovery runs, with backoff, beside the open: a
 /// source whose cooldown ends while a discovery is in flight is tried at once.
-/// A set that starts with no holder at all discovers until one appears. An
-/// answer counts as progress: it clears the source's absent mark and ticks
+/// A set that starts with no holder at all discovers until one appears. A
+/// holder the provider pushes ([`SourceProvider::arrivals`]) joins the set as
+/// it comes. While more can come, no discovery runs and the set is not
+/// exhausted. An answer counts as progress: it clears the source's absent mark and ticks
 /// the stop policy's clock.
 ///
 /// A source refusing the open for the deposit (`Unfunded`) is parked until
-/// the deposit rises. When every source is parked or cannot serve and a fresh
+/// the deposit rises. When every source but a standby is parked or cannot
+/// serve and a fresh
 /// discovery finds nothing new, the open reaches the fetch's one funding
 /// recovery point: it runs a step through `funder` under the fetch's `gate`,
 /// the same step [`crate::acquire`] runs, and asks the parked sources again
@@ -98,7 +105,7 @@ where
     O: Fn(Arc<StreamCandidate<P::Source>>) -> Fut,
     Fut: Future<Output = anyhow::Result<T>>,
 {
-    let mut connecting: Option<Connecting<'p, P::Source>> = None;
+    let mut connecting: FuturesUnordered<Connecting<'p, P::Source>> = FuturesUnordered::new();
     let ended = CancellationToken::new();
     let opened = open_loop(
         sources,
@@ -121,7 +128,6 @@ where
     }
     // A lane build in flight as the open ends may be in the middle of an
     // on-chain top-up: await it before returning.
-    let mut connecting: FuturesUnordered<_> = connecting.into_iter().collect();
     let late = drain_builds(&mut connecting, None).await;
     fold_late_escrow(opened, late)
 }
@@ -137,13 +143,16 @@ async fn poll_some<F: Future + Unpin>(fut: Option<&mut F>) -> F::Output {
 
 /// The body of [`first_open`].
 ///
-/// One attempt runs at a time: a lane build, then the `open` on that lane.
+/// An attempt is a lane build, then the `open` on that lane. One attempt runs
+/// at a time, or two when one of them is a standby's ([`next_source`]).
 /// Discovery runs beside it in the same `select!`, so a slow discovery never
 /// holds back a source whose cooldown ended. The stop is a branch of the same
 /// `select!`: it leaves the loop with the lane build in flight still in
 /// `connecting`, for [`first_open`] to drain ([`drain_builds`]). Each build
 /// gets `ended`, which fires once the open has ended.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // One `select!` over one state.
+// One loop over the attempts in flight, a discovery and the late answers,
+// whose select arms share its state.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn open_loop<'p, P, F, T, O, Fut>(
     sources: &mut SourceSet<'p, P>,
     stop: &StopPolicy,
@@ -152,7 +161,7 @@ async fn open_loop<'p, P, F, T, O, Fut>(
     credentials: Option<&CredentialSlot>,
     ledgers: Option<&LaneLedgers>,
     open: &O,
-    connecting: &mut Option<Connecting<'p, P::Source>>,
+    connecting: &mut FuturesUnordered<Connecting<'p, P::Source>>,
     ended: &CancellationToken,
 ) -> anyhow::Result<(Address, T)>
 where
@@ -169,13 +178,19 @@ where
     let mut delegate = Delegate::new(credentials, ledgers);
     // Sources a transient `open` error holds off, until the instant given.
     let mut held_off: HashMap<Address, Instant> = HashMap::new();
-    // The open in flight: its source, and the credential generation it started
-    // under.
-    let mut opening: Option<(Address, u64, Pin<Box<Fut>>)> = None;
-    let attempt = |provider, generation, lane| Some((provider, generation, Box::pin(open(lane))));
+    // The opens in flight, each with its source and the credential generation
+    // it started under.
+    let mut opening = FuturesUnordered::new();
+    let attempt = |provider: Address, generation: u64, lane| {
+        let answer = open(lane);
+        async move { (provider, generation, answer.await) }
+    };
+    // The sources in `connecting` or `opening`.
+    let mut in_flight: HashSet<Address> = HashSet::new();
     let mut discovering: Option<SourceFuture<'p, Vec<Holder>>> = None;
     // Whether `discovering` is an origin round rather than a discovery.
     let mut asking_origins = false;
+    let mut arrivals: Option<SourceStream<'p, Holder>> = sources.provider().arrivals();
     loop {
         // A halt starts nothing more, so no lane build starts after it.
         stop.ensure_running()?;
@@ -184,31 +199,32 @@ where
         // Before the pick: a swap clears what the sources refused, and nothing
         // else wakes the loop to pick them again.
         delegate.follow_swap(sources);
-        if connecting.is_none() && opening.is_none() {
-            let busy: HashSet<Address> = held_off.keys().copied().collect();
-            // An origin waits while a node this side holds off could serve.
-            if let Some(holder) = sources
-                .next_to_start(now, deposit, &busy)
-                .filter(|h| !h.last_resort || !sources.nodes_in_play(now, deposit, &busy))
-            {
-                match sources.cached_lane(holder.provider) {
-                    Some(lane) => {
-                        deposit = deposit.max(lane_deposit(&lane));
-                        opening = attempt(holder.provider, delegate.generation_seen, lane);
-                    }
-                    None => *connecting = Some(connect_future(sources.provider(), holder, ended)),
+        if let Some(holder) = next_source(sources, now, deposit, &held_off, &in_flight) {
+            if holder.standby {
+                sources.log_standby(&holder);
+            }
+            in_flight.insert(holder.provider);
+            match sources.cached_lane(holder.provider) {
+                Some(lane) => {
+                    deposit = deposit.max(lane_deposit(&lane));
+                    opening.push(attempt(holder.provider, delegate.generation_seen, lane));
                 }
+                None => connecting.push(connect_future(sources.provider(), holder, ended)),
             }
         }
-        let attempting = connecting.is_some() || opening.is_some();
+        let attempting = !in_flight.is_empty();
+        // While answers can still arrive, they are what a discovery or an
+        // origin round would wait for.
+        let mut all_answered = discovering.is_none() && arrivals.is_none();
         if attempting {
             sources.origins_not_due();
-        } else if discovering.is_none() && sources.wants_origins(now, deposit, false) {
+        } else if all_answered && sources.wants_origins(now, deposit, false) {
             asking_origins = true;
             discovering = Some(sources.provider().discover_origins(sources.hash()));
+            all_answered = false;
         }
         if !attempting
-            && discovering.is_none()
+            && all_answered
             && let Some(err) = sources.exhausted(deposit, false)
         {
             if err.downcast_ref::<NoAffordableSource>().is_none() {
@@ -222,37 +238,31 @@ where
             }
             continue;
         }
-        if discovering.is_none()
-            && sources.wants_discovery(now, deposit, usize::from(attempting), false)
-        {
+        if all_answered && sources.wants_discovery(now, deposit, in_flight.len(), false) {
             discovering = Some(sources.provider().discover(sources.hash()));
         }
-        let wake = sources
-            .next_wake(now)
-            .into_iter()
-            .chain(held_off.values().copied())
-            .min();
+        let holds = held_off.values().copied();
+        let wake = sources.next_wake(now).into_iter().chain(holds).min();
 
         tokio::select! {
             biased;
-            (provider, built) = poll_some(connecting.as_mut()), if connecting.is_some() => {
-                *connecting = None;
+            Some((provider, built)) = connecting.next(), if !connecting.is_empty() => {
                 match sources.lane_built(provider, built, Instant::now()) {
                     Ok(lane) => {
                         deposit = deposit.max(lane_deposit(&lane));
-                        opening = attempt(provider, delegate.generation_seen, lane);
+                        opening.push(attempt(provider, delegate.generation_seen, lane));
                     }
                     // A build fault is chain-side and retries with backoff,
                     // unless it may have escrowed USDC no record credits: a
                     // retry escrows again.
                     Err(err) if matches!(classify(&err), Fault::Fatal(_)) => return Err(err),
-                    Err(_) => {}
+                    Err(_) => {
+                        in_flight.remove(&provider);
+                    }
                 }
             }
-            answer = poll_some(opening.as_mut().map(|(_, _, fut)| fut)), if opening.is_some() => {
-                let Some((provider, generation, _)) = opening.take() else {
-                    continue;
-                };
+            Some((provider, generation, answer)) = opening.next(), if !opening.is_empty() => {
+                in_flight.remove(&provider);
                 match answer {
                     Ok(answer) => {
                         sources.record_progress(provider);
@@ -283,14 +293,46 @@ where
                 } else {
                     sources.discovery_done(found, Instant::now(), deposit);
                 }
+                arrivals = sources.provider().arrivals();
             }
+            arrived = next_opt(&mut arrivals), if arrivals.is_some() => match arrived {
+                Some(holder) => sources.holders_arrived(vec![holder]),
+                None => arrivals = None,
+            },
             () = sleep_until_opt(wake) => {}
-            gave_up = stop.expired() => {
-                return Err(sources.with_origins_note(anyhow::Error::new(gave_up)));
-            }
+            gave_up = stop.expired() => return Err(sources.gave_up(gave_up)),
             halted = stop.halted() => return Err(anyhow::Error::new(halted)),
         }
     }
+}
+
+/// The source to try next beside those `in_flight`. With none in flight: the
+/// nearest ordinary node that can start and is not in `held_off`, a standby
+/// when no ordinary node is left to wait for ([`SourceSet::next_standby`]), or
+/// an origin of last resort when no node, a held-off one included, can serve
+/// ([`SourceSet::nodes_in_play`]). Beside a standby: only an ordinary node.
+/// Beside any other source: none.
+fn next_source<P: SourceProvider>(
+    sources: &SourceSet<'_, P>,
+    now: Instant,
+    deposit: U256,
+    held_off: &HashMap<Address, Instant>,
+    in_flight: &HashSet<Address>,
+) -> Option<Holder> {
+    let stands_by = |p: &Address| sources.holder(*p).is_some_and(|h| h.standby);
+    if !in_flight.iter().all(stands_by) {
+        return None;
+    }
+    let busy: HashSet<Address> = held_off.keys().chain(in_flight).copied().collect();
+    let (origin, node) = match sources.next_to_start(now, deposit, &busy) {
+        Some(next) if next.last_resort => (Some(next), None),
+        next => (None, next),
+    };
+    if !in_flight.is_empty() {
+        return node;
+    }
+    node.or_else(|| sources.next_standby(now, deposit, &busy, |_| true))
+        .or_else(|| origin.filter(|_| !sources.nodes_in_play(now, deposit, &busy)))
 }
 
 /// The first open's recovery step for a pool owner at the exhausted set

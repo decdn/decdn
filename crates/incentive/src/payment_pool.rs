@@ -115,69 +115,45 @@ mod sol_types {
                 uint64 spent;
             }
 
-            /// Per-`(pool, signer, provider)` redemption lane. Field order
-            /// is part of the `getWatermark` ABI tuple.
-            struct Lane {
-                uint64 amount;
-                uint64 bytesDelivered;
-            }
-
-            /// One signer registration inside a pool's batch: the EIP-712
-            /// `Capability` signature of the pool owner or one of its
-            /// issuers, and the limits it authorizes. The pool is the
-            /// enclosing `PoolBatch`. The signature is the EIP-2098 compact
-            /// pair `(r, vs)`, which makes this struct static: 5 words, 160
-            /// calldata bytes. Field order is part of the ABI tuple; do not
-            /// rearrange.
+            /// The registration of one voucher's signer inside a pool's batch:
+            /// the EIP-712 `Capability` signature of the pool owner or one of
+            /// its issuers, and the limits it authorizes. The pool is the
+            /// enclosing `PoolBatch`, and the signer is the key the voucher
+            /// at the same index recovers to. `terms` is the
+            /// [`super::pack_terms`] word. The signature is the EIP-2098
+            /// compact pair `(r, vs)`, which makes this struct static: 3
+            /// words, 96 calldata bytes. Field order is part of the ABI tuple;
+            /// do not rearrange.
             struct CapabilityReg {
-                address signer;
-                uint64 spendingCap;
-                uint64 expiry;
+                uint256 terms;
                 bytes32 r;
                 bytes32 vs;
             }
 
             /// One lane's voucher inside a pool's batch. Names neither its
-            /// pool (the enclosing `PoolBatch` does) nor its payee: the
-            /// contract redeems for `msg.sender` and rebuilds the EIP-712
-            /// hash with it, so a voucher signed for another node is
-            /// rejected as `InvalidVoucherSignature`. The signature is the EIP-2098
-            /// compact pair `(r, vs)`, which makes this struct *static*: an
-            /// array of it carries no per-element offset, no length word and
-            /// no padding. A voucher signer must therefore be an EOA — the
-            /// contract recovers with `ecrecover`, not ERC-1271. Field order
-            /// is part of the ABI tuple; do not rearrange.
+            /// pool (the enclosing `PoolBatch` does), nor its payee (the
+            /// contract redeems for `msg.sender` and rebuilds the EIP-712 hash
+            /// with it), nor its signer (the signature recovers it), nor its
+            /// chain root (`preimage` hashes to it). Any wrong field recovers
+            /// a key the pool never registered, which is rejected as
+            /// `InvalidVoucherSignature`. A voucher signer is an EOA: the
+            /// contract recovers with `ecrecover`, not ERC-1271.
             ///
-            /// The three chain words bring a lane to 8 words / 256 calldata
-            /// bytes (ADR 003 §Voucher signatures are compact). `chainMeter`
-            /// is the packing that keeps it at 8 rather than 9:
-            ///
-            /// ```text
-            ///  byte  0                     22 23            30 31
-            ///       +------------------------+----------------+--+
-            ///       |  reserved — MUST be 0  |   chunkPrice   |ci|
-            ///       +------------------------+----------------+--+
-            /// ```
-            ///
-            /// The packing is invisible to signers: the contract decodes
-            /// `chunkPrice`, widens it back to `uint256`, and rebuilds the
-            /// same EIP-712 digest, while `chainIndex` is a redemption
-            /// parameter and is not signed at all. On a cooperative
-            /// redemption all three words are nearly all zero bytes — a
-            /// closing voucher carries a zero root, a zero preimage, and a
-            /// zero index — so they compress to almost nothing on an L2.
+            /// `claim` is the [`crate::chain::pack_claim`] word. The struct is
+            /// *static*, 4 words and 128 calldata bytes, so an array of it
+            /// carries no per-element offset (ADR 003 §Voucher signatures are
+            /// compact). Field order is part of the ABI tuple; do not
+            /// rearrange.
             struct LaneVoucher {
-                address signer;
-                uint64 cumulative;
-                uint64 bytesDelivered;
+                uint256 claim;
                 bytes32 r;
                 bytes32 vs;
-                bytes32 chainRoot;
                 bytes32 preimage;
-                uint256 chainMeter;
             }
 
-            /// Everything a node redeems against one pool. Naming the pool
+            /// Everything a node redeems against one pool.
+            /// `capabilities[i]` registers the signer of `vouchers[i]`, so the
+            /// vouchers that need a registration come first. Naming the pool
             /// once per group rather than once per entry is both the
             /// calldata saving and what lets the pool's status gate and its
             /// `totalRedeemed` write happen once for the whole group. Field
@@ -236,9 +212,8 @@ mod sol_types {
             /// registered.
             function getAuthorization(bytes32 poolId, address signer) external view returns (Authorization memory);
 
-            /// Batch companion to `getAuthorization`: one
-            /// `authorized[poolId][signer]` read per `(poolIds[i],
-            /// signers[i])` pair, in input order. Reverts on a length
+            /// Batch companion to `getAuthorization`: one read per
+            /// `(poolIds[i], signers[i])` pair, in input order. Reverts on a length
             /// mismatch. The redeemer reads every lane whose registration it
             /// does not already know in one call instead of one `eth_call`
             /// per lane.
@@ -247,8 +222,7 @@ mod sol_types {
                 view
                 returns (Authorization[] memory);
 
-            /// A `(signer, provider)` lane's cumulative-paid amount and
-            /// cumulative paid-proportional bytes delivered.
+            /// A `(signer, provider)` lane's cumulative-paid amount.
             ///
             /// Read by the seller's pre-redeem reconciliation, and by the buyer
             /// to reseed a lane whose local progress it has lost: a voucher at
@@ -260,10 +234,9 @@ mod sol_types {
             function getWatermark(bytes32 poolId, address signer, address provider)
                 external
                 view
-                returns (Lane memory);
+                returns (uint64);
 
-            /// Batch companion to `getWatermark`: one
-            /// `watermark[poolId][signer][provider]` read per `(poolIds[i],
+            /// Batch companion to `getWatermark`: one read per `(poolIds[i],
             /// signers[i], providers[i])` triple, in input order. Reverts on a
             /// length mismatch. The redeemer reconciles a bounded batch of
             /// planned lanes against the chain in one call instead of one
@@ -272,7 +245,7 @@ mod sol_types {
             function getWatermarks(bytes32[] calldata poolIds, address[] calldata signers, address[] calldata providers)
                 external
                 view
-                returns (Lane[] memory);
+                returns (uint64[] memory);
 
             /// Per-owner monotonic pool counter (public mapping getter). The
             /// *next* nonce `openPool` will assign to `owner`; the resulting
@@ -337,17 +310,18 @@ mod sol_types {
             // Write functions (redeemer / node path)
             // -----------------------------------------------------------------
 
-            /// The sole redemption entry point: per pool, register every
-            /// capability, then redeem every voucher, all in one
+            /// The sole redemption entry point: per pool, register each
+            /// voucher's signer when a capability rides with it, then redeem
+            /// the voucher, all in one
             /// transaction. A node redeems every lane it holds at once, and
             /// a single lane is a one-pool batch of one. Each voucher pays
             /// the increment over its lane watermark, bounded by the
             /// signer's remaining cap and the pool's remaining deposit; a
-            /// transient-empty voucher (unregistered signer, expired
+            /// transient-empty voucher (expired or unregistrable
             /// capability, stale cumulative, or a drained lane/cap) is
             /// skipped rather than reverting. A claim that is caller error (a
-            /// closed pool's group, a bad capability owner signature, a bad
-            /// voucher signature or a malformed chain) is skipped too and
+            /// closed pool's group, a bad capability owner signature, or a
+            /// voucher that recovers to no registered signer) is skipped too and
             /// reported in one `ClaimsRejected`, so one bad claim never
             /// blocks the rest of the batch. Grouping by pool is what makes
             /// the pool's status gate and its `totalRedeemed` write happen
@@ -396,52 +370,38 @@ mod sol_types {
             /// instead of rejecting them against a stale deposit.
             event PoolToppedUp(bytes32 indexed poolId, uint256 additionalDeposit, uint256 newDeposit);
 
-            /// One lane's outcome inside a `PoolRedeemed`.
-            /// `newPaidCumulative` is the lane's cumulative paid amount
-            /// after the advance — the value a node writes to its paid
-            /// watermark, cumulative rather than a delta so the stream is
-            /// idempotent and survives a gap. `bytesPaid` is the
-            /// paid-proportional served byte count, carried for per-lane
-            /// accounting. Field order is part of the ABI tuple; do not
-            /// rearrange.
-            struct LaneSettled {
-                address signer;
-                uint64 newPaidCumulative;
-                uint64 bytesPaid;
-            }
-
             /// A node cashed vouchers against one pool: one event per pool
             /// group, with an entry per lane that actually paid. Emitting
             /// once for the group rather than once per lane is what keeps
-            /// the log base and its topics off the per-lane cost.
-            event PoolRedeemed(bytes32 indexed poolId, address indexed provider, LaneSettled[] lanes);
+            /// the log base and its topics off the per-lane cost. An entry
+            /// packs the lane's signer and its new paid cumulative;
+            /// [`super::unpack_settled_lane`] reads it. The amount is
+            /// cumulative rather than a delta, so the stream is idempotent and
+            /// survives a gap.
+            event PoolRedeemed(bytes32 indexed poolId, address indexed provider, uint256[] lanes);
 
             /// Why `redeemMany` skipped a claim as caller error. Variant
             /// order is part of the ABI; do not rearrange.
             enum RejectReason {
                 PoolClosed,
                 InvalidCapabilitySignature,
-                InvalidVoucherSignature,
-                BadPreimage,
-                ChainMeterReservedNonZero,
-                ClaimOverflow
+                InvalidVoucherSignature
             }
 
-            /// One claim inside a `ClaimsRejected`. `signer` is the
-            /// capability or voucher signer, and zero for `PoolClosed`, which
-            /// skips the whole pool group. Field order is part of the ABI
+            /// One claim inside a `ClaimsRejected`. `index` is the claim's
+            /// position in its group's `vouchers`, and zero for `PoolClosed`,
+            /// which skips the whole pool group. Field order is part of the ABI
             /// tuple; do not rearrange.
             struct Rejected {
                 bytes32 poolId;
-                address signer;
+                uint256 index;
                 RejectReason reason;
             }
 
             /// `redeemMany` skipped `items` as caller error: a closed pool's
             /// group, a capability with a bad owner signature, or a voucher
-            /// with a bad signature or a malformed chain. A skipped claim
-            /// writes no state, and the rest of the batch still pays. At most
-            /// one per call, in input order.
+            /// that recovers to no registered signer. The rest of the batch
+            /// still pays. At most one per call, in input order.
             event ClaimsRejected(address indexed provider, Rejected[] items);
 
             /// The owner started the grace-window close on `poolId`.
@@ -521,14 +481,48 @@ mod sol_types {
 
 pub use sol_types::{CctpSweepReceiver, FeeRouter, MessageTransmitterV2, PaymentPool};
 
-/// Narrow a USDC amount, or a byte count, to the `uint64` the `PaymentPool`
-/// carries in its packed fields.
+/// Pack a capability's signed cap and expiry into the `terms` word of a
+/// `CapabilityReg`: the expiry in the low 64 bits, the cap above it.
+#[must_use]
+pub fn pack_terms(spending_cap: u64, expiry: u64) -> alloy::primitives::U256 {
+    alloy::primitives::U256::from((u128::from(spending_cap) << 64) | u128::from(expiry))
+}
+
+/// Read a `terms` word back into the cap and expiry [`pack_terms`] put there.
+#[must_use]
+pub const fn unpack_terms(terms: alloy::primitives::U256) -> (u64, u64) {
+    let [expiry, spending_cap, _, _] = terms.into_limbs();
+    (spending_cap, expiry)
+}
+
+/// Pack a lane's signer and paid cumulative as a `PoolRedeemed` entry: the
+/// signer in the high 160 bits, the amount in the low 96.
+#[must_use]
+pub fn pack_settled_lane(
+    signer: alloy::primitives::Address,
+    paid_cumulative: u64,
+) -> alloy::primitives::U256 {
+    (alloy::primitives::U256::from_be_slice(signer.as_slice()) << 96)
+        | alloy::primitives::U256::from(paid_cumulative)
+}
+
+/// Read a `PoolRedeemed` entry back into the lane's signer and its paid
+/// cumulative. The inverse of [`pack_settled_lane`].
+#[must_use]
+pub fn unpack_settled_lane(
+    entry: alloy::primitives::U256,
+) -> (alloy::primitives::Address, alloy::primitives::U256) {
+    let signer = alloy::primitives::Address::from_word((entry >> 96usize).into());
+    let paid = entry & alloy::primitives::U256::from(u128::MAX >> 32);
+    (signer, paid)
+}
+
+/// Narrow a USDC amount to the `uint64` the `PaymentPool` carries.
 ///
 /// Off-chain the amounts travel as `U256`, because that is the width the ERC-20
-/// surface and the voucher store speak. On-chain every USDC counter and both
-/// lane watermarks are `uint64`: at USDC's six decimals that ceiling is about
-/// $18.4 trillion, and 18.4 exabytes for a byte count, so this rejects only a
-/// value that could never have been a real lane. Call it at the contract
+/// surface and the voucher store speak. On-chain a pool's totals are `uint64`:
+/// at USDC's six decimals that ceiling is about $18.4 trillion, so this rejects
+/// only a value that could never have been a real pool. Call it at the contract
 /// boundary rather than widening the callers.
 ///
 /// # Errors
@@ -693,7 +687,9 @@ impl SignerAuthorization {
     }
 
     /// The terms the chain holds once a capability of `cap` and `expiry` lands:
-    /// registration keeps the larger value of each field, and `spent` stays. An
+    /// registration keeps the larger value of each field, each at most the
+    /// largest the contract stores ([`crate::capability::MAX_REGISTERED_CAP`],
+    /// [`crate::capability::MAX_REGISTERED_EXPIRY`]), and `spent` stays. An
     /// unregistered signer stays unregistered, for it admits on its capability
     /// already.
     #[must_use]
@@ -705,8 +701,8 @@ impl SignerAuthorization {
                 expiry: held_expiry,
                 spent,
             } => Self::Registered {
-                cap: held_cap.max(cap),
-                expiry: held_expiry.max(expiry),
+                cap: held_cap.max(cap.min(crate::capability::MAX_REGISTERED_CAP)),
+                expiry: held_expiry.max(expiry.min(crate::capability::MAX_REGISTERED_EXPIRY)),
                 spent,
             },
         }

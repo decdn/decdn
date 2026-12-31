@@ -61,7 +61,6 @@ fn period(from_unix: u64, net: u64) -> EarningsPeriod {
         from_unix,
         net_micro_usdc: net,
         gross_micro_usdc: net + net / 9,
-        bytes_settled: net * 1_000,
         settlements: 3,
     }
 }

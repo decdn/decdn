@@ -3,6 +3,7 @@ use alloy::rpc::types::Log;
 use alloy::sol_types::SolEvent;
 
 use super::*;
+use crate::payment_pool::{PaymentPool, pack_settled_lane};
 
 const OPERATOR: Address = Address::repeat_byte(0x0E);
 const USDC: Address = Address::repeat_byte(0xA0);
@@ -66,21 +67,14 @@ fn transfer(token: Address, from: Address, to: Address, value: u64, log_index: u
     log(token, event.encode_log_data(), log_index)
 }
 
-/// A `PoolRedeemed` from `pool` for `provider`, one lane per `bytes` entry.
-fn pool_redeemed(pool: Address, provider: Address, bytes: &[u64], log_index: u64) -> Log {
+/// The `PoolRedeemed` a paying `redeemMany` emits beside its transfer.
+fn pool_redeemed(log_index: u64) -> Log {
     let event = PaymentPool::PoolRedeemed {
         poolId: B256::repeat_byte(0x11),
-        provider,
-        lanes: bytes
-            .iter()
-            .map(|&bytes_paid| PaymentPool::LaneSettled {
-                signer: Address::repeat_byte(0x5A),
-                newPaidCumulative: 1_000,
-                bytesPaid: bytes_paid,
-            })
-            .collect(),
+        provider: OPERATOR,
+        lanes: vec![pack_settled_lane(Address::repeat_byte(0x5A), 1_000)],
     };
-    log(pool, event.encode_log_data(), log_index)
+    log(POOL, event.encode_log_data(), log_index)
 }
 
 /// Replace a log's data bytes with garbage, keeping its topics.
@@ -103,13 +97,12 @@ fn decode(logs: Vec<Log>) -> Result<Option<SettlementRecord>, DecodeError> {
 }
 
 /// The operator's income is the pool's USDC `Transfer` to it; gross scales
-/// it by `10000 / operatorBps`; bytes sum the pool's `PoolRedeemed` lanes for
-/// the operator, across every pool group in the batch.
+/// it by `10000 / operatorBps`.
 #[test]
-fn a_redeem_receipt_decodes_net_gross_and_bytes() {
+fn a_redeem_receipt_decodes_net_and_gross() {
     let logs = vec![
-        pool_redeemed(POOL, OPERATOR, &[1_024, 2_048], 0),
-        pool_redeemed(POOL, OPERATOR, &[1_024], 1),
+        pool_redeemed(0),
+        pool_redeemed(1),
         transfer(USDC, POOL, OPERATOR, 600, 2),
     ];
     let row = decode(logs).expect("decodes").expect("a row");
@@ -123,7 +116,6 @@ fn a_redeem_receipt_decodes_net_gross_and_bytes() {
     assert_eq!(row.landed_at_unix, 1_700_000_000);
     assert_eq!(row.net_micro_usdc, 600);
     assert_eq!(row.gross_micro_usdc, 1_000);
-    assert_eq!(row.bytes_delivered, 4_096);
     assert_eq!(row.operator, OPERATOR);
 }
 
@@ -133,10 +125,7 @@ fn a_redeem_receipt_decodes_net_gross_and_bytes() {
 fn the_gross_rounds_up_to_the_smallest_payout_with_that_share() {
     // A payout of 1_001 at 60% pays floor(600.6) = 600 to the operator; the
     // smallest payout paying 600 is 1_000.
-    let logs = vec![
-        pool_redeemed(POOL, OPERATOR, &[10], 0),
-        transfer(USDC, POOL, OPERATOR, 601, 1),
-    ];
+    let logs = vec![pool_redeemed(0), transfer(USDC, POOL, OPERATOR, 601, 1)];
     let row = decode(logs).expect("decodes").expect("a row");
     // 601 × 10000 / 6000 = 1001.67, rounded up.
     assert_eq!(row.gross_micro_usdc, 1_002);
@@ -148,7 +137,7 @@ fn the_gross_rounds_up_to_the_smallest_payout_with_that_share() {
 fn foreign_transfers_and_other_tokens_are_ignored() {
     let other = Address::repeat_byte(0x99);
     let logs = vec![
-        pool_redeemed(POOL, OPERATOR, &[512], 0),
+        pool_redeemed(0),
         transfer(USDC, POOL, other, 300, 1),
         transfer(USDC, other, OPERATOR, 300, 2),
         transfer(Address::repeat_byte(0xC0), POOL, OPERATOR, 900, 3),
@@ -159,26 +148,13 @@ fn foreign_transfers_and_other_tokens_are_ignored() {
     assert_eq!(row.log_index, 4);
 }
 
-/// Another provider's lanes and another pool's events add no bytes.
-#[test]
-fn foreign_pool_redeemed_lanes_are_ignored() {
-    let logs = vec![
-        pool_redeemed(POOL, Address::repeat_byte(0x99), &[9_999], 0),
-        pool_redeemed(Address::repeat_byte(0xB1), OPERATOR, &[9_999], 1),
-        pool_redeemed(POOL, OPERATOR, &[100], 2),
-        transfer(USDC, POOL, OPERATOR, 60, 3),
-    ];
-    let row = decode(logs).expect("decodes").expect("a row");
-    assert_eq!(row.bytes_delivered, 100);
-}
-
 /// No operator transfer is no row: the batch paid nothing, or its operator
 /// share floored to zero.
 #[test]
 fn a_receipt_without_an_operator_transfer_is_no_row() {
     assert!(matches!(decode(vec![]), Ok(None)));
     let logs = vec![
-        pool_redeemed(POOL, OPERATOR, &[100], 0),
+        pool_redeemed(0),
         transfer(Address::repeat_byte(0xC0), POOL, OPERATOR, 60, 1),
     ];
     assert!(matches!(decode(logs), Ok(None)));
@@ -195,10 +171,7 @@ fn a_zero_operator_share_is_no_row() {
     let decoded = settlement_from_receipt(
         &receipt(
             Some(900),
-            vec![
-                pool_redeemed(POOL, OPERATOR, &[100], 0),
-                transfer(USDC, POOL, OPERATOR, 60, 1),
-            ],
+            vec![pool_redeemed(0), transfer(USDC, POOL, OPERATOR, 60, 1)],
         ),
         OPERATOR,
         source,
@@ -208,19 +181,11 @@ fn a_zero_operator_share_is_no_row() {
     assert!(matches!(decoded, Ok(None)));
 }
 
-/// An undecodable event from the pool or the token is an error, never a zero.
+/// An undecodable transfer of the token is an error, never a zero.
 #[test]
-fn an_undecodable_event_is_an_error() {
+fn an_undecodable_transfer_is_an_error() {
     let logs = vec![
-        corrupt(pool_redeemed(POOL, OPERATOR, &[100], 0)),
-        transfer(USDC, POOL, OPERATOR, 60, 1),
-    ];
-    assert!(matches!(
-        decode(logs),
-        Err(DecodeError::UndecodablePoolRedeemed(_))
-    ));
-    let logs = vec![
-        pool_redeemed(POOL, OPERATOR, &[100], 0),
+        pool_redeemed(0),
         corrupt(transfer(USDC, POOL, OPERATOR, 60, 1)),
     ];
     assert!(matches!(

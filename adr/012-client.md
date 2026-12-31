@@ -69,7 +69,8 @@ An origin need not participate ([ADR 042 § Origins](042-participation-and-capac
 
 - The request names a namespace. `namespaceId == 0` has no origins.
 - The user pinned no node.
-- No lane runs or builds, and no known source can start.
+- No lane runs or builds, and no known source can start. A standby counts as a source here ([ADR 039 § Source set and selection](039-multi-source-parallel-fetch.md#source-set-and-selection)).
+- No discovery open can still bring an answer.
 - A fresh discovery round ended and did not change that.
 - No node waits for a later pass on another payment pool ([ADR 005 § Payment pool routing](005-protocol.md#payment-pool-routing)).
 
@@ -79,7 +80,7 @@ The client asks a random sample of the participating set in each round, not the 
 
 **How the client asks.** The client reads `OriginAssignment.getOrigins(namespaceId)`, then the `OperatorRegistry` rows of those operators in one `getNodesByAddress` call. It drops an operator that is not registered. It does not read participation. It sends each origin a discovery open. The quote ceiling, the signature check, the size proof, the BLAKE3 checks and the vouchers are the same as for any node ([ADR 005 § Discovery opens](005-protocol.md#discovery-opens)). The client keeps the origins of a namespace in memory for 5 minutes, and never on disk.
 
-**An origin stays last.** An origin starts only while no node can take the work. When a node can serve again, the origin finishes the range it holds and takes no other range. The client writes nothing about these answers to its peer store, so an origin never enters a later selection.
+**An origin stays last.** An origin starts only while no node, standbys included, can take the work. When an ordinary node can serve again, the origin finishes the range it holds and takes no other range. A standby does not start beside the running lane of an origin. When one origin holds the blob, the client leaves out the origins that answer without it. The client writes nothing about these answers to its peer store, so an origin never enters a later selection.
 
 **Takedowns.** The client checks no blacklist. An honest origin follows `ContentBlacklist` and refuses a listed hash itself ([ADR 011 § Enforcement](011-content-takedown.md#enforcement)). A suspended namespace has no origins to ask, because `getOrigins` returns none.
 

@@ -27,9 +27,8 @@ contract PaymentPoolSweepTest is Test {
     uint256 internal constant SIGNER_PK = 0x519E7;
     bytes32 internal constant CAPABILITY_TYPEHASH =
         keccak256("Capability(address signer,uint256 spendingCap,bytes32 poolId,uint64 expiry)");
-    bytes32 internal constant VOUCHER_TYPEHASH = keccak256(
-        "Voucher(bytes32 poolId,address signer,address provider,uint256 amount,uint256 bytesDelivered,bytes32 chainRoot,uint256 chunkPrice)"
-    );
+    bytes32 internal constant VOUCHER_TYPEHASH =
+        keccak256("Voucher(bytes32 poolId,address provider,uint256 amount,bytes32 chainRoot,uint256 chunkPrice)");
 
     MintableUSDC internal srcUsdc;
     MintableUSDC internal dstUsdc;
@@ -114,36 +113,26 @@ contract PaymentPoolSweepTest is Test {
         poolId = pool.openPool(DEPOSIT);
     }
 
-    /// @dev One-lane redemption by `payee` of a voucher at `amount` /
-    ///      `servedBytes` cumulative, registering the signer on first use.
-    function _redeem(bytes32 poolId, address payee, uint64 amount, uint64 servedBytes) internal returns (uint256 paid) {
+    /// @dev One-lane redemption by `payee` of a voucher at `amount` cumulative,
+    ///      registering the signer on first use.
+    function _redeem(bytes32 poolId, address payee, uint64 amount) internal returns (uint256 paid) {
         PaymentPoolBase.CapabilityReg[] memory caps = new PaymentPoolBase.CapabilityReg[](1);
         {
             bytes32 capHash = keccak256(abi.encode(CAPABILITY_TYPEHASH, signer, uint64(500e6), poolId, expiry));
             (uint8 cv, bytes32 cr, bytes32 cs) = vm.sign(OWNER_PK, _digest(capHash));
             caps[0] = PaymentPoolBase.CapabilityReg({
-                signer: signer,
-                spendingCap: 500e6,
-                expiry: expiry,
-                r: cr,
-                vs: bytes32(uint256(cs) | (uint256(cv - 27) << 255))
+                terms: (uint256(500e6) << 64) | expiry, r: cr, vs: bytes32(uint256(cs) | (uint256(cv - 27) << 255))
             });
         }
         PaymentPoolBase.LaneVoucher[] memory v = new PaymentPoolBase.LaneVoucher[](1);
         {
-            bytes32 vHash = keccak256(
-                abi.encode(VOUCHER_TYPEHASH, poolId, signer, payee, amount, servedBytes, bytes32(0), uint256(0))
-            );
+            bytes32 vHash = keccak256(abi.encode(VOUCHER_TYPEHASH, poolId, payee, amount, bytes32(0), uint256(0)));
             (uint8 vv, bytes32 vr, bytes32 vs) = vm.sign(SIGNER_PK, _digest(vHash));
             v[0] = PaymentPoolBase.LaneVoucher({
-                signer: signer,
-                cumulative: amount,
-                bytesDelivered: servedBytes,
+                claim: uint256(amount) << 72,
                 r: vr,
                 vs: bytes32(uint256(vs) | (uint256(vv - 27) << 255)),
-                chainRoot: bytes32(0),
-                preimage: bytes32(0),
-                chainMeter: 0
+                preimage: bytes32(0)
             });
         }
         PaymentPoolBase.PoolBatch[] memory batches = new PaymentPoolBase.PoolBatch[](1);
@@ -162,15 +151,12 @@ contract PaymentPoolSweepTest is Test {
     }
 
     /// @dev `n` distinct active operators, each with a redeemed voucher of
-    ///      `amount` / `servedBytes` on `poolId`.
-    function _operators(bytes32 poolId, uint256 n, uint64 amount, uint64 servedBytes)
-        internal
-        returns (address[] memory ops)
-    {
+    ///      `amount` on `poolId`.
+    function _operators(bytes32 poolId, uint256 n, uint64 amount) internal returns (address[] memory ops) {
         ops = new address[](n);
         for (uint256 i = 0; i < n; i++) {
             ops[i] = address(uint160(0x10000 + i));
-            _redeem(poolId, ops[i], amount, servedBytes);
+            _redeem(poolId, ops[i], amount);
         }
     }
 
@@ -204,7 +190,7 @@ contract PaymentPoolSweepTest is Test {
 
     function test_redeem_paysOperatorShareAndAccruesTheRest() public {
         bytes32 id = _open();
-        uint256 paid = _redeem(id, operator, 100e6, 5_000_000);
+        uint256 paid = _redeem(id, operator, 100e6);
         assertEq(paid, 100e6);
         assertEq(srcUsdc.balanceOf(operator), 60e6, "operatorBps same-tx");
         assertEq(_pending(operator), 40e6, "protocol share pending");
@@ -214,14 +200,14 @@ contract PaymentPoolSweepTest is Test {
     /// Any address can be a payee: the pool reads no operator registry.
     function test_redeem_needsNoRegistration() public {
         bytes32 id = _open();
-        _redeem(id, stranger, 10e6, 1);
+        _redeem(id, stranger, 10e6);
         assertEq(srcUsdc.balanceOf(stranger), 6e6);
     }
 
     function test_redeem_pendingAccumulates() public {
         bytes32 id = _open();
-        _redeem(id, operator, 10e6, 100);
-        _redeem(id, operator, 30e6, 300);
+        _redeem(id, operator, 10e6);
+        _redeem(id, operator, 30e6);
         assertEq(_pending(operator), 12e6);
     }
 
@@ -230,7 +216,7 @@ contract PaymentPoolSweepTest is Test {
         vm.prank(owner);
         srcUsdc.approve(address(pool), type(uint256).max);
         bytes32 id = _open();
-        _redeem(id, operator, 10e6, 7);
+        _redeem(id, operator, 10e6);
         assertEq(_pending(operator), 0);
         assertEq(srcUsdc.balanceOf(operator), 10e6);
     }
@@ -242,7 +228,7 @@ contract PaymentPoolSweepTest is Test {
     /// The pool sets no floor on a sweep: the smallest pending share sends.
     function test_sweep_sendsTheSmallestShare() public {
         bytes32 id = _open();
-        _redeem(id, operator, 5, 1);
+        _redeem(id, operator, 5);
         assertEq(_pending(operator), 2, "a share of 2 base units");
         pool.sweep(_one(operator));
         assertEq(_pending(operator), 0, "pending usdc reset");
@@ -251,7 +237,7 @@ contract PaymentPoolSweepTest is Test {
 
     function test_sweep_burnsPendingToReceiverAndResets() public {
         bytes32 id = _open();
-        _redeem(id, operator, 100e6, 5_000_000);
+        _redeem(id, operator, 100e6);
 
         vm.expectEmit(true, true, true, true, address(pool));
         emit Swept(operator, 40e6);
@@ -278,7 +264,7 @@ contract PaymentPoolSweepTest is Test {
     function test_sweep_usesMessengerMinFeeOnTheTotal() public {
         srcMessenger.setMinFee(14); // 1.4 bps
         bytes32 id = _open();
-        address[] memory ops = _operators(id, 2, 250e6, 1);
+        address[] memory ops = _operators(id, 2, 250e6);
         pool.sweep(ops);
         bytes memory m = srcMessenger.lastMessage();
         assertEq(uint256(bytes32(_slice(m, 148 + 132, 32))), (200e6 * 14) / 10_000, "maxFee = getMinFeeAmount");
@@ -287,7 +273,7 @@ contract PaymentPoolSweepTest is Test {
     /// A batch sends every share in one burn of the total.
     function test_sweep_batchSendsOneBurnOfTheTotal() public {
         bytes32 id = _open();
-        address[] memory ops = _operators(id, 5, 5e6, 7);
+        address[] memory ops = _operators(id, 5, 5e6);
 
         pool.sweep(ops);
 
@@ -306,7 +292,7 @@ contract PaymentPoolSweepTest is Test {
 
     function test_sweep_emitsSweptPerOperator() public {
         bytes32 id = _open();
-        address[] memory ops = _operators(id, 3, 10e6, 9);
+        address[] memory ops = _operators(id, 3, 10e6);
         for (uint256 i = 0; i < ops.length; i++) {
             vm.expectEmit(true, true, true, true, address(pool));
             emit Swept(ops[i], 4e6);
@@ -319,7 +305,7 @@ contract PaymentPoolSweepTest is Test {
     function test_sweep_maxBatchSucceeds() public {
         bytes32 id = _open();
         uint256 max = pool.MAX_SWEEP_BATCH();
-        address[] memory ops = _operators(id, max, 10e6, 3);
+        address[] memory ops = _operators(id, max, 10e6);
         pool.sweep(ops);
         assertEq(_lastShares().length, max);
         // The burn body stays under CCTP V2's 8192-byte `maxMessageBodySize`.
@@ -334,7 +320,7 @@ contract PaymentPoolSweepTest is Test {
     function test_sweep_revertsAboveMax() public {
         bytes32 id = _open();
         uint256 max = pool.MAX_SWEEP_BATCH();
-        address[] memory ops = _operators(id, max + 1, 1e6, 1);
+        address[] memory ops = _operators(id, max + 1, 1e6);
         vm.expectRevert(abi.encodeWithSelector(PaymentPoolBase.BadSweepBatch.selector, max + 1));
         pool.sweep(ops);
     }
@@ -342,7 +328,7 @@ contract PaymentPoolSweepTest is Test {
     /// A repeated entry reads zero after its first occurrence and is skipped.
     function test_sweep_skipsDuplicate() public {
         bytes32 id = _open();
-        _redeem(id, operator, 100e6, 1);
+        _redeem(id, operator, 100e6);
         address[] memory ops = new address[](2);
         ops[0] = operator;
         ops[1] = operator;
@@ -356,7 +342,7 @@ contract PaymentPoolSweepTest is Test {
     /// operator first cannot make the batch revert.
     function test_sweep_skipsEntryWithNothingPending() public {
         bytes32 id = _open();
-        _redeem(id, operator, 100e6, 1);
+        _redeem(id, operator, 100e6);
         address[] memory ops = new address[](2);
         ops[0] = stranger;
         ops[1] = operator;
@@ -381,8 +367,8 @@ contract PaymentPoolSweepTest is Test {
     function test_sweep_landsInFeeRouter() public {
         bytes32 id = _open();
         address other = address(0xCAFE);
-        _redeem(id, operator, 100e6, 5_000_000);
-        _redeem(id, other, 50e6, 2_000_000);
+        _redeem(id, operator, 100e6);
+        _redeem(id, other, 50e6);
         address[] memory ops = new address[](2);
         ops[0] = operator;
         ops[1] = other;
@@ -399,7 +385,7 @@ contract PaymentPoolSweepTest is Test {
     function test_sweep_gasPerOperator() public {
         bytes32 id = _open();
         uint256 max = pool.MAX_SWEEP_BATCH();
-        address[] memory ops = _operators(id, max, 15e6, 3);
+        address[] memory ops = _operators(id, max, 15e6);
         address[] memory pair = new address[](2);
         pair[0] = ops[0];
         pair[1] = ops[1];
@@ -462,7 +448,7 @@ contract PaymentPoolSweepTest is Test {
 
     function test_pause_blocksInflowsOnly() public {
         bytes32 id = _open();
-        _redeem(id, operator, 50e6, 1);
+        _redeem(id, operator, 50e6);
         vm.prank(pauser);
         pool.pause();
 
@@ -473,7 +459,7 @@ contract PaymentPoolSweepTest is Test {
         vm.expectRevert(Pausable.EnforcedPause.selector);
         pool.topUp(id, 1e6);
 
-        _redeem(id, operator, 100e6, 2);
+        _redeem(id, operator, 100e6);
         pool.sweep(_one(operator));
         assertEq(srcUsdc.balanceOf(operator), 60e6, "redeem runs while paused");
 

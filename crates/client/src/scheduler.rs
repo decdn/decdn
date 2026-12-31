@@ -13,7 +13,9 @@
 //! covers work still to do. A lane ends when it faults or finds nothing to
 //! take; the loop reports the fault to the [`SourceSet`], which cools the
 //! source, parks it until the deposit rises, or excludes it, and starts
-//! another. A cooled source comes back on its cached lane. Lane builds and
+//! another. With no lane running or building and none to start, one standby
+//! ([`crate::Holder::standby`]) starts. A cooled source comes back on its
+//! cached lane. Lane builds and
 //! discovery run as futures inside the loop's one `select!`, so a slow RPC never
 //! pauses a streaming lane.
 //!
@@ -2778,13 +2780,13 @@ fn join_pool<S>(lane: &StreamCandidate<S>, deposit: U256, pool_lanes: &Mutex<Poo
 }
 
 /// The holders to start now, nearest first, beside the `busy` ones: usable at
-/// `now` and `deposit`, and with work still to do that each may take. A
-/// holder barred from pull-through ([`SourceSet::no_pull_through`]) may take
-/// only what it covers.
+/// `now` and `deposit`, and with work still to do that each may take
+/// ([`has_work`]).
 ///
 /// At most `lane_cap` lanes run. An origin of last resort
 /// ([`Holder::last_resort`]) starts only while no node can take the work
-/// ([`SourceSet::nodes_in_play`]), and its lane keeps no node from starting,
+/// ([`SourceSet::nodes_in_play`]) and, with nothing busy, no standby can start
+/// ([`standby_to_start`]). Its lane keeps no ordinary node from starting,
 /// unless `one_stream` allows one lane in all.
 #[allow(clippy::too_many_arguments)]
 fn lanes_to_start<P: SourceProvider>(
@@ -2808,23 +2810,51 @@ fn lanes_to_start<P: SourceProvider>(
                 .filter(|&&p| !sources.is_last_resort(p))
                 .count()
         };
+        let node_first = || {
+            sources.nodes_in_play(now, deposit, &active)
+                || (active.is_empty()
+                    && standby_to_start(sources, work, total_bytes, now, deposit).is_some())
+        };
         // Nodes come before origins, so nothing after this one fits either.
-        if lanes >= lane_cap || (holder.last_resort && sources.nodes_in_play(now, deposit, &active))
-        {
+        if lanes >= lane_cap || (holder.last_resort && node_first()) {
             break;
         }
         busy.insert(holder.provider);
-        let take_uncovered = !sources.no_pull_through(holder.provider);
-        if work.has_work_for(
-            &holder_coverage(&holder, work, total_bytes),
-            total_bytes,
-            take_uncovered,
-        ) {
+        if has_work(sources, work, &holder, total_bytes) {
             active.insert(holder.provider);
             out.push(holder);
         }
     }
     out
+}
+
+/// The standby to start now ([`SourceSet::next_standby`]), in a pass in which
+/// no source runs, builds or starts.
+fn standby_to_start<P: SourceProvider>(
+    sources: &SourceSet<'_, P>,
+    work: &Work,
+    total_bytes: u64,
+    now: Instant,
+    deposit: U256,
+) -> Option<Holder> {
+    sources.next_standby(now, deposit, &HashSet::new(), |holder| {
+        has_work(sources, work, holder, total_bytes)
+    })
+}
+
+/// Whether work is left that `holder` may take. A holder barred from
+/// pull-through ([`SourceSet::no_pull_through`]) may take only what it covers.
+fn has_work<P: SourceProvider>(
+    sources: &SourceSet<'_, P>,
+    work: &Work,
+    holder: &Holder,
+    total_bytes: u64,
+) -> bool {
+    work.has_work_for(
+        &holder_coverage(holder, work, total_bytes),
+        total_bytes,
+        !sources.no_pull_through(holder.provider),
+    )
 }
 
 /// `holder`'s coverage, or, for a holder of the whole blob of `total_bytes`,
@@ -2913,7 +2943,7 @@ async fn poll_opt<T>(slot: &mut Option<SourceFuture<'_, T>>) -> anyhow::Result<T
 }
 
 /// The next item of `slot`'s stream, or wait forever without one.
-async fn next_opt<T>(slot: &mut Option<SourceStream<'_, T>>) -> Option<T> {
+pub(crate) async fn next_opt<T>(slot: &mut Option<SourceStream<'_, T>>) -> Option<T> {
     use futures_util::StreamExt as _;
     match slot.as_mut() {
         Some(stream) => stream.next().await,
@@ -3480,8 +3510,8 @@ where
     let mut asking_origins = false;
     // Holders the provider pushes after the start, and after each discovery:
     // the answers its round had not yet received. While the stream is open
-    // the loop asks for no discovery: the pushed holders are the answer a
-    // discovery would wait for.
+    // the loop asks for no discovery, and the candidate set is not exhausted:
+    // the pushed holders are the answer a discovery would wait for.
     let mut arrivals: Option<SourceStream<'p, Holder>> = sources.provider().arrivals();
     let mut running: HashSet<Address> = HashSet::new();
     let mut slots: HashMap<Address, usize> = HashMap::new();
@@ -3572,7 +3602,9 @@ where
             }
 
             // Start lanes up to the cap, nearest first, for sources that cover work
-            // still to do: cached lanes at once, the rest through `connect`.
+            // still to do: cached lanes at once, the rest through `connect`. With
+            // no source running or building and no ordinary node to start, one
+            // standby starts, and an origin only when no standby can.
             let busy: HashSet<Address> = running
                 .iter()
                 .chain(&connecting_set)
@@ -3580,6 +3612,7 @@ where
                 .chain(ready.iter().map(|(p, _)| *p))
                 .collect();
             let lane_cap = if one_stream { 1 } else { max_lanes };
+            let idle = busy.is_empty() && workers.is_empty();
             let starts = {
                 let mut w = work.lock().await;
                 // A fault, a delivery, a discovery or the end of a bar's time
@@ -3596,7 +3629,7 @@ where
                         w.set_coverage(slot, coverage);
                     }
                 }
-                lanes_to_start(
+                let mut starts = lanes_to_start(
                     sources,
                     &w,
                     total_bytes,
@@ -3605,7 +3638,14 @@ where
                     busy,
                     lane_cap,
                     one_stream,
-                )
+                );
+                if idle && starts.is_empty() {
+                    starts.extend(standby_to_start(sources, &w, total_bytes, now, deposit));
+                    for standby in &starts {
+                        sources.log_standby(standby);
+                    }
+                }
+                starts
             };
             // The holders this pass starts building, with their coverage: a
             // first plan beside a built lane plans their ranges too.
@@ -3803,17 +3843,18 @@ where
                 growth.passed(now, hash, pass);
             }
 
-            // The exhausted candidate set: no lane runs or builds, and a fresh
-            // discovery found nothing new. With a source priced out, this is the
-            // one place the loop adds funds (ADR 003 § Funding recovery). A
-            // raised deposit makes the priced-out sources usable for one more
-            // pass. Before any of that, a set no source can serve asks the
-            // namespace's origins (ADR 012 § Origin fallback).
+            // The exhausted candidate set: no lane runs or builds, no answer
+            // is pending, and a fresh discovery found nothing new. With a
+            // source priced out, this is the one place the loop adds funds
+            // (ADR 003 § Funding recovery). A raised deposit makes the
+            // priced-out sources usable for one more pass. Before any of that,
+            // a set no source can serve asks the namespace's origins (ADR 012
+            // § Origin fallback).
             if !running.is_empty() || !connecting.is_empty() {
                 sources.origins_not_due();
-            } else if discovering.is_none() {
+            } else if discovering.is_none() && arrivals.is_none() {
                 let only_uncovered = only_uncovered_left(sources, &*work.lock().await, total_bytes);
-                if arrivals.is_none() && sources.wants_origins(now, deposit, only_uncovered) {
+                if sources.wants_origins(now, deposit, only_uncovered) {
                     asking_origins = true;
                     discovering = Some(sources.provider().discover_origins(sources.hash()));
                 } else if let Some(err) = sources.exhausted(deposit, only_uncovered) {
@@ -4088,7 +4129,8 @@ where
                                 provider = %holder.provider,
                                 rank = holder.rank,
                                 discovered_holder = holder.discovered_holder,
-                                "a late holder joined"
+                                standby = holder.standby,
+                                "a late answer joined"
                             );
                             sources.holders_arrived(vec![holder]);
                             growth.wanted = true;
@@ -4115,7 +4157,7 @@ where
                     }
                 }
                 gave_up = env.stop.expired() => {
-                    return Err(sources.with_origins_note(anyhow::Error::new(gave_up)));
+                    return Err(sources.gave_up(gave_up));
                 }
                 halted = env.stop.halted() => {
                     return Err(anyhow::Error::new(halted));

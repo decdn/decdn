@@ -833,7 +833,8 @@ pub(crate) fn classify_open(
 /// The order is `failover_order`'s: proxy-warming candidates first when
 /// warming engages, then the holders in answer order; or, when no candidate
 /// holds the blob, the reachable non-holders nearest RTT first as
-/// pull-through serve targets.
+/// pull-through serve targets. Beside a holder, the non-holders that warming
+/// does not pick are kept apart as standbys.
 #[allow(clippy::too_many_arguments)]
 pub async fn open_and_order(
     candidates: &[NodeCandidate],
@@ -939,6 +940,7 @@ pub async fn open_and_order(
     }
     Ok(ResolvedTargets {
         candidates: ordered.order,
+        standbys: ordered.standbys,
         coverage_by_node: ordered.coverage_by_node,
         samples,
         answers,
@@ -1047,6 +1049,10 @@ pub(crate) struct FailoverOrder {
     /// when no holder answered, the reachable non-holders nearest RTT first as
     /// pull-through serve targets (#1911).
     pub(crate) order: Vec<NodeCandidate>,
+    /// The non-holders that `order` leaves out, nearest RTT first: each stands
+    /// by to serve by pull-through once no holder can. Empty when no holder
+    /// answered, since `order` then has every non-holder.
+    pub(crate) standbys: Vec<NodeCandidate>,
     /// `Some((proxy_node_id, proxy_rtt_ms, best_holder_rtt_ms))` when a warming
     /// proxy is prepended; `None` when the list is just the holders.
     warming_lead: Option<(PublicKey, f64, f64)>,
@@ -1057,6 +1063,19 @@ pub(crate) struct FailoverOrder {
     /// multi-source lane builder treats as a full holder rather than as a gap
     /// in the data.
     coverage_by_node: HashMap<PublicKey, decdn_protocol::Coverage>,
+}
+
+/// A non-holder's node, to pull the blob through. Its region hint is left out:
+/// ADR 037 § Client selection policy: latency-driven proxy preference ranks by
+/// measured RTT only, so a spoofed region never rides along. Its registry
+/// addresses are kept, so its lane dials directly (ADR 001 § Node Discovery).
+pub(crate) fn pull_through_node(c: &discovery::WarmingCandidate) -> NodeCandidate {
+    NodeCandidate {
+        node_id: c.node_id,
+        operator: c.operator,
+        region_hint: None,
+        multiaddrs: c.multiaddrs.clone(),
+    }
 }
 
 /// Assemble the failover order (#1174, ADR 037 § Client selection policy) from
@@ -1083,29 +1102,21 @@ pub(crate) struct FailoverOrder {
 /// content, not a latency optimization — so it applies whether warming is on
 /// or off. `warming_lead` and `coverage_by_node` are both empty here, since no
 /// holder answered.
+///
+/// Beside a holder, each non-holder that warming does not pick goes to
+/// [`FailoverOrder::standbys`], apart from the order: the fetch pays one only
+/// when no holder can serve.
 pub(crate) fn failover_order(
     holders: &[discovery::DiscoveredHolder],
     non_holders: &[discovery::WarmingCandidate],
     warming: ProxyWarmingParams,
 ) -> FailoverOrder {
+    let mut nearest = non_holders.iter().collect::<Vec<_>>();
+    nearest.sort_by(|a, b| a.rtt_ms.total_cmp(&b.rtt_ms));
     if holders.is_empty() {
-        let mut cold = non_holders.iter().collect::<Vec<_>>();
-        cold.sort_by(|a, b| a.rtt_ms.total_cmp(&b.rtt_ms));
-        let order = cold
-            .iter()
-            .map(|c| NodeCandidate {
-                node_id: c.node_id,
-                operator: c.operator,
-                // As for a proxy lead: `region_hint` never rides along on a
-                // candidate the client assembled from measured RTTs alone.
-                region_hint: None,
-                // Registry addresses ride along so a cold-order target dials
-                // directly (ADR 001 § Node Discovery).
-                multiaddrs: c.multiaddrs.clone(),
-            })
-            .collect();
         return FailoverOrder {
-            order,
+            order: nearest.into_iter().map(pull_through_node).collect(),
+            standbys: Vec::new(),
             warming_lead: None,
             coverage_by_node: HashMap::new(),
         };
@@ -1132,24 +1143,19 @@ pub(crate) fn failover_order(
     let warming_lead = proxy_order
         .first()
         .map(|nearest| (nearest.node_id, nearest.rtt_ms, best_holder_rtt));
-    let proxies = proxy_order.iter().map(|proxy| NodeCandidate {
-        node_id: proxy.node_id,
-        operator: proxy.operator,
-        // Region deliberately dropped rather than carried over: ADR 037
-        // § Client selection policy: latency-driven proxy preference ranks by
-        // measured RTT only, which forbids region from influencing warming, and `region_hint` is only ever read by `select_candidates`'
-        // shortlist and operator logging. Leaving it unset keeps a spoofed
-        // region from riding along.
-        region_hint: None,
-        // Registry addresses ride along so a warming proxy dials directly
-        // (ADR 001 § Node Discovery).
-        multiaddrs: proxy.multiaddrs.clone(),
-    });
+    let proxies: Vec<NodeCandidate> = proxy_order.iter().copied().map(pull_through_node).collect();
+    let standbys = nearest
+        .into_iter()
+        .filter(|c| proxies.iter().all(|proxy| proxy.node_id != c.node_id))
+        .map(pull_through_node)
+        .collect();
     let order = proxies
+        .into_iter()
         .chain(holders.iter().map(|h| h.candidate.clone()))
         .collect();
     FailoverOrder {
         order,
+        standbys,
         warming_lead,
         coverage_by_node,
     }
@@ -1654,6 +1660,10 @@ pub async fn resolve_or_end(
 pub struct ResolvedTargets {
     /// The candidates, in failover order (#1174).
     pub(crate) candidates: Vec<NodeCandidate>,
+    /// The nodes that stand by, nearest first ([`FailoverOrder::standbys`]).
+    /// The candidates alone decide a price estimate and the payment pool of a
+    /// pass.
+    pub(crate) standbys: Vec<NodeCandidate>,
     /// Each holder's [`decdn_protocol::Coverage`] (#1506), keyed by `node_id` —
     /// what a holder's lane is planned against instead of assuming every
     /// candidate is a full holder. Empty on the pinned `--node-id` path: a
@@ -1713,6 +1723,7 @@ impl std::fmt::Debug for ResolvedTargets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResolvedTargets")
             .field("candidates", &self.candidates.len())
+            .field("standbys", &self.standbys.len())
             .field("pinned", &self.pinned)
             .field("size_hint", &self.size_hint)
             .field("opened", &self.opened.len())
@@ -1725,6 +1736,7 @@ impl ResolvedTargets {
     pub(crate) fn none() -> Self {
         Self {
             candidates: Vec::new(),
+            standbys: Vec::new(),
             coverage_by_node: HashMap::new(),
             samples: Vec::new(),
             answers: Vec::new(),
@@ -1741,8 +1753,11 @@ impl ResolvedTargets {
     }
 
     /// These targets as an origin round's, its late answers included
-    /// ([`Self::last_resort`]).
+    /// ([`Self::last_resort`]). An origin that lacks the blob beside one that
+    /// holds it is left out: a standby is a node, which comes before every
+    /// origin.
     pub(crate) fn into_last_resort(mut self) -> Self {
+        self.standbys.clear();
         if let Some(late) = self.late.take() {
             self.late = LateSlot::new(LateOpens {
                 last_resort: true,
