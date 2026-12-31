@@ -14964,6 +14964,74 @@ async fn an_open_on_a_partial_answers_by_whether_it_covers_the_span() -> anyhow:
     Ok(())
 }
 
+/// A partial that holds more runs of blocks than an answer names still names
+/// the run a request meets, also when that run is its smallest, whether it
+/// serves or refuses the request, and the payer accepts the answer. The rest
+/// are its largest runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fragmented_partial_names_the_run_a_request_meets() -> anyhow::Result<()> {
+    let group = decdn_cache::CHUNK_GROUP_BYTES;
+    let _blocks = decdn_protocol::override_discovery_block_bytes_for_test(group);
+    let max = u64::try_from(decdn_protocol::coverage::MAX_COVERAGE_RANGES)?;
+    // One run of one block, then as many of two as an answer names, each with
+    // a hole after it. The last run reaches the blob's end.
+    let blocks = 1 + 3 * max;
+    let total = blocks * group;
+    let cache_dir = tempfile::tempdir()?;
+    let cache = CacheEngine::open(cache_dir.path(), vec![], 16).await?;
+    let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
+    let blob = (&root, plaintext.as_slice(), &outboard);
+    admit_span(&cache, blob, 0, group).await?;
+    for i in 0..max {
+        admit_span(&cache, blob, (2 + 3 * i) * group, 2 * group).await?;
+    }
+    support::register_payload(&plaintext);
+
+    let store: Arc<dyn PoolStateStore> = Arc::new(MemoryPoolStateStore::new());
+    let (target, _server_eth, server_ep, server_task, _metrics) =
+        spawn_open_server(cache, store, None, 16).await?;
+    let client_sk = fresh_key();
+    let client_node_id = B256::from(*client_sk.public().as_bytes());
+    let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
+    let conn = client_ep
+        .connect(target, ALPN_CLIENT)
+        .await
+        .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
+    let ext = binding_ext(&PrivateKeySigner::random(), client_node_id)?;
+    // Blocks `[first, first + count)`, where a count of 0 asks for the rest of
+    // the blob; whether the node serves them; whether it names block 0.
+    for (first, count, ok, names_block_0) in [
+        (0, 1, true, true),
+        (2, 1, true, false),
+        (1, 1, false, false),
+        (0, 2, false, true),
+        (0, 0, false, false),
+    ] {
+        let (byte_offset, byte_len) = (first * group, count * group);
+        let req = StreamRequest {
+            byte_offset,
+            byte_len,
+            ..whole_blob_request(root)
+        };
+        let (_send, _recv, resp, resp_ext) = open_and_read_answer(&conn, &req, Some(&ext)).await?;
+        anyhow::ensure!(resp.body.ok == ok, "blocks {first}+{count}");
+        anyhow::ensure!(
+            resp_ext.consistent_with(&resp.body, byte_offset, byte_len),
+            "blocks {first}+{count}: {:?}",
+            resp_ext.coverage
+        );
+        anyhow::ensure!(
+            resp_ext.coverage.ranges().len() == usize::try_from(max)?
+                && resp_ext.coverage.covers(0) == names_block_0,
+            "blocks {first}+{count}: {:?}",
+            resp_ext.coverage
+        );
+    }
+    conn.close(0u32.into(), b"done");
+    shutdown([server_task], [&client_ep, &server_ep]).await?;
+    Ok(())
+}
+
 /// An open on a blob this node's own origin holds, with a proven size,
 /// answers `ok: true` with full coverage and fills nothing: the fill starts
 /// only once admission passes at the first proof.

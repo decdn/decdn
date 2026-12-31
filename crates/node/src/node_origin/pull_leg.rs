@@ -103,12 +103,11 @@ impl PullLegTarget {
         self.candidates.len()
     }
 
-    /// The part of `gap` no candidate covers ([`super::miss_pull::uncovered`]),
-    /// judged against the handshake's proven `total_bytes`.
+    /// The part of `gap` no candidate covers ([`super::miss_pull::uncovered`]).
     pub(crate) fn uncovered(&self, gap: &ChunkRanges) -> ChunkRanges {
         let coverages: Vec<decdn_protocol::Coverage> =
             self.candidates.iter().map(|c| c.coverage.clone()).collect();
-        super::miss_pull::uncovered(gap, self.total_bytes, &coverages)
+        super::miss_pull::uncovered(gap, &coverages)
     }
 
     /// The target's parts for the pull, and the handshake's primed pull.
@@ -228,18 +227,11 @@ impl PrimeLeg {
                 .saturating_mul(CHUNK_GROUP_BYTES)
                 .min(total_bytes)
         };
-        let first_block = u32::try_from(start / block_bytes).ok()?;
-        if start >= request_end || !coverage.covers(first_block) {
+        if start >= request_end {
             return None;
         }
-        let blocks = decdn_protocol::num_blocks(total_bytes);
-        let mut last_block = first_block;
-        while last_block.saturating_add(1) < blocks && coverage.covers(last_block + 1) {
-            last_block += 1;
-        }
-        let span_end = (u64::from(last_block) + 1)
-            .saturating_mul(block_bytes)
-            .min(request_end);
+        let run = coverage.range_at(start / block_bytes)?;
+        let span_end = run.end.saturating_mul(block_bytes).min(request_end);
         let mut draw = (span_end - start).min(Self::first_draw(start, total_bytes));
         if max_blob_size_bytes > 0 {
             // Predicted for a store holding none of the blob, so the cap's whole
@@ -284,7 +276,7 @@ impl PrimeLeg {
     /// pull's first block, or `None` when none does. The pull starts that
     /// holder first, so its first leg is the pull's own first leg.
     fn first_run_source(&self, coverages: &[decdn_protocol::Coverage]) -> Option<usize> {
-        let block = u32::try_from(self.offset / decdn_protocol::discovery_block_bytes()).ok()?;
+        let block = self.offset / decdn_protocol::discovery_block_bytes();
         coverages.iter().position(|coverage| coverage.covers(block))
     }
 }
@@ -315,9 +307,8 @@ fn covered_handshake_range(
     coverage: &decdn_protocol::Coverage,
     total_bytes: Option<u64>,
 ) -> Option<(u64, u64)> {
-    let blocks = total_bytes.map_or(u32::MAX, decdn_protocol::num_blocks);
-    let first = coverage.covered_blocks().find(|&block| block < blocks)?;
-    let start = u64::from(first).checked_mul(decdn_protocol::discovery_block_bytes())?;
+    let first = coverage.ranges().first()?.start;
+    let start = first.checked_mul(decdn_protocol::discovery_block_bytes())?;
     match total_bytes {
         Some(total) => (start < total).then(|| (start, CHUNK_GROUP_BYTES.min(total - start))),
         None => Some((start, CHUNK_GROUP_BYTES)),

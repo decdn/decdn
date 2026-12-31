@@ -172,24 +172,27 @@ pub fn decdn_protocol::client::parse_stream_response_ext(&[u8]) -> core::result:
 pub mod decdn_protocol::coverage
 pub struct decdn_protocol::coverage::Coverage
 impl decdn_protocol::coverage::Coverage
-pub fn decdn_protocol::coverage::Coverage::covered_blocks(&self) -> impl core::iter::traits::iterator::Iterator<Item = u32> + '_
-pub fn decdn_protocol::coverage::Coverage::covers(&self, u32) -> bool
+pub fn decdn_protocol::coverage::Coverage::advertised(&self, core::option::Option<&core::ops::range::Range<u64>>) -> Self
+pub fn decdn_protocol::coverage::Coverage::covers(&self, u64) -> bool
 pub fn decdn_protocol::coverage::Coverage::covers_byte_range(&self, u64, u64) -> bool
+pub fn decdn_protocol::coverage::Coverage::covers_range(&self, core::ops::range::Range<u64>) -> bool
+pub fn decdn_protocol::coverage::Coverage::difference(&self, &Self) -> Self
 pub fn decdn_protocol::coverage::Coverage::empty() -> Self
-pub fn decdn_protocol::coverage::Coverage::for_wire(u32, impl core::iter::traits::iterator::Iterator<Item = u32>) -> Self
-pub fn decdn_protocol::coverage::Coverage::from_block_indices(u32, impl core::iter::traits::iterator::Iterator<Item = u32>) -> Self
-pub fn decdn_protocol::coverage::Coverage::full(u32) -> Self
-pub fn decdn_protocol::coverage::Coverage::is_empty(&self) -> bool
+pub fn decdn_protocol::coverage::Coverage::from_ranges(impl core::iter::traits::collect::IntoIterator<Item = core::ops::range::Range<u64>>) -> Self
+pub fn decdn_protocol::coverage::Coverage::full(u64) -> Self
+pub fn decdn_protocol::coverage::Coverage::intersection(&self, &Self) -> Self
+pub const fn decdn_protocol::coverage::Coverage::is_empty(&self) -> bool
+pub fn decdn_protocol::coverage::Coverage::range_at(&self, u64) -> core::option::Option<&core::ops::range::Range<u64>>
+pub fn decdn_protocol::coverage::Coverage::ranges(&self) -> &[core::ops::range::Range<u64>]
+pub fn decdn_protocol::coverage::Coverage::union(&self, &Self) -> Self
 pub struct decdn_protocol::coverage::TestBlockSizeGuard
 impl core::ops::drop::Drop for decdn_protocol::coverage::TestBlockSizeGuard
 pub fn decdn_protocol::coverage::TestBlockSizeGuard::drop(&mut self)
 pub const decdn_protocol::coverage::DISCOVERY_BLOCK_BYTES: u64
-pub const decdn_protocol::coverage::MAX_COVERAGE_BLOCKS: u32
-pub const decdn_protocol::coverage::MAX_COVERAGE_BYTES: usize
-pub const decdn_protocol::coverage::MAX_DISCOVERABLE_BLOB_BYTES: u64
+pub const decdn_protocol::coverage::MAX_COVERAGE_RANGES: usize
 pub fn decdn_protocol::coverage::byte_range_blocks(u64, u64) -> core::ops::range::Range<u64>
 pub fn decdn_protocol::coverage::discovery_block_bytes() -> u64
-pub fn decdn_protocol::coverage::num_blocks(u64) -> u32
+pub fn decdn_protocol::coverage::num_blocks(u64) -> u64
 pub fn decdn_protocol::coverage::override_discovery_block_bytes_for_test(u64) -> decdn_protocol::coverage::TestBlockSizeGuard
 pub mod decdn_protocol::deny_tag
 pub const decdn_protocol::deny_tag::DENY_TAG_CONTEXT: &str
@@ -546,14 +549,19 @@ impl core::fmt::Display for decdn_protocol::identity::ContentHash
 pub fn decdn_protocol::identity::ContentHash::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_protocol::Coverage
 impl decdn_protocol::coverage::Coverage
-pub fn decdn_protocol::coverage::Coverage::covered_blocks(&self) -> impl core::iter::traits::iterator::Iterator<Item = u32> + '_
-pub fn decdn_protocol::coverage::Coverage::covers(&self, u32) -> bool
+pub fn decdn_protocol::coverage::Coverage::advertised(&self, core::option::Option<&core::ops::range::Range<u64>>) -> Self
+pub fn decdn_protocol::coverage::Coverage::covers(&self, u64) -> bool
 pub fn decdn_protocol::coverage::Coverage::covers_byte_range(&self, u64, u64) -> bool
+pub fn decdn_protocol::coverage::Coverage::covers_range(&self, core::ops::range::Range<u64>) -> bool
+pub fn decdn_protocol::coverage::Coverage::difference(&self, &Self) -> Self
 pub fn decdn_protocol::coverage::Coverage::empty() -> Self
-pub fn decdn_protocol::coverage::Coverage::for_wire(u32, impl core::iter::traits::iterator::Iterator<Item = u32>) -> Self
-pub fn decdn_protocol::coverage::Coverage::from_block_indices(u32, impl core::iter::traits::iterator::Iterator<Item = u32>) -> Self
-pub fn decdn_protocol::coverage::Coverage::full(u32) -> Self
-pub fn decdn_protocol::coverage::Coverage::is_empty(&self) -> bool
+pub fn decdn_protocol::coverage::Coverage::from_ranges(impl core::iter::traits::collect::IntoIterator<Item = core::ops::range::Range<u64>>) -> Self
+pub fn decdn_protocol::coverage::Coverage::full(u64) -> Self
+pub fn decdn_protocol::coverage::Coverage::intersection(&self, &Self) -> Self
+pub const fn decdn_protocol::coverage::Coverage::is_empty(&self) -> bool
+pub fn decdn_protocol::coverage::Coverage::range_at(&self, u64) -> core::option::Option<&core::ops::range::Range<u64>>
+pub fn decdn_protocol::coverage::Coverage::ranges(&self) -> &[core::ops::range::Range<u64>]
+pub fn decdn_protocol::coverage::Coverage::union(&self, &Self) -> Self
 pub struct decdn_protocol::FindNodeRequest
 pub decdn_protocol::FindNodeRequest::requester: decdn_protocol::identity::NodeId
 pub decdn_protocol::FindNodeRequest::target: decdn_protocol::identity::NodeId
@@ -737,7 +745,7 @@ pub fn decdn_protocol::encode_stream_request(&decdn_protocol::client::StreamRequ
 pub fn decdn_protocol::encode_stream_response(&decdn_protocol::client::StreamResponse, core::option::Option<&decdn_protocol::client::StreamResponseExt>) -> core::result::Result<alloc::vec::Vec<u8>, postcard::error::Error>
 pub fn decdn_protocol::is_unknown_variant<M: decdn_protocol::framing::TopLevelEnum>(&[u8]) -> bool
 pub fn decdn_protocol::is_valid_region(&str) -> bool
-pub fn decdn_protocol::num_blocks(u64) -> u32
+pub fn decdn_protocol::num_blocks(u64) -> u64
 pub fn decdn_protocol::override_discovery_block_bytes_for_test(u64) -> decdn_protocol::coverage::TestBlockSizeGuard
 pub fn decdn_protocol::parse_find_value_response_ext(&[u8]) -> core::result::Result<decdn_protocol::dht::FindValueResponseExt, postcard::error::Error>
 pub fn decdn_protocol::parse_stream_request_ext(&[u8]) -> core::result::Result<decdn_protocol::client::StreamRequestExt, postcard::error::Error>

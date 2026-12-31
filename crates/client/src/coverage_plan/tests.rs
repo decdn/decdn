@@ -1,8 +1,13 @@
+use std::collections::HashSet;
+
 use super::*;
 use decdn_protocol::DISCOVERY_BLOCK_BYTES;
+use proptest::prelude::*;
 
-fn cov(num_blocks: u32, blocks: &[u32]) -> Coverage {
-    Coverage::from_block_indices(num_blocks, blocks.iter().copied())
+/// `blocks` of a blob of `num_blocks` blocks.
+fn cov(num_blocks: u64, blocks: &[u64]) -> Coverage {
+    Coverage::from_ranges(blocks.iter().map(|&b| b..b + 1))
+        .intersection(&Coverage::full(num_blocks))
 }
 
 fn whole_gap(total_bytes: u64) -> ChunkRanges {
@@ -37,15 +42,125 @@ fn a_huge_blob_plans_only_the_blocks_the_gap_touches() {
     );
 }
 
+/// The whole gap of a huge blob costs a plan in the number of ranges: one run
+/// per whole holder, and a partial holder's hole goes to the others.
+#[test]
+fn a_huge_gap_plans_in_a_few_runs() {
+    for total in [1u64 << 58, 1 << 63] {
+        let blocks = num_blocks(total);
+        let coverages = [
+            Coverage::full(blocks),
+            Coverage::full(blocks),
+            Coverage::from_ranges([0..blocks / 2, blocks / 2 + 1..blocks]),
+        ];
+        let sources: Vec<SourceCoverage> = coverages
+            .into_iter()
+            .enumerate()
+            .map(|(source_ix, coverage)| SourceCoverage {
+                source_ix,
+                coverage,
+            })
+            .collect();
+        let gap = whole_gap(total);
+        let (runs, uncovered) = spread_segments(&gap, total, &sources, &[0, 1, 2]);
+        assert!(uncovered.is_empty());
+        assert!(runs.len() <= 5, "{runs:?}");
+        assert_eq!(runs.iter().map(|r| r.len).sum::<u64>(), total);
+
+        // Only partial holders of the first half: the other half stays whole.
+        let half = [SourceCoverage {
+            source_ix: 0,
+            coverage: Coverage::full(blocks / 2),
+        }];
+        let (runs, uncovered) = spread_segments(&gap, total, &half, &[0]);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(uncovered, block_chunks(&(blocks / 2..blocks)));
+    }
+}
+
+/// Where every candidate holds its share, the blocks left are split between
+/// them in one run each.
+#[test]
+fn blocks_past_every_share_are_split_evenly() {
+    let total = 12 * DISCOVERY_BLOCK_BYTES;
+    let all: Vec<u64> = (0..12).collect();
+    // Four sources give a share of 3 blocks, and only two of them hold any.
+    let sources: Vec<SourceCoverage> = [&all[..], &all[..], &[], &[]]
+        .into_iter()
+        .enumerate()
+        .map(|(source_ix, blocks)| SourceCoverage {
+            source_ix,
+            coverage: cov(12, blocks),
+        })
+        .collect();
+    let (runs, _) = spread_segments(&whole_gap(total), total, &sources, &[0, 1, 2, 3]);
+    let plan: Vec<(usize, u64)> = runs
+        .iter()
+        .map(|r| (r.source_ix, r.len / DISCOVERY_BLOCK_BYTES))
+        .collect();
+    assert_eq!(plan, [(0, 3), (1, 3), (0, 3), (1, 3)]);
+}
+
+/// Some blocks of a 24-block blob.
+fn some_blocks() -> impl Strategy<Value = Vec<u64>> {
+    prop::collection::vec(0..24u64, 0..24)
+}
+
+proptest! {
+    /// Against each block taken alone: a block of the gap that some source
+    /// covers is in exactly one run, of a source that covers it, and every
+    /// other block of the gap is uncovered.
+    #[test]
+    fn every_block_of_the_gap_goes_to_one_covering_source_or_is_uncovered(
+        gap in some_blocks(),
+        coverages in prop::collection::vec(some_blocks(), 0..5),
+    ) {
+        let total = 24 * DISCOVERY_BLOCK_BYTES;
+        let sources: Vec<SourceCoverage> = coverages
+            .iter()
+            .enumerate()
+            .map(|(source_ix, blocks)| SourceCoverage { source_ix, coverage: cov(24, blocks) })
+            .collect();
+        let rank: Vec<usize> = (0..sources.len()).collect();
+        let (runs, uncovered) = spread_segments(&gap_of_blocks(&gap), total, &sources, &rank);
+        let mut left = Vec::new();
+        for block in 0..24u64 {
+            let start = block * DISCOVERY_BLOCK_BYTES;
+            let takers: Vec<usize> = runs
+                .iter()
+                .filter(|r| r.offset <= start && start < r.offset + r.len)
+                .map(|r| r.source_ix)
+                .collect();
+            let covered = coverages.iter().any(|c| c.contains(&block));
+            if !gap.contains(&block) || !covered {
+                prop_assert!(takers.is_empty(), "block {} is not to fetch", block);
+                if gap.contains(&block) {
+                    left.push(block);
+                }
+                continue;
+            }
+            prop_assert_eq!(takers.len(), 1, "block {}", block);
+            prop_assert!(coverages[takers[0]].contains(&block), "block {}", block);
+        }
+        prop_assert_eq!(uncovered, gap_of_blocks(&left));
+    }
+}
+
 #[test]
 fn touched_blocks_spans_the_gap_and_stops_at_the_blob() {
     let per = DISCOVERY_BLOCK_BYTES / 1024;
-    assert_eq!(touched_blocks(&ChunkRanges::empty(), 10), 0..0);
+    assert!(touched_blocks(&ChunkRanges::empty(), 10).is_empty());
     let gap = ChunkRanges::from(ChunkNum(per + 1)..ChunkNum(3 * per + 1));
-    assert_eq!(touched_blocks(&gap, 10), 1..4);
-    assert_eq!(touched_blocks(&gap, 2), 1..2);
+    assert_eq!(touched_blocks(&gap, 10), cov(10, &[1, 2, 3]));
+    assert_eq!(touched_blocks(&gap, 2), cov(2, &[1]));
     let open = ChunkRanges::from(ChunkNum(2 * per)..);
-    assert_eq!(touched_blocks(&open, 5), 2..5);
+    assert_eq!(touched_blocks(&open, 5), cov(5, &[2, 3, 4]));
+    let holed = gap | ChunkRanges::from(ChunkNum(6 * per)..ChunkNum(6 * per + 1));
+    assert_eq!(
+        touched_blocks(&holed, 10),
+        cov(10, &[1, 2, 3, 6]),
+        "a hole stays out"
+    );
 }
 
 #[test]
@@ -188,17 +303,17 @@ fn spread_planner_uncovered_block_lands_in_uncovered_set() {
         }]
     );
     assert!(!uncovered.is_empty());
-    let expected = block_chunks(1);
+    let expected = block_chunks(&(1..2));
     assert_eq!(uncovered, expected);
 }
 
 /// Union of the given discovery blocks' full chunk ranges — a `gap` that
 /// is a strict subset of the blob (some blocks already held, so their
 /// chunks are absent from the gap).
-fn gap_of_blocks(blocks: &[u32]) -> ChunkRanges {
-    blocks
-        .iter()
-        .fold(ChunkRanges::empty(), |acc, &b| acc | block_chunks(b))
+fn gap_of_blocks(blocks: &[u64]) -> ChunkRanges {
+    blocks.iter().fold(ChunkRanges::empty(), |acc, &b| {
+        acc | block_chunks(&(b..b + 1))
+    })
 }
 
 #[test]
@@ -339,7 +454,7 @@ fn spread_gives_each_full_holder_one_contiguous_run_not_one_per_block() {
     // scheduler segments); the contiguous spread hands each holder ONE
     // contiguous multi-block run — ~N runs, not ~B (#1506 fan-out).
     let total = 8 * DISCOVERY_BLOCK_BYTES;
-    let all: Vec<u32> = (0..8).collect();
+    let all: Vec<u64> = (0..8).collect();
     let sources: Vec<SourceCoverage> = (0..4)
         .map(|ix| SourceCoverage {
             source_ix: ix,
@@ -370,7 +485,7 @@ fn spread_resume_tail_still_engages_multiple_lanes() {
     // held by 4 full holders. The tail must still spread across ≥2 lanes rather
     // than collapse onto one (#1506 fan-out defect 2).
     let total = 8 * DISCOVERY_BLOCK_BYTES;
-    let all: Vec<u32> = (0..8).collect();
+    let all: Vec<u64> = (0..8).collect();
     let sources: Vec<SourceCoverage> = (0..4)
         .map(|ix| SourceCoverage {
             source_ix: ix,

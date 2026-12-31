@@ -44,7 +44,7 @@ Proxy ranking needs the client's RTT to participating nodes that do **not** hold
 
 Discovery opens ([ADR 005 § Discovery opens](005-protocol.md#discovery-opens)) serve two purposes. In both, the voucher self-enforces the price ([ADR 005 § Rate self-enforcement](005-protocol.md#rate-self-enforcement)).
 
-- **Node-to-node discovery opens are load-bearing.** A node that fills a request by pull-through needs an upstream that covers its range: an `ok: true` answer with a coverage bitmap, the path RTT, and `rate_per_mb`. This is the FIND_VALUE then discovery-open path of [ADR 022 § FIND_VALUE Flow](022-content-discovery.md#find_value-flow-cache-miss--dht-lookup). It resolves full and partial holders alike. The node pays on the discovery stream of its first upstream, so the open is also the first paid leg.
+- **Node-to-node discovery opens are load-bearing.** A node that fills a request by pull-through needs an upstream that covers its range: an `ok: true` answer with its coverage, the path RTT, and `rate_per_mb`. This is the FIND_VALUE then discovery-open path of [ADR 022 § FIND_VALUE Flow](022-content-discovery.md#find_value-flow-cache-miss--dht-lookup). It resolves full and partial holders alike. The node pays on the discovery stream of its first upstream, so the open is also the first paid leg.
 - **Client discovery opens are optional.** A client can route straight to its RTT-nearest node and take the price from that stream's signed `StreamResponse.rate_per_mb`. It accepts with the first voucher or cancels ([ADR 005 § `cdn/client/v1`](005-protocol.md#cdnclientv1--paid-delivery-protocol)). A client can still send discovery opens when it wants fresh RTT, quotes and coverage.
 
 ### Node serving: window-paced pull-through
@@ -87,7 +87,7 @@ The requesting stream's credit bounds the economic exposure of a speculative pul
 
 Pull-through populates the node's cache, which fires the DHT STORE on commit ([ADR 022 § STORE Flow](022-content-discovery.md#store-flow-cache-event--dht-publish)). The node becomes a discoverable holder for `H`. The next regional requester measures its low RTT and selects it directly, so proxy warming stops for `H` in that locale.
 
-A node publishes a STORE once it holds one verified 64 MiB block, with a coarse coverage bitmap ([ADR 022 § Range-keyed partial-holder discovery](022-content-discovery.md#range-keyed-partial-holder-discovery)). So a warmed fragment is discoverable for the blocks it covers. The bitmap on the record is a stale routing hint. The coverage of a discovery answer is the fresh authority.
+A node publishes a STORE once it holds one verified 64 MiB block, with its coverage as ranges of blocks ([ADR 022 § Range-keyed partial-holder discovery](022-content-discovery.md#range-keyed-partial-holder-discovery)). So a warmed fragment is discoverable for the blocks it covers. The coverage on the record is a stale routing hint. The coverage of a discovery answer is the fresh authority.
 
 ### Parameters
 

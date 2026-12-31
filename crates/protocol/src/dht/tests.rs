@@ -176,16 +176,19 @@ fn dht_message_unknown_discriminant_is_flagged_unsupported() {
     assert!(!crate::is_unknown_variant::<DhtMessage>(&[5u8, 0xFF]));
 }
 
-/// A `Coverage` at its 200-byte wire cap: the widest bitmap a peer may send.
+/// The widest `Coverage` a peer may send: the most ranges, at the highest block
+/// indices.
 fn widest_coverage() -> Coverage {
-    let blocks =
-        u32::try_from(crate::coverage::MAX_COVERAGE_BYTES * 8).expect("1600 blocks fit u32");
-    Coverage::full(blocks)
+    let ranges = 1..=crate::coverage::MAX_COVERAGE_RANGES as u64;
+    Coverage::from_ranges(ranges.map(|i| {
+        let start = crate::num_blocks(u64::MAX) - 2 * i;
+        start..start + 1
+    }))
 }
 
 /// Every `cdn/dht/v1` message at its widest legitimate encoding fits
 /// [`MAX_DHT_FRAME`] (ADR 005 § Frame ceilings; sizes in ADR 022 § DHT Bandwidth
-/// Analysis): every list at its wire cap and every coverage bitmap at 200 bytes.
+/// Analysis): every list at its wire cap and every coverage at 193 bytes.
 /// Both reads (the server's request read and the client's response read) use
 /// that ceiling. The two largest messages are pinned exactly, so a wire-shape
 /// change that grows or drops a field fails here and not on a live node.
@@ -210,15 +213,15 @@ fn dht_frame_ceiling_holds_the_largest_message() -> Result<(), postcard::Error> 
     });
 
     let batch_len = postcard::to_allocvec(&batch)?.len();
-    // 1 discriminant + 2 (entry count 192) + 192 × (32 hash + 2 + 200 bitmap
+    // 1 discriminant + 2 (entry count 192) + 192 × (32 hash + 193 coverage
     // + 113 attestation) + 32 holder. The attestation is a 32-byte namespace,
     // a 10-byte timestamp varint, a 5-byte TTL varint, and 1 + 65 for the
     // signature.
-    assert_eq!(batch_len, 66_659, "BatchStoreRequest at full width");
+    assert_eq!(batch_len, 64_931, "BatchStoreRequest at full width");
     let response_len = postcard::to_allocvec(&find_value_response)?.len();
-    // 1 + 32 hash + 1 + 50 × (32 node + 2 + 200 bitmap + 113 attestation) + 1
+    // 1 + 32 hash + 1 + 50 × (32 node + 193 coverage + 113 attestation) + 1
     // + 20 × 32.
-    assert_eq!(response_len, 18_025, "FindValueResponse at full width");
+    assert_eq!(response_len, 17_575, "FindValueResponse at full width");
 
     let others = [
         DhtMessage::FindValue(sample_find_value_request()),

@@ -1193,29 +1193,36 @@ pub enum AdmitEnd {
     Stopped,
 }
 
-/// The chunk span of discovery block `index` of a `size`-byte blob.
-///
-/// One bao leaf chunk is 1024 bytes ([`bao_tree::ChunkNum`]'s unit), so one
-/// 64 MiB [`decdn_protocol::discovery_block_bytes`] block is 65536 chunks. The
-/// last block ends at the blob's last chunk. The block size is the same
+/// Bytes per [`bao_tree::ChunkNum`]: one bao leaf chunk.
+const BAO_CHUNK_BYTES: u64 = 1024;
+
+/// Bao leaf chunks in one discovery block: 65536 in a 64 MiB
+/// [`decdn_protocol::discovery_block_bytes`] block. The block size is the same
 /// accessor [`decdn_protocol::num_blocks`] reads, so the two agree when a test
 /// overrides it.
-fn discovery_block_span(index: u32, size: u64) -> ChunkRanges {
-    const BAO_CHUNK_BYTES: u64 = 1024;
-    let chunks_per_block = decdn_protocol::discovery_block_bytes() / BAO_CHUNK_BYTES;
-    let total_chunks = size.div_ceil(BAO_CHUNK_BYTES);
-    let start = u64::from(index) * chunks_per_block;
-    let end = (start + chunks_per_block).min(total_chunks);
-    ChunkRanges::from(bao_tree::ChunkNum(start)..bao_tree::ChunkNum(end))
+#[allow(clippy::missing_const_for_fn)] // the block size is not const under `test-support`
+fn chunks_per_block() -> u64 {
+    decdn_protocol::discovery_block_bytes() / BAO_CHUNK_BYTES
 }
 
-/// Indices of the discovery blocks of a `size`-byte blob that `present` fully
-/// covers. A block with any missing chunk is not covered.
-fn covered_blocks(size: u64, present: &ChunkRanges) -> impl Iterator<Item = u32> + '_ {
-    // `span - present` is empty iff `present` fully contains `span`, i.e.
-    // every chunk in this block is on disk.
-    (0..decdn_protocol::num_blocks(size))
-        .filter(move |&i| (discovery_block_span(i, size) - present).is_empty())
+/// The discovery blocks of a `size`-byte blob that `present` fully covers. A
+/// block with any missing chunk is not covered.
+fn covered_blocks(size: u64, present: &ChunkRanges) -> decdn_protocol::Coverage {
+    let per = chunks_per_block();
+    let blocks = decdn_protocol::num_blocks(size);
+    let total_chunks = size.div_ceil(BAO_CHUNK_BYTES);
+    // Two present ranges never touch, so a covered block lies in one of them.
+    let covered = present.boundaries().chunks(2).filter_map(|bounds| {
+        let start = bounds.first()?.0.div_ceil(per);
+        // A range that holds the last chunk holds the last block to its end,
+        // full or short.
+        let end = match bounds.get(1) {
+            Some(end) if end.0 < total_chunks => end.0 / per,
+            _ => blocks,
+        };
+        Some(start..end)
+    });
+    decdn_protocol::Coverage::from_ranges(covered)
 }
 
 /// Bytes of `hash` present on disk, from its `observe()` bitfield.
@@ -3587,7 +3594,7 @@ impl CacheEngine {
     /// `hash` this node can serve from its own cache right now.
     ///
     /// Cached blocks only — an origin-backed node that could re-pull the
-    /// whole blob on demand does NOT get all-ones here; that capability-aware
+    /// whole blob on demand does NOT get every block here; that capability-aware
     /// widening is the serve handler's job (it alone knows whether `hash` has
     /// a configured origin), not this cache-only derivation's. Absent,
     /// evicted, or otherwise refused hashes report [`decdn_protocol::Coverage::empty`],
@@ -3595,9 +3602,8 @@ impl CacheEngine {
     ///
     /// A block is covered iff every chunk in its byte span is present: this
     /// reads the blob's size from the `observe()` bitfield (via
-    /// [`Self::present_ranges`]), then diffs each block's chunk range against
-    /// the present ranges the same way [`Self::missing_ranges`] diffs a
-    /// requested range — a block with any missing chunk is not covered. The
+    /// [`Self::present_ranges`]), then keeps the blocks that lie whole inside a
+    /// present range — a block with any missing chunk is not covered. The
     /// bitfield knows the size as soon as any chunk carries it, so a
     /// front-prefix partial with no validated tail still reports its covered
     /// blocks (where `status()` would leave the size unknown until the last
@@ -3628,10 +3634,7 @@ impl CacheEngine {
         // already handles the absent/evicted guards (size 0 there too).
         let present = self.present_ranges(hash).await?;
         let size = present.size();
-        let coverage = decdn_protocol::Coverage::from_block_indices(
-            decdn_protocol::num_blocks(size),
-            covered_blocks(size, present.chunk_ranges()),
-        );
+        let coverage = covered_blocks(size, present.chunk_ranges());
         Ok((coverage, (size > 0).then_some(size)))
     }
 
@@ -3669,8 +3672,12 @@ impl CacheEngine {
             }
         };
         let size = present.size();
+        let per = chunks_per_block();
+        let chunk = |block: u64| bao_tree::ChunkNum(block.saturating_mul(per));
         let completed = covered_blocks(size, present.chunk_ranges())
-            .any(|i| !discovery_block_span(i, size).is_disjoint(admitted));
+            .ranges()
+            .iter()
+            .any(|r| admitted.intersects(&ChunkRanges::from(chunk(r.start)..chunk(r.end))));
         if completed {
             // `Err` only means no subscriber is left; nothing to announce to.
             let _ = self.inner.inserts_tx.send(hash);

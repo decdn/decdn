@@ -997,7 +997,7 @@ mod store_admission {
 
         let target_hash = ContentHash::from_bytes([0xAAu8; 32]);
         // Partial holder: only block 0 of a (hypothetical) 3-block blob.
-        let partial_coverage = Coverage::from_block_indices(3, [0].into_iter());
+        let partial_coverage = Coverage::from_ranges(Some(0..1));
 
         // Store the record.
         {

@@ -85,9 +85,9 @@ pub const MAX_CLIENT_CONTROL_FRAME: u32 = 4 * 1024;
 /// (ADR 005 § Frame ceilings).
 ///
 /// The largest legitimate response carries a full [`crate::MAX_SIZE_PROOF_BYTES`]
-/// size proof, an origin attestation, a
-/// [`crate::coverage::MAX_COVERAGE_BYTES`] coverage bitmap and
-/// [`crate::MAX_PAYMENT_POOLS`] full-width payment pools: 6,299 bytes. The
+/// size proof, an origin attestation, a coverage of
+/// [`crate::coverage::MAX_COVERAGE_RANGES`] ranges and
+/// [`crate::MAX_PAYMENT_POOLS`] full-width payment pools: 6,290 bytes. The
 /// ceiling leaves headroom for new extension fields and refuses a larger
 /// frame before the reader buffers it. The node reads no response, so this
 /// ceiling adds nothing to the node's reader buffers. The
@@ -578,12 +578,6 @@ impl StreamResponseExt {
     ///   span. A refusal states no size, so a span to the end has no known
     ///   end, and no coverage covers it.
     ///
-    /// The coverage names at most [`crate::coverage::MAX_COVERAGE_BLOCKS`]
-    /// blocks ([`crate::Coverage::for_wire`]). The rule judges only the part
-    /// of the span inside that bound: a span wholly past it agrees with any
-    /// coverage, so a node serves a blob past
-    /// [`crate::coverage::MAX_DISCOVERABLE_BLOB_BYTES`] at any offset.
-    ///
     /// The empty blob ([`EMPTY_ROOT`]) spans zero blocks, so its coverage is
     /// empty on a holder and a non-holder alike. For that hash the coverage
     /// must be empty, and `body.ok` alone says whether the node serves it. The
@@ -614,19 +608,7 @@ impl StreamResponseExt {
         let Some(end) = end else {
             return !body.ok;
         };
-        // A wire coverage names only the blocks below `MAX_COVERAGE_BLOCKS`
-        // (`Coverage::for_wire`). The rule judges the part of the span inside
-        // that bound, and a span wholly past it is unknown, so any coverage
-        // agrees with it.
-        let wire_end = u64::from(crate::coverage::MAX_COVERAGE_BLOCKS)
-            .saturating_mul(crate::discovery_block_bytes());
-        if byte_offset < end && byte_offset >= wire_end {
-            return true;
-        }
-        let covered = self
-            .coverage
-            .covers_byte_range(byte_offset, end.min(wire_end));
-        body.ok == covered
+        body.ok == self.coverage.covers_byte_range(byte_offset, end)
     }
 
     /// The refusal class, when the node refused.

@@ -293,7 +293,7 @@ pub struct StreamCandidate<S> {
     /// set this so the scheduler never assigns it — and it never steals — a
     /// range it does not hold; `None` maps to [`Coverage::full`] sized to the
     /// blob, the right default for the common case that discovery yields whole-
-    /// blob holders. The bitmap is sized to ONE blob, so a [`crate::Downloader`]
+    /// blob holders. The coverage describes ONE blob, so a [`crate::Downloader`]
     /// given several targets applies it to each of them: set it only on a
     /// single-target fetch.
     pub coverage: Option<Coverage>,

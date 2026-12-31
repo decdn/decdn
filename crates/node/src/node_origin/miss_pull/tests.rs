@@ -8,14 +8,10 @@ use super::{
     planned_len, uncovered,
 };
 
-fn cov(nb: u32, blocks: &[u32]) -> Coverage {
-    Coverage::from_block_indices(nb, blocks.iter().copied())
-}
-
 /// The chunk-range span of discovery blocks `from..to`.
-fn blocks(from: u32, to: u32) -> ChunkRanges {
+fn blocks(from: u64, to: u64) -> ChunkRanges {
     let per = DISCOVERY_BLOCK_BYTES / CHUNK_BYTES;
-    ChunkRanges::from(ChunkNum(u64::from(from) * per)..ChunkNum(u64::from(to) * per))
+    ChunkRanges::from(ChunkNum(from * per)..ChunkNum(to * per))
 }
 
 /// A pull plans no further than the request's end or the cap on bytes a node
@@ -43,20 +39,34 @@ fn a_pull_plans_no_further_than_the_request_or_the_cap() {
 /// partial holders that hold blocks 0 and 2 leave block 1 and block 3.
 #[test]
 fn a_gap_is_uncovered_where_no_holder_covers_it() {
-    let total = 4 * DISCOVERY_BLOCK_BYTES;
-    let coverages = vec![cov(4, &[0]), cov(4, &[2])];
+    let held = |range| Coverage::from_ranges(Some(range));
+    let coverages = vec![held(0..1), held(2..3)];
     let gap = blocks(0, 4);
     let want = blocks(1, 2) | blocks(3, 4);
-    assert_eq!(uncovered(&gap, total, &coverages), want);
+    assert_eq!(uncovered(&gap, &coverages), want);
     assert!(
-        uncovered(&blocks(0, 1), total, &coverages).is_empty(),
+        uncovered(&blocks(0, 1), &coverages).is_empty(),
         "a covered gap has no uncovered part"
     );
     assert_eq!(
-        uncovered(&gap, total, &[]),
+        uncovered(&gap, &[]),
         gap,
         "with no holder, all of it is uncovered"
     );
+}
+
+/// The gate reads the ranges of the coverages, so a gap of 2^38 blocks costs
+/// what a gap of four does.
+#[test]
+fn a_huge_gap_is_judged_by_its_ranges() {
+    let end = decdn_protocol::num_blocks(u64::MAX);
+    let held = |range| Coverage::from_ranges(Some(range));
+    let coverages = vec![held(0..end / 2), held(end / 2 + 1..end)];
+    assert_eq!(
+        uncovered(&blocks(0, end), &coverages),
+        blocks(end / 2, end / 2 + 1)
+    );
+    assert!(uncovered(&blocks(0, end), &[Coverage::full(end)]).is_empty());
 }
 
 /// The schedule ADR 039 states: 250 ms, doubling, to a 4 s limit.
