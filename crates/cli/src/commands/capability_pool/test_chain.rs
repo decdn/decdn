@@ -144,6 +144,11 @@ impl HeldChain {
         *self.arrivals.borrow()
     }
 
+    /// Answer the read that arrived first of those that wait.
+    pub(crate) fn answer_one(&self) {
+        self.gate.add_permits(1);
+    }
+
     /// Answer every read, those that arrive later included.
     pub(crate) fn answer(&self) {
         self.gate.add_permits(1_000);

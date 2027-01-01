@@ -648,7 +648,7 @@ async fn dns_tells_a_record_from_none_and_from_a_fault() {
 async fn a_full_cache_drops_answers_that_cannot_serve_first() {
     let hosts = CustomHosts::new(Names::of(&[]));
     let kept = |name: &str| {
-        let known = hosts.known.lock().unwrap();
+        let known = &hosts.known.lock().unwrap().by_name;
         known.get(name).map(|k| k.record.clone())
     };
     let keep = |name: &str, record, now| {
@@ -685,7 +685,7 @@ async fn a_full_cache_drops_answers_that_cannot_serve_first() {
     assert_eq!(kept("new.example.com"), Some(Some(ns(7))));
     assert!(kept("stale.example.com").is_some(), "it can still serve");
     assert_eq!(kept("gone.example.com"), None);
-    assert_eq!(hosts.known.lock().unwrap().len(), 2);
+    assert_eq!(hosts.known.lock().unwrap().by_name.len(), 2);
 }
 
 /// A host that a held capability names resolves and refreshes with both
@@ -780,9 +780,61 @@ async fn a_full_cache_still_keeps_a_backed_hosts_answer() {
     for n in 0..2 {
         find_backed(&hosts, &format!("b{n}.example.com"), NOW).await;
     }
-    let known = hosts.known.lock().unwrap();
+    let known = &hosts.known.lock().unwrap().by_name;
     assert!(known.contains_key("last.example.com"), "one place was left");
     assert!(!known.contains_key("past.example.com"), "none was left");
     assert!(known.contains_key("b0.example.com"));
     assert!(known.contains_key("b1.example.com"));
+}
+
+/// A backed host's refresh that is still out when its stale time ends is the
+/// one lookup of the name: a request that comes then waits for it.
+#[tokio::test]
+async fn a_backed_hosts_refresh_and_first_lookup_take_turns() {
+    // Every lookup but the first answers on its third poll.
+    let names = Turns::of(|n| {
+        Box::pin(async move {
+            if n > 0 {
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+            }
+            Ok(vec![if n == 0 { "ns=54" } else { "ns=55" }.to_owned()])
+        })
+    });
+    let hosts = CustomHosts::new(names.clone());
+    assert_eq!(find_backed(&hosts, "www.example.com", NOW).await, www(54));
+    let gone = NOW + NAMED_SECS + STALE_SECS;
+    let mut refresh = Box::pin(find_backed(&hosts, "www.example.com", gone - 1));
+    start(refresh.as_mut());
+    let answers = tokio::join!(refresh, find_backed(&hosts, "www.example.com", gone));
+    assert_eq!(answers, (www(55), www(55)));
+    assert_eq!(names.lookups.load(Ordering::SeqCst), 2);
+}
+
+/// Backed answers past the cache's size walk it once per interval, and those
+/// that can no longer serve are gone after the next walk.
+#[test]
+fn backed_answers_walk_a_full_cache_once_per_interval() {
+    let mut answers = Answers::default();
+    let mut keep = |name: String, now| {
+        remember(&mut answers, name, None, now, true);
+        (answers.swept, answers.by_name.len())
+    };
+    for n in 0..MAX_HOSTS {
+        assert_eq!(keep(format!("h{n}.example.com"), NOW), (0, n + 1));
+    }
+    assert_eq!(
+        keep("a.example.com".to_owned(), NOW + 1),
+        (NOW + 1, MAX_HOSTS + 1)
+    );
+    // The first answers expire here, and the walk is not due yet.
+    let expired = NOW + UNNAMED_SECS;
+    assert_eq!(
+        keep("b.example.com".to_owned(), expired),
+        (NOW + 1, MAX_HOSTS + 2)
+    );
+    assert_eq!(
+        keep("c.example.com".to_owned(), expired + 1),
+        (expired + 1, 2)
+    );
 }

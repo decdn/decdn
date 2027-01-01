@@ -3,6 +3,13 @@ use alloy::signers::local::PrivateKeySigner;
 use super::test_chain::{Chain, open_pool};
 use super::*;
 
+/// The pools [`short_pools`] reports, in the order it does.
+async fn short_of(pool: &PaymentPoolChain, ids: Vec<PoolId>) -> Vec<PoolId> {
+    let short = std::cell::RefCell::new(Vec::new());
+    short_pools(pool, ids, |id| short.borrow_mut().push(id)).await;
+    short.into_inner()
+}
+
 /// The chain state of a pool owned by `owner`, for a key that is no issuer.
 const fn owned_by(owner: Address) -> PoolSigner {
     PoolSigner {
@@ -322,7 +329,7 @@ async fn the_short_pools_are_those_that_cover_no_capability() {
     }
     let server = chain.serve().await;
     pools[0].rpc_url = server.uri();
-    let mut short = short_pools(&pools[0], (1..=6).map(id).collect()).await;
+    let mut short = short_of(&pools[0], (1..=6).map(id).collect()).await;
     short.sort();
     assert_eq!(short, [id(1), id(3), id(4)]);
     assert_eq!(server.received_requests().await.unwrap().len(), 6);
@@ -336,7 +343,7 @@ async fn an_unreadable_chain_shows_no_short_pool() {
     let log = crate::logging::test_support::CapturedLog::default();
     let _guard = log.install();
     let ids = (1..=6).map(PoolId::repeat_byte).collect();
-    assert!(short_pools(&pools[0], ids).await.is_empty());
+    assert!(short_of(&pools[0], ids).await.is_empty());
     let text = log.text();
     let warned: Vec<&str> = text.lines().filter(|l| l.contains("WARN")).collect();
     assert_eq!(warned.len(), 1, "{text}");
@@ -350,7 +357,7 @@ async fn four_pools_of_a_contract_are_read_at_a_time() {
     let chain = Chain::holding(owner.address(), &[]).serve_held().await;
     pools[0].rpc_url = chain.url.clone();
     let ids = (1..=10).map(PoolId::repeat_byte).collect();
-    let (short, ()) = tokio::join!(short_pools(&pools[0], ids), async {
+    let (short, ()) = tokio::join!(short_of(&pools[0], ids), async {
         chain.arrived(4).await;
         // A fifth read that was sent too arrives within this time.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;

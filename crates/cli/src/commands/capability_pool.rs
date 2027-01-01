@@ -216,12 +216,14 @@ const fn remaining(state: &PaymentPool::Pool) -> u64 {
 /// How many pools of one contract [`short_pools`] reads at once.
 const POOL_READS_AT_ONCE: usize = 4;
 
-/// Which of the pools `ids` on `pool`'s contract hold too little for any
-/// capability, or are not open ([`capability_slots`]), with one read of each.
-/// A pool whose read fails, or that the answer does not know, is not among
-/// them: an RPC backend that lags shows nothing about it. One log line names
-/// how many reads failed, and why one of them did.
-pub(crate) async fn short_pools(pool: &PaymentPoolChain, ids: Vec<PoolId>) -> Vec<PoolId> {
+/// Read each of the pools `ids` on `pool`'s contract once, and call `short`
+/// with each that holds too little for any capability, or is not open
+/// ([`capability_slots`]), as its read answers: a read that hangs delays no
+/// other pool's answer but those that wait for its place. `short` does not
+/// hear of a pool whose read fails, or that the answer does not know: an RPC
+/// backend that lags shows nothing about it. One log line names how many reads
+/// failed, and why one of them did.
+pub(crate) async fn short_pools(pool: &PaymentPoolChain, ids: Vec<PoolId>, short: impl Fn(PoolId)) {
     let held = ids.len();
     let unread = |unread: usize, example: &anyhow::Error| {
         tracing::warn!(
@@ -237,34 +239,32 @@ pub(crate) async fn short_pools(pool: &PaymentPoolChain, ids: Vec<PoolId>) -> Ve
         Ok(rpc) => rpc,
         Err(e) => {
             unread(held, &e);
-            return Vec::new();
+            return;
         }
     };
     let contract = &PaymentPool::new(pool.deployment.payment_pool, rpc);
-    let reads: Vec<anyhow::Result<Option<PoolId>>> = futures_util::stream::iter(ids)
+    let reads = futures_util::stream::iter(ids)
         .map(|id| async move {
             let read = contract.getPool(id);
             let state = tokio::time::timeout(READ_TIMEOUT, read.call())
                 .await
                 .map_err(|_| anyhow::anyhow!("the pool read timed out"))??;
-            let short = !state.owner.is_zero() && capability_slots(remaining(&state)) == 0;
-            Ok(short.then_some(id))
+            let covers_none = !state.owner.is_zero() && capability_slots(remaining(&state)) == 0;
+            anyhow::Ok(covers_none.then_some(id))
         })
-        .buffer_unordered(POOL_READS_AT_ONCE)
-        .collect()
-        .await;
-    let mut short = Vec::new();
+        .buffer_unordered(POOL_READS_AT_ONCE);
+    let mut reads = std::pin::pin!(reads);
     let mut failed = Vec::new();
-    for read in reads {
+    while let Some(read) = reads.next().await {
         match read {
-            Ok(id) => short.extend(id),
+            Ok(Some(id)) => short(id),
+            Ok(None) => {}
             Err(e) => failed.push(e),
         }
     }
     if let Some(example) = failed.first() {
         unread(failed.len(), example);
     }
-    short
 }
 
 /// What the chain shows at `now` about `grant`, a capability a gateway holds

@@ -464,13 +464,19 @@ async fn the_pending_key_answers_anyone_until_a_capability_claims_it() {
     assert_eq!(pending_address(&gateway).await, next);
 }
 
+/// The signing hash of the capability `grant` carries, which its terms name.
+fn hash_of(grant: &CapabilityGrant) -> alloy::primitives::B256 {
+    let capability = grant.to_signed_capability().capability;
+    capability.signing_hash(&TEST_POOL.voucher_domain())
+}
+
 /// Terms that pay for any request, with a well-formed signature that no key
 /// of the tests made.
 fn any_terms() -> serde_json::Value {
     let signer = PrivateKeySigner::random();
     let domain = terms_domain(TEST_POOL.chain_id, TEST_POOL.payment_pool);
     let (zero, limits) = (alloy::primitives::B256::ZERO, Limits::default());
-    let terms = SignedTerms::sign(&signer, Address::ZERO, zero, Hosts::Any, limits, &domain);
+    let terms = SignedTerms::sign(&signer, zero, Hosts::Any, limits, &domain);
     serde_json::to_value(terms.unwrap()).unwrap()
 }
 
@@ -5549,7 +5555,7 @@ async fn the_terms_are_checked_before_the_chain_is_read() {
         challenge_above_mb: None,
     };
     let sign = |by: &PrivateKeySigner, hosts: Hosts| {
-        SignedTerms::sign(by, grant.signer, grant.pool_id, hosts, limits, &domain).unwrap()
+        SignedTerms::sign(by, hash_of(&grant), hosts, limits, &domain).unwrap()
     };
     let www = || Hosts::Named(vec!["www.example.com".to_owned()]);
 
@@ -5566,13 +5572,18 @@ async fn the_terms_are_checked_before_the_chain_is_read() {
     }
 
     // Terms the capability's own key signed, with one of them changed since,
-    // are refused as another key's are.
+    // or for another capability of the same key and pool, are refused as
+    // another key's are.
+    let mut earlier = grant.clone();
+    earlier.expiry -= 1;
+    let earlier =
+        SignedTerms::sign(&owner, hash_of(&earlier), Hosts::Any, limits, &domain).unwrap();
     let mut widened = sign(&owner, www());
     widened.hosts = Hosts::Any;
     let mut raised = sign(&owner, www());
     raised.max_blob_mb = None;
     let foreign = sign(&PrivateKeySigner::random(), Hosts::Any);
-    for terms in [foreign, widened, raised] {
+    for terms in [foreign, widened, raised, earlier] {
         let (status, body) = put_terms(&gateway, &grant, serde_json::json!(terms)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert!(
@@ -5611,13 +5622,11 @@ fn signed_any(
         expiry: now_secs() + 86_400,
     };
     let token = capability.sign(owner, &TEST_POOL.voucher_domain()).unwrap();
+    let grant = CapabilityGrant::from_signed_capability(&token);
     let domain = terms_domain(TEST_POOL.chain_id, TEST_POOL.payment_pool);
     let limits = Limits::default();
-    let terms = SignedTerms::sign(owner, signer, pool_id, Hosts::Any, limits, &domain).unwrap();
-    (
-        CapabilityGrant::from_signed_capability(&token),
-        serde_json::to_value(terms).unwrap(),
-    )
+    let terms = SignedTerms::sign(owner, hash_of(&grant), Hosts::Any, limits, &domain).unwrap();
+    (grant, serde_json::to_value(terms).unwrap())
 }
 
 /// A pool registers a capability only when its balance covers the
@@ -5807,7 +5816,7 @@ async fn a_capability_registered_during_the_read_of_its_pool_stays() {
                 let mut tried = Vec::new();
                 assert!(gateway.next_pays(&paying, None, false, &mut tried).await);
             } else {
-                gateway.check_pools().await;
+                gateway.check_pools(&gateway.chain.payment_pools[0]).await;
             }
         };
         let ((), later) = tokio::join!(read, async {
@@ -5821,8 +5830,104 @@ async fn a_capability_registered_during_the_read_of_its_pool_stays() {
     }
 }
 
+/// A short pool loses its capabilities when its own read answers, while the
+/// read of another pool on the contract still hangs.
+#[tokio::test]
+async fn a_short_pool_waits_for_no_other_read() {
+    let owner = PrivateKeySigner::random();
+    let id = alloy::primitives::B256::repeat_byte;
+    let pools = [(id(1), 1_000_000), (id(2), 1_000_000)];
+    let chain = Chain::holding(owner.address(), &pools).serve_held().await;
+    let gateway = gateway_on_chain(&chain.url, NoPulls).await;
+    for pool in [1, 2] {
+        hold_signed(&gateway, &owner, pool);
+    }
+    tokio::join!(
+        gateway.check_pools(&gateway.chain.payment_pools[0]),
+        async {
+            chain.arrived(2).await;
+            chain.answer_one();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while held_now(&gateway).len() > 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the answered read waits for the other");
+            chain.answer();
+        }
+    );
+    assert_eq!(held_now(&gateway), []);
+}
+
+/// A contract whose reads time out delays no check of another: each contract
+/// waits its own interval.
+#[tokio::test]
+async fn a_slow_contract_delays_no_check_of_another() {
+    let owner = PrivateKeySigner::random();
+    let id = alloy::primitives::B256::repeat_byte(1);
+    let slow = Chain::holding(owner.address(), &[(id, 2_000_000)])
+        .serve_held()
+        .await;
+    let well = Chain::holding(owner.address(), &[(id, 2_000_000)])
+        .serve()
+        .await;
+    let mut gateway = gateway_on_chain(&slow.url, NoPulls).await;
+    let other = Deployment {
+        chain_id: TEST_POOL.chain_id + 1,
+        payment_pool: Address::repeat_byte(0x77),
+    };
+    let pools = &mut Arc::get_mut(&mut gateway).unwrap().chain.payment_pools;
+    pools.push(decdn_client::session::PaymentPoolChain {
+        rpc_url: well.uri(),
+        deployment: other,
+    });
+    hold_signed(&gateway, &owner, 1);
+    {
+        let mut delegates = gateway.delegates();
+        let signer = delegates.pending();
+        let matched = MatchedPool {
+            deployment: other,
+            ..RICH_POOL
+        };
+        let held = grant(signer, 1, u64::MAX);
+        delegates
+            .register(held, matched, None, Limits::default())
+            .unwrap();
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serving = {
+        let gateway = Arc::clone(&gateway);
+        tokio::spawn(async move {
+            serve(&gateway, &listener, async {
+                let _ = stopped.await;
+            })
+            .await;
+        })
+    };
+    for pass in 1..=2 {
+        // Let the waits start, then end them. The second end is also past the
+        // time the slow contract's read has.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::pause();
+        tokio::time::advance(POOL_CHECK_INTERVAL).await;
+        tokio::time::resume();
+        slow.arrived(1).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while well.received_requests().await.unwrap().len() < pass {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the slow contract's reads delay the other contract's check");
+    }
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
 /// A pass reads each pool on its own contract, one pool id on two contracts
-/// included, and a contract whose RPC does not answer holds up no other.
+/// included.
 #[tokio::test]
 async fn a_pass_checks_each_contract_by_itself() {
     let owner = PrivateKeySigner::random();
@@ -5870,18 +5975,14 @@ async fn a_pass_checks_each_contract_by_itself() {
         keys.sort();
         keys
     };
-    tokio::join!(gateway.check_pools(), async {
-        here.arrived(2).await;
-        let left = sorted(held[..3].to_vec());
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while held_now(&gateway) != left {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the contract that answers waits for the other");
-        here.answer();
-    });
+    let [first, second] = &gateway.chain.payment_pools[..] else {
+        panic!("the gateway has two contracts");
+    };
+    gateway.check_pools(second).await;
+    assert_eq!(held_now(&gateway), sorted(held[..3].to_vec()));
+    assert_eq!(here.reads(), 0);
+    here.answer();
+    gateway.check_pools(first).await;
     assert_eq!(held_now(&gateway), sorted(held[1..3].to_vec()));
     assert_eq!(here.reads(), 2);
     assert_eq!(there.received_requests().await.unwrap().len(), 2);
@@ -6886,18 +6987,6 @@ fn pays_last(gateway: &Gateway, pool: u8, signer: Address, host: Option<&str>) -
     gateway.delegates().demoted(&(TEST_POOL, id, signer), host)
 }
 
-/// Wait until `signer`'s capability from `pool` pays last on `host`, or has
-/// its place, as `last` says.
-async fn await_last(gateway: &Gateway, pool: u8, signer: Address, host: Option<&str>, last: bool) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while pays_last(gateway, pool, signer, host) != last {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
-}
-
 /// Wait until nothing but the test holds `gateway`: every pull has ended, and
 /// so has every task that waited for one.
 async fn settled(gateway: &Arc<Gateway>) {
@@ -7007,7 +7096,10 @@ async fn a_funding_stop_mid_body_puts_the_capability_last() {
     let response = Arc::clone(&gateway).handle(req).await;
     assert_eq!(response.status(), StatusCode::OK);
     response.into_body().collect().await.unwrap_err();
-    await_last(&gateway, 1, first, None, true).await;
+    assert!(
+        pays_last(&gateway, 1, first, None),
+        "it is last once the client hears of the stop"
+    );
     purses.take();
     served(&gateway, "decdn.test", &raw).await;
     assert_eq!(purses.take(), [second]);
@@ -7286,7 +7378,7 @@ async fn a_body_dropped_at_its_length_counts_as_paid() {
 /// With every DNS lookup of the minute spent, a custom host that a held
 /// capability names still resolves, as a `Host` and in `/_host`. One with a
 /// DNS record alone waits, and so does one that an unscoped capability could
-/// pay for.
+/// pay for, and one that only a capability about to expire names.
 #[tokio::test]
 async fn a_host_a_capability_names_resolves_with_the_lookups_spent() {
     let names = Names::of(&[
@@ -7295,6 +7387,7 @@ async fn a_host_a_capability_names_resolves_with_the_lookups_spent() {
         ("stranger0.example.com", 7),
         ("stranger1.example.com", 7),
         ("stranger2.example.com", 7),
+        ("brief.example.com", 7),
     ]);
     let (gateway, _logs, _) = public_gateway_naming(names).await;
     hold(
@@ -7304,6 +7397,20 @@ async fn a_host_a_capability_names_resolves_with_the_lookups_spent() {
     );
     hold_on(&gateway, 1, &["www.example.com", "check.example.com"]);
     hold_on(&gateway, 2, &[]);
+    {
+        let mut delegates = gateway.delegates();
+        let signer = delegates.pending();
+        let expiry = now_secs() + EXPIRY_MARGIN_SECS + custom_host::UNNAMED_SECS;
+        let brief = grant(signer, 3, expiry);
+        delegates
+            .register(
+                brief,
+                RICH_POOL,
+                hosts(&["brief.example.com"]),
+                Limits::default(),
+            )
+            .unwrap();
+    }
     // A round counts only when no minute turned in it.
     let mut n = 0;
     for stranger in ["stranger0", "stranger1", "stranger2"] {
@@ -7321,8 +7428,10 @@ async fn a_host_a_capability_names_resolves_with_the_lookups_spent() {
         let checked = request(&gateway, "decdn.test", check, &[]).await;
         assert_eq!(checked.status, StatusCode::OK, "{}", checked.body);
         let stranger = request(&gateway, &format!("{stranger}.example.com"), "/", &[]).await;
+        let brief = request(&gateway, "brief.example.com", "/", &[]).await;
         if now_secs() / 60 == spent {
             assert_eq!(stranger.status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(brief.status, StatusCode::TOO_MANY_REQUESTS);
             return;
         }
     }

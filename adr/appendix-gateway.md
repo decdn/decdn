@@ -127,7 +127,9 @@ names the balance, the necessary balance, and the missing amount.
 | 11.00 USDC | 100 |
 
 The gateway reads each pool that it holds a capability from again every 10
-minutes, one time for all capabilities of the pool. It drops all capabilities
+minutes, one time for all capabilities of the pool. Each payment contract has
+its own interval, so a slow RPC of one contract delays no check of another. The
+gateway drops all capabilities
 of a pool that is not open or that has less than 1.10 USDC left. A failed
 read drops nothing. A closed pool gives its USDC back only after the
 [grace window](003-payments.md#redemption-and-close), which each deployment
@@ -204,10 +206,12 @@ terms of a capability state its scope and its size limits. They are an
 EIP-712 record:
 
 ```text
-CapabilityTerms(address signer,bytes32 poolId,bool anyHost,string[] hosts,uint64[] maxBlobMb,uint64[] challengeAboveMb)
+CapabilityTerms(bytes32 capability,bool anyHost,string[] hosts,uint64[] maxBlobMb,uint64[] challengeAboveMb)
 ```
 
-`anyHost` is true, with no `hosts`, for a capability that pays for any
+`capability` is the EIP-712 signing hash of the capability
+([ADR 003](003-payments.md#capability-delegation)): the digest that the capability's own signature
+is over. `anyHost` is true, with no `hosts`, for a capability that pays for any
 content. Otherwise the terms name 1 to 16 hosts. Each host is a lowercase DNS
 name, with no port and no wildcard: a [custom host](#custom-hosts) such as
 `www.example.com`, or a namespace host such as `54.decdn.link`. Each size
@@ -215,8 +219,9 @@ limit is an array of one value, or an empty array when the terms set none.
 
 The domain is `decdn-capability-terms`, version `1`, with the payment chain
 id and the `PaymentPool` address of the capability's pool as
-`verifyingContract`. `signer` and `poolId` name the capability, so the terms
-do not move to another capability. The signature must recover the key that
+`verifyingContract`. The signing hash covers the key, the pool, the cap and the
+expiry of the capability, so the terms do not move to another capability, also
+not to one for the same key and pool. The signature must recover the key that
 signed the capability: the pool's on-chain owner, or an issuer.
 `PUT /_capability` carries the terms as JSON, and an absent field is an
 absent limit:
@@ -436,13 +441,17 @@ hostname that resolves to the gateway.
 - **Funded names.** A name that the [terms](#scope) of a held capability
   name is a funded name. Its lookups and its refreshes take from no budget,
   so it never gets a 429, and strangers cannot keep it from its first lookup.
-  One lookup of a funded name runs at a time, and requests that arrive
+  One lookup or refresh of a funded name runs at a time, and requests that arrive
   together wait for the same one. The gateway keeps each answer as it keeps
   any other, so a funded name costs at most one lookup per minute. A name
   becomes a funded name only with USDC behind it: a capability names at most
   16 hosts, and its pool must have 0.10 USDC left for it when it registers.
   After that, the pool must only stay open with 1.10 USDC left
-  ([What a gateway holds](#what-a-gateway-holds)). A host that only an
+  ([What a gateway holds](#what-a-gateway-holds)). The gateway must also hold
+  the capability for 1 minute more. In the last minute before the gateway drops
+  an expiring capability, its hosts use the budgets. Thus capabilities with a
+  short life give no more lookups without a budget than capabilities with a
+  long life. A host that only an
   `"any"` capability pays for is not a funded name, because nothing signed
   tells it from a made-up name.
 - **Budget.** The gateway makes at most 60 lookups per minute for other

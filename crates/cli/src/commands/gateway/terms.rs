@@ -5,19 +5,21 @@
 //! capability spends on:
 //!
 //! ```text
-//! CapabilityTerms(address signer,bytes32 poolId,bool anyHost,string[] hosts,uint64[] maxBlobMb,uint64[] challengeAboveMb)
+//! CapabilityTerms(bytes32 capability,bool anyHost,string[] hosts,uint64[] maxBlobMb,uint64[] challengeAboveMb)
 //! ```
 //!
-//! `anyHost` is true, with no `hosts`, for a capability that pays for any
+//! `capability` is the EIP-712 signing hash of the capability, the digest its
+//! own signature is over. `anyHost` is true, with no `hosts`, for a capability that pays for any
 //! request. Each size limit is an array of one value, or an empty one when
 //! the terms set none: a `challengeAboveMb` of 0 asks for a challenge at every
 //! cache miss, and an absent one takes the gateway's threshold.
 //!
 //! The domain is `decdn-capability-terms` version `1` with the chain id and
 //! the `PaymentPool` as `verifyingContract`, so terms signed for one
-//! deployment mean nothing on another. The record names the delegate key and
-//! the pool of one capability, so it binds to that capability alone. The
-//! gateway takes terms whose signature recovers the key that signed the
+//! deployment mean nothing on another. The signing hash covers every field of
+//! the capability, so the terms bind to that capability alone: another one for
+//! the same delegate key and pool, with another cap or expiry, needs terms of
+//! its own. The gateway takes terms whose signature recovers the key that signed the
 //! capability: the pool's on-chain owner or one of its issuers. Every node
 //! paid with a capability can read its token, so the signature is what keeps
 //! a token that is registered again under the terms its signer chose.
@@ -43,8 +45,7 @@ mod sol_types {
     alloy::sol! {
         #[allow(non_snake_case, missing_debug_implementations)]
         struct CapabilityTerms {
-            address signer;
-            bytes32 poolId;
+            bytes32 capability;
             bool anyHost;
             string[] hosts;
             uint64[] maxBlobMb;
@@ -141,8 +142,8 @@ pub(crate) struct Limits {
 
 /// The terms as `PUT /_capability` carries them beside the capability:
 /// `{"hosts", "max_blob_mb"?, "challenge_above_mb"?, "signature"}`, with the
-/// 65-byte `r‖s‖v` signature as `0x` hex. The delegate key and the pool come
-/// from the capability they are registered with.
+/// 65-byte `r‖s‖v` signature as `0x` hex. The signed capability hash comes from
+/// the capability they are registered with.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SignedTerms {
@@ -155,8 +156,8 @@ pub(crate) struct SignedTerms {
     /// clearance; absent to take `--challenge-above-mb`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) challenge_above_mb: Option<u64>,
-    /// The EIP-712 signature over the delegate key, the pool and every other
-    /// field, by the key that signed the capability.
+    /// The EIP-712 signature over the capability's signing hash and every
+    /// other field, by the key that signed the capability.
     pub(crate) signature: Bytes,
 }
 
@@ -194,16 +195,9 @@ pub(crate) fn check_hosts(hosts: &[String]) -> Result<(), String> {
     }
 }
 
-fn signing_hash(
-    signer: Address,
-    pool: B256,
-    hosts: &Hosts,
-    limits: Limits,
-    domain: &Eip712Domain,
-) -> B256 {
+fn signing_hash(capability: B256, hosts: &Hosts, limits: Limits, domain: &Eip712Domain) -> B256 {
     sol_types::CapabilityTerms {
-        signer,
-        poolId: pool,
+        capability,
         anyHost: matches!(hosts, Hosts::Any),
         hosts: hosts.names().to_vec(),
         maxBlobMb: limits.max_blob_mb.into_iter().collect(),
@@ -213,22 +207,21 @@ fn signing_hash(
 }
 
 impl SignedTerms {
-    /// Sign the terms of the capability of delegate `signer` on `pool`, which
-    /// pays for `hosts` within `limits`, with the capability's own signing key
-    /// `owner` under `domain`.
+    /// Sign the terms of the capability whose signing hash is `capability`,
+    /// which pays for `hosts` within `limits`, with the capability's own
+    /// signing key `owner` under `domain`.
     ///
     /// # Errors
     ///
     /// The signer's own error.
     pub(crate) fn sign<S: SignerSync>(
         owner: &S,
-        signer: Address,
-        pool: B256,
+        capability: B256,
         hosts: Hosts,
         limits: Limits,
         domain: &Eip712Domain,
     ) -> Result<Self, alloy::signers::Error> {
-        let hash = signing_hash(signer, pool, &hosts, limits, domain);
+        let hash = signing_hash(capability, &hosts, limits, domain);
         let signature = owner.sign_hash_sync(&hash)?;
         Ok(Self {
             hosts,
@@ -261,16 +254,15 @@ impl SignedTerms {
         }
     }
 
-    /// The address that signed these terms for delegate `signer` on `pool`
-    /// under `domain`.
+    /// The address that signed these terms under `domain` for the capability
+    /// whose signing hash is `capability`.
     ///
     /// # Errors
     ///
     /// [`MalformedSignature`]: the bytes are no signature, or a high-`s` one.
     pub(crate) fn owner(
         &self,
-        signer: Address,
-        pool: B256,
+        capability: B256,
         domain: &Eip712Domain,
     ) -> Result<Address, MalformedSignature> {
         let signature =
@@ -278,7 +270,7 @@ impl SignedTerms {
         if decdn_incentive::sig_canon::is_high_s(&signature) {
             return Err(MalformedSignature);
         }
-        let hash = signing_hash(signer, pool, &self.hosts, self.limits(), domain);
+        let hash = signing_hash(capability, &self.hosts, self.limits(), domain);
         signature
             .recover_address_from_prehash(&hash)
             .map_err(|_| MalformedSignature)

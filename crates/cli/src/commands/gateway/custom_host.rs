@@ -24,15 +24,19 @@
 //! [`LOOKUPS_PER_MINUTE`]. So a flood of made-up `Host` values costs the
 //! resolver a bounded load, and takes no refresh from a host that works.
 //!
-//! A host that the terms of a held capability name takes from neither budget:
-//! a name joins these only with money behind it. A capability registers only
+//! A host that the terms of a held capability name takes from neither budget,
+//! while the gateway holds that capability for [`UNNAMED_SECS`] more: a name
+//! joins these only with money behind it. A capability registers only
 //! when its pool has 0.10 USDC left for it and for each one the gateway holds
 //! from the pool, above the nodes' reserve, and it names at most
 //! [`super::terms::MAX_HOSTS`] hosts. After that, its pool only has to be open
 //! and cover one capability, or the gateway drops it ([`super::delegates`]).
 //! One lookup of such a name runs at a time, and its answer is kept as any
-//! other is, so a name costs at most one lookup per [`UNNAMED_SECS`]. Strangers therefore cannot keep a paid host
-//! from its first lookup. A host that only unscoped capabilities pay for
+//! other is, so a name costs at most one lookup per [`UNNAMED_SECS`]. An
+//! expiring capability that frees its place for the next one held it for as
+//! long after the last lookup it exempted, so short-lived capabilities name no
+//! more hosts in a minute than lasting ones. Strangers therefore cannot keep a
+//! paid host from its first lookup. A host that only unscoped capabilities pay for
 //! shares the budgets: nothing signed tells its name from a made-up one.
 //!
 //! A changed or removed record takes effect at the first refresh after the
@@ -175,8 +179,16 @@ impl Known {
     }
 }
 
-/// The cached answers, by DNS name.
-type Cache = Mutex<HashMap<String, Known>>;
+/// The cached answers.
+#[derive(Debug, Default)]
+struct Answers {
+    /// By DNS name.
+    by_name: HashMap<String, Known>,
+    /// When those that can no longer serve were last dropped.
+    swept: u64,
+}
+
+type Cache = Mutex<Answers>;
 
 /// What to do for a name, from its cached answer.
 enum Next {
@@ -200,9 +212,9 @@ pub(super) struct CustomHosts {
     known: Arc<Cache>,
     budget: Budget,
     refreshes: Budget,
-    /// The first lookups of names that a held capability names: whoever
-    /// holds a name's lock looks it up.
-    firsts: Flights<String, tokio::sync::Mutex<()>>,
+    /// The lookups of names that a held capability names, refreshes
+    /// included: whoever holds a name's lock looks it up.
+    turns: Flights<String, tokio::sync::Mutex<()>>,
 }
 
 /// DNS lookups per minute, with one warning in each minute that spends them.
@@ -261,7 +273,7 @@ impl CustomHosts {
                 REFRESHES_PER_MINUTE,
                 "custom host refreshes for this minute are spent; serving expired answers",
             ),
-            firsts: Flights::default(),
+            turns: Flights::default(),
         }
     }
 
@@ -280,21 +292,17 @@ impl CustomHosts {
             return Resolved::Unnamed;
         };
         let backed = backed(&name);
+        // A request that held the lock before this one kept its answer, so
+        // what to do is read under the lock.
+        let turn = if backed && !self.serves(&name, now) {
+            Some(self.turns.get(name.clone()).lock_owned().await)
+        } else {
+            None
+        };
         let record = match self.next(&name, now, backed) {
             Next::Serve(record) => record,
-            Next::Refresh(expired) => self.detached(&name, now, backed, expired, None).await,
-            Next::LookUp if backed => {
-                let turn = self.firsts.get(name.clone()).lock_owned().await;
-                // A request that held the lock before this one kept its
-                // answer.
-                match self.next(&name, now, backed) {
-                    Next::Serve(record) => record,
-                    Next::Refresh(expired) => {
-                        self.detached(&name, now, backed, expired, Some(turn)).await
-                    }
-                    Next::LookUp => self.detached(&name, now, backed, None, Some(turn)).await,
-                }
-            }
+            Next::Refresh(expired) => self.detached(&name, now, backed, expired, turn).await,
+            Next::LookUp if backed => self.detached(&name, now, backed, None, turn).await,
             Next::LookUp => {
                 if let Err(retry) = self.budget.take(now) {
                     return Resolved::Busy(retry);
@@ -339,12 +347,25 @@ impl CustomHosts {
         })
     }
 
+    /// Whether the cached answer for `name` serves at `now` with no lookup.
+    fn serves(&self, name: &str, now: u64) -> bool {
+        let answers = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        answers
+            .by_name
+            .get(name)
+            .is_some_and(|k| now < k.serves_until() && now < k.refresh_at)
+    }
+
     /// What to do for `name` at `now`. A [`Next::Refresh`] takes the host's
     /// lease under the same lock hold that finds it free, so one refresh of a
     /// host runs at a time.
     fn next(&self, name: &str, now: u64, backed: bool) -> Next {
-        let mut hosts = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(known) = hosts.get_mut(name).filter(|k| now < k.serves_until()) else {
+        let mut answers = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(known) = answers
+            .by_name
+            .get_mut(name)
+            .filter(|k| now < k.serves_until())
+        else {
             return Next::LookUp;
         };
         let record = known.record.clone();
@@ -361,8 +382,11 @@ impl CustomHosts {
 }
 
 /// Whether the last answer kept for `name` names a namespace, however old.
-fn was_named(hosts: &HashMap<String, Known>, name: &str) -> bool {
-    hosts.get(name).is_some_and(|k| k.record.is_some())
+fn was_named(answers: &Answers, name: &str) -> bool {
+    answers
+        .by_name
+        .get(name)
+        .is_some_and(|k| k.record.is_some())
 }
 
 /// What `txt`, the lookup of `name`'s record, names. Keeps the answer in
@@ -383,8 +407,8 @@ async fn look_up(
     match records {
         Ok(records) => {
             let record = named(&records);
-            let mut hosts = known.lock().unwrap_or_else(PoisonError::into_inner);
-            if record.is_none() && was_named(&hosts, &name) {
+            let mut answers = known.lock().unwrap_or_else(PoisonError::into_inner);
+            if record.is_none() && was_named(&answers, &name) {
                 // The count tells a deleted record from one with a mistake.
                 tracing::info!(
                     host = %name,
@@ -392,7 +416,7 @@ async fn look_up(
                     "custom host no longer names a namespace in DNS; refusing it"
                 );
             }
-            remember(&mut hosts, name, record.clone(), now, backed);
+            remember(&mut answers, name, record.clone(), now, backed);
             record
         }
         Err(e) => fail(&known, name, &e, now, backed),
@@ -412,8 +436,9 @@ fn fail(
     let error = sanitize_err_chain(error);
     // One hold of the lock, so an answer another request stores meanwhile is
     // seen here or replaces this one.
-    let mut hosts = known.lock().unwrap_or_else(PoisonError::into_inner);
-    let held = hosts
+    let mut answers = known.lock().unwrap_or_else(PoisonError::into_inner);
+    let held = answers
+        .by_name
         .get_mut(&name)
         .filter(|k| now < k.serves_until())
         .and_then(|k| {
@@ -423,7 +448,7 @@ fn fail(
     if held.is_some() {
         tracing::warn!(host = %name, %error, "custom host lookup failed; serving its last answer");
     } else {
-        if was_named(&hosts, &name) {
+        if was_named(&answers, &name) {
             tracing::warn!(
                 host = %name,
                 %error,
@@ -432,17 +457,19 @@ fn fail(
         } else {
             tracing::debug!(host = %name, %error, "custom host lookup failed");
         }
-        remember(&mut hosts, name, None, now, backed);
+        remember(&mut answers, name, None, now, backed);
     }
     held
 }
 
 /// Keep the answer for `name` from `now`, in place of any it has. A full
-/// cache first drops the answers that can no longer serve. When there are
-/// none, it keeps a new answer only for a `backed` host, one a held
-/// capability names.
+/// cache first drops the answers that can no longer serve. If it stays full,
+/// it keeps a new answer only for a `backed` host, one a held capability
+/// names. A walk over the cache follows each new name that is not backed,
+/// which the lookup budget bounds, and for backed ones runs once per
+/// [`UNNAMED_SECS`].
 fn remember(
-    hosts: &mut HashMap<String, Known>,
+    answers: &mut Answers,
     name: String,
     record: Option<HostRecord>,
     now: u64,
@@ -453,8 +480,12 @@ fn remember(
     } else {
         UNNAMED_SECS
     };
+    let hosts = &mut answers.by_name;
     if hosts.len() >= MAX_HOSTS && !hosts.contains_key(&name) {
-        hosts.retain(|_, k| now < k.serves_until());
+        if !backed || now >= answers.swept.saturating_add(UNNAMED_SECS) {
+            hosts.retain(|_, k| now < k.serves_until());
+            answers.swept = now;
+        }
         if !backed && hosts.values().filter(|k| !k.backed).count() >= MAX_HOSTS {
             return;
         }

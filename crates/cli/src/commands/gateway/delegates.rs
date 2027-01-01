@@ -185,6 +185,15 @@ impl Registered {
         }
     }
 
+    /// Whether `select` lets it pay.
+    fn pays_for(&self, select: Select<'_>) -> bool {
+        match (select, &self.hosts) {
+            (Select::Every, _) | (_, None) => true,
+            (Select::Host(host), Some(hosts)) => hosts.iter().any(|h| h == host),
+            (Select::Unscoped, Some(_)) => false,
+        }
+    }
+
     /// Its turn among those that pay last on `host`, or `None` when it has
     /// its place there.
     #[expect(clippy::ref_option, reason = "the key type of `demoted`")]
@@ -235,9 +244,7 @@ pub(super) struct Delegates {
     /// The capabilities that pay last on a host ([`Select::host`]), by
     /// their turn: each funding stop takes the next one.
     demoted: HashMap<Option<String>, BTreeMap<u64, u64>>,
-    /// The capabilities that pay last on every host, by their turn. Only an
-    /// unscoped one pays on more than [`MAX_HOSTS`] hosts, so each of these
-    /// may pay for any request.
+    /// The capabilities that pay last on every host, by their turn.
     last: BTreeMap<u64, u64>,
     /// The turn the next funding stop takes.
     turns: u64,
@@ -435,7 +442,9 @@ impl Delegates {
                 on_host
                     .chain(&self.last)
                     .filter_map(|(turn, order)| Some((turn, self.capabilities.get(order)?)))
-                    .filter(|(_, r)| untried(r))
+                    // A stop can come from a pull that an earlier capability
+                    // of the same key and pool paid for, under other terms.
+                    .filter(|(_, r)| r.pays_for(select) && untried(r))
                     .min_by_key(|&(turn, _)| turn)
                     .map(|(_, r)| r)
             })
@@ -580,10 +589,15 @@ impl Delegates {
         orders.len()
     }
 
-    /// Whether the terms of a held capability name `host`, a lowercase DNS
-    /// name.
-    pub(super) fn names_host(&self, host: &str) -> bool {
-        self.by_scope.contains_key(&Some(host.to_owned()))
+    /// Whether the terms of a held capability that expires more than
+    /// `held_for` seconds after `now` name `host`, a lowercase DNS name.
+    pub(super) fn names_host(&self, host: &str, now: u64, held_for: u64) -> bool {
+        self.by_scope
+            .get(&Some(host.to_owned()))
+            .into_iter()
+            .flatten()
+            .filter_map(|order| self.capabilities.get(order))
+            .any(|r| !inside_capability_expiry_margin(r.grant.expiry, held_for, now))
     }
 
     /// Every capability, in registration order.

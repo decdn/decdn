@@ -78,13 +78,14 @@ impl Terms {
         expiry: u64,
     ) -> anyhow::Result<Issued> {
         let domain = deployment.voucher_domain();
-        let signed = Capability {
+        let capability = Capability {
             signer: delegate,
             spending_cap: self.cap,
             pool_id: self.pool_id,
             expiry,
-        }
-        .sign(keystore, &domain)?;
+        };
+        let capability_hash = capability.signing_hash(&domain);
+        let signed = capability.sign(keystore, &domain)?;
         let token = CapabilityGrant::from_signed_capability(&signed).to_token();
         // The key the node will recover from the token is the keystore that
         // just signed it, so decoding the token doubles as a codec round-trip
@@ -105,8 +106,7 @@ impl Terms {
         let domain = terms_domain(deployment.chain_id, deployment.payment_pool);
         let registration = hosts
             .map(|hosts| {
-                let (pool, limits) = (self.pool_id, self.limits);
-                SignedTerms::sign(keystore, delegate, pool, hosts, limits, &domain)
+                SignedTerms::sign(keystore, capability_hash, hosts, self.limits, &domain)
                     .context("sign the capability's terms")
                     .map(|terms| RegisterRequest {
                         capability: token.clone(),

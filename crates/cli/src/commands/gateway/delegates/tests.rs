@@ -647,3 +647,45 @@ fn a_dropped_capability_leaves_no_turn() {
         assert!(delegates.last.is_empty(), "{:?}", delegates.last);
     }
 }
+
+/// A stop can come late, from a pull that an earlier capability of the same
+/// key and pool paid for. The one that replaced it still pays only for what
+/// its own terms allow.
+#[test]
+fn a_late_stop_gives_a_replacement_no_host_of_its_predecessor() {
+    let mut delegates = Delegates::default();
+    let signer = claim_scoped(&mut delegates, 1, 1_000, Some(&["a.example"]));
+    let hold = |delegates: &mut Delegates, pool, hosts: &[&str]| {
+        let hosts = hosts.iter().map(|&h| h.to_owned()).collect();
+        let held = grant(signer, pool, u64::MAX);
+        delegates
+            .register(held, rich(HERE), Some(hosts), Limits::default())
+            .unwrap();
+    };
+    // The key stays held through another pool.
+    hold(&mut delegates, 2, &["c.example"]);
+    delegates.prune(1_000, MARGIN);
+    hold(&mut delegates, 1, &["b.example"]);
+    for host in [Some("a.example"), Some("b.example"), None] {
+        delegates.demote(&key_of(1, signer), host);
+    }
+    let pays = |select| delegates.paying(select, &[]).is_some();
+    assert!(!pays(Select::Host("a.example")));
+    assert!(!pays(Select::Unscoped));
+    assert!(pays(Select::Host("b.example")));
+    assert!(pays(Select::Every));
+}
+
+/// A host is named for as long as one capability that names it stays held
+/// for the time asked.
+#[test]
+fn a_capability_near_its_expiry_names_no_host() {
+    let mut delegates = Delegates::default();
+    claim_scoped(&mut delegates, 1, 1_000, Some(&["a.example"]));
+    let held_for = MARGIN + 60;
+    assert!(delegates.names_host("a.example", 519, held_for));
+    assert!(!delegates.names_host("a.example", 520, held_for));
+    assert!(!delegates.names_host("b.example", 0, held_for));
+    claim_scoped(&mut delegates, 1, 2_000, Some(&["a.example", "b.example"]));
+    assert!(delegates.names_host("a.example", 520, held_for));
+}

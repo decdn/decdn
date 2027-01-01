@@ -846,11 +846,17 @@ async fn serve(gateway: &Arc<Gateway>, listener: &TcpListener, stop: impl Future
         let gateway = Arc::clone(&served);
         async move { gateway.handle(req).await }
     };
+    // Each contract has its own interval, so one whose RPC is slow delays no
+    // other's checks.
     let checks = async {
-        loop {
-            tokio::time::sleep(POOL_CHECK_INTERVAL).await;
-            gateway.check_pools().await;
-        }
+        let each = gateway.chain.payment_pools.iter().map(|pool| async move {
+            loop {
+                tokio::time::sleep(POOL_CHECK_INTERVAL).await;
+                gateway.check_pools(pool).await;
+            }
+        });
+        futures_util::future::join_all(each).await;
+        std::future::pending::<()>().await;
     };
     tokio::select! {
         () = local_http::serve(listener, answer, stop) => {}
@@ -2143,10 +2149,15 @@ impl Gateway {
 
     /// What `host`, outside the gateway's own domain, names in DNS
     /// ([`custom_host::CustomHosts::resolve`]). A host that the terms of a
-    /// held capability name takes from no lookup budget.
+    /// held capability name takes from no lookup budget, while the gateway
+    /// holds the capability for [`custom_host::UNNAMED_SECS`] more: a place
+    /// that an expiring capability frees thus names new hosts once in that
+    /// time at most.
     async fn custom_host(&self, public: &Public, host: &str) -> custom_host::Resolved {
-        let backed = |name: &str| self.delegates().names_host(name);
-        public.custom_hosts.resolve(host, now_secs(), backed).await
+        let now = now_secs();
+        let held_for = EXPIRY_MARGIN_SECS.saturating_add(custom_host::UNNAMED_SECS);
+        let backed = |name: &str| self.delegates().names_host(name, now, held_for);
+        public.custom_hosts.resolve(host, now, backed).await
     }
 
     /// `GET /_delegate`: the pending key's address.
@@ -2262,12 +2273,17 @@ impl Gateway {
         let mut candidates = Vec::new();
         for pool in &self.chain.payment_pools {
             let deployment = pool.deployment;
+            let voucher_domain = deployment.voucher_domain();
             let signed_by = grant
-                .owner(&deployment.voucher_domain())
+                .owner(&voucher_domain)
                 .map_err(|e| unprocessable(format!("{e}\n")))?;
             let domain = terms_domain(deployment.chain_id, deployment.payment_pool);
+            let capability = grant
+                .to_signed_capability()
+                .capability
+                .signing_hash(&voucher_domain);
             let agreed_by = terms
-                .owner(grant.signer, grant.pool_id, &domain)
+                .owner(capability, &domain)
                 .map_err(|_| unprocessable("the terms signature is malformed\n".to_owned()))?;
             if agreed_by == signed_by {
                 candidates.push(pool.clone());
@@ -2421,16 +2437,35 @@ impl Gateway {
         funding: bool,
         tried: &mut Vec<DelegateKey>,
     ) -> bool {
+        let before = self.stopped(paying, host, funding);
+        if self.drop_unpayable(paying, before).await {
+            return true;
+        }
+        if funding {
+            tried.push(delegate_key(paying));
+        }
+        funding
+    }
+
+    /// Make `paying` pay last on `host` when its pull there stopped for
+    /// `funding` ([`Delegates::demote`]), and return the place a chain read
+    /// that starts now speaks for ([`Delegates::next_place`]).
+    fn stopped(&self, paying: &Credential, host: Option<&str>, funding: bool) -> u64 {
+        let mut delegates = self.delegates();
+        if funding {
+            delegates.demote(&delegate_key(paying), host);
+        }
+        delegates.next_place()
+    }
+
+    /// Drop `paying` when the chain shows it cannot pay ([`Self::standing`]),
+    /// and every capability of its pool that registered before the place
+    /// `before` when the pool holds too little for any. Whether it dropped
+    /// any.
+    async fn drop_unpayable(&self, paying: &Credential, before: u64) -> bool {
         let key = delegate_key(paying);
-        let before = {
-            let mut delegates = self.delegates();
-            if funding {
-                delegates.demote(&key, host);
-            }
-            delegates.next_place()
-        };
         match self.standing(paying, &key).await {
-            Standing::Pays => {}
+            Standing::Pays => false,
             Standing::Spent => {
                 tracing::info!(
                     signer = %paying.signer.address(),
@@ -2438,17 +2473,13 @@ impl Gateway {
                     "a capability cannot pay on-chain; dropping it"
                 );
                 self.delegates().retire(&key);
-                return true;
+                true
             }
             Standing::PoolShort => {
                 self.retire_pool(paying.pool, paying.grant.pool_id, before);
-                return true;
+                true
             }
         }
-        if funding {
-            tried.push(key);
-        }
-        funding
     }
 
     /// Drop the capabilities of pool `id` on contract `pool` that registered
@@ -2462,31 +2493,28 @@ impl Gateway {
         );
     }
 
-    /// Read each pool the gateway holds a capability from once, and drop the
-    /// capabilities of each that is not open or covers none ([`short_pools`]).
-    /// A pool that paid part of its balance and still covers one keeps them
-    /// all. A capability that registers during the pass stays: its
-    /// registration read the balance, and the next pass reads it again. The
-    /// contracts are read at the same time, so one whose RPC does not answer
-    /// holds up no other.
-    async fn check_pools(&self) {
+    /// Read each pool on the contract `pool` that the gateway holds a
+    /// capability from once, and drop the capabilities of each that is not
+    /// open or covers none, as its read answers ([`short_pools`]). A pool that
+    /// paid part of its balance and still covers one keeps them all. A
+    /// capability that registers during the pass stays: its registration read
+    /// the balance, and the next pass reads it again.
+    async fn check_pools(&self, pool: &decdn_client::session::PaymentPoolChain) {
         let (before, held) = {
             let delegates = self.delegates();
             (delegates.next_place(), delegates.pools())
         };
-        let checks = self.chain.payment_pools.iter().filter_map(|pool| {
-            let ids: Vec<PoolId> = held
-                .iter()
-                .filter(|(deployment, _)| *deployment == pool.deployment)
-                .map(|&(_, id)| id)
-                .collect();
-            (!ids.is_empty()).then_some(async move {
-                for id in short_pools(pool, ids).await {
-                    self.retire_pool(pool.deployment, id, before);
-                }
+        let ids: Vec<PoolId> = held
+            .into_iter()
+            .filter(|(deployment, _)| *deployment == pool.deployment)
+            .map(|(_, id)| id)
+            .collect();
+        if !ids.is_empty() {
+            short_pools(pool, ids, |id| {
+                self.retire_pool(pool.deployment, id, before);
             })
-        });
-        futures_util::future::join_all(checks).await;
+            .await;
+        }
     }
 
     /// What the chain shows about whether `paying` can pay ([`standing`]). A
@@ -3589,8 +3617,9 @@ impl Gateway {
 /// The next frame of a streaming body, or `None` at its end: the pull's first
 /// bytes, then each chunk off the pipe, passed through the rewrite. A pull
 /// error after the first byte ends the body with an error, so a browser never
-/// takes a verified prefix for the whole file; a funding stop checks the
-/// paying capability on-chain ([`Gateway::next_pays`]).
+/// takes a verified prefix for the whole file; a funding stop makes the paying
+/// capability pay last before that frame is out, and then checks it on-chain
+/// ([`Gateway::drop_unpayable`]).
 async fn next_frame(mut s: Streaming) -> Option<(Result<Frame<Bytes>, std::io::Error>, Streaming)> {
     let gateway = Arc::clone(&s.gateway);
     let chunk = if let Some(first) = s.first.take() {
@@ -3605,13 +3634,12 @@ async fn next_frame(mut s: Streaming) -> Option<(Result<Frame<Bytes>, std::io::E
                     }
                     Err(e) => {
                         if let PullError::Funding(_) = &e {
+                            let before = gateway.stopped(&s.paying, s.host.as_deref(), true);
                             // Off the body's path: the chain read must not hold
                             // the error frame back.
-                            let (paying, host) = (s.paying.clone(), s.host.clone());
+                            let paying = s.paying.clone();
                             tokio::spawn(async move {
-                                gateway
-                                    .next_pays(&paying, host.as_deref(), true, &mut Vec::new())
-                                    .await;
+                                gateway.drop_unpayable(&paying, before).await;
                             });
                         }
                         s.rewrite = None;
