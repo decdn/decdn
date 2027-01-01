@@ -1472,6 +1472,38 @@ async fn bind_accepts_loopback_and_warns_on_non_loopback() {
     drop(listener);
 }
 
+/// Each start writes a new token, and a daemon that cannot have the port
+/// leaves the token of the one that holds it in place.
+#[tokio::test]
+async fn each_bind_writes_a_new_token_and_a_refused_bind_writes_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = AdminToken::path_in(dir.path());
+    let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
+
+    let (first, first_token) = bind_with_token(any_port, dir.path()).unwrap();
+    assert_eq!(AdminToken::read_from(&path).unwrap(), first_token);
+
+    let held = first.local_addr().unwrap();
+    bind_with_token(held, dir.path()).expect_err("the port is held");
+    assert_eq!(AdminToken::read_from(&path).unwrap(), first_token);
+
+    drop(first);
+    let (_second, second_token) = bind_with_token(any_port, dir.path()).unwrap();
+    assert_ne!(second_token, first_token);
+    assert_eq!(AdminToken::read_from(&path).unwrap(), second_token);
+}
+
+/// A daemon that cannot write its token does not start: no CLI could reach
+/// it.
+#[tokio::test]
+async fn a_token_that_cannot_be_written_fails_the_bind() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let err = bind_with_token(SocketAddr::from(([127, 0, 0, 1], 0)), &missing)
+        .expect_err("no directory to write to");
+    assert!(format!("{err:#}").contains("admin RPC's token"), "{err:#}");
+}
+
 /// `unredeemed_micro_usdc` is `owed − paid_cumulative`, saturating at 0 when a
 /// replayed watermark exceeds the claim, and never above the outstanding
 /// figure.

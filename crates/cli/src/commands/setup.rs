@@ -623,7 +623,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
     // empty ledger prints a zero figure; a daemon that answers with an error,
     // does not answer in time, or an admin address that does not resolve
     // prints the reason.
-    let earnings = node::earned_so_far(config_path, EARNINGS_TIMEOUT).await;
+    let earnings = node::earned_so_far(config_path, &resolved.data_dir, EARNINGS_TIMEOUT).await;
     if json {
         let mut summary = summary(Some(&readiness));
         attach_earnings(&mut summary, &earnings);

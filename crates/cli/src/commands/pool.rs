@@ -44,6 +44,7 @@ use super::buyer_store::{
 };
 use super::chain_ctx;
 use super::interrupt::{Interrupt, Interrupted, name_held_escrows};
+use super::node::admin_conn::{AdminConn, is_unauthorized};
 use super::node::format_usdc;
 
 mod fund;
@@ -2220,7 +2221,7 @@ async fn tracked_pool_ids(
                 // failure is about the file, and asking the daemon would report
                 // it as an unknown column with no reason attached.
                 Err(decdn_incentive::StoreError::AlreadyOpen { .. }) => {
-                    daemon_pool_ids(args, config_path).await
+                    daemon_pool_ids(args, config_path, &data_dir, &mut std::io::stderr()).await
                 }
                 Err(err) => {
                     warn_unreadable_store(&buyer_db, &err);
@@ -2280,33 +2281,49 @@ fn warn_unreadable_store(path: &Path, err: &decdn_incentive::StoreError) {
 /// `skipped` crosses the admin wire as hex strings for exactly this reason: the
 /// daemon cannot decode those rows either, and dropping them here would report
 /// the pools as untracked.
+///
+/// A failure the operator can act on is named on `warnings`, which is stderr.
 async fn daemon_pool_ids(
     args: &cli::PoolListArgs,
     config_path: Option<&Path>,
+    data_dir: &Path,
+    warnings: &mut impl std::io::Write,
 ) -> Option<TrackedPools> {
     if args.timeout_ms == 0 {
         // `list` rejects this outright; here the listing still stands, so say
         // what was skipped rather than leaving an unexplained column.
-        let mut w = std::io::stderr().lock();
         let _ = writeln!(
-            w,
+            warnings,
             "warning: --timeout-ms 0 skips the daemon lookup (jsonrpsee reads a zero duration \
              as 'never'), so every TRACKED value below is unknown"
         );
         return None;
     }
-    let (client, _url) = crate::commands::node::admin_client(
+    let admin = AdminConn::open(
         args.admin_url.as_deref(),
         config_path,
+        Some(data_dir),
         args.timeout_ms,
     )
     .ok()?;
-    let resp: BuyerPoolsResponse = client.pools().await.ok()?;
+    let resp: BuyerPoolsResponse = match admin.client.pools().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            // The daemon is there and would answer, so this one has a remedy.
+            if is_unauthorized(&err) {
+                let _ = writeln!(
+                    warnings,
+                    "warning: {:#}; every TRACKED value below is unknown",
+                    admin.error(err)
+                );
+            }
+            return None;
+        }
+    };
     let tracked = TrackedPools::from_wire(&resp);
     if tracked.is_none() {
-        let mut w = std::io::stderr().lock();
         let _ = writeln!(
-            w,
+            warnings,
             "warning: the daemon reported a pool id this binary cannot parse, so every TRACKED \
              value below is unknown. The daemon and this CLI disagree on the wire format — \
              check that both are the same build."
@@ -2370,11 +2387,11 @@ fn write_store_listing(
 /// this path exists to prevent. It is the daemon's own file, read-only.
 ///
 /// Only a refused connection takes the offline route, because it is the one
-/// failure that positively means nothing is listening. A `Call` error means the
-/// daemon ANSWERED and refused, so it is up. Every other transport error and
-/// every timeout is ambiguous — a dropped packet, a firewall, a blackholing
-/// port — and an ambiguous signal must not be resolved by opening a file a
-/// running daemon may own.
+/// failure that positively means nothing is listening. A `Call` error or a
+/// refused token means the daemon ANSWERED and refused, so it is up. Every
+/// other transport error and every timeout is ambiguous — a dropped packet, a
+/// firewall, a blackholing port — and an ambiguous signal must not be resolved
+/// by opening a file a running daemon may own.
 ///
 /// On the refused path the lock settles it: `redb` holds its process-exclusive
 /// lock for the lifetime of an open `Database`, so a read-only open succeeding
@@ -2386,25 +2403,30 @@ async fn list_from_daemon(
     data_dir: &Path,
 ) -> anyhow::Result<()> {
     let buyer_db = node_buyer_db(data_dir);
-    let (client, url) = crate::commands::node::admin_client(
+    let admin = AdminConn::open(
         args.admin_url.as_deref(),
         config_path,
+        Some(data_dir),
         args.timeout_ms,
     )?;
 
-    let resp: BuyerPoolsResponse = match client.pools().await {
+    let resp: BuyerPoolsResponse = match admin.client.pools().await {
         Ok(resp) => resp,
         // Connection refused: nothing is listening, so the daemon is very
         // likely down and its store readable. Try it before reporting.
         Err(jsonrpsee::core::client::Error::Transport(inner))
             if crate::commands::node::is_connection_refused(inner.as_ref()) =>
         {
-            return list_from_stopped_daemon(args, data_dir, &buyer_db, &url, inner.as_ref());
+            return list_from_stopped_daemon(
+                args,
+                data_dir,
+                &buyer_db,
+                admin.url(),
+                inner.as_ref(),
+            );
         }
         Err(err) => {
-            return Err(unreachable_daemon_error(
-                args, data_dir, &buyer_db, &url, err,
-            ));
+            return Err(unreachable_daemon_error(&admin, data_dir, &buyer_db, err));
         }
     };
 
@@ -2433,18 +2455,19 @@ async fn list_from_daemon(
 /// The error for an admin call that produced no pools, explaining which file
 /// the answer would have come from.
 fn unreachable_daemon_error(
-    args: &cli::PoolListArgs,
+    admin: &AdminConn,
     data_dir: &Path,
     buyer_db: &Path,
-    url: &str,
     err: jsonrpsee::core::client::Error,
 ) -> anyhow::Error {
     {
-        // A `Call` error means the daemon ANSWERED and refused — it is up, so
-        // telling the operator to start it would send them the wrong way. Only
-        // the transport and timeout arms warrant that advice.
-        let answered = matches!(err, jsonrpsee::core::client::Error::Call(_));
-        let classified = crate::commands::node::classify_client_error(url, args.timeout_ms, err);
+        // A `Call` error or a refused token means the daemon ANSWERED and
+        // refused — it is up, so telling the operator to start it would send
+        // them the wrong way. Only the other transport errors and a timeout
+        // warrant that advice.
+        let answered =
+            matches!(err, jsonrpsee::core::client::Error::Call(_)) || is_unauthorized(&err);
+        let classified = admin.error(err);
         if answered {
             classified.context(format!(
                 "{} is a decdn-node data dir, so its buyer pools live in {}, which this command \

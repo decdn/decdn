@@ -1,6 +1,13 @@
 //! CLI-level checks for `decdn node doctor`.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+mod common;
 
 use std::process::Command;
 
@@ -57,6 +64,61 @@ fn offline_json_report_is_wellformed() {
     } else {
         assert!(!out.status.success());
     }
+}
+
+/// A daemon that refuses the admin token is running: the report says what is
+/// wrong with the token, and does not read as an offline diagnosis.
+#[test]
+fn a_refused_admin_token_is_a_running_daemon() {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = stream.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("node.toml");
+    std::fs::write(&cfg, MINIMAL_CONFIG).unwrap();
+    std::fs::write(dir.path().join("keystore.json"), "").unwrap();
+
+    let out = common::decdn_command(dir.path())
+        .args(["--config", cfg.to_str().unwrap(), "node", "doctor"])
+        .args(["--data-dir", dir.path().to_str().unwrap(), "--json"])
+        .args(["--rpc-url", "http://127.0.0.1:1", "--timeout-ms", "2000"])
+        .args(["--admin-url", &format!("http://{addr}")])
+        .output()
+        .unwrap();
+
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let finding = |id: &str| {
+        v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == id)
+            .unwrap_or_else(|| panic!("no {id}: {v}"))
+    };
+    let health = finding("live.health");
+    assert_eq!(health["severity"], "warn", "{health}");
+    let remedy = health["remediation"].as_str().unwrap();
+    let token_file = dir.path().join("admin.token");
+    assert!(
+        remedy.contains(&format!("no token at {}", token_file.display())),
+        "{remedy}"
+    );
+    assert!(
+        finding("state.redb_integrity")["title"]
+            .as_str()
+            .unwrap()
+            .contains("running daemon")
+    );
 }
 
 /// The whole notice path, end to end through the real binary: a resolver

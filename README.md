@@ -141,8 +141,8 @@ newer release exists; `[self_update] check = false` in `node.toml` or
 
 The `decdn-node` image runs the daemon and also carries the CLI, so
 `docker exec <container> decdn node status` reaches the daemon's local admin
-port. The `decdn` image runs the CLI. Mount your key directory and a working
-directory:
+port, as the user that can read the daemon's admin token. The `decdn` image runs
+the CLI. Mount your key directory and a working directory:
 
 ```bash
 docker run --rm -it -v ~/.decdn:/home/decdn/.decdn -v "$PWD":/work -w /work \
@@ -266,6 +266,17 @@ decdn node health            # then: node status, node lanes, node earnings, nod
 `setup` generates the node key and keystore when neither exists, shows the operator terms,
 declares the capacity, funds the first deposit (26 epochs by default), registers the node,
 and prints a go/no-go summary ([ADR 019](adr/019-node-onboarding.md)).
+
+Run the `decdn node` commands that ask the daemon as the daemon's user: they read its admin
+token from `admin.token` in its data directory. They look for that directory in
+`DECDN_DATA_DIR`, then in `identity.data_dir` of the config (`--config`, else
+`~/.decdn/node.toml`), then in `~/.decdn` of the user who runs the command. They cannot see
+the `--data-dir` flag of a running `decdn-node run`. As root, or for a daemon started with
+that flag, set `DECDN_DATA_DIR` to the daemon's data directory, or pass the `--config` that
+names it. Where the file cannot be read, as through a tunnel or a port-forward, set
+`DECDN_ADMIN_TOKEN` to what it holds. A URL that is not loopback gets only the token of that
+variable. The token is new at each start of the daemon
+([Binaries § Admin surface](adr/appendix-binaries.md#admin-surface)).
 
 <details>
 <summary><b>Deposit, pull-through, IPv6, and serving your own content</b></summary>

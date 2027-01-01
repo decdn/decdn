@@ -267,6 +267,43 @@ decrypt.
   on-chain identity changes with the key. Follow
   [Rotating operator keys](#rotating-operator-keys) instead.
 
+## The admin RPC refuses a command
+
+**Symptoms:** a `decdn node` command, or `decdn pool list` on the node's data
+dir, ends with `admin at <url> refused the request`. `decdn node doctor` warns
+that the running daemon refused the admin token.
+
+The daemon writes a new token to `admin.token` in `identity.data_dir` at each
+start (mode `0600`) and answers only a caller that sends it
+([Binaries § Admin surface](../adr/appendix-binaries.md#admin-surface)). The
+message names what is wrong.
+
+**Remediate:**
+
+- `permission denied`: run the command as root or as the node's user, for
+  example
+  `sudo -u decdn decdn node health --config /etc/decdn/node.toml`.
+- `there is no token at <path>`: the command looked in another data directory.
+  Run it as the node's user, set `DECDN_DATA_DIR` to the node's data directory,
+  or pass the `--config` that names that directory. `sudo` looks in root's home
+  when the config does not set `identity.data_dir`. The CLI cannot see the
+  `--data-dir` flag of a running `decdn-node run`, so a node started with that
+  flag needs `DECDN_DATA_DIR`. `sudo` drops the variable unless it stands after
+  `sudo`: `sudo DECDN_DATA_DIR=<dir> decdn node health`. `decdn setup`, `decdn pool list` and
+  `decdn node doctor` also take `--data-dir`.
+- `is not this node's`: the node started again while the command ran, or
+  `--admin-url` names another node. Run the command again, or correct the URL.
+- `another host`: the admin URL is not loopback (`127.0.0.0/8`, `::1` or
+  `localhost`), so the CLI does not send the token of the file. Set
+  `DECDN_ADMIN_TOKEN` to what the file on the node holds.
+- The CLI cannot read the file, because it reaches the port through a tunnel or
+  a port-forward: set `DECDN_ADMIN_TOKEN` to what the file holds. Set it again
+  after each restart of the node.
+
+Set an admin port other than the default in the config
+(`observability.admin_port`), not only in the daemon's environment. The CLI then
+dials the node's own port.
+
 ## ContentBlacklist compliance
 
 **Symptoms:** a regional body has listed a content tag in its region's

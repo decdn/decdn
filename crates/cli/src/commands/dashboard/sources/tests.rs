@@ -177,6 +177,7 @@ fn sources() -> Sources {
         pulls_dir: None,
         gateway: Url::parse("http://127.0.0.1:8484").unwrap(),
         admin_url: "http://127.0.0.1:9191".to_owned(),
+        admin_token: TokenSource::Unlocated("a test".to_owned()),
         metrics_url: "http://127.0.0.1:9090/metrics".to_owned(),
         chain: Err("no chain".to_owned()),
     })
@@ -236,22 +237,29 @@ fn call<T>(code: i32) -> Result<T, JsonRpcClientError> {
     )))
 }
 
+/// A connection to `url` that has no token to send.
+fn no_token_conn(url: &str) -> AdminConn {
+    let source = TokenSource::Unlocated("a test".to_owned());
+    AdminConn::dial(url.to_owned(), FAST_TIMEOUT, source).unwrap()
+}
+
 /// An admin error code that means the node runs without the feature is
 /// `unconfigured`; any other error is an error.
 #[test]
 fn a_missing_feature_is_unconfigured_not_an_error() {
+    let admin = no_token_conn("http://127.0.0.1:9191");
     for code in [
         BUYER_POOL_UNAVAILABLE_CODE,
         EARNINGS_UNAVAILABLE_CODE,
         DHT_UNAVAILABLE_CODE,
     ] {
-        let part = part::<()>("http://127.0.0.1:9191", FAST_TIMEOUT, call(code));
+        let part = part::<()>(&admin, call(code));
         assert!(
             matches!(part.read(), Read::Unconfigured { message } if message == "not wired"),
             "{code}"
         );
     }
-    let part = part::<()>("http://127.0.0.1:9191", FAST_TIMEOUT, call(-32_007));
+    let part = part::<()>(&admin, call(-32_007));
     assert!(matches!(part.read(), Read::Error { .. }));
 }
 
@@ -260,17 +268,17 @@ fn a_missing_feature_is_unconfigured_not_an_error() {
 #[tokio::test]
 async fn the_node_state_follows_the_health_call() {
     let url = format!("http://{}", closed_port());
-    let admin = admin_client(&url, FAST_TIMEOUT).unwrap();
-    let health = admin.health().await;
+    let admin = no_token_conn(&url);
+    let health = admin.client.health().await;
     let refused = matches!(
         &health,
         Err(JsonRpcClientError::Transport(inner)) if is_connection_refused(inner.as_ref())
     );
     assert!(refused, "{health:?}");
-    let health = part(&url, FAST_TIMEOUT, health);
+    let health = part(&admin, health);
     assert_eq!(node_state(&health, refused), NodeState::Absent);
 
-    let failed = part::<()>(&url, FAST_TIMEOUT, call(-32_000));
+    let failed = part::<()>(&admin, call(-32_000));
     assert!(matches!(
         node_state(&failed, false),
         NodeState::Error { ref message } if message.contains("-32000")
@@ -283,4 +291,150 @@ async fn the_node_state_follows_the_health_call() {
         node_state(&Part::<()>::waiting(), false),
         NodeState::Waiting
     );
+}
+
+/// A node's admin server on `addr` as a start of node `id` runs it: with a
+/// new token in `data_dir`.
+async fn start_node(
+    id: u8,
+    addr: std::net::SocketAddr,
+    data_dir: &Path,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    use decdn_node::admin::{AdminState, DrainTrigger, bind_with_token};
+
+    let (listener, token) = bind_with_token(addr, data_dir).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cache = decdn_cache::CacheEngine::open(&data_dir.join("cache"), Vec::new(), 1)
+        .await
+        .unwrap();
+    let state = AdminState::new(
+        [id; 32],
+        Instant::now(),
+        cache,
+        None,
+        Arc::new(DrainTrigger::new()),
+        Arc::new(decdn_node::metrics::Metrics::new()),
+        None,
+    );
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        decdn_node::admin::serve(listener, state, token, stopped)
+            .await
+            .unwrap();
+    });
+    (addr, stop, server)
+}
+
+/// Move the clock to each poller's next read until `seen` holds of the node's
+/// section.
+async fn until(sources: &Sources, seen: impl Fn(&NodeSection) -> bool) {
+    for _ in 0..50 {
+        if seen(&sources.node.read().unwrap()) {
+            return;
+        }
+        // The reads themselves run on the real clock: a paused one would jump
+        // to their deadline while the answer is on its way.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::pause();
+        tokio::time::advance(NODE_SLOW_EVERY).await;
+        tokio::time::resume();
+    }
+    panic!("never seen: {:?}", sources.node.read().unwrap());
+}
+
+/// A node that starts again has a new token. Both of the node's pollers take
+/// it, so the page comes back without a restart of the dashboard.
+#[tokio::test]
+async fn the_node_comes_back_after_it_starts_again() {
+    decdn_common::tls::install_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let any_port = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+    let (addr, stop, server) = start_node(0x11, any_port, dir.path()).await;
+
+    let sources = Arc::new(sources());
+    let source = TokenSource::File {
+        path: decdn_common::admin_token::AdminToken::path_in(dir.path()),
+        given: false,
+    };
+    let admin = |timeout| AdminConn::dial(format!("http://{addr}"), timeout, source.clone());
+    tokio::spawn(poll_node_fast(
+        Arc::clone(&sources),
+        (admin(FAST_TIMEOUT).unwrap(), http_client().unwrap()),
+        format!("http://{}/metrics", closed_port()),
+    ));
+    tokio::spawn(poll_node_slow(
+        Arc::clone(&sources),
+        admin(SLOW_TIMEOUT).unwrap(),
+        Err("no chain".to_owned()),
+    ));
+    let is_node = |section: &NodeSection, id: &str| {
+        section.state == NodeState::Up
+            && matches!(section.health.read(), Read::Ok { value } if value.node_id == id.repeat(32))
+            && matches!(section.lanes.read(), Read::Ok { .. })
+    };
+    until(&sources, |section| is_node(section, "11")).await;
+
+    stop.send(()).unwrap();
+    server.await.unwrap();
+    until(&sources, |section| {
+        section.state == NodeState::Absent && matches!(section.lanes.read(), Read::Error { .. })
+    })
+    .await;
+
+    let (_, _stop, _server) = start_node(0x22, addr, dir.path()).await;
+    until(&sources, |section| is_node(section, "22")).await;
+}
+
+/// The dashboard's pollers keep the token file to this host too, over every
+/// round of reads. `0.0.0.0` reaches the node here without being loopback.
+#[cfg(unix)]
+#[tokio::test]
+async fn another_host_gets_only_the_token_of_the_env_var() {
+    use decdn_common::admin_token::AdminToken;
+
+    decdn_common::tls::install_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let any_port = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+    let (addr, _stop, _server) = start_node(0x11, any_port, dir.path()).await;
+    let token_file = AdminToken::path_in(dir.path());
+    let token = AdminToken::read_from(&token_file).unwrap();
+    let start = |admin_token| {
+        let targets = Targets {
+            pulls_dir: None,
+            gateway: Url::parse(&format!("http://{}", closed_port())).unwrap(),
+            admin_url: format!("http://0.0.0.0:{}", addr.port()),
+            admin_token,
+            metrics_url: format!("http://{}/metrics", closed_port()),
+            chain: Err("no chain".to_owned()),
+        };
+        let sources = Arc::new(Sources::new(&targets));
+        spawn(&sources, targets).unwrap();
+        sources
+    };
+
+    let sources = start(TokenSource::File {
+        path: token_file,
+        given: false,
+    });
+    for _ in 0..2 {
+        until(&sources, |section| {
+            matches!(&section.state, NodeState::Error { message } if message.contains("another host"))
+                && matches!(
+                    section.lanes.read(),
+                    Read::Error { message } if message.contains("another host")
+                )
+        })
+        .await;
+        *write(&sources.node) = self::sources().node.into_inner().unwrap();
+    }
+
+    let sources = start(TokenSource::Env(Some(token)));
+    until(&sources, |section| {
+        section.state == NodeState::Up && matches!(section.lanes.read(), Read::Ok { .. })
+    })
+    .await;
 }

@@ -2332,3 +2332,55 @@ async fn pool_top_up_whose_credit_fails_holds_the_escrow_untracked() {
         holds_the_escrow_untracked(&err, &escrows);
     }
 }
+
+/// A daemon that refuses the admin token is the one failure of the `TRACKED`
+/// lookup with a remedy, so `pool list --all` names it. A daemon that is not
+/// there leaves the column unknown without a word.
+#[tokio::test]
+async fn a_refused_admin_token_is_named_beside_the_unknown_column() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    decdn_common::tls::install_crypto_provider();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = stream.read(&mut [0u8; 4096]).await;
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli::PoolListArgs {
+        all: true,
+        json: false,
+        admin_url: Some(format!("http://{addr}")),
+        timeout_ms: 5_000,
+        chain: cli::PoolChainArgs {
+            data_dir: Some(dir.path().to_path_buf()),
+            payment: cli::PoolSelectArgs::default(),
+            keystore: None,
+            keystore_password_file: None,
+        },
+    };
+
+    let mut warnings = Vec::new();
+    let tracked = daemon_pool_ids(&args, None, dir.path(), &mut warnings).await;
+    assert!(tracked.is_none());
+    let warnings = String::from_utf8(warnings).unwrap();
+    let token_file = dir.path().join("admin.token");
+    assert!(
+        warnings.contains(&format!("no token at {}", token_file.display())),
+        "{warnings}"
+    );
+    assert!(warnings.contains("TRACKED"), "{warnings}");
+
+    // The listener is gone, so the same lookup meets a closed port.
+    server.await.unwrap();
+    let mut warnings = Vec::new();
+    let tracked = daemon_pool_ids(&args, None, dir.path(), &mut warnings).await;
+    assert!(tracked.is_none());
+    assert_eq!(String::from_utf8(warnings).unwrap(), "");
+}
