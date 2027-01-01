@@ -246,6 +246,15 @@ async fn run_rotation() -> anyhow::Result<()> {
         BindingStatus::Bound,
         "after a completed rotation the daemon must report itself bound again"
     );
+    // The CLI reads the admin token of this start from the data directory the
+    // config names.
+    let health = run_node_cli_raw(&node, &["health"]).await?;
+    let stdout = String::from_utf8_lossy(&health.stdout);
+    anyhow::ensure!(
+        health.status.success() && stdout.contains(&format!("node_id={new_id_b256:x}")),
+        "`decdn node health` after the restart: {stdout}{}",
+        String::from_utf8_lossy(&health.stderr)
+    );
 
     // ---- 6. The retired key cannot serve; the new one can. iroh authenticates
     // the peer key during the handshake, so dialing the old id at the same

@@ -449,7 +449,8 @@ pub struct PoolListArgs {
     /// Base URL of the daemon's admin HTTP surface, used only when the data
     /// dir turns out to be a node's. Also read from `DECDN_ADMIN_URL`; if
     /// unset, the port is derived from `observability.admin_port` in the
-    /// config file, then the built-in default.
+    /// config file, then the built-in default. The admin token comes from the
+    /// data dir, or from `DECDN_ADMIN_TOKEN` when set.
     #[arg(long, value_name = "URL", env = "DECDN_ADMIN_URL")]
     pub admin_url: Option<String>,
 

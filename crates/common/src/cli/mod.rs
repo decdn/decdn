@@ -145,6 +145,13 @@ pub enum Command {
     Setup(SetupArgs),
     /// Operator-local admin commands that query a running node
     /// over its loopback HTTP surface (`appendix-binaries.md` § Admin surface).
+    /// The node answers only a caller that has its admin token. Run these
+    /// commands as root or as the node's user: they read the token from
+    /// `admin.token` in the node's data directory (`DECDN_DATA_DIR`, else the
+    /// one the config names, else `~/.decdn`). Set `DECDN_DATA_DIR` for a node
+    /// that runs with `--data-dir`. Where that file cannot be read, or the
+    /// admin URL names an address other than `127.0.0.1`, set
+    /// `DECDN_ADMIN_TOKEN` to what it holds.
     Node(NodeArgs),
     /// Index an origin root in place (`index`) and write the manifest of one
     /// of its folders (`bundle`): offline, config-free work on a directory or

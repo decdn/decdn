@@ -5,6 +5,7 @@ use std::path::Path;
 
 use decdn_common::config::ResolvedConfig;
 
+use super::live::Daemon;
 use super::{Finding, Report, Severity};
 
 /// Metadata facts about a file, gathered by I/O and evaluated purely.
@@ -245,7 +246,7 @@ fn checked_store_files() -> impl Iterator<Item = &'static str> {
 }
 
 /// Push all state-group findings.
-pub(crate) fn check_state(report: &mut Report, cfg: &ResolvedConfig, daemon_running: bool) {
+pub(crate) fn check_state(report: &mut Report, cfg: &ResolvedConfig, daemon: Daemon) {
     let data_dir = &cfg.identity.data_dir;
 
     let secret_path = data_dir.join("node.secret");
@@ -264,7 +265,7 @@ pub(crate) fn check_state(report: &mut Report, cfg: &ResolvedConfig, daemon_runn
         report.push(evaluate_redb(name, &facts, &path));
     }
 
-    if daemon_running {
+    if daemon == Daemon::Running {
         report.push(Finding {
             group: "State",
             id: "state.redb_integrity",

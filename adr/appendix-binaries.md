@@ -65,20 +65,43 @@ triggers local actions such as drain and evict.
 
 - The server binds `127.0.0.1` only. The bind address is not
   configurable.
-- It answers a request only when its `Host` header names `127.0.0.1` or
-  `localhost`, on any port. It refuses any other `Host` with `403`. The
-  port is free, so an SSH tunnel or a container port mapping still
-  works.
-- It refuses with `403` any request that carries an `Origin` header.
-  These two checks stop a web page on the same host from reaching the
-  port through DNS rebinding.
+- It answers a request only when the `x-decdn-token` header carries the
+  node's admin token. It refuses any other request with `401` before it
+  reads the body. This applies to every method, health included.
+- The node makes a new random token at each start. It binds the port,
+  writes the token to `admin.token` in its data directory, and then
+  serves. If it cannot write the file, it does not start.
+- On Unix, the file has mode `0600`. Root and the node's own user can read
+  it, so they can use the admin surface. Another local user cannot. On
+  Windows, the access list of the data directory applies to this file and
+  to `node.secret`. Keep that directory private to the node's user.
+- A web page cannot use the admin surface, because it does not know the
+  token. Thus the server does not check `Host` or `Origin`, and an SSH
+  tunnel or a port-forward works.
+- The CLI reads the token from the node's data directory. `decdn setup`,
+  `decdn pool list` and `decdn node doctor` use the data directory that
+  they work on. Any other command looks in `DECDN_DATA_DIR`, then
+  `identity.data_dir` in the config, then `~/.decdn` of the user who runs
+  the command. The CLI cannot see the `--data-dir` flag of the daemon. For
+  a daemon that has this flag, set `DECDN_DATA_DIR` for the CLI too.
+- A CLI that cannot read the file, for example one behind a port-forward,
+  takes the token from `DECDN_ADMIN_TOKEN`. This variable has priority
+  over the file.
+- The CLI sends the token of the file only to `127.0.0.1`, because the
+  node binds no other address. It dials `localhost` at `127.0.0.1`. To any
+  other address, `::1` included, it sends only the token of
+  `DECDN_ADMIN_TOKEN`.
+- Set an admin port other than the default in the config, not only in the
+  environment of the daemon. The CLI then dials the port of the node.
+- If the CLI finds no token, it still sends the request. A node that does
+  not run then reads as a refused connection. The CLI explains the token
+  only after a `401`.
 - It refuses batch requests. A client sends one call per request.
 - Method names carry the surface version (`admin_v1_…`), because
   JSON-RPC routes on the envelope's `method` field. Before mainnet, a
   breaking change edits the `v1` method in place.
-- The server has no authentication. Any caller is on the node's host,
-  and the file permissions on the node's data directory are the trust
-  boundary.
+- The traffic is plain HTTP, token included. Do not carry it across a
+  network without an encrypted tunnel.
 
 The `AdminRpc` trait in `crates/common` is the canonical method set.
 One trait generates both the server and the client bindings, so the two
@@ -98,7 +121,8 @@ without that cost:
 2. Wait until `decdn_streams_active{direction="inbound"}` is zero on
    `/metrics`.
 3. Shut down with `decdn node drain --wait`. It waits until the node
-   reports no in-flight streams.
+   reports no in-flight streams. If a supervisor starts the node again
+   in this time, the new token ends the wait.
 4. Upgrade and restart. Confirm with `decdn node health`, then re-enable
    inbound connections.
 
@@ -110,8 +134,9 @@ for each stream a peer opens before the stop.
 `decdn dashboard` serves one read-only page on a loopback address that
 shows the host's `decdn get` runs, its gateway and its node. The
 dashboard process reads every source itself, and the page reads only the
-dashboard's own token-gated `GET /_status`. Thus a browser never reaches
-the node's unauthenticated admin port.
+dashboard's own token-gated `GET /_status`. Thus the node's admin token
+never reaches a browser. The dashboard reads the node's token file again
+before each round of reads, so the page continues after a node restart.
 
 ## Distribution
 
@@ -119,7 +144,8 @@ the node's unauthenticated admin port.
   container images:
   - `decdn-node` runs the daemon. It also contains the `decdn` CLI.
     An operator uses `docker exec <container> decdn node …` to reach
-    the loopback admin port.
+    the loopback admin port. This command runs as the daemon's user, so
+    it can read the admin token.
   - `decdn` runs the CLI only. Publishers and clients use it.
 
   Each image copies its binaries out of the Linux release archives.

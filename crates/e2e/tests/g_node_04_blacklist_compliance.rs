@@ -171,6 +171,7 @@ async fn run_compliance() -> anyhow::Result<()> {
     // `evicted.log` alone would bring the node back up refusing for the plain
     // eviction, with the notice lost.
     node.restart().await?;
+    let admin = node.admin_client()?;
     assert!(
         !evict_was_present(&admin, hash).await?,
         "eviction must survive a restart (evicted.log)"

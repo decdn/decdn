@@ -112,13 +112,13 @@ pub async fn run(
         };
 
         disk::check_disk(&mut report, resolved, live.cache_bytes);
-        state::check_state(&mut report, resolved, live.daemon_running);
+        state::check_state(&mut report, resolved, live.daemon);
         if !args.offline {
             chain::check_chain(&mut report, resolved, args.timeout_ms).await;
             let operator = args.address.as_deref().or(live.operator.as_deref());
             seat::check_seat(&mut report, resolved, operator, args.timeout_ms).await;
             origin::check_origins(&mut report, resolved, args.timeout_ms).await;
-            ports::check_ports(&mut report, resolved, live.daemon_running);
+            ports::check_ports(&mut report, resolved, live.daemon);
         }
     }
 

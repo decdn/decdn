@@ -188,7 +188,7 @@ pub fn load_or_create(data_dir: &Path) -> anyhow::Result<LoadedKey> {
 
     let key = fresh_secret_key();
     let bytes = Zeroizing::new(key.to_bytes());
-    write_atomic(&path, &bytes)?;
+    write_atomic(&path, bytes.as_slice())?;
     Ok(LoadedKey {
         key,
         generated: true,
@@ -458,7 +458,7 @@ pub fn stage_node_key(data_dir: &Path) -> anyhow::Result<StagedNodeKey> {
     let final_path = key_path(data_dir);
     let key = fresh_secret_key();
     let bytes = Zeroizing::new(key.to_bytes());
-    let tmp = write_temp(&final_path, &bytes)?;
+    let tmp = write_temp(&final_path, bytes.as_slice())?;
     Ok(StagedNodeKey {
         tmp,
         final_path,
@@ -626,10 +626,10 @@ pub fn fresh_secret_key() -> SecretKey {
     SecretKey::generate()
 }
 
-/// Write `bytes` to `path` atomically. On Unix the temp file is created with
-/// mode 0600 from the start (via `OpenOptionsExt::mode`) so the key material is
-/// never briefly exposed under a permissive umask.
-fn write_atomic(path: &Path, bytes: &[u8; KEY_LEN]) -> anyhow::Result<()> {
+/// Write `bytes`, a secret, to `path` atomically. On Unix the temp file is
+/// created with mode 0600 from the start (via `OpenOptionsExt::mode`) so the
+/// secret is never briefly exposed under a permissive umask.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let tmp = write_temp(path, bytes)?;
     if let Err(e) = fs::rename(&tmp, path)
         .with_context(|| format!("failed to rename {} -> {}", tmp.display(), path.display()))
@@ -650,10 +650,10 @@ fn write_atomic(path: &Path, bytes: &[u8; KEY_LEN]) -> anyhow::Result<()> {
 /// material before touching any canonical file (#844).
 ///
 /// On any error the temp file is cleaned up before returning.
-fn write_temp(path: &Path, bytes: &[u8; KEY_LEN]) -> anyhow::Result<PathBuf> {
+fn write_temp(path: &Path, bytes: &[u8]) -> anyhow::Result<PathBuf> {
     let parent = path
         .parent()
-        .ok_or_else(|| anyhow!("key path {} has no parent directory", path.display()))?;
+        .ok_or_else(|| anyhow!("path {} has no parent directory", path.display()))?;
     // Unique temp name per writer: pid + 8 random hex chars. Avoids the race
     // where two concurrent writers clobber each other's temp file. The rename
     // step (in the caller) is atomic on Unix, so only one final `path` will exist.

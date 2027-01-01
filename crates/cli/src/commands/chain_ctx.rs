@@ -61,30 +61,45 @@ pub(crate) struct LoadedConfig {
 /// The file cannot be read, does not parse, or names an unset `${VAR}`, or
 /// the default path cannot be checked.
 pub(crate) fn load_config(config_path: Option<&Path>) -> anyhow::Result<LoadedConfig> {
-    let path = match config_path {
-        Some(p) => expand_tilde(p),
-        None => match cli::common::default_config_path() {
-            Some(p) => match p.try_exists() {
-                Ok(true) => p,
-                Ok(false) => {
-                    return Ok(LoadedConfig {
-                        file: FileConfig::default(),
-                        source: ConfigSource::Missing(p),
-                    });
-                }
-                Err(e) => {
-                    return Err(anyhow::Error::new(e)
-                        .context(format!("check for config file {}", p.display())));
-                }
-            },
-            None => return Ok(LoadedConfig::default()),
-        },
+    let source = find_config(config_path)?;
+    let file = match &source {
+        ConfigSource::Read(path) => load_file_config(Some(path))?,
+        ConfigSource::NoPath | ConfigSource::Missing(_) => FileConfig::default(),
     };
-    let file = load_file_config(Some(&path))?;
-    Ok(LoadedConfig {
-        file,
-        source: ConfigSource::Read(path),
-    })
+    Ok(LoadedConfig { file, source })
+}
+
+/// The config file [`load_config`] reads, without reading it.
+fn find_config(config_path: Option<&Path>) -> anyhow::Result<ConfigSource> {
+    if let Some(p) = config_path {
+        return Ok(ConfigSource::Read(expand_tilde(p)));
+    }
+    let Some(p) = cli::common::default_config_path() else {
+        return Ok(ConfigSource::NoPath);
+    };
+    match p.try_exists() {
+        Ok(true) => Ok(ConfigSource::Read(p)),
+        Ok(false) => Ok(ConfigSource::Missing(p)),
+        Err(e) => {
+            Err(anyhow::Error::new(e).context(format!("check for config file {}", p.display())))
+        }
+    }
+}
+
+/// `identity.data_dir` of the config file [`load_config`] reads, tilde-expanded.
+/// Only that field is read ([`decdn_common::config::load_data_dir`]), so a
+/// `${VAR}` that only the daemon's environment sets does not hide it. `None`
+/// when there is no file or the file does not set it.
+///
+/// # Errors
+///
+/// The file cannot be read or is not TOML, the field names an unset `${VAR}`,
+/// or the default path cannot be checked.
+pub(crate) fn load_data_dir(config_path: Option<&Path>) -> anyhow::Result<Option<PathBuf>> {
+    match find_config(config_path)? {
+        ConfigSource::Read(path) => decdn_common::config::load_data_dir(&path),
+        ConfigSource::NoPath | ConfigSource::Missing(_) => Ok(None),
+    }
 }
 
 /// The daemon's QUIC bind port, resolved as the daemon resolves it (see

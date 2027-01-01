@@ -26,6 +26,13 @@ pub const NODE_SETTLE_DB_FILE: &str = "settle.redb";
 /// The standalone client's buyer-only pool store (`decdn get`, `decdn pool`).
 pub const CLIENT_BUYER_DB_FILE: &str = "buyer-pools.redb";
 
+/// The token of the daemon's admin RPC
+/// ([`AdminToken`](crate::admin_token::AdminToken)), new at each start.
+///
+/// Not one of the [`DAEMON_STORE_FILES`]: it holds no state, and its absence
+/// says nothing about whose directory this is.
+pub const ADMIN_TOKEN_FILE: &str = "admin.token";
+
 /// Every store file a `decdn-node` daemon owns in its data dir.
 ///
 /// The daemon's store opens all of them at bring-up, so any one of them present

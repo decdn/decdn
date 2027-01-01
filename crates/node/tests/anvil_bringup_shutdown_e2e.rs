@@ -66,6 +66,7 @@ use alloy::providers::{Provider, ProviderBuilder};
 use alloy::signers::local::PrivateKeySigner;
 use anyhow::Context;
 use decdn_common::admin::{AdminRpcClient, DrainRequest, HealthResponse};
+use decdn_common::admin_token::{AdminToken, TOKEN_HEADER};
 use decdn_common::cli::run::{NetworkArgs, ObservabilityArgs};
 use decdn_common::config::{
     ResolvedBlockchain, ResolvedCache, ResolvedConfig, ResolvedDht, ResolvedDiscovery,
@@ -73,7 +74,7 @@ use decdn_common::config::{
 };
 use decdn_incentive::eth_identity;
 use decdn_node::runtime::{LogLevelSetter, RuntimeReloadState};
-use jsonrpsee_http_client::HttpClientBuilder;
+use jsonrpsee_http_client::{HeaderMap, HttpClient, HttpClientBuilder};
 
 // Test-only chain id in the gitignored `deployments/31337[67]*.json` band so the
 // forge-script manifest never collides with a real chain's manifest (or the
@@ -611,6 +612,7 @@ async fn anvil_bringup_shutdown_runtime_graceful_drain() -> anyhow::Result<()> {
     // fallback that pins such a young contract at head. It mirrors a
     // `contracts/dev-deploy.sh` local chain.
     let secret_key = decdn_common::identity::load_or_generate(&cfg.identity.data_dir)?;
+    let token_file = AdminToken::path_in(&cfg.identity.data_dir);
     let handle = tokio::spawn(decdn_node::runtime::run(
         cfg,
         secret_key,
@@ -624,14 +626,22 @@ async fn anvil_bringup_shutdown_runtime_graceful_drain() -> anyhow::Result<()> {
     // progressed through infra + chain + background-task assembly). Reuse the
     // jsonrpsee `AdminRpcClient` the `decdn node health/drain` CLI uses.
     let admin_url = format!("http://127.0.0.1:{admin_port}");
-    let client = HttpClientBuilder::default()
-        .request_timeout(Duration::from_secs(5))
-        .build(&admin_url)
-        .with_context(|| format!("failed to build admin JSON-RPC client for {admin_url}"))?;
+    // The runtime writes its token once the admin listener is bound, so each
+    // poll reads the file again.
+    let admin_client = || -> anyhow::Result<HttpClient> {
+        let token = AdminToken::read_from(&token_file).context("read the admin token")?;
+        let mut headers = HeaderMap::new();
+        headers.insert(TOKEN_HEADER, token.expose().parse()?);
+        HttpClientBuilder::default()
+            .request_timeout(Duration::from_secs(5))
+            .set_headers(headers)
+            .build(&admin_url)
+            .with_context(|| format!("failed to build admin JSON-RPC client for {admin_url}"))
+    };
 
     let health: Option<HealthResponse> = poll_until(READY_TIMEOUT, || {
-        let client = &client;
-        async move { client.health().await.ok() }
+        let client = admin_client();
+        async move { client.ok()?.health().await.ok() }
     })
     .await;
     // If the runtime task already failed, surface *its* error rather than a bare
@@ -687,7 +697,7 @@ async fn anvil_bringup_shutdown_runtime_graceful_drain() -> anyhow::Result<()> {
     // the `decdn node drain` path). NOT a process signal — that would hit the
     // test harness. `wait_admin=false` returns as soon as the drain trigger is
     // queued; the runtime then walks its teardown and `run()` returns.
-    let drain = client
+    let drain = admin_client()?
         .drain(DrainRequest { wait_admin: false })
         .await
         .context("admin_v1_drain call failed")?;
