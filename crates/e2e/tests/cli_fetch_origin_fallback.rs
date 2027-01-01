@@ -55,6 +55,8 @@ const GIVE_UP_AFTER_SECS: u64 = 90;
 /// How long the `decdn get` nobody can serve runs. A node that declines a
 /// discovery open is no holder, so the command looks until it gives up.
 const NOBODY_GIVE_UP_AFTER_SECS: u64 = 25;
+/// The node's count of opens it declined because the content is not its own.
+const DECLINES: &str = "decdn_serve_stream_rejected_foreign_declined_total";
 const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::STANDARD;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -105,8 +107,13 @@ async fn run() -> anyhow::Result<()> {
     origin.restart().await.context("restart the origin")?;
 
     // ---- 1. The node is up, and declines.
+    let refusals = node.scrape_metric(DECLINES).await?;
     let buyer = Buyer::new(&chain).await?;
     buyer.fetch(&chain, hash, &blob, &origin).await?;
+    anyhow::ensure!(
+        node.scrape_metric(DECLINES).await? > refusals,
+        "the node was asked first, and declined"
+    );
 
     // ---- 2. Nobody holds this hash.
     let absent = Hash::new(b"nobody holds this");

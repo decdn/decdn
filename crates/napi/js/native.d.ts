@@ -81,7 +81,11 @@ export interface ClientConfig {
   maxRatePerMb?: number
   /** What a download out of the key's own USDC deposits, in micro-USDC. */
   deposit?: number
-  /** The address of the `OriginAssignment` contract, for the origin fallback. */
+  /**
+   * The address of the `OriginAssignment` contract, on the chain the nodes
+   * are registered on. It lets a download ask a namespace's origins once no
+   * node serves it.
+   */
   originAssignment?: string
 }
 

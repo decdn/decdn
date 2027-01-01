@@ -5824,7 +5824,7 @@ impl crate::SourceProvider for OriginsBehind<'_> {
 /// `holder` as an origin of last resort.
 fn as_origin(holder: crate::Holder) -> crate::Holder {
     crate::Holder {
-        last_resort: true,
+        role: crate::SourceRole::Origin,
         ..holder
     }
 }
@@ -5888,7 +5888,7 @@ async fn a_standby_finishes_a_download_before_an_origin() -> anyhow::Result<()> 
         holder_of(&lanes, 0xA1)?,
         as_origin(holder_of(&lanes, 0xC3)?),
         crate::Holder {
-            standby: true,
+            role: crate::SourceRole::Standby,
             ..holder_of(&lanes, 0xB2)?
         },
     ];
@@ -5929,6 +5929,92 @@ async fn a_node_that_returns_takes_work_from_an_origin() -> anyhow::Result<()> {
     store.finalize().await?;
     assert_eq!(std::fs::read(dir.path().join("b"))?, data);
     assert!(node.delivered_bytes() > 0, "the node delivered");
+    Ok(())
+}
+
+/// A node joins while an origin serves. From then on the origin finishes the
+/// range it has and opens no other one while the node works. When the node
+/// dies, the origin works again.
+#[tokio::test(start_paused = true)]
+async fn an_origin_opens_no_range_while_a_node_works() -> anyhow::Result<()> {
+    for node_dies in [false, true] {
+        let data = blob(64 * MIB as usize);
+        let ledger = || Arc::new(PoolLedger::new(Cumulative::default()));
+        let (la, lb) = (ledger(), ledger());
+        let origin = busy(&data, &la)?;
+        let node = if node_dies {
+            dead_after_first_mib(&data, &lb)?
+        } else {
+            busy(&data, &lb)?
+        };
+        let (root, total) = (origin.root(), origin.total_bytes());
+        let lanes = StaticSources::new(vec![
+            candidate(origin.clone(), la, 0xA1, None),
+            candidate(node.clone(), lb, 0xB2, None),
+        ])?;
+        let provider = Arriving::new(
+            &lanes,
+            vec![(Duration::from_secs(1), holder_of(&lanes, 0xB2)?)],
+            Vec::new(),
+        );
+        let (store, dir) = fresh_store(root, total);
+        let start = vec![as_origin(holder_of(&lanes, 0xA1)?)];
+        acquire_over(&store, &provider, start, root, 2).await?;
+        store.finalize().await?;
+        assert_eq!(std::fs::read(dir.path().join("b"))?, data);
+        assert!(node.delivered_bytes() > 0, "the node delivered");
+        let opened = origin.opened_ranges();
+        if node_dies {
+            assert!(opened.len() > 1, "the origin takes the rest: {opened:?}");
+        } else {
+            assert_eq!(opened, vec![(0, total)]);
+        }
+    }
+    Ok(())
+}
+
+/// A download whose node refuses the pool's funds asks the origins before the
+/// funding step, which sends a transaction. An origin that serves saves the
+/// step.
+#[tokio::test(start_paused = true)]
+async fn a_download_asks_the_origins_before_a_funding_step() -> anyhow::Result<()> {
+    let unfunded = || {
+        anyhow::Error::new(crate::UpstreamRefused::mid_stream(
+            decdn_protocol::client::StreamError::Unfunded,
+        ))
+    };
+    let data = blob(2 * MIB as usize);
+    for origin_serves in [true, false] {
+        let ledger = || Arc::new(PoolLedger::new(Cumulative::default()));
+        let (la, lb) = (ledger(), ledger());
+        let node = ScriptedSource::new(data.clone())?
+            .refusing_opens_from(0, unfunded)
+            .paying(Arc::clone(&la));
+        let origin = ScriptedSource::new(data.clone())?.paying(Arc::clone(&lb));
+        let origin = if origin_serves {
+            origin
+        } else {
+            origin.refusing_opens_from(0, unfunded)
+        };
+        let (root, total) = (node.root(), node.total_bytes());
+        let lanes = StaticSources::new(vec![
+            candidate(node, la, 0xA1, None),
+            candidate(origin.clone(), lb, 0xB2, None),
+        ])?;
+        let provider = OriginsBehind {
+            inner: &lanes,
+            origins: vec![as_origin(holder_of(&lanes, 0xB2)?)],
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let (store, _dir) = fresh_store(root, total);
+        let funder = FakeFunder::new(Recovery::Unavailable);
+        let holders = vec![holder_of(&lanes, 0xA1)?];
+        let gate = recovery_gate();
+        let ended = acquire_among(&store, &provider, holders, root, &funder, &gate).await;
+        assert_eq!(ended.is_ok(), origin_serves, "{ended:?}");
+        assert!(provider.asked.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        assert_eq!(funder.calls().len(), usize::from(!origin_serves));
+    }
     Ok(())
 }
 
@@ -6129,7 +6215,7 @@ fn standby_of(provider: &StaticSources<ScriptedSource>, byte: u8) -> anyhow::Res
     Ok(crate::Holder {
         rank: -1.0,
         discovered_holder: false,
-        standby: true,
+        role: crate::SourceRole::Standby,
         ..holder_of(provider, byte)?
     })
 }
@@ -7711,8 +7797,7 @@ impl SlotSources {
             coverage: None,
             rank: 0.0,
             discovered_holder: true,
-            last_resort: false,
-            standby: false,
+            role: crate::SourceRole::Node,
         }
     }
 
@@ -8678,8 +8763,7 @@ async fn a_size_opens_lane_adopts_its_primed_pull_beside_a_lane_that_builds_at_o
         coverage: None,
         rank: 0.0,
         discovered_holder: true,
-        last_resort: false,
-        standby: false,
+        role: crate::SourceRole::Node,
     }];
     holders.extend(inner.holders().into_iter().map(|holder| crate::Holder {
         rank: 1.0,
@@ -8863,7 +8947,7 @@ impl crate::SourceProvider for SlowStandbys {
         ended: &'a tokio_util::sync::CancellationToken,
     ) -> crate::SourceFuture<'a, StreamCandidate<ScriptedSource>> {
         Box::pin(async move {
-            if holder.standby {
+            if holder.role == crate::SourceRole::Standby {
                 self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_secs(20)).await;
             }

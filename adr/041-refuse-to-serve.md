@@ -73,7 +73,9 @@ expensive node of a partner. The client continues with its own discovery
 
 A refused client is not certain to reach a holder. A client asks a sample of the
 participating nodes in each discovery round, and it does no DHT lookup. It finds
-a blob when a node in a sample holds it or can buy it.
+a blob when a node in a sample holds it or can buy it. When no such node serves
+the blob, the client asks the origins of the namespace
+([ADR 012 § Origin fallback](012-client.md#origin-fallback)).
 
 ### Scope: purchases from other nodes only
 

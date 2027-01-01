@@ -152,3 +152,76 @@ fn the_passes_end_after_every_routed_pool_ran_once() {
     }
     assert_eq!(ran, vec![a(), b()]);
 }
+
+/// The passes ran on A, then on B, which is the last one.
+fn in_the_last_of_two() -> PoolPasses {
+    let passes = passes(&[a(), b()]);
+    passes.start(a());
+    passes.start(b());
+    passes
+}
+
+/// The route prefers A for an origin that takes both pools, and A's pass is
+/// over. The current pass pays it.
+#[test]
+fn an_origin_takes_the_current_pass_when_it_can() {
+    let passes = in_the_last_of_two();
+    assert!(passes.admits_origin(b(), provider(1), Some(&hint(&[a(), b()]))));
+    assert_eq!(passes.next(), None);
+    // No hint means the first configured contract.
+    passes.start(a());
+    assert!(passes.admits_origin(a(), provider(2), None));
+}
+
+/// An origin that takes only a pool whose pass is over gets that pass again.
+#[test]
+fn an_origin_reopens_the_one_pool_it_takes() {
+    for only_a in [Some(hint(&[a()])), None] {
+        let passes = in_the_last_of_two();
+        assert!(!passes.admits_origin(b(), provider(1), only_a.as_deref()));
+        assert_eq!(passes.next(), Some(a()));
+        passes.start(a());
+        assert!(passes.admits_origin(a(), provider(1), only_a.as_deref()));
+        assert_eq!(passes.next(), None);
+    }
+}
+
+/// An origin that takes a pool with no pass yet waits for that pass, and uses
+/// up no second one.
+#[test]
+fn an_origin_waits_for_a_pass_not_started() {
+    let passes = passes(&[a(), b()]);
+    passes.start(a());
+    assert!(!passes.admits_origin(a(), provider(1), Some(&hint(&[b()]))));
+    assert_eq!(passes.next(), Some(b()));
+    passes.start(b());
+    // B's pass is over, so it may still run once more.
+    passes.start(a());
+    assert!(!passes.admits_origin(a(), provider(1), Some(&hint(&[b()]))));
+    assert_eq!(passes.next(), Some(b()));
+}
+
+/// Two origins that take different pools cannot pass the fetch back and forth:
+/// each pool runs again once.
+#[test]
+fn origins_on_different_pools_end_the_passes() {
+    let passes = in_the_last_of_two();
+    let origins = [
+        (provider(1), hint(&[a()])),
+        (provider(2), hint(&[b()])),
+        (provider(3), hint(&[c()])),
+    ];
+    let mut pass = b();
+    let mut ran = Vec::new();
+    loop {
+        for (origin, takes) in &origins {
+            passes.admits_origin(pass, *origin, Some(takes));
+        }
+        let Some(next) = passes.next() else { break };
+        passes.start(next);
+        ran.push(next);
+        pass = next;
+        assert!(ran.len() <= 2, "{ran:?}");
+    }
+    assert_eq!(ran, vec![a(), b()]);
+}

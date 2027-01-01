@@ -3550,8 +3550,11 @@ fn a_standby_is_no_payable_holder() {
         coverage: None,
         rank: 1.0,
         discovered_holder: !standby,
-        last_resort: false,
-        standby,
+        role: if standby {
+            crate::SourceRole::Standby
+        } else {
+            crate::SourceRole::Node
+        },
     };
     let paid = |holders: Vec<crate::Holder>, elsewhere: bool| {
         super::payable(holders, || elsewhere)

@@ -109,6 +109,17 @@ fn each_setting_reaches_its_own_chain() {
         ..config(&dir)
     });
     assert_eq!(parsed.unwrap().deposit, U256::from(3));
+
+    assert_eq!(governance.origin_assignment, None, "the fallback is opt-in");
+    let parsed = Settings::try_from(ClientConfig {
+        origin_assignment: Some("0x3333333333333333333333333333333333333333".to_owned()),
+        ..config(&dir)
+    })
+    .unwrap();
+    assert_eq!(
+        parsed.chain.governance.origin_assignment,
+        Some(Address::repeat_byte(0x33))
+    );
 }
 
 #[test]
@@ -120,11 +131,13 @@ fn a_malformed_setting_is_named() {
         ("payment_pool", config(&dir)),
         ("relay_urls", config(&dir)),
         ("deposit", config(&dir)),
+        ("origin_assignment", config(&dir)),
     ];
     cases[0].1.operator_registry = bad();
     cases[1].1.payment_pool = bad();
     cases[2].1.relay_urls = vec![bad()];
     cases[3].1.deposit = Some(0);
+    cases[4].1.origin_assignment = Some(bad());
     for (setting, config) in cases {
         let err = Settings::try_from(config).unwrap_err();
         assert!(

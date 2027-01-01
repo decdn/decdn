@@ -139,6 +139,9 @@ struct PassState {
     /// Each node seen in a pass of another contract, by provider, with the
     /// contract it is routed to.
     routed: HashMap<Address, Deployment>,
+    /// The contracts that an origin gave a second pass
+    /// ([`PoolPasses::admits_origin`]).
+    repeated: HashSet<Deployment>,
     /// The current pass is the last ([`PoolPasses::end_here`]).
     last: bool,
 }
@@ -180,7 +183,8 @@ impl PoolPasses {
     }
 
     /// Mark the pass on `deployment` as started. Each contract has one pass
-    /// in a fetch.
+    /// in a fetch, and a second one when an origin needs it
+    /// ([`Self::admits_origin`]).
     pub fn start(&self, deployment: Deployment) {
         self.lock().started.insert(deployment);
     }
@@ -203,6 +207,41 @@ impl PoolPasses {
             }
             None => false,
         }
+    }
+
+    /// Whether the pass on `pass` pays the origin at `provider`, whose answer
+    /// gave `hint`: whether the origin accepts that contract. Origins are
+    /// asked in the fetch's last pass, when the contract the route prefers for
+    /// one may have had its pass. So an origin takes the current pass when it
+    /// can. One that cannot is kept for a pass of the first contract it
+    /// accepts: one whose pass has not started, or else one whose pass is over,
+    /// which then runs again. Each contract runs again at most once in a fetch.
+    pub fn admits_origin(
+        &self,
+        pass: Deployment,
+        provider: Address,
+        hint: Option<&[PoolAccount]>,
+    ) -> bool {
+        let accepted: Vec<Deployment> = match hint.map(listed) {
+            None => vec![self.route.configured_first],
+            Some(listed) => {
+                let order = self.route.order.iter().copied();
+                order.filter(|d| listed.contains(d)).collect()
+            }
+        };
+        if accepted.contains(&pass) {
+            return true;
+        }
+        let mut state = self.lock();
+        let to_come = accepted.iter().find(|d| !state.started.contains(d));
+        let again = || accepted.iter().find(|d| !state.repeated.contains(d));
+        if let Some(&next) = to_come.or_else(again) {
+            if state.started.remove(&next) {
+                state.repeated.insert(next);
+            }
+            state.routed.insert(provider, next);
+        }
+        false
     }
 
     /// Make the current pass the last, whatever nodes are routed elsewhere: a

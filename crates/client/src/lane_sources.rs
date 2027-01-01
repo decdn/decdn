@@ -10,7 +10,7 @@
 //! reads.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
@@ -28,21 +28,20 @@ use crate::funding::PoolFunder;
 use crate::lanes::{
     FaceLaneHandle, LaneDeps, LanePayer, build_multi_lane, lane_target, queue_face_watermarks,
 };
-use crate::origins::ask_origins;
+use crate::origins::{OriginOutcome, OriginsNote, ask_origins};
 use crate::session::{DiscoveryOptions, ProxyWarmingParams};
 use crate::sink::PullReader;
 use crate::source::{PrimedSource, SourceFuture, SourceStream};
 use crate::stream_cap::LaneStreamCap;
 use crate::streamer::stream_pacer;
 use crate::targets::{
-    Answer, LateOpens, OpenOpts, OpenOutcome, OpenSpec, OpenedSlot, ResolveConfigFault,
-    ResolvedTargets, cancel_all, now_secs, open_pinned, pull_through_node, resolve_target_node,
-    spawn_harvest,
+    Answer, LateOpens, OpenOpts, OpenOutcome, OpenSpec, OpenedSlot, ResolvedTargets, cancel_all,
+    now_secs, open_pinned, pull_through_node, resolve_target_node, spawn_harvest,
 };
 use crate::{
     CredentialSlot, Holder, LaneLease, LaneLedgers, OpenedStream, PeerHealth, PeerSource,
-    PoolContext, RateCeiling, RecoveryGate, SourceProvider, SourceSet, StopPolicy, StreamCandidate,
-    UpstreamPullHeader, first_open, is_range_past_end,
+    PoolContext, RateCeiling, RecoveryGate, SourceProvider, SourceRole, SourceSet, StopPolicy,
+    StreamCandidate, UpstreamPullHeader, first_open, is_range_past_end,
 };
 
 /// The first leg the drive after a [`LaneSources::first_claim`] opens, so the
@@ -273,12 +272,12 @@ pub struct LaneSources<'a, P> {
     /// address: its first verified quote, under the fetch's
     /// `max_rate_per_mb`. Every lane built for the provider holds a clone.
     ceilings: Mutex<HashMap<Address, RateCeiling>>,
-    /// The configuration fault the nodes' latest round ended with, until the
-    /// origins are asked ([`ResolveConfigFault`]).
-    config_fault: Mutex<Option<String>>,
     /// What the last origin round found
     /// ([`SourceProvider::origins_note`]).
-    origins_note: Mutex<Option<String>>,
+    origins_note: Mutex<Option<OriginsNote>>,
+    /// An answer came from a source that another payment pool pays
+    /// ([`SourceProvider::routed_elsewhere`]).
+    routed_away: AtomicBool,
 }
 
 impl<P> std::fmt::Debug for LaneSources<'_, P> {
@@ -327,8 +326,8 @@ where
             late: Mutex::new(None),
             answers: Mutex::new(Vec::new()),
             ceilings: Mutex::new(HashMap::new()),
-            config_fault: Mutex::new(None),
             origins_note: Mutex::new(None),
+            routed_away: AtomicBool::new(false),
         }
     }
 
@@ -351,9 +350,8 @@ where
     /// Each registry row an answer refuted gets a failure in the peer store.
     /// An origin round's answers ([`ResolvedTargets::last_resort`]) never go
     /// there: the store's fast path would then pick an origin before a node.
-    /// The nodes that stand by come last ([`Holder::standby`]).
+    /// The nodes that stand by come last ([`SourceRole::Standby`]).
     pub fn holders_from(&self, targets: &ResolvedTargets) -> Vec<Holder> {
-        self.set_config_fault(targets.config_fault.clone());
         if let Some(hint) = targets.size_hint {
             *self
                 .size_hint
@@ -363,12 +361,10 @@ where
         if let Some(late) = targets.late.take() {
             *self.lock_late() = Some(late);
         }
-        if !targets.last_resort {
-            self.answers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend(targets.answers.iter().cloned());
-        }
+        self.answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(targets.answers.iter().cloned());
         for &operator in &targets.refuted {
             self.file(PeerEvent::Failure {
                 operator,
@@ -414,22 +410,30 @@ where
             .asks_origins(self.deps.namespace_id, self.discovery)
     }
 
-    /// Keep `fault` as what the nodes' latest round ended with.
-    fn set_config_fault(&self, fault: Option<String>) {
-        *self
-            .config_fault
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = fault;
-    }
-
     /// Ask the origins of the fetch's namespace ([`ask_origins`]) and name the
-    /// ones that answer. With none, the configuration fault the nodes' latest
-    /// round ended with is the error.
+    /// ones that answer and that this pass pays. Each answer, and each reason
+    /// for none, is kept for [`SourceProvider::origins_note`].
+    ///
+    /// # Errors
+    ///
+    /// The origins could not be asked, and a later try may be able to: the
+    /// payer's context or the origin read failed.
     async fn ask_origins(&self, hash: [u8; 32]) -> anyhow::Result<Vec<Holder>> {
         let Some(origin_assignment) = self.deps.chain.governance.origin_assignment else {
             return Ok(Vec::new());
         };
-        let ctx = self.discovery_ctx().await?;
+        let note = |said: String| {
+            *self
+                .origins_note
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(OriginsNote::Round(said));
+        };
+        let ctx = self.discovery_ctx().await.inspect_err(|err| {
+            note(format!(
+                "the namespace's origins were not asked: {}",
+                decdn_common::redact::sanitize_err_chain(err)
+            ));
+        })?;
         let spec = OpenSpec {
             conns: self.deps.connections,
             ctx: &ctx,
@@ -445,24 +449,19 @@ where
             spec,
         )
         .await;
-        *self
-            .origins_note
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(round.note);
-        let fault = self
-            .config_fault
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        match (round.targets, fault) {
-            (Ok(Some(targets)), _) => {
+        note(round.note);
+        match round.outcome {
+            OriginOutcome::Targets(targets) => {
                 // As after a rediscovery: each lane opens its own legs.
                 cancel_all(targets.opened.take());
                 Ok(self.holders_from(&targets))
             }
-            (_, Some(fault)) => Err(anyhow::Error::new(ResolveConfigFault(fault))),
-            (Ok(None), None) => Ok(Vec::new()),
-            (Err(err), None) => Err(err),
+            OriginOutcome::NoneWill
+            | OriginOutcome::NoneCan
+            | OriginOutcome::Unread { permanent: true } => Ok(Vec::new()),
+            OriginOutcome::Unread { permanent: false } => {
+                anyhow::bail!("could not read the namespace's origins")
+            }
         }
     }
 
@@ -488,14 +487,22 @@ where
     }
 
     /// Whether this pass pays `holder`, whose discovery answer gave `hint`
-    /// ([`crate::pool_route::PoolPasses::admits`]). A standby routed to another
+    /// ([`crate::pool_route::PoolPasses::admits`], or
+    /// [`crate::pool_route::PoolPasses::admits_origin`] for an origin). A standby routed to another
     /// pool is left out and asks for no pass of its own.
     fn pays(&self, holder: &Holder, hint: Option<&[decdn_protocol::PoolAccount]>) -> bool {
         let (passes, pass) = (self.deps.passes, self.deps.pool.deployment);
-        if holder.standby {
+        if holder.role == SourceRole::Standby {
             return passes.route().choose(hint) == Some(pass);
         }
-        passes.admits(pass, holder.provider, hint)
+        let paid = match holder.role {
+            SourceRole::Origin => passes.admits_origin(pass, holder.provider, hint),
+            SourceRole::Node | SourceRole::Standby => passes.admits(pass, holder.provider, hint),
+        };
+        if !paid {
+            self.routed_away.store(true, Ordering::Relaxed);
+        }
+        paid
     }
 
     /// The [`Holder`] for a late `join` ([`admit_late`]) whose answer signed
@@ -521,7 +528,7 @@ where
             self.rate_ceiling(holder.provider).note_quote(rate_per_mb);
         }
         if let Some(marks) = self.deps.marks
-            && !holder.standby
+            && holder.role != SourceRole::Standby
         {
             marks.holder_joined();
         }
@@ -1216,13 +1223,7 @@ where
                 hash,
                 open,
             )
-            .await
-            .inspect_err(|err| {
-                self.set_config_fault(
-                    err.downcast_ref::<ResolveConfigFault>()
-                        .map(|fault| fault.0.clone()),
-                );
-            })?;
+            .await?;
             // A rediscovery adopts no stream: each lane opens its own legs.
             cancel_all(targets.opened.take());
             Ok(self.holders_from(&targets))
@@ -1239,7 +1240,7 @@ where
         Box::pin(self.ask_origins(hash))
     }
 
-    fn origins_note(&self) -> Option<String> {
+    fn origins_note(&self) -> Option<OriginsNote> {
         let asked = self
             .origins_note
             .lock()
@@ -1248,15 +1249,19 @@ where
         asked.or_else(|| {
             (crate::origins::wanted(self.deps.namespace_id, self.discovery.pinned.is_some())
                 && !self.asks_origins())
-            .then(|| crate::origins::NOT_CONFIGURED.to_owned())
+            .then_some(OriginsNote::NotConfigured)
         })
+    }
+
+    fn routed_elsewhere(&self) -> bool {
+        self.routed_away.load(Ordering::Relaxed) && self.deps.passes.next().is_some()
     }
 
     /// The late answers of the latest round the holders came from, each
     /// decided as it arrives: each holder, and each non-holder, as a warming
     /// proxy or as a standby ([`late_join`]). Every verified answer is kept
-    /// for the peer store ([`Self::file_answers`]), and a refuted registry row
-    /// gets a failure there.
+    /// for the peer store ([`Self::file_answers`]), except an origin round's,
+    /// and a refuted registry row gets a failure there.
     fn arrivals(&self) -> Option<SourceStream<'_, Holder>> {
         self.lock_late().as_ref()?;
         Some(Box::pin(futures_util::stream::poll_fn(|cx| {
@@ -1357,7 +1362,7 @@ impl PeerEvent {
 pub(crate) struct Nodes {
     /// The ordinary sources' nodes.
     sources: HashMap<Address, NodeCandidate>,
-    /// The standbys' nodes ([`Holder::standby`]). An operator in `sources`
+    /// The standbys' nodes ([`SourceRole::Standby`]). An operator in `sources`
     /// has none.
     standbys: HashMap<Address, NodeCandidate>,
 }
@@ -1461,7 +1466,7 @@ pub(crate) fn late_join(
 /// way to a holder or a proxy of its operator. A holder carries its answered
 /// coverage; a warming proxy and a standby carry none and are not discovered
 /// holders. `last_resort` says the answer is an origin round's
-/// ([`Holder::last_resort`]); a round's origins that lack the blob beside one
+/// ([`SourceRole::Origin`]); a round's origins that lack the blob beside one
 /// that holds it do not join.
 pub(crate) fn admit_late(nodes: &mut Nodes, join: LateJoin, last_resort: bool) -> Option<Holder> {
     let standby = matches!(join, LateJoin::Standby(_));
@@ -1479,8 +1484,11 @@ pub(crate) fn admit_late(nodes: &mut Nodes, join: LateJoin, last_resort: bool) -
         discovered_holder: coverage.is_some(),
         coverage,
         rank,
-        last_resort,
-        standby,
+        role: match (standby, last_resort) {
+            (true, _) => SourceRole::Standby,
+            (false, true) => SourceRole::Origin,
+            (false, false) => SourceRole::Node,
+        },
     };
     let known = if standby {
         nodes.get(&holder.provider)
@@ -1521,7 +1529,7 @@ pub(crate) fn admit_late(nodes: &mut Nodes, join: LateJoin, last_resort: bool) -
 /// highest RTT in `served`. A proxy-warming target keeps its RTT, so the
 /// nearer proxy still leads (ADR 037). That is the only ranking a holder gets.
 ///
-/// The nodes that stand by follow, each a [`Holder::standby`] at its RTT. An
+/// The nodes that stand by follow, each a [`SourceRole::Standby`] at its RTT. An
 /// operator with a holder, from this resolve or an earlier one, has no
 /// standby.
 pub(crate) fn holders_from(
@@ -1567,8 +1575,11 @@ pub(crate) fn holders_from(
             discovered_holder: targets.pinned || coverage.is_some(),
             coverage,
             rank: rtt_ms,
-            last_resort: targets.last_resort,
-            standby: false,
+            role: if targets.last_resort {
+                SourceRole::Origin
+            } else {
+                SourceRole::Node
+            },
         });
         nodes.insert(candidate.clone());
     }
@@ -1580,8 +1591,7 @@ pub(crate) fn holders_from(
                 coverage: None,
                 rank: rtt_of(rank, node),
                 discovered_holder: false,
-                last_resort: false,
-                standby: true,
+                role: SourceRole::Standby,
             });
         }
     }

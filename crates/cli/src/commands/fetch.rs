@@ -60,9 +60,9 @@ use decdn_client::targets::{
 use decdn_client::unseal::{KeySet, UnsealReader};
 use decdn_client::{
     Connections, CredentialSlot, DownloadTarget, Downloader, Holder, LaneLedgers,
-    NoAffordableSource, NoCache, PeerHealth, PeerStore, PoolContext, PoolReplaced,
+    NoAffordableSource, NoCache, OriginsNote, PeerHealth, PeerStore, PoolContext, PoolReplaced,
     ProgressCallback, ProgressClock, PullConfig, PullDeadlines, RecoveryGate, ScratchStores,
-    StopPolicy, StreamStores, Streamer, UpstreamRefused, UpstreamVoucherRejected,
+    SourceRole, StopPolicy, StreamStores, Streamer, UpstreamRefused, UpstreamVoucherRejected,
 };
 use decdn_common::cli::{self, common::expand_tilde};
 use decdn_common::config::{FileConfig, load_file_config};
@@ -1864,7 +1864,8 @@ pub(crate) async fn fetch_on(
         passes.start(pass_pool);
         let holders = sources.holders_from(&resolved);
         if first {
-            timings.set_holders_start(holders.iter().filter(|h| !h.standby).count());
+            let active = holders.iter().filter(|h| h.role != SourceRole::Standby);
+            timings.set_holders_start(active.count());
         }
         // A fetch dropped by Ctrl-C queues every lane's vouchers for recording too.
         let on_drop = SettleOnDrop::new(|| sources.persist_watermarks_detached());
@@ -1971,6 +1972,9 @@ pub(crate) async fn fetch_on(
                     );
                     pass_pool = next;
                     replaced = None;
+                    // The pass that ended can have used up the no-progress
+                    // limit.
+                    stop.clock.tick();
                 }
                 None => return Err(err),
             },
@@ -2120,11 +2124,21 @@ pub(crate) fn annotate_delegated_exhaustion(err: anyhow::Error) -> anyhow::Error
     }
 }
 
-/// Reconnect `err` to what the user can do about it: an underfunded cache
+/// What lets a fetch that has no `OriginAssignment` address
+/// ([`OriginsNote::NotConfigured`]) ask origins.
+pub(crate) const ORIGINS_HINT: &str = "to let a fetch ask the namespace's origins, set \
+     blockchain.origin_assignment_address in the client config";
+
+/// Reconnect `err` to what the user can do about it: origins that no setting
+/// lets the fetch ask ([`ORIGINS_HINT`]), an underfunded cache
 /// miss ([`annotate_cache_miss`]), and a pool no
 /// provider's voucher fits — the owner-side remedy on a delegated pool
 /// ([`annotate_delegated_exhaustion`]), else the top-up command.
 pub(crate) fn annotate(err: anyhow::Error, at: &FaultContext) -> anyhow::Error {
+    let err = match err.downcast_ref::<OriginsNote>() {
+        Some(OriginsNote::NotConfigured) => err.context(ORIGINS_HINT),
+        _ => err,
+    };
     let err = match &at.first_lane {
         Some(ctx) => annotate_with(err, ctx),
         None => err,

@@ -200,7 +200,7 @@ Two things shape how a defense reads in its home ADR. First: most defenses are *
 
 | Attack | Bounded by | Home |
 |---|---|---|
-| Eclipse | On-chain registry as the sole discovery source, with a persisted peer store as the outage fallback | [ADR 012 § Bootstrap Procedure](012-client.md#bootstrap-procedure) |
+| Eclipse | On-chain contracts as the sole discovery source (the registry, and `OriginAssignment` for the origins), with a persisted peer store as the outage fallback | [ADR 012 § Bootstrap Procedure](012-client.md#bootstrap-procedure) |
 | DHT poisoning / flooding | Holder bound to its QUIC NodeId + origin attestation on every record + DHT rate limiting + a routing table of participating operators only (protocol + node policy) | [ADR 022 § DHT Rate Limiting](022-content-discovery.md#dht-rate-limiting), [§ Routing Table](022-content-discovery.md#routing-table), [§ Origin Attestation](022-content-discovery.md#origin-attestation) |
 | Voucher replay | Cumulative watermark pays `0` on a re-submitted voucher (protocol) | [ADR 003 § Replay attack on vouchers](003-payments.md#replay-attack-on-vouchers) |
 

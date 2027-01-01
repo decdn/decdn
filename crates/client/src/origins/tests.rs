@@ -7,7 +7,10 @@ use alloy::sol_types::SolCall as _;
 use decdn_incentive::operator_registry::OperatorRegistry;
 use decdn_incentive::origin_assignment::OriginAssignment;
 
-use super::{ORIGINS_KEPT, ORIGINS_TTL, OriginLookup, read_origins, wanted};
+use super::{
+    FAILURE_TTL, ORIGINS_KEPT, ORIGINS_TTL, OriginLookup, READ_TIMEOUT, ReadFault, read_origins,
+    read_twice, wanted,
+};
 use crate::discovery::NodeCandidate;
 use crate::session::GovernanceChain;
 
@@ -120,18 +123,95 @@ async fn origins_are_read_once_until_they_expire() {
     assert_eq!(reads.load(Ordering::Relaxed), 3);
 }
 
-/// A failed read is not kept: the next fetch reads again.
+fn fault(permanent: bool) -> ReadFault {
+    ReadFault {
+        err: anyhow::anyhow!("rpc down"),
+        permanent,
+    }
+}
+
+/// Fetches that ask together share one failed read, instead of each running
+/// its own after the one before. A fetch that asks later reads again.
+#[tokio::test(start_paused = true)]
+async fn fetches_that_ask_together_share_a_failed_read() {
+    let lookup = OriginLookup::default();
+    let reads = AtomicU32::new(0);
+    let failing = || async {
+        reads.fetch_add(1, Ordering::Relaxed);
+        tokio::time::sleep(READ_TIMEOUT).await;
+        Err(fault(false))
+    };
+    let start = tokio::time::Instant::now();
+    let asked = (0..8).map(|_| lookup.get(U256::from(7), failing));
+    let answers = futures_util::future::join_all(asked).await;
+    assert!(answers.iter().all(Result::is_err));
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    assert_eq!(start.elapsed(), READ_TIMEOUT);
+
+    let read = || async { Ok(vec![origin(1)]) };
+    assert!(
+        lookup.get(U256::from(7), read).await.is_err(),
+        "just failed"
+    );
+    tokio::time::advance(FAILURE_TTL).await;
+    assert_eq!(lookup.get(U256::from(7), read).await.unwrap().len(), 1);
+}
+
+/// A kept failure names its cause without the URL, which can hold a key.
 #[tokio::test]
-async fn a_failed_read_is_not_kept() {
+async fn a_kept_failure_names_no_url() {
     let lookup = OriginLookup::default();
     let failed = lookup
-        .get(U256::from(7), || async { anyhow::bail!("rpc down") })
-        .await;
-    assert!(failed.is_err());
-    let read = lookup
-        .get(U256::from(7), || async { Ok(vec![origin(1)]) })
-        .await;
-    assert_eq!(read.unwrap().len(), 1);
+        .get(U256::from(7), || async {
+            let sent = reqwest_like("https://rpc.example/v2/s3cret");
+            Err(ReadFault {
+                err: sent.context("getOrigins"),
+                permanent: true,
+            })
+        })
+        .await
+        .unwrap_err();
+    assert!(failed.permanent);
+    assert!(failed.cause.contains("getOrigins"), "{}", failed.cause);
+    assert!(!failed.cause.contains("s3cret"), "{}", failed.cause);
+}
+
+/// An error that names the URL it was sent to, as a transport error does.
+fn reqwest_like(url: &str) -> anyhow::Error {
+    anyhow::anyhow!("error sending request for url ({url})")
+}
+
+/// A fault a retry can mend, a hang included, is tried once more. Any other
+/// fault is not.
+#[tokio::test(start_paused = true)]
+async fn a_read_is_tried_twice_unless_a_retry_cannot_help() {
+    let tries = AtomicU32::new(0);
+    let first_fails = |permanent: bool, hangs: bool| {
+        let tries = &tries;
+        move || async move {
+            if tries.fetch_add(1, Ordering::Relaxed) > 0 {
+                return Ok(());
+            }
+            if hangs {
+                std::future::pending::<()>().await;
+            }
+            Err(fault(permanent))
+        }
+    };
+    for (permanent, hangs, tried) in [(false, false, 2), (false, true, 2), (true, false, 1)] {
+        tries.store(0, Ordering::Relaxed);
+        let read = read_twice(first_fails(permanent, hangs)).await;
+        assert_eq!(read.is_ok(), !permanent, "permanent {permanent}");
+        assert_eq!(tries.load(Ordering::Relaxed), tried, "hangs {hangs}");
+    }
+    let hung = read_twice(|| async {
+        std::future::pending::<()>().await;
+        Ok(())
+    })
+    .await
+    .unwrap_err();
+    assert!(!hung.permanent);
+    assert!(hung.err.to_string().contains("10s"), "{}", hung.err);
 }
 
 /// A caller that names many namespaces cannot grow the lookup without bound.

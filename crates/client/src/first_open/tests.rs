@@ -209,7 +209,11 @@ async fn a_standby_answers_after_the_only_holder_declines() -> anyhow::Result<()
         .into_iter()
         .map(|holder| crate::Holder {
             rank: if holder.provider == A { 9.0 } else { 1.0 },
-            standby: holder.provider == B,
+            role: if holder.provider == B {
+                crate::SourceRole::Standby
+            } else {
+                crate::SourceRole::Node
+            },
             ..holder
         })
         .collect();
@@ -283,8 +287,10 @@ impl crate::SourceProvider for NodesThenOrigins {
         Box::pin(async move { Ok(found) })
     }
 
-    fn origins_note(&self) -> Option<String> {
-        Some("the origins were asked too".to_owned())
+    fn origins_note(&self) -> Option<crate::OriginsNote> {
+        Some(crate::OriginsNote::Round(
+            "the origins were asked too".to_owned(),
+        ))
     }
 
     fn arrivals(&self) -> Option<crate::SourceStream<'_, crate::Holder>> {
@@ -318,7 +324,7 @@ fn node_and_origin() -> anyhow::Result<NodesThenOrigins> {
         origins: origins
             .into_iter()
             .map(|h| crate::Holder {
-                last_resort: true,
+                role: crate::SourceRole::Origin,
                 ..h
             })
             .collect(),
@@ -335,7 +341,7 @@ async fn the_origins_wait_for_every_pending_answer() -> anyhow::Result<()> {
     let nodes = std::mem::take(&mut provider.nodes);
     // `B` is the late node here: the origin round would find it too.
     let late = provider.origins.iter().cloned().map(|h| crate::Holder {
-        last_resort: false,
+        role: crate::SourceRole::Node,
         ..h
     });
     provider.late = Mutex::new(late.collect());
@@ -367,8 +373,11 @@ async fn a_standby_is_asked_before_an_origin() -> anyhow::Result<()> {
                 B => 5.0,
                 _ => 1.0,
             },
-            standby: holder.provider == B,
-            last_resort: holder.provider == O,
+            role: match holder.provider {
+                B => crate::SourceRole::Standby,
+                O => crate::SourceRole::Origin,
+                _ => crate::SourceRole::Node,
+            },
             ..holder
         })
         .collect();
@@ -421,6 +430,47 @@ async fn the_origin_serves_once_no_node_does() -> anyhow::Result<()> {
         .await?;
         assert_eq!(answered, B);
         assert_eq!(*provider.rounds.lock().unwrap(), ["nodes", "origins"]);
+    }
+    Ok(())
+}
+
+/// The node refuses the pool's funds. The origins are asked before the funding
+/// step, which sends a transaction: an origin that serves saves it, and one
+/// that refuses the funds too leaves one step, after its round.
+#[tokio::test(start_paused = true)]
+async fn the_origins_come_before_a_funding_step() -> anyhow::Result<()> {
+    for origin_serves in [true, false] {
+        let provider = node_and_origin()?;
+        let nodes = provider.nodes.clone();
+        let mut set = SourceSet::new(&provider, [0; 32], Arc::default(), nodes);
+        let funder = FakeFunder::new(Recovery::ToppedUp(U256::from(u128::MAX)));
+        let (answered, ()) = first_open(
+            &mut set,
+            &policy(None),
+            &funder,
+            &RecoveryGate::new(),
+            None,
+            None,
+            |lane| {
+                let topped_up = !funder.calls().is_empty();
+                let rounds = provider.rounds.lock().unwrap().clone();
+                async move {
+                    if topped_up {
+                        assert!(rounds.contains(&"origins"), "{rounds:?}");
+                        return Ok(());
+                    }
+                    if origin_serves && provider_of(&lane) == B {
+                        return Ok(());
+                    }
+                    Err(anyhow::Error::new(UpstreamRefused::mid_stream(
+                        StreamError::Unfunded,
+                    )))
+                }
+            },
+        )
+        .await?;
+        assert_eq!(answered, if origin_serves { B } else { A });
+        assert_eq!(funder.calls().len(), usize::from(!origin_serves));
     }
     Ok(())
 }
@@ -1102,8 +1152,7 @@ async fn a_swap_inside_the_wait_resumes_the_first_open() -> anyhow::Result<()> {
             coverage: None,
             rank: 0.0,
             discovered_holder: true,
-            last_resort: false,
-            standby: false,
+            role: crate::SourceRole::Node,
         };
         let mut set = SourceSet::new(&sources, [0; 32], Arc::default(), vec![holder]);
         let (funder, gate) = (FakeFunder::new(Recovery::Unavailable), RecoveryGate::new());
@@ -1215,8 +1264,7 @@ async fn a_refusal_of_the_old_credential_after_a_swap_is_not_charged() -> anyhow
             coverage: None,
             rank,
             discovered_holder: true,
-            last_resort: false,
-            standby: false,
+            role: crate::SourceRole::Node,
         });
         let mut set = SourceSet::new(&sources, [0; 32], Arc::default(), holders.to_vec());
         let (funder, gate) = (FakeFunder::new(Recovery::Unavailable), RecoveryGate::new());
@@ -1583,7 +1631,11 @@ async fn a_standby_held_off_waits() -> anyhow::Result<()> {
         .holders()
         .into_iter()
         .map(|holder| crate::Holder {
-            standby: holder.provider == B,
+            role: if holder.provider == B {
+                crate::SourceRole::Standby
+            } else {
+                crate::SourceRole::Node
+            },
             ..holder
         })
         .collect();
@@ -1631,7 +1683,7 @@ impl crate::SourceProvider for SlowStandbyBuild {
         ended: &'a tokio_util::sync::CancellationToken,
     ) -> crate::SourceFuture<'a, StreamCandidate<ScriptedSource>> {
         Box::pin(async move {
-            if holder.standby {
+            if holder.role == crate::SourceRole::Standby {
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
             self.0.connect(holder, ended).await
@@ -1644,7 +1696,11 @@ fn b_stands_by(holders: Vec<crate::Holder>) -> Vec<crate::Holder> {
     holders
         .into_iter()
         .map(|holder| crate::Holder {
-            standby: holder.provider == B,
+            role: if holder.provider == B {
+                crate::SourceRole::Standby
+            } else {
+                crate::SourceRole::Node
+            },
             ..holder
         })
         .collect()
@@ -1745,7 +1801,7 @@ async fn a_slow_standby_starts_no_second_one() -> anyhow::Result<()> {
         .holders()
         .into_iter()
         .map(|holder| crate::Holder {
-            standby: true,
+            role: crate::SourceRole::Standby,
             ..holder
         })
         .collect();

@@ -32,13 +32,15 @@ use crate::scheduler::{
     sleep_until_opt,
 };
 use crate::source::{Funder, SourceFuture, SourceStream};
-use crate::source_set::{BUILD_RETRY_BASE, Holder, NoAffordableSource, SourceProvider, SourceSet};
+use crate::source_set::{
+    BUILD_RETRY_BASE, Holder, NoAffordableSource, SourceProvider, SourceRole, SourceSet,
+};
 use crate::stop::StopPolicy;
 use crate::streamer::StreamCandidate;
 
 /// Run `open` on one source of `sources` at a time, nearest first, until one
 /// answers, and return that source's provider and answer. A standby
-/// ([`Holder::standby`]) is tried only when no other source can be, and it
+/// ([`SourceRole::Standby`]) is tried only when no other source can be, and it
 /// holds none back: another source that can start meanwhile is tried beside
 /// it, and the first answer wins.
 ///
@@ -200,7 +202,7 @@ where
         // else wakes the loop to pick them again.
         delegate.follow_swap(sources);
         if let Some(holder) = next_source(sources, now, deposit, &held_off, &in_flight) {
-            if holder.standby {
+            if holder.role == SourceRole::Standby {
                 sources.log_standby(&holder);
             }
             in_flight.insert(holder.provider);
@@ -218,7 +220,7 @@ where
         let mut all_answered = discovering.is_none() && arrivals.is_none();
         if attempting {
             sources.origins_not_due();
-        } else if all_answered && sources.wants_origins(now, deposit, false) {
+        } else if all_answered && sources.wants_origins(now, deposit, false, &HashSet::new()) {
             asking_origins = true;
             discovering = Some(sources.provider().discover_origins(sources.hash()));
             all_answered = false;
@@ -319,13 +321,17 @@ fn next_source<P: SourceProvider>(
     held_off: &HashMap<Address, Instant>,
     in_flight: &HashSet<Address>,
 ) -> Option<Holder> {
-    let stands_by = |p: &Address| sources.holder(*p).is_some_and(|h| h.standby);
+    let stands_by = |p: &Address| {
+        sources
+            .holder(*p)
+            .is_some_and(|h| h.role == SourceRole::Standby)
+    };
     if !in_flight.iter().all(stands_by) {
         return None;
     }
     let busy: HashSet<Address> = held_off.keys().chain(in_flight).copied().collect();
     let (origin, node) = match sources.next_to_start(now, deposit, &busy) {
-        Some(next) if next.last_resort => (Some(next), None),
+        Some(next) if next.role == SourceRole::Origin => (Some(next), None),
         next => (None, next),
     };
     if !in_flight.is_empty() {

@@ -1296,6 +1296,10 @@ async fn an_answer_routes_its_node_by_its_hint() -> anyhow::Result<()> {
 /// A caller that ends without a holder, such as the gateway, asks the
 /// namespace's origins first. With no namespace it ends at once, and with an
 /// origin that refuses it ends naming the origins.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture: each way the origins end a resolution"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_caller_that_ends_without_a_holder_asks_the_origins_first() -> anyhow::Result<()> {
     use crate::opened::fake_node::{Answer, FakeNode};
@@ -1327,6 +1331,15 @@ async fn a_caller_that_ends_without_a_holder_asks_the_origins_first() -> anyhow:
     let mut chain = offline_chain();
     chain.governance.origin_assignment = Some(Address::repeat_byte(0x55));
     let (served, refused) = (U256::from(7), U256::from(8));
+    let (unusable, unread) = (U256::from(9), U256::from(10));
+    let bad_blob = served_blob();
+    let inconsistent =
+        FakeNode::spawn(Answer::Inconsistent { blob: bad_blob }, open_domain()).await?;
+    chain
+        .origins
+        .keep(unusable, vec![inconsistent.candidate()?])
+        .await?;
+    chain.origins.keep_failure(unread, false).await;
     chain
         .origins
         .keep(served, vec![serving.candidate()?])
@@ -1374,9 +1387,71 @@ async fn a_caller_that_ends_without_a_holder_asks_the_origins_first() -> anyhow:
             "{err:#}"
         );
     }
+    // An origin that may hold the blob and cannot serve it now, and origins
+    // that could not be read, leave open whether the blob exists.
+    for (namespace, said) in [
+        (unusable, "1 origin(s)"),
+        (unread, "could not be read: rpc down"),
+    ] {
+        let err = resolve(namespace).await.err().context("nobody serves")?;
+        assert!(
+            err.downcast_ref::<crate::NoSourceHasBlob>().is_none(),
+            "{err:#}"
+        );
+        assert!(format!("{err:#}").contains(said), "{err:#}");
+    }
     drop(targets);
+
+    chain.governance.origin_assignment = None;
+    let open = OpenOpts {
+        marks: None,
+        known_size: None,
+        spec: OpenSpec {
+            namespace_id: served.to_be_bytes(),
+            ..spec(&conns, &ctx, 0)
+        },
+    };
+    let opts = DiscoveryOptions::default();
+    let err = resolve_or_end(&opts, (&chain, &site), &[], hash, open)
+        .await
+        .err()
+        .context("no origin to ask")?;
+    assert_eq!(
+        err.downcast_ref::<crate::OriginsNote>(),
+        Some(&crate::OriginsNote::NotConfigured)
+    );
+    assert!(err.downcast_ref::<crate::NoSourceHasBlob>().is_some());
     client.close().await;
     Ok(())
+}
+
+/// The counts of a round name every answer, and only the kinds that occur.
+#[test]
+fn a_rounds_answers_are_counted() {
+    let none = RoundAnswers {
+        asked: 2,
+        holders: 0,
+        lack: 0,
+        unfunded: 0,
+        declined: 2,
+        pending: 0,
+    };
+    assert_eq!(none.to_string(), "2 declined it");
+    assert!(none.all_declined());
+    let mixed = RoundAnswers {
+        asked: 6,
+        holders: 1,
+        lack: 1,
+        unfunded: 1,
+        declined: 1,
+        pending: 1,
+    };
+    assert_eq!(
+        mixed.to_string(),
+        "1 hold the blob, 1 do not hold it, 1 refused the payment pool's funds, 1 declined it, \
+         1 had not answered yet, 1 gave no usable answer"
+    );
+    assert!(!mixed.all_declined());
 }
 
 /// Two registry rows claim one node. Each is its own candidate: the row whose
@@ -1865,7 +1940,10 @@ async fn a_round_keeps_a_non_holder_as_a_standby() -> anyhow::Result<()> {
         &std::collections::HashSet::new(),
         &mut crate::lane_sources::Nodes::default(),
     );
-    let seen: Vec<_> = holders.iter().map(|h| (h.provider, h.standby)).collect();
+    let seen: Vec<_> = holders
+        .iter()
+        .map(|h| (h.provider, (h.role == crate::SourceRole::Standby)))
+        .collect();
     assert_eq!(
         seen,
         vec![

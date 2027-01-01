@@ -24,6 +24,8 @@ use decdn_client::buyer_pool::{
 };
 use decdn_client::{GaveUp, OriginsNote, SourcesDeclined};
 
+use super::fetch::ORIGINS_HINT;
+
 /// The error a command returns when Ctrl-C stopped it. `main` prints
 /// [`stop_message`] and exits with status 130 (128 + SIGINT), the shell
 /// convention for an interrupted command.
@@ -228,7 +230,10 @@ pub fn stop_message(err: &anyhow::Error) -> Option<String> {
     let declined = err
         .downcast_ref::<SourcesDeclined>()
         .map(ToString::to_string);
-    let origins = err.downcast_ref::<OriginsNote>().map(ToString::to_string);
+    let origins = err.downcast_ref::<OriginsNote>().map(|note| match note {
+        OriginsNote::NotConfigured => format!("{note}; {ORIGINS_HINT}"),
+        OriginsNote::Round(_) => note.to_string(),
+    });
     let lines: Vec<String> = std::iter::once(line)
         .chain(declined)
         .chain(origins)

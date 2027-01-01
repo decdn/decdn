@@ -1411,7 +1411,8 @@ enum PullError {
     /// manifest bytes as it buffers. A retry can succeed.
     Busy,
     /// No node holds the blob: every node that answered the pull's discovery
-    /// refused with a signed `NotFound` ([`decdn_client::NoSourceHasBlob`]),
+    /// refused with a signed `NotFound`, and no origin of its namespace has it
+    /// or will serve it ([`decdn_client::NoSourceHasBlob`]),
     /// now or within [`MISSING_FOR`] ([`Missing`]).
     Missing(anyhow::Error),
     /// The paying capability's size limits refuse the object: the next

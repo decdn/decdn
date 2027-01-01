@@ -14,7 +14,7 @@
 //! take; the loop reports the fault to the [`SourceSet`], which cools the
 //! source, parks it until the deposit rises, or excludes it, and starts
 //! another. With no lane running or building and none to start, one standby
-//! ([`crate::Holder::standby`]) starts. A cooled source comes back on its
+//! ([`crate::SourceRole::Standby`]) starts. A cooled source comes back on its
 //! cached lane. Lane builds and
 //! discovery run as futures inside the loop's one `select!`, so a slow RPC never
 //! pauses a streaming lane.
@@ -151,7 +151,7 @@ use crate::pacer::DownstreamFrontier;
 use crate::recovery::{RecoveryGate, SwapStep, after_step};
 use crate::segment::{split_evenly, steal_split, without_runs};
 use crate::source::{BlobSource, Funder, IngestStore, SourceFuture, SourceStream};
-use crate::source_set::{Holder, NoAffordableSource, SourceProvider, SourceSet};
+use crate::source_set::{Holder, NoAffordableSource, SourceProvider, SourceRole, SourceSet};
 use crate::stop::StopPolicy;
 use crate::streamer::StreamCandidate;
 use crate::{Pacer, PoolContext, PoolLedger};
@@ -871,7 +871,7 @@ struct Work {
     /// what the lane covers. The loop sets it ([`Work::set_no_uncovered`]).
     no_uncovered: Vec<bool>,
     /// `last_resort[lane]` is `true` while the lane's source is an origin the
-    /// fetch asked as a last resort ([`Holder::last_resort`]): its workers
+    /// fetch asked as a last resort ([`SourceRole::Origin`]): its workers
     /// take nothing while a node's lane can ([`Work::stands_aside`]). The loop
     /// sets it ([`Work::set_last_resort`]).
     last_resort: Vec<bool>,
@@ -2753,8 +2753,8 @@ fn join_pool<S>(lane: &StreamCandidate<S>, deposit: U256, pool_lanes: &Mutex<Poo
 /// `now` and `deposit`, and with work still to do that each may take
 /// ([`has_work`]).
 ///
-/// At most `lane_cap` lanes run. An origin of last resort
-/// ([`Holder::last_resort`]) starts only while no node can take the work
+/// At most `lane_cap` lanes of nodes run, beside those of origins. An origin
+/// ([`SourceRole::Origin`]) starts only while no node can take the work
 /// ([`SourceSet::nodes_in_play`]) and, with nothing busy, no standby can start
 /// ([`standby_to_start`]). Its lane keeps no ordinary node from starting,
 /// unless `one_stream` allows one lane in all.
@@ -2772,7 +2772,7 @@ fn lanes_to_start<P: SourceProvider>(
     let mut out = Vec::new();
     let mut active = busy.clone();
     while let Some(holder) = sources.next_to_start(now, deposit, &busy) {
-        let lanes = if holder.last_resort || one_stream {
+        let lanes = if (holder.role == SourceRole::Origin) || one_stream {
             active.len()
         } else {
             active
@@ -2786,7 +2786,7 @@ fn lanes_to_start<P: SourceProvider>(
                     && standby_to_start(sources, work, total_bytes, now, deposit).is_some())
         };
         // Nodes come before origins, so nothing after this one fits either.
-        if lanes >= lane_cap || (holder.last_resort && node_first()) {
+        if lanes >= lane_cap || ((holder.role == SourceRole::Origin) && node_first()) {
             break;
         }
         busy.insert(holder.provider);
@@ -3822,8 +3822,18 @@ where
             if !running.is_empty() || !connecting.is_empty() {
                 sources.origins_not_due();
             } else if discovering.is_none() && arrivals.is_none() {
-                let only_uncovered = only_uncovered_left(sources, &*work.lock().await, total_bytes);
-                if sources.wants_origins(now, deposit, only_uncovered) {
+                let (only_uncovered, no_work) = {
+                    let w = work.lock().await;
+                    let idle = sources
+                        .holders()
+                        .iter()
+                        .filter(|h| !has_work(sources, &w, h, total_bytes));
+                    (
+                        only_uncovered_left(sources, &w, total_bytes),
+                        idle.map(|h| h.provider).collect(),
+                    )
+                };
+                if sources.wants_origins(now, deposit, only_uncovered, &no_work) {
                     asking_origins = true;
                     discovering = Some(sources.provider().discover_origins(sources.hash()));
                 } else if let Some(err) = sources.exhausted(deposit, only_uncovered) {
@@ -4098,7 +4108,7 @@ where
                                 provider = %holder.provider,
                                 rank = holder.rank,
                                 discovered_holder = holder.discovered_holder,
-                                standby = holder.standby,
+                                role = ?holder.role,
                                 "a late answer joined"
                             );
                             sources.holders_arrived(vec![holder]);

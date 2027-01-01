@@ -654,13 +654,16 @@ pub decdn_client::source_set::DeclineReason::ClockSkew
 pub decdn_client::source_set::DeclineReason::RateAboveCeiling
 pub decdn_client::source_set::DeclineReason::Refused
 pub decdn_client::source_set::DeclineReason::Voucher(decdn_protocol::client::VoucherRejectReason)
+pub enum decdn_client::source_set::SourceRole
+pub decdn_client::source_set::SourceRole::Node
+pub decdn_client::source_set::SourceRole::Origin
+pub decdn_client::source_set::SourceRole::Standby
 pub struct decdn_client::source_set::Holder
 pub decdn_client::source_set::Holder::coverage: core::option::Option<decdn_protocol::coverage::Coverage>
 pub decdn_client::source_set::Holder::discovered_holder: bool
-pub decdn_client::source_set::Holder::last_resort: bool
 pub decdn_client::source_set::Holder::provider: alloy_primitives::bits::address::Address
 pub decdn_client::source_set::Holder::rank: f64
-pub decdn_client::source_set::Holder::standby: bool
+pub decdn_client::source_set::Holder::role: decdn_client::source_set::SourceRole
 pub struct decdn_client::source_set::NoAffordableSource
 pub decdn_client::source_set::NoAffordableSource::deposit: alloy_primitives::aliases::U256
 #[non_exhaustive] pub struct decdn_client::source_set::NoNodeWillServe
@@ -820,11 +823,20 @@ pub decdn_client::FundingNeeded::NewCapability::cause: decdn_client::credential:
 pub decdn_client::FundingNeeded::NewCapability::pool: alloy_primitives::aliases::B256
 pub decdn_client::FundingNeeded::PublisherPool
 pub decdn_client::FundingNeeded::PublisherPool::pool: alloy_primitives::aliases::B256
+pub enum decdn_client::OriginsNote
+pub decdn_client::OriginsNote::NotConfigured
+pub decdn_client::OriginsNote::Round(alloc::string::String)
+impl core::fmt::Display for decdn_client::OriginsNote
+pub fn decdn_client::OriginsNote::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub enum decdn_client::Recovery
 pub decdn_client::Recovery::Replaced(decdn_client::source::PoolReplaced)
 pub decdn_client::Recovery::Settled(decdn_client::source::Settled)
 pub decdn_client::Recovery::ToppedUp(alloy_primitives::aliases::U256)
 pub decdn_client::Recovery::Unavailable
+pub enum decdn_client::SourceRole
+pub decdn_client::SourceRole::Node
+pub decdn_client::SourceRole::Origin
+pub decdn_client::SourceRole::Standby
 #[non_exhaustive] pub enum decdn_client::VerifiedReader<S>
 pub decdn_client::VerifiedReader::Cached
 pub decdn_client::VerifiedReader::Cached::data: bytes::bytes::Bytes
@@ -892,10 +904,9 @@ pub fn decdn_client::stop::GaveUp::fmt(&self, &mut core::fmt::Formatter<'_>) -> 
 pub struct decdn_client::Holder
 pub decdn_client::Holder::coverage: core::option::Option<decdn_protocol::coverage::Coverage>
 pub decdn_client::Holder::discovered_holder: bool
-pub decdn_client::Holder::last_resort: bool
 pub decdn_client::Holder::provider: alloy_primitives::bits::address::Address
 pub decdn_client::Holder::rank: f64
-pub decdn_client::Holder::standby: bool
+pub decdn_client::Holder::role: decdn_client::source_set::SourceRole
 pub struct decdn_client::LiveReader<S>
 impl<S: decdn_bao_range::ingest::StreamStore> core::fmt::Debug for decdn_client::streamer::LiveReader<S>
 pub fn decdn_client::streamer::LiveReader<S>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -932,9 +943,6 @@ pub fn decdn_client::OpenedStream::fmt(&self, &mut core::fmt::Formatter<'_>) -> 
 pub struct decdn_client::OperatorMismatch
 pub decdn_client::OperatorMismatch::lane: alloy_primitives::bits::address::Address
 pub decdn_client::OperatorMismatch::signed: alloy_primitives::bits::address::Address
-pub struct decdn_client::OriginsNote(pub alloc::string::String)
-impl core::fmt::Display for decdn_client::OriginsNote
-pub fn decdn_client::OriginsNote::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::OverDelivered
 pub decdn_client::OverDelivered::promised: u64
 pub decdn_client::OverDelivered::sent: core::option::Option<u64>

@@ -110,12 +110,23 @@ fn a_command_with_no_dropped_open_ends_as_it_did() {
 /// A give-up says what the namespace's origins did, beside its re-run advice.
 #[test]
 fn a_give_up_names_the_origins() {
-    let err = gave_up().context(OriginsNote("2 origin(s) were asked too".to_owned()));
+    let err = gave_up().context(OriginsNote::Round("2 origin(s) were asked too".to_owned()));
     assert_eq!(
         stop_message(&err).unwrap(),
         "no progress for 10m; rerun to resume\n2 origin(s) were asked too"
     );
     assert_eq!(stop_exit(&err), Some(GAVE_UP_EXIT));
+}
+
+/// A fetch with no `OriginAssignment` address names the setting to add.
+#[test]
+fn a_give_up_names_the_missing_origin_setting() {
+    let err = gave_up().context(OriginsNote::NotConfigured);
+    let said = stop_message(&err).unwrap();
+    assert!(
+        said.contains("blockchain.origin_assignment_address"),
+        "{said}"
+    );
 }
 
 /// A `decdn get` run without `-o` names the directory to run it again from,
@@ -523,7 +534,7 @@ fn a_give_up_names_why_nodes_declined() {
     };
     let err = gave_up()
         .context(declined)
-        .context(OriginsNote("1 origin(s) were asked too".to_owned()));
+        .context(OriginsNote::Round("1 origin(s) were asked too".to_owned()));
     let err = name_resume_dir::<()>(Err(err), Path::new("/abs/dir")).unwrap_err();
     assert_eq!(
         stop_message(&err).unwrap(),
