@@ -159,9 +159,9 @@ pub struct PoolAssignArgs {
 
     /// Limit the capability, on a public `decdn gateway`, to requests on
     /// this host (repeatable): a custom host, or `<ns>.<gateway host>`, as a
-    /// lowercase DNS name. The command then also signs a scope with the same
-    /// keystore and prints the `PUT /_capability` body that registers the
-    /// capability with it.
+    /// lowercase DNS name. The command then also signs these terms with the
+    /// same keystore and prints the `PUT /_capability` body that registers
+    /// the capability with them.
     #[arg(long = "host", value_name = "NAME")]
     pub hosts: Vec<String>,
 

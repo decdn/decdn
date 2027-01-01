@@ -190,6 +190,7 @@ async fn run() -> anyhow::Result<()> {
                 &CAP_MICRO_USDC.to_string(),
                 "--expiry-secs",
                 "3600",
+                "--any-host",
             ]),
             pool_flags(&chain),
             owner_flags(&owner_keystore, owner_dir.path()),
@@ -197,14 +198,15 @@ async fn run() -> anyhow::Result<()> {
         .concat(),
     )
     .await?;
-    let capability = assigned
+    let registration = assigned
         .lines()
         .map(str::trim)
-        .find(|line| line.starts_with("dcap1:"))
-        .context("the dcap1: token in `pool assign` output")?;
+        .find(|line| line.starts_with('{'))
+        .context("the registration body in `pool assign` output")?;
     let registered = http
         .put(format!("{base}/_capability"))
-        .json(&serde_json::json!({ "capability": capability, "scope": "any" }))
+        .header("content-type", "application/json")
+        .body(registration.to_owned())
         .send()
         .await?;
     anyhow::ensure!(

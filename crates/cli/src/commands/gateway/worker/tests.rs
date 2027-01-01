@@ -17,7 +17,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Notify, oneshot};
 
 use super::{
-    Backend, Bounds, DelegateLanes, Job, PoolSnapshot, PullWorker, Refused, StallLimit,
+    Backend, Bounds, DelegateLanes, Ended, Job, PoolSnapshot, PullWorker, Refused, StallLimit,
     read_landed_pools, read_pools,
 };
 use crate::commands::fetch::{BlobFetch, Credential, Sink};
@@ -182,7 +182,7 @@ fn send(
     pipe: usize,
 ) -> (
     tokio::io::DuplexStream,
-    oneshot::Receiver<anyhow::Result<()>>,
+    oneshot::Receiver<anyhow::Result<Ended>>,
 ) {
     send_paid(worker, kind, credential(signer), pipe)
 }
@@ -194,7 +194,7 @@ fn send_paid(
     pipe: usize,
 ) -> (
     tokio::io::DuplexStream,
-    oneshot::Receiver<anyhow::Result<()>>,
+    oneshot::Receiver<anyhow::Result<Ended>>,
 ) {
     try_send(worker, kind, paying, pipe).expect("the worker takes the job")
 }
@@ -203,7 +203,7 @@ fn send_paid(
 /// pipe and the result.
 type Sent = (
     tokio::io::DuplexStream,
-    oneshot::Receiver<anyhow::Result<()>>,
+    oneshot::Receiver<anyhow::Result<Ended>>,
 );
 
 /// A pull of blob `kind`, or the worker's refusal.

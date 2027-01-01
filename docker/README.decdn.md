@@ -72,7 +72,7 @@ pool, holding only what you are willing to lose there, and alert on a high rate 
 `decdn_gateway_keeper_registrations_total`, which counts registrations by `reason`
 (`missing`, `low_water`, `expiry`).
 
-The same alert fires when the pool is spent or closing, or the issuer is revoked: the
+The same alert fires when the pool is short or closing, or the issuer is revoked: the
 gateway refuses each capability with a `422`, the command logs an error, and
 `decdn_gateway_keeper_failures_total` rises too. Check the pool on-chain first, since a
 compromised gateway can answer `422` as well.
@@ -80,13 +80,19 @@ compromised gateway can answer `422` as well.
 A scoped capability pays only for requests on its hosts: on `7.decdn.link`, for the bundle
 that your signed pointer names, and on a custom host, for what its DNS record and routes
 name. The gateway cache serves repeated requests with no new spend. Every registration
-states its scope. To fund any content anyone asks this gateway for, use `--any-host`
-instead, which registers the capability with `"scope": "any"`.
+carries terms that the same key signs: the hosts, at most 16, and the size limits. To fund
+any content anyone asks this gateway for, use `--any-host` instead.
+
+A capability registers only when its pool can back it: 0.10 USDC left for it and for each one
+the gateway holds from that pool, above 1 USDC. So one capability needs 1.10 USDC, and a
+renewal needs 1.20 USDC until the old one expires. A `422` names the balance and what to add.
+After that, the pool only has to stay open with 1.10 USDC left: the gateway checks it every 10
+minutes, and drops all its capabilities when it does not.
 
 `GET /_capability` lists the capabilities, and `GET /_status` also shows what each key
-spent. The gateway pays with the first one that can pay. The keys live in memory, so a
-restarted gateway needs new capabilities. The routes take no authentication; put it on
-the proxy if you want it.
+spent. The gateway pays with the first one that can pay, and tries one whose pull stopped
+for funding last until it pays again. The keys live in memory, so a restarted gateway needs
+new capabilities. The routes take no authentication; put it on the proxy if you want it.
 
 `--metrics-listen` serves Prometheus text at `GET /metrics` on that loopback address, for
 your scraper, and the gateway's state at `GET /_status` for `decdn dashboard --gateway`;
@@ -105,8 +111,8 @@ clearance, so pages, images and other small files load for anyone, embeds and cr
 included. A browser earns a clearance by solving a short proof of work on an interstitial
 page, which sets a 24-hour cookie for that site. Any other client gets `403` with the
 `decdn:` URI. `--challenge-above-mb` sets the threshold, and each capability can set its
-own (`challenge_above_mb` in `PUT /_capability`), with `max_blob_mb` for the largest
-object it pays for. `--challenge-cost` and `--challenge-difficulty` set the work. See
+own in its terms (`--challenge-above-mb` of `decdn pool assign`), with `--max-blob-mb` for
+the largest object it pays for. `--challenge-cost` and `--challenge-difficulty` set the work. See
 [`adr/appendix-gateway.md`](https://github.com/decdn/decdn/blob/main/adr/appendix-gateway.md#challenge).
 
 Every answer is readable from any origin (`Access-Control-Allow-Origin: *`), so a web page
