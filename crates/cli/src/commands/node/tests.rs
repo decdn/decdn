@@ -222,7 +222,7 @@ fn is_admin_closed_transport_error_matches_close_like_kinds() {
 
 /// `is_connection_refused` keeps the original narrow semantics
 /// — only `ConnectionRefused` matches. Used by the non-wait
-/// `classify_client_error` path; the wider helper is only for
+/// [`AdminConn::error`] path; the wider helper is only for
 /// the `--wait` poll loop.
 #[test]
 fn is_connection_refused_only_matches_refused() {
@@ -1396,7 +1396,13 @@ mod earnings {
             "settlement ledger load failed: corrupt record at block 7 log 2",
             None::<()>,
         ));
-        let reason = earnings_unavailable_reason("http://127.0.0.1:9191", 2_000, err);
+        let admin = AdminConn::dial(
+            "http://127.0.0.1:9191".to_owned(),
+            Duration::from_secs(2),
+            TokenSource::Env(None),
+        )
+        .expect("a client for a valid URL");
+        let reason = earnings_unavailable_reason(&admin, err);
         assert_eq!(
             reason,
             "admin at http://127.0.0.1:9191 returned JSON-RPC error -32010: \
@@ -1407,11 +1413,7 @@ mod earnings {
             earnings_summary_line(&EarningsLine::Unavailable(reason.clone())),
             format!("earnings=unavailable reason={reason:?}")
         );
-        let timeout = earnings_unavailable_reason(
-            "http://127.0.0.1:9191",
-            2_000,
-            JsonRpcClientError::RequestTimeout,
-        );
+        let timeout = earnings_unavailable_reason(&admin, JsonRpcClientError::RequestTimeout);
         assert!(
             timeout.starts_with("admin at http://127.0.0.1:9191 did not respond within 2000ms"),
             "{timeout}"
@@ -1430,7 +1432,7 @@ mod earnings {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
         std::fs::write(&path, format!("[observability]\nadmin_port = {port}\n"))?;
-        let reason = earned_so_far(Some(&path), Duration::from_millis(200))
+        let reason = earned_so_far(Some(&path), dir.path(), Duration::from_millis(200))
             .await
             .expect_err("a daemon that does not answer is reported");
         assert!(
@@ -1441,7 +1443,7 @@ mod earnings {
         );
         // Nothing listens on the port once the listener is gone.
         drop(listener);
-        let silent = earned_so_far(Some(&path), Duration::from_millis(200)).await;
+        let silent = earned_so_far(Some(&path), dir.path(), Duration::from_millis(200)).await;
         assert!(matches!(silent, Ok(None)), "{silent:?}");
         Ok(())
     }

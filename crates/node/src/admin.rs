@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -26,13 +26,13 @@ use decdn_common::admin::{
     RELOAD_ERROR_CODE, RecordStoreHealth, ReloadResponse, RepublishHealth, RoutingHealth,
     StatusResponse, parse_hash_arg,
 };
+use decdn_common::admin_token::AdminToken;
 use decdn_incentive::buyer_pool::BuyerPoolStore;
 use decdn_incentive::earnings::{last_settlement, sum_period};
 use decdn_incentive::{LaneKey, LaneState, PoolStateStore, SettlementLedger, SettlementRecord};
 
 pub use crate::handlers::client::LaneActivityClock;
 use jsonrpsee::core::{RpcResult, async_trait};
-use jsonrpsee::server::middleware::http::HostFilterLayer;
 use jsonrpsee::server::{BatchRequestConfig, Server, ServerConfig};
 use jsonrpsee::types::ErrorObjectOwned;
 use tokio::net::TcpListener;
@@ -51,9 +51,9 @@ use crate::payment_settlement::{RedeemSchedule, capability_expired, unix_now};
 
 use crate::runtime::RuntimeReloadState;
 
-mod origin_guard;
 pub mod pool_owners;
 pub mod protocol_share;
+mod token_guard;
 
 /// Cap concurrent admin connections. The surface is local-operator-only,
 /// but an errant operator script looping requests must not be able to
@@ -1277,25 +1277,26 @@ pub fn bind(addr: SocketAddr) -> anyhow::Result<TcpListener> {
     // racing a `TIME_WAIT` remnant from the prior process (see `crate::net`).
     let listener = crate::net::bind_reuseaddr(addr)
         .map_err(|e| anyhow::anyhow!("admin bind {addr} failed: {e}"))?;
-    // Defense-in-depth for the unauthenticated admin RPC surface (#845),
-    // mirroring `metrics::bind` (#579). `to_canonical()` unwraps IPv4-mapped
-    // IPv6 (e.g. `::ffff:127.0.0.1`) so the dual-stack loopback form doesn't
-    // trip a false warning; `Ipv6Addr::is_loopback()` only matches `::1`.
+    // Defense-in-depth for the admin RPC surface (#845), which is plain HTTP
+    // and so shows its token on the wire, mirroring `metrics::bind` (#579).
+    // `to_canonical()` unwraps IPv4-mapped IPv6 (e.g. `::ffff:127.0.0.1`) so
+    // the dual-stack loopback form doesn't trip a false warning;
+    // `Ipv6Addr::is_loopback()` only matches `::1`.
     let ip = addr.ip().to_canonical();
     if !ip.is_loopback() {
         if ip.is_unspecified() {
             tracing::warn!(
                 %addr,
-                "admin server is binding all interfaces (non-loopback); the admin RPC is \
-                 unauthenticated and can drain lanes, trigger announces, and read peer \
-                 state — gate it behind loopback or a private network"
+                "admin server is binding all interfaces (non-loopback); the admin RPC \
+                 sends its token in clear text and can drain lanes, trigger announces, and \
+                 read peer state — gate it behind loopback or a private network"
             );
         } else {
             tracing::warn!(
                 %addr,
-                "admin server is binding a non-loopback address; the admin RPC is \
-                 unauthenticated and can drain lanes, trigger announces, and read peer \
-                 state — restrict reachability to trusted operators"
+                "admin server is binding a non-loopback address; the admin RPC \
+                 sends its token in clear text and can drain lanes, trigger announces, and \
+                 read peer state — restrict reachability to trusted operators"
             );
         }
     }
@@ -1303,19 +1304,32 @@ pub fn bind(addr: SocketAddr) -> anyhow::Result<TcpListener> {
     Ok(listener)
 }
 
-/// The `Host` values the admin server answers: the loopback names, on any port.
-/// A DNS-rebinding page reaches the loopback listener under its own domain,
-/// which it cannot make one of these. Any port, so an SSH tunnel or a container
-/// port mapping onto another local port still reaches the server.
-const ADMIN_ALLOWED_HOSTS: [&str; 2] = ["127.0.0.1:*", "localhost:*"];
+/// [`bind`] the admin listener, then write this start's token to `data_dir`.
+///
+/// In this order, a daemon that cannot have the port leaves the token of the
+/// one that holds it in place. Nothing is answered before [`serve`] runs, so
+/// a client that reaches the listener finds the new token in the file.
+///
+/// # Errors
+/// The bind fails, or the token file cannot be written.
+pub fn bind_with_token(
+    addr: SocketAddr,
+    data_dir: &Path,
+) -> anyhow::Result<(TcpListener, AdminToken)> {
+    let listener = bind(addr)?;
+    let token = AdminToken::generate();
+    token
+        .write_to(data_dir)
+        .map_err(|e| e.context("write the admin RPC's token"))?;
+    Ok((listener, token))
+}
 
 /// Serve admin RPC methods on `listener` until `shutdown` fires.
 ///
-/// The server answers a request only when its `Host` is a loopback name
-/// (`ADMIN_ALLOWED_HOSTS`) and it carries no `Origin` header
-/// (`origin_guard`), so a web page the operator opens cannot drive it, by
-/// DNS rebinding or otherwise. It accepts no batch requests: every admin
-/// client sends one call per request.
+/// The server answers a request only when it carries `token`
+/// (`token_guard`), so neither another local user nor a web page the operator
+/// opens can drive it. It accepts no batch requests: every admin client sends
+/// one call per request.
 ///
 /// Concurrency is capped via `ServerConfig::max_connections`; shutdown
 /// is signalled by calling `ServerHandle::stop()`, then we await
@@ -1325,6 +1339,7 @@ const ADMIN_ALLOWED_HOSTS: [&str; 2] = ["127.0.0.1:*", "localhost:*"];
 pub async fn serve(
     listener: TcpListener,
     state: AdminState,
+    token: AdminToken,
     mut shutdown: oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
     // jsonrpsee's `build_from_tcp` expects a `std::net::TcpListener` in
@@ -1340,15 +1355,11 @@ pub async fn serve(
         .set_batch_request_config(BatchRequestConfig::Disabled)
         .http_only()
         .build();
-    let host_filter = HostFilterLayer::new(ADMIN_ALLOWED_HOSTS)
-        .map_err(|e| anyhow::anyhow!("build admin RPC host filter: {e}"))?;
 
     let server = Server::builder()
         .set_config(config)
         .set_http_middleware(
-            tower::ServiceBuilder::new()
-                .layer(host_filter)
-                .layer(origin_guard::RejectOriginLayer),
+            tower::ServiceBuilder::new().layer(token_guard::RequireTokenLayer::new(token)),
         )
         .build_from_tcp(std_listener)
         .map_err(|e| anyhow::anyhow!("build admin RPC server: {e}"))?;

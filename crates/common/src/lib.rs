@@ -14,6 +14,7 @@
 
 pub mod address;
 pub mod admin;
+pub mod admin_token;
 pub mod cli;
 pub mod config;
 pub mod data_dir;

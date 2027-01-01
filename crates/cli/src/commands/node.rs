@@ -13,7 +13,6 @@ use alloy::primitives::ruint::UintTryFrom;
 use anyhow::Context;
 use iroh::PublicKey;
 use jsonrpsee::core::client::Error as JsonRpcClientError;
-use jsonrpsee_http_client::{HttpClient, HttpClientBuilder};
 use serde::Serialize;
 
 use decdn_client::discovery::{self, NodeCandidate};
@@ -31,7 +30,10 @@ use crate::commands::chain_ctx;
 use crate::commands::civil_time;
 use crate::commands::seat::{self, Seat, SeatRead};
 
+pub(crate) mod admin_conn;
 pub(crate) mod earnings_chain;
+
+use admin_conn::{AdminConn, TokenSource, is_unauthorized};
 
 /// One of the daemon's loopback HTTP listeners, as the `node` subcommands find
 /// it: the subcommand's URL flag, then the env var the daemon itself reads
@@ -168,37 +170,6 @@ impl LoopbackPort {
     }
 }
 
-/// Check `--timeout-ms` and build the JSON-RPC client for the running node's
-/// admin listener. Returns the client and the URL it dials, which error
-/// messages name.
-pub(crate) fn admin_client(
-    admin_url: Option<&str>,
-    config_path: Option<&Path>,
-    timeout_ms: u64,
-) -> anyhow::Result<(HttpClient, String)> {
-    anyhow::ensure!(
-        timeout_ms > 0,
-        "--timeout-ms must be > 0 (jsonrpsee treats Duration::ZERO as \
-         'never' rather than 'sub-millisecond deadline')"
-    );
-    let url = resolve_admin_url(admin_url, config_path)?;
-    let client = build_admin_client(&url, Duration::from_millis(timeout_ms))
-        .with_context(|| format!("failed to build admin JSON-RPC client for {url}"))?;
-    Ok((client, url))
-}
-
-/// Build the JSON-RPC client for the admin listener at `url`, with `timeout`
-/// as its per-request deadline. Every admin-RPC client the CLI dials comes
-/// from here; callers word their own build error.
-pub(crate) fn build_admin_client(
-    url: &str,
-    timeout: Duration,
-) -> Result<HttpClient, JsonRpcClientError> {
-    HttpClientBuilder::default()
-        .request_timeout(timeout)
-        .build(url)
-}
-
 /// Dispatch a `decdn node <sub>` invocation.
 ///
 /// `global_config` is the path (if any) from the top-level `decdn
@@ -243,16 +214,18 @@ pub async fn node_dispatch(
 /// print the result. Two-line plain text by default (`node_id=…` /
 /// `uptime_s=…`), or pretty JSON with `--json`.
 pub async fn health(args: &cli::HealthArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
-    let (client, url) = admin_client(
+    let admin = AdminConn::open(
         args.admin_url.as_deref(),
         args.config.as_deref().or(global_config),
+        None,
         args.timeout_ms,
     )?;
 
-    let resp: HealthResponse = client
+    let resp: HealthResponse = admin
+        .client
         .health()
         .await
-        .map_err(|err| classify_client_error(&url, args.timeout_ms, err))?;
+        .map_err(|err| admin.error(err))?;
 
     if args.json {
         let pretty =
@@ -309,19 +282,21 @@ const fn binding_label(status: BindingStatus) -> &'static str {
 /// preview what the evict would touch when `--dry-run` is set (issue
 /// #379).
 pub async fn evict(args: &cli::EvictArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
-    let (client, url) = admin_client(
+    let admin = AdminConn::open(
         args.admin_url.as_deref(),
         args.config.as_deref().or(global_config),
+        None,
         args.timeout_ms,
     )?;
 
-    let resp: EvictResponse = client
+    let resp: EvictResponse = admin
+        .client
         .evict(EvictRequest {
             hash: args.hash.clone(),
             dry_run: args.dry_run,
         })
         .await
-        .map_err(|err| classify_client_error(&url, args.timeout_ms, err))?;
+        .map_err(|err| admin.error(err))?;
 
     if args.json {
         let pretty =
@@ -402,16 +377,18 @@ fn write_dry_run_human(w: &mut impl io::Write, hash: &str, resp: &EvictResponse)
 /// for operators who'd rather not stat the PID — and shares the same
 /// internal mutex, so concurrent SIGHUPs queue rather than race.
 pub async fn reload(args: &cli::ReloadArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
-    let (client, url) = admin_client(
+    let admin = AdminConn::open(
         args.admin_url.as_deref(),
         args.config.as_deref().or(global_config),
+        None,
         args.timeout_ms,
     )?;
 
-    let resp: ReloadResponse = client
+    let resp: ReloadResponse = admin
+        .client
         .reload()
         .await
-        .map_err(|err| classify_client_error(&url, args.timeout_ms, err))?;
+        .map_err(|err| admin.error(err))?;
 
     if args.json {
         let pretty =
@@ -437,25 +414,28 @@ pub async fn reload(args: &cli::ReloadArgs, global_config: Option<&Path>) -> any
 /// With `--wait` (issue #604): asks the runtime to keep the admin
 /// server alive through `router.shutdown` (`DrainRequest { wait_admin:
 /// true }`), then polls `admin_v1_health` for `in_flight_streams == 0`.
-/// Returns `Ok` once the count reaches 0 or admin closes
-/// (ECONNREFUSED — drain finished and tore admin down). Returns `Err`
+/// Returns `Ok` once the count reaches 0, or admin closes
+/// (ECONNREFUSED — drain finished and tore admin down), or a daemon with
+/// another token answers (the node started again). Returns `Err`
 /// with `drain_timeout=true in_flight_streams=N` on stderr if
 /// `--wait-timeout-secs` elapses first.
 pub async fn drain(args: &cli::DrainArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
     // `wait_timeout_secs` and `wait_poll_ms` are `NonZeroU64` — clap
     // rejects `0` at parse time, so no further runtime check needed.
-    let (client, url) = admin_client(
+    let admin = AdminConn::open(
         args.admin_url.as_deref(),
         args.config.as_deref().or(global_config),
+        None,
         args.timeout_ms,
     )?;
 
-    let resp: DrainResponse = client
+    let resp: DrainResponse = admin
+        .client
         .drain(DrainRequest {
             wait_admin: args.wait,
         })
         .await
-        .map_err(|err| classify_client_error(&url, args.timeout_ms, err))?;
+        .map_err(|err| admin.error(err))?;
 
     if !args.wait {
         if args.json {
@@ -488,11 +468,12 @@ pub async fn drain(args: &cli::DrainArgs, global_config: Option<&Path>) -> anyho
         // undone; the actionable advice is to observe completion via
         // process exit or health-until-ECONNREFUSED.
         return Err(anyhow::anyhow!(
-            "admin at {url} did not honor --wait (wait_admin_honored=false): \
+            "admin at {} did not honor --wait (wait_admin_honored=false): \
              an earlier drain without wait_admin already started shutdown, so the \
              admin server closes before in-flight streams finish. Observe \
              completion via process exit or `decdn node health` until \
              ECONNREFUSED",
+            admin.url(),
         ));
     }
 
@@ -505,7 +486,7 @@ pub async fn drain(args: &cli::DrainArgs, global_config: Option<&Path>) -> anyho
     let deadline = std::time::Instant::now() + Duration::from_secs(args.wait_timeout_secs.get());
     let poll_interval = Duration::from_millis(args.wait_poll_ms.get());
     loop {
-        let h = match client.health().await {
+        let h = match admin.client.health().await {
             Ok(h) => h,
             Err(JsonRpcClientError::Transport(inner))
                 if is_admin_closed_transport_error(inner.as_ref()) =>
@@ -516,6 +497,15 @@ pub async fn drain(args: &cli::DrainArgs, global_config: Option<&Path>) -> anyho
                 // ConnectionRefused/Reset/Aborted and UnexpectedEof
                 // all the same: each is a way for a TCP connection to
                 // observe "the listener / accepted socket went away."
+                emit_drain_complete(&mut io::stdout().lock(), args.json, true)
+                    .context("failed to write drain-complete output")?;
+                return Ok(());
+            }
+            // The admin RPC took this command's token when it accepted the
+            // drain, and a daemon keeps one token for as long as it runs. So
+            // a refused token is another daemon: the supervisor started the
+            // node again after the drain.
+            Err(ref err) if is_unauthorized(err) => {
                 emit_drain_complete(&mut io::stdout().lock(), args.json, true)
                     .context("failed to write drain-complete output")?;
                 return Ok(());
@@ -539,13 +529,14 @@ pub async fn drain(args: &cli::DrainArgs, global_config: Option<&Path>) -> anyho
             // novel). Bail with a clear diagnostic.
             Err(JsonRpcClientError::Call(obj)) => {
                 return Err(anyhow::anyhow!(
-                    "admin at {url} returned JSON-RPC error {} during --wait poll: {}",
+                    "admin at {} returned JSON-RPC error {} during --wait poll: {}",
+                    admin.url(),
                     obj.code(),
                     obj.message(),
                 ));
             }
             Err(other) => {
-                return Err(classify_client_error(&url, args.timeout_ms, other));
+                return Err(admin.error(other));
             }
         };
         if h.in_flight_streams == 0 {
@@ -656,12 +647,18 @@ fn emit_drain_complete(w: &mut impl io::Write, json: bool, admin_closed: bool) -
 /// file names.
 pub async fn status(args: &cli::StatusArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
     let config_path = args.config.as_deref().or(global_config);
-    let (client, url) = admin_client(args.admin_url.as_deref(), config_path, args.timeout_ms)?;
+    let admin = AdminConn::open(
+        args.admin_url.as_deref(),
+        config_path,
+        None,
+        args.timeout_ms,
+    )?;
 
-    let parsed: StatusResponse = client
+    let parsed: StatusResponse = admin
+        .client
         .status()
         .await
-        .map_err(|err| classify_client_error(&url, args.timeout_ms, err))?;
+        .map_err(|err| admin.error(err))?;
     // The seat is a chain read, tolerated to fail like the earnings line: the
     // node still has a status to show, and the seat names why it is missing.
     let seat = seat::read_reported(
@@ -689,12 +686,10 @@ pub async fn status(args: &cli::StatusArgs, global_config: Option<&Path>) -> any
         // fail: a node without a settlement ledger still has a status to show,
         // and the line names why the figures are missing. `node earnings
         // --json` has the figures.
-        let earnings = client.earnings(EarningsRequest::default()).await;
+        let earnings = admin.client.earnings(EarningsRequest::default()).await;
         let line = match earnings {
             Ok(ref resp) => EarningsLine::Available(resp),
-            Err(err) => {
-                EarningsLine::Unavailable(earnings_unavailable_reason(&url, args.timeout_ms, err))
-            }
+            Err(err) => EarningsLine::Unavailable(earnings_unavailable_reason(&admin, err)),
         };
         let mut stdout = io::stdout().lock();
         write_status(&mut stdout, &parsed, &line, &seat, wall_clock_us())
@@ -730,15 +725,17 @@ pub async fn earnings(
         earnings_chain::run(args, operator, since_unix, global_config).await?
     } else {
         refuse_pool_in_daemon_mode(&args.payment)?;
-        let (client, url) = admin_client(
+        let admin = AdminConn::open(
             args.admin_url.as_deref(),
             args.config.as_deref().or(global_config),
+            None,
             args.timeout_ms,
         )?;
-        client
+        admin
+            .client
             .earnings(EarningsRequest { since_unix })
             .await
-            .map_err(|err| classify_client_error(&url, args.timeout_ms, err))?
+            .map_err(|err| admin.error(err))?
     };
 
     if args.json {
@@ -773,33 +770,35 @@ pub(crate) fn refuse_pool_in_daemon_mode(payment: &cli::PoolSelectArgs) -> anyho
 /// `setup` prints, because an operator re-running it on a working node must
 /// hear that. The admin URL resolves from `DECDN_ADMIN_PORT`, else the config
 /// file's `observability.admin_port`, else the default port; `DECDN_ADMIN_URL`
-/// is not read here.
+/// is not read here. `data_dir` is the one `setup` set up, which holds the
+/// daemon's token.
 pub(crate) async fn earned_so_far(
     config_path: Option<&Path>,
+    data_dir: &Path,
     timeout: Duration,
 ) -> Result<Option<EarningsResponse>, String> {
     let url = resolve_admin_url(None, config_path).map_err(|err| first_line(&err.to_string()))?;
-    let client = build_admin_client(&url, timeout)
-        .map_err(|err| format!("failed to build admin JSON-RPC client for {url}: {err}"))?;
-    match client.earnings(EarningsRequest::default()).await {
+    let admin = AdminConn::dial(
+        url,
+        timeout,
+        TokenSource::locate(Some(data_dir), config_path),
+    )
+    .map_err(|err| format!("{err:#}"))?;
+    match admin.client.earnings(EarningsRequest::default()).await {
         Ok(resp) => Ok(Some(resp)),
         Err(JsonRpcClientError::Transport(inner)) if is_connection_refused(inner.as_ref()) => {
             Ok(None)
         }
-        Err(err) => Err(earnings_unavailable_reason(
-            &url,
-            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-            err,
-        )),
+        Err(err) => Err(earnings_unavailable_reason(&admin, err)),
     }
 }
 
 /// The reason `node status` and `setup` give for a missing earnings figure:
-/// the first line of [`classify_client_error`], so a daemon's JSON-RPC error
+/// the first line of [`AdminConn::error`], so a daemon's JSON-RPC error
 /// reads as its code and message (`JSON-RPC error -32010: settlement ledger
 /// load failed: …`), never as the error object's debug form.
-fn earnings_unavailable_reason(url: &str, timeout_ms: u64, err: JsonRpcClientError) -> String {
-    first_line(&classify_client_error(url, timeout_ms, err).to_string())
+fn earnings_unavailable_reason(admin: &AdminConn, err: JsonRpcClientError) -> String {
+    first_line(&admin.error(err).to_string())
 }
 
 /// The `earned_so_far=` line `decdn setup` closes with: the whole-ledger net
@@ -989,16 +988,14 @@ fn unix_now() -> u64 {
 /// `decdn node lanes`: call `admin_v1_lanes` on the running node and
 /// print a snapshot of its open payment lanes (issue #749).
 pub async fn lanes(args: &cli::LanesArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
-    let (client, url) = admin_client(
+    let admin = AdminConn::open(
         args.admin_url.as_deref(),
         args.config.as_deref().or(global_config),
+        None,
         args.timeout_ms,
     )?;
 
-    let parsed: LanesResponse = client
-        .lanes()
-        .await
-        .map_err(|err| classify_client_error(&url, args.timeout_ms, err))?;
+    let parsed: LanesResponse = admin.client.lanes().await.map_err(|err| admin.error(err))?;
 
     if args.json {
         let pretty =
@@ -1114,45 +1111,6 @@ where
     // `micro % scale < 1_000_000`, so the `u64` narrowing is always exact.
     let frac = (micro % scale).to::<u64>();
     format!("{whole}.{frac:06}")
-}
-
-/// Map a `jsonrpsee` client error into the three operator-actionable
-/// classes the previous reqwest path exposed:
-///
-/// - `Transport` with an `ECONNREFUSED` in the source chain → "admin
-///   isn't there" (check it's running / port).
-/// - `RequestTimeout` → "admin is slow" (stuck lock, overloaded).
-/// - `Call` → the server returned a JSON-RPC application error; surface
-///   the code and message so the operator can tell a misconfigured
-///   method name from a real server failure.
-/// - Anything else → passed through with the URL as context.
-pub(crate) fn classify_client_error(
-    url: &str,
-    timeout_ms: u64,
-    err: JsonRpcClientError,
-) -> anyhow::Error {
-    match err {
-        JsonRpcClientError::RequestTimeout => anyhow::anyhow!(
-            "admin at {url} did not respond within {timeout_ms}ms; \
-             the node may be overloaded or blocked on a long lock hold",
-        ),
-        JsonRpcClientError::Transport(inner) => {
-            if is_connection_refused(inner.as_ref()) {
-                anyhow::anyhow!(
-                    "admin at {url} refused the connection ({inner}); is the node \
-                     running, and is admin_port configured correctly?",
-                )
-            } else {
-                anyhow::anyhow!("admin request to {url} failed: {inner}")
-            }
-        }
-        JsonRpcClientError::Call(obj) => anyhow::anyhow!(
-            "admin at {url} returned JSON-RPC error {code}: {msg}",
-            code = obj.code(),
-            msg = obj.message(),
-        ),
-        other => anyhow::Error::new(other).context(format!("admin request to {url} failed")),
-    }
 }
 
 /// Walk the `source()` chain looking for an `std::io::Error` of kind

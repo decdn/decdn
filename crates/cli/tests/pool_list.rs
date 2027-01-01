@@ -337,6 +337,44 @@ fn a_locked_store_says_the_admin_url_is_wrong_not_that_the_node_is_down() {
     );
 }
 
+/// A daemon that refuses the admin token answered, so it is running: the error
+/// says what is wrong with the token and does not send the operator to start
+/// the node. The token is looked for in the data dir the command reads.
+#[test]
+fn a_refused_admin_token_is_not_a_stopped_daemon() {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = stream.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    let dir = data_dir();
+    seed_stopped_daemon_store(dir.path());
+
+    let output = common::decdn_command(dir.path())
+        .args(["pool", "list", "--admin-url", &format!("http://{addr}")])
+        .arg("--data-dir")
+        .arg(dir.path())
+        .output()
+        .expect("run decdn pool list");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let token_file = dir.path().join("admin.token");
+    assert!(
+        stderr.contains(&format!("no token at {}", token_file.display())),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Start decdn-node"), "{stderr}");
+}
+
 /// `--all` reads the chain, not a store, so the sweep refusal that guards
 /// `close --all` / `reclaim --all` must not reach it — a node host is where the
 /// chain-authoritative view is most needed. It fails here for want of a chain,

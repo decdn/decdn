@@ -6659,6 +6659,35 @@ fn load_file_config_errors_when_explicit_path_missing() {
     );
 }
 
+/// [`load_data_dir`] expands its own field and reads no other one, also one
+/// that [`load_file_config`] refuses.
+#[test]
+fn load_data_dir_reads_that_field_alone() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("node.toml");
+    let load = |config: &str| {
+        std::fs::write(&path, config)?;
+        load_data_dir(&path)
+    };
+    let other = "[blockchain]\nrpc_url = '${DECDN_TEST_UNSET}'\n[no_such_section]\nx = 1\n";
+
+    assert_eq!(load(other)?, None);
+    assert_eq!(load(&format!("[identity]\nregion = 'DE'\n{other}"))?, None);
+    let set = format!("[identity]\ndata_dir = '/var/lib/decdn'\n{other}");
+    assert_eq!(load(&set)?, Some(PathBuf::from("/var/lib/decdn")));
+    assert!(load_file_config(Some(&path)).is_err());
+
+    let tilde = load("[identity]\ndata_dir = '~/node'\n")?;
+    assert!(tilde.is_some_and(|p| p.is_absolute() && p.ends_with("node")));
+
+    let err = load("[identity]\ndata_dir = '${DECDN_TEST_UNSET}'\n")
+        .expect_err("the field names an unset variable")
+        .to_string();
+    assert!(err.contains("identity.data_dir"), "{err}");
+    assert!(load("not toml at all").is_err());
+    Ok(())
+}
+
 #[test]
 fn load_file_config_reads_and_parses_explicit_path() -> anyhow::Result<()> {
     let dir = TempDir::new()?;

@@ -562,6 +562,8 @@ async fn run() -> anyhow::Result<()> {
                 "--metrics-url",
                 &node.metrics_url(),
             ]))
+            // Where the node keeps the token its admin RPC asks for.
+            .env("DECDN_DATA_DIR", node.data_dir())
             .kill_on_drop(true)
             .spawn()
             .context("spawn decdn dashboard")?;

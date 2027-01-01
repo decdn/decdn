@@ -13,24 +13,17 @@
     clippy::panic
 )]
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::num::NonZeroU64;
-use std::sync::Arc;
-use std::time::Instant;
+mod common;
 
-/// Test-only helper so call sites stay compact. The `unwrap` is
-/// statically sound for any positive integer literal we pass in.
-const fn nz(v: u64) -> NonZeroU64 {
-    match NonZeroU64::new(v) {
-        Some(n) => n,
-        None => panic!("test value must be > 0"),
-    }
-}
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
 
 use decdn_cache::CacheEngine;
 use decdn_cli::commands::node as commands;
 use decdn_common::admin::{AdminRpcClient, DrainRequest};
-use decdn_common::cli::{DrainArgs, HealthArgs, StatusArgs};
+use decdn_common::admin_token::{AdminToken, TOKEN_HEADER};
+use decdn_common::cli::{HealthArgs, StatusArgs};
 use decdn_incentive::buyer_pool::{BuyerPoolState, BuyerPoolStore};
 use decdn_incentive::{LaneState, MemoryBuyerPoolStore, MemoryPoolStateStore, PoolStateStore};
 use decdn_node::admin::pool_owners::PoolOwners;
@@ -49,10 +42,68 @@ use jsonrpsee::core::ClientError;
 use jsonrpsee::core::client::ClientT;
 use jsonrpsee::rpc_params;
 use jsonrpsee::server::{Server, ServerConfig};
-use jsonrpsee_http_client::HttpClientBuilder;
+use jsonrpsee_http_client::{HeaderMap, HttpClient, HttpClientBuilder};
 use std::assert_matches;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+
+/// The token every admin server here asks for.
+static TOKEN: LazyLock<AdminToken> = LazyLock::new(AdminToken::generate);
+
+/// A client that sends [`TOKEN`] to the admin server at `url`.
+fn admin_client(url: &str) -> anyhow::Result<HttpClient> {
+    let mut headers = HeaderMap::new();
+    headers.insert(TOKEN_HEADER, TOKEN.expose().parse()?);
+    Ok(HttpClientBuilder::default()
+        .set_headers(headers)
+        .build(url)?)
+}
+
+/// A node's data directory that holds `token`, with the config that names it.
+/// The CLI finds the token through the config.
+fn node_dir(token: Option<&AdminToken>) -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> {
+    let dir = tempfile::tempdir()?;
+    if let Some(token) = token {
+        token.write_to(dir.path())?;
+    }
+    let config = dir.path().join("node.toml");
+    std::fs::write(
+        &config,
+        format!("[identity]\ndata_dir = '{}'\n", dir.path().display()),
+    )?;
+    Ok((dir, config))
+}
+
+/// Run `decdn node drain --wait` against the admin server at `url`. The binary
+/// has a home of its own and no `DECDN_*` variable, so it finds the token
+/// through `config` alone, whatever the shell that runs the test sets.
+async fn decdn_drain(
+    url: &str,
+    config: &std::path::Path,
+    wait_timeout_secs: u64,
+    wait_poll_ms: u64,
+) -> anyhow::Result<std::process::Output> {
+    let home = tempfile::tempdir()?;
+    let mut cmd = common::decdn_command(home.path());
+    cmd.args(["node", "drain", "--wait", "--admin-url", url])
+        .arg("--config")
+        .arg(config)
+        .args(["--wait-timeout-secs", &wait_timeout_secs.to_string()])
+        .args(["--wait-poll-ms", &wait_poll_ms.to_string()]);
+    tokio::task::spawn_blocking(move || {
+        let out = cmd.output();
+        drop(home);
+        Ok(out?)
+    })
+    .await?
+}
+
+/// An error with what the command printed, unless it succeeded.
+fn succeeded(out: &std::process::Output) -> anyhow::Result<()> {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    anyhow::ensure!(out.status.success(), "{stderr}");
+    Ok(())
+}
 
 async fn bind_loopback() -> anyhow::Result<(TcpListener, SocketAddr)> {
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).await?;
@@ -129,7 +180,9 @@ async fn spawn_admin(
     let (listener, addr) = bind_loopback().await?;
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     let join = tokio::spawn(async move {
-        admin::serve(listener, state, stop_rx).await.ok();
+        admin::serve(listener, state, TOKEN.clone(), stop_rx)
+            .await
+            .ok();
     });
     Ok((format!("http://{addr}"), stop_tx, join))
 }
@@ -149,7 +202,7 @@ async fn health_returns_hex_node_id_and_uptime() -> anyhow::Result<()> {
     );
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
-    let client = HttpClientBuilder::default().build(&url)?;
+    let client = admin_client(&url)?;
     let resp = client.health().await?;
     assert_eq!(resp.node_id, "ab".repeat(32));
     // `uptime_s` is whole-seconds-since-`started_at`; on a fast test
@@ -183,7 +236,7 @@ async fn unknown_method_returns_method_not_found() -> anyhow::Result<()> {
     );
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
-    let client = HttpClientBuilder::default().build(&url)?;
+    let client = admin_client(&url)?;
     let result: Result<serde_json::Value, ClientError> =
         client.request("admin_v1_nonexistent", rpc_params![]).await;
     match result {
@@ -277,7 +330,7 @@ async fn lanes_round_trips_seeded_store() -> anyhow::Result<()> {
     });
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
-    let client = HttpClientBuilder::default().build(&url)?;
+    let client = admin_client(&url)?;
     let resp = client.lanes().await?;
     assert_eq!(resp.redeem_threshold_micro_usdc, 1_000_000);
     assert_eq!(resp.lanes.len(), 2);
@@ -332,7 +385,7 @@ async fn lanes_without_handles_returns_empty_over_http() -> anyhow::Result<()> {
     );
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
-    let client = HttpClientBuilder::default().build(&url)?;
+    let client = admin_client(&url)?;
     let resp = client.lanes().await?;
     assert!(resp.lanes.is_empty());
     assert_eq!(resp.redeem_threshold_micro_usdc, 0);
@@ -382,7 +435,7 @@ async fn pools_round_trips_seeded_store() -> anyhow::Result<()> {
     .with_buyer_pools(store as Arc<dyn BuyerPoolStore>);
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
-    let client = HttpClientBuilder::default().build(&url)?;
+    let client = admin_client(&url)?;
     let resp = client.pools().await?;
     assert_eq!(resp.pools.len(), 2);
     assert!(resp.skipped.is_empty());
@@ -418,7 +471,7 @@ async fn pools_without_buyer_leg_is_an_error_over_http() -> anyhow::Result<()> {
     );
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
-    let client = HttpClientBuilder::default().build(&url)?;
+    let client = admin_client(&url)?;
     let err = client
         .pools()
         .await
@@ -506,7 +559,7 @@ async fn admin_v1_drain_returns_initiated_true() -> anyhow::Result<()> {
     );
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
-    let client = HttpClientBuilder::default().build(&url)?;
+    let client = admin_client(&url)?;
     let resp = client.drain(DrainRequest { wait_admin: false }).await?;
     assert!(resp.initiated, "expected initiated=true");
     assert!(
@@ -550,7 +603,7 @@ async fn admin_v1_drain_without_params_is_rejected() -> anyhow::Result<()> {
     );
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
-    let client = HttpClientBuilder::default().build(&url)?;
+    let client = admin_client(&url)?;
     let res: Result<decdn_common::admin::DrainResponse, _> =
         client.request("admin_v1_drain", rpc_params![]).await;
     let err = res
@@ -588,16 +641,8 @@ async fn cli_drain_wait_returns_immediately_when_idle() -> anyhow::Result<()> {
     );
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
-    let args = DrainArgs {
-        admin_url: Some(url.clone()),
-        config: None,
-        json: false,
-        timeout_ms: 5_000,
-        wait: true,
-        wait_timeout_secs: nz(10),
-        wait_poll_ms: nz(50),
-    };
-    commands::drain(&args, None).await?;
+    let (_dir, config) = node_dir(Some(&TOKEN))?;
+    succeeded(&decdn_drain(&url, &config, 10, 50).await?)?;
 
     // Server-side: drain RPC fired with wait_admin=true.
     assert!(
@@ -643,20 +688,10 @@ async fn cli_drain_wait_refuses_unhonored_server() -> anyhow::Result<()> {
     let handle = server.start(module);
 
     let url = format!("http://{addr}");
-    let args = DrainArgs {
-        admin_url: Some(url.clone()),
-        config: None,
-        json: false,
-        timeout_ms: 5_000,
-        wait: true,
-        wait_timeout_secs: nz(30),
-        wait_poll_ms: nz(250),
-    };
-    let err = commands::drain(&args, None)
-        .await
-        .err()
-        .ok_or_else(|| anyhow::anyhow!("expected unhonored-server error"))?
-        .to_string();
+    let (_dir, config) = node_dir(None)?;
+    let out = decdn_drain(&url, &config, 30, 250).await?;
+    assert!(!out.status.success(), "the drain fails");
+    let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains("wait_admin_honored=false"),
         "error should mention wait_admin_honored=false, got: {err}"
@@ -744,19 +779,11 @@ async fn cli_drain_wait_treats_econnrefused_as_complete() -> anyhow::Result<()> 
     let _ = handle_holder.set(handle.clone());
 
     let url = format!("http://{addr}");
-    let args = DrainArgs {
-        admin_url: Some(url.clone()),
-        config: None,
-        json: false,
-        timeout_ms: 5_000,
-        wait: true,
-        wait_timeout_secs: nz(10),
-        // 25ms poll < 50ms server-side stop delay: the first poll
-        // completes, the server then closes during the next sleep,
-        // and the second poll fires ECONNREFUSED.
-        wait_poll_ms: nz(25),
-    };
-    commands::drain(&args, None).await?;
+    let (_dir, config) = node_dir(None)?;
+    // 25ms poll < 50ms server-side stop delay: the first poll
+    // completes, the server then closes during the next sleep,
+    // and the second poll fires ECONNREFUSED.
+    succeeded(&decdn_drain(&url, &config, 10, 25).await?)?;
 
     handle.stopped().await;
     Ok(())
@@ -799,21 +826,11 @@ async fn cli_drain_wait_times_out_on_stuck_stream() -> anyhow::Result<()> {
         .ok()
         .ok_or_else(|| anyhow::anyhow!("permit acquire"))?;
 
-    let args = DrainArgs {
-        admin_url: Some(url.clone()),
-        config: None,
-        json: false,
-        timeout_ms: 5_000,
-        wait: true,
-        // Sub-second wait budget so the test completes promptly.
-        wait_timeout_secs: nz(1),
-        wait_poll_ms: nz(50),
-    };
-    let err = commands::drain(&args, None)
-        .await
-        .err()
-        .ok_or_else(|| anyhow::anyhow!("expected timeout error"))?
-        .to_string();
+    let (_dir, config) = node_dir(Some(&TOKEN))?;
+    // Sub-second wait budget so the test completes promptly.
+    let out = decdn_drain(&url, &config, 1, 50).await?;
+    assert!(!out.status.success(), "the drain fails");
+    let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains("timed out"),
         "error should mention timeout, got: {err}"
@@ -843,7 +860,7 @@ async fn admin_shutdown_closes_listener() -> anyhow::Result<()> {
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
     // Baseline: server is up.
-    let client = HttpClientBuilder::default().build(&url)?;
+    let client = admin_client(&url)?;
     client.health().await?;
 
     let _ = stop_tx.send(());
@@ -853,7 +870,7 @@ async fn admin_shutdown_closes_listener() -> anyhow::Result<()> {
     // quickly. A fresh client is needed because jsonrpsee's HttpClient
     // uses a connection pool that might otherwise retry silently.
     // Bound the wait so a stuck test fails instead of hanging.
-    let client2 = HttpClientBuilder::default().build(&url)?;
+    let client2 = admin_client(&url)?;
     let res = tokio::time::timeout(std::time::Duration::from_secs(2), client2.health()).await;
     match res {
         Ok(Ok(_)) => panic!("admin server still responding after shutdown"),
@@ -887,7 +904,7 @@ async fn status_round_trips_dht_health() -> anyhow::Result<()> {
     );
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
-    let client = HttpClientBuilder::default().build(&url)?;
+    let client = admin_client(&url)?;
     let resp = client.status().await?;
 
     assert_eq!(resp.node_id, "ab".repeat(32));
@@ -1026,7 +1043,7 @@ async fn earnings_round_trips_seeded_ledger() -> anyhow::Result<()> {
     });
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
-    let client = HttpClientBuilder::default().build(&url)?;
+    let client = admin_client(&url)?;
     let resp = client
         .earnings(EarningsRequest {
             since_unix: Some(now - 10 * 86_400),
@@ -1080,7 +1097,7 @@ async fn earnings_unavailable_without_handles() -> anyhow::Result<()> {
         None,
     );
     let (url, stop_tx, join) = spawn_admin(state).await?;
-    let client = HttpClientBuilder::default().build(&url)?;
+    let client = admin_client(&url)?;
     let err = client
         .earnings(EarningsRequest::default())
         .await
@@ -1091,29 +1108,34 @@ async fn earnings_unavailable_without_handles() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An admin server on a fresh loopback port, for the request-filter checks.
+/// An admin server on a fresh loopback port, for the request-filter checks,
+/// with the trigger its drain method fires.
 async fn spawn_plain_admin() -> anyhow::Result<(
     SocketAddr,
+    Arc<DrainTrigger>,
     oneshot::Sender<()>,
     tokio::task::JoinHandle<()>,
     tempfile::TempDir,
 )> {
     let (cache, tmp) = test_cache().await?;
+    let drain_trigger = Arc::new(DrainTrigger::new());
     let state = AdminState::new(
         [0u8; 32],
         Instant::now(),
         cache,
         None,
-        Arc::new(DrainTrigger::new()),
+        Arc::clone(&drain_trigger),
         Arc::new(Metrics::new()),
         None,
     );
     let (listener, addr) = bind_loopback().await?;
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     let join = tokio::spawn(async move {
-        admin::serve(listener, state, stop_rx).await.ok();
+        admin::serve(listener, state, TOKEN.clone(), stop_rx)
+            .await
+            .ok();
     });
-    Ok((addr, stop_tx, join, tmp))
+    Ok((addr, drain_trigger, stop_tx, join, tmp))
 }
 
 /// POST `body` to the admin server at `addr` with the extra `headers`, and
@@ -1121,7 +1143,7 @@ async fn spawn_plain_admin() -> anyhow::Result<(
 async fn post_admin(
     addr: SocketAddr,
     body: &'static str,
-    headers: &[(reqwest::header::HeaderName, String)],
+    headers: &[(&'static str, String)],
 ) -> anyhow::Result<(reqwest::StatusCode, String)> {
     decdn_common::tls::install_crypto_provider();
     let mut request = reqwest::Client::new()
@@ -1129,7 +1151,7 @@ async fn post_admin(
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body);
     for (name, value) in headers {
-        request = request.header(name, value);
+        request = request.header(*name, value);
     }
     let response = request.send().await?;
     let status = response.status();
@@ -1138,49 +1160,104 @@ async fn post_admin(
 
 const HEALTH_CALL: &str = r#"{"jsonrpc":"2.0","id":1,"method":"admin_v1_health","params":[]}"#;
 
-/// #2690: the admin server answers only loopback `Host` names, so a page that
-/// reaches the loopback port through DNS rebinding, under its own domain, is
-/// refused. Both loopback names pass on any port.
-#[tokio::test]
-async fn admin_rpc_refuses_a_foreign_host() -> anyhow::Result<()> {
-    let (addr, stop_tx, join, _tmp) = spawn_plain_admin().await?;
-    let port = addr.port();
-    let host = reqwest::header::HOST;
+const DRAIN_CALL: &str =
+    r#"{"jsonrpc":"2.0","id":1,"method":"admin_v1_drain","params":[{"wait_admin":false}]}"#;
 
-    let (status, _) = post_admin(
-        addr,
-        HEALTH_CALL,
-        &[(host.clone(), format!("evil.example:{port}"))],
-    )
-    .await?;
-    assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
-    for allowed in [format!("localhost:{port}"), "127.0.0.1:19191".to_owned()] {
-        let (status, body) = post_admin(addr, HEALTH_CALL, &[(host.clone(), allowed)]).await?;
-        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
-        assert!(body.contains("\"result\""), "{body}");
+/// Every method asks for the token, health included: a request without it,
+/// with another one, or with a part of it gets a `401`, and a drain refused
+/// this way does not run.
+#[tokio::test]
+async fn admin_rpc_refuses_a_request_without_its_token() -> anyhow::Result<()> {
+    let (addr, drain_trigger, stop_tx, join, _tmp) = spawn_plain_admin().await?;
+    let other = AdminToken::generate();
+    let part = TOKEN.expose().get(..63).unwrap_or_default().to_owned();
+
+    for headers in [
+        vec![],
+        vec![(TOKEN_HEADER, other.expose().to_owned())],
+        vec![(TOKEN_HEADER, part)],
+        vec![(TOKEN_HEADER, String::new())],
+    ] {
+        for call in [HEALTH_CALL, DRAIN_CALL] {
+            let (status, body) = post_admin(addr, call, &headers).await?;
+            assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{body}");
+            assert!(body.contains("x-decdn-token"), "{body}");
+            assert!(!body.contains(TOKEN.expose()), "the token stays secret");
+        }
     }
+    let drained =
+        tokio::time::timeout(std::time::Duration::from_millis(100), drain_trigger.wait()).await;
+    assert!(drained.is_err(), "a refused drain does not run");
+
+    let token = [(TOKEN_HEADER, TOKEN.expose().to_owned())];
+    let (status, body) = post_admin(addr, DRAIN_CALL, &token).await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let drained =
+        tokio::time::timeout(std::time::Duration::from_millis(100), drain_trigger.wait()).await;
+    assert!(drained.is_ok(), "the same drain runs with the token");
 
     let _ = stop_tx.send(());
     join.await?;
     Ok(())
 }
 
-/// #2690: a request that carries an `Origin` header comes from a browser, and
-/// the admin server refuses it whatever its `Host`.
+/// The `401` does not wait for the request body: it answers a request whose
+/// body never comes.
 #[tokio::test]
-async fn admin_rpc_refuses_a_request_with_an_origin() -> anyhow::Result<()> {
-    let (addr, stop_tx, join, _tmp) = spawn_plain_admin().await?;
+async fn admin_rpc_refuses_before_it_reads_the_body() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    let (status, body) = post_admin(
-        addr,
-        HEALTH_CALL,
-        &[(reqwest::header::ORIGIN, "http://evil.example".to_owned())],
+    let (addr, _drain, stop_tx, join, _tmp) = spawn_plain_admin().await?;
+    let mut stream = tokio::net::TcpStream::connect(addr).await?;
+    stream
+        .write_all(
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+              Content-Length: 1000\r\n\r\n",
+        )
+        .await?;
+    let mut head = [0u8; 12];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_exact(&mut head),
     )
-    .await?;
-    assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
-    assert!(body.contains("Origin header"), "{body}");
-    let (status, _) = post_admin(addr, HEALTH_CALL, &[]).await?;
-    assert_eq!(status, reqwest::StatusCode::OK);
+    .await??;
+    assert_eq!(&head, b"HTTP/1.1 401");
+
+    drop(stream);
+    let _ = stop_tx.send(());
+    join.await?;
+    Ok(())
+}
+
+/// The token is the whole check: a request that carries it is answered
+/// whatever `Host` or `Origin` it names, as one through a tunnel may.
+#[tokio::test]
+async fn admin_rpc_answers_any_host_with_its_token() -> anyhow::Result<()> {
+    let (addr, _drain, stop_tx, join, _tmp) = spawn_plain_admin().await?;
+
+    for (name, value) in [
+        ("host", "node.example:9191"),
+        ("host", "127.0.0.1:19191"),
+        ("origin", "http://node.example"),
+    ] {
+        let (status, body) = post_admin(
+            addr,
+            HEALTH_CALL,
+            &[
+                (TOKEN_HEADER, TOKEN.expose().to_owned()),
+                (name, value.to_owned()),
+            ],
+        )
+        .await?;
+        assert_eq!(status, reqwest::StatusCode::OK, "{name}: {value}: {body}");
+        assert!(body.contains("\"result\""), "{body}");
+        let (status, _) = post_admin(addr, HEALTH_CALL, &[(name, value.to_owned())]).await?;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{name}: {value}, without the token"
+        );
+    }
 
     let _ = stop_tx.send(());
     join.await?;
@@ -1190,18 +1267,294 @@ async fn admin_rpc_refuses_a_request_with_an_origin() -> anyhow::Result<()> {
 /// #2690: the admin server takes one call per request and refuses a batch.
 #[tokio::test]
 async fn admin_rpc_refuses_a_batch() -> anyhow::Result<()> {
-    let (addr, stop_tx, join, _tmp) = spawn_plain_admin().await?;
+    let (addr, _drain, stop_tx, join, _tmp) = spawn_plain_admin().await?;
 
     let (_, body) = post_admin(
         addr,
         r#"[{"jsonrpc":"2.0","id":1,"method":"admin_v1_health","params":[]},
             {"jsonrpc":"2.0","id":2,"method":"admin_v1_drain","params":[]}]"#,
-        &[],
+        &[(TOKEN_HEADER, TOKEN.expose().to_owned())],
     )
     .await?;
     let reply: serde_json::Value = serde_json::from_str(&body)?;
     assert_eq!(reply["error"]["code"], -32005, "{body}");
 
+    let _ = stop_tx.send(());
+    join.await?;
+    Ok(())
+}
+
+/// The `decdn` binary under an isolated home, which finds the node's token
+/// through `env`.
+fn decdn_health(
+    url: &str,
+    home: &std::path::Path,
+    args: &[&str],
+    env: &[(&str, &std::ffi::OsStr)],
+) -> anyhow::Result<std::process::Output> {
+    let mut cmd = common::decdn_command(home);
+    cmd.args(["node", "health", "--admin-url", url]).args(args);
+    for (name, value) in env {
+        cmd.env(name, value);
+    }
+    Ok(cmd.output()?)
+}
+
+/// The CLI finds the token in each place it looks: `DECDN_ADMIN_TOKEN`, the
+/// data directory `DECDN_DATA_DIR` names, the one the config names, and
+/// `~/.decdn`. The first two win over the config.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cli_finds_the_token() -> anyhow::Result<()> {
+    let (addr, _drain, stop_tx, join, _tmp) = spawn_plain_admin().await?;
+    let url = format!("http://{addr}");
+    let home = tempfile::tempdir()?;
+    let (dir, config) = node_dir(Some(&TOKEN))?;
+    let (_other_dir, other_config) = node_dir(Some(&AdminToken::generate()))?;
+    let config = config.to_string_lossy();
+    let other_config = other_config.to_string_lossy();
+
+    let run = |args: &[&str], env: &[(&str, &std::ffi::OsStr)]| -> anyhow::Result<()> {
+        let out = decdn_health(&url, home.path(), args, env)?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::ensure!(out.status.success(), "{args:?} {env:?}: {stderr}");
+        Ok(())
+    };
+    run(&["--config", &config], &[])?;
+    run(
+        &["--config", &other_config],
+        &[("DECDN_DATA_DIR", dir.path().as_os_str())],
+    )?;
+    run(
+        &["--config", &other_config],
+        &[("DECDN_ADMIN_TOKEN", TOKEN.expose().as_ref())],
+    )?;
+    let default_dir = home.path().join(".decdn");
+    std::fs::create_dir(&default_dir)?;
+    TOKEN.write_to(&default_dir)?;
+    run(&[], &[])?;
+
+    let _ = stop_tx.send(());
+    join.await?;
+    Ok(())
+}
+
+/// A `401` tells the operator what is wrong with the token and what to do,
+/// and never shows a token.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_token_says_what_to_do() -> anyhow::Result<()> {
+    let (addr, _drain, stop_tx, join, _tmp) = spawn_plain_admin().await?;
+    let url = format!("http://{addr}");
+    let home = tempfile::tempdir()?;
+    let stale = AdminToken::generate();
+    let (stale_dir, stale_config) = node_dir(Some(&stale))?;
+    let (empty_dir, empty_config) = node_dir(None)?;
+    let broken = home.path().join("broken.toml");
+    std::fs::write(&broken, "not toml at all")?;
+
+    let path = |dir: &tempfile::TempDir| dir.path().join("admin.token").display().to_string();
+    let malformed = format!("{}ff", stale.expose());
+    let cases: [(&std::path::Path, Option<&str>, Vec<String>); 5] = [
+        (
+            &stale_config,
+            None,
+            vec![path(&stale_dir), "started again".to_owned()],
+        ),
+        (
+            &empty_config,
+            None,
+            vec![
+                format!("no token at {}", path(&empty_dir)),
+                "as the node's user".to_owned(),
+                "DECDN_DATA_DIR".to_owned(),
+                "--config".to_owned(),
+                "DECDN_ADMIN_TOKEN".to_owned(),
+            ],
+        ),
+        (
+            &broken,
+            None,
+            vec!["broken.toml".to_owned(), "DECDN_ADMIN_TOKEN".to_owned()],
+        ),
+        (
+            &empty_config,
+            Some(stale.expose()),
+            vec!["the token in DECDN_ADMIN_TOKEN is not this node's".to_owned()],
+        ),
+        (
+            &empty_config,
+            Some(&malformed),
+            vec!["DECDN_ADMIN_TOKEN does not hold a token".to_owned()],
+        ),
+    ];
+    for (config, env_token, expected) in cases {
+        let env: Vec<(&str, &std::ffi::OsStr)> = env_token
+            .map(|token| ("DECDN_ADMIN_TOKEN", token.as_ref()))
+            .into_iter()
+            .collect();
+        let config = config.to_string_lossy();
+        let out = decdn_health(&url, home.path(), &["--config", &config], &env)?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{stderr}");
+        assert!(stderr.contains("refused the request"), "{stderr}");
+        for text in expected {
+            assert!(stderr.contains(&text), "{text:?} is not in {stderr}");
+        }
+        for token in [stale.expose(), TOKEN.expose()] {
+            assert!(!stderr.contains(token), "the token stays secret: {stderr}");
+        }
+    }
+
+    let _ = stop_tx.send(());
+    join.await?;
+    Ok(())
+}
+
+/// A token file the CLI may not read names the two users that can.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_token_names_who_can_read_it() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (addr, _drain, stop_tx, join, _tmp) = spawn_plain_admin().await?;
+    let (dir, config) = node_dir(Some(&TOKEN))?;
+    let file = dir.path().join("admin.token");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))?;
+    // Root reads the file whatever its mode.
+    if std::fs::read(&file).is_err() {
+        let out = decdn_health(
+            &format!("http://{addr}"),
+            dir.path(),
+            &["--config", &config.to_string_lossy()],
+            &[],
+        )?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{stderr}");
+        assert!(stderr.contains("permission denied"), "{stderr}");
+        assert!(stderr.contains("as root or as the node's user"), "{stderr}");
+    }
+
+    let _ = stop_tx.send(());
+    join.await?;
+    Ok(())
+}
+
+/// The token of the file goes only to `127.0.0.1`, where `localhost` is dialed
+/// too. `0.0.0.0` reaches the same server here without being that address, so it
+/// stands for another host: the CLI sends it the token of `DECDN_ADMIN_TOKEN`,
+/// and never the one in the file.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn another_host_gets_only_the_token_of_the_env_var() -> anyhow::Result<()> {
+    let (addr, _drain, stop_tx, join, _tmp) = spawn_plain_admin().await?;
+    let (dir, config) = node_dir(Some(&TOKEN))?;
+    let config = config.to_string_lossy();
+
+    let url = format!("http://localhost:{}", addr.port());
+    let out = decdn_health(&url, dir.path(), &["--config", &config], &[])?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+
+    let url = format!("http://0.0.0.0:{}", addr.port());
+    let out = decdn_health(&url, dir.path(), &["--config", &config], &[])?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("does not name 127.0.0.1"), "{stderr}");
+    assert!(stderr.contains("DECDN_ADMIN_TOKEN"), "{stderr}");
+
+    let env = [("DECDN_ADMIN_TOKEN", TOKEN.expose().as_ref())];
+    let out = decdn_health(&url, dir.path(), &["--config", &config], &env)?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+
+    let _ = stop_tx.send(());
+    join.await?;
+    Ok(())
+}
+
+/// A missing token does not hide that no node runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_token_and_no_node_reads_as_no_node() -> anyhow::Result<()> {
+    let (listener, addr) = bind_loopback().await?;
+    drop(listener);
+    let home = tempfile::tempdir()?;
+    let out = decdn_health(&format!("http://{addr}"), home.path(), &[], &[])?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("refused the connection"), "{stderr}");
+    assert!(!stderr.contains("token"), "{stderr}");
+    Ok(())
+}
+
+/// A supervisor that starts the node again after a drain puts a daemon with a
+/// new token on the port. `drain --wait` reads its `401` as the end of the
+/// drain, not as an error to wait out.
+#[tokio::test]
+async fn cli_drain_wait_ends_when_the_node_starts_again() -> anyhow::Result<()> {
+    let (listener, addr) = bind_loopback().await?;
+    let server = Server::builder()
+        .set_config(ServerConfig::builder().http_only().build())
+        .build_from_tcp(listener.into_std()?)
+        .map_err(|e| anyhow::anyhow!("build fake admin: {e}"))?;
+    // The daemon that accepts the drain and keeps one stream open. Its first
+    // health answer hands the port over.
+    let first_poll = Arc::new(tokio::sync::Notify::new());
+    let mut module = RpcModule::new(());
+    module.register_async_method("admin_v1_drain", |_p, _c, _e| async move {
+        Ok::<_, jsonrpsee::types::ErrorObjectOwned>(serde_json::json!({
+            "initiated": true,
+            "wait_admin_honored": true,
+        }))
+    })?;
+    let polled = Arc::clone(&first_poll);
+    module.register_async_method("admin_v1_health", move |_p, _c, _e| {
+        polled.notify_one();
+        async move {
+            Ok::<_, jsonrpsee::types::ErrorObjectOwned>(serde_json::json!({
+                "node_id": "00".repeat(32),
+                "uptime_s": 1,
+                "in_flight_streams": 1,
+                "binding": "unknown",
+                "bound_node_id": null,
+                "registry_active": true,
+            }))
+        }
+    })?;
+    let first = server.start(module);
+
+    let (dir, config) = node_dir(Some(&TOKEN))?;
+    // Longer than the hand-over, so no poll meets a closed port.
+    let url = format!("http://{addr}");
+    let drained = decdn_drain(&url, &config, 20, 2_000);
+    let hand_over = async {
+        first_poll.notified().await;
+        first.stop().ok();
+        first.stopped().await;
+        let (listener, token) = admin::bind_with_token(addr, dir.path())?;
+        let (cache, tmp) = test_cache().await?;
+        let state = AdminState::new(
+            [0u8; 32],
+            Instant::now(),
+            cache,
+            None,
+            Arc::new(DrainTrigger::new()),
+            Arc::new(Metrics::new()),
+            None,
+        );
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let join = tokio::spawn(async move {
+            admin::serve(listener, state, token, stop_rx).await.ok();
+        });
+        anyhow::Ok((stop_tx, join, tmp))
+    };
+    let started = Instant::now();
+    let (drained, second) = tokio::join!(drained, hand_over);
+    succeeded(&drained?)?;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "the wait ended on the answer, not on its deadline"
+    );
+
+    let (stop_tx, join, _tmp) = second?;
     let _ = stop_tx.send(());
     join.await?;
     Ok(())

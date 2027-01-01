@@ -247,8 +247,9 @@ pub struct HealthArgs {
     #[arg(long, value_name = "URL", env = "DECDN_ADMIN_URL")]
     pub admin_url: Option<String>,
 
-    /// Path to the TOML config file used to derive the admin URL when
-    /// `--admin-url` / `DECDN_ADMIN_URL` are unset. Takes precedence
+    /// Path to the node's TOML config file. It names the data directory that
+    /// holds the admin token and, when `--admin-url` / `DECDN_ADMIN_URL` are
+    /// unset, the admin port. Takes precedence
     /// over the top-level `decdn --config`; if neither is set,
     /// resolution falls through to `~/.decdn/node.toml` and then the
     /// built-in default port.
@@ -279,8 +280,9 @@ pub struct StatusArgs {
     #[arg(long, value_name = "URL", env = "DECDN_ADMIN_URL")]
     pub admin_url: Option<String>,
 
-    /// Path to the TOML config file used to derive the admin URL when
-    /// `--admin-url` / `DECDN_ADMIN_URL` are unset. Takes precedence
+    /// Path to the node's TOML config file. It names the data directory that
+    /// holds the admin token and, when `--admin-url` / `DECDN_ADMIN_URL` are
+    /// unset, the admin port. Takes precedence
     /// over the top-level `decdn --config`; if neither is set,
     /// resolution falls through to `~/.decdn/node.toml` and then the
     /// built-in default port.
@@ -312,8 +314,9 @@ pub struct LanesArgs {
     #[arg(long, value_name = "URL", env = "DECDN_ADMIN_URL")]
     pub admin_url: Option<String>,
 
-    /// Path to the TOML config file used to derive the admin URL when
-    /// `--admin-url` / `DECDN_ADMIN_URL` are unset. Takes precedence
+    /// Path to the node's TOML config file. It names the data directory that
+    /// holds the admin token and, when `--admin-url` / `DECDN_ADMIN_URL` are
+    /// unset, the admin port. Takes precedence
     /// over the top-level `decdn --config`; if neither is set,
     /// resolution falls through to `~/.decdn/node.toml` and then the
     /// built-in default port.
@@ -346,8 +349,9 @@ pub struct EarningsArgs {
     #[arg(long, value_name = "URL", env = "DECDN_ADMIN_URL")]
     pub admin_url: Option<String>,
 
-    /// Path to the TOML config file. In daemon mode it derives the admin
-    /// URL when `--admin-url` / `DECDN_ADMIN_URL` are unset; in `--address`
+    /// Path to the TOML config file. In daemon mode it names the data
+    /// directory that holds the admin token and, when `--admin-url` /
+    /// `DECDN_ADMIN_URL` are unset, the admin port; in `--address`
     /// mode it supplies the `[[blockchain.payment_chains]]` pools and
     /// `blockchain.get_logs_max_block_span`. Takes precedence over the
     /// top-level `decdn --config`; if neither is set, resolution falls
@@ -527,8 +531,11 @@ pub struct EvictArgs {
     #[arg(long, value_name = "URL", env = "DECDN_ADMIN_URL")]
     pub admin_url: Option<String>,
 
-    /// Path to the TOML config file used to derive the admin URL when
-    /// `--admin-url` / `DECDN_ADMIN_URL` are unset.
+    /// Path to the node's TOML config file. It names the data directory that
+    /// holds the admin token and, when `--admin-url` / `DECDN_ADMIN_URL` are
+    /// unset, the admin port. Takes precedence over the top-level
+    /// `decdn --config`; if neither is set, resolution falls through to
+    /// `~/.decdn/node.toml` and then the built-in default port.
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
@@ -550,8 +557,9 @@ pub struct ReloadArgs {
     #[arg(long, value_name = "URL", env = "DECDN_ADMIN_URL")]
     pub admin_url: Option<String>,
 
-    /// Path to the TOML config file used to derive the admin URL when
-    /// `--admin-url` / `DECDN_ADMIN_URL` are unset. Note: this argument
+    /// Path to the node's TOML config file. It names the data directory that
+    /// holds the admin token and, when `--admin-url` / `DECDN_ADMIN_URL` are
+    /// unset, the admin port. Note: this argument
     /// only locates the *running node's admin port*; the node re-reads
     /// the path it was started with, not this one — passing a different
     /// file here will not redirect the reload.
@@ -593,8 +601,11 @@ pub struct DrainArgs {
     #[arg(long, value_name = "URL", env = "DECDN_ADMIN_URL")]
     pub admin_url: Option<String>,
 
-    /// Path to the TOML config file used to derive the admin URL when
-    /// `--admin-url` / `DECDN_ADMIN_URL` are unset.
+    /// Path to the node's TOML config file. It names the data directory that
+    /// holds the admin token and, when `--admin-url` / `DECDN_ADMIN_URL` are
+    /// unset, the admin port. Takes precedence over the top-level
+    /// `decdn --config`; if neither is set, resolution falls through to
+    /// `~/.decdn/node.toml` and then the built-in default port.
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
 

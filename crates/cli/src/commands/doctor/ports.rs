@@ -9,15 +9,17 @@ use std::net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket};
 use decdn_common::config::{ResolvedConfig, ResolvedNetwork};
 use decdn_common::net::{addr_source, public_quic_addrs, quic_multiaddr, route_public_ips};
 
+use super::live::Daemon;
 use super::{Finding, Report, Severity};
 
 /// Classify a bind attempt on `port`: `AddrInUse` while the daemon is
-/// running is expected, not a fault.
+/// running is expected, not a fault. While the daemon is unverified, the port
+/// can be its own or another server's, which is a warning.
 pub(crate) fn classify_bind(
     label: &str,
     port: u16,
     result: Result<(), ErrorKind>,
-    daemon_running: bool,
+    daemon: Daemon,
 ) -> Finding {
     match result {
         Ok(()) => Finding {
@@ -28,13 +30,24 @@ pub(crate) fn classify_bind(
             detail: None,
             remediation: None,
         },
-        Err(ErrorKind::AddrInUse) if daemon_running => Finding {
+        Err(ErrorKind::AddrInUse) if daemon == Daemon::Running => Finding {
             group: "Ports",
             id: "port.bind",
             severity: Severity::Pass,
             title: format!("{label} port {port} in use by the running node"),
             detail: None,
             remediation: None,
+        },
+        Err(ErrorKind::AddrInUse) if daemon == Daemon::Unverified => Finding {
+            group: "Ports",
+            id: "port.bind",
+            severity: Severity::Warn,
+            title: format!("{label} port {port} in use, by the running node or by another process"),
+            detail: None,
+            remediation: Some(format!(
+                "let doctor send the node's admin token (see live.health); if the node is not \
+                 running, free port {port} or reconfigure {label}"
+            )),
         },
         Err(ErrorKind::AddrInUse) => Finding {
             group: "Ports",
@@ -116,27 +129,22 @@ pub(crate) fn classify_reachability(route_public: &[IpAddr], network: &ResolvedN
 
 /// Push bindability findings for the QUIC, metrics, and (if configured)
 /// admin ports, and the host's reachability.
-pub(crate) fn check_ports(report: &mut Report, cfg: &ResolvedConfig, daemon_running: bool) {
+pub(crate) fn check_ports(report: &mut Report, cfg: &ResolvedConfig, daemon: Daemon) {
     report.push(classify_reachability(&route_public_ips(), &cfg.network));
     report.push(classify_bind(
         "quic bind",
         cfg.network.bind_port,
         try_udp(cfg.network.bind_port),
-        daemon_running,
+        daemon,
     ));
     report.push(classify_bind(
         "metrics",
         cfg.observability.metrics_port,
         try_tcp(cfg.observability.metrics_port),
-        daemon_running,
+        daemon,
     ));
     if let Some(admin) = cfg.observability.admin_port {
-        report.push(classify_bind(
-            "admin",
-            admin,
-            try_tcp(admin),
-            daemon_running,
-        ));
+        report.push(classify_bind("admin", admin, try_tcp(admin), daemon));
     }
 }
 

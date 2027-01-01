@@ -3213,15 +3213,44 @@ pub fn load_file_config(explicit_path: Option<&Path>) -> anyhow::Result<FileConf
         },
     };
 
-    let contents = std::fs::read_to_string(&path)
-        .map_err(|e| anyhow::anyhow!("failed to read config file {}: {e}", path.display()))?;
-
-    let mut config: FileConfig = toml::from_str(&contents)
-        .map_err(|e| anyhow::anyhow!("failed to parse config file {}: {e}", path.display()))?;
+    let mut config: FileConfig = read_toml(&path)?;
 
     expand_env(&mut config)?;
 
     Ok(config)
+}
+
+/// Read `identity.data_dir` alone from the config file at `path`, with its
+/// `${VAR}` and leading `~` expanded. Nothing else in the file is checked or
+/// expanded, so a `${VAR}` of another field can be unset. `None` when the file
+/// does not set the field.
+///
+/// # Errors
+///
+/// The file cannot be read or is not TOML, the field is not a string, or it
+/// names an unset `${VAR}`.
+pub fn load_data_dir(path: &Path) -> anyhow::Result<Option<PathBuf>> {
+    #[derive(serde::Deserialize)]
+    struct Config {
+        identity: Option<Identity>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Identity {
+        data_dir: Option<PathBuf>,
+    }
+
+    let config: Config = read_toml(path)?;
+    let mut data_dir = config.identity.and_then(|identity| identity.data_dir);
+    expand_path(&mut data_dir, "identity.data_dir")?;
+    Ok(data_dir)
+}
+
+/// Read the TOML file at `path` into a `T`.
+fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
+    let contents = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("failed to read config file {}: {e}", path.display()))?;
+    toml::from_str(&contents)
+        .map_err(|e| anyhow::anyhow!("failed to parse config file {}: {e}", path.display()))
 }
 
 /// Expand `${VAR}` and a leading `~` in the TOML config fields listed

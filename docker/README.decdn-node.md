@@ -27,6 +27,10 @@ Check a running node from the CLI inside the same container:
 docker exec <container> decdn node status
 ```
 
+The daemon answers only a caller that has its admin token, which it writes to `admin.token`
+in its data directory at each start. `docker exec` runs as the daemon's user and can read
+it. To use a CLI outside the container, set `DECDN_ADMIN_TOKEN` to what the file holds.
+
 The image runs as uid 1000. If your host user has another uid, add
 `--user "$(id -u):$(id -g)" -e HOME=/home/decdn`. Without a TTY, mount a file that holds
 the keystore password and point `DECDN_KEYSTORE_PASSWORD_FILE` at it.
