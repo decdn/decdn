@@ -28,6 +28,10 @@
 //! [`LaneSalt`] a client data dir derives its lane signer from
 //! ([`crate::lane_signer`]). Only a client reads or writes it.
 //!
+//! It can also hold the write-probe table (`WRITE_PROBE_TABLE`): the one
+//! counter a node advances before it sends an `openPool`, to learn whether the
+//! file still takes writes.
+//!
 //! The operations here never assume they own the file or that the buyer
 //! table is the only table in it — that is what makes the node's
 //! multi-table layout safe to serve from the same code.
@@ -195,6 +199,16 @@ const LANE_SALT_TABLE: TableDefinition<'static, &'static str, &'static [u8; LANE
 
 /// The one key of [`LANE_SALT_TABLE`].
 const LANE_SALT_KEY: &str = "lane_salt";
+
+/// The write-probe table: [`WRITE_PROBE_KEY`] → how many probes the file
+/// committed ([`BuyerPoolTable::confirm_writable`]). Nothing reads the count.
+/// It exists so that each probe changes a stored byte. The same
+/// frozen-identifier rule as [`BUYER_POOL_TABLE`] applies to the name.
+const WRITE_PROBE_TABLE: TableDefinition<'static, &'static str, u64> =
+    TableDefinition::new("buyer_write_probe_v1");
+
+/// The one key of [`WRITE_PROBE_TABLE`].
+const WRITE_PROBE_KEY: &str = "probes";
 
 /// The delegate-lane record `schema_version` this binary reads and writes.
 /// Matched exactly, as [`BUYER_SUPPORTED_SCHEMA_VERSION`] is.
@@ -986,6 +1000,40 @@ impl<'a> BuyerPoolTable<'a> {
             .commit()
             .map_err(|err| StoreError::Backend(format!("commit (fsync): {err}")))?;
         Ok(DepositOutcome::Added(new_deposit))
+    }
+
+    /// Commit one durable write that touches no pool row, lane or salt: it
+    /// advances the write-probe counter. The same transaction opens
+    /// both tables [`Self::record`] writes, and creates them if absent, so a
+    /// file whose pool tables do not open fails here too.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Backend`] if a table does not open, or the write or fsync
+    /// fails.
+    pub fn confirm_writable(&self) -> Result<(), StoreError> {
+        let write_txn = self.begin_durable_write()?;
+        write_txn
+            .open_table(BUYER_POOL_TABLE)
+            .map_err(|err| StoreError::Backend(format!("open_table: {err}")))?;
+        write_txn
+            .open_table(BUYER_OWNER_INDEX_TABLE)
+            .map_err(|err| StoreError::Backend(format!("open_table (index): {err}")))?;
+        {
+            let mut probe = write_txn
+                .open_table(WRITE_PROBE_TABLE)
+                .map_err(|err| StoreError::Backend(format!("open_table (write probe): {err}")))?;
+            let probes = probe
+                .get(WRITE_PROBE_KEY)
+                .map_err(|err| StoreError::Backend(format!("get (write probe): {err}")))?
+                .map_or(0, |guard| guard.value());
+            probe
+                .insert(WRITE_PROBE_KEY, probes.wrapping_add(1))
+                .map_err(|err| StoreError::Backend(format!("insert (write probe): {err}")))?;
+        }
+        write_txn
+            .commit()
+            .map_err(|err| StoreError::Backend(format!("commit (fsync): {err}")))
     }
 
     /// The recorded progress of every delegate lane `signer` holds in

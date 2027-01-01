@@ -25,7 +25,7 @@
 //! Structurally this mirrors [`crate::payment_settlement::PoolSettlementService`]:
 //! a generic-over-`Provider` struct that owns a background task and aborts it on drop.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -50,7 +50,7 @@ use crate::metrics::Metrics;
 use decdn_client::buyer_pool::{
     LOW_WATER_DIVISOR, NonceFloor, OpenUnconfirmed, OpenedPool, OwnedPayer, PoolNotOpen,
     ProgressWrite, TopUpUnconfirmed, WatermarkRow, ensure_allowance, grade_deposit_credit,
-    open_pool, opened_from_receipt, pool_accepts_funds, refill_amount, self_owned_lane_ctx,
+    open_pool, opened_from_receipt, recovery_amount, refill_amount, self_owned_lane_ctx,
     send_open_pool, send_top_up_at, top_up as pool_top_up, topped_up_effect,
     topped_up_from_receipt,
 };
@@ -116,6 +116,17 @@ const MAX_TOPUP_NONCE_LOST_RETRIES: u32 = 2;
 /// How long the funding task waits before it sends a fresh `topUp` after one
 /// lost its nonce, so a redemption sent beside it can reach the chain first.
 const TOPUP_NONCE_LOST_BACKOFF: Duration = Duration::from_millis(250);
+
+/// Bound on one try of the `getPool` read that precedes every `topUp`
+/// ([`read_pool_before_top_up`]). The funding task holds the top-up slot while
+/// it reads, so this read must not hang without end. It bounds only this read:
+/// the allowance read, the send and the settle hold the slot too.
+const TOPUP_POOL_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long [`level_row_with_chain`] waits before it reads a pool the chain
+/// holds no record of a second time. A lagging RPC catches up on a pool opened
+/// moments ago within this wait.
+const UNKNOWN_POOL_REREAD: Duration = Duration::from_secs(3);
 
 /// A lane's seed queue: the lock the streams seeding one lane take in turn, and
 /// the watermark read the first of them made, for the lane it read. The rest
@@ -186,28 +197,71 @@ impl std::fmt::Display for OpenReported {
 
 impl std::error::Error for OpenReported {}
 
+/// The pools this process knows as this node's own: it opened or adopted them,
+/// or read them from the chain under this node's address. Kept in memory only,
+/// so a row from an earlier process stays unconfirmed until a read shows it.
+///
+/// A pool's record never leaves the chain, so an RPC that shows no record of a
+/// pool in this set lags. Neither such a read ([`level_row_with_chain`]) nor a
+/// `topUp` that reverts `PoolNotOpen` ([`recheck_refused_pool`]) opens a second
+/// pool beside it: only a read that shows the pool closing or closed replaces
+/// it.
+///
+/// A chain that lost the pool, after a reorg or a reset, looks the same. The
+/// node does not recover from that by itself, and a restart, which clears this
+/// set, does not change it. Bootstrap keeps the row
+/// ([`OwnedPools::tracked_status`]), and only a funding recovery step replaces
+/// its pool. That step needs an upstream that refuses `Unfunded`, and upstreams
+/// answer `NotFound` for a pool with no record. The runbook says how an operator
+/// moves the buyer store aside.
+#[derive(Debug, Clone, Default)]
+struct LivePools(Arc<Mutex<HashSet<PoolId>>>);
+
+impl LivePools {
+    /// Remember `pool_id` as this node's own.
+    fn note(&self, pool_id: PoolId) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(pool_id);
+    }
+
+    /// Whether this process knows `pool_id` as this node's own.
+    fn saw(&self, pool_id: PoolId) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&pool_id)
+    }
+}
+
 type OpenOutcome = Result<(), Arc<anyhow::Error>>;
 type SharedOpen = futures_util::future::Shared<BoxFuture<'static, OpenOutcome>>;
 type TopUpOutcome = Result<TopUpLanded, Arc<anyhow::Error>>;
 type SharedTopUp = futures_util::future::Shared<BoxFuture<'static, TopUpOutcome>>;
 type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
-/// The result of a pool top-up: the pool's new total deposit, and how much of the
-/// growth belongs to the caller.
+/// The result of a pool top-up: the pool's new total deposit, and how much the
+/// top-up raised the local pool row's deposit.
 ///
-/// `added` is the caller's own share. Another funder's concurrent `topUp` can raise
-/// `new_deposit` by more than `added`, and that headroom is already spoken for.
+/// `added` holds what the top-up escrowed and what the chain already held above
+/// the row, because both are headroom the row did not have. It is zero when the
+/// pool turned out to need nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TopUpLanded {
     /// The pool's total deposit after the top-up, as the local pool row records it.
     pub new_deposit: U256,
-    /// The part of the deposit growth that this call funded or claimed.
+    /// How much the row's deposit rose.
     pub added: U256,
+    /// Whether the top-up sent a `topUp`. Without one, the row was credited at
+    /// most with a deposit the chain already held.
+    pub sent: bool,
 }
 
 /// Typed marker: a `topUp` mined, or may have mined, and its deposit is not credited
-/// to the local pool row. The deposit is escrowed and untracked, so no caller funds
-/// again on top of it — a second `topUp` would strand a second deposit the same way.
+/// to the local pool row. The deposit is escrowed and untracked, so no caller that
+/// waited on that `topUp` funds again on top of it. The next funding task reads the
+/// pool first and credits the deposit ([`level_row_with_chain`]).
 #[derive(Debug)]
 struct EscrowedUntracked;
 
@@ -258,231 +312,152 @@ impl std::fmt::Display for TopUpNonceLost {
 
 impl std::error::Error for TopUpNonceLost {}
 
-/// Who starts a funding `topUp`. The two differ in who may rely on its headroom.
+/// Typed marker: the pool did not read before a `topUp`, on both tries
+/// ([`read_pool_before_top_up`]). Nothing is known about its chain state.
+#[derive(Debug)]
+struct PoolUnread;
+
+impl std::fmt::Display for PoolUnread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "could not read the pool before a topUp; no topUp is sent"
+        )
+    }
+}
+
+impl std::error::Error for PoolUnread {}
+
+/// Who starts a funding `topUp`. The two size it by different rules
+/// ([`top_up_size`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TopUpFunder {
-    /// The proactive low-water refill. No pull waits on its amount, so a recovery
-    /// top-up that joins it can claim that amount as its own. While the refill
-    /// settles an unconfirmed `topUp`, a recovery top-up fails instead of
-    /// joining it ([`BuyerPoolService::held_topup_error`]).
+    /// The proactive low-water refill. While it settles an unconfirmed
+    /// `topUp`, a recovery top-up fails instead of joining it
+    /// ([`BuyerPoolService::held_topup_error`]).
     Refill,
-    /// A funding recovery step's top-up. Its spawner relies on the whole amount,
-    /// so no joiner can claim any of it.
+    /// A funding recovery step's top-up. A sibling fill's step waits for it
+    /// ([`BuyerPoolService::recovery_in_flight`]).
     Recovery,
 }
 
 /// What a funding call gets from the `topUp` slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TopUpClaim {
-    /// The call started a `topUp` for its own amount.
+    /// The call started a funding task.
     Spawned,
-    /// The call joined a `topUp` another funder started, and claimed part of its
-    /// unclaimed amount.
-    Joined {
-        /// How much of the joined `topUp` this call claimed. It can be zero.
-        claimed: U256,
-        /// The amount the joined `topUp` asked for. Claims are made against this
-        /// amount before the `topUp` lands, so they hold only if all of it lands.
-        requested: U256,
-    },
+    /// The call joined the funding task this funder started.
+    Joined(TopUpFunder),
 }
 
-/// The single in-flight funding `topUp` and the part of its amount no caller has
-/// claimed yet.
+impl TopUpClaim {
+    /// Whether the claimed task decides by a recovery step's own rule: the
+    /// recovery the caller spawned, or a sibling fill's. Its result is then
+    /// final for the caller. A refill acts only below its low-water mark, so
+    /// it can leave a pool short of what a recovery step tops up.
+    const fn is_recovery(self) -> bool {
+        matches!(self, Self::Spawned | Self::Joined(TopUpFunder::Recovery))
+    }
+}
+
+/// The single in-flight funding `topUp`.
+///
+/// It records no amount: every `topUp` restores the whole working deposit of
+/// the one pool that every fill pays from, so a caller that waited on a task
+/// that sent one needs none of its own ([`recovery_top_up`]).
 struct InFlightTopUp {
     fut: SharedTopUp,
     /// The pool this `topUp` escrows into. Only a caller for the same pool
     /// joins it or waits on it: its headroom cannot fund any other pool.
     pool_id: PoolId,
-    /// The amount this `topUp` asks the chain for.
-    requested: U256,
-    /// Headroom this `topUp` adds that no pull relies on yet. A refill starts with
-    /// its full amount; a recovery top-up starts with zero.
-    unclaimed: U256,
     /// Who started it.
     funder: TopUpFunder,
 }
 
-impl InFlightTopUp {
-    fn new(fut: SharedTopUp, pool_id: PoolId, requested: U256, funder: TopUpFunder) -> Self {
-        let unclaimed = match funder {
-            TopUpFunder::Refill => requested,
-            TopUpFunder::Recovery => U256::ZERO,
-        };
-        Self {
-            fut,
-            pool_id,
-            requested,
-            unclaimed,
-            funder,
-        }
-    }
-
-    /// Join this `topUp`. A recovery joiner claims up to `want` of the unclaimed
-    /// amount. A refill joiner claims nothing, because no pull waits on it.
-    fn join(&mut self, want: U256, funder: TopUpFunder) -> (SharedTopUp, TopUpClaim) {
-        let claimed = match funder {
-            TopUpFunder::Refill => U256::ZERO,
-            TopUpFunder::Recovery => self.unclaimed.min(want),
-        };
-        self.unclaimed = self.unclaimed.saturating_sub(claimed);
-        let claim = TopUpClaim::Joined {
-            claimed,
-            requested: self.requested,
-        };
-        (self.fut.clone(), claim)
-    }
-}
-
-/// The headroom a join counts once its `topUp` has landed. Claims are split out of
-/// the requested amount before the chain answers. The contract credits the measured
-/// transfer, which can be less than requested, and the claims can then add up to
-/// more than landed. So a join counts its claim only when the whole requested amount
-/// landed. Otherwise it counts nothing and funds its need with its own `topUp`.
-fn joined_headroom(claimed: U256, requested: U256, landed: U256) -> U256 {
-    if landed >= requested {
-        claimed
-    } else {
-        U256::ZERO
-    }
-}
-
-/// How many funding calls one recovery top-up makes before it gives up. A join that
-/// covers less than the request, or that fails, is followed by a call for the
-/// remainder. That call normally spawns, because the joined task frees the slot
-/// before its result reaches any waiter. This bound stops a caller that keeps losing
-/// the slot to other funders from looping without end.
+/// How many funding calls one recovery top-up makes before it gives up. A joined
+/// refill that sends no `topUp`, or that fails, is followed by another call.
+/// That call normally spawns, because the joined task frees the slot before its
+/// result reaches any waiter. This bound stops a caller that keeps losing the
+/// slot to other funders from looping without end.
 const MAX_TOPUP_CALLS: u32 = 3;
 
-/// Fund at least `additional` of new headroom for one recovery top-up on `pool_id`.
+/// Run one recovery top-up on `pool_id`.
 ///
-/// `join_or_spawn(amount)` joins the in-flight `topUp` or spawns one for `amount`,
-/// or fails without either.
+/// `join_or_spawn()` joins the in-flight `topUp` or spawns a recovery one, or
+/// fails without either.
 ///
-/// - A spawned `topUp` escrows this caller's own amount, so its result is final.
-///   A spawned `topUp` that credits less than requested is not retried: the
-///   shortfall is not from a join, and another call escrows a second `topUp`.
-/// - A joined `topUp` counts only for the amount the join claimed, and only when
-///   the whole requested amount landed (see [`joined_headroom`]). When that is less
-///   than the remainder, or when the joined `topUp` fails, this warns and asks
-///   again for the rest.
-///
-/// When [`MAX_TOPUP_CALLS`] calls end short, or a later `join_or_spawn` call
-/// fails after a join landed, this returns what landed and warns. The caller
-/// compares [`TopUpLanded::added`] with its request.
+/// - A recovery's result is final, whether this call spawned it or joined a
+///   sibling fill's: it decides by the rule this caller would use. That holds
+///   also when it adds nothing, because the pool then needs nothing.
+/// - A joined refill that sent a `topUp` is final too. The `topUp` was sized
+///   from the chain to restore the working deposit ([`top_up_size`]).
+/// - A joined refill that sent no `topUp` decides nothing for this caller. It
+///   found the pool above its low-water mark, and such a pool can still lack
+///   enough for a recovery top-up, also after the refill credited a deposit the
+///   row had missed. This asks again.
+/// - A joined refill that failed is another funder's. This warns and asks
+///   again ([`retryable_join_error`]).
 ///
 /// # Errors
 ///
-/// Propagates the error of a spawned `topUp`, of any `topUp` whose deposit is
-/// escrowed but untracked, and of a `join_or_spawn` call made before any join
-/// landed. Errors when every call joins a `topUp` that fails.
-async fn top_up_at_least<F, Fut>(
-    pool_id: PoolId,
-    additional: U256,
-    mut join_or_spawn: F,
-) -> Result<TopUpLanded>
+/// Propagates the error of a recovery, of any `topUp` whose deposit is escrowed
+/// but untracked, and of a `join_or_spawn` call. Errors when
+/// [`MAX_TOPUP_CALLS`] calls each joined a refill that failed or sent no
+/// `topUp`: with the last one's failure, if it failed.
+async fn recovery_top_up<F, Fut>(pool_id: PoolId, mut join_or_spawn: F) -> Result<TopUpLanded>
 where
-    F: FnMut(U256) -> Result<(Fut, TopUpClaim)>,
+    F: FnMut() -> Result<(Fut, TopUpClaim)>,
     Fut: std::future::Future<Output = TopUpOutcome>,
 {
-    let mut added = U256::ZERO;
-    let mut new_deposit = None;
     let mut last_err = None;
     for _ in 0..MAX_TOPUP_CALLS {
-        let (fut, claim) = match (join_or_spawn(additional.saturating_sub(added)), new_deposit) {
-            (Ok(call), _) => call,
-            (Err(err), Some(new_deposit)) => {
-                let out = TopUpLanded { new_deposit, added };
-                warn_short_top_up(pool_id, additional, out, &format!("{err:#}"));
-                return Ok(out);
+        let (fut, claim) = join_or_spawn()?;
+        match fut.await {
+            Ok(landed) if claim.is_recovery() || landed.sent => return Ok(landed),
+            Ok(_) => {
+                // This refill ended without an error, so it outdates an earlier
+                // failure.
+                last_err = None;
+                debug!(%pool_id, "the joined refill sent no topUp; asking again");
             }
-            (Err(err), None) => return Err(err),
-        };
-        let landed = match (fut.await, claim) {
-            (Ok(landed), TopUpClaim::Spawned) => {
-                added = added.saturating_add(landed.added);
-                let out = TopUpLanded {
-                    new_deposit: landed.new_deposit,
-                    added,
-                };
-                if added < additional {
-                    warn_short_top_up(pool_id, additional, out, "our own topUp credited less");
-                }
-                return Ok(out);
-            }
-            (Ok(landed), TopUpClaim::Joined { claimed, requested }) => {
-                added = added.saturating_add(joined_headroom(claimed, requested, landed.added));
-                TopUpLanded {
-                    new_deposit: landed.new_deposit,
-                    added,
-                }
-            }
-            (Err(err), claim) => {
-                last_err = Some(retryable_join_error(pool_id, additional, err, claim)?);
-                continue;
-            }
-        };
-        if added >= additional {
-            return Ok(landed);
+            Err(err) => last_err = Some(retryable_join_error(pool_id, err, claim)?),
         }
-        warn_short_top_up(pool_id, additional, landed, "joined topUp covered less");
-        new_deposit = Some(landed.new_deposit);
     }
-    match (new_deposit, last_err) {
-        (Some(new_deposit), _) => {
-            let out = TopUpLanded { new_deposit, added };
-            warn_short_top_up(pool_id, additional, out, "funding calls ran out");
-            Ok(out)
-        }
-        (None, Some(err)) => {
-            let failed =
-                anyhow::anyhow!("recovery top-up failed: every joined topUp failed, last: {err:#}");
-            // The recovery step answers a pool that accepts no more funds
-            // with a new pool, so the marker rides out.
-            Err(if err.downcast_ref::<PoolNotOpen>().is_some() {
-                failed.context(PoolNotOpen)
-            } else {
-                failed
-            })
-        }
-        (None, None) => Err(anyhow::anyhow!(
-            "recovery top-up made no funding call (MAX_TOPUP_CALLS is zero)"
-        )),
-    }
-}
-
-/// Warn that a recovery top-up on `pool_id` has less than `requested` so far.
-fn warn_short_top_up(pool_id: PoolId, requested: U256, landed: TopUpLanded, why: &str) {
-    warn!(
-        %pool_id,
-        %requested,
-        landed = %landed.added,
-        new_deposit = %landed.new_deposit,
-        why,
-        "recovery top-up is short of the requested amount"
-    );
+    let Some(err) = last_err else {
+        anyhow::bail!(
+            "recovery top-up failed: other funders kept the top-up slot for {MAX_TOPUP_CALLS} calls"
+        );
+    };
+    let failed = anyhow::anyhow!("recovery top-up failed: no joined topUp landed, last: {err:#}");
+    // The recovery step answers a pool that accepts no more funds with a new
+    // pool, so the marker rides out.
+    Err(if err.downcast_ref::<PoolNotOpen>().is_some() {
+        failed.context(PoolNotOpen)
+    } else {
+        failed
+    })
 }
 
 /// Decide whether a failed `topUp` lets the recovery top-up try again. A joined
-/// `topUp` failure is another funder's, so the caller funds with its own `topUp`
-/// and gets the error back to report if every call fails.
+/// refill's failure is another funder's, so the caller funds with its own
+/// `topUp` and gets the error back to report if every call fails.
 ///
 /// # Errors
 ///
-/// A spawned `topUp` failure is this caller's own and is final. So is an
-/// escrowed-but-untracked failure: a second `topUp` against a row that cannot be
-/// credited strands a second deposit. `fund_pool` has already graded that case
-/// into the error, tx and all, so there is nothing to re-diagnose. So is a
-/// [`TopUpUnconfirmed`] failure: that `topUp` may still mine, and a second one
-/// beside it escrows twice. `fund_pool` settles every `TopUpUnconfirmed` before
-/// it returns, so this check guards any path that lets one escape.
+/// A recovery's failure is final, the caller's own and a sibling fill's alike.
+/// So is an escrowed-but-untracked failure: the store did not take the credit,
+/// so the write before a second `topUp` would fail too. `fund_pool` has already
+/// graded that case into the error, tx and all, so there is nothing to
+/// re-diagnose. So is a [`TopUpUnconfirmed`] failure: that `topUp` may still
+/// mine, and a second one beside it escrows twice. `fund_pool` settles every
+/// `TopUpUnconfirmed` before it returns, so this check guards any path that lets
+/// one escape.
 fn retryable_join_error(
     pool_id: PoolId,
-    requested: U256,
     err: Arc<anyhow::Error>,
     claim: TopUpClaim,
 ) -> Result<Arc<anyhow::Error>> {
-    if claim == TopUpClaim::Spawned
+    if claim.is_recovery()
         || err.downcast_ref::<EscrowedUntracked>().is_some()
         || err.downcast_ref::<TopUpUnconfirmed>().is_some()
     {
@@ -497,7 +472,6 @@ fn retryable_join_error(
     }
     warn!(
         %pool_id,
-        %requested,
         error = %sanitize_err_chain(&err),
         "recovery top-up: the joined topUp failed; funding with our own topUp"
     );
@@ -551,67 +525,212 @@ struct FundingHandles<P: Provider + Clone + 'static> {
     /// The chain and `PaymentPool` the pool row lives on.
     deployment: Deployment,
     payment_pool_addr: Address,
+    /// The deposit every `topUp` restores the pool toward ([`top_up_size`]).
+    working_deposit: U256,
+    /// The pools no missing record replaces ([`level_row_with_chain`]).
+    live_pools: LivePools,
     metrics: Arc<Metrics>,
     /// The top-up slot's hold, which [`settle_unconfirmed_top_up`] sets for as
     /// long as it runs.
     hold: SlotHold,
 }
 
-/// Run `attempt` (a `topUp`), and only if it fails with an
-/// [`AllowanceShortfall`](decdn_client::buyer_pool::AllowanceShortfall)
-/// run `recover_allowance` (a just-in-time `approve`) and retry `attempt`
-/// exactly once. Any other error — and any error from the recovery or the
-/// retry — returns as-is. Generic over the two async effects so the retry
-/// control flow is unit-testable with plain closures and counters, no RPC
-/// (matches the repo's extracted-control-flow posture). On the happy path
-/// `attempt` runs once and
-/// `recover_allowance` never runs, so the node issues zero allowance reads
-/// per top-up.
+/// The pool's row, brought level with the chain before a `topUp`
+/// ([`level_row_with_chain`]).
+struct LeveledRow {
+    /// The row as committed, with the chain's `totalRedeemed` folded into this
+    /// copy only. It sizes the `topUp`.
+    row: BuyerPoolState,
+    /// How much the committed deposit rose to reach the chain's.
+    growth: U256,
+}
+
+/// Read `pool_id` with `getPool`, and once more if the first try fails. Each try
+/// is bounded by [`TOPUP_POOL_READ_TIMEOUT`].
 ///
-/// `T` is whatever the top-up returns, carried through untouched — from the
-/// retry on a recovered allowance, so it describes the second transaction.
-/// `attempt` may run twice, so producing a `T` must be safe to repeat.
+/// # Errors
 ///
-/// `attempt` takes the nonce floor its `topUp` pins no nonce below. The first
-/// attempt gets `None`. The retry gets the [`NonceFloor`] the recovery's
-/// `approve` set, so a lagging RPC backend cannot make it reuse the spent
-/// nonce.
-async fn top_up_recovering_allowance<T, A, AFut, R, RFut>(
-    attempt: A,
-    recover_allowance: R,
-) -> Result<T>
-where
-    A: Fn(Option<NonceFloor>) -> AFut,
-    AFut: std::future::Future<Output = Result<T>>,
-    R: FnOnce() -> RFut,
-    RFut: std::future::Future<Output = Result<Option<NonceFloor>>>,
-{
-    match attempt(None).await {
-        Ok(out) => Ok(out),
-        Err(err)
-            if err
-                .downcast_ref::<decdn_client::buyer_pool::AllowanceShortfall>()
-                .is_some() =>
-        {
-            // The standing approval was revoked or never granted; do the
-            // just-in-time `approve`, then retry the transfer exactly once.
-            let nonce_floor = recover_allowance().await?;
-            attempt(nonce_floor).await
+/// Both tries failed or ran past the bound, marked [`PoolUnread`].
+async fn read_pool_before_top_up<P: Provider + Clone + 'static>(
+    handles: &FundingHandles<P>,
+    pool_id: PoolId,
+) -> Result<PaymentPool::Pool> {
+    let read = || async {
+        tokio::time::timeout(
+            TOPUP_POOL_READ_TIMEOUT,
+            handles.contract.getPool(pool_id).call(),
+        )
+        .await
+        .with_context(|| format!("getPool gave no answer within {TOPUP_POOL_READ_TIMEOUT:?}"))?
+        .context("read the pool")
+    };
+    match read().await {
+        Ok(pool) => Ok(pool),
+        Err(err) => {
+            debug!(
+                %pool_id,
+                error = %sanitize_err_chain(&err),
+                "the pool read before a topUp failed; reading again"
+            );
+            read().await.context(PoolUnread)
         }
-        Err(err) => Err(err),
     }
 }
 
-/// Add `additional` USDC to the buyer pool `pool_id` on-chain, then credit the
-/// returned amount into the persisted [`BuyerPoolState`] and return the new
-/// deposit. The shared funding kernel behind both the proactive low-water refill
-/// and the funding recovery top-up (#1146/#1530), so the allowance posture, the
-/// deposit-credit grading, and the metering cannot drift apart.
+/// Read `pool_id` from the chain and commit its deposit to the row, before a
+/// `topUp` is sized or sent.
+///
+/// The write does two jobs. It credits a deposit the chain holds and the row
+/// does not: a `topUp` that mined while the store refused the credit, or while
+/// the node stopped. It also proves that the store can record the `topUp` that
+/// follows, so it runs even when the row already holds the chain's deposit.
+///
+/// Only the funding task calls this, and only while none of its `topUp`s is
+/// outstanding. The top-up slot admits one funding task, and only that task
+/// raises a tracked row's deposit. So the growth never holds a `topUp` that
+/// this process still has to credit, and nothing is credited twice. A read
+/// from a lagging RPC backend shows less than the row holds and adds nothing.
+///
+/// The chain's `totalRedeemed` is not written. [`BuyerPoolState`] stores what
+/// it holds above the lanes' recorded spend as spend of other lanes. When the
+/// row's own lanes are behind, they catch up later, and the stored part would
+/// then count twice and oversize every later `topUp`.
+///
+/// A pool the chain holds no record of is read once more after
+/// [`UNKNOWN_POOL_REREAD`], because a lagging RPC can miss a pool opened
+/// moments ago. Only a pool this process has not confirmed ([`LivePools`]) is
+/// then replaced. A confirmed one exists, however far the RPC lags, so a
+/// replacement would escrow a second working deposit beside it.
+///
+/// # Errors
+///
+/// Nothing may be sent after any of these:
+///
+/// - The pool did not read, marked [`PoolUnread`].
+/// - The pool reads as another owner's, or both reads found no record of a pool
+///   this process knows as its own.
+/// - The pool is closing or closed, or both reads found no record of a pool
+///   this process has not confirmed, marked [`PoolNotOpen`]: a new pool
+///   replaces it.
+/// - The store no longer tracks `pool_id`, or it refused the write.
+async fn level_row_with_chain<P: Provider + Clone + 'static>(
+    handles: &FundingHandles<P>,
+    pool_id: PoolId,
+) -> Result<LeveledRow> {
+    let mut pool = read_pool_before_top_up(handles, pool_id).await?;
+    // A pool the chain does not hold reads as zeroes, whose status is `Open`.
+    if pool.owner == Address::ZERO {
+        tokio::time::sleep(UNKNOWN_POOL_REREAD).await;
+        pool = read_pool_before_top_up(handles, pool_id).await?;
+    }
+    if pool.owner == Address::ZERO {
+        anyhow::ensure!(
+            !handles.live_pools.saw(pool_id),
+            "the chain shows no record of pool {pool_id}, which this node knows as its own, so \
+             the RPC lags; no topUp is sent and no pool is opened. If the chain lost the pool, \
+             after a reorg or a reset, a restart does not replace it: move the buyer store \
+             aside as the runbook says"
+        );
+        return Err(anyhow::anyhow!(
+            "the chain holds no record of pool {pool_id}; no topUp is sent"
+        )
+        .context(PoolNotOpen));
+    }
+    anyhow::ensure!(
+        pool.owner == handles.owner,
+        "getPool names {} as the owner of pool {pool_id}, not {}; no topUp is sent",
+        pool.owner,
+        handles.owner
+    );
+    handles.live_pools.note(pool_id);
+    match pool.status {
+        PaymentPool::Status::Open => {}
+        PaymentPool::Status::Closing | PaymentPool::Status::Closed => {
+            return Err(
+                anyhow::anyhow!("pool {pool_id} is closing or closed; no topUp is sent")
+                    .context(PoolNotOpen),
+            );
+        }
+        PaymentPool::Status::__Invalid => {
+            anyhow::bail!("getPool gives pool {pool_id} an unknown status; no topUp is sent");
+        }
+    }
+    let on_chain = U256::from(pool.deposit);
+
+    let mut row = handles
+        .store
+        .get_by_owner(handles.deployment, handles.owner)
+        .context("read the pool row before a topUp; no topUp is sent")?
+        .filter(|row| row.pool_id == pool_id)
+        .with_context(|| {
+            format!("the buyer store no longer tracks pool {pool_id}; no topUp is sent")
+        })?;
+    let growth = on_chain.saturating_sub(row.deposit);
+    match handles
+        .store
+        .add_deposit(handles.deployment, handles.owner, pool_id, growth)
+        .context("the buyer store refused a write, so no topUp is sent")?
+    {
+        decdn_incentive::DepositOutcome::Added(_) => {}
+        other => anyhow::bail!(
+            "the buyer store no longer tracks pool {pool_id} ({other:?}); no topUp is sent"
+        ),
+    }
+    if !growth.is_zero() {
+        info!(
+            %pool_id, %on_chain, row = %row.deposit, %growth,
+            "the chain held more than the pool row; credited the difference"
+        );
+    }
+    row.reconcile_with_chain(on_chain, U256::from(pool.totalRedeemed));
+    Ok(LeveledRow { row, growth })
+}
+
+/// How much a `topUp` for `funder` adds to the pool `row` describes: what the
+/// funder's own rule finds missing. `row` is level with the chain
+/// ([`level_row_with_chain`]), so no figure a caller read from the stored row
+/// alone bounds it. Zero sends nothing.
+fn top_up_size(row: &BuyerPoolState, working_deposit: U256, funder: TopUpFunder) -> U256 {
+    match funder {
+        TopUpFunder::Refill => refill_decision(row.deposit, row.pool_spend(), working_deposit),
+        TopUpFunder::Recovery => recovery_decision(row.deposit, row.pool_spend(), working_deposit),
+    }
+}
+
+/// Top the buyer pool `pool_id` up on-chain by what `funder`'s rule finds
+/// missing, then credit the escrowed amount into the persisted
+/// [`BuyerPoolState`] and return the new deposit. The shared funding kernel
+/// behind both the proactive low-water refill and the funding recovery top-up
+/// (#1146/#1530), so the allowance posture, the deposit-credit grading, and the
+/// metering cannot drift apart.
+///
+/// Every `topUp` at a new nonce follows a fresh read of the pool and a
+/// committed write of the row ([`level_row_with_chain`]), and is sized from the
+/// two ([`top_up_size`]). A failed read or write sends nothing. So a store that
+/// stops taking writes costs at most the one `topUp` whose credit it refused.
+///
+/// A pool that does not read ([`PoolUnread`]) ends the call as one that needs
+/// nothing when the stored row shows nothing missing by `funder`'s rule. A fill
+/// whose refusals are the upstreams' stale view then asks them again, rather
+/// than ending on one RPC fault. Once the pool read in this call, the chain
+/// decides, and a later failed read is an error whatever the row shows.
 ///
 /// A `topUp` whose outcome this task did not see ([`TopUpUnconfirmed`]) keeps
 /// the task, and so the top-up slot, until the chain resolves it
 /// ([`settle_unconfirmed_top_up`]). Releasing the slot earlier lets the next
-/// refill send a second `topUp` beside one that may still mine (#2489).
+/// refill send a second `topUp` beside one that may still mine (#2489). A
+/// process that stops while a `topUp` is pending forgets it, and the next
+/// process can send one more beside it: the pool's deposit does not show a
+/// `topUp` that has not mined.
+///
+/// Daemon posture: the `topUp` is sent against the standing unlimited allowance
+/// granted at bootstrap, so the happy path issues no allowance read. Only a
+/// `topUp` that reverts with an
+/// [`AllowanceShortfall`](decdn_client::buyer_pool::AllowanceShortfall) (the
+/// approval was revoked or never granted) is followed by an `approve` and a
+/// second `topUp`, once per call. That `topUp` pins no nonce below the
+/// [`NonceFloor`] the `approve` set, so a lagging RPC backend cannot make it
+/// reuse the spent nonce.
 ///
 /// A settle that finds the `topUp`'s nonce spent with nothing escrowed
 /// ([`TopUpNonceLost`]) sends a fresh `topUp`, up to
@@ -622,25 +741,87 @@ where
 ///
 /// # Errors
 ///
+/// - The pool did not read and the row shows a shortfall, or the row write
+///   before the `topUp` failed: nothing was sent. A deposit the row was
+///   credited with by then stays credited.
 /// - The allowance or `topUp` failed, or the settle found that the `topUp`
 ///   escrowed nothing on every try: the funds did not move.
-/// - The settle found the pool no longer accepts funds, marked [`PoolNotOpen`].
+/// - The pool no longer accepts funds, marked [`PoolNotOpen`]. A `topUp` that
+///   reverts so is not enough: the chain is asked again, and a pool it shows
+///   open, or a confirmed one it shows no record of, fails without the marker
+///   ([`recheck_refused_pool`]).
 /// - The `topUp` escrowed, or may have escrowed, and the local row is not
 ///   credited: marked [`EscrowedUntracked`]. The error names the tx, or the
 ///   nonce and block the escrow was read at when no receipt was read.
 async fn fund_pool<P: Provider + Clone + 'static>(
     handles: &FundingHandles<P>,
     pool_id: PoolId,
-    additional: U256,
+    funder: TopUpFunder,
 ) -> Result<TopUpLanded> {
+    // What the chain held above the row, over every read of this call.
+    let mut grown = U256::ZERO;
+    let mut chain_read = false;
     let mut retries = 0;
-    let settled = loop {
-        let settled = top_up_and_settle(handles, pool_id, additional).await;
-        let lost = settled
-            .as_ref()
-            .err()
-            .and_then(|err| err.downcast_ref::<TopUpNonceLost>());
-        match lost {
+    let mut approved = false;
+    let mut nonce_floor = None;
+    loop {
+        let row = match level_row_with_chain(handles, pool_id).await {
+            Ok(LeveledRow { row, growth }) => {
+                chain_read = true;
+                grown = grown.saturating_add(growth);
+                row
+            }
+            Err(err) => {
+                // Once the pool read in this call, the row alone settles nothing.
+                let settled = if chain_read {
+                    None
+                } else {
+                    settle_unread(handles, pool_id, funder, &err)
+                };
+                return settled.ok_or_else(|| report_top_up_failure(handles, pool_id, None, err));
+            }
+        };
+        let additional = top_up_size(&row, handles.working_deposit, funder);
+        if additional.is_zero() {
+            info!(
+                %pool_id, ?funder, credited = %grown, deposit = %row.deposit,
+                "buyer top-up: the pool needs no topUp; sent nothing"
+            );
+            return Ok(TopUpLanded {
+                new_deposit: row.deposit,
+                added: grown,
+                sent: false,
+            });
+        }
+        let err = match top_up_and_settle(handles, pool_id, additional, nonce_floor).await {
+            Ok(settled) => {
+                return credit_settled_top_up(handles, pool_id, settled).map(|landed| {
+                    TopUpLanded {
+                        added: landed.added.saturating_add(grown),
+                        ..landed
+                    }
+                });
+            }
+            Err(err) => err,
+        };
+        if !approved
+            && err
+                .downcast_ref::<decdn_client::buyer_pool::AllowanceShortfall>()
+                .is_some()
+        {
+            approved = true;
+            nonce_floor = ensure_allowance(
+                &handles.rpc,
+                handles.token,
+                handles.owner,
+                handles.payment_pool_addr,
+                None,
+            )
+            .await
+            .map_err(|err| report_top_up_failure(handles, pool_id, Some(additional), err))?;
+            continue;
+        }
+        match err.downcast_ref::<TopUpNonceLost>() {
             Some(lost) if retries < MAX_TOPUP_NONCE_LOST_RETRIES => {
                 retries += 1;
                 handles.metrics.buyer_topup_nonce_lost();
@@ -655,60 +836,107 @@ async fn fund_pool<P: Provider + Clone + 'static>(
                 );
                 tokio::time::sleep(TOPUP_NONCE_LOST_BACKOFF).await;
             }
-            _ => break settled,
+            _ => {
+                let err = if err.downcast_ref::<PoolNotOpen>().is_some() {
+                    recheck_refused_pool(handles, pool_id, &err).await
+                } else {
+                    err
+                };
+                return Err(report_top_up_failure(
+                    handles,
+                    pool_id,
+                    Some(additional),
+                    err,
+                ));
+            }
         }
-    };
-    match settled {
-        Ok(settled) => credit_settled_top_up(handles, pool_id, settled),
-        Err(err) => Err(report_top_up_failure(handles, pool_id, additional, err)),
     }
+}
+
+/// The error of a `topUp` that failed [`PoolNotOpen`] (`refused`), once the
+/// chain is asked about the pool again. The contract gives that revert for a
+/// pool it has no record of too, and an RPC that lags behind the pool's opening
+/// has none. So the revert alone replaces no pool: the marker survives only
+/// when [`level_row_with_chain`] gives it. Sends nothing.
+async fn recheck_refused_pool<P: Provider + Clone + 'static>(
+    handles: &FundingHandles<P>,
+    pool_id: PoolId,
+    refused: &anyhow::Error,
+) -> anyhow::Error {
+    let refusal = format!(
+        "the topUp was refused because the pool is not open ({})",
+        refused.root_cause()
+    );
+    match level_row_with_chain(handles, pool_id).await {
+        Ok(_) => anyhow::anyhow!(
+            "{refusal}, but the chain shows the pool open, so no other pool replaces it"
+        ),
+        Err(err) => err.context(refusal),
+    }
+}
+
+/// The result of a funding call whose pool did not read (`err` is
+/// [`PoolUnread`]), if `funder`'s rule finds nothing missing in the stored row
+/// ([`top_up_size`]): the row's deposit, with nothing sent or added. `None` when
+/// `err` is another error, or when the row lacks something, does not read, or
+/// tracks another pool.
+fn settle_unread<P: Provider + Clone + 'static>(
+    handles: &FundingHandles<P>,
+    pool_id: PoolId,
+    funder: TopUpFunder,
+    err: &anyhow::Error,
+) -> Option<TopUpLanded> {
+    err.downcast_ref::<PoolUnread>()?;
+    let row = handles
+        .store
+        .get_by_owner(handles.deployment, handles.owner)
+        .ok()
+        .flatten()
+        .filter(|row| {
+            row.pool_id == pool_id && top_up_size(row, handles.working_deposit, funder).is_zero()
+        })?;
+    warn!(
+        %pool_id, ?funder, deposit = %row.deposit,
+        error = %sanitize_err_chain(err),
+        "buyer top-up: the pool does not read, and its row shows nothing missing; sent nothing"
+    );
+    Some(TopUpLanded {
+        new_deposit: row.deposit,
+        added: U256::ZERO,
+        sent: false,
+    })
 }
 
 /// Send one `topUp` of `additional` on `pool_id` and learn what it escrowed:
 /// from its receipt, or, when its outcome is unknown, from the chain
-/// ([`settle_unconfirmed_top_up`]). Credits nothing and meters nothing.
+/// ([`settle_unconfirmed_top_up`]). Credits nothing and meters nothing. The
+/// `topUp` pins no nonce below `nonce_floor`.
 ///
 /// # Errors
 ///
 /// As [`fund_pool`], before any credit. A spent nonce with nothing escrowed is
-/// a [`TopUpNonceLost`].
+/// a [`TopUpNonceLost`], and a revert on the allowance an
+/// [`AllowanceShortfall`](decdn_client::buyer_pool::AllowanceShortfall).
 async fn top_up_and_settle<P: Provider + Clone + 'static>(
     handles: &FundingHandles<P>,
     pool_id: PoolId,
     additional: U256,
+    nonce_floor: Option<NonceFloor>,
 ) -> Result<SettledTopUp> {
-    // Daemon posture: attempt the transfer directly against the standing
-    // unlimited allowance granted at bootstrap. Only when `topUp` reverts with
-    // an allowance shortfall (the approval was revoked or never granted) do a
-    // just-in-time `approve` and retry once — so the happy path issues zero
-    // allowance reads per top-up.
-    let topped_up = top_up_recovering_allowance(
+    let topped_up = pool_top_up(
+        &handles.contract,
+        handles.owner,
+        pool_id,
+        additional,
+        // The top-up slot, not a handle, holds an unconfirmed `topUp` until
+        // `settle_unconfirmed_top_up` resolves it.
+        None,
         // Bounded: a lapse is a `TopUpUnconfirmed` like a failed read, so
         // `settle_unconfirmed_top_up` takes over and keeps the top-up slot
         // until the chain resolves the `topUp`. That is also how a `topUp`
         // dropped from the mempool reaches the settle loop's re-send.
-        |nonce_floor| {
-            pool_top_up(
-                &handles.contract,
-                handles.owner,
-                pool_id,
-                additional,
-                // The top-up slot, not a handle, holds an unconfirmed `topUp`
-                // until `settle_unconfirmed_top_up` resolves it.
-                None,
-                Some(RECEIPT_TIMEOUT),
-                nonce_floor,
-            )
-        },
-        || {
-            ensure_allowance(
-                &handles.rpc,
-                handles.token,
-                handles.owner,
-                handles.payment_pool_addr,
-                None,
-            )
-        },
+        Some(RECEIPT_TIMEOUT),
+        nonce_floor,
     )
     .await
     // With no handle, nothing reads the pending entry the guard holds.
@@ -730,24 +958,26 @@ async fn top_up_and_settle<P: Provider + Clone + 'static>(
 /// Log and meter a funding `topUp` that did not credit the row, and return its
 /// error. One that escrowed, or may have escrowed ([`EscrowedUntracked`]), logs
 /// the "ESCROWED AND UNTRACKED" `error!` an operator reconciles from.
+/// `additional` is the `topUp`'s amount, or `None` when none was sized.
 fn report_top_up_failure<P: Provider + Clone + 'static>(
     handles: &FundingHandles<P>,
     pool_id: PoolId,
-    additional: U256,
+    additional: Option<U256>,
     err: anyhow::Error,
 ) -> anyhow::Error {
     if err.downcast_ref::<EscrowedUntracked>().is_some() {
         error!(
             %pool_id,
-            %additional,
+            ?additional,
             error = %sanitize_err_chain(&err),
             "buyer top-up: the topUp may have escrowed, and the local pool row is not \
-             credited; the deposit is ESCROWED AND UNTRACKED — reconcile against the chain"
+             credited; the deposit is ESCROWED AND UNTRACKED until the buyer store takes \
+             writes and the next funding step credits it from the chain"
         );
     } else {
         warn!(
             %pool_id,
-            %additional,
+            ?additional,
             error = %sanitize_err_chain(&err),
             "buyer top-up: topUp failed; pool not topped up"
         );
@@ -792,6 +1022,7 @@ fn credit_settled_top_up<P: Provider + Clone + 'static>(
             Ok(TopUpLanded {
                 new_deposit,
                 added: credited,
+                sent: true,
             })
         }
         Err(err) => {
@@ -801,7 +1032,8 @@ fn credit_settled_top_up<P: Provider + Clone + 'static>(
                 %proof,
                 error = %format_args!("{err:#}"),
                 "buyer top-up: topUp landed on-chain but the local pool row could not be \
-                 credited; the deposit is ESCROWED AND UNTRACKED — reconcile against the chain"
+                 credited; the deposit is ESCROWED AND UNTRACKED until the buyer store takes \
+                 writes and the next funding step credits it from the chain"
             );
             handles.metrics.buyer_topup_failure();
             Err(err.context(EscrowedUntracked))
@@ -831,8 +1063,7 @@ fn grade_grown_deposit_credit(
     };
     Err(anyhow::anyhow!(
         "{effect} on-chain ({proof}) but the local record did not survive; the deposit is \
-         escrowed but untracked — reconcile against the pool's deposit before retrying, because \
-         a retry escrows again: {cause}"
+         escrowed but untracked until the next funding step reads the pool: {cause}"
     ))
 }
 
@@ -902,9 +1133,9 @@ impl std::fmt::Display for TopUpProof {
 ///   the `topUp` has mined or never will. The pool's `deposit` at `B` then
 ///   answers. On-chain `deposit` only grows, and the row's deposit, read once
 ///   before the first tick, mirrors it, so what the chain holds above that is
-///   what escrowed. This assumes nothing else escrowed into the pool since the
-///   row last matched the chain: an earlier deposit that was not credited, or a
-///   `topUp` sent with the node key from outside the node, is credited with it.
+///   what escrowed. The row was level with the chain just before the send
+///   ([`level_row_with_chain`]). Anything else that escrowed into the pool
+///   since, such as a `topUp` sent from outside the node, is credited with it.
 ///   A load-balanced RPC backend that has not reached `B` fails the read, and
 ///   the next tick asks again.
 /// - A pending transaction at the nonce may still mine, so the task waits. An
@@ -1334,6 +1565,19 @@ fn refill_decision(deposit: U256, spent: U256, working_deposit: U256) -> U256 {
     refill_amount(deposit, spent, working_deposit, low_water)
 }
 
+/// The funding recovery step's top-up amount for a pool (ADR 003 § Funding
+/// recovery): what `deposit` less `spent` lacks of `working_deposit`, plus the
+/// overdraft, or `U256::ZERO` when that is less than a fifth of
+/// `working_deposit`. The shared [`recovery_amount`] kernel is the one the
+/// client's recovery step uses.
+fn recovery_decision(deposit: U256, spent: U256, working_deposit: U256) -> U256 {
+    recovery_amount(
+        deposit.saturating_sub(spent),
+        spent.saturating_sub(deposit),
+        working_deposit,
+    )
+}
+
 /// Build the [`PoolContext`] paying `provider_addr` from this pool's state,
 /// resuming the lane at its recorded cumulative totals ([`self_owned_lane_ctx`]).
 /// The node key both owns the pool and signs its lanes ([`OwnedPayer::sole`]):
@@ -1397,9 +1641,7 @@ pub struct BuyerPoolService<P: Provider + Clone + 'static> {
     /// The single in-flight funding `topUp`, if one is running (#1146/#1530). Both
     /// the proactive low-water refill and the funding recovery top-up dedup here,
     /// so the two legs racing on the one pool cannot double-escrow one shortfall. The
-    /// slot also tracks how much of the running `topUp` no pull has claimed, so two
-    /// recovery top-ups cannot both count one escrow as their own. The slot
-    /// records its pool, so a caller for another pool neither joins nor spawns.
+    /// slot records its pool, so a caller for another pool neither joins nor spawns.
     topup_in_flight: Arc<Mutex<Option<InFlightTopUp>>>,
     /// Whether the funding task settles its unconfirmed `topUp`
     /// ([`settle_unconfirmed_top_up`]), so a funding recovery step fails fast
@@ -1413,6 +1655,9 @@ pub struct BuyerPoolService<P: Provider + Clone + 'static> {
     /// stream queued on it ([`SeedTurn`]), so the map holds only lanes being
     /// seeded now.
     seed_slots: Mutex<HashMap<LaneKey, SeedSlot>>,
+    /// The pools this process knows as its own. A funding recovery step
+    /// replaces none of them for a missing chain record.
+    live_pools: LivePools,
     metrics: Arc<Metrics>,
     _reclaimer: AbortOnDropHandle<()>,
 }
@@ -1474,6 +1719,10 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
             &metrics,
         )
         .await;
+        let live_pools = LivePools::default();
+        if let Reconciled::Adopted(pool_id) | Reconciled::KeptTracked(pool_id) = reconciled {
+            live_pools.note(pool_id);
+        }
         info!(
             %payment_pool_addr,
             chain_id = deployment.chain_id,
@@ -1492,6 +1741,7 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
             deployment,
             owner,
             token,
+            live_pools.clone(),
             Arc::clone(&metrics),
             wallet,
         ));
@@ -1510,6 +1760,7 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
             topup_in_flight: Arc::new(Mutex::new(None)),
             topup_hold: SlotHold::top_up(),
             seed_slots: Mutex::new(HashMap::new()),
+            live_pools,
             metrics,
             _reclaimer: AbortOnDropHandle::new(reclaimer),
         })
@@ -1947,30 +2198,34 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
     /// concurrent reuse pulls fire at most one `topUp`. An in-flight refill, an
     /// allowance failure, or a reverted `topUp` all just skip it (logged /
     /// metered), and so does a `topUp` in flight for another pool (logged at
-    /// `debug`), leaving the pool un-topped-up — strictly no worse. The one leg
-    /// that IS worse is a `topUp` that escrows, or may have escrowed, and cannot
-    /// be credited locally: the deposit is then escrowed and untracked, and
+    /// `debug`), leaving the pool un-topped-up — strictly no worse. So does a
+    /// store that refuses a write: the task writes before it sends
+    /// ([`fund_pool`]). The one leg that IS worse is a `topUp` that escrows, or
+    /// may have escrowed, and cannot be credited locally: the deposit is then
+    /// escrowed and untracked until a later funding task credits it, and
     /// because this handle is dropped, `fund_pool`'s "ESCROWED AND UNTRACKED"
     /// `error!` and `buyer_topup_failure()` are all the operator gets.
+    ///
+    /// The row alone decides whether to start the task, so a reuse costs no
+    /// chain read. A row that missed its lanes' last progress writes knows too
+    /// little spend, and starts the refill late or not at all. The upstreams
+    /// then refuse the pool, and the funding recovery step, which reads the
+    /// chain first, tops it up ([`Self::recover_pool`]).
     fn spawn_refill_if_low(&self, state: &BuyerPoolState) {
-        let additional = refill_decision(state.deposit, state.pool_spend(), self.working_deposit);
-        if additional.is_zero() {
+        if refill_decision(state.deposit, state.pool_spend(), self.working_deposit).is_zero() {
             return; // still above the low-water mark
         }
         // Detached: the handle is DROPPED, not awaited — the task self-reports, and
         // a recovery top-up for the same pool arriving while it runs JOINS the
-        // same future and can claim its amount, unless the task settles an
-        // unconfirmed `topUp`. A `topUp` in flight for another pool skips this
-        // refill; `join_or_spawn_topup` logs it.
-        let Ok((_, claim)) =
-            self.join_or_spawn_topup(state.pool_id, additional, TopUpFunder::Refill)
-        else {
+        // same future, unless the task settles an unconfirmed `topUp`. A `topUp`
+        // in flight for another pool skips this refill; `join_or_spawn_topup`
+        // logs it.
+        let Ok((_, claim)) = self.join_or_spawn_topup(state.pool_id, TopUpFunder::Refill) else {
             return;
         };
         if claim == TopUpClaim::Spawned {
             info!(
                 pool_id = %state.pool_id,
-                %additional,
                 "buyer refill: reused pool below its low-water mark; funding toward the \
                  working deposit (#1146)"
             );
@@ -1988,18 +2243,19 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
             owner: self.owner,
             deployment: self.deployment,
             payment_pool_addr: *self.contract.address(),
+            working_deposit: self.working_deposit,
+            live_pools: self.live_pools.clone(),
             metrics: Arc::clone(&self.metrics),
             hold: self.topup_hold.clone(),
         }
     }
 
-    /// Join the in-flight funding `topUp` for `pool_id`, or spawn one escrowing
-    /// `additional`.
+    /// Join the in-flight funding `topUp` for `pool_id`, or spawn a task that
+    /// sizes one from the chain and sends it ([`fund_pool`]).
     /// Reservation and spawn are one indivisible step under the slot lock, so two
     /// callers cannot both decide to spawn; the task holds a [`SlotGuard`] that
     /// frees the slot when it ends (any path). The returned [`TopUpClaim`] says
-    /// which, and how much of a joined `topUp` this caller claimed (see
-    /// [`InFlightTopUp::join`]).
+    /// which.
     ///
     /// # Errors
     ///
@@ -2012,7 +2268,6 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
     fn join_or_spawn_topup(
         &self,
         pool_id: PoolId,
-        additional: U256,
         funder: TopUpFunder,
     ) -> Result<(SharedTopUp, TopUpClaim)> {
         // Recover the slot on poison rather than treat a prior holder's panic as
@@ -2025,7 +2280,7 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        if let Some(existing) = slot.as_mut() {
+        if let Some(existing) = slot.as_ref() {
             if existing.pool_id != pool_id {
                 debug!(
                     %pool_id,
@@ -2039,7 +2294,7 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
                 .context(LocalPullFault));
             }
             debug!(%pool_id, "joining a pool topUp already in flight");
-            return Ok(existing.join(additional, funder));
+            return Ok((existing.fut.clone(), TopUpClaim::Joined(existing.funder)));
         }
 
         let handles = self.funding_handles();
@@ -2050,9 +2305,7 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
             // Frees the slot when the task ends (including a panic unwind), never
             // before — a wedged funding task cannot pin the slot shut.
             let _guard = guard;
-            fund_pool(&handles, pool_id, additional)
-                .await
-                .map_err(Arc::new)
+            fund_pool(&handles, pool_id, funder).await.map_err(Arc::new)
         });
         let join_metrics = Arc::clone(&self.metrics);
         let fut: BoxFuture<'static, TopUpOutcome> = Box::pin(async move {
@@ -2068,12 +2321,11 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
             })
         });
         let shared = fut.shared();
-        *slot = Some(InFlightTopUp::new(
-            shared.clone(),
+        *slot = Some(InFlightTopUp {
+            fut: shared.clone(),
             pool_id,
-            additional,
             funder,
-        ));
+        });
         Ok((shared, TopUpClaim::Spawned))
     }
 
@@ -2138,15 +2390,24 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
             deposit: self.working_deposit,
         };
         let hold = self.open_hold.clone();
+        let live_pools = self.live_pools.clone();
         let metrics = Arc::clone(&self.metrics);
         let guard = SlotGuard {
             slot: Arc::clone(&self.open_in_flight),
         };
         let task = tokio::spawn(async move {
             let _guard = guard;
-            run_open(&contract, &store, open, replacing, &hold, &metrics)
-                .await
-                .map_err(Arc::new)
+            run_open(
+                &contract,
+                &store,
+                open,
+                replacing,
+                &live_pools,
+                &hold,
+                &metrics,
+            )
+            .await
+            .map_err(Arc::new)
         });
         let join_metrics = Arc::clone(&self.metrics);
         let fut: BoxFuture<'static, OpenOutcome> = Box::pin(async move {
@@ -2250,37 +2511,47 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
     }
 
     /// Run this node's funding recovery step (ADR 003 § Funding recovery): top the
-    /// current pool up toward the working deposit, or, when the pool is `Closing` or
-    /// `Closed` and its `topUp` reverts `PoolNotOpen`, open a new pool at the
-    /// working deposit and make it the current pool in the store. The closed pool
-    /// is not reclaimed here; the reclaim sweep recovers it once its dispute window
-    /// ends.
+    /// current pool up to the working deposit, or, when the chain shows the pool
+    /// `Closing` or `Closed`, or holds no record of a pool this process has not
+    /// confirmed (`LivePools`), open a new pool at the working deposit and make it
+    /// the current pool in the store. The closed pool is not reclaimed here; the
+    /// reclaim sweep recovers it once its dispute window ends.
     ///
     /// Concurrent fills share one pool, so one step funds them all.
-    /// `seen_deposit` is the deposit the calling fill saw. A row that already
-    /// holds more is a sibling's step that landed: the call returns the row's
-    /// deposit and escrows nothing. A recovery top-up still in flight for the
-    /// same pool is a sibling's step too: the call waits for it and returns its
-    /// deposit. When
-    /// that top-up reverts `PoolNotOpen`, the call joins the replacement open.
-    /// When the funding task settles an unconfirmed `topUp`, the call fails at
-    /// once instead of waiting (see Errors).
+    /// `seen_deposit` is the deposit the calling fill saw. Three cases end
+    /// without a chain read of this call's own:
     ///
-    /// The step sizes itself from the pool row: the deposit less the spend its
-    /// lanes recorded. A fill runs the step only once its own pulls ended, and
-    /// each pull records its progress as it ends, so the row holds that spend.
-    /// A pool that already holds the working deposit has nothing to add. A
-    /// `topUp` gas estimate (no transaction) then tells a closing or closed
-    /// pool, which a new pool replaces. An open pool is the upstreams' stale
-    /// view of a deposit they have not seen yet: the step settles and returns
-    /// the row's deposit, so the fill's settle window asks them again.
+    /// - The row already holds more: a sibling's step landed, or a funding task
+    ///   credited a deposit the row had missed. The call returns the row's
+    ///   deposit and escrows nothing, also when the pool still lacks more.
+    /// - A recovery top-up is in flight for the same pool: a sibling's step. The
+    ///   call waits for it and returns its deposit. When that top-up finds the
+    ///   pool takes no more funds, the call joins the replacement open. When the
+    ///   funding task settles an unconfirmed `topUp`, the call fails at once
+    ///   instead of waiting (see Errors).
+    /// - The working deposit is zero: the node's funding is off.
+    ///
+    /// Otherwise the step shares a refill that sends a `topUp`, or reads the pool
+    /// on chain before it decides anything (`fund_pool`). The row can know less
+    /// spend than the chain paid out, because a lane's progress write can fail
+    /// while its pulls go on. A pool that reads is never judged by the row alone. A
+    /// shortfall below a fifth of the working deposit adds nothing
+    /// (`recovery_decision`), as on a client. The refusals are then the upstreams'
+    /// stale view of a deposit they have not seen yet: the step settles and returns
+    /// the pool's deposit, so the fill's settle window asks them again. A pool that
+    /// fails to read twice gets no funds: the step settles the same way when the
+    /// row shows no such shortfall, and fails when it does.
     ///
     /// # Errors
     ///
-    /// No pool is tracked, the `topUp` or replacement `openPool` fails, a
-    /// joined top-up fails for any reason but `PoolNotOpen`, a mined
-    /// transaction cannot be recorded (escrowed and untracked), the top-up
-    /// slot is held for an unconfirmed `topUp` (a `TopUpHeld` error marked
+    /// No pool is tracked, the pool does not read while its row shows a shortfall,
+    /// it reads as another owner's, the chain shows no record of a pool this
+    /// process knows as its own, the store refuses the write before the `topUp`,
+    /// the `topUp` or replacement `openPool` fails (a `topUp` refused as into a
+    /// closed pool included, unless the chain then shows the pool closing or
+    /// closed), a joined top-up fails for any reason but `PoolNotOpen`, a mined
+    /// transaction cannot be recorded (escrowed and untracked), the top-up slot is
+    /// held for an unconfirmed `topUp` (a `TopUpHeld` error marked
     /// [`LocalPullFault`]), or the slot holds a `topUp` for another pool (a
     /// `TopUpForOtherPool` error marked [`LocalPullFault`]).
     pub async fn recover_pool(&self, seen_deposit: U256) -> Result<Recovery> {
@@ -2307,14 +2578,18 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
         if self.working_deposit.is_zero() {
             return Ok(Recovery::Unavailable);
         }
-        let remaining = state.deposit.saturating_sub(state.pool_spend());
-        let additional = self.working_deposit.saturating_sub(remaining);
-        if additional.is_zero() {
-            return self.settle_or_replace(state.pool_id, state.deposit).await;
-        }
-        match self.top_up_pool_by(additional).await {
-            Ok(landed) if landed.added.is_zero() => Ok(Recovery::Unavailable),
-            Ok(landed) => Ok(Recovery::ToppedUp(landed.new_deposit)),
+        match self.top_up_pool().await {
+            Ok(landed) => {
+                if landed.added.is_zero() {
+                    info!(
+                        pool_id = %state.pool_id,
+                        deposit = %landed.new_deposit,
+                        "buyer pool lacks less than the smallest recovery top-up; waiting for \
+                         the upstreams to see its deposit"
+                    );
+                }
+                Ok(Recovery::ToppedUp(landed.new_deposit))
+            }
             Err(err) if err.downcast_ref::<PoolNotOpen>().is_some() => {
                 self.replace_pool(state.pool_id).await
             }
@@ -2322,8 +2597,8 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
         }
     }
 
-    /// The recovery step for pool `closed`, whose `topUp` reverted
-    /// `PoolNotOpen`: open a new pool in its place. Concurrent fills join one
+    /// The recovery step for pool `closed`, which takes no more funds
+    /// ([`PoolNotOpen`]): open a new pool in its place. Concurrent fills join one
     /// open ([`Self::open_replacement`]).
     ///
     /// # Errors
@@ -2336,35 +2611,6 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
         );
         let opened = self.open_replacement(closed).await?;
         Ok(Recovery::Replaced(PoolReplaced { closed, opened }))
-    }
-
-    /// The recovery step for pool `pool_id`, which already holds its working
-    /// deposit `deposit`: a `topUp` gas estimate (no transaction) tells a
-    /// closing or closed pool, which a new pool replaces. An open pool
-    /// settles at `deposit`.
-    ///
-    /// # Errors
-    ///
-    /// The replacement open fails.
-    async fn settle_or_replace(&self, pool_id: PoolId, deposit: U256) -> Result<Recovery> {
-        if pool_accepts_funds(&self.contract, self.owner, pool_id).await {
-            info!(
-                %pool_id,
-                %deposit,
-                "buyer pool already holds its working deposit; waiting for the upstreams to \
-                 see it"
-            );
-            return Ok(Recovery::ToppedUp(deposit));
-        }
-        info!(
-            %pool_id,
-            "buyer pool holds its working deposit but accepts no more funds; opening a new pool"
-        );
-        let opened = self.open_replacement(pool_id).await?;
-        Ok(Recovery::Replaced(PoolReplaced {
-            closed: pool_id,
-            opened,
-        }))
     }
 
     /// The recovery top-up in flight for `pool_id`, if one is: a sibling fill's
@@ -2425,18 +2671,20 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
         Ok(state.pool_id)
     }
 
-    /// Fund `additional` of new headroom in the node's pool and return the pool's NEW
-    /// total deposit with the amount this call added (#1530): the top-up behind
+    /// Top the node's pool up to the working deposit and return the pool's NEW
+    /// total deposit with the amount added (#1530): the top-up behind
     /// [`Self::recover_pool`].
     ///
+    /// The funding task sizes the `topUp` from the chain (`fund_pool`). It adds
+    /// the pool's whole shortfall, or nothing when that is below a fifth of the
+    /// working deposit.
+    ///
     /// A `topUp` already in flight is JOINED, not duplicated, unless the funding
-    /// task settles it as unconfirmed or it funds another pool (see Errors).
-    /// This call counts only
-    /// the part of it that no other pull relies on: all of a refill's amount, none of
-    /// another recovery top-up's. When that part is less than `additional`, this
-    /// method funds the remainder with a further `topUp` (see `top_up_at_least`).
-    /// `added` is below `additional` only when the funding calls run out, or when the
-    /// chain credits less than a `topUp` asked for. The caller compares the two.
+    /// task settles it as unconfirmed or it funds another pool (see Errors). It
+    /// restores the working deposit of the one pool every fill pays from, so this
+    /// call shares it. A sibling fill's recovery is final for this call in any
+    /// case. After a refill that sends no `topUp` or fails, this call runs its
+    /// own (`recovery_top_up`).
     ///
     /// Routes through the detached, join-or-spawn funding task (never an inline
     /// `.await`): the task holds the top-up slot until the chain resolves its
@@ -2450,43 +2698,36 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
     /// Errors if no pool is tracked, if our own allowance/`topUp` fails or
     /// settles as having escrowed nothing, if a `topUp` escrowed or may have
     /// escrowed but the local row is not credited (terminal — the deposit is
-    /// escrowed-and-untracked; a retry would escrow again), or if every funding
-    /// call joined a `topUp` that failed. Fails at once, sending no `topUp`,
+    /// escrowed and untracked until a later funding task credits it), or if the
+    /// pool read before a `topUp` fails while the row shows a shortfall, if the
+    /// row write before a `topUp` fails, or if every funding call joined a refill
+    /// that failed or sent no `topUp`. Fails at once, sending no `topUp`,
     /// while the funding task settles its unconfirmed `topUp` (a `TopUpHeld`
     /// error marked [`LocalPullFault`]): that settle can last as long as the
     /// chain takes. A call that joined before the settle began waits for its
     /// outcome, or until the caller drops it. Also fails at once, sending no
     /// `topUp`, while the slot holds a `topUp` for another pool (a
     /// `TopUpForOtherPool` error marked [`LocalPullFault`]): its headroom
-    /// cannot fund this pool. Either refusal after a joined `topUp` landed
-    /// returns what landed instead (see `top_up_at_least`). This method meters
-    /// nothing itself; the funding recovery step that calls it meters the
-    /// refusal.
-    pub async fn top_up_pool_by(&self, additional: U256) -> Result<TopUpLanded> {
+    /// cannot fund this pool. This method meters nothing itself; the funding
+    /// recovery step that calls it meters the refusal.
+    pub async fn top_up_pool(&self) -> Result<TopUpLanded> {
         let state = self
             .reuse_or_report()?
             .with_context(|| "no buyer pool tracked to top up")?;
-        if additional.is_zero() {
-            return Ok(TopUpLanded {
-                new_deposit: state.deposit,
-                added: U256::ZERO,
-            });
-        }
-        let landed = top_up_at_least(state.pool_id, additional, |amount| {
+        let landed = recovery_top_up(state.pool_id, || {
             // The hold is set only while the funding task runs, so a set hold
             // means the slot holds that task: refuse rather than join it.
             if self.topup_hold.is_held() {
                 return Err(Self::held_topup_error());
             }
-            self.join_or_spawn_topup(state.pool_id, amount, TopUpFunder::Recovery)
+            self.join_or_spawn_topup(state.pool_id, TopUpFunder::Recovery)
         })
         .await?;
         info!(
             pool_id = %state.pool_id,
-            %additional,
             added = %landed.added,
             new_deposit = %landed.new_deposit,
-            "recovery top-up: funded the buyer pool (#1530)"
+            "recovery top-up: done (#1530)"
         );
         Ok(landed)
     }
@@ -2502,6 +2743,7 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
             &self.store,
             self.deployment,
             self.owner,
+            &self.live_pools,
             &self.metrics,
         )
         .await;
@@ -2670,7 +2912,7 @@ enum Reconciled {
     Adopted(PoolId),
     /// The store's tracked pool reads `Open`, so it stays in use and nothing
     /// is adopted. This says nothing about any other pool the owner holds.
-    KeptTracked,
+    KeptTracked(PoolId),
     /// Both the store and the chain answered: no tracked pool is open, and the
     /// owner holds no solvent open pool to adopt.
     NoneHeld,
@@ -2750,7 +2992,7 @@ async fn reconcile_with_chain<P: Provider + Clone>(
 
     let candidate = match tracked {
         Some(pool_id) => match reconcile_tracked(&pools, store, deployment, owner, pool_id, run) {
-            TrackedOutcome::Keep => return Reconciled::KeptTracked,
+            TrackedOutcome::Keep => return Reconciled::KeptTracked(pool_id),
             TrackedOutcome::Undecided => return Reconciled::Unknown,
             TrackedOutcome::Replace(candidate) => candidate,
         },
@@ -3147,6 +3389,10 @@ impl OwnedPools {
 /// count as that landed pool. Detached, so every failure leg reports for itself:
 /// by the time it fails there may be nobody waiting to observe the `Err`.
 ///
+/// The store must commit a write before the `openPool` is sent
+/// ([`BuyerPoolStore::confirm_writable`]), so a store that refuses writes opens
+/// no pool it could not record.
+///
 /// An `openPool` whose outcome the task did not see ([`OpenUnconfirmed`]) keeps
 /// the task, and so the open slot, until the chain resolves it
 /// ([`settle_unconfirmed_open`]). Releasing the slot earlier lets the next miss
@@ -3157,6 +3403,7 @@ async fn run_open<P: Provider + Clone>(
     store: &Arc<dyn BuyerPoolStore>,
     open: OpenRequest,
     replacing: Option<PoolId>,
+    live_pools: &LivePools,
     hold: &SlotHold,
     metrics: &Arc<Metrics>,
 ) -> Result<()> {
@@ -3176,6 +3423,21 @@ async fn run_open<P: Provider + Clone>(
                 .context(OpenReported)
                 .context(LocalPullFault);
         }
+    }
+
+    // The row to write exists only once the open mines, so the store proves that
+    // it takes writes before the deposit leaves the wallet.
+    if let Err(err) = store.confirm_writable() {
+        error!(
+            error = %err,
+            "the buyer pool store refuses writes, so this node opens no pool: it could not \
+             record one. Fix the store's disk and restart the node"
+        );
+        metrics.node_pull_pool_open_failure();
+        return Err(anyhow::Error::new(err))
+            .context("confirm that the buyer store takes writes before an openPool")
+            .context(OpenReported)
+            .context(LocalPullFault);
     }
 
     // The open task is the reporter for every one of its legs, so this one meters
@@ -3231,7 +3493,10 @@ async fn run_open<P: Provider + Clone>(
     };
     let opened = match landed {
         Ok(Landed::Opened(opened)) => opened,
-        Ok(Landed::Adopted) => return Ok(()),
+        Ok(Landed::Adopted(pool_id)) => {
+            live_pools.note(pool_id);
+            return Ok(());
+        }
         Err(err) => {
             error!(error = %sanitize_err_chain(&err), "buyer pool open failed");
             metrics.node_pull_pool_open_failure();
@@ -3252,6 +3517,7 @@ async fn run_open<P: Provider + Clone>(
         }
     };
 
+    live_pools.note(opened.state.pool_id);
     if let Err(err) = store.record(&opened.state) {
         // The deposit is escrowed on-chain (`openPool` mined) but the row could not
         // be persisted — escrowed-but-untracked. Log the tx so an operator can
@@ -3261,7 +3527,8 @@ async fn run_open<P: Provider + Clone>(
             pool_id = %opened.state.pool_id,
             error = %err,
             "buyer pool opened on-chain but its row could not be persisted; the deposit is \
-             escrowed but UNTRACKED — reconcile against the tx"
+             ESCROWED AND UNTRACKED — fix the store and restart the node, which adopts the pool \
+             if the store tracks none or one the chain shows closed"
         );
         metrics.node_pull_pool_open_failure();
         return Err(anyhow::Error::new(err))
@@ -3290,7 +3557,7 @@ enum Landed {
     Opened(Box<OpenedPool>),
     /// Reconciliation adopted the owner's newest solvent pool and recorded its
     /// row. It is this open's pool if the open escrowed.
-    Adopted,
+    Adopted(PoolId),
 }
 
 /// Whether a task holds its slot (the open slot or the top-up slot) for a
@@ -3691,7 +3958,7 @@ impl Settling {
                     "unconfirmed openPool resolved: its nonce is spent, and the owner's newest \
                      solvent pool is adopted"
                 );
-                Tick::Done(Ok(Landed::Adopted))
+                Tick::Done(Ok(Landed::Adopted(pool_id)))
             }
             Reconciled::NoneHeld => {
                 info!(
@@ -3713,7 +3980,7 @@ impl Settling {
                     nonce,
                     %pool_id,
                     "the pool an unconfirmed openPool resolved to could not be recorded; the \
-                     deposit is escrowed but UNTRACKED"
+                     deposit is ESCROWED AND UNTRACKED"
                 );
                 Tick::Done(Err(anyhow::anyhow!(
                     "buyer pool {pool_id} could not be recorded after an unconfirmed openPool; \
@@ -3721,7 +3988,7 @@ impl Settling {
                 )
                 .context(LocalPullFault)))
             }
-            Reconciled::KeptTracked | Reconciled::Unknown => {
+            Reconciled::KeptTracked(_) | Reconciled::Unknown => {
                 self.next_reconcile = tokio::time::Instant::now() + self.reconcile_backoff;
                 self.reconcile_backoff = self
                     .reconcile_backoff
@@ -3811,12 +4078,14 @@ async fn first_receipt<P: Provider>(
 /// fatal. The node does not auto-close its pool (it is long-lived and reused); a
 /// close is initiated on shutdown/operator action, and this sweep finishes the
 /// refund permissionlessly (ADR 003 § Redemption and Close).
+#[allow(clippy::too_many_arguments)] // the task owns each of these for its lifetime.
 async fn reclaim_loop<P: Provider + Clone>(
     contract: PaymentPool::PaymentPoolInstance<P>,
     store: Arc<dyn BuyerPoolStore>,
     deployment: Deployment,
     owner: Address,
     token: Address,
+    live_pools: LivePools,
     metrics: Arc<Metrics>,
     wallet: Arc<BuyerWallet>,
 ) {
@@ -3824,7 +4093,7 @@ async fn reclaim_loop<P: Provider + Clone>(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
-        reclaim_once(&contract, &store, deployment, owner, &metrics).await;
+        reclaim_once(&contract, &store, deployment, owner, &live_pools, &metrics).await;
         publish_buyer_wallet_usdc(contract.provider(), token, owner, &metrics, &wallet).await;
     }
 }
@@ -3939,6 +4208,7 @@ async fn reclaim_once<P: Provider + Clone>(
     store: &Arc<dyn BuyerPoolStore>,
     deployment: Deployment,
     owner: Address,
+    live_pools: &LivePools,
     metrics: &Arc<Metrics>,
 ) {
     let Some(state) = (match store.get_by_owner(deployment, owner) {
@@ -3960,6 +4230,10 @@ async fn reclaim_once<P: Provider + Clone>(
             return;
         }
     };
+
+    if pool.owner == owner {
+        live_pools.note(state.pool_id);
+    }
 
     // Reclaim is permissionless, so another caller may have reclaimed the pool
     // first. Nothing is left to reclaim, and a row that survives sends every later

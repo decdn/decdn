@@ -244,14 +244,15 @@ async fn an_adopted_drained_pool_keeps_its_redeemed_spend_and_refills() {
 
     let service = mocked_service(vec![], Arc::clone(&store), signer(), owner);
     service.spawn_refill_if_low(&row);
-    let requested = service
+    let funder = service
         .topup_in_flight
         .lock()
         .unwrap()
         .as_ref()
-        .map(|t| t.requested);
-    assert!(
-        requested.is_some_and(|r| !r.is_zero()),
+        .map(|t| t.funder);
+    assert_eq!(
+        funder,
+        Some(TopUpFunder::Refill),
         "0.5 USDC left of 10 is below the low water: the refill fires"
     );
 
@@ -587,7 +588,7 @@ async fn reconcile_is_a_no_op_when_the_store_already_tracks_a_pool() {
 
     assert_eq!(
         bootstrap_reconcile(&contract, DEPLOYMENT, &store, owner, token, &metrics()).await,
-        Reconciled::KeptTracked
+        Reconciled::KeptTracked(existing)
     );
     assert_eq!(
         store
@@ -699,7 +700,7 @@ async fn reconcile_sweeps_for_stranded_pools_when_the_store_is_intact() {
     let metrics = metrics();
     assert_eq!(
         bootstrap_reconcile(&contract, DEPLOYMENT, &store, owner, token, &metrics).await,
-        Reconciled::KeptTracked
+        Reconciled::KeptTracked(existing)
     );
     // Nothing adopted: the tracked row is untouched.
     assert_eq!(
@@ -1002,6 +1003,7 @@ fn mocked_service_on<P: Provider + Clone + 'static>(
         topup_in_flight: Arc::new(Mutex::new(None)),
         topup_hold: SlotHold::top_up(),
         seed_slots: Mutex::new(HashMap::new()),
+        live_pools: LivePools::default(),
         metrics: Arc::new(Metrics::new()),
         _reclaimer: AbortOnDropHandle::new(tokio::spawn(std::future::pending())),
     }
@@ -1129,6 +1131,7 @@ async fn the_open_recheck_ignores_a_row_from_another_deployment() {
             &store,
             open_request(owner),
             None,
+            &LivePools::default(),
             &SlotHold::open(),
             &metrics(),
         )
@@ -1170,6 +1173,7 @@ async fn a_replacement_open_runs_past_the_closed_pool_it_replaces() {
         &store,
         open_request(owner),
         Some(closed),
+        &LivePools::default(),
         &SlotHold::open(),
         &metrics(),
     )
@@ -1687,6 +1691,9 @@ impl BuyerPoolStore for FailingStore {
     ) -> std::result::Result<decdn_incentive::DepositOutcome, StoreError> {
         Err(StoreError::Backend("add_deposit faulted".into()))
     }
+    fn confirm_writable(&self) -> std::result::Result<(), StoreError> {
+        Err(StoreError::Backend("confirm_writable faulted".into()))
+    }
     fn delegate_lanes(
         &self,
         _deployment: decdn_incentive::Deployment,
@@ -1791,10 +1798,10 @@ async fn reconcile_counts_an_unreadable_store_and_adopts_nothing() {
     );
 }
 
-/// A store whose reads answer normally, whose `record` faults, and whose
-/// `seed_progress` answers with the scripted [`SeedAnswer`]: the
-/// escrowed-but-unpersisted and lane-seed legs, which `MemoryBuyerPoolStore`
-/// cannot express.
+/// A store whose reads answer normally, whose `record`, `add_deposit` and
+/// `confirm_writable` fault, and whose `seed_progress` answers with the
+/// scripted [`SeedAnswer`]: a store that stopped taking writes, which
+/// `MemoryBuyerPoolStore` cannot express.
 #[derive(Debug)]
 struct WriteOnlyFault(MemoryBuyerPoolStore, SeedAnswer);
 
@@ -1870,12 +1877,15 @@ impl BuyerPoolStore for WriteOnlyFault {
     }
     fn add_deposit(
         &self,
-        d: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        additional: U256,
+        _d: Deployment,
+        _owner: Address,
+        _pool_id: PoolId,
+        _additional: U256,
     ) -> std::result::Result<decdn_incentive::DepositOutcome, StoreError> {
-        self.0.add_deposit(d, owner, pool_id, additional)
+        Err(StoreError::Backend("disk full".into()))
+    }
+    fn confirm_writable(&self) -> std::result::Result<(), StoreError> {
+        Err(StoreError::Backend("disk full".into()))
     }
     fn delegate_lanes(
         &self,
@@ -1966,6 +1976,9 @@ impl BuyerPoolStore for ForgetFault {
         additional: U256,
     ) -> std::result::Result<decdn_incentive::DepositOutcome, StoreError> {
         self.0.add_deposit(d, owner, pool_id, additional)
+    }
+    fn confirm_writable(&self) -> std::result::Result<(), StoreError> {
+        self.0.confirm_writable()
     }
     fn delegate_lanes(
         &self,
@@ -2091,8 +2104,13 @@ fn pool_with_lane(
 enum Step {
     /// The `topUp` lands with this `(new_deposit, credited)`.
     Lands(u64, u64),
+    /// The task sends no `topUp`, and credits the row to this
+    /// `(new_deposit, credited)`.
+    Credits(u64, u64),
     /// The `topUp` fails with a plain error.
     Fails(&'static str),
+    /// The pool takes no more funds.
+    NotOpen,
     /// The `topUp` mined but its deposit is escrowed and untracked.
     Untracked,
     /// The `topUp` was broadcast and its outcome is unknown.
@@ -2102,24 +2120,23 @@ enum Step {
     Held,
 }
 
-/// A scripted `join_or_spawn` for [`top_up_at_least`]: each call pops the next
-/// `(claim, step)` and records the amount it was asked for.
+/// A scripted `join_or_spawn` for [`recovery_top_up`]: each call pops the next
+/// `(claim, step)` and is counted in `calls`.
 fn scripted(
     script: Vec<(TopUpClaim, Step)>,
-    asked: &std::cell::RefCell<Vec<U256>>,
-) -> impl FnMut(U256) -> Result<(futures_util::future::Ready<TopUpOutcome>, TopUpClaim)> + '_ {
+    calls: &std::cell::Cell<usize>,
+) -> impl FnMut() -> Result<(futures_util::future::Ready<TopUpOutcome>, TopUpClaim)> + '_ {
     let mut script = script.into_iter();
-    move |amount| {
-        asked.borrow_mut().push(amount);
+    move || {
+        calls.set(calls.get() + 1);
         let (claim, step) = script.next().expect("script ran out of calls");
         let outcome = match step {
             Step::Held => {
                 return Err(anyhow::Error::new(TopUpHeld).context(LocalPullFault));
             }
-            Step::Lands(new_deposit, credited) => Ok(TopUpLanded {
-                new_deposit: U256::from(new_deposit),
-                added: U256::from(credited),
-            }),
+            Step::Lands(new_deposit, credited) => Ok(landed(new_deposit, credited)),
+            Step::Credits(new_deposit, credited) => Ok(credited_only(new_deposit, credited)),
+            Step::NotOpen => Err(Arc::new(anyhow::anyhow!("closing").context(PoolNotOpen))),
             Step::Fails(msg) => Err(Arc::new(anyhow::anyhow!(msg))),
             Step::Untracked => Err(Arc::new(
                 anyhow::anyhow!("row replaced").context(EscrowedUntracked),
@@ -2139,314 +2156,190 @@ fn u(v: u64) -> U256 {
     U256::from(v)
 }
 
-fn joined(claimed: u64, requested: u64) -> TopUpClaim {
-    TopUpClaim::Joined {
-        claimed: u(claimed),
-        requested: u(requested),
-    }
-}
-
 fn landed(new_deposit: u64, added: u64) -> TopUpLanded {
     TopUpLanded {
         new_deposit: u(new_deposit),
         added: u(added),
+        sent: true,
+    }
+}
+
+/// [`landed`] for a task that sent no `topUp`.
+fn credited_only(new_deposit: u64, added: u64) -> TopUpLanded {
+    TopUpLanded {
+        sent: false,
+        ..landed(new_deposit, added)
     }
 }
 
 const POOL: PoolId = PoolId::ZERO;
 
-#[tokio::test]
-async fn top_up_at_least_spawned_call_is_final() {
-    let asked = std::cell::RefCell::new(Vec::new());
-    let f = scripted(vec![(TopUpClaim::Spawned, Step::Lands(1_100, 100))], &asked);
+/// The claim of a recovery that joined a low-water refill.
+const JOINED_REFILL: TopUpClaim = TopUpClaim::Joined(TopUpFunder::Refill);
 
-    let got = top_up_at_least(POOL, u(100), f).await.unwrap();
+/// The claim of a recovery that joined a sibling fill's recovery.
+const JOINED_RECOVERY: TopUpClaim = TopUpClaim::Joined(TopUpFunder::Recovery);
 
-    assert_eq!(got, landed(1_100, 100));
-    assert_eq!(*asked.borrow(), vec![u(100)]);
+/// Run [`recovery_top_up`] over `script` and assert that it made `calls` calls.
+async fn run_script(script: Vec<(TopUpClaim, Step)>, calls: usize) -> Result<TopUpLanded> {
+    let made = std::cell::Cell::new(0);
+    let got = recovery_top_up(POOL, scripted(script, &made)).await;
+    assert_eq!(made.get(), calls, "{got:?}");
+    got
 }
 
-/// A spawned `topUp` that credits less than requested is NOT retried: the
-/// shortfall is not from a join, and a retry escrows a second `topUp`.
+/// A spawned `topUp` is this caller's own, so its result is final: also when it
+/// added nothing, because the pool then needs nothing.
 #[tokio::test]
-async fn top_up_at_least_short_spawn_is_not_retried() {
-    let asked = std::cell::RefCell::new(Vec::new());
-    let f = scripted(vec![(TopUpClaim::Spawned, Step::Lands(1_040, 40))], &asked);
-
-    let got = top_up_at_least(POOL, u(100), f).await.unwrap();
-
-    assert_eq!(got, landed(1_040, 40));
-    assert_eq!(asked.borrow().len(), 1);
+async fn recovery_top_up_spawned_call_is_final() {
+    for added in [0, 100] {
+        let script = vec![(TopUpClaim::Spawned, Step::Lands(1_100, added))];
+        assert_eq!(run_script(script, 1).await.unwrap(), landed(1_100, added));
+    }
 }
 
-/// A join whose claim exactly covers the request needs no follow-up, however
-/// much the joined `topUp` itself raised the deposit.
+/// A joined refill that sent a `topUp` restored the pool every fill shares, so
+/// the caller sends none of its own.
 #[tokio::test]
-async fn top_up_at_least_exact_join_needs_no_follow_up() {
-    let asked = std::cell::RefCell::new(Vec::new());
-    let f = scripted(vec![(joined(100, 500), Step::Lands(1_500, 500))], &asked);
-
-    let got = top_up_at_least(POOL, u(100), f).await.unwrap();
-
-    assert_eq!(got, landed(1_500, 100));
-    assert_eq!(asked.borrow().len(), 1);
+async fn recovery_top_up_shares_a_joined_refill_that_sent_a_top_up() {
+    let script = vec![(JOINED_REFILL, Step::Lands(1_500, 500))];
+    assert_eq!(run_script(script, 1).await.unwrap(), landed(1_500, 500));
 }
 
-/// The #2012 case: a join claims 40 of 100, so a follow-up asks for the other 60.
+/// A joined refill that sent no `topUp` decides nothing for the caller, which
+/// runs its own: also when the refill credited a deposit the row had missed,
+/// because the pool can still lack more than a recovery tolerates.
 #[tokio::test]
-async fn top_up_at_least_short_join_funds_the_remainder() {
-    let asked = std::cell::RefCell::new(Vec::new());
-    let f = scripted(
-        vec![
-            (joined(40, 40), Step::Lands(1_040, 40)),
-            (TopUpClaim::Spawned, Step::Lands(1_100, 60)),
-        ],
-        &asked,
-    );
-
-    let got = top_up_at_least(POOL, u(100), f).await.unwrap();
-
-    assert_eq!(got, landed(1_100, 100));
-    assert_eq!(*asked.borrow(), vec![u(100), u(60)]);
-}
-
-/// Two concurrent recovery top-ups: the joiner claims none of the spawner's
-/// escrow, so it funds its whole request itself instead of counting the
-/// spawner's deposit growth as its own.
-#[tokio::test]
-async fn top_up_at_least_zero_claim_funds_the_whole_request() {
-    let asked = std::cell::RefCell::new(Vec::new());
-    let f = scripted(
-        vec![
-            (joined(0, 100), Step::Lands(1_100, 100)),
-            (TopUpClaim::Spawned, Step::Lands(1_200, 100)),
-        ],
-        &asked,
-    );
-
-    let got = top_up_at_least(POOL, u(100), f).await.unwrap();
-
-    assert_eq!(got, landed(1_200, 100));
-    assert_eq!(*asked.borrow(), vec![u(100), u(100)]);
-}
-
-/// A short join followed by a join that covers the rest stops on the cumulative
-/// claim.
-#[tokio::test]
-async fn top_up_at_least_second_join_covers_the_rest() {
-    let asked = std::cell::RefCell::new(Vec::new());
-    let f = scripted(
-        vec![
-            (joined(30, 300), Step::Lands(1_300, 300)),
-            (joined(70, 200), Step::Lands(1_500, 200)),
-        ],
-        &asked,
-    );
-
-    let got = top_up_at_least(POOL, u(100), f).await.unwrap();
-
-    assert_eq!(got, landed(1_500, 100));
-    assert_eq!(*asked.borrow(), vec![u(100), u(70)]);
-}
-
-/// A joined refill that asked for 100 but the chain credited only 50 (the
-/// contract credits the measured transfer). Claims of 60 and 40 were split out
-/// of the 100 before it landed, so they add up to more than landed. The join
-/// counts none of its claim and funds its whole need itself.
-#[tokio::test]
-async fn top_up_at_least_short_joined_topup_counts_no_claim() {
-    let asked = std::cell::RefCell::new(Vec::new());
-    let f = scripted(
-        vec![
-            (joined(60, 100), Step::Lands(1_050, 50)),
-            (TopUpClaim::Spawned, Step::Lands(1_110, 60)),
-        ],
-        &asked,
-    );
-
-    let got = top_up_at_least(POOL, u(60), f).await.unwrap();
-
-    assert_eq!(got, landed(1_110, 60));
-    assert_eq!(*asked.borrow(), vec![u(60), u(60)]);
-}
-
-/// A failed joined `topUp` is another funder's failure: this caller funds the
-/// same amount again with a `topUp` of its own.
-#[tokio::test]
-async fn top_up_at_least_failed_join_funds_with_its_own_topup() {
-    let asked = std::cell::RefCell::new(Vec::new());
-    let f = scripted(
-        vec![
-            (joined(100, 100), Step::Fails("refill rpc error")),
+async fn recovery_top_up_runs_its_own_after_a_refill_that_sent_nothing() {
+    for credited in [0, 50] {
+        let script = vec![
+            (JOINED_REFILL, Step::Credits(1_000, credited)),
             (TopUpClaim::Spawned, Step::Lands(1_100, 100)),
-        ],
-        &asked,
-    );
+        ];
+        assert_eq!(run_script(script, 2).await.unwrap(), landed(1_100, 100));
+    }
+}
 
-    let got = top_up_at_least(POOL, u(100), f).await.unwrap();
+/// A joined recovery decided by the caller's own rule, so its result is final
+/// for the caller too: what it sent, what it only credited, that the pool
+/// needs nothing, and its failure.
+#[tokio::test]
+async fn recovery_top_up_takes_a_joined_recoverys_result() {
+    let script = vec![(JOINED_RECOVERY, Step::Lands(1_100, 100))];
+    assert_eq!(run_script(script, 1).await.unwrap(), landed(1_100, 100));
+    for credited in [0, 50] {
+        let script = vec![(JOINED_RECOVERY, Step::Credits(1_000, credited))];
+        let got = run_script(script, 1).await.unwrap();
+        assert_eq!(got, credited_only(1_000, credited));
+    }
 
-    assert_eq!(got, landed(1_100, 100));
-    assert_eq!(*asked.borrow(), vec![u(100), u(100)]);
+    let script = vec![(JOINED_RECOVERY, Step::Fails("rpc down"))];
+    let err = run_script(script, 1).await.unwrap_err();
+    assert!(format!("{err:#}").contains("rpc down"), "{err:#}");
+    let script = vec![(JOINED_RECOVERY, Step::NotOpen)];
+    let err = run_script(script, 1).await.unwrap_err();
+    assert!(err.downcast_ref::<PoolNotOpen>().is_some(), "{err:#}");
+}
+
+/// Only the last call decides what a caller that ran out of calls reports. A
+/// refill that found the pool open answers an earlier one that did not, so the
+/// pool is not replaced.
+#[tokio::test]
+async fn recovery_top_up_forgets_a_failure_a_later_join_answers() {
+    let calls = MAX_TOPUP_CALLS as usize;
+    for (last, replaces) in [(Step::Credits(1_000, 0), false), (Step::NotOpen, true)] {
+        let script = vec![
+            (JOINED_REFILL, Step::NotOpen),
+            (JOINED_REFILL, Step::Credits(1_000, 0)),
+            (JOINED_REFILL, last),
+        ];
+        let err = run_script(script, calls).await.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<PoolNotOpen>().is_some(),
+            replaces,
+            "{err:#}"
+        );
+    }
+}
+
+/// A failed joined `topUp` is another funder's failure: this caller runs one
+/// of its own.
+#[tokio::test]
+async fn recovery_top_up_runs_its_own_after_a_failed_join() {
+    let script = vec![
+        (JOINED_REFILL, Step::Fails("refill rpc error")),
+        (TopUpClaim::Spawned, Step::Lands(1_100, 100)),
+    ];
+    assert_eq!(run_script(script, 2).await.unwrap(), landed(1_100, 100));
 }
 
 /// A joined `topUp` whose outcome is unknown stops the top-up: it may still
 /// mine, and a second `topUp` beside it escrows twice (#2489).
 #[tokio::test]
-async fn top_up_at_least_unconfirmed_join_is_not_retried() {
-    let asked = std::cell::RefCell::new(Vec::new());
-    let f = scripted(vec![(joined(100, 100), Step::Unconfirmed)], &asked);
-
-    let err = top_up_at_least(POOL, u(100), f).await.unwrap_err();
-
+async fn recovery_top_up_unconfirmed_join_is_not_retried() {
+    let script = vec![(JOINED_REFILL, Step::Unconfirmed)];
+    let err = run_script(script, 1).await.unwrap_err();
     assert!(format!("{err:#}").contains("may have mined"), "{err:#}");
-    assert_eq!(asked.borrow().len(), 1, "no second topUp is sent");
 }
 
-/// An escrowed-but-untracked joined `topUp` stops the top-up: a second `topUp`
-/// against a row that cannot be credited strands a second deposit.
+/// An escrowed-but-untracked joined `topUp` stops the top-up: the store that
+/// refused its credit refuses the write before a second one too.
 #[tokio::test]
-async fn top_up_at_least_untracked_join_is_not_retried() {
-    let asked = std::cell::RefCell::new(Vec::new());
-    let f = scripted(vec![(joined(100, 100), Step::Untracked)], &asked);
-
-    let err = top_up_at_least(POOL, u(100), f).await.unwrap_err();
-
+async fn recovery_top_up_untracked_join_is_not_retried() {
+    let script = vec![(JOINED_REFILL, Step::Untracked)];
+    let err = run_script(script, 1).await.unwrap_err();
     assert!(format!("{err:#}").contains("escrowed"), "{err:#}");
-    assert_eq!(asked.borrow().len(), 1);
 }
 
 #[tokio::test]
-async fn top_up_at_least_spawned_error_propagates() {
-    let asked = std::cell::RefCell::new(Vec::new());
-    let f = scripted(
-        vec![
-            (joined(40, 40), Step::Lands(1_040, 40)),
-            (TopUpClaim::Spawned, Step::Fails("chain rejected")),
-        ],
-        &asked,
-    );
-
-    let err = top_up_at_least(POOL, u(100), f).await.unwrap_err();
-
+async fn recovery_top_up_spawned_error_propagates() {
+    let script = vec![
+        (JOINED_REFILL, Step::Credits(1_000, 0)),
+        (TopUpClaim::Spawned, Step::Fails("chain rejected")),
+    ];
+    let err = run_script(script, 2).await.unwrap_err();
     assert!(format!("{err:#}").contains("chain rejected"), "{err:#}");
-    assert_eq!(asked.borrow().len(), 2);
 }
 
-/// When the funding calls run out short, the top-up returns what landed rather
-/// than an error, so the pull keeps the headroom that is really escrowed.
+/// A caller that keeps losing the slot gives up after [`MAX_TOPUP_CALLS`]
+/// calls, with the last joined failure if there was one. It never reports the
+/// pool as funded on joins that added nothing.
 #[tokio::test]
-async fn top_up_at_least_returns_what_landed_after_repeated_short_joins() {
-    let asked = std::cell::RefCell::new(Vec::new());
-    let f = scripted(
-        vec![
-            (joined(10, 10), Step::Lands(1_010, 10)),
-            (joined(10, 10), Step::Lands(1_020, 10)),
-            (joined(10, 10), Step::Lands(1_030, 10)),
-        ],
-        &asked,
-    );
-
-    let got = top_up_at_least(POOL, u(100), f).await.unwrap();
-
-    assert_eq!(got, landed(1_030, 30));
-    assert_eq!(*asked.borrow(), vec![u(100), u(90), u(80)]);
-    assert_eq!(asked.borrow().len(), MAX_TOPUP_CALLS as usize);
-}
-
-#[tokio::test]
-async fn top_up_at_least_errors_when_every_join_fails() {
-    let asked = std::cell::RefCell::new(Vec::new());
-    let f = scripted(
-        vec![
-            (joined(0, 100), Step::Fails("rpc down")),
-            (joined(0, 100), Step::Fails("rpc down")),
-            (joined(0, 100), Step::Fails("rpc still down")),
-        ],
-        &asked,
-    );
-
-    let err = top_up_at_least(POOL, u(100), f).await.unwrap_err();
-
+async fn recovery_top_up_gives_up_after_its_calls_run_out() {
+    let calls = MAX_TOPUP_CALLS as usize;
+    let failing =
+        ["rpc down", "rpc down", "rpc still down"].map(|why| (JOINED_REFILL, Step::Fails(why)));
+    let err = run_script(failing.into(), calls).await.unwrap_err();
     assert!(format!("{err:#}").contains("rpc still down"), "{err:#}");
+
+    let idle = [1_000; 3].map(|deposit| (JOINED_REFILL, Step::Credits(deposit, 0)));
+    let err = run_script(idle.into(), calls).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("kept the top-up slot"),
+        "{err:#}"
+    );
 }
 
 /// A call refused because the top-up slot is held ends the loop with that
-/// refusal while nothing has landed, even after an earlier joined `topUp`
-/// failed.
+/// refusal, also after a joined `topUp` failed or added nothing.
 #[tokio::test]
-async fn top_up_at_least_held_call_before_any_landing_fails() {
+async fn recovery_top_up_held_call_ends_the_loop() {
     for script in [
         vec![(TopUpClaim::Spawned, Step::Held)],
         vec![
-            (joined(100, 100), Step::Fails("rpc down")),
+            (JOINED_REFILL, Step::Fails("rpc down")),
+            (TopUpClaim::Spawned, Step::Held),
+        ],
+        vec![
+            (JOINED_REFILL, Step::Credits(1_000, 0)),
             (TopUpClaim::Spawned, Step::Held),
         ],
     ] {
-        let asked = std::cell::RefCell::new(Vec::new());
         let calls = script.len();
-        let err = top_up_at_least(POOL, u(100), scripted(script, &asked))
-            .await
-            .unwrap_err();
+        let err = run_script(script, calls).await.unwrap_err();
         assert!(err.downcast_ref::<TopUpHeld>().is_some(), "{err:#}");
         assert!(err.downcast_ref::<LocalPullFault>().is_some(), "{err:#}");
-        assert_eq!(asked.borrow().len(), calls, "the refusal ends the loop");
     }
-}
-
-/// A call refused because the top-up slot is held, after an earlier join
-/// landed part of the request, returns what landed: the pool's deposit grew,
-/// so the fill can make another pass on it.
-#[tokio::test]
-async fn top_up_at_least_held_call_after_a_landed_join_returns_what_landed() {
-    let asked = std::cell::RefCell::new(Vec::new());
-    let f = scripted(
-        vec![
-            (joined(40, 40), Step::Lands(1_040, 40)),
-            (TopUpClaim::Spawned, Step::Held),
-        ],
-        &asked,
-    );
-
-    let out = top_up_at_least(POOL, u(100), f).await.unwrap();
-
-    assert_eq!(out, landed(1_040, 40));
-    assert_eq!(*asked.borrow(), vec![u(100), u(60)]);
-}
-
-fn in_flight(amount: u64, funder: TopUpFunder) -> InFlightTopUp {
-    let fut: BoxFuture<'static, TopUpOutcome> =
-        Box::pin(futures_util::future::ready(Ok(landed(0, amount))));
-    InFlightTopUp::new(fut.shared(), PoolId::from([0x5A; 32]), u(amount), funder)
-}
-
-/// A refill's amount is claimable once: reactive joiners split it, and a claim
-/// never exceeds what is left.
-#[test]
-fn in_flight_refill_is_claimed_at_most_once() {
-    let mut slot = in_flight(100, TopUpFunder::Refill);
-
-    assert_eq!(slot.join(u(60), TopUpFunder::Recovery).1, joined(60, 100));
-    assert_eq!(slot.join(u(60), TopUpFunder::Recovery).1, joined(40, 100));
-    assert_eq!(slot.join(u(60), TopUpFunder::Recovery).1, joined(0, 100));
-}
-
-/// A recovery top-up's amount is its spawner's: a second recovery top-up that
-/// joins it claims nothing (#2012).
-#[test]
-fn in_flight_recovery_topup_leaves_nothing_to_claim() {
-    let mut slot = in_flight(100, TopUpFunder::Recovery);
-
-    assert_eq!(slot.join(u(100), TopUpFunder::Recovery).1, joined(0, 100));
-}
-
-/// A refill that joins claims nothing, so it cannot take headroom a reactive
-/// top-up could claim later.
-#[test]
-fn in_flight_refill_joiner_claims_nothing() {
-    let mut slot = in_flight(100, TopUpFunder::Refill);
-
-    assert_eq!(slot.join(u(100), TopUpFunder::Refill).1, joined(0, 100));
-    assert_eq!(slot.join(u(100), TopUpFunder::Recovery).1, joined(100, 100));
 }
 
 #[test]
@@ -2522,143 +2415,6 @@ fn pin_ctx_untouched_lane_starts_at_zero_priors() {
     assert_eq!(ctx.prior_amount, U256::ZERO);
 }
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-#[tokio::test]
-async fn happy_path_attempts_topup_once_and_never_reads_allowance() {
-    let attempts = AtomicUsize::new(0);
-    let recovers = AtomicUsize::new(0);
-    let out = top_up_recovering_allowance(
-        |_| {
-            attempts.fetch_add(1, Ordering::SeqCst);
-            async { Ok(U256::from(500u64)) }
-        },
-        || {
-            recovers.fetch_add(1, Ordering::SeqCst);
-            async { Ok(None) }
-        },
-    )
-    .await;
-    assert_eq!(out.unwrap(), U256::from(500u64));
-    assert_eq!(attempts.load(Ordering::SeqCst), 1, "one topUp");
-    assert_eq!(
-        recovers.load(Ordering::SeqCst),
-        0,
-        "zero allowance reads on the happy path"
-    );
-}
-
-#[tokio::test]
-async fn bad_path_approves_then_retries_topup_once() {
-    let attempts = AtomicUsize::new(0);
-    let recovers = AtomicUsize::new(0);
-    let out = top_up_recovering_allowance(
-        |_| {
-            let n = attempts.fetch_add(1, Ordering::SeqCst);
-            async move {
-                if n == 0 {
-                    Err(anyhow::Error::new(
-                        decdn_client::buyer_pool::AllowanceShortfall,
-                    ))
-                } else {
-                    Ok(U256::from(700u64))
-                }
-            }
-        },
-        || {
-            recovers.fetch_add(1, Ordering::SeqCst);
-            async { Ok(None) }
-        },
-    )
-    .await;
-    assert_eq!(out.unwrap(), U256::from(700u64));
-    assert_eq!(
-        attempts.load(Ordering::SeqCst),
-        2,
-        "topUp, then retry after approve"
-    );
-    assert_eq!(recovers.load(Ordering::SeqCst), 1, "exactly one approve");
-}
-
-/// #2863: the retry after a just-in-time `approve` pins no nonce below the
-/// floor that `approve` set; the first attempt has none.
-#[tokio::test]
-async fn the_retry_after_an_approve_gets_its_nonce_floor() {
-    let floors = std::sync::Mutex::new(Vec::new());
-    let floor = NonceFloor::after_mined(5);
-    let out = top_up_recovering_allowance(
-        |nonce_floor| {
-            floors.lock().unwrap().push(nonce_floor);
-            let first = floors.lock().unwrap().len() == 1;
-            async move {
-                if first {
-                    Err(anyhow::Error::new(
-                        decdn_client::buyer_pool::AllowanceShortfall,
-                    ))
-                } else {
-                    Ok(U256::from(700u64))
-                }
-            }
-        },
-        || async move { Ok(floor) },
-    )
-    .await;
-    assert_eq!(out.unwrap(), U256::from(700u64));
-    assert_eq!(*floors.lock().unwrap(), vec![None, floor]);
-    assert_eq!(floor.map(NonceFloor::get), Some(6));
-}
-
-#[tokio::test]
-async fn terminal_non_allowance_revert_is_not_retried() {
-    let attempts = AtomicUsize::new(0);
-    let recovers = AtomicUsize::new(0);
-    let out: Result<U256> = top_up_recovering_allowance(
-        |_| {
-            attempts.fetch_add(1, Ordering::SeqCst);
-            async { Err(anyhow::anyhow!("topUp reverted for pool: paused")) }
-        },
-        || {
-            recovers.fetch_add(1, Ordering::SeqCst);
-            async { Ok(None) }
-        },
-    )
-    .await;
-    assert!(out.is_err());
-    assert_eq!(
-        attempts.load(Ordering::SeqCst),
-        1,
-        "no retry for a non-allowance revert"
-    );
-    assert_eq!(
-        recovers.load(Ordering::SeqCst),
-        0,
-        "no approve for a non-allowance revert"
-    );
-}
-
-#[tokio::test]
-async fn retry_still_shortfall_stops_after_one_retry() {
-    let attempts = AtomicUsize::new(0);
-    let out: Result<U256> = top_up_recovering_allowance(
-        |_| {
-            attempts.fetch_add(1, Ordering::SeqCst);
-            async {
-                Err(anyhow::Error::new(
-                    decdn_client::buyer_pool::AllowanceShortfall,
-                ))
-            }
-        },
-        || async { Ok(None) },
-    )
-    .await;
-    assert!(out.is_err());
-    assert_eq!(
-        attempts.load(Ordering::SeqCst),
-        2,
-        "one retry only, then give up"
-    );
-}
-
 /// A service whose chain calls answer from `asserter`, over a pool row of
 /// `deposit` with no spend, at a working deposit of 10 USDC.
 fn recovery_service(
@@ -2695,6 +2451,7 @@ fn recovery_service(
         topup_in_flight: Arc::new(Mutex::new(None)),
         topup_hold: SlotHold::top_up(),
         seed_slots: Mutex::new(HashMap::new()),
+        live_pools: LivePools::default(),
         metrics: Arc::new(Metrics::new()),
         _reclaimer: AbortOnDropHandle::new(tokio::spawn(std::future::pending())),
     }
@@ -2725,14 +2482,14 @@ async fn concurrent_steps_share_one_recovery_top_up() {
         Ok(TopUpLanded {
             new_deposit: U256::from(10_000_000u64),
             added: U256::from(6_000_000u64),
+            sent: true,
         })
     });
-    *svc.topup_in_flight.lock().unwrap() = Some(InFlightTopUp::new(
-        landed.shared(),
-        PoolId::from([0x5A; 32]),
-        U256::from(6_000_000u64),
-        TopUpFunder::Recovery,
-    ));
+    *svc.topup_in_flight.lock().unwrap() = Some(InFlightTopUp {
+        fut: landed.shared(),
+        pool_id: PoolId::from([0x5A; 32]),
+        funder: TopUpFunder::Recovery,
+    });
     let steps =
         futures_util::future::join_all((0..4).map(|_| svc.recover_pool(U256::from(4_000_000u64))))
             .await;
@@ -2759,12 +2516,11 @@ async fn fills_waiting_on_a_top_up_into_a_closing_pool_join_its_replacement() {
             anyhow::anyhow!("topUp reverted").context(PoolNotOpen),
         ))
     });
-    *svc.topup_in_flight.lock().unwrap() = Some(InFlightTopUp::new(
-        reverted.shared(),
-        PoolId::from([0x5A; 32]),
-        U256::from(6_000_000u64),
-        TopUpFunder::Recovery,
-    ));
+    *svc.topup_in_flight.lock().unwrap() = Some(InFlightTopUp {
+        fut: reverted.shared(),
+        pool_id: PoolId::from([0x5A; 32]),
+        funder: TopUpFunder::Recovery,
+    });
     // The replacement open in flight records the new pool as the current one.
     let store = Arc::clone(&svc.store);
     let replacement: BoxFuture<'static, OpenOutcome> = Box::pin(async move {
@@ -2803,21 +2559,20 @@ fn never_landing() -> SharedTopUp {
 
 /// A recovery top-up for the tracked pool does not join a refill `topUp` for
 /// the pool the store replaced: that `topUp` escrows into the old pool. The
-/// call fails at once as a local fault and claims none of the refill (#2496).
+/// call fails at once as a local fault (#2496).
 #[tokio::test]
 async fn a_recovery_does_not_join_a_top_up_for_another_pool() {
     let asserter = alloy::providers::mock::Asserter::new();
     let svc = recovery_service(&asserter, 4_000_000);
-    *svc.topup_in_flight.lock().unwrap() = Some(InFlightTopUp::new(
-        never_landing(),
-        REPLACED,
-        U256::from(6_000_000u64),
-        TopUpFunder::Refill,
-    ));
+    *svc.topup_in_flight.lock().unwrap() = Some(InFlightTopUp {
+        fut: never_landing(),
+        pool_id: REPLACED,
+        funder: TopUpFunder::Refill,
+    });
 
     // `now_or_never`: the call fails on its first poll, with no time passing.
     let err = svc
-        .top_up_pool_by(U256::from(6_000_000u64))
+        .top_up_pool()
         .now_or_never()
         .expect("the call fails at once")
         .expect_err("the slot holds a topUp for another pool");
@@ -2831,11 +2586,6 @@ async fn a_recovery_does_not_join_a_top_up_for_another_pool() {
     let slot = svc.topup_in_flight.lock().unwrap();
     let in_flight = slot.as_ref().expect("the old pool's topUp holds the slot");
     assert_eq!(in_flight.pool_id, REPLACED, "no topUp was spawned");
-    assert_eq!(
-        in_flight.unclaimed,
-        U256::from(6_000_000u64),
-        "the recovery claimed nothing"
-    );
 }
 
 /// A fill on the tracked pool does not wait on a sibling's recovery top-up for
@@ -2845,12 +2595,11 @@ async fn a_recovery_does_not_join_a_top_up_for_another_pool() {
 async fn a_fill_does_not_wait_on_a_siblings_recovery_for_another_pool() {
     let asserter = alloy::providers::mock::Asserter::new();
     let svc = recovery_service(&asserter, 4_000_000);
-    *svc.topup_in_flight.lock().unwrap() = Some(InFlightTopUp::new(
-        never_landing(),
-        REPLACED,
-        U256::from(6_000_000u64),
-        TopUpFunder::Recovery,
-    ));
+    *svc.topup_in_flight.lock().unwrap() = Some(InFlightTopUp {
+        fut: never_landing(),
+        pool_id: REPLACED,
+        funder: TopUpFunder::Recovery,
+    });
 
     let err = svc
         .recover_pool(U256::from(4_000_000u64))
@@ -2905,36 +2654,35 @@ async fn the_reclaim_sweep_drops_a_pool_someone_else_reclaimed() {
 
 /// A pool that already holds its working deposit and still accepts funds
 /// settles: the upstreams have not seen the deposit yet, so the step returns
-/// it and the fill's settle window asks them again. Only a gas estimate runs.
+/// it and the fill's settle window asks them again. Only a pool read runs.
 #[tokio::test]
 async fn a_full_open_pool_settles_without_a_top_up() {
     let asserter = alloy::providers::mock::Asserter::new();
-    asserter.push_success(&alloy::primitives::U64::from(50_000u64));
+    push(
+        &asserter,
+        vec![pool_reply(
+            Address::repeat_byte(1),
+            PaymentPool::Status::Open,
+        )],
+    );
     let svc = recovery_service(&asserter, 10_000_000);
     let stepped = svc
         .recover_pool(U256::from(10_000_000u64))
         .await
-        .expect("the estimate answers");
+        .expect("the read answers");
     assert_eq!(stepped, Recovery::ToppedUp(U256::from(10_000_000u64)));
-    assert!(asserter.read_q().is_empty(), "the estimate ran");
+    assert!(asserter.read_q().is_empty(), "the read ran");
 }
 
 /// A pool that already holds its working deposit but is closing or closed
-/// still needs a replacement: the `topUp` estimate reverts `PoolNotOpen`, and
-/// the step goes on to open a new pool.
+/// still needs a replacement: the step reads its status, and goes on to open a
+/// new pool.
 #[tokio::test]
 async fn a_full_closing_pool_is_replaced() {
-    let selector = alloy::primitives::keccak256("PoolNotOpen()");
-    let revert = format!("0x{}", alloy::primitives::hex::encode(&selector[..4]));
-    let asserter = alloy::providers::mock::Asserter::new();
-    asserter.push_failure(
-        serde_json::from_value::<alloy_json_rpc::ErrorPayload>(serde_json::json!({
-            "code": 3,
-            "message": "execution reverted",
-            "data": revert,
-        }))
-        .unwrap(),
-    );
+    let asserter = script(vec![pool_reply(
+        Address::repeat_byte(1),
+        PaymentPool::Status::Closing,
+    )]);
     let svc = recovery_service(&asserter, 10_000_000);
     // The replacement open the step joins records the new pool as current.
     let opened = PoolId::from([0x6B; 32]);
@@ -2962,7 +2710,7 @@ async fn a_full_closing_pool_is_replaced() {
             opened,
         })
     );
-    assert!(asserter.read_q().is_empty(), "the estimate ran");
+    assert!(asserter.read_q().is_empty(), "the read ran");
 }
 
 /// A sweep `reclaim` whose receipt read errors may still mine, so the
@@ -3014,7 +2762,15 @@ async fn an_unreadable_sweep_reclaim_receipt_logs_the_tx() -> anyhow::Result<()>
         .finish();
     {
         let _guard = tracing::subscriber::set_default(subscriber);
-        reclaim_once(&contract, &store, DEPLOYMENT, owner, &metrics).await;
+        reclaim_once(
+            &contract,
+            &store,
+            DEPLOYMENT,
+            owner,
+            &LivePools::default(),
+            &metrics,
+        )
+        .await;
     }
 
     let text = String::from_utf8(
@@ -3106,7 +2862,15 @@ async fn sweep_with_a_failed_reclaim_send(
         .finish();
     {
         let _guard = tracing::subscriber::set_default(subscriber);
-        reclaim_once(&contract, &store, DEPLOYMENT, owner, &metrics).await;
+        reclaim_once(
+            &contract,
+            &store,
+            DEPLOYMENT,
+            owner,
+            &LivePools::default(),
+            &metrics,
+        )
+        .await;
     }
 
     let text = String::from_utf8(
@@ -3323,6 +3087,18 @@ enum Reply {
     NonceTooLow,
 }
 
+/// The JSON-RPC error of a call that reverts with the custom error named by
+/// `signature`.
+fn revert_payload(signature: &str) -> alloy_json_rpc::ErrorPayload {
+    let selector = alloy::primitives::keccak256(signature);
+    serde_json::from_value(serde_json::json!({
+        "code": 3,
+        "message": "execution reverted",
+        "data": format!("0x{}", alloy::primitives::hex::encode(&selector[..4])),
+    }))
+    .unwrap()
+}
+
 /// Push `replies` onto `asserter`, in order.
 fn push(asserter: &alloy::providers::mock::Asserter, replies: Vec<Reply>) {
     for reply in replies {
@@ -3335,17 +3111,7 @@ fn push(asserter: &alloy::providers::mock::Asserter, replies: Vec<Reply>) {
             Reply::Sent(tx) => asserter.push_success(&tx),
             Reply::Call(bytes) => asserter.push_success(&bytes),
             Reply::Fault => asserter.push_failure_msg("transient rpc fault"),
-            Reply::Reverts(signature) => {
-                let selector = alloy::primitives::keccak256(signature);
-                asserter.push_failure(
-                    serde_json::from_value::<alloy_json_rpc::ErrorPayload>(serde_json::json!({
-                        "code": 3,
-                        "message": "execution reverted",
-                        "data": format!("0x{}", alloy::primitives::hex::encode(&selector[..4])),
-                    }))
-                    .unwrap(),
-                );
-            }
+            Reply::Reverts(signature) => asserter.push_failure(revert_payload(signature)),
             Reply::NonceTooLow => asserter.push_failure(
                 serde_json::from_value::<alloy_json_rpc::ErrorPayload>(serde_json::json!({
                     "code": -32003,
@@ -3483,7 +3249,7 @@ fn hashed() -> OpenUnconfirmed {
 fn opened_pool(landed: Landed) -> Option<Box<OpenedPool>> {
     match landed {
         Landed::Opened(opened) => Some(opened),
-        Landed::Adopted => None,
+        Landed::Adopted(_) => None,
     }
 }
 
@@ -3768,7 +3534,10 @@ async fn a_spent_nonce_adopts_the_pool_the_open_bought() {
     let landed = settle(replies, hashed(), &store, owner, &metrics)
         .await
         .expect("the adoption settles the open");
-    assert!(matches!(landed, Landed::Adopted), "{landed:?}");
+    assert!(
+        matches!(landed, Landed::Adopted(adopted) if adopted == pool_id),
+        "{landed:?}"
+    );
     assert_eq!(
         store
             .get_by_owner(DEPLOYMENT, owner)
@@ -3824,7 +3593,10 @@ async fn a_replacement_open_settles_onto_the_new_pool() {
     )
     .await
     .expect("the replacement settles");
-    assert!(matches!(landed, Landed::Adopted), "{landed:?}");
+    assert!(
+        matches!(landed, Landed::Adopted(adopted) if adopted == opened),
+        "{landed:?}"
+    );
     assert_eq!(
         store
             .get_by_owner(DEPLOYMENT, owner)
@@ -4055,6 +3827,7 @@ async fn a_transport_failed_open_adopts_its_pool_once_the_nonce_is_spent() {
         svc.open_in_flight.lock().unwrap().is_none(),
         "the open task released the slot"
     );
+    assert!(svc.live_pools.saw(pool_id), "the adopted pool is known");
     assert!(!*svc.open_hold.held.borrow(), "the hold is released");
     assert_eq!(open_unresolved(&svc.metrics), 0);
     assert_eq!(
@@ -4148,11 +3921,20 @@ fn pin_ctx_signs_with_the_node_key() {
 /// [`SCRIPTED_TX`](decdn_incentive::test_rpc::SCRIPTED_TX) and never mines
 /// it: a transaction dropped from the mempool.
 fn never_mining_service(owner: Address) -> BuyerPoolService<impl Provider + Clone + 'static> {
-    let contract = PaymentPool::new(
-        DEPLOYMENT.payment_pool,
-        decdn_incentive::test_rpc::ScriptedRpc::parked_receipt().provider(),
-    );
-    let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
+    scripted_service(
+        &decdn_incentive::test_rpc::ScriptedRpc::parked_receipt(),
+        Arc::new(MemoryBuyerPoolStore::new()),
+        owner,
+    )
+}
+
+/// A service whose `contract` talks to `rpc`, which records every send.
+fn scripted_service(
+    rpc: &decdn_incentive::test_rpc::ScriptedRpc,
+    store: Arc<dyn BuyerPoolStore>,
+    owner: Address,
+) -> BuyerPoolService<impl Provider + Clone + 'static + use<>> {
+    let contract = PaymentPool::new(DEPLOYMENT.payment_pool, rpc.clone().provider());
     mocked_service_on(contract, store, signer(), owner)
 }
 
@@ -4186,13 +3968,16 @@ async fn an_open_that_never_mines_lapses_into_the_held_slot() {
 /// low-water refill would send a second `topUp` (#2433).
 #[tokio::test(start_paused = true)]
 async fn a_top_up_that_never_mines_keeps_the_top_up_slot() {
-    let svc = never_mining_service(Address::repeat_byte(1));
+    let owner = Address::repeat_byte(1);
+    let svc =
+        scripted_service(
+            &decdn_incentive::test_rpc::ScriptedRpc::parked_receipt()
+                .answering_calls([pool_holding(owner, ROW_DEPOSIT, 0)]),
+            store_tracking(owner, TOPPED),
+            owner,
+        );
     let (shared, claim) = svc
-        .join_or_spawn_topup(
-            PoolId::from([0xAA; 32]),
-            U256::from(1_000u64),
-            TopUpFunder::Refill,
-        )
+        .join_or_spawn_topup(TOPPED, TopUpFunder::Refill)
         .unwrap();
     assert_eq!(claim, TopUpClaim::Spawned);
     assert!(
@@ -4206,14 +3991,10 @@ async fn a_top_up_that_never_mines_keeps_the_top_up_slot() {
         "the topUp task still holds the slot"
     );
     let (_, again) = svc
-        .join_or_spawn_topup(
-            PoolId::from([0xAA; 32]),
-            U256::from(1_000u64),
-            TopUpFunder::Refill,
-        )
+        .join_or_spawn_topup(TOPPED, TopUpFunder::Refill)
         .unwrap();
     assert!(
-        matches!(again, TopUpClaim::Joined { .. }),
+        matches!(again, TopUpClaim::Joined(_)),
         "a refill meanwhile joins the held topUp instead of sending a second one"
     );
 }
@@ -4226,22 +4007,65 @@ const TOPPED: PoolId = PoolId::repeat_byte(0xAA);
 /// The deposit the settle tests' pool row records.
 const ROW_DEPOSIT: u64 = 10_000_000;
 
+/// The spend that row records: what is left is below the low-water mark, so
+/// both a refill and a recovery step find [`ROW_SPEND`] to add.
+const ROW_SPEND: u64 = 9_000_000;
+
 /// The amount every settle test's `topUp` requests.
 const TOP_UP: u64 = 1_000;
 
-/// A store whose row tracks `pool_id` for `owner` at [`ROW_DEPOSIT`].
-fn store_tracking(owner: Address, pool_id: PoolId) -> Arc<dyn BuyerPoolStore> {
-    let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
-    store
-        .record(&BuyerPoolState::new(
+/// A row that tracks `pool_id` for `owner` at [`ROW_DEPOSIT`], with `spent` on
+/// one lane.
+fn row_with_spend(owner: Address, pool_id: PoolId, spent: u64) -> BuyerPoolState {
+    let mut row = BuyerPoolState::new(
+        pool_id,
+        DEPLOYMENT,
+        owner,
+        Address::repeat_byte(2),
+        U256::from(ROW_DEPOSIT),
+    );
+    row.advance_lane(
+        LaneKey {
             pool_id,
-            DEPLOYMENT,
-            owner,
-            Address::repeat_byte(2),
-            U256::from(ROW_DEPOSIT),
-        ))
-        .unwrap();
+            signer: owner,
+            provider: Address::repeat_byte(3),
+        },
+        U256::from(1_000u64),
+        U256::from(spent),
+    )
+    .unwrap();
+    row
+}
+
+/// A store whose row tracks `pool_id` for `owner` at [`ROW_DEPOSIT`], with
+/// [`ROW_SPEND`] spent.
+fn store_tracking(owner: Address, pool_id: PoolId) -> Arc<dyn BuyerPoolStore> {
+    store_with(&row_with_spend(owner, pool_id, ROW_SPEND))
+}
+
+/// A store that holds `row`.
+fn store_with(row: &BuyerPoolState) -> Arc<dyn BuyerPoolStore> {
+    let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
+    store.record(row).unwrap();
     store
+}
+
+/// The deposit `store`'s row for `owner` records.
+fn row_deposit(store: &Arc<dyn BuyerPoolStore>, owner: Address) -> Option<U256> {
+    store
+        .get_by_owner(DEPLOYMENT, owner)
+        .unwrap()
+        .map(|row| row.deposit)
+}
+
+/// The `getPool` answer for `owner`'s open pool, which holds `deposit` and
+/// paid out `redeemed`.
+fn pool_holding(owner: Address, deposit: u64, redeemed: u64) -> alloy::primitives::Bytes {
+    use alloy::sol_types::SolValue;
+
+    let mut pool = onchain_pool(owner, PaymentPool::Status::Open, deposit);
+    pool.totalRedeemed = redeemed;
+    pool.abi_encode().into()
 }
 
 /// A mined `topUp` receipt for `tx` whose `PoolToppedUp` log, emitted by the
@@ -4300,6 +4124,8 @@ fn scripted_handles(
         owner,
         deployment: DEPLOYMENT,
         payment_pool_addr: Address::ZERO,
+        working_deposit: U256::from(10_000_000u64),
+        live_pools: LivePools::default(),
         metrics: metrics(),
         hold: SlotHold::top_up(),
     }
@@ -4569,6 +4395,55 @@ async fn a_re_send_into_a_closed_pool_ends_the_settle() {
     assert!(err.downcast_ref::<TopUpUnconfirmed>().is_none(), "{err:#}");
 }
 
+/// A settle that ends because one block shows the pool closed gets the same
+/// second read as a refused first send. Only when that read shows the pool
+/// closing too does the error replace it.
+#[tokio::test(start_paused = true)]
+async fn a_settle_into_a_closed_pool_reads_the_pool_again() {
+    let owner = Address::repeat_byte(1);
+    for (then, replaces) in [
+        (PaymentPool::Status::Open, false),
+        (PaymentPool::Status::Closing, true),
+    ] {
+        let store = store_tracking(owner, TOPPED);
+        let (svc, asserter, shared) =
+            spawn_hashless_top_up(&store, owner, TopUpFunder::Recovery).await;
+        push(
+            &asserter,
+            vec![
+                Reply::Block(100),
+                Reply::Nonce(5),
+                Reply::Nonce(5),
+                Reply::Reverts(POOL_NOT_OPEN),
+                // The settle's own read, at one block.
+                Reply::Block(100),
+                Reply::Nonce(5),
+                pool_reply(owner, PaymentPool::Status::Closing),
+                // The read that decides.
+                pool_reply(owner, then),
+            ],
+        );
+        let err = tokio::time::timeout(SETTLE_TEST_BOUND, shared)
+            .await
+            .expect("the settle ends")
+            .expect_err("the pool takes no funds");
+        assert_eq!(
+            err.downcast_ref::<PoolNotOpen>().is_some(),
+            replaces,
+            "replaces={replaces}: {err:#}"
+        );
+        assert!(
+            asserter.read_q().is_empty(),
+            "replaces={replaces}: every read ran"
+        );
+        assert!(
+            svc.topup_in_flight.lock().unwrap().is_none(),
+            "replaces={replaces}"
+        );
+        assert_eq!(row_deposit(&store, owner), Some(U256::from(ROW_DEPOSIT)));
+    }
+}
+
 /// The original `topUp` can mine while the pool is still open, after the tick
 /// read its nonce vacant and before the re-send's estimate saw the pool
 /// closed. The confirming read then finds the nonce spent, so the settle does
@@ -4637,7 +4512,7 @@ async fn a_dropped_top_up_is_re_sent_at_its_nonce_and_credited_once() {
 
     let owner = Address::repeat_byte(1);
     let store = store_tracking(owner, TOPPED);
-    let rpc = ScriptedRpc::dropped(100);
+    let rpc = ScriptedRpc::dropped(100).answering_calls([pool_holding(owner, ROW_DEPOSIT, 0)]);
     let svc = mocked_service_on(
         PaymentPool::new(DEPLOYMENT.payment_pool, rpc.clone().provider()),
         Arc::clone(&store),
@@ -4645,7 +4520,7 @@ async fn a_dropped_top_up_is_re_sent_at_its_nonce_and_credited_once() {
         owner,
     );
     let (shared, claim) = svc
-        .join_or_spawn_topup(TOPPED, U256::from(TOP_UP), TopUpFunder::Refill)
+        .join_or_spawn_topup(TOPPED, TopUpFunder::Refill)
         .unwrap();
     assert_eq!(claim, TopUpClaim::Spawned);
 
@@ -4752,25 +4627,23 @@ async fn spawn_hashless_top_up(
     alloy::providers::mock::Asserter,
     SharedTopUp,
 ) {
-    let asserter = script(vec![Reply::Nonce(5)]);
+    let asserter = script(vec![deposit_reply(owner, ROW_DEPOSIT), Reply::Nonce(5)]);
     let svc = mocked_service_on(
         bare_pool_contract(asserter.clone()),
         Arc::clone(store),
         signer(),
         owner,
     );
-    let (shared, claim) = svc
-        .join_or_spawn_topup(TOPPED, U256::from(TOP_UP), funder)
-        .unwrap();
+    let (shared, claim) = svc.join_or_spawn_topup(TOPPED, funder).unwrap();
     assert_eq!(claim, TopUpClaim::Spawned);
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert!(svc.topup_hold.is_held(), "the settle holds the slot");
     assert_eq!(topup_unresolved(&svc.metrics), 1);
     let (_, again) = svc
-        .join_or_spawn_topup(TOPPED, U256::from(TOP_UP), TopUpFunder::Refill)
+        .join_or_spawn_topup(TOPPED, TopUpFunder::Refill)
         .unwrap();
     assert!(
-        matches!(again, TopUpClaim::Joined { .. }),
+        matches!(again, TopUpClaim::Joined(_)),
         "the settling topUp holds the slot"
     );
     (svc, asserter, shared)
@@ -4803,6 +4676,7 @@ async fn a_settled_top_up_credits_the_row_once() {
         TopUpLanded {
             new_deposit: U256::from(ROW_DEPOSIT + TOP_UP),
             added: U256::from(TOP_UP),
+            sent: true,
         }
     );
     assert!(asserter.read_q().is_empty(), "every scripted read was made");
@@ -4841,8 +4715,10 @@ async fn a_settled_top_up_that_escrowed_nothing_frees_the_slot() {
         deposit_reply(owner, ROW_DEPOSIT),
     ];
     for nonce in 6..6 + u64::from(MAX_TOPUP_NONCE_LOST_RETRIES) {
-        // Each fresh `topUp` loses its nonce to another transaction too.
+        // Each fresh `topUp` reads the pool again, and loses its nonce to
+        // another transaction too.
         replies.extend([
+            deposit_reply(owner, ROW_DEPOSIT),
             Reply::Nonce(nonce),
             Reply::NonceTooLow,
             Reply::Block(100 + nonce),
@@ -4887,6 +4763,8 @@ async fn a_top_up_whose_nonce_a_redemption_took_is_sent_again() {
     let owner = Address::repeat_byte(1);
     let store = store_tracking(owner, TOPPED);
     let asserter = script(vec![
+        // The read that precedes every `topUp`.
+        deposit_reply(owner, ROW_DEPOSIT),
         // The `topUp` reads pending nonce 5, and a redemption mines at it first.
         Reply::Nonce(5),
         Reply::NonceTooLow,
@@ -4894,8 +4772,10 @@ async fn a_top_up_whose_nonce_a_redemption_took_is_sent_again() {
         Reply::Block(100),
         Reply::Nonce(6),
         deposit_reply(owner, ROW_DEPOSIT),
-        // The fresh `topUp` reads pending nonce 6. Its submit then meets the
-        // empty queue, a transport failure, so it settles with no hash.
+        // The fresh `topUp` reads the pool again, then pending nonce 6. Its
+        // submit then meets the empty queue, a transport failure, so it
+        // settles with no hash.
+        deposit_reply(owner, ROW_DEPOSIT),
         Reply::Nonce(6),
     ]);
     let svc = mocked_service_on(
@@ -4905,7 +4785,7 @@ async fn a_top_up_whose_nonce_a_redemption_took_is_sent_again() {
         owner,
     );
     let (shared, claim) = svc
-        .join_or_spawn_topup(TOPPED, U256::from(TOP_UP), TopUpFunder::Recovery)
+        .join_or_spawn_topup(TOPPED, TopUpFunder::Recovery)
         .unwrap();
     assert_eq!(claim, TopUpClaim::Spawned);
 
@@ -4942,6 +4822,7 @@ async fn a_top_up_whose_nonce_a_redemption_took_is_sent_again() {
         TopUpLanded {
             new_deposit: U256::from(ROW_DEPOSIT + TOP_UP),
             added: U256::from(TOP_UP),
+            sent: true,
         }
     );
     assert!(asserter.read_q().is_empty(), "every scripted read was made");
@@ -4965,8 +4846,8 @@ async fn a_top_up_whose_nonce_a_redemption_took_is_sent_again() {
 }
 
 /// A funding recovery step that finds the top-up slot held by a settle fails
-/// at once as a local fault: it neither waits out the settle nor joins it, so
-/// it claims none of the refill's amount and sends no `topUp` (#2494).
+/// at once as a local fault: it neither waits out the settle nor joins it, and
+/// sends no `topUp` (#2494).
 #[tokio::test(start_paused = true)]
 async fn a_settling_top_up_refuses_a_recovery_at_once() {
     let owner = Address::repeat_byte(1);
@@ -4975,7 +4856,7 @@ async fn a_settling_top_up_refuses_a_recovery_at_once() {
 
     // `now_or_never`: the call fails on its first poll, with no time passing.
     let err = svc
-        .top_up_pool_by(U256::from(TOP_UP))
+        .top_up_pool()
         .now_or_never()
         .expect("the call fails at once")
         .expect_err("the slot is held");
@@ -4988,11 +4869,6 @@ async fn a_settling_top_up_refuses_a_recovery_at_once() {
         in_flight.funder,
         TopUpFunder::Refill,
         "no topUp was spawned"
-    );
-    assert_eq!(
-        in_flight.unclaimed,
-        U256::from(TOP_UP),
-        "the recovery claimed nothing"
     );
 }
 
@@ -5021,26 +4897,7 @@ async fn a_recovery_waiting_on_a_settling_sibling_fails_at_once() {
 #[tokio::test(start_paused = true)]
 async fn a_recovery_fails_at_once_while_a_refill_settles() {
     let owner = Address::repeat_byte(1);
-    let mut row = BuyerPoolState::new(
-        TOPPED,
-        DEPLOYMENT,
-        owner,
-        Address::repeat_byte(2),
-        U256::from(ROW_DEPOSIT),
-    );
-    // Spend on one lane, so the step has headroom to add.
-    row.advance_lane(
-        LaneKey {
-            pool_id: TOPPED,
-            signer: owner,
-            provider: Address::repeat_byte(3),
-        },
-        U256::from(1_000u64),
-        U256::from(1_000_000u64),
-    )
-    .unwrap();
-    let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
-    store.record(&row).unwrap();
+    let store = store_tracking(owner, TOPPED);
     let (svc, asserter, _shared) = spawn_hashless_top_up(&store, owner, TopUpFunder::Refill).await;
 
     let err = svc
@@ -5058,13 +4915,12 @@ async fn a_recovery_fails_at_once_while_a_refill_settles() {
 }
 
 /// A funding recovery step that joined a refill before its settle began
-/// keeps waiting, and gets the settled outcome with the refill's amount as
-/// its own.
+/// keeps waiting, and shares the settled outcome.
 #[tokio::test(start_paused = true)]
 async fn a_recovery_joined_before_the_settle_gets_its_outcome() {
     let owner = Address::repeat_byte(1);
     let store = store_tracking(owner, TOPPED);
-    let asserter = script(vec![Reply::Nonce(5)]);
+    let asserter = script(vec![deposit_reply(owner, ROW_DEPOSIT), Reply::Nonce(5)]);
     let svc = mocked_service_on(
         bare_pool_contract(asserter.clone()),
         Arc::clone(&store),
@@ -5072,25 +4928,14 @@ async fn a_recovery_joined_before_the_settle_gets_its_outcome() {
         owner,
     );
     let (_refill, claim) = svc
-        .join_or_spawn_topup(TOPPED, U256::from(TOP_UP), TopUpFunder::Refill)
+        .join_or_spawn_topup(TOPPED, TopUpFunder::Refill)
         .unwrap();
     assert_eq!(claim, TopUpClaim::Spawned);
 
     // The first poll joins the refill; its task has not run yet.
-    let recovery = svc.top_up_pool_by(U256::from(TOP_UP));
+    let recovery = svc.top_up_pool();
     tokio::pin!(recovery);
     assert!((&mut recovery).now_or_never().is_none(), "the join waits");
-    assert_eq!(
-        svc.topup_in_flight
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .unclaimed,
-        U256::ZERO,
-        "the recovery claimed the refill's amount"
-    );
-
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(topup_unresolved(&svc.metrics), 1, "the settle began");
     push(
@@ -5110,6 +4955,7 @@ async fn a_recovery_joined_before_the_settle_gets_its_outcome() {
         TopUpLanded {
             new_deposit: U256::from(ROW_DEPOSIT + TOP_UP),
             added: U256::from(TOP_UP),
+            sent: true,
         }
     );
     assert_eq!(topup_unresolved(&svc.metrics), 0);
@@ -5179,6 +5025,1114 @@ async fn a_row_replaced_mid_settle_leaves_the_escrow_untracked() {
     );
     assert_eq!(counter(&svc.metrics, "decdn_buyer_topup_ok_total"), 0);
     assert_eq!(counter(&svc.metrics, "decdn_buyer_topup_failure_total"), 1);
+}
+
+// ---- a transaction is sent only after the store took a write -----------
+
+/// A store that still reads `row` and refuses every write.
+fn refusing_writes(row: Option<&BuyerPoolState>) -> Arc<dyn BuyerPoolStore> {
+    let inner = MemoryBuyerPoolStore::new();
+    if let Some(row) = row {
+        inner.record(row).unwrap();
+    }
+    Arc::new(WriteOnlyFault(inner, SeedAnswer::Fault))
+}
+
+/// Run `svc`'s funding task to its end, if one is in flight.
+async fn finish_top_up<P: Provider + Clone + 'static>(svc: &BuyerPoolService<P>) {
+    let in_flight = svc
+        .topup_in_flight
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|in_flight| in_flight.fut.clone());
+    if let Some(fut) = in_flight {
+        let _ended = tokio::time::timeout(SETTLE_TEST_BOUND, fut).await;
+    }
+}
+
+/// The amounts of the `topUp`s `rpc` answered, in order.
+fn sent_top_ups(rpc: &decdn_incentive::test_rpc::ScriptedRpc) -> Vec<u64> {
+    use alloy::sol_types::SolCall;
+
+    rpc.sent_inputs()
+        .iter()
+        .map(|input| {
+            PaymentPool::topUpCall::abi_decode(input)
+                .expect("every send is a topUp")
+                .additionalDeposit
+        })
+        .collect()
+}
+
+/// A refill writes the store before it sends, so a store that refuses writes
+/// costs no `topUp`, on the first reuse or on any later one.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_refuses_writes_sends_no_refill() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    let owner = Address::repeat_byte(1);
+    let row = row_with_spend(owner, TOPPED, ROW_SPEND);
+    let pool = pool_holding(owner, ROW_DEPOSIT, 0);
+    let rpc = ScriptedRpc::parked_receipt().answering_calls([pool.clone(), pool]);
+    let svc = scripted_service(&rpc, refusing_writes(Some(&row)), owner);
+
+    for reuse in 1..=2 {
+        svc.spawn_refill_if_low(&row);
+        finish_top_up(&svc).await;
+        assert_eq!(sent_top_ups(&rpc), Vec::<u64>::new(), "reuse {reuse}");
+        assert!(
+            svc.topup_in_flight.lock().unwrap().is_none(),
+            "reuse {reuse}: the slot is free"
+        );
+        assert_eq!(
+            counter(&svc.metrics, "decdn_buyer_topup_failure_total"),
+            reuse
+        );
+    }
+    assert!(rpc.calls_drained(), "each refill read the pool");
+}
+
+/// A funding recovery step on a store that refuses writes fails and sends no
+/// `topUp`.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_refuses_writes_sends_no_recovery_top_up() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    let owner = Address::repeat_byte(1);
+    let row = row_with_spend(owner, TOPPED, ROW_SPEND);
+    let rpc = ScriptedRpc::parked_receipt().answering_calls([pool_holding(owner, ROW_DEPOSIT, 0)]);
+    let svc = scripted_service(&rpc, refusing_writes(Some(&row)), owner);
+
+    let stepped =
+        tokio::time::timeout(SETTLE_TEST_BOUND, svc.recover_pool(U256::from(ROW_DEPOSIT))).await;
+    assert_eq!(sent_top_ups(&rpc), Vec::<u64>::new());
+    let err = stepped
+        .expect("the step ends")
+        .expect_err("the store refuses the write");
+    assert!(format!("{err:#}").contains("disk full"), "{err:#}");
+    assert!(err.downcast_ref::<EscrowedUntracked>().is_none(), "{err:#}");
+}
+
+/// An open proves that the store takes a write before it sends, so misses on a
+/// store that refuses writes send no `openPool`. The refusal is this node's own
+/// fault, metered and logged once per miss.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_refuses_writes_sends_no_open() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    let owner = Address::repeat_byte(1);
+    let rpc = ScriptedRpc::parked_receipt();
+    let svc = scripted_service(&rpc, refusing_writes(None), owner);
+
+    for miss in 1..=2 {
+        let err = svc
+            .open_or_reuse_pool(Address::repeat_byte(3), Duration::from_secs(30))
+            .await
+            .expect_err("the store refuses the write");
+        assert_eq!(rpc.sent_nonces(), Vec::<u64>::new(), "miss {miss}");
+        assert!(format!("{err:#}").contains("disk full"), "{err:#}");
+        assert!(err.downcast_ref::<OpenReported>().is_some(), "{err:#}");
+        assert!(err.downcast_ref::<LocalPullFault>().is_some(), "{err:#}");
+        assert_eq!(
+            counter(&svc.metrics, "decdn_node_pull_pool_open_failures_total"),
+            miss
+        );
+    }
+}
+
+/// A recovery step that finds its pool closing opens a replacement, and the
+/// same rule holds for that open: a store that refuses writes sends nothing.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_refuses_writes_sends_no_replacement_open() {
+    use alloy::sol_types::SolValue;
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    let owner = Address::repeat_byte(1);
+    let row = row_with_spend(owner, TOPPED, ROW_SPEND);
+    let closing = onchain_pool(owner, PaymentPool::Status::Closing, ROW_DEPOSIT);
+    let rpc = ScriptedRpc::parked_receipt().answering_calls([closing.abi_encode().into()]);
+    let svc = scripted_service(&rpc, refusing_writes(Some(&row)), owner);
+
+    let stepped =
+        tokio::time::timeout(SETTLE_TEST_BOUND, svc.recover_pool(U256::from(ROW_DEPOSIT))).await;
+    assert_eq!(rpc.sent_nonces(), Vec::<u64>::new());
+    let err = stepped
+        .expect("the step ends")
+        .expect_err("the store refuses the write");
+    assert!(format!("{err:#}").contains("disk full"), "{err:#}");
+    assert!(err.downcast_ref::<OpenReported>().is_some(), "{err:#}");
+}
+
+/// A `topUp` needs the pool's state first: a read that never answers and a
+/// pool of another owner each send nothing and leave the row as it is.
+#[tokio::test(start_paused = true)]
+async fn a_pool_that_does_not_read_gets_no_top_up() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    let owner = Address::repeat_byte(1);
+    for (case, calls) in [
+        ("no answer", vec![]),
+        (
+            "another owner",
+            vec![pool_holding(Address::repeat_byte(9), 50_000_000, 0)],
+        ),
+    ] {
+        let store = store_tracking(owner, TOPPED);
+        let rpc = ScriptedRpc::parked_receipt().answering_calls(calls);
+        let svc = scripted_service(&rpc, Arc::clone(&store), owner);
+        let stepped =
+            tokio::time::timeout(SETTLE_TEST_BOUND, svc.recover_pool(U256::from(ROW_DEPOSIT)))
+                .await;
+        assert_eq!(sent_top_ups(&rpc), Vec::<u64>::new(), "{case}");
+        let err = stepped.expect(case).expect_err(case);
+        assert!(err.downcast_ref::<PoolNotOpen>().is_none(), "{err:#}");
+        assert_eq!(
+            row_deposit(&store, owner),
+            Some(U256::from(ROW_DEPOSIT)),
+            "{case}"
+        );
+        assert!(svc.topup_in_flight.lock().unwrap().is_none(), "{case}");
+    }
+}
+
+/// A deposit the chain holds and the row does not (a `topUp` that mined and
+/// was not credited) is credited once. It covers the recovery step's
+/// shortfall, so the step sends nothing and funds the fill with it.
+#[tokio::test(start_paused = true)]
+async fn an_uncredited_deposit_funds_the_step_without_a_top_up() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    let owner = Address::repeat_byte(1);
+    let store = store_tracking(owner, TOPPED);
+    let on_chain = ROW_DEPOSIT + ROW_SPEND;
+    let rpc = ScriptedRpc::parked_receipt().answering_calls([pool_holding(owner, on_chain, 0)]);
+    let svc = scripted_service(&rpc, Arc::clone(&store), owner);
+
+    let stepped =
+        tokio::time::timeout(SETTLE_TEST_BOUND, svc.recover_pool(U256::from(ROW_DEPOSIT))).await;
+    assert_eq!(sent_top_ups(&rpc), Vec::<u64>::new());
+    assert_eq!(
+        stepped.expect("the step ends").expect("the deposit counts"),
+        Recovery::ToppedUp(U256::from(on_chain))
+    );
+    assert_eq!(row_deposit(&store, owner), Some(U256::from(on_chain)));
+    assert_eq!(counter(&svc.metrics, "decdn_buyer_topup_ok_total"), 0);
+    assert_eq!(counter(&svc.metrics, "decdn_buyer_topup_failure_total"), 0);
+}
+
+/// An uncredited deposit that covers part of the shortfall lowers the `topUp`
+/// to the rest, sized with what the chain says the pool paid out. The caller
+/// gets both parts as added, and the row counts each once.
+#[tokio::test(start_paused = true)]
+async fn an_uncredited_deposit_lowers_the_top_up_to_the_rest() {
+    use decdn_incentive::test_rpc::{SCRIPTED_TX, ScriptedRpc};
+
+    const UNCREDITED: u64 = 4_000_000;
+    /// More than [`ROW_SPEND`]: a lane whose pull has not recorded it yet.
+    const REDEEMED: u64 = 9_500_000;
+    const REST: u64 = 10_000_000 - (ROW_DEPOSIT + UNCREDITED - REDEEMED);
+
+    let owner = Address::repeat_byte(1);
+    let store = store_tracking(owner, TOPPED);
+    let receipt = topped_up_receipt_from(DEPLOYMENT.payment_pool, SCRIPTED_TX, owner, REST, true);
+    let rpc = ScriptedRpc::mined(*receipt).answering_calls([pool_holding(
+        owner,
+        ROW_DEPOSIT + UNCREDITED,
+        REDEEMED,
+    )]);
+    let svc = scripted_service(&rpc, Arc::clone(&store), owner);
+
+    let landed = tokio::time::timeout(SETTLE_TEST_BOUND, svc.top_up_pool())
+        .await
+        .expect("the topUp ends")
+        .expect("the topUp lands");
+    assert_eq!(sent_top_ups(&rpc), vec![REST]);
+    assert_eq!(
+        landed,
+        TopUpLanded {
+            new_deposit: U256::from(ROW_DEPOSIT + UNCREDITED + REST),
+            added: U256::from(UNCREDITED + REST),
+            sent: true,
+        }
+    );
+    let row = store.get_by_owner(DEPLOYMENT, owner).unwrap().unwrap();
+    assert_eq!(row.deposit, landed.new_deposit, "each part counts once");
+    assert_eq!(
+        row.pool_spend(),
+        U256::from(ROW_SPEND),
+        "the chain's payout sizes the topUp and is not stored"
+    );
+}
+
+/// A funding task that finds its pool full adds nothing: it sends nothing,
+/// credits nothing and frees the slot.
+#[tokio::test(start_paused = true)]
+async fn a_top_up_whose_shortfall_is_gone_sends_nothing() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    let owner = Address::repeat_byte(1);
+    for funder in [TopUpFunder::Refill, TopUpFunder::Recovery] {
+        let store = store_with(&row_with_spend(owner, TOPPED, 0));
+        let rpc =
+            ScriptedRpc::parked_receipt().answering_calls([pool_holding(owner, ROW_DEPOSIT, 0)]);
+        let svc = scripted_service(&rpc, Arc::clone(&store), owner);
+        let (shared, claim) = svc.join_or_spawn_topup(TOPPED, funder).unwrap();
+        assert_eq!(claim, TopUpClaim::Spawned);
+        let landed = tokio::time::timeout(SETTLE_TEST_BOUND, shared).await;
+        assert_eq!(sent_top_ups(&rpc), Vec::<u64>::new(), "{funder:?}");
+        assert_eq!(
+            landed.expect("the task ends").expect("nothing failed"),
+            TopUpLanded {
+                new_deposit: U256::from(ROW_DEPOSIT),
+                added: U256::ZERO,
+                sent: false,
+            },
+            "{funder:?}"
+        );
+        assert_eq!(row_deposit(&store, owner), Some(U256::from(ROW_DEPOSIT)));
+        assert!(svc.topup_in_flight.lock().unwrap().is_none(), "{funder:?}");
+    }
+}
+
+/// A `topUp` that lost its nonce reads the pool again before the fresh one: a
+/// deposit that shows up in between is credited once, and nothing more is sent.
+#[tokio::test(start_paused = true)]
+async fn a_lost_nonce_reads_the_pool_again_before_a_fresh_top_up() {
+    let owner = Address::repeat_byte(1);
+    let store = store_tracking(owner, TOPPED);
+    let asserter = script(vec![
+        deposit_reply(owner, ROW_DEPOSIT),
+        Reply::Nonce(5),
+        Reply::NonceTooLow,
+        Reply::Block(100),
+        Reply::Nonce(6),
+        deposit_reply(owner, ROW_DEPOSIT),
+        // The read before the fresh `topUp`.
+        deposit_reply(owner, ROW_DEPOSIT + ROW_SPEND),
+    ]);
+    let svc = mocked_service_on(
+        bare_pool_contract(asserter.clone()),
+        Arc::clone(&store),
+        signer(),
+        owner,
+    );
+    let (shared, _) = svc
+        .join_or_spawn_topup(TOPPED, TopUpFunder::Recovery)
+        .unwrap();
+    let landed = tokio::time::timeout(SETTLE_TEST_BOUND, shared)
+        .await
+        .expect("no fresh topUp waits on the chain")
+        .unwrap();
+    assert_eq!(
+        landed,
+        TopUpLanded {
+            new_deposit: U256::from(ROW_DEPOSIT + ROW_SPEND),
+            added: U256::from(ROW_SPEND),
+            sent: false,
+        }
+    );
+    assert!(asserter.read_q().is_empty(), "every scripted read was made");
+    assert_eq!(row_deposit(&store, owner), Some(landed.new_deposit));
+}
+
+/// From a fifth of the working deposit on, a step tops the whole shortfall up.
+/// An overdrawn pool lacks its overdraft on top of the working deposit.
+#[tokio::test(start_paused = true)]
+async fn a_shortfall_from_a_fifth_on_is_topped_up_whole() {
+    use decdn_incentive::test_rpc::{SCRIPTED_TX, ScriptedRpc};
+
+    let owner = Address::repeat_byte(1);
+    for spent in [2_000_000, ROW_DEPOSIT, ROW_DEPOSIT + 500_000] {
+        let store = store_with(&row_with_spend(owner, TOPPED, spent));
+        let receipt =
+            topped_up_receipt_from(DEPLOYMENT.payment_pool, SCRIPTED_TX, owner, spent, true);
+        let rpc =
+            ScriptedRpc::mined(*receipt).answering_calls([pool_holding(owner, ROW_DEPOSIT, 0)]);
+        let svc = scripted_service(&rpc, Arc::clone(&store), owner);
+        let stepped =
+            tokio::time::timeout(SETTLE_TEST_BOUND, svc.recover_pool(U256::from(ROW_DEPOSIT)))
+                .await
+                .expect("the step ends")
+                .expect("the topUp lands");
+        assert_eq!(sent_top_ups(&rpc), vec![spent]);
+        let deposit = U256::from(ROW_DEPOSIT + spent);
+        assert_eq!(stepped, Recovery::ToppedUp(deposit));
+        assert_eq!(row_deposit(&store, owner), Some(deposit));
+    }
+}
+
+/// A closing pool is replaced at any shortfall, one below the minimum
+/// included.
+#[tokio::test(start_paused = true)]
+async fn a_closing_pool_with_a_small_shortfall_is_replaced() {
+    let owner = Address::repeat_byte(1);
+    let opened = PoolId::repeat_byte(0x6B);
+    let asserter = script(vec![pool_reply(owner, PaymentPool::Status::Closing)]);
+    let svc = mocked_service_on(
+        bare_pool_contract(asserter.clone()),
+        store_with(&row_with_spend(owner, TOPPED, 1)),
+        signer(),
+        owner,
+    );
+    script_replacement(&svc, owner, opened);
+
+    let stepped =
+        tokio::time::timeout(SETTLE_TEST_BOUND, svc.recover_pool(U256::from(ROW_DEPOSIT)))
+            .await
+            .expect("the step ends")
+            .expect("the step joins the replacement open");
+    assert_eq!(
+        stepped,
+        Recovery::Replaced(PoolReplaced {
+            closed: TOPPED,
+            opened,
+        })
+    );
+    assert!(asserter.read_q().is_empty(), "the read ran");
+}
+
+// ---- a recovery step decides from the chain's spend --------------------
+
+/// Run one funding recovery step on `svc` at the deposit its row holds.
+async fn step<P: Provider + Clone + 'static>(svc: &BuyerPoolService<P>) -> Result<Recovery> {
+    let seen = svc.pool_deposit().expect("a pool is tracked");
+    tokio::time::timeout(SETTLE_TEST_BOUND, svc.recover_pool(seen))
+        .await
+        .expect("the step ends")
+}
+
+/// A mined `topUp` receipt that credits `amount` to `owner`'s pool.
+fn scripted_top_up(owner: Address, amount: u64) -> alloy::rpc::types::TransactionReceipt {
+    *topped_up_receipt_from(
+        DEPLOYMENT.payment_pool,
+        decdn_incentive::test_rpc::SCRIPTED_TX,
+        owner,
+        amount,
+        true,
+    )
+}
+
+/// A row that missed its lanes' last progress writes knows less spend than the
+/// chain paid out. The step counts what the chain paid out before it decides,
+/// so it sends the whole shortfall: also when the row's own shortfall is below
+/// the minimum, and also when it is above it and smaller than the real one.
+#[tokio::test(start_paused = true)]
+async fn a_recovery_counts_what_the_chain_paid_out() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    let owner = Address::repeat_byte(1);
+    for (deposit, row_spend, redeemed, sent) in [
+        (ROW_DEPOSIT, 1_500_000, 9_200_000, 9_200_000),
+        (1_250_000, 250_000, 1_250_000, 10_000_000),
+    ] {
+        let mut row = row_with_spend(owner, TOPPED, row_spend);
+        row.deposit = U256::from(deposit);
+        let store = store_with(&row);
+        let rpc = ScriptedRpc::mined(scripted_top_up(owner, sent))
+            .answering_calls([pool_holding(owner, deposit, redeemed)]);
+        let svc = scripted_service(&rpc, Arc::clone(&store), owner);
+
+        let stepped =
+            tokio::time::timeout(SETTLE_TEST_BOUND, svc.recover_pool(U256::from(deposit))).await;
+        assert_eq!(sent_top_ups(&rpc), vec![sent], "deposit {deposit}");
+        assert_eq!(
+            stepped.expect("the step ends").expect("the topUp lands"),
+            Recovery::ToppedUp(U256::from(deposit + sent))
+        );
+        let row = store.get_by_owner(DEPLOYMENT, owner).unwrap().unwrap();
+        assert_eq!(row.deposit, U256::from(deposit + sent));
+        assert_eq!(
+            row.pool_spend(),
+            U256::from(row_spend),
+            "the chain's payout is not stored"
+        );
+    }
+}
+
+/// A shortfall below a fifth of the working deposit, with the chain's payout
+/// counted, sends nothing: the step settles at the deposit the pool holds.
+#[tokio::test(start_paused = true)]
+async fn a_shortfall_below_a_fifth_on_chain_sends_nothing() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    let owner = Address::repeat_byte(1);
+    let rpc = ScriptedRpc::parked_receipt().answering_calls([pool_holding(
+        owner,
+        ROW_DEPOSIT,
+        1_999_999,
+    )]);
+    let svc = scripted_service(
+        &rpc,
+        store_with(&row_with_spend(owner, TOPPED, 1_500_000)),
+        owner,
+    );
+    let stepped =
+        tokio::time::timeout(SETTLE_TEST_BOUND, svc.recover_pool(U256::from(ROW_DEPOSIT))).await;
+    assert_eq!(sent_top_ups(&rpc), Vec::<u64>::new());
+    assert!(rpc.calls_drained(), "the step read the pool");
+    assert_eq!(
+        stepped.expect("the step ends").expect("the pool is open"),
+        Recovery::ToppedUp(U256::from(ROW_DEPOSIT))
+    );
+    assert!(svc.topup_in_flight.lock().unwrap().is_none());
+}
+
+/// A mocked service for `owner` whose row spent `spent`, with the
+/// [`Asserter`](alloy::providers::mock::Asserter) that answers it `replies`.
+fn step_service(
+    owner: Address,
+    spent: u64,
+    replies: Vec<Reply>,
+) -> (
+    BuyerPoolService<impl Provider + Clone + 'static>,
+    alloy::providers::mock::Asserter,
+) {
+    let asserter = script(replies);
+    let svc = mocked_service_on(
+        bare_pool_contract(asserter.clone()),
+        store_with(&row_with_spend(owner, TOPPED, spent)),
+        signer(),
+        owner,
+    );
+    (svc, asserter)
+}
+
+/// One failed read is asked again, and the answer decides the step: a deposit
+/// the row missed is credited, also when the row alone needs nothing.
+#[tokio::test(start_paused = true)]
+async fn a_failed_pool_read_is_made_again() {
+    let owner = Address::repeat_byte(1);
+    for spent in [0, ROW_SPEND] {
+        let on_chain = ROW_DEPOSIT + ROW_SPEND;
+        let replies = vec![Reply::Fault, deposit_reply(owner, on_chain)];
+        let (svc, asserter) = step_service(owner, spent, replies);
+        assert_eq!(
+            step(&svc).await.expect("the second read answers"),
+            Recovery::ToppedUp(U256::from(on_chain)),
+            "spent {spent}"
+        );
+        assert!(asserter.read_q().is_empty(), "two reads");
+        assert_eq!(row_deposit(&svc.store, owner), Some(U256::from(on_chain)));
+    }
+}
+
+/// Two failed reads send nothing. When the row shows less than the smallest
+/// recovery top-up missing, the step settles at the row's deposit, so the fill
+/// asks the upstreams again. When the row shows more missing, the step fails.
+#[tokio::test(start_paused = true)]
+async fn a_pool_that_reads_twice_in_vain_settles_only_without_a_shortfall() {
+    let owner = Address::repeat_byte(1);
+    for (spent, settles) in [(0, true), (1_999_999, true), (2_000_000, false)] {
+        let (svc, asserter) = step_service(owner, spent, vec![Reply::Fault, Reply::Fault]);
+        let stepped = step(&svc).await;
+        assert!(asserter.read_q().is_empty(), "spent {spent}: two reads");
+        if settles {
+            assert_eq!(
+                stepped.expect("the row needs nothing"),
+                Recovery::ToppedUp(U256::from(ROW_DEPOSIT)),
+                "spent {spent}"
+            );
+        } else {
+            let err = stepped.expect_err("the row lacks a top-up");
+            assert!(format!("{err:#}").contains("read the pool"), "{err:#}");
+            assert!(err.downcast_ref::<PoolNotOpen>().is_none(), "{err:#}");
+        }
+        assert_eq!(
+            counter(&svc.metrics, "decdn_buyer_topup_failure_total"),
+            u64::from(!settles)
+        );
+        assert_eq!(
+            row_deposit(&svc.store, owner),
+            Some(U256::from(ROW_DEPOSIT))
+        );
+        assert!(svc.topup_in_flight.lock().unwrap().is_none());
+    }
+}
+
+/// A `getPool` that never answers counts as a failed read once its bound
+/// passes: the step reads again, and the answer decides.
+#[tokio::test(start_paused = true)]
+async fn a_pool_read_that_hangs_is_made_again() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    let owner = Address::repeat_byte(1);
+    let on_chain = ROW_DEPOSIT + ROW_SPEND;
+    let rpc = ScriptedRpc::parked_receipt();
+    let svc = scripted_service(&rpc, store_tracking(owner, TOPPED), owner);
+    let started = tokio::time::Instant::now();
+    let (stepped, ()) = tokio::join!(step(&svc), async {
+        tokio::time::sleep(TOPUP_POOL_READ_TIMEOUT / 2).await;
+        rpc.answer_calls([pool_holding(owner, on_chain, 0)]);
+    });
+    assert_eq!(
+        stepped.expect("the second read answers"),
+        Recovery::ToppedUp(U256::from(on_chain))
+    );
+    assert_eq!(started.elapsed(), TOPUP_POOL_READ_TIMEOUT, "one bound");
+    assert!(rpc.calls_drained(), "the pool was read again");
+    assert_eq!(sent_top_ups(&rpc), Vec::<u64>::new());
+}
+
+/// Two reads that hang settle the step like two that fail, when the row shows
+/// no shortfall.
+#[tokio::test(start_paused = true)]
+async fn a_pool_whose_reads_hang_settles_without_a_shortfall() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    let owner = Address::repeat_byte(1);
+    let rpc = ScriptedRpc::parked_receipt();
+    let store = store_with(&row_with_spend(owner, TOPPED, 1_999_999));
+    let svc = scripted_service(&rpc, store, owner);
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        step(&svc).await.expect("the row needs nothing"),
+        Recovery::ToppedUp(U256::from(ROW_DEPOSIT))
+    );
+    assert_eq!(started.elapsed(), TOPUP_POOL_READ_TIMEOUT * 2, "two reads");
+    assert_eq!(rpc.sent_inputs().len(), 0);
+    assert!(svc.topup_in_flight.lock().unwrap().is_none());
+}
+
+/// Once the chain showed a shortfall, the row alone cannot settle the step: a
+/// pool that stops reading before the fresh `topUp` fails it.
+#[tokio::test(start_paused = true)]
+async fn a_shortfall_the_chain_showed_is_not_settled_from_the_row() {
+    let owner = Address::repeat_byte(1);
+    let (svc, asserter) = step_service(
+        owner,
+        0,
+        vec![
+            Reply::Call(pool_holding(owner, ROW_DEPOSIT, ROW_SPEND)),
+            Reply::Nonce(5),
+            Reply::NonceTooLow,
+            Reply::Block(100),
+            Reply::Nonce(6),
+            deposit_reply(owner, ROW_DEPOSIT),
+            // The two reads before the fresh `topUp`.
+            Reply::Fault,
+            Reply::Fault,
+        ],
+    );
+    let err = step(&svc).await.expect_err("the pool no longer reads");
+    assert!(format!("{err:#}").contains("read the pool"), "{err:#}");
+    assert!(asserter.read_q().is_empty(), "every scripted read was made");
+}
+
+/// A refill sizes its `topUp` from the chain's payout too, so it restores the
+/// whole working deposit when the row knows less spend.
+#[tokio::test(start_paused = true)]
+async fn a_refill_restores_what_the_chain_paid_out() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    const REDEEMED: u64 = 9_500_000;
+
+    let owner = Address::repeat_byte(1);
+    let row = row_with_spend(owner, TOPPED, ROW_SPEND);
+    let store = store_with(&row);
+    let rpc = ScriptedRpc::mined(scripted_top_up(owner, REDEEMED)).answering_calls([pool_holding(
+        owner,
+        ROW_DEPOSIT,
+        REDEEMED,
+    )]);
+    let svc = scripted_service(&rpc, Arc::clone(&store), owner);
+    svc.spawn_refill_if_low(&row);
+    finish_top_up(&svc).await;
+    assert_eq!(sent_top_ups(&rpc), vec![REDEEMED]);
+    assert_eq!(
+        row_deposit(&store, owner),
+        Some(U256::from(ROW_DEPOSIT + REDEEMED))
+    );
+}
+
+/// A refill in flight that finds the pool above its low-water mark adds
+/// nothing. The step that waited on it then runs its own, and sends what the
+/// pool lacks.
+#[tokio::test(start_paused = true)]
+async fn a_recovery_runs_its_own_step_after_a_refill_that_added_nothing() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    const SPENT: u64 = 7_000_000;
+
+    let owner = Address::repeat_byte(1);
+    let pool = pool_holding(owner, ROW_DEPOSIT, 0);
+    let rpc =
+        ScriptedRpc::mined(scripted_top_up(owner, SPENT)).answering_calls([pool.clone(), pool]);
+    let svc = scripted_service(
+        &rpc,
+        store_with(&row_with_spend(owner, TOPPED, SPENT)),
+        owner,
+    );
+    // The refill was decided on a row that read lower.
+    svc.spawn_refill_if_low(&row_with_spend(owner, TOPPED, ROW_SPEND));
+    assert!(svc.topup_in_flight.lock().unwrap().is_some());
+
+    let stepped =
+        tokio::time::timeout(SETTLE_TEST_BOUND, svc.recover_pool(U256::from(ROW_DEPOSIT))).await;
+    assert_eq!(sent_top_ups(&rpc), vec![SPENT]);
+    assert_eq!(
+        stepped.expect("the step ends").expect("the topUp lands"),
+        Recovery::ToppedUp(U256::from(ROW_DEPOSIT + SPENT))
+    );
+    assert!(rpc.calls_drained(), "each task read the pool");
+}
+
+/// A refill in flight that only credits a small deposit the row had missed
+/// leaves the pool short. The step that waited on it sends the rest.
+#[tokio::test(start_paused = true)]
+async fn a_recovery_runs_its_own_step_after_a_refill_that_only_credited() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    const MISSED: u64 = 1_500_000;
+    const REST: u64 = ROW_SPEND - MISSED;
+
+    let owner = Address::repeat_byte(1);
+    let store = store_tracking(owner, TOPPED);
+    let pool = pool_holding(owner, ROW_DEPOSIT + MISSED, 0);
+    let rpc =
+        ScriptedRpc::mined(scripted_top_up(owner, REST)).answering_calls([pool.clone(), pool]);
+    let svc = scripted_service(&rpc, Arc::clone(&store), owner);
+    svc.spawn_refill_if_low(&row_with_spend(owner, TOPPED, ROW_SPEND));
+    assert!(svc.topup_in_flight.lock().unwrap().is_some());
+
+    let stepped =
+        tokio::time::timeout(SETTLE_TEST_BOUND, svc.recover_pool(U256::from(ROW_DEPOSIT))).await;
+    assert_eq!(sent_top_ups(&rpc), vec![REST]);
+    let deposit = U256::from(ROW_DEPOSIT + ROW_SPEND);
+    assert_eq!(
+        stepped.expect("the step ends").expect("the topUp lands"),
+        Recovery::ToppedUp(deposit)
+    );
+    assert_eq!(row_deposit(&store, owner), Some(deposit));
+}
+
+/// Fills that wait on a refill that added nothing share one recovery after it,
+/// and all settle on a pool that needs nothing.
+#[tokio::test(start_paused = true)]
+async fn waiters_on_an_empty_refill_share_one_recovery() {
+    let owner = Address::repeat_byte(1);
+    let replies = (0..5).map(|_| deposit_reply(owner, ROW_DEPOSIT)).collect();
+    let (svc, asserter) = step_service(owner, 1_000_000, replies);
+    // The refill was decided on a row that read lower.
+    svc.spawn_refill_if_low(&row_with_spend(owner, TOPPED, ROW_SPEND));
+    assert!(svc.topup_in_flight.lock().unwrap().is_some());
+
+    let steps = futures_util::future::join_all((0..4).map(|_| step(&svc))).await;
+    for stepped in steps {
+        assert_eq!(
+            stepped.expect("the pool is healthy"),
+            Recovery::ToppedUp(U256::from(ROW_DEPOSIT))
+        );
+    }
+    assert_eq!(asserter.read_q().len(), 3, "one refill and one recovery");
+}
+
+/// Script `svc`'s open slot with an open that records `opened` as the current
+/// pool, so a step that replaces its pool joins it.
+fn script_replacement<P: Provider + Clone + 'static>(
+    svc: &BuyerPoolService<P>,
+    owner: Address,
+    opened: PoolId,
+) {
+    let store = Arc::clone(&svc.store);
+    let replacement: BoxFuture<'static, OpenOutcome> = Box::pin(async move {
+        store
+            .record(&row_with_spend(owner, opened, 0))
+            .map_err(|err| Arc::new(anyhow::Error::new(err)))
+    });
+    *svc.open_in_flight.lock().unwrap() = Some(replacement.shared());
+}
+
+/// A pool this process has not confirmed and the chain holds no record of is
+/// replaced, at any shortfall, once a second read after a short wait finds no
+/// record either.
+#[tokio::test(start_paused = true)]
+async fn a_pool_with_no_record_is_replaced_after_a_second_read() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    let owner = Address::repeat_byte(1);
+    let opened = PoolId::repeat_byte(0x6B);
+    for spent in [1, ROW_SPEND] {
+        let absent = pool_holding(Address::ZERO, 0, 0);
+        let rpc = ScriptedRpc::parked_receipt().answering_calls([absent.clone(), absent]);
+        let svc = scripted_service(
+            &rpc,
+            store_with(&row_with_spend(owner, TOPPED, spent)),
+            owner,
+        );
+        script_replacement(&svc, owner, opened);
+
+        let started = tokio::time::Instant::now();
+        let stepped =
+            tokio::time::timeout(SETTLE_TEST_BOUND, svc.recover_pool(U256::from(ROW_DEPOSIT)))
+                .await;
+        assert_eq!(
+            stepped
+                .expect("the step ends")
+                .expect("the step joins the replacement open"),
+            Recovery::Replaced(PoolReplaced {
+                closed: TOPPED,
+                opened,
+            }),
+            "spent {spent}"
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(3), "one wait");
+        assert!(rpc.calls_drained(), "the pool was read twice");
+        assert_eq!(sent_top_ups(&rpc), Vec::<u64>::new());
+    }
+}
+
+/// Assert that a recovery step on `svc` fails when the chain twice shows no
+/// record of its pool, and replaces nothing: the row stays.
+async fn assert_step_keeps_the_pool<P: Provider + Clone + 'static>(
+    svc: &BuyerPoolService<P>,
+    owner: Address,
+    case: &str,
+) {
+    let row = svc.store.get_by_owner(DEPLOYMENT, owner).unwrap().unwrap();
+    script_replacement(svc, owner, PoolId::repeat_byte(0x6B));
+    let err = step(svc).await.expect_err(case);
+    assert!(
+        err.downcast_ref::<PoolNotOpen>().is_none(),
+        "{case}: {err:#}"
+    );
+    assert!(format!("{err:#}").contains("no record"), "{case}: {err:#}");
+    let after = svc.store.get_by_owner(DEPLOYMENT, owner).unwrap().unwrap();
+    assert_eq!(after.pool_id, row.pool_id, "{case}");
+    assert_eq!(after.deposit, row.deposit, "{case}");
+    assert!(svc.topup_in_flight.lock().unwrap().is_none(), "{case}");
+}
+
+/// A pool this process opened is not replaced when the chain shows no record
+/// of it: the RPC lags. The step sends nothing and opens nothing.
+#[tokio::test(start_paused = true)]
+async fn a_pool_this_process_opened_is_not_replaced() {
+    use decdn_incentive::test_rpc::{SCRIPTED_TX, ScriptedRpc};
+
+    let owner = Address::repeat_byte(1);
+    for spent in [1, ROW_SPEND] {
+        let receipt = opened_receipt(SCRIPTED_TX, TOPPED, owner, ROW_DEPOSIT, true);
+        let absent = pool_holding(Address::ZERO, 0, 0);
+        let rpc = ScriptedRpc::mined(*receipt).answering_calls([absent.clone(), absent]);
+        let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
+        let svc = scripted_service(&rpc, Arc::clone(&store), owner);
+        svc.join_or_spawn_open(None).await.expect("the open lands");
+        assert_eq!(svc.pool_deposit(), Some(U256::from(ROW_DEPOSIT)));
+        store.record(&row_with_spend(owner, TOPPED, spent)).unwrap();
+
+        assert_step_keeps_the_pool(&svc, owner, "opened").await;
+        assert!(rpc.calls_drained(), "the pool was read twice");
+        assert_eq!(rpc.sent_inputs().len(), 1, "only the first openPool");
+    }
+}
+
+/// A pool that read as this node's own once is not replaced when a later step
+/// finds no record of it.
+#[tokio::test(start_paused = true)]
+async fn a_pool_the_chain_once_showed_is_not_replaced() {
+    let owner = Address::repeat_byte(1);
+    let absent = || Reply::Call(pool_holding(Address::ZERO, 0, 0));
+    let replies = vec![deposit_reply(owner, ROW_DEPOSIT), absent(), absent()];
+    let (svc, asserter) = step_service(owner, 1, replies);
+    step(&svc).await.expect("the pool needs nothing");
+    assert_step_keeps_the_pool(&svc, owner, "read").await;
+    assert!(asserter.read_q().is_empty(), "the pool was read twice more");
+}
+
+/// A service over `owner`'s pool, which reads open and lacks [`ROW_SPEND`], and
+/// whose `topUp` reverts `PoolNotOpen`. `then` answers the reads after it.
+fn refused_top_up(
+    owner: Address,
+    then: Vec<alloy::primitives::Bytes>,
+) -> (
+    BuyerPoolService<impl Provider + Clone + 'static>,
+    decdn_incentive::test_rpc::ScriptedRpc,
+) {
+    let mut calls = vec![pool_holding(owner, ROW_DEPOSIT, 0)];
+    calls.extend(then);
+    let rpc = decdn_incentive::test_rpc::ScriptedRpc::parked_receipt()
+        .erroring_sends([Some(revert_payload(POOL_NOT_OPEN))])
+        .answering_calls(calls);
+    let svc = scripted_service(&rpc, store_tracking(owner, TOPPED), owner);
+    (svc, rpc)
+}
+
+/// A `topUp` reverts `PoolNotOpen` also on an RPC that lags behind the pool's
+/// opening, so the revert alone replaces no pool. The step reads the pool
+/// again. Unless that read shows the pool closed, the step fails, sends nothing
+/// more and opens nothing.
+#[tokio::test(start_paused = true)]
+async fn a_refused_top_up_replaces_no_pool_the_chain_does_not_show_closed() {
+    let owner = Address::repeat_byte(1);
+    let absent = pool_holding(Address::ZERO, 0, 0);
+    for (then, says, reads) in [
+        (
+            vec![pool_holding(owner, ROW_DEPOSIT, 0)],
+            "shows the pool open",
+            Duration::ZERO,
+        ),
+        (
+            vec![absent.clone(), absent],
+            "no record",
+            UNKNOWN_POOL_REREAD,
+        ),
+        (Vec::new(), "read the pool", TOPUP_POOL_READ_TIMEOUT * 2),
+    ] {
+        let (svc, rpc) = refused_top_up(owner, then);
+        let started = tokio::time::Instant::now();
+        let stepped = step(&svc).await;
+        assert!(rpc.sent_inputs().is_empty(), "{says}: no transaction");
+        let err = stepped.expect_err(says);
+        assert_eq!(started.elapsed(), reads, "{says}");
+        assert!(err.downcast_ref::<PoolNotOpen>().is_none(), "{err:#}");
+        assert!(format!("{err:#}").contains(says), "{err:#}");
+        assert!(rpc.calls_drained(), "{says}: the pool was read again");
+        let row = svc.store.get_by_owner(DEPLOYMENT, owner).unwrap();
+        assert_eq!(row, Some(row_with_spend(owner, TOPPED, ROW_SPEND)));
+        assert!(svc.topup_in_flight.lock().unwrap().is_none(), "{says}");
+        assert!(svc.open_in_flight.lock().unwrap().is_none(), "{says}");
+        assert_eq!(
+            counter(&svc.metrics, "decdn_buyer_topup_failure_total"),
+            1,
+            "{says}"
+        );
+    }
+}
+
+/// A pool that closes between the read and the `topUp` is replaced: the read
+/// after the revert shows it closing.
+#[tokio::test(start_paused = true)]
+async fn a_pool_that_closes_before_its_top_up_is_replaced() {
+    use alloy::sol_types::SolValue;
+
+    let owner = Address::repeat_byte(1);
+    let opened = PoolId::repeat_byte(0x6B);
+    for status in [PaymentPool::Status::Closing, PaymentPool::Status::Closed] {
+        let closed = onchain_pool(owner, status, ROW_DEPOSIT).abi_encode();
+        let (svc, rpc) = refused_top_up(owner, vec![closed.into()]);
+        script_replacement(&svc, owner, opened);
+        assert_eq!(
+            step(&svc).await.expect("the step joins the replacement"),
+            Recovery::Replaced(PoolReplaced {
+                closed: TOPPED,
+                opened,
+            })
+        );
+        assert!(rpc.calls_drained(), "the pool was read again");
+        assert!(rpc.sent_inputs().is_empty(), "no topUp was sent again");
+    }
+}
+
+/// The reclaim sweep reads the tracked pool too, and remembers it only when it
+/// reads as this node's own.
+#[tokio::test]
+async fn the_reclaim_sweep_remembers_its_own_pool() {
+    let owner = Address::repeat_byte(1);
+    for (chain_owner, known) in [
+        (owner, true),
+        (Address::repeat_byte(9), false),
+        (Address::ZERO, false),
+    ] {
+        let replies = vec![deposit_reply(chain_owner, ROW_DEPOSIT)];
+        let (svc, _asserter) = step_service(owner, 0, replies);
+        svc.sweep_reclaimable_once().await;
+        assert_eq!(svc.live_pools.saw(TOPPED), known, "{chain_owner}");
+    }
+}
+
+/// The pool the bootstrap adopts, and the tracked one it finds open, are known
+/// to the process. A tracked pool it could not read is not, until the
+/// background sweep the bootstrap starts reads it.
+#[tokio::test(start_paused = true)]
+async fn bootstrap_remembers_the_pool_it_uses() {
+    use alloy::sol_types::SolValue;
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    let owner = Address::repeat_byte(1);
+    let listed: alloy::primitives::Bytes = vec![TOPPED].abi_encode().into();
+    let unlisted: alloy::primitives::Bytes = Vec::new().into();
+    for (case, tracked, ids, known) in [
+        ("adopted", false, listed.clone(), true),
+        ("kept", true, listed, true),
+        ("unreadable", true, unlisted, false),
+    ] {
+        let store: Arc<dyn BuyerPoolStore> = if tracked {
+            store_tracking(owner, TOPPED)
+        } else {
+            Arc::new(MemoryBuyerPoolStore::new())
+        };
+        let mut calls = vec![Address::repeat_byte(2).abi_encode().into(), ids];
+        if known {
+            calls.push(pool_holding(owner, ROW_DEPOSIT, 0));
+        }
+        calls.push(U256::ZERO.abi_encode().into());
+        let rpc = ScriptedRpc::parked_receipt().answering_calls(calls);
+        let svc = BuyerPoolService::bootstrap(
+            rpc.clone().provider(),
+            DEPLOYMENT,
+            owner,
+            store,
+            signer(),
+            U256::from(10_000_000u64),
+            false,
+            metrics(),
+            Arc::new(BuyerWallet::new(true)),
+        )
+        .await
+        .expect(case);
+        assert!(rpc.calls_drained(), "{case}");
+        assert_eq!(svc.live_pools.saw(TOPPED), known, "{case}");
+
+        // The sweep's first tick runs once the test yields.
+        rpc.answer_calls([pool_holding(owner, ROW_DEPOSIT, 0)]);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(svc.live_pools.saw(TOPPED), "{case}: the sweep shares it");
+    }
+}
+
+/// A first read that misses the pool is an RPC that lags: the second read
+/// shows it, and the step tops it up and replaces nothing.
+#[tokio::test(start_paused = true)]
+async fn a_lagging_first_read_does_not_replace_the_pool() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    let owner = Address::repeat_byte(1);
+    let rpc = ScriptedRpc::mined(scripted_top_up(owner, ROW_SPEND)).answering_calls([
+        pool_holding(Address::ZERO, 0, 0),
+        pool_holding(owner, ROW_DEPOSIT, 0),
+    ]);
+    let svc = scripted_service(&rpc, store_tracking(owner, TOPPED), owner);
+    script_replacement(&svc, owner, PoolId::repeat_byte(0x6B));
+    let stepped =
+        tokio::time::timeout(SETTLE_TEST_BOUND, svc.recover_pool(U256::from(ROW_DEPOSIT))).await;
+    assert_eq!(
+        stepped.expect("the step ends").expect("the topUp lands"),
+        Recovery::ToppedUp(U256::from(ROW_DEPOSIT + ROW_SPEND))
+    );
+    assert_eq!(sent_top_ups(&rpc), vec![ROW_SPEND]);
+}
+
+/// A pool the chain gives to another owner is a hard error after one read: the
+/// step sends nothing and opens nothing.
+#[tokio::test(start_paused = true)]
+async fn another_owners_pool_is_not_replaced() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    let owner = Address::repeat_byte(1);
+    for spent in [1, ROW_SPEND] {
+        let rpc = ScriptedRpc::parked_receipt().answering_calls([pool_holding(
+            Address::repeat_byte(9),
+            50_000_000,
+            0,
+        )]);
+        let store = store_with(&row_with_spend(owner, TOPPED, spent));
+        let svc = scripted_service(&rpc, Arc::clone(&store), owner);
+        script_replacement(&svc, owner, PoolId::repeat_byte(0x6B));
+        let started = tokio::time::Instant::now();
+        let stepped =
+            tokio::time::timeout(SETTLE_TEST_BOUND, svc.recover_pool(U256::from(ROW_DEPOSIT)))
+                .await;
+        let err = stepped
+            .expect("the step ends")
+            .expect_err("the pool is not ours");
+        assert!(err.downcast_ref::<PoolNotOpen>().is_none(), "{err:#}");
+        assert_eq!(started.elapsed(), Duration::ZERO, "no second read");
+        assert_eq!(rpc.sent_nonces(), Vec::<u64>::new());
+        assert_eq!(row_deposit(&store, owner), Some(U256::from(ROW_DEPOSIT)));
+    }
+}
+
+/// A `topUp` that reverts on the allowance is sent again after one `approve`,
+/// and the pool is read again first: a deposit that landed meanwhile lowers
+/// the second `topUp`. That one pins no nonce below the `approve`'s (#2863).
+#[tokio::test(start_paused = true)]
+async fn the_top_up_after_an_approve_reads_the_pool_again() {
+    use alloy::sol_types::{SolCall, SolValue};
+    use decdn_incentive::test_rpc::{SCRIPTED_NONCE, ScriptedRpc, mined_receipt};
+
+    const ARRIVED: u64 = 4_000_000;
+    const REST: u64 = ROW_SPEND - ARRIVED;
+
+    let owner = Address::repeat_byte(1);
+    let store = store_tracking(owner, TOPPED);
+    let rpc = ScriptedRpc::mined_in_order([
+        mined_receipt(Address::repeat_byte(2), Vec::new()),
+        scripted_top_up(owner, REST),
+    ])
+    .erroring_sends([Some(revert_payload(ALLOWANCE_SHORT))])
+    .answering_calls([
+        pool_holding(owner, ROW_DEPOSIT, 0),
+        // The allowance.
+        U256::ZERO.abi_encode().into(),
+        pool_holding(owner, ROW_DEPOSIT + ARRIVED, 0),
+    ]);
+    let svc = scripted_service(&rpc, Arc::clone(&store), owner);
+    let stepped =
+        tokio::time::timeout(SETTLE_TEST_BOUND, svc.recover_pool(U256::from(ROW_DEPOSIT))).await;
+
+    let sent = rpc.sent_inputs();
+    assert_eq!(sent.len(), 2, "one approve and one topUp");
+    assert!(sent[0].starts_with(&decdn_incentive::Erc20::approveCall::SELECTOR));
+    assert_eq!(
+        PaymentPool::topUpCall::abi_decode(&sent[1])
+            .unwrap()
+            .additionalDeposit,
+        REST
+    );
+    assert_eq!(rpc.sent_nonces(), vec![SCRIPTED_NONCE, SCRIPTED_NONCE + 1]);
+    assert!(rpc.calls_drained(), "the pool was read before each topUp");
+    let deposit = U256::from(ROW_DEPOSIT + ROW_SPEND);
+    assert_eq!(
+        stepped.expect("the step ends").expect("the topUp lands"),
+        Recovery::ToppedUp(deposit)
+    );
+    assert_eq!(row_deposit(&store, owner), Some(deposit));
+}
+
+/// One funding call sends at most one `approve`: a `topUp` that still reverts on
+/// the allowance after it fails. Any other revert sends none and reads no
+/// allowance.
+#[tokio::test(start_paused = true)]
+async fn a_top_up_is_followed_by_at_most_one_approve() {
+    use alloy::sol_types::SolValue;
+    use decdn_incentive::test_rpc::{ScriptedRpc, mined_receipt};
+
+    let owner = Address::repeat_byte(1);
+    let pool = pool_holding(owner, ROW_DEPOSIT, 0);
+    let allowance: alloy::primitives::Bytes = U256::ZERO.abi_encode().into();
+    for (case, errors, calls, approves) in [
+        (
+            "still short",
+            vec![
+                Some(revert_payload(ALLOWANCE_SHORT)),
+                None,
+                Some(revert_payload(ALLOWANCE_SHORT)),
+            ],
+            vec![pool.clone(), allowance.clone(), pool.clone()],
+            1,
+        ),
+        (
+            "another revert",
+            vec![Some(revert_payload("EnforcedPause()"))],
+            vec![pool.clone()],
+            0,
+        ),
+    ] {
+        let rpc = ScriptedRpc::mined(mined_receipt(Address::repeat_byte(2), Vec::new()))
+            .erroring_sends(errors)
+            .answering_calls(calls);
+        let store = store_tracking(owner, TOPPED);
+        let svc = scripted_service(&rpc, Arc::clone(&store), owner);
+        step(&svc).await.expect_err(case);
+        assert_eq!(rpc.sent_inputs().len(), approves, "{case}");
+        assert!(rpc.calls_drained(), "{case}");
+        assert_eq!(
+            counter(&svc.metrics, "decdn_buyer_topup_failure_total"),
+            1,
+            "{case}"
+        );
+        assert_eq!(row_deposit(&store, owner), Some(U256::from(ROW_DEPOSIT)));
+    }
 }
 
 /// Each buyer-wallet read records the balance for `admin_v1_status`, and an

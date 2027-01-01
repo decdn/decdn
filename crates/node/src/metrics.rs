@@ -961,11 +961,12 @@ pub struct DecdnMetrics {
     /// healthy signal of the auto-refill path. Operator-visible name:
     /// `decdn_buyer_topup_ok_total`.
     pub buyer_topup_ok: Counter,
-    /// Background low-water top-ups (#1146) that did NOT cleanly land: the standing
-    /// allowance re-approval failed, the `topUp` submission/receipt errored or
+    /// Background low-water top-ups (#1146) that did NOT cleanly land: the pool read
+    /// or the buyer-store write that precedes every `topUp` failed (nothing was
+    /// sent), the standing allowance re-approval failed, the `topUp` submission/receipt errored or
     /// reverted, OR the `topUp` landed on-chain but the local pool row vanished
     /// or rotated during the RPC, or the credit itself faulted (escrowed-but-untracked
-    /// — `fund_pool` logs the tx at error! for reconcile). Folding the untracked case in here — rather than
+    /// — `fund_pool` logs the tx at error!, and a later funding task credits it). Folding the untracked case in here — rather than
     /// counting it as `buyer_topup_ok` — means an operator alerting on this metric
     /// sees stranded deposits. The refill is best-effort (the pool is simply left
     /// un-topped), but a sustained rate means the node's pool is not being refilled
@@ -1397,14 +1398,14 @@ pub struct DecdnMetrics {
     /// funding recovery step (ADR 003 § Funding recovery) that funds the next
     /// pass: every candidate refused this node's funding, so the step topped the
     /// buyer pool up, opened a new pool in place of one that accepts no more
-    /// funds, or settled a pool that already holds its working deposit while the
-    /// upstreams catch up.
+    /// funds, or settled a pool that lacks less than a fifth of its working deposit
+    /// while the upstreams catch up.
     ///
     /// Expected to be RARE once `buyer_working_deposit_micro_usdc` is sized for the
     /// blobs this node pulls: the low-water refill should refill a
     /// pool long before a fill runs it dry. A sustained rate means the working
-    /// deposit is too small for the blob sizes in play, and every tick is a
-    /// transaction plus a settlement wait a client sat through.
+    /// deposit is too small for the blob sizes in play, and a tick is a settlement
+    /// wait a client sat through, most often with a transaction.
     ///
     /// Distinct from `decdn_buyer_topup_ok_total`, which counts on-chain top-ups from
     /// BOTH legs: this one isolates the recovery step, so the low-water refill's
@@ -3005,8 +3006,8 @@ recorders! {
     /// `info!` in `spawn_refill_if_low`.
     buyer_topup_ok => buyer_topup_ok.inc();
 
-    /// A background low-water top-up (#1146) did not cleanly land — the allowance
-    /// re-approval or the `topUp` submit/receipt errored or reverted, OR the `topUp`
+    /// A background low-water top-up (#1146) did not cleanly land — the pool read or
+    /// the store write before the `topUp` failed, the allowance re-approval or the `topUp` submit/receipt errored or reverted, OR the `topUp`
     /// landed on-chain but the local row vanished/rotated during the RPC
     /// (`DepositOutcome::UnknownPool` / `PoolMismatch`, i.e. escrowed-but-
     /// untracked). Folding the untracked case in here keeps stranded deposits

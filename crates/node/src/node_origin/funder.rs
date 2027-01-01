@@ -4,9 +4,9 @@
 //! recovery step (ADR 003 § Funding recovery): when a fill's candidate walk is
 //! exhausted and at least one candidate refused this node's funding, the fill
 //! runs one step under its [`decdn_client::RecoveryGate`]. `NodeFunder` is the
-//! bridge from that step to the node's buyer pool service, which sizes the
-//! top-up from its own pool row and opens a replacement pool when the current
-//! one no longer accepts funds.
+//! bridge from that step to the node's buyer pool service, which reads the pool
+//! on chain, sizes the top-up from that read and its own pool row, and opens a
+//! replacement pool when the current one no longer accepts funds.
 //!
 //! The node's own low-water refill of its buyer pool is a separate, proactive
 //! node policy ([`crate::buyer_pool`]); it reacts to no upstream.
@@ -63,10 +63,11 @@ pub(crate) type PoolSpent = Box<dyn Fn() -> Option<U256> + Send + Sync>;
 /// The node's [`Funder`]: runs the funding recovery step on ITS OWN buyer pool
 /// through an injected [`PoolOpener`].
 ///
-/// The step sizes itself from the pool row the opener holds, so the
+/// The opener sizes the step from the pool on chain and its own pool row, so the
 /// `remaining` deposit [`Funder::recover`] receives is not read. `seen` is the
-/// deposit the fill last saw: a row above it is a sibling fill's step, which
-/// this fill shares instead of funding its own ([`PoolOpener::recover_pool`]).
+/// deposit the fill last saw: a row above it was raised since, and this fill
+/// goes on at that deposit instead of funding its own step
+/// ([`PoolOpener::recover_pool`]).
 /// A step that raises the deposit moves `seen` to it. It records
 /// `node_pull_recovery_step` on a step that funds or settles and
 /// `node_pull_recovery_step_refused` on a step that cannot, or fails.

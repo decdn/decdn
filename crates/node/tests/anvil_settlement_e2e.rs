@@ -131,7 +131,6 @@ const MIB: usize = 1024 * 1024;
 const REDEEM_THRESHOLD_MICRO_USDC: u64 = 10;
 
 const DEPOSIT_MICRO_USDC: u64 = 10_000_000; // 10 USDC (ADR 003 recommended minimum)
-const TOPUP_MICRO_USDC: u64 = 2_000_000; // 2 USDC added via topUp in the buyer path
 // Warp past any governable pool grace window so `reclaim` is permitted on-chain
 // in the buyer-path reclaim assertion.
 const GRACE_WINDOW_WARP_SECS: u64 = 60 * 24 * 60 * 60;
@@ -1355,44 +1354,62 @@ async fn run_e2e() -> anyhow::Result<()> {
         "buyer suffix delivery mismatch"
     );
 
-    // Top-up: add a margin to the pool and assert the on-chain deposit reflects it.
-    let deposit_before = U256::from(buyer_pool.getPool(buyer_pool_id).call().await?.deposit);
-    let landed = buyer_service
-        .top_up_pool_by(U256::from(TOPUP_MICRO_USDC))
-        .await?;
-    anyhow::ensure!(
-        U256::from(buyer_pool.getPool(buyer_pool_id).call().await?.deposit)
-            == deposit_before + U256::from(TOPUP_MICRO_USDC),
-        "topUp must raise the on-chain deposit by exactly the requested amount"
-    );
-    anyhow::ensure!(
-        landed.added == U256::from(TOPUP_MICRO_USDC),
-        "top_up_pool_by must report the requested amount as added, got {}",
-        landed.added
-    );
+    // A top-up adds what the pool lacks of the working deposit, so restart the
+    // service over the same store at twice that deposit, as an operator who
+    // raises it does.
+    drop(buyer_service);
+    let working_deposit = U256::from(DEPOSIT_MICRO_USDC) * U256::from(2u64);
+    let buyer_service = BuyerPoolService::bootstrap(
+        buyer_provider.clone(),
+        Deployment {
+            chain_id: CHAIN_ID,
+            payment_pool,
+        },
+        buyer_addr,
+        buyer_store.clone(),
+        Arc::clone(&buyer_signer),
+        working_deposit,
+        true,
+        Arc::new(Metrics::new()),
+        Arc::new(decdn_node::buyer_pool::BuyerWallet::new(true)),
+    )
+    .await?;
 
-    // Two concurrent recovery top-ups (#2012): the second joins the first's
-    // in-flight `topUp`, claims none of it, and funds its own amount after. The
-    // chain must hold BOTH escrows — one shared escrow counted by two pulls is the
-    // under-fund this guards — and never more than both.
+    // Two concurrent recovery top-ups: the second joins the first's in-flight
+    // `topUp` and shares it. The chain must hold what the pool lacked exactly
+    // once, and both calls report the deposit it reached.
+    let shortfall = {
+        let on_chain = buyer_pool.getPool(buyer_pool_id).call().await?;
+        let row = buyer_store
+            .get_by_pool_id(
+                Deployment {
+                    chain_id: CHAIN_ID,
+                    payment_pool,
+                },
+                buyer_pool_id,
+            )?
+            .ok_or_else(|| anyhow::anyhow!("the buyer pool has no row"))?;
+        let spent = row.pool_spend().max(U256::from(on_chain.totalRedeemed));
+        (working_deposit + spent).saturating_sub(U256::from(on_chain.deposit))
+    };
     let deposit_before = U256::from(buyer_pool.getPool(buyer_pool_id).call().await?.deposit);
-    let (first, second) = tokio::join!(
-        buyer_service.top_up_pool_by(U256::from(TOPUP_MICRO_USDC)),
-        buyer_service.top_up_pool_by(U256::from(TOPUP_MICRO_USDC / 2)),
-    );
+    let (first, second) = tokio::join!(buyer_service.top_up_pool(), buyer_service.top_up_pool());
     let (first, second) = (first?, second?);
     anyhow::ensure!(
-        first.added == U256::from(TOPUP_MICRO_USDC)
-            && second.added == U256::from(TOPUP_MICRO_USDC / 2),
-        "each concurrent recovery top-up must report its own amount as added: \
-         first {}, second {}",
-        first.added,
-        second.added
+        first == second && first.added == shortfall,
+        "both recovery top-ups must report the one shortfall {shortfall}: {first:?}, {second:?}"
     );
     anyhow::ensure!(
         U256::from(buyer_pool.getPool(buyer_pool_id).call().await?.deposit)
-            == deposit_before + U256::from(TOPUP_MICRO_USDC + TOPUP_MICRO_USDC / 2),
-        "concurrent recovery top-ups must escrow both amounts exactly once"
+            == deposit_before + shortfall,
+        "concurrent recovery top-ups must escrow the shortfall exactly once"
+    );
+
+    // A third finds the pool full and sends nothing.
+    let full = buyer_service.top_up_pool().await?;
+    anyhow::ensure!(
+        full.added.is_zero() && full.new_deposit == deposit_before + shortfall,
+        "a full pool takes no topUp: {full:?}"
     );
 
     // Reclaim: the buyer closes its own pool, the chain is warped past the grace

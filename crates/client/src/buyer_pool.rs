@@ -878,7 +878,7 @@ pub fn opened_from_receipt(
             %owner,
             %deposit,
             "openPool mined but its PoolOpened event is missing from the receipt logs; \
-             the deposit is escrowed on-chain but UNTRACKED — reconcile manually against the tx"
+             the deposit is ESCROWED AND UNTRACKED — reconcile manually against the tx"
         );
         return Err(escrowed_but_untracked(
             "buyer pool opened",
@@ -1803,7 +1803,7 @@ pub fn topped_up_from_receipt(
 ///
 /// Shared by the CLI fetch auto-refill (#1103) and the node's node-to-node reuse
 /// path (#1146), so the refill policy has a single source of truth. The same
-/// fraction is the smallest top-up a client's funding recovery step sends
+/// fraction is the smallest top-up a funding recovery step sends
 /// (`recovery_amount`).
 #[doc(hidden)]
 pub const LOW_WATER_DIVISOR: u64 = 5;
@@ -1839,9 +1839,9 @@ pub fn refill_amount(
     target_deposit.saturating_sub(remaining)
 }
 
-/// Decide how much USDC a client's funding recovery step adds to a pool that has
+/// Decide how much USDC a funding recovery step adds to a pool that has
 /// `remaining` of its deposit left and is overdrawn by `overdraft` (ADR 003 §
-/// Funding recovery).
+/// Funding recovery). A client's step and a node's step both size with it.
 ///
 /// Pure decision (no I/O), like [`refill_amount`]. The shortfall is what the
 /// pool lacks of `working_deposit`, plus the overdraft. A shortfall of at least
@@ -1857,7 +1857,9 @@ pub fn refill_amount(
 /// `M` and the price of one chunk, when `working_deposit` is at least 1.25
 /// times that need
 /// ([`DepositPolicy::working_deposit`](crate::session::DepositPolicy::working_deposit)).
-pub(crate) fn recovery_amount(remaining: U256, overdraft: U256, working_deposit: U256) -> U256 {
+#[must_use]
+#[doc(hidden)]
+pub fn recovery_amount(remaining: U256, overdraft: U256, working_deposit: U256) -> U256 {
     let shortfall = working_deposit
         .saturating_sub(remaining)
         .saturating_add(overdraft);

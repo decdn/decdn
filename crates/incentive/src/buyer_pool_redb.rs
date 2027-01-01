@@ -284,6 +284,10 @@ impl BuyerPoolStore for RedbBuyerPoolStore {
             .add_deposit(deployment, owner, pool_id, additional)
     }
 
+    fn confirm_writable(&self) -> Result<(), StoreError> {
+        self.table().confirm_writable()
+    }
+
     fn delegate_lanes(
         &self,
         deployment: Deployment,

@@ -1258,3 +1258,117 @@ fn lane_salt_is_written_once() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// The write-probe table's name and key are frozen on-disk identifiers, as the
+/// other tables' are.
+#[test]
+fn write_probe_table_is_frozen() {
+    use redb::TableHandle;
+    assert_eq!(WRITE_PROBE_TABLE.name(), "buyer_write_probe_v1");
+    assert_eq!(WRITE_PROBE_KEY, "probes");
+}
+
+/// How many probes `db` committed.
+fn probes(db: &Database) -> anyhow::Result<Option<u64>> {
+    let table = db.begin_read()?.open_table(WRITE_PROBE_TABLE)?;
+    Ok(table.get(WRITE_PROBE_KEY)?.map(|guard| guard.value()))
+}
+
+/// Each `confirm_writable` commits a changed value, so no probe is a commit
+/// with nothing to write, and it leaves the pool rows and the owner index as
+/// they are.
+#[test]
+fn confirm_writable_commits_a_change_and_no_row() -> anyhow::Result<()> {
+    let (_dir, db) = db()?;
+    let table = tbl(&db);
+    table.confirm_writable()?;
+    anyhow::ensure!(probes(&db)? == Some(1), "the first probe committed");
+    anyhow::ensure!(table.load_all()? == BuyerLoad::default(), "no row appears");
+
+    let row = sample_state();
+    table.record(&row)?;
+    table.confirm_writable()?;
+    anyhow::ensure!(probes(&db)? == Some(2), "the second probe committed");
+    anyhow::ensure!(
+        table.get_by_owner(DEPLOYMENT, row.owner)? == Some(row),
+        "the row is unchanged"
+    );
+    Ok(())
+}
+
+/// A `redb` backend in memory that refuses every write once `full` is set, as
+/// a full disk does. Reads keep answering.
+#[derive(Debug)]
+struct FillingBackend {
+    inner: redb::backends::InMemoryBackend,
+    full: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FillingBackend {
+    fn refuse_if_full(&self) -> Result<(), redb::BackendError> {
+        if self.full.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
+        }
+        Ok(())
+    }
+}
+
+impl redb::StorageBackend for FillingBackend {
+    fn len(&self) -> Result<u64, redb::BackendError> {
+        self.inner.len()
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
+        self.inner.read(offset, out)
+    }
+    fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
+        self.refuse_if_full()?;
+        self.inner.set_len(len)
+    }
+    fn sync_data(&self) -> Result<(), redb::BackendError> {
+        self.refuse_if_full()?;
+        self.inner.sync_data()
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
+        self.refuse_if_full()?;
+        self.inner.write(offset, data)
+    }
+}
+
+/// On a disk that fills up, reads keep answering with the last committed row
+/// while both writes a caller checks before it sends a transaction fail:
+/// `confirm_writable`, and an `add_deposit` of zero. They keep failing after
+/// space returns, until the file is opened again, so a caller that checks
+/// before each send sends nothing in between.
+#[test]
+fn a_full_disk_fails_the_writes_that_precede_a_send() -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let full = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let db = Database::builder().create_with_backend(FillingBackend {
+        inner: redb::backends::InMemoryBackend::new(),
+        full: std::sync::Arc::clone(&full),
+    })?;
+    let table = tbl(&db);
+    let row = sample_state();
+    table.record(&row)?;
+
+    for is_full in [true, false] {
+        full.store(is_full, Ordering::SeqCst);
+        anyhow::ensure!(
+            matches!(table.confirm_writable(), Err(StoreError::Backend(_))),
+            "full={is_full}: the probe must fail"
+        );
+        anyhow::ensure!(
+            matches!(
+                table.add_deposit(DEPLOYMENT, row.owner, row.pool_id, U256::ZERO),
+                Err(StoreError::Backend(_))
+            ),
+            "full={is_full}: a zero credit must fail"
+        );
+        anyhow::ensure!(
+            table.get_by_owner(DEPLOYMENT, row.owner)?.as_ref() == Some(&row),
+            "full={is_full}: the committed row still reads"
+        );
+    }
+    Ok(())
+}
