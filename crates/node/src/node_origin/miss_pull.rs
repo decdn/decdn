@@ -12,8 +12,8 @@
 //!
 //! - **Holders.** The handshake's ranked candidates, in rank order (price,
 //!   RTT and local reputation, [`crate::selection::rank_candidates`]), with
-//!   the handshake's holder first. The requester is never one, and a holder
-//!   whose quote is above this node's buy ceiling (ADR 041) is left out.
+//!   the handshake's holder first. The requester is never one, and discovery
+//!   admits no candidate above this node's buy ceiling (ADR 041).
 //! - **Lanes.** Each lane pins a lane on this node's buyer pool, binds the
 //!   request to this node's id (#1117), and opens its streams on the node's
 //!   shared connections, which dial on the main runtime (#1675). The
@@ -44,22 +44,22 @@ use decdn_cache::{CacheEngine, FillError, FillSession, Hash};
 use decdn_client::source::SourceFuture;
 use decdn_client::{
     AcquireEnv, AcquireTarget, Cause, ConsumptionPacing, CreditPacer, Fault, Holder, LaneOutcome,
-    LegNoProgress, LocalPullFault, OutcomeAction, PeerSource, PrimedSource, RecoveryGate,
-    SourceProvider, SourceSet, StopPolicy, StreamCandidate, acquire,
+    LocalPullFault, OutcomeAction, PeerSource, PrimedSource, RecoveryGate, SourceProvider,
+    SourceSet, StopPolicy, StreamCandidate, acquire,
 };
 use decdn_reputation::Outcome;
 use iroh::{EndpointAddr, PublicKey};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::funder::{NodeFunder, settle_window};
 use super::pull_leg::{DownstreamWait, PrimedHandshake, PullLegTarget};
 use super::timed_source::TimedSource;
 use super::{
-    CacheStore, EconGate, NodeOriginDeps, OpenSpec, OpenTally, PullMiss, SettleOnDrop,
-    bind_upstream_ctx, classify_pull_failure, discover, discovery_ctx, economic_ceiling, heat_of,
-    lane_ledger, mb_of, open_and_rank, record_backpressure_exhausted, record_backpressure_refusal,
-    record_outcome, record_pool_open_failure,
+    CacheStore, NodeOriginDeps, OpenSpec, OpenTally, PullMiss, SettleOnDrop, bind_upstream_ctx,
+    classify_pull_failure, discover, discovery_ctx, lane_ledger, lane_rate_ceiling, open_and_rank,
+    record_backpressure_exhausted, record_backpressure_refusal, record_outcome,
+    record_pool_open_failure,
 };
 use crate::dht::negative_cache::Hash as DhtHash;
 use crate::dht::routing::NodeId as DhtNodeId;
@@ -126,23 +126,18 @@ pub(crate) const fn planned_len(len: u64, max_blob_size_bytes: u64) -> u64 {
     if len == 0 || len > reach { reach } else { len }
 }
 
-/// The chunks of `gap` that no coverage in `coverages` holds, for a blob of
-/// `total_bytes`. The serve leg checks it before `ok: true`, so a gap no
-/// candidate can fill is refused rather than committed and truncated.
+/// The chunks of `gap` that no coverage in `coverages` holds. The serve leg
+/// checks it before `ok: true`, so a gap no candidate can fill is refused
+/// rather than committed and truncated.
 pub(crate) fn uncovered(
     gap: &bao_tree::ChunkRanges,
-    total_bytes: u64,
     coverages: &[decdn_protocol::Coverage],
 ) -> bao_tree::ChunkRanges {
     let block_chunks = decdn_protocol::discovery_block_bytes() / CHUNK_BYTES;
+    let chunk = |block: u64| bao_tree::ChunkNum(block.saturating_mul(block_chunks));
     let mut covered = bao_tree::ChunkRanges::empty();
-    for block in 0..decdn_protocol::num_blocks(total_bytes) {
-        if coverages.iter().any(|c| c.covers(block)) {
-            let start = u64::from(block).saturating_mul(block_chunks);
-            covered |= bao_tree::ChunkRanges::from(
-                bao_tree::ChunkNum(start)..bao_tree::ChunkNum(start.saturating_add(block_chunks)),
-            );
-        }
+    for blocks in coverages.iter().flat_map(decdn_protocol::Coverage::ranges) {
+        covered |= bao_tree::ChunkRanges::from(chunk(blocks.start)..chunk(blocks.end));
     }
     gap.difference(&covered)
 }
@@ -156,12 +151,8 @@ struct Terms {
     /// Its admission order: the handshake's holder first, then the
     /// handshake's rank order, then each holder a rediscovery found.
     rank: usize,
-    /// The lane's rate ceiling: the holder's discovery quote, under the buy
-    /// cap (ADR 041).
+    /// The lane's rate ceiling ([`lane_rate_ceiling`]).
     rate_ceiling: decdn_client::RateCeiling,
-    /// Whether a buy from it is speculative, so a delivery spends its warming
-    /// allowance.
-    speculative: bool,
     /// The `upstream_stream` span of its lane: the pull from this holder,
     /// joined with the holder's `serve_stream` span by `hash`, `pool_id` and
     /// the swapped peer keys.
@@ -178,6 +169,7 @@ impl Terms {
             coverage: Some(self.candidate.coverage.clone()),
             rank,
             discovered_holder: true,
+            standby: false,
         }
     }
 }
@@ -225,10 +217,8 @@ impl<'a> NodeSources<'a> {
     /// admitted, and return the [`Holder`] of each one admitted. Holders are
     /// keyed by the operator each answer recovered to, so two nodes of one
     /// operator make one holder. A candidate with no answered operator, the
-    /// requester, a provider already admitted, and one quoting above this
-    /// node's buy ceiling (ADR 041) are left out.
+    /// requester, and a provider already admitted are left out.
     fn admit(&self, candidates: impl IntoIterator<Item = Candidate>) -> Vec<Holder> {
-        let heat = heat_of(self.deps, self.hash_bytes);
         let mut holders = self.lock_holders();
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
         let mut admitted = Vec::new();
@@ -248,21 +238,7 @@ impl<'a> NodeSources<'a> {
             if holders.contains_key(&provider) {
                 continue;
             }
-            let (rate_ceiling, speculative) = match economic_ceiling(
-                self.deps,
-                candidate.node_id.into(),
-                heat,
-                candidate.rate_per_mb,
-            ) {
-                EconGate::Allow {
-                    rate_ceiling,
-                    speculative,
-                } => (
-                    decdn_client::RateCeiling::quoted(rate_ceiling, candidate.rate_per_mb),
-                    speculative,
-                ),
-                EconGate::Skip => continue,
-            };
+            let rate_ceiling = lane_rate_ceiling(self.deps, &candidate);
             let span = tracing::info_span!(
                 "upstream_stream",
                 otel.kind = "client",
@@ -278,7 +254,6 @@ impl<'a> NodeSources<'a> {
                 candidate,
                 rank: holders.len(),
                 rate_ceiling,
-                speculative,
                 span,
             };
             admitted.push(terms.holder(provider));
@@ -339,7 +314,7 @@ impl<'a> NodeSources<'a> {
                         PullMiss::LocalFault | PullMiss::FundingNeeded => {
                             err.context(LocalPullFault)
                         }
-                        PullMiss::Clean | PullMiss::BelowMargin | PullMiss::Unfunded => err,
+                        PullMiss::Clean | PullMiss::Unfunded => err,
                     },
                 );
             }
@@ -502,17 +477,12 @@ impl<'a> SourceProvider for NodeSources<'a> {
     /// [`backpressure_backoff`] and asked again, until the pull has waited
     /// [`MAX_BACKPRESSURE_RETRIES`] times with no leg that delivers (#2178).
     fn on_outcome(&self, holder: &Holder, outcome: LaneOutcome<'_>) -> OutcomeAction {
-        let (pk, rate_per_mb, speculative, span) = {
+        let (pk, span) = {
             let holders = self.lock_holders();
             let Some(terms) = holders.get(&holder.provider) else {
                 return OutcomeAction::Keep;
             };
-            (
-                terms.pk,
-                terms.candidate.rate_per_mb,
-                terms.speculative,
-                terms.span.clone(),
-            )
+            (terms.pk, terms.span.clone())
         };
         for settle in self
             .settles
@@ -523,17 +493,6 @@ impl<'a> SourceProvider for NodeSources<'a> {
         {
             settle.settle();
         }
-        let debit = |bytes: u64| {
-            // ADR 041: a speculative buy debits the source's warming allowance
-            // by the full buy cost of the bytes it pulled, in whole MB.
-            if speculative {
-                self.deps.config.warming.debit_speculative(
-                    (*pk.as_bytes()).into(),
-                    Hash::from_bytes(self.hash_bytes),
-                    rate_per_mb.saturating_mul(mb_of(bytes)),
-                );
-            }
-        };
         match outcome {
             LaneOutcome::Delivered { bytes, elapsed } => {
                 // Progress restores the whole backpressure budget: the budget
@@ -543,7 +502,6 @@ impl<'a> SourceProvider for NodeSources<'a> {
                     self.backpressure_waits.store(0, Ordering::Relaxed);
                 }
                 span.record("outcome", "filled");
-                debit(bytes);
                 record_outcome(
                     self.deps,
                     holder.provider,
@@ -553,12 +511,6 @@ impl<'a> SourceProvider for NodeSources<'a> {
             }
             LaneOutcome::Failed { err, verdict } => {
                 let cause = verdict.cause;
-                // A clean leg that moved neither frontier (#2194) was served
-                // and paid for, so a speculative buy spends its allowance on
-                // it as on a delivery.
-                if let Some(stuck) = err.downcast_ref::<LegNoProgress>() {
-                    debit(stuck.len);
-                }
                 if cause == Cause::Corruption {
                     warn!(
                         provider = %pk, provider_addr = %holder.provider,
@@ -681,9 +633,13 @@ pub(crate) async fn run_pull_leg(
     };
     let total_bytes = proven.get();
 
+    // The first verified bytes that go to the cache store move the hash's
+    // attestation to the persistent store (ADR 022 § Origin Attestation).
+    let attestations = Arc::clone(&deps.attestations);
     let admit_store = CacheStore::new(engine, hash, total_bytes)
         .with_session(Some(Arc::clone(&session)))
-        .on_admitted(super::counting_received(&deps.metrics));
+        .on_admitted(super::counting_received(&deps.metrics))
+        .on_stored(Arc::new(move || attestations.landed(&hash_bytes)));
     let pacer = CreditPacer {
         paid_base: session.served_start(),
     };
@@ -844,11 +800,19 @@ pub(crate) async fn run_pull_leg(
 }
 
 /// The fill error for a pull of `[offset, offset + len)` of `hash` that ended
-/// with `err`. A pull that ended at this node's cap on bytes held is the cap's
-/// fill error, so the serve leg delivers what landed and refuses the rest.
+/// with `err`. A pull that ended at this node's cap on bytes held, or because
+/// free disk is low, has its own fill error, so the serve leg delivers what
+/// landed and refuses the rest.
 fn fill_error(err: &anyhow::Error, hash: Hash, offset: u64, len: u64, holders: usize) -> FillError {
     if err.downcast_ref::<decdn_client::BlobTooLarge>().is_some() {
         return FillError::held_bytes_cap(format!("{err:#}"));
+    }
+    if err.chain().any(decdn_cache::ended_on_low_disk) {
+        info!(
+            %hash, offset, len,
+            "node-origin pull ended before the range was filled: free disk is low"
+        );
+        return FillError::low_disk(format!("node-origin pull: {err:#}"));
     }
     if err
         .downcast_ref::<decdn_client::NoAffordableSource>()

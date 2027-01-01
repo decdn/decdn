@@ -1359,6 +1359,70 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         assertEq(bound[1], e0 + 1);
     }
 
+    /// @notice `getNodesByAddress` answers in input order, one row per address
+    ///         named, each equal to the single-address reads. An address that
+    ///         never registered reads as the zero record.
+    function test_getNodesByAddress_matchesTheSingleReads() public {
+        address origin = _onboard("origin", 0, 0);
+        _warpEpochs(1);
+        address runs = _onboard("runs", 0, 1000e18);
+        address gone = _onboard("gone", 0, 0);
+        vm.prank(gone);
+        registry.deregisterNode();
+        address[] memory ops = new address[](5);
+        ops[0] = runs;
+        ops[1] = makeAddr("never registered");
+        ops[2] = origin;
+        ops[3] = gone;
+        ops[4] = runs;
+
+        (OperatorRegistry.NodeInfo[] memory nodes, uint64[] memory bound) = registry.getNodesByAddress(ops);
+        assertEq(nodes.length, 5);
+        assertEq(bound.length, 5);
+        for (uint256 i = 0; i < 5; i++) {
+            assertEq(abi.encode(nodes[i]), abi.encode(registry.getNodeByAddress(ops[i])));
+            assertEq(bound[i], registry.nodeIdBoundEpoch(ops[i]));
+        }
+        assertEq(nodes[0].nodeId, _nodeId(runs));
+        assertEq(bound[0], e0 + 1);
+        assertEq(nodes[1].ethAddress, address(0));
+        assertFalse(nodes[1].active);
+        assertEq(nodes[2].nodeId, _nodeId(origin));
+        assertTrue(nodes[2].active);
+        assertEq(bound[2], e0);
+        assertFalse(nodes[3].active);
+
+        (nodes, bound) = registry.getNodesByAddress(new address[](0));
+        assertEq(nodes.length, 0);
+        assertEq(bound.length, 0);
+    }
+
+    /// @notice A node's full batch of operators with the largest rows, read
+    ///         cold, stays below 10M gas, well inside the 50M an RPC provider
+    ///         commonly allows one `eth_call`. `nodePage` is the node's batch
+    ///         (`PAGE_SIZE` in `crates/node/src/dht/operator_registry.rs`).
+    function test_getNodesByAddress_fullBatchGas() public {
+        uint256 nodePage = 100;
+        bytes memory multiaddrs = new bytes(registry.MAX_MULTIADDR_SIZE());
+        for (uint256 i = 0; i < multiaddrs.length; i++) {
+            multiaddrs[i] = 0xff;
+        }
+        address[] memory ops = new address[](nodePage);
+        for (uint256 i = 0; i < nodePage; i++) {
+            ops[i] = address(uint160(0x10000 + i));
+            vm.prank(ops[i]);
+            registry.registerNode(_nodeId(ops[i]), multiaddrs, "0123456789abcdef", TERMS_HASH);
+        }
+
+        vm.cool(address(registry));
+        uint256 g = gasleft();
+        (OperatorRegistry.NodeInfo[] memory nodes,) = registry.getNodesByAddress(ops);
+        g -= gasleft();
+        emit log_named_uint("getNodesByAddress: gas of a full batch", g);
+        assertEq(nodes[nodePage - 1].multiaddrs.length, multiaddrs.length);
+        assertLt(g, 10_000_000);
+    }
+
     /// @notice Membership follows the run through a join, a settled lapse and
     ///         a deregistration.
     function test_getParticipatingNodes_followsTheRun() public {

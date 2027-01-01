@@ -944,9 +944,9 @@ fn failover_order_empty_when_no_holder_and_no_non_holder() {
 #[test]
 fn failover_order_coverage_by_node_carries_each_holders_real_coverage() {
     let mut h1 = holder(1, 100.0);
-    h1.coverage = decdn_protocol::Coverage::from_block_indices(2, [0].into_iter());
+    h1.coverage = decdn_protocol::Coverage::from_ranges(Some(0..1));
     let mut h2 = holder(2, 200.0);
-    h2.coverage = decdn_protocol::Coverage::from_block_indices(2, [1].into_iter());
+    h2.coverage = decdn_protocol::Coverage::from_ranges(Some(1..2));
 
     let out = super::failover_order(&[h1.clone(), h2.clone()], &[], warming_params(false));
 
@@ -1492,7 +1492,7 @@ async fn a_not_found_with_held_blocks_is_a_partial_holder() -> anyhow::Result<()
     use crate::opened::fake_node::{Answer, FakeNode};
     let blob = served_blob();
     let hash = *blake3::hash(&blob).as_bytes();
-    let held = decdn_protocol::Coverage::from_block_indices(4, [0, 1].into_iter());
+    let held = decdn_protocol::Coverage::from_ranges(Some(0..2));
     let full = FakeNode::spawn(
         Answer::Serve {
             blob: blob.clone(),
@@ -1570,7 +1570,7 @@ async fn a_not_found_with_held_blocks_is_a_partial_holder() -> anyhow::Result<()
     let holders = crate::lane_sources::holders_from(
         &targets,
         &std::collections::HashSet::new(),
-        &mut std::collections::HashMap::new(),
+        &mut crate::lane_sources::Nodes::default(),
     );
     let partial_holder = holders
         .iter()
@@ -1618,7 +1618,7 @@ async fn an_answer_names_the_provider_its_lane_pays() -> anyhow::Result<()> {
     let holders = crate::lane_sources::holders_from(
         &targets,
         &std::collections::HashSet::new(),
-        &mut std::collections::HashMap::new(),
+        &mut crate::lane_sources::Nodes::default(),
     );
     let providers: Vec<_> = holders.iter().map(|h| h.provider).collect();
     assert_eq!(providers, vec![node.operator_address()]);
@@ -1689,7 +1689,7 @@ async fn two_nodes_of_one_operator_leave_one_lane() -> anyhow::Result<()> {
         .collect();
     assert_eq!(answered.len(), 2, "both nodes answered: {answered:?}");
     assert!(answered.iter().all(|&(_, op)| op == operator.address()));
-    let mut nodes = std::collections::HashMap::new();
+    let mut nodes = crate::lane_sources::Nodes::default();
     let holders =
         crate::lane_sources::holders_from(&targets, &std::collections::HashSet::new(), &mut nodes);
     let providers: Vec<_> = holders.iter().map(|h| h.provider).collect();
@@ -1701,5 +1701,119 @@ async fn two_nodes_of_one_operator_leave_one_lane() -> anyhow::Result<()> {
     );
     drop(targets);
     client.close().await;
+    Ok(())
+}
+
+/// Beside a holder, each non-holder that warming does not pick stands by,
+/// nearest first, with no region hint and with its registry addresses. The
+/// order itself has the holder and the picked proxy alone.
+#[test]
+fn failover_order_keeps_the_other_non_holders_as_standbys() {
+    let packed = Bytes::from_static(b"addresses");
+    let node = |byte: u8, rtt_ms: f64| discovery::WarmingCandidate {
+        node_id: node_key(byte),
+        operator: Address::repeat_byte(byte),
+        rtt_ms,
+        multiaddrs: packed.clone(),
+        payment_pools: None,
+    };
+    let pool = [node(21, 300.0), node(22, 90.0), node(23, 190.0)];
+    let ids = |nodes: &[NodeCandidate]| nodes.iter().map(|c| c.node_id).collect::<Vec<_>>();
+
+    let warm = super::failover_order(&[holder(10, 200.0)], &pool, warming_params(true));
+    assert_eq!(ids(&warm.order), vec![node_key(22), node_key(10)]);
+    assert_eq!(ids(&warm.standbys), vec![node_key(23), node_key(21)]);
+    assert!(
+        warm.standbys
+            .iter()
+            .all(|c| c.region_hint.is_none() && c.multiaddrs == packed)
+    );
+
+    let off = super::failover_order(&[holder(10, 200.0)], &pool, warming_params(false));
+    assert_eq!(ids(&off.order), vec![node_key(10)]);
+    assert_eq!(
+        ids(&off.standbys),
+        vec![node_key(22), node_key(23), node_key(21)]
+    );
+
+    let cold = super::failover_order(&[], &pool, warming_params(true));
+    assert_eq!(
+        cold.order.len(),
+        3,
+        "every non-holder is an ordinary source"
+    );
+    assert!(cold.standbys.is_empty());
+}
+
+/// A round keeps a node that answered `NotFound` before the round ended as a
+/// standby beside the holder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_round_keeps_a_non_holder_as_a_standby() -> anyhow::Result<()> {
+    use crate::opened::fake_node::{Answer, FakeNode};
+    let hash = *blake3::hash(&served_blob()).as_bytes();
+    // No answer serves the span, so the round waits for both.
+    let coverage = decdn_protocol::Coverage::from_ranges(Some(1..2));
+    let partial = FakeNode::spawn(Answer::Partial { coverage, rate: 4 }, open_domain()).await?;
+    let miss = FakeNode::spawn(
+        Answer::Refuse {
+            error: decdn_protocol::client::StreamError::NotFound,
+            rate: 4,
+        },
+        open_domain(),
+    )
+    .await?;
+    let client = client_endpoint().await;
+    let conns = Connections::new(client.clone());
+    let ctx = open_ctx();
+    let targets = open_and_order(
+        &[partial.candidate()?, miss.candidate()?],
+        None,
+        hash,
+        spec(&conns, &ctx, 0),
+        no_warming(),
+        &open_domain(),
+    )
+    .await?;
+    let holders = crate::lane_sources::holders_from(
+        &targets,
+        &std::collections::HashSet::new(),
+        &mut crate::lane_sources::Nodes::default(),
+    );
+    let seen: Vec<_> = holders.iter().map(|h| (h.provider, h.standby)).collect();
+    assert_eq!(
+        seen,
+        vec![
+            (partial.operator_address(), false),
+            (miss.operator_address(), true)
+        ]
+    );
+    // The estimate reads the holder's rate alone.
+    let empty = tempfile::tempdir()?;
+    let hints = targets.rate_hints(&crate::PeerStore::open(empty.path()));
+    let priced: Vec<_> = hints.iter().map(|h| h.provider).collect();
+    assert_eq!(priced, vec![partial.operator_address()]);
+    client.close().await;
+    Ok(())
+}
+
+/// A standby routed to the more preferred pool does not take the first pass
+/// from the only holder's pool.
+#[test]
+fn a_standby_does_not_choose_the_first_pass() -> anyhow::Result<()> {
+    let pool = |byte: u8| decdn_incentive::Deployment {
+        chain_id: 1,
+        payment_pool: Address::repeat_byte(byte),
+    };
+    let route = crate::pool_route::PoolRoute::new(&[pool(0xAA), pool(0xBB)], |_| false)
+        .context("a route")?;
+    let node = |seed: u8| iroh::SecretKey::from_bytes(&[seed; 32]).public();
+    let mut targets = pinned_targets(node(1), Address::repeat_byte(1));
+    targets.standbys = pinned_targets(node(2), Address::repeat_byte(2)).candidates;
+    targets.pool_hints = HashMap::from([
+        (node(1), vec![pool(0xBB).pool_account()]),
+        (node(2), vec![pool(0xAA).pool_account()]),
+    ]);
+    let passes = crate::pool_route::PoolPasses::new(route);
+    anyhow::ensure!(targets.first_pass(&passes) == pool(0xBB));
     Ok(())
 }

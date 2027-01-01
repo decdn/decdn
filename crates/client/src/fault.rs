@@ -353,7 +353,6 @@ const fn voucher_cause(reason: VoucherRejectReason, has_bundle: bool) -> Cause {
         VoucherRejectReason::WrongPool
         | VoucherRejectReason::WrongProvider
         | VoucherRejectReason::AmountRegression
-        | VoucherRejectReason::BytesRegression
         | VoucherRejectReason::UnderFold
         | VoucherRejectReason::Underpaid
         | VoucherRejectReason::SpendingCapExhausted

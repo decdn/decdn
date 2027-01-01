@@ -450,9 +450,16 @@ export interface SeatLine {
  * `doctor` reports any namespace the two lists disagree on.
  */
 function originNamespaces(s: SeatView): string {
-  const ns =
-    s.seated_namespaces.length > 0 ? s.seated_namespaces : s.backed_namespaces;
+  const seated = s.seated_namespaces ?? [];
+  const ns = seated.length > 0 ? seated : s.backed_namespaces;
   return `${ns.length === 1 ? "namespace" : "namespaces"} ${ns.join(", ")}`;
+}
+
+/** Why the seat lacks its on-chain namespaces; null when they were read. */
+export function seatsUnreadNote(s: SeatView): string | null {
+  return s.seats_unread_reason === null
+    ? null
+    : `Could not read the namespaces that seat this operator: ${s.seats_unread_reason}`;
 }
 
 /** What the seat panel says first: where the operator stands, and the fix. */
@@ -476,6 +483,12 @@ export function seatLine(s: SeatView): SeatLine {
         text: "Lapsed: registered, but not participating this epoch.",
         alert: true,
         fix: "decdn node deposit fund, or decdn node deposit rejoin when the deposit covers an epoch",
+      };
+    case "no_run":
+      return {
+        text: "Registered, but not participating this epoch: lapsed, unless it is an origin.",
+        alert: true,
+        fix: null,
       };
     case "joining":
       return {

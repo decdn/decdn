@@ -2,10 +2,10 @@
 //!
 //! A **lane** is a `(pool_id, signer, provider)` triple: one capability signer
 //! spending one pool against one provider node. As a node receives vouchers on
-//! a lane, it keeps the latest one and rejects any that would lower the
-//! cumulative `amount` or `bytes_delivered` — the on-chain `PaymentPool.redeem`
-//! invariants from ADR 003 §Redemption and Close apply equally off-chain (a node
-//! that retains a stale voucher just under-claims at redemption).
+//! a lane, it keeps the latest one and advances on none that would lower the
+//! cumulative `amount`, the on-chain rule from ADR 003 §Redemption and Close (a
+//! node that retains a stale voucher just under-claims at redemption). A lane
+//! counts money only: the node prices the bytes it sends on each stream itself.
 //!
 //! In-memory state alone is insufficient: without persistence a node restart
 //! resets `last_amount` to zero and a client can resubmit a previously-accepted
@@ -18,6 +18,7 @@
 
 use alloy::primitives::{Address, B256, U256};
 
+use crate::capability::{MAX_REGISTERED_CAP, MAX_REGISTERED_EXPIRY};
 use crate::voucher::SignedVoucher;
 
 /// An opaque 32-byte pool identifier — the on-chain `PaymentPool` deposit id
@@ -51,7 +52,7 @@ pub struct LaneKey {
 /// that the caller records and swaps in) or hydrated from a
 /// [`crate::PoolStateStore`] (the trusted on-disk path). Direct field
 /// assignment from outside this crate would bypass the voucher-replay guard from
-/// ADR 003 §Off-chain voucher state persistence, so the three replay-critical
+/// ADR 003 §Off-chain voucher state persistence, so the replay-critical
 /// fields are **private** and reachable only through the getters
 /// ([`Self::last_amount`] et al.) and those trusted writers; the cross-crate
 /// hydration path (`decdn-node` reading the pool store) goes through
@@ -61,7 +62,7 @@ pub struct LaneKey {
 /// are immutable identity set once; `cap` and `expiry` come from the capability
 /// the lane holds, `registered_cap` and `registered_until` from the chain, and
 /// trusted node-side writers set all four. They are not replay-critical (they
-/// don't gate the amount/bytes monotonicity the #527 guard protects), so they
+/// don't gate the amount monotonicity the #527 guard protects), so they
 /// don't need the private treatment the `last_*` fields do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaneState {
@@ -84,15 +85,15 @@ pub struct LaneState {
     /// already past, and intake never registers a lane with it.
     pub expiry: u64,
     /// The observed on-chain capability expiry for this lane's signer
-    /// (`authorized[pool_id][signer].expiry`), in Unix seconds; `0` means
+    /// (`getAuthorization(pool_id, signer).expiry`), in Unix seconds; `0` means
     /// "unknown / not yet registered". With [`Self::registered_cap`] it tells
     /// the seller redeemer whether the chain already holds the lane's terms
     /// ([`Self::terms_registered`]).
-    /// Not replay-critical (it gates no amount/bytes monotonicity), so it is
+    /// Not replay-critical (it gates no amount monotonicity), so it is
     /// `pub` like `cap`/`expiry` rather than a private `last_*` field.
     pub registered_until: u64,
     /// The observed on-chain spending cap for this lane's signer
-    /// (`authorized[pool_id][signer].cap`); `0` means "unknown". In memory
+    /// (`getAuthorization(pool_id, signer).cap`); `0` means "unknown". In memory
     /// only: a restarted node attaches one `CapabilityReg` again, which the
     /// chain takes as a no-op, and reads the cap back.
     pub registered_cap: u64,
@@ -129,9 +130,6 @@ pub struct LaneState {
     /// units). `U256::ZERO` until the first voucher is applied. Private
     /// (#527/#751) — read via [`Self::last_amount`].
     last_amount: U256,
-    /// Cumulative bytes delivered as of the most-recently-accepted voucher.
-    /// Private (#527/#751) — read via [`Self::last_bytes_delivered`].
-    last_bytes_delivered: U256,
     /// Signature (`r‖s‖v`, exactly 65 bytes) on the most-recently-accepted
     /// voucher — the `signature` the seller path submits to the on-chain
     /// `PaymentPool.redeem`. `None` until the first voucher is applied; `Some`
@@ -205,26 +203,16 @@ impl LaneChain {
     pub fn accrued(&self) -> U256 {
         self.chunk_price * U256::from(self.verified_index)
     }
-
-    /// What the verified frontier adds over its anchor on the byte axis:
-    /// `verified_index × CHUNK_BYTES`.
-    #[must_use]
-    pub fn accrued_bytes(&self) -> U256 {
-        U256::from(crate::chain::CHUNK_BYTES) * U256::from(self.verified_index)
-    }
 }
 
 /// A complete, self-contained claim a node can redeem: a signed anchor plus the
 /// chain frontier that extends it.
 ///
-/// Redemption resolves it as `claimed = amount + verified_index × chunk_price`
-/// over `claimed_bytes = bytes_delivered + verified_index × CHUNK_BYTES`.
+/// Redemption resolves it as `claimed = amount + verified_index × chunk_price`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RedeemClaim {
     /// The anchor voucher's cumulative amount.
     pub amount: U256,
-    /// The anchor voucher's cumulative bytes delivered.
-    pub bytes_delivered: U256,
     /// The anchor voucher's `r‖s‖v` signature.
     pub signature: [u8; 65],
     /// The chain extending that anchor.
@@ -239,22 +227,24 @@ impl RedeemClaim {
         self.amount + self.chain.accrued()
     }
 
-    /// The claim's full byte count: anchor plus verified frontier.
-    #[must_use]
-    pub fn bytes_value(&self) -> U256 {
-        self.bytes_delivered + self.chain.accrued_bytes()
-    }
-
-    /// The packed `chainMeter` word this claim submits on-chain — its
-    /// `chunk_price` and `verified_index` in one word (ADR 003 §Voucher
+    /// The packed `claim` word this claim submits on-chain — its signed
+    /// `amount` and `chunk_price`, and its `verified_index` (ADR 003 §Voucher
     /// signatures are compact).
+    ///
+    /// The amount is the SIGNED anchor, not the extended [`Self::value`]: the
+    /// contract rebuilds the EIP-712 digest from it and derives the extension
+    /// itself.
     ///
     /// # Errors
     ///
-    /// [`crate::chain::ChainMeterError`] when `chunk_price` exceeds the
-    /// `uint64` the word gives it, which the contract could not settle anyway.
-    pub fn chain_meter(&self) -> Result<U256, crate::chain::ChainMeterError> {
-        crate::chain::pack_chain_meter(self.chain.chunk_price, self.chain.verified_index)
+    /// [`crate::chain::ClaimWordError`] when `amount` or `chunk_price` exceeds
+    /// the `uint64` the word gives it.
+    pub fn claim_word(&self) -> Result<U256, crate::chain::ClaimWordError> {
+        crate::chain::pack_claim(
+            self.amount,
+            self.chain.chunk_price,
+            self.chain.verified_index,
+        )
     }
 }
 
@@ -268,7 +258,7 @@ impl LaneState {
     ///
     /// **Trust boundary.** This is the one constructor that bypasses
     /// `advance_presigned`'s validation, and several arguments share a type
-    /// (`cap`/`last_amount`/`last_bytes_delivered` are all `U256`;
+    /// (`cap` and `last_amount` are both `U256`;
     /// `signer`/`provider` are both `Address`), so a transposition compiles. Do
     /// not add callers without round-trip coverage that pins a signer distinct
     /// from the provider.
@@ -288,7 +278,6 @@ impl LaneState {
         cap: U256,
         expiry: u64,
         last_amount: U256,
-        last_bytes_delivered: U256,
         last_signature: Option<[u8; 65]>,
         chain: LaneChain,
     ) -> Self {
@@ -303,7 +292,6 @@ impl LaneState {
             owner_sig: None,
             paid_cumulative: U256::ZERO,
             last_amount,
-            last_bytes_delivered,
             last_signature,
             chain,
         }
@@ -320,12 +308,14 @@ impl LaneState {
     }
 
     /// Whether the chain already holds this lane's terms: its registered cap
-    /// and expiry are at least the lane's. A `CapabilityReg` for them is then
-    /// the no-op the contract skips. Terms the lane adopts later are not
-    /// registered until the chain is read back at or above them.
+    /// and expiry are at least the lane's, or the largest the contract stores
+    /// ([`MAX_REGISTERED_CAP`], [`MAX_REGISTERED_EXPIRY`]). A `CapabilityReg`
+    /// for them is then the no-op the contract skips. Terms the lane adopts
+    /// later are not registered until the chain is read back at or above them.
     #[must_use]
     pub fn terms_registered(&self) -> bool {
-        self.cap <= U256::from(self.registered_cap) && self.expiry <= self.registered_until
+        self.cap.min(U256::from(MAX_REGISTERED_CAP)) <= U256::from(self.registered_cap)
+            && self.expiry.min(MAX_REGISTERED_EXPIRY) <= self.registered_until
     }
 
     /// Whether the lane can hold a capability of `cap` and `expiry` in place of
@@ -359,13 +349,6 @@ impl LaneState {
         self.last_amount
     }
 
-    /// Cumulative bytes delivered as of the most-recently-accepted voucher.
-    /// See the [field invariant](Self).
-    #[must_use]
-    pub const fn last_bytes_delivered(&self) -> U256 {
-        self.last_bytes_delivered
-    }
-
     /// The most-recently-accepted voucher's 65-byte `r‖s‖v` signature, or
     /// `None` if no voucher has been applied. See the [field invariant](Self).
     #[must_use]
@@ -387,27 +370,13 @@ impl LaneState {
     pub fn live_claim(&self) -> Option<RedeemClaim> {
         self.last_signature.map(|signature| RedeemClaim {
             amount: self.last_amount,
-            bytes_delivered: self.last_bytes_delivered,
             signature,
             chain: self.chain,
         })
     }
 
-    /// The byte frontier the lane's strongest claim covers — its signed
-    /// cumulative extended by the chunks the chain has proved. Zero on a lane
-    /// holding no claim.
-    ///
-    /// This, not `last_bytes_delivered`, is what the node has actually been paid
-    /// for on the byte axis: a released preimage advances the frontier without
-    /// a signature, so counting only the signed half would leave the node's own
-    /// credit accounting a whole chain behind the money it is owed.
-    #[must_use]
-    pub fn owed_bytes(&self) -> U256 {
-        self.live_claim().map_or(U256::ZERO, |c| c.bytes_value())
-    }
-
     /// What this lane is **owed**: the value of its strongest claim, or zero if
-    /// it holds none.
+    /// it holds none. The node also draws each stream's credit from it.
     ///
     /// Counting only the signed cumulative would understate a lane by up to one
     /// whole chain, which is what `M` and the redemption floor are sized
@@ -497,7 +466,6 @@ impl LaneState {
             }
             next.chain.chunk_price = signed.voucher.chunk_price;
             next.last_amount = signed.voucher.amount;
-            next.last_bytes_delivered = signed.voucher.bytes_delivered;
             next.last_signature = Some(signed.signature.as_bytes());
             return Some(next);
         }
@@ -514,9 +482,7 @@ impl LaneState {
         // at all, so the voucher must stand exactly at the lane's watermark.
         // Anything else is a stale voucher, and taking its anchor would walk the
         // watermark backwards.
-        if signed.voucher.amount != self.last_amount
-            || signed.voucher.bytes_delivered != self.last_bytes_delivered
-        {
+        if signed.voucher.amount != self.last_amount {
             return None;
         }
         next.chain = LaneChain::opened(chain_root, signed.voucher.chunk_price);
@@ -608,7 +574,6 @@ impl LaneState {
         let steps = U256::from(index - target.verified_index);
         let applied = PreimageApplied {
             amount_delta: target.chunk_price * steps,
-            bytes_delta: U256::from(crate::chain::CHUNK_BYTES) * steps,
         };
 
         let mut next = self.clone();
@@ -653,13 +618,11 @@ impl LaneState {
     }
 
     /// Advance this lane by `signed`, a voucher whose signature the caller
-    /// ALREADY verified against `self.signer`, and return the successor plus its
-    /// [`VoucherApplied`]. Pure: `self` never changes, so a rejection leaves the
-    /// live lane untouched.
+    /// ALREADY verified against `self.signer`, and return the successor. Pure:
+    /// `self` never changes, so a rejection leaves the live lane untouched.
     ///
-    /// Mirrors the watermark-dependent on-chain `PaymentPool.redeem` checks:
+    /// Checks, against the live watermark:
     /// - `voucher.amount > self.last_amount`
-    /// - `voucher.bytes_delivered >= self.last_bytes_delivered`
     /// - `voucher.amount <= self.cap`, and on a voucher that repeats the live
     ///   root, `voucher.amount + verified_index × voucher.chunk_price <= self.cap`
     /// - a voucher under a new root folds the live chain's frontier
@@ -686,12 +649,9 @@ impl LaneState {
     ///
     /// # Errors
     ///
-    /// [`PoolError::AmountRegression`], [`PoolError::BytesRegression`],
-    /// [`PoolError::CapExceeded`], or [`PoolError::UnderFold`].
-    pub fn advance_presigned(
-        &self,
-        signed: &SignedVoucher,
-    ) -> Result<(Self, VoucherApplied), PoolError> {
+    /// [`PoolError::AmountRegression`], [`PoolError::CapExceeded`], or
+    /// [`PoolError::UnderFold`].
+    pub fn advance_presigned(&self, signed: &SignedVoucher) -> Result<Self, PoolError> {
         // The caller reconstructs `signed` from this lane's pinned identity, so
         // `pool_id`/`provider` match by construction and are not re-checked on the
         // fast path. Guard against a call site that advances a lane with a voucher
@@ -725,7 +685,6 @@ impl LaneState {
                 && live.value() > signed.voucher.amount
             {
                 return Err(PoolError::UnderFold {
-                    axis: FoldAxis::Amount,
                     owed: live.value(),
                     got: signed.voucher.amount,
                 });
@@ -733,12 +692,6 @@ impl LaneState {
             return Err(PoolError::AmountRegression {
                 last: self.last_amount,
                 got: signed.voucher.amount,
-            });
-        }
-        if signed.voucher.bytes_delivered < self.last_bytes_delivered {
-            return Err(PoolError::BytesRegression {
-                last: self.last_bytes_delivered,
-                got: signed.voucher.bytes_delivered,
             });
         }
         if signed.voucher.amount > self.cap {
@@ -749,12 +702,10 @@ impl LaneState {
         }
 
         let mut next = self.clone();
-        let amount_delta = signed.voucher.amount - self.last_amount;
-        let bytes_delta = signed.voucher.bytes_delivered - self.last_bytes_delivered;
 
         // A voucher carrying a DIFFERENT root retires the live epoch, and the
-        // rule that makes that safe is that its `amount` and `bytes_delivered`
-        // must FOLD the frontier the retired chain proved. One that folds less
+        // rule that makes that safe is that its `amount` must FOLD the frontier
+        // the retired chain proved. One that folds less
         // is refused here, before anything is adopted: it would sign for fewer
         // chunks than the node holds preimages for, and adopting the new root
         // would discard the difference.
@@ -790,76 +741,29 @@ impl LaneState {
                 });
             }
         } else {
-            // The fold binds both axes (ADR 003 § Chain length and rollover): a
-            // voucher that pays the whole claim but signs fewer bytes than the
-            // frontier proved would still retire those chunks from the lane's
-            // byte claim.
-            if let Some(live) = self.live_claim() {
-                if live.value() > signed.voucher.amount {
-                    return Err(PoolError::UnderFold {
-                        axis: FoldAxis::Amount,
-                        owed: live.value(),
-                        got: signed.voucher.amount,
-                    });
-                }
-                if live.bytes_value() > signed.voucher.bytes_delivered {
-                    return Err(PoolError::UnderFold {
-                        axis: FoldAxis::Bytes,
-                        owed: live.bytes_value(),
-                        got: signed.voucher.bytes_delivered,
-                    });
-                }
+            if self.owed() > signed.voucher.amount {
+                return Err(PoolError::UnderFold {
+                    owed: self.owed(),
+                    got: signed.voucher.amount,
+                });
             }
             next.chain = LaneChain::opened(signed.voucher.chain_root, signed.voucher.chunk_price);
         }
 
         next.last_amount = signed.voucher.amount;
-        next.last_bytes_delivered = signed.voucher.bytes_delivered;
         // Retain the signature so the seller path can submit this exact voucher
         // to the on-chain `PaymentPool.redeem`. Same `r‖s‖v` encoding as the
         // wire form in `client_bridge`; `Signature::as_bytes` is exactly 65
         // bytes.
         next.last_signature = Some(signed.signature.as_bytes());
 
-        Ok((
-            next,
-            VoucherApplied {
-                amount_delta,
-                bytes_delta,
-            },
-        ))
-    }
-}
-
-/// Outcome of a successful [`LaneState::advance_presigned`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VoucherApplied {
-    /// Incremental amount this voucher added over the prior watermark
-    /// (`voucher.amount - last_amount`). Always positive — the amount guard
-    /// rejects a non-increasing voucher.
-    amount_delta: U256,
-    /// Incremental bytes this voucher added over the prior watermark
-    /// (`voucher.bytes_delivered - last_bytes_delivered`). Zero or positive.
-    bytes_delta: U256,
-}
-
-impl VoucherApplied {
-    /// Incremental amount this voucher added over the prior watermark.
-    #[must_use]
-    pub const fn amount_delta(&self) -> U256 {
-        self.amount_delta
-    }
-
-    /// Incremental bytes this voucher added over the prior watermark.
-    #[must_use]
-    pub const fn bytes_delta(&self) -> U256 {
-        self.bytes_delta
+        Ok(next)
     }
 }
 
 /// Outcome of a [`LaneState::advance_preimage_verified`] fold.
 ///
-/// Both deltas are zero for a reveal that advanced nothing — one at or below
+/// The delta is zero for a reveal that advanced nothing — one at or below
 /// the tracked frontier, or one naming a superseded epoch. Neither is an error:
 /// a duplicate or out-of-order reveal is ordinary under concurrent streams, and
 /// the node answers it by continuing to deliver, exactly as for an
@@ -868,8 +772,6 @@ impl VoucherApplied {
 pub struct PreimageApplied {
     /// `steps × chunk_price` — what this reveal added to the lane's claim.
     amount_delta: U256,
-    /// `steps × CHUNK_BYTES` — the byte frontier the same steps paid for.
-    bytes_delta: U256,
 }
 
 impl PreimageApplied {
@@ -880,7 +782,6 @@ impl PreimageApplied {
     /// superseded by a signature that folded a frontier at least as deep).
     pub const ZERO: Self = Self {
         amount_delta: U256::ZERO,
-        bytes_delta: U256::ZERO,
     };
 
     /// Amount this reveal added to the lane's claim.
@@ -889,46 +790,22 @@ impl PreimageApplied {
         self.amount_delta
     }
 
-    /// Bytes this reveal's steps paid for.
-    #[must_use]
-    pub const fn bytes_delta(&self) -> U256 {
-        self.bytes_delta
-    }
-
     /// `true` when the reveal advanced the lane's claim.
     #[must_use]
     pub fn advanced(&self) -> bool {
-        !self.amount_delta.is_zero() || !self.bytes_delta.is_zero()
-    }
-}
-
-/// The axis of a lane claim a rollover voucher has to fold
-/// ([`PoolError::UnderFold`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FoldAxis {
-    /// The cumulative `amount`.
-    Amount,
-    /// The cumulative `bytes_delivered`.
-    Bytes,
-}
-
-impl std::fmt::Display for FoldAxis {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Amount => "amount",
-            Self::Bytes => "bytes_delivered",
-        })
+        !self.amount_delta.is_zero()
     }
 }
 
 /// Failure modes for [`LaneState::advance_presigned`] and
 /// [`LaneState::advance_preimage_verified`].
 ///
-/// [`PoolError::CapExceeded`] and [`PoolError::BadPreimage`] map to an
-/// on-chain `PaymentPool.redeem` revert; off-chain we surface them before they
-/// cost gas. The ordering and fold guards ([`PoolError::AmountRegression`],
-/// [`PoolError::BytesRegression`], [`PoolError::UnderFold`]) have no revert —
-/// redemption is cumulative — and keep the node's own ledger consistent.
+/// The on-chain `PaymentPool` pays a [`PoolError::CapExceeded`] claim only up to
+/// the cap, and rejects a [`PoolError::BadPreimage`] claim; off-chain we surface
+/// both before they cost gas. The ordering and fold guards
+/// ([`PoolError::AmountRegression`], [`PoolError::UnderFold`]) have no on-chain
+/// counterpart — redemption is cumulative — and keep the node's own ledger
+/// consistent.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PoolError {
     /// Cumulative amount is at or below the lane's signed watermark — a stale
@@ -942,31 +819,19 @@ pub enum PoolError {
         got: U256,
     },
     /// A voucher under a different `chain_root` retires the live epoch but
-    /// does not fold the frontier the live chain proved: its `amount` or its
-    /// `bytes_delivered` falls short of the signed anchor plus `verified_index`
-    /// chunks (ADR 003 §Chain length and rollover). It is at or above the
+    /// does not fold the frontier the live chain proved: its `amount` falls
+    /// short of the signed anchor plus `verified_index` chunks (ADR 003 §Chain
+    /// length and rollover). It is at or above the
     /// signed watermark under a root no sibling names — at exactly the anchor,
     /// a root that opens a chain, never a sealed one — so no sibling settled
     /// it; the payer under-signs chunks the node holds preimages for. The node
     /// refuses it and sends the resume bundle that states the fold the payer
-    /// owes. A payer short only on `bytes_delivered` cannot fold from the
-    /// bundle, because the bundle does not advance its amount.
-    #[error("voucher {axis} {got} does not fold the live claim {owed}")]
+    /// owes.
+    #[error("voucher amount {got} does not fold the live claim {owed}")]
     UnderFold {
-        /// The axis that falls short. The amount is checked first.
-        axis: FoldAxis,
-        /// The lane's live claim on `axis`: signed anchor plus the proved
-        /// frontier.
+        /// The lane's live claim: signed anchor plus the proved frontier.
         owed: U256,
-        /// The cumulative figure the voucher carried on `axis`.
-        got: U256,
-    },
-    /// Cumulative bytes delivered went down.
-    #[error("voucher bytes_delivered {got} less than last accepted {last}")]
-    BytesRegression {
-        /// Last accepted cumulative bytes.
-        last: U256,
-        /// The lower figure the voucher carried.
+        /// The cumulative amount the voucher carried.
         got: U256,
     },
     /// Voucher amount exceeds the capability's spending cap — the contract
@@ -983,8 +848,8 @@ pub enum PoolError {
     ///
     /// Terminal, and deliberately **not** watermark-gated on the wire: a
     /// preimage carries no signature of its own, so a payment watermark cannot
-    /// repair a hash-chain mismatch. On-chain the same mismatch reverts
-    /// `BadPreimage`, which is caller error rather than transient state.
+    /// repair a hash-chain mismatch. On-chain the same mismatch recovers an
+    /// unregistered key, so the claim is rejected `InvalidVoucherSignature`.
     #[error("released preimage at index {index} does not reach the tip verified at {verified}")]
     BadPreimage {
         /// Chain index of the released preimage.

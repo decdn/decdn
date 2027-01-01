@@ -378,7 +378,7 @@ fn sample_resolved(overrides: impl FnOnce(&mut ResolvedConfig)) -> ResolvedConfi
             cache_size_mb: 10_240,
             disk_headroom_mb: 8192,
             max_blob_size_mb: 1_024,
-            max_rate_per_mb: 0,
+            max_rate_per_mb: 10,
             origins: Vec::new(),
             pinned_hashes: decdn_cache::PinnedHashes::empty(),
             origin_retry: decdn_cache::RetryPolicy::default(),
@@ -411,13 +411,6 @@ fn sample_resolved(overrides: impl FnOnce(&mut ResolvedConfig)) -> ResolvedConfi
                 promotion_threshold: decdn_common::config::DEFAULT_TINYLFU_PROMOTION_THRESHOLD,
                 probation_target_pct: decdn_common::config::DEFAULT_TINYLFU_PROBATION_TARGET_PCT,
                 aging_halflife_sec: decdn_common::config::DEFAULT_TINYLFU_AGING_HALFLIFE_SEC,
-            },
-            serve_economics: decdn_common::config::ResolvedServeEconomics {
-                policy: decdn_common::config::DEFAULT_SERVE_ECONOMICS_POLICY.to_string(),
-                discount_bps: decdn_common::config::DEFAULT_SERVE_ECONOMICS_DISCOUNT_BPS,
-                n_max: decdn_common::config::DEFAULT_SERVE_ECONOMICS_N_MAX,
-                warming_budget: decdn_common::config::DEFAULT_SERVE_ECONOMICS_WARMING_BUDGET,
-                warming_refill: decdn_common::config::DEFAULT_SERVE_ECONOMICS_WARMING_REFILL,
             },
         },
         payment: ResolvedPayment {
@@ -486,6 +479,57 @@ fn summary_reports_the_pull_through_deadlines_when_enabled() -> anyhow::Result<(
     anyhow::ensure!(
         out.contains("min_throughput_bps=2048"),
         "the summary must report the resolved throughput floor: {out}"
+    );
+    Ok(())
+}
+
+/// The stall window and the throughput floor bound each read of this node's own
+/// origin (ADR 037), so the summary states both wherever an origin is
+/// configured, with node-to-node pull off or on.
+#[test]
+fn summary_reports_the_origin_read_budget_when_origins_are_configured() -> anyhow::Result<()> {
+    let origin = || decdn_common::config::ResolvedOriginEntry {
+        backend: decdn_common::config::ResolvedOrigin::Fs {
+            path: "/srv/dist".into(),
+        },
+        namespaces: vec![alloy::primitives::U256::from(7)],
+    };
+    for pull in [false, true] {
+        let cfg = sample_resolved(|c| {
+            c.cache.origins = vec![origin()];
+            c.cache.node_to_node_pull_through_enabled = pull;
+            c.cache.node_pull_stall_window_sec = 15;
+            c.cache.node_pull_min_throughput_bps = 2048;
+        });
+        let out = render(None, &cfg)?;
+        anyhow::ensure!(
+            out.contains(
+                "origin_read_budget:       stall_window_sec=15 plus the read size at \
+                 min_throughput_bps=2048\n"
+            ),
+            "pull={pull}: the summary must report the bound on origin reads: {out}"
+        );
+    }
+
+    let out = render(
+        None,
+        &sample_resolved(|c| {
+            c.cache.origins = vec![origin()];
+            c.cache.node_pull_stall_window_sec = 15;
+            c.cache.node_pull_min_throughput_bps = 0;
+        }),
+    )?;
+    anyhow::ensure!(
+        out.contains(
+            "origin_read_budget:       unbounded (stall_window_sec=15, min_throughput_bps=0)\n"
+        ),
+        "a zero floor leaves origin reads unbounded: {out}"
+    );
+
+    let out = render(None, &sample_resolved(|c| c.cache.origins.clear()))?;
+    anyhow::ensure!(
+        !out.contains("origin_read_budget"),
+        "a node with no origin has no origin reads to bound: {out}"
     );
     Ok(())
 }

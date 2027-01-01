@@ -75,7 +75,7 @@ use decdn_node::dht::{
 };
 
 /// [`decdn_node::dht::find_providers`] checking attestations against the
-/// fixture origin, keeping only the providers.
+/// fixture origin, with no record of its own, keeping only the providers.
 #[allow(clippy::too_many_arguments)]
 async fn find_providers(
     conns: &decdn_client::Connections,
@@ -93,6 +93,7 @@ async fn find_providers(
         participating_set,
         &test_support::verifier(),
         neg,
+        &Mutex::new(RecordStore::new(RecordStoreConfig::default())),
         requester,
         target,
         cfg,

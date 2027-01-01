@@ -68,10 +68,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # `CARGO_BUILD_WARNINGS=deny` (cargo's `build.warnings`) fails the run on
       # any warning. Unlike `-- -D warnings` it is not part of the build
-      # fingerprint. It is set per step, not per job: rust-cache hashes every
-      # `CARGO*`/`RUST*` variable it sees into the restore key, and release.yml
-      # restores this `clippy` partition, so the env at the rust-cache step must
-      # match release.yml's `verify` job.
+      # fingerprint, so it is set per step, not per job: rust-cache hashes
+      # every `CARGO*`/`RUST*` variable it sees into the restore key, and this
+      # one does not change what is built.
       - run: cargo clippy --workspace --all-targets
         env:
           CARGO_BUILD_WARNINGS: deny
@@ -143,7 +142,7 @@ jobs:
           toolchain: 1.100.1
       # cargo-deny pinned to an exact version so a release can't silently
       # change the check's behavior.
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           fallback: none
           tool: cargo-deny@0.22.3
@@ -249,7 +248,7 @@ jobs:
           shared-key: public-api
           # Restore-only except on `main`; only `main` writes it (see clippy job).
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           fallback: none
           tool: cargo-nextest@0.9.152
@@ -355,12 +354,14 @@ jobs:
               # overviews, whose format and links scripts/tests checks.
               # release.yml is read by check_binstall_metadata.py's line reader,
               # which a test cross-checks against a YAML parse of the real file.
-              # test_npm_packages.py reads the two npm workflows and load.ts.
+              # test_npm_packages.py reads the two npm workflows and load.ts, and
+              # test_semver_baseline.py runs a step of semver.yml.
               - '.github/scripts/**'
               - 'scripts/**'
               - 'docker/**'
               - '.github/workflows/ci.yml'
               - '.github/workflows/release.yml'
+              - '.github/workflows/semver.yml'
               - '.github/workflows/addons.yml'
               - '.github/workflows/publish-npm.yml'
               - 'crates/napi/js/load.ts'
@@ -469,7 +470,7 @@ jobs:
           # job). This is the largest partition (~1.2 GiB instrumented target),
           # so gating its save is what most relieves the saturated cache store.
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           fallback: none
           tool: cargo-llvm-cov@0.9.4,cargo-nextest@0.9.152
@@ -600,7 +601,7 @@ jobs:
         with:
           shared-key: anvil-e2e-settlement
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           fallback: none
           tool: cargo-nextest@0.9.152
@@ -692,7 +693,7 @@ jobs:
         with:
           shared-key: anvil-e2e-journeys
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           fallback: none
           tool: cargo-nextest@0.9.152
@@ -808,7 +809,10 @@ jobs:
         with:
           cache-profile: ci
       - run: forge --version
-      - run: forge build --sizes --deny warnings
+      # `--force` compiles the whole tree. `via_ir` output varies with the set
+      # of files one compiler run takes, so a build on top of restored artifacts
+      # moves the gas that the snapshot gate below compares.
+      - run: forge build --force --sizes --deny warnings
       # Single test execution: `forge snapshot --snap` runs the whole suite
       # (same pass/fail gate as `forge test`) AND records gas to a temp file in
       # one pass — no second run of the ci-profile fuzz/invariant suite. We then
@@ -836,14 +840,14 @@ jobs:
         run: |
           set -euo pipefail
           if [[ ! -f .gas-snapshot ]]; then
-            echo "::error::contracts/.gas-snapshot baseline missing; regenerate via 'FOUNDRY_PROFILE=ci forge snapshot --snap .gas-snapshot'"
+            echo "::error::contracts/.gas-snapshot baseline missing; regenerate via 'FOUNDRY_PROFILE=ci forge snapshot --force --snap .gas-snapshot'"
             exit 1
           fi
           forge snapshot --snap "${RUNNER_TEMP:-/tmp}/new.gas-snapshot"
           grep -v 'runs:' .gas-snapshot > "${RUNNER_TEMP:-/tmp}/base.det"
           grep -v 'runs:' "${RUNNER_TEMP:-/tmp}/new.gas-snapshot" > "${RUNNER_TEMP:-/tmp}/new.det"
           if ! diff -u "${RUNNER_TEMP:-/tmp}/base.det" "${RUNNER_TEMP:-/tmp}/new.det" > /tmp/gas-diff.txt; then
-            echo "::error::contracts/.gas-snapshot is stale vs the contracts in this PR (deterministic gas changed). Regenerate with 'FOUNDRY_PROFILE=ci forge snapshot --snap .gas-snapshot' and commit the result."
+            echo "::error::contracts/.gas-snapshot is stale vs the contracts in this PR (deterministic gas changed). Regenerate with 'FOUNDRY_PROFILE=ci forge snapshot --force --snap .gas-snapshot' and commit the result."
             cat /tmp/gas-diff.txt
             exit 1
           fi
@@ -1129,7 +1133,7 @@ jobs:
       # through the real git-cliff and skips without it; the version matches
       # the release workflow's, so the test sees the binary a release uses.
       - name: Install git-cliff
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: git-cliff@2.14.2
           fallback: none

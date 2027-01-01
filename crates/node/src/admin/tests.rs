@@ -75,6 +75,7 @@ async fn state_with() -> (AdminState, tempfile::TempDir) {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(crate::metrics::Metrics::new()),
+        None,
     );
     (state, tmp)
 }
@@ -91,6 +92,7 @@ async fn health_returns_hex_node_id_and_nondecreasing_uptime() {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(crate::metrics::Metrics::new()),
+        None,
     );
     let rpc = AdminRpcImpl::new(state);
 
@@ -109,6 +111,51 @@ async fn health_returns_hex_node_id_and_nondecreasing_uptime() {
     );
 }
 
+/// `registry_active` asks about this node's own operator. The same `NodeId`
+/// claimed by another participating operator says nothing about this node, and
+/// neither does a participation this node's operator holds under another
+/// `NodeId`.
+#[tokio::test]
+async fn health_reports_registry_active_for_the_own_operator_only() {
+    use crate::dht::ConfigParticipatingSet;
+    use crate::dht::routing::NodeId;
+
+    let own = Address::repeat_byte(0x01);
+    let other = Address::repeat_byte(0x02);
+    // `state_with` builds a node whose id is all zeros.
+    let this_node = NodeId::from_bytes([0; 32]);
+    let other_node = NodeId::from_bytes([7; 32]);
+    for (operator, node, expected) in [
+        (own, this_node, true),
+        (other, this_node, false),
+        (own, other_node, false),
+    ] {
+        let set =
+            ConfigParticipatingSet::new([node].into()).with_operators([(operator, node)].into());
+        let (state, _tmp) = state_with().await;
+        let rpc = AdminRpcImpl::new(
+            state
+                .with_participating_set(Arc::new(set))
+                .with_operator_address(own),
+        );
+        assert_eq!(
+            rpc.health().await.expect("health ok").registry_active,
+            expected,
+            "{operator} participates with {node}"
+        );
+    }
+
+    // With no operator address or no set, nothing confirms a registration.
+    let set =
+        ConfigParticipatingSet::new([this_node].into()).with_operators([(own, this_node)].into());
+    let (state, _tmp) = state_with().await;
+    let rpc = AdminRpcImpl::new(state.with_participating_set(Arc::new(set)));
+    assert!(!rpc.health().await.expect("health ok").registry_active);
+    let (state, _tmp) = state_with().await;
+    let rpc = AdminRpcImpl::new(state.with_operator_address(own));
+    assert!(!rpc.health().await.expect("health ok").registry_active);
+}
+
 /// Evict round-trip: `admin_v1_evict` of a hex hash that's been pulled
 /// into the cache returns `was_present: true` and a subsequent fill fails
 /// with `NotFound`. Without this, a regression that no-op'd
@@ -123,6 +170,11 @@ async fn admin_evict_blocks_subsequent_serve() -> anyhow::Result<()> {
 
     // Prime the cache with the blob so the evict has something to remove.
     let hash = cache.insert_blob(payload.to_vec()).await?;
+    let attestations = crate::dht::attestation::test_support::self_signing();
+    assert!(attestations.keep(
+        *hash.as_bytes(),
+        crate::dht::attestation::test_support::attest(*hash.as_bytes()),
+    ));
 
     let state = AdminState::new(
         [0u8; 32],
@@ -131,6 +183,7 @@ async fn admin_evict_blocks_subsequent_serve() -> anyhow::Result<()> {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(crate::metrics::Metrics::new()),
+        Some(Arc::clone(&attestations)),
     );
     let rpc = AdminRpcImpl::new(state);
 
@@ -147,6 +200,12 @@ async fn admin_evict_blocks_subsequent_serve() -> anyhow::Result<()> {
     anyhow::ensure!(
         !cache.has(hash).await? && cache.refuses(hash),
         "an admin-evicted blob must read absent and be refused"
+    );
+    anyhow::ensure!(
+        attestations
+            .live(hash.as_bytes(), decdn_cache::ANY_NAMESPACE)
+            .is_none(),
+        "its attestation goes with it"
     );
     Ok(())
 }
@@ -180,6 +239,7 @@ async fn admin_evict_accepts_uppercase_0x_prefix() {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(crate::metrics::Metrics::new()),
+        None,
     );
     let rpc = AdminRpcImpl::new(state);
     let hash = Hash::new(b"prefix-test");
@@ -222,6 +282,7 @@ async fn admin_evict_dry_run_does_not_mutate() -> anyhow::Result<()> {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(crate::metrics::Metrics::new()),
+        None,
     );
     let rpc = AdminRpcImpl::new(state);
 
@@ -301,6 +362,7 @@ async fn admin_evict_dry_run_after_real_evict_reports_already_evicted() -> anyho
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(crate::metrics::Metrics::new()),
+        None,
     );
     let rpc = AdminRpcImpl::new(state);
 
@@ -371,6 +433,7 @@ async fn admin_reload_applies_and_returns_post_reload_values() {
         Some(hook),
         Arc::new(DrainTrigger::new()),
         Arc::new(crate::metrics::Metrics::new()),
+        None,
     );
     let rpc = AdminRpcImpl::new(state);
 
@@ -443,6 +506,7 @@ async fn admin_drain_fires_trigger_and_returns_initiated() {
         None,
         Arc::clone(&trigger),
         Arc::new(crate::metrics::Metrics::new()),
+        None,
     );
     let rpc = AdminRpcImpl::new(state);
 
@@ -490,6 +554,7 @@ async fn admin_drain_ack_reports_the_first_writers_wait_admin() {
         None,
         Arc::clone(&trigger),
         Arc::new(crate::metrics::Metrics::new()),
+        None,
     );
     let rpc = AdminRpcImpl::new(state);
 
@@ -530,6 +595,7 @@ async fn admin_drain_with_wait_admin_sets_flag_before_fire() {
         None,
         Arc::clone(&trigger),
         Arc::new(crate::metrics::Metrics::new()),
+        None,
     );
     let rpc = AdminRpcImpl::new(state);
 
@@ -582,6 +648,7 @@ async fn health_reports_in_flight_streams_from_dispatch_gauge() {
         None,
         Arc::clone(&trigger),
         Arc::clone(&metrics),
+        None,
     );
     let rpc = AdminRpcImpl::new(state);
 
@@ -660,6 +727,7 @@ async fn admin_reload_with_missing_config_returns_reload_error() {
         Some(hook),
         Arc::new(DrainTrigger::new()),
         Arc::new(crate::metrics::Metrics::new()),
+        None,
     );
     let rpc = AdminRpcImpl::new(state);
 
@@ -937,7 +1005,6 @@ fn mk_lane(pool_byte: u8, signer_byte: u8, last_amount: u64) -> LaneState {
         U256::from(1_000_000_000u64), // cap — irrelevant to the snapshot
         u64::MAX,                     // expiry — irrelevant to the snapshot
         U256::from(last_amount),
-        U256::from(last_amount), // bytes_delivered — irrelevant to the snapshot
         Some([0u8; 65]),
         decdn_incentive::LaneChain::NONE,
     )
@@ -1037,7 +1104,6 @@ fn build_lane_snapshots_report_the_verified_chain_frontier() {
             Address::repeat_byte(0xEE),
             U256::from(1_000_000_000u64),
             u64::MAX,
-            U256::from(anchor),
             U256::from(anchor),
             Some([0u8; 65]),
             // `owed()` reads only the index and the price; the tip is the root
@@ -1444,7 +1510,7 @@ mod earnings {
     /// When [`build`]'s ledger started recording: before every row of [`rows`].
     const STARTED: u64 = NOW - 60 * DAY_SECS;
 
-    fn row(block: u64, landed_at: u64, net: u64, gross: u64, bytes: u64) -> SettlementRecord {
+    fn row(block: u64, landed_at: u64, net: u64, gross: u64) -> SettlementRecord {
         SettlementRecord {
             deployment: decdn_incentive::Deployment {
                 chain_id: 31_337,
@@ -1456,7 +1522,6 @@ mod earnings {
             landed_at_unix: landed_at,
             gross_micro_usdc: gross,
             net_micro_usdc: net,
-            bytes_delivered: bytes,
             operator: Address::repeat_byte(0xEE),
         }
     }
@@ -1464,9 +1529,9 @@ mod earnings {
     /// Three rows: one an hour old, one three days old, one a month old.
     fn rows() -> Vec<SettlementRecord> {
         vec![
-            row(1, NOW - 30 * DAY_SECS, 10, 20, 100),
-            row(2, NOW - 3 * DAY_SECS, 20, 40, 200),
-            row(3, NOW - 3_600, 40, 80, 400),
+            row(1, NOW - 30 * DAY_SECS, 10, 20),
+            row(2, NOW - 3 * DAY_SECS, 20, 40),
+            row(3, NOW - 3_600, 40, 80),
         ]
     }
 
@@ -1510,7 +1575,7 @@ mod earnings {
             chain_id: 421_614,
             payment_pool: Address::repeat_byte(0x9d),
         };
-        let mut other = row(4, NOW - 60, 5, 9, 50);
+        let mut other = row(4, NOW - 60, 5, 9);
         other.deployment = second;
         let mut all = rows();
         all.push(other);
@@ -1536,7 +1601,6 @@ mod earnings {
                     p.settled.settlements,
                     p.settled.net_micro_usdc,
                     p.settled.gross_micro_usdc,
-                    p.settled.bytes_settled,
                     p.protocol_share.clone(),
                 )
             })
@@ -1549,7 +1613,6 @@ mod earnings {
                     3,
                     70,
                     140,
-                    700,
                     Some(share)
                 ),
                 (
@@ -1557,7 +1620,6 @@ mod earnings {
                     1,
                     5,
                     9,
-                    50,
                     None
                 ),
             ]
@@ -1580,10 +1642,9 @@ mod earnings {
                 week.from_unix,
                 week.settlements,
                 week.net_micro_usdc,
-                week.gross_micro_usdc,
-                week.bytes_settled
+                week.gross_micro_usdc
             ),
-            (NOW - WEEK_SECS, 2, 60, 120, 600)
+            (NOW - WEEK_SECS, 2, 60, 120)
         );
         let all = &resp.since_ledger_start;
         assert_eq!(
@@ -1605,8 +1666,8 @@ mod earnings {
     #[test]
     fn a_settlement_at_the_cutoff_second_counts_in_the_period() {
         let rows = vec![
-            row(1, NOW - DAY_SECS - 1, 10, 20, 100),
-            row(2, NOW - DAY_SECS, 20, 40, 200),
+            row(1, NOW - DAY_SECS - 1, 10, 20),
+            row(2, NOW - DAY_SECS, 20, 40),
         ];
         let resp = build(&rows, &[], None, Some(NOW - DAY_SECS));
         assert_eq!(
@@ -1635,7 +1696,7 @@ mod earnings {
     #[test]
     fn coverage_starts_when_the_ledger_started_not_at_the_first_row() {
         let started = NOW - 30 * DAY_SECS;
-        let rows = [row(1, NOW - 3_600, 40, 80, 400)];
+        let rows = [row(1, NOW - 3_600, 40, 80)];
         let resp = build_started(&rows, &[], None, None, started);
         assert_eq!(resp.covered_from_unix, started);
         assert_eq!(resp.since_ledger_start.from_unix, started);
@@ -1646,7 +1707,7 @@ mod earnings {
     /// stamped before the start moves the coverage back to it.
     #[test]
     fn a_row_before_the_ledger_start_moves_coverage_back() {
-        let rows = [row(1, STARTED - 5, 40, 80, 400)];
+        let rows = [row(1, STARTED - 5, 40, 80)];
         let resp = build(&rows, &[], None, None);
         assert_eq!(resp.covered_from_unix, STARTED - 5);
         assert_eq!(
@@ -1665,20 +1726,15 @@ mod earnings {
         assert_eq!(resp.last_settlement, None);
         let all = &resp.since_ledger_start;
         assert_eq!(
-            (
-                all.from_unix,
-                all.settlements,
-                all.net_micro_usdc,
-                all.bytes_settled
-            ),
-            (STARTED, 0, 0, 0)
+            (all.from_unix, all.settlements, all.net_micro_usdc),
+            (STARTED, 0, 0)
         );
     }
 
     #[test]
     fn last_settlement_is_by_block_not_by_timestamp() {
         // The higher block carries a wall-clock fallback stamp that is older.
-        let rows = vec![row(10, NOW - 10, 1, 1, 1), row(20, NOW - 5_000, 2, 2, 2)];
+        let rows = vec![row(10, NOW - 10, 1, 1), row(20, NOW - 5_000, 2, 2)];
         let resp = build(&rows, &[], None, None);
         assert_eq!(resp.last_settlement.map(|l| l.block_number), Some(20));
     }
@@ -1728,11 +1784,11 @@ mod earnings {
     #[test]
     fn another_operators_rows_are_left_out() {
         let ours = Address::repeat_byte(0xEE);
-        let mut theirs = row(1, STARTED - DAY_SECS, 1_000, 2_000, 10);
+        let mut theirs = row(1, STARTED - DAY_SECS, 1_000, 2_000);
         theirs.operator = Address::repeat_byte(0x99);
-        let mut latest_theirs = row(50, NOW - 10, 1_000, 2_000, 10);
+        let mut latest_theirs = row(50, NOW - 10, 1_000, 2_000);
         latest_theirs.operator = Address::repeat_byte(0x99);
-        let rows = vec![theirs, row(2, NOW - 3_600, 40, 80, 400), latest_theirs];
+        let rows = vec![theirs, row(2, NOW - 3_600, 40, 80), latest_theirs];
         let resp = build(&rows, &[], Some(ours), None);
         assert_eq!(resp.covered_from_unix, STARTED);
         assert_eq!(

@@ -16,11 +16,16 @@
 //!
 //! So the cache keeps its own copy, captured as each range admits (the pull leg
 //! already receives those exact proof nodes in the verified upstream bao it ingests,
-//! and the cache's `admit_bao_stream` captures them via [`FillSession::capture`] into
-//! a whole-tree buffer). The serve leg reads them through a [`SessionOutboardReader`],
-//! whose [`Outboard::load`] AWAITS a node that has not been captured yet — racing the
-//! registry-wide fill liveness so a fill that dies (or a genuinely missing node after
-//! a clean pull) fails the serve rather than hanging.
+//! and the cache's `admit_bao_stream` captures them via [`FillSession::capture_many`]
+//! into a map from tree node to pair). The serve leg reads them through a
+//! [`SessionOutboardReader`], whose [`Outboard::load`] AWAITS a node that has not been
+//! captured yet — racing the registry-wide fill liveness so a fill that dies (or a
+//! genuinely missing node after a clean pull) fails the serve rather than hanging.
+//!
+//! No pull captures the proof of content the node held before it, so a load reads
+//! such a node from the store as the encode reaches it, one chunk group of content
+//! per read. The read captures into the same shared outboard, so concurrent serves
+//! of one hash share it.
 //!
 //! # The outboard is per-HASH, shared by every fill of that hash
 //!
@@ -30,7 +35,7 @@
 //! remainder and the other for its own; both admit into the SAME store and each admit
 //! captures proof nodes into the ONE per-hash [`HashOutboard`]. Because
 //! `attach ∪ remainder = R` by construction, the two pulls together capture every
-//! proof node a coherent encode of `R` needs, into that single buffer. A serve leg
+//! proof node a coherent encode of `R` needs, into that single map. A serve leg
 //! reading `R` therefore does not care which pull filled what — it reads the shared
 //! per-hash outboard and the source-agnostic present-range watch.
 //!
@@ -58,21 +63,21 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError, Weak};
 use bao_tree::io::fsm::Outboard;
 use bao_tree::{BaoTree, BlockSize, ChunkNum, ChunkRanges, TreeNode, blake3};
 use decdn_bao_range::align_range_clamped;
+use futures_util::StreamExt;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::Hash;
 use crate::engine::CacheEngine;
 use crate::error::{CacheResult, ErrorChain};
+use crate::serve_store::PresentRangeWatch;
 
 /// iroh-blobs' block size — 16 KiB chunk groups (`2^4` 1 KiB chunks). Identical by
 /// construction to `decdn_bao_range::IROH_BLOCK_SIZE` and
-/// `iroh_blobs::store::IROH_BLOCK_SIZE`; the tree geometry (and thus every node
-/// offset) must match the store's, since the captured hashes are the store's.
+/// `iroh_blobs::store::IROH_BLOCK_SIZE`; the tree geometry (and thus which nodes
+/// carry a hash pair) must match the store's, since the captured hashes are the
+/// store's.
 const IROH_BLOCK_SIZE: BlockSize = BlockSize::from_chunk_log(4);
-
-/// Bytes per outboard node (a `(left, right)` blake3 hash pair).
-const HASH_PAIR_BYTES: usize = 64;
 
 /// Bytes per bao chunk (the `ChunkNum` unit). `ChunkNum(n)` starts at `n * 1024`.
 const CHUNK_BYTES: u64 = 1024;
@@ -84,7 +89,18 @@ const CHUNK_BYTES: u64 = 1024;
 #[derive(Debug, Clone)]
 pub struct FillError {
     msg: String,
-    held_bytes_cap: bool,
+    kind: FillErrorKind,
+}
+
+/// Why a fill ended, where a serve that waits on it must know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FillErrorKind {
+    /// The node holds its cap's worth of the blob.
+    HeldBytesCap,
+    /// Free disk on the cache volume is low.
+    LowDisk,
+    /// Anything else.
+    Other,
 }
 
 impl FillError {
@@ -93,7 +109,18 @@ impl FillError {
     pub fn new(msg: impl Into<String>) -> Self {
         Self {
             msg: msg.into(),
-            held_bytes_cap: false,
+            kind: FillErrorKind::Other,
+        }
+    }
+
+    /// A fill that ended because free disk is low and the store takes no more
+    /// bytes. As for the cap ([`Self::held_bytes_cap`]), the node serves what it
+    /// holds and refuses the rest.
+    #[must_use]
+    pub fn low_disk(msg: impl Into<String>) -> Self {
+        Self {
+            msg: msg.into(),
+            kind: FillErrorKind::LowDisk,
         }
     }
 
@@ -105,19 +132,20 @@ impl FillError {
     pub fn held_bytes_cap(msg: impl Into<String>) -> Self {
         Self {
             msg: msg.into(),
-            held_bytes_cap: true,
+            kind: FillErrorKind::HeldBytesCap,
         }
     }
 
     /// Whether the fill ended at the cap on bytes held ([`Self::held_bytes_cap`]).
     #[must_use]
     pub const fn is_held_bytes_cap(&self) -> bool {
-        self.held_bytes_cap
+        matches!(self.kind, FillErrorKind::HeldBytesCap)
     }
 
     /// The I/O error a serve read raises for bytes this ended fill did not
     /// land, prefixed by `context`. The fill's error stays in the error's
-    /// source chain, so [`ended_at_held_bytes_cap`] finds it, and
+    /// source chain, so [`ended_at_held_bytes_cap`] and [`ended_on_low_disk`]
+    /// find it, and
     /// [`is_unlanded`] holds for it.
     #[must_use]
     pub fn unlanded(&self, context: impl Into<String>) -> io::Error {
@@ -185,6 +213,29 @@ pub fn ended_at_held_bytes_cap(err: &(dyn std::error::Error + 'static)) -> bool 
 }
 
 /// Whether `err` or an error in its source chain, including the payload of an
+/// [`io::Error`], says that free disk on the cache volume is low: the store's own
+/// error, or a fill that ended with it ([`FillError::low_disk`]).
+#[must_use]
+pub fn ended_on_low_disk(err: &(dyn std::error::Error + 'static)) -> bool {
+    chain_has(err, &|e| {
+        e.is::<crate::error::LowDisk>()
+            || e.downcast_ref::<FillError>()
+                .is_some_and(|fill| fill.kind == FillErrorKind::LowDisk)
+    })
+}
+
+/// Whether `err` or an error in its source chain, including the payload of an
+/// [`io::Error`], is a serve read of bytes that only sibling fills covered, and
+/// none of them landed ([`unlanded`]). It names no cause.
+#[must_use]
+pub fn is_unlanded_by_siblings(err: &(dyn std::error::Error + 'static)) -> bool {
+    chain_has(err, &|e| {
+        e.downcast_ref::<Unlanded>()
+            .is_some_and(|read| read.cause.is_none())
+    })
+}
+
+/// Whether `err` or an error in its source chain, including the payload of an
 /// [`io::Error`], is a serve read of bytes that no fill landed and the store
 /// does not hold ([`FillError::unlanded`], [`unlanded`]). A store that failed
 /// to read bytes it holds raises no such error.
@@ -214,173 +265,86 @@ fn chain_has(
     false
 }
 
-/// The pre-order outboard buffer + a per-node "captured" flag. Guarded together;
-/// the lock is never held across an await.
-///
-/// Both vectors are allocated lazily on the first capture (see
-/// [`HashOutboard::write_pair`]), not at construction: empty ⇒ nothing captured
-/// yet, which [`HashOutboard::try_load`] reads as "absent" exactly as an all-false
-/// `captured` did. This keeps the MB-scale zeroing for a large blob off the global
-/// registry lock that [`HashOutboard::new`] runs under.
-#[derive(Debug)]
-struct OutboardState {
-    /// `tree.outboard_size()` bytes once sized: node `n`'s pair lives at
-    /// `tree.pre_order_offset(n) * 64`. Empty until the first capture sizes it.
-    bytes: Vec<u8>,
-    /// `captured[i]` is set once node index `i` (its `pre_order_offset`) is saved.
-    /// Empty until the first capture sizes it, alongside `bytes`.
-    captured: Vec<bool>,
-}
-
-/// The captured whole-tree outboard for ONE hash, shared by every [`FillSession`]
+/// The captured outboard nodes of ONE hash, shared by every [`FillSession`]
 /// that fills that hash. A blob's tree geometry is fixed by its BLAKE3 root, so a
 /// node captured by any pull — of any range, from any source — is valid for every
 /// serve leg reading that hash. The registry keys exactly one of these per hash and
 /// every session for the hash references it, which is what makes partial-overlap
 /// proof-sourcing free: pull A (admitting `attach`) and pull B (admitting
-/// `remainder`) capture into the same buffer, and a serve leg for `R = attach ∪
-/// remainder` reads every node either supplied.
+/// `remainder`) capture into the same map, and a serve leg for `R = attach ∪
+/// remainder` reads every node either supplied. Its memory follows the pairs
+/// captured so far, not the blob's size.
 #[derive(Debug)]
 pub struct HashOutboard {
     tree: BaoTree,
     root: blake3::Hash,
-    state: StdMutex<OutboardState>,
-    /// Notified after every [`Self::capture`] so a parked [`Outboard::load`]
-    /// re-checks. Runtime-agnostic, so it crosses the pull/serve runtimes safely.
+    /// The captured `(left, right)` pair of each internal node, by node. A B-tree
+    /// grows in small steps, so no capture stalls on a rehash of every pair. The
+    /// lock is never held across an await.
+    pairs: StdMutex<BTreeMap<TreeNode, (blake3::Hash, blake3::Hash)>>,
+    /// Notified once per [`Self::capture_many`] that stores a pair, so a parked
+    /// [`Outboard::load`] re-checks. Runtime-agnostic, so it crosses the pull/serve
+    /// runtimes safely.
     captured: Notify,
     /// Notified when ANY session for this hash ends or is cancelled, so a parked
     /// reader re-checks [`FillRegistry::range_still_live`] and fails a range no live
     /// pull will fill. Shared as an `Arc` so a data reader on the node side can hold
     /// an owned handle without naming this cache-private type.
     liveness: Arc<Notify>,
+    /// The chunks of held content the store read for proof
+    /// ([`StoreProofs::capture`]). A test hook.
+    #[cfg(any(test, feature = "test-util"))]
+    proof_chunks_read: AtomicU64,
 }
 
 impl HashOutboard {
     /// Build the empty outboard for a `total_bytes`-byte blob rooted at `root`.
-    ///
-    /// O(1): the `tree.outboard_size()`-byte buffer is NOT allocated here — the
-    /// first [`Self::write_pair`] sizes it under the per-hash `state` lock. This
-    /// keeps a session's outboard construction under the global [`FillRegistry`]
-    /// lock free of MB-scale zeroing, so one large-blob claim does not stall
-    /// every other hash's claim/wakeup for the allocation duration, and a session
-    /// that only adopts the canonical outboard allocates nothing to discard.
     #[must_use]
     fn new(root: blake3::Hash, total_bytes: u64) -> Arc<Self> {
         Arc::new(Self {
             tree: BaoTree::new(total_bytes, IROH_BLOCK_SIZE),
             root,
-            state: StdMutex::new(OutboardState {
-                bytes: Vec::new(),
-                captured: Vec::new(),
-            }),
+            pairs: StdMutex::new(BTreeMap::new()),
             captured: Notify::new(),
             liveness: Arc::new(Notify::new()),
+            #[cfg(any(test, feature = "test-util"))]
+            proof_chunks_read: AtomicU64::new(0),
         })
     }
 
-    /// Write one internal node's `(left, right)` hash pair into `state`, returning
-    /// whether the pair was actually persisted. `false` for a leaf (no outboard
-    /// slot), an offset past `usize`, or a slot outside the buffers — nothing was
-    /// stored, so the caller must NOT wake readers on its behalf. `true` only once
-    /// both the hash bytes and the captured flag are set, which is exactly the state
-    /// [`Self::try_load`] reads back. Idempotent: re-saving a node (a re-admitted
-    /// range) overwrites with the same bytes. Does NOT notify; the caller wakes
-    /// parked readers once the batch is in, so an N-node admit fires `captured` a
-    /// single time rather than N.
-    fn write_pair(
-        &self,
-        state: &mut OutboardState,
-        node: TreeNode,
-        pair: (blake3::Hash, blake3::Hash),
-    ) -> bool {
-        let Some(offset) = self.tree.pre_order_offset(node) else {
-            return false; // leaf: no hash pair in the outboard
-        };
-        let Ok(idx) = usize::try_from(offset) else {
-            return false; // offset beyond usize: no addressable slot
-        };
-        // Lazily size the outboard on the first capture, under this per-hash
-        // `state` lock rather than the global registry lock `new` runs under. A
-        // real interior node (a `Some` offset) implies `outboard_size() >= 64`, so
-        // an empty buffer here always means "not yet sized", never a zero-node
-        // tree. Sized exactly once: every later capture sees a non-empty buffer.
-        // Bail if the size is not `usize`-representable rather than allocating
-        // `usize::MAX` — the same "not addressable, not capturable" degrade as the
-        // `idx` guard above, never a process-aborting allocation.
-        if state.bytes.is_empty() {
-            let Ok(size) = usize::try_from(self.tree.outboard_size()) else {
-                return false;
-            };
-            state.bytes = vec![0u8; size];
-            state.captured = vec![false; size / HASH_PAIR_BYTES];
-        }
-        let byte_off = idx.saturating_mul(HASH_PAIR_BYTES);
-        let (l, r) = pair;
-        let bytes_written = if let Some(slot) =
-            state.bytes.get_mut(byte_off..byte_off + HASH_PAIR_BYTES)
-            && let Some((left, right)) = slot.split_at_mut_checked(32)
-        {
-            left.copy_from_slice(l.as_bytes());
-            right.copy_from_slice(r.as_bytes());
-            true
-        } else {
-            false
-        };
-        let flag_set = if let Some(flag) = state.captured.get_mut(idx) {
-            *flag = true;
-            true
-        } else {
-            false
-        };
-        bytes_written && flag_set
-    }
-
-    /// Capture one internal node's `(left, right)` hash pair, then wake parked
-    /// readers. A `node` with no outboard slot (a leaf) is ignored and does not notify.
-    fn capture(&self, node: TreeNode, pair: (blake3::Hash, blake3::Hash)) {
-        let wrote = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            self.write_pair(&mut state, node, pair)
-        };
-        if wrote {
-            self.captured.notify_waiters();
-        }
-    }
-
-    /// Capture a batch of node pairs under one lock acquisition, then fire
-    /// `captured` exactly once. A serve leg parked on any of these nodes reads them
-    /// all back the same as a per-node [`Self::capture`] loop would, but every parked
-    /// reader wakes once per batch instead of once per node. The admit path hands
-    /// each leaf's run of proof nodes here just before the leaf. Leaves are ignored;
-    /// the notify fires only if at least one internal node was written.
+    /// Capture a batch of `(left, right)` hash pairs under one lock acquisition, then
+    /// fire `captured` once, so every parked reader wakes once per batch instead of
+    /// once per node. The admit path hands each leaf's run of proof nodes here just
+    /// before the leaf. The caller passes only verified nodes of this blob's tree.
+    /// Leaves have no hash pair and are ignored; the notify fires only if at least one
+    /// internal node was stored. Idempotent: a re-captured node (a re-admitted range)
+    /// overwrites with the same pair.
     fn capture_many(
         &self,
         pairs: impl IntoIterator<Item = (TreeNode, (blake3::Hash, blake3::Hash))>,
     ) {
-        let wrote = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            pairs.into_iter().fold(false, |acc, (node, pair)| {
-                self.write_pair(&mut state, node, pair) || acc
-            })
-        };
-        if wrote {
+        let mut stored = false;
+        {
+            let mut held = self.pairs.lock().unwrap_or_else(PoisonError::into_inner);
+            for (node, pair) in pairs {
+                if self.tree.pre_order_offset(node).is_some() {
+                    held.insert(node, pair);
+                    stored = true;
+                }
+            }
+        }
+        if stored {
             self.captured.notify_waiters();
         }
     }
 
-    /// Read node `idx`'s captured pair, or `None` if not captured yet. Never holds
-    /// the lock across an await.
-    fn try_load(&self, idx: usize) -> Option<(blake3::Hash, blake3::Hash)> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.captured.get(idx).copied() != Some(true) {
-            return None;
-        }
-        let byte_off = idx.saturating_mul(HASH_PAIR_BYTES);
-        let slot = state.bytes.get(byte_off..byte_off + HASH_PAIR_BYTES)?;
-        let (l, r) = slot.split_at_checked(32)?;
-        let left: [u8; 32] = l.try_into().ok()?;
-        let right: [u8; 32] = r.try_into().ok()?;
-        Some((blake3::Hash::from(left), blake3::Hash::from(right)))
+    /// Read `node`'s captured pair, or `None` if not captured yet.
+    fn try_load(&self, node: TreeNode) -> Option<(blake3::Hash, blake3::Hash)> {
+        self.pairs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&node)
+            .copied()
     }
 }
 
@@ -597,7 +561,7 @@ struct PassedLeaves {
 /// One in-flight fill of a `total_bytes`-byte blob rooted at `root`.
 ///
 /// Holds a reference to the per-hash [`HashOutboard`] (captured by the cache admit
-/// path via [`Self::capture`], read by [`SessionOutboardReader`]), the pull's
+/// path via [`Self::capture_many`], read by [`SessionOutboardReader`]), the pull's
 /// terminal outcome ([`Self::mark_ended`] / [`Self::outcome`]), the ranges this fill
 /// covers ([`Self::set_covered`]), and the shared downstream frontiers the pull
 /// leg paces against ([`Self::served_frontier`] / [`Self::serve_demand`], awaited
@@ -609,7 +573,7 @@ pub struct FillSession {
     /// The per-hash captured outboard. A freshly built session starts with its own,
     /// but registration ([`FillRegistry::claim`])
     /// swaps in the hash's canonical one via [`Self::adopt_outboard`], so all
-    /// sessions for a hash — and every reader they mint — share the ONE buffer. The
+    /// sessions for a hash — and every reader they mint — share the ONE map. The
     /// swap runs under the registry lock before the session is handed to a pull leg
     /// or a serve leg, so no capture or read observes a stale outboard.
     outboard: StdMutex<Arc<HashOutboard>>,
@@ -617,8 +581,9 @@ pub struct FillSession {
     /// clean end, `Some(Err)` on a failure.
     ended: StdMutex<Option<Result<(), FillError>>>,
     /// The content frontier the downstream lane has paid for: the stream's
-    /// delivered wire plus the credit its lane holds, mapped into content. The
-    /// serve leg raises it before each frame it cuts ([`Self::advance_served`]);
+    /// delivered wire plus the credit its lane holds, mapped into content. For an
+    /// exclusive fill the serve leg counts only a fixed window of that credit. The
+    /// serve leg raises it before each frame it cuts ([`Self::extend_served_from`]);
     /// the pull leg's pacer (`CreditPacer`) reads it and draws only what the
     /// lane has paid for, plus a small pull-ahead bound, plus one bound to
     /// serve `serve_demand`. A cloneable handle, so a pull leg on its own
@@ -642,8 +607,9 @@ pub struct FillSession {
     /// legs waiting on each other. Shares one wakeup with
     /// `served_paid`, so a parked pull wakes on either.
     serve_demand: Demand,
-    /// The chunk ranges THIS fill will produce — exactly the bytes this pull
-    /// fetches (its `missing_ranges ∩ R`). [`FillRegistry::range_still_live`]
+    /// The chunk ranges THIS fill answers for: its request, or the remainder a mixed
+    /// claim owns, the parts the store already holds included. The pull fetches only
+    /// the missing parts. [`FillRegistry::range_still_live`]
     /// intersects a reader's node range against the union of all live sessions'
     /// `covered` to decide whether to keep awaiting or fail. Set at registration via
     /// [`Self::set_covered`]; defaults to [`ChunkRanges::all`] so a session built but
@@ -677,9 +643,10 @@ pub struct FillSession {
     exclusive: AtomicBool,
     /// The leaves an exclusive fill verified and did not store, because the
     /// node holds its cap on bytes of the blob. The serve leg takes each one as
-    /// it reads it ([`Self::take_passed`]). The pull leg runs at most its
-    /// pull-ahead bound past the serve leg's paid frontier, so few leaves wait
-    /// here at once.
+    /// it reads it ([`Self::take_passed`]). The serve leg bounds the leaves that
+    /// wait, with the frontier it publishes ([`Self::extend_served_from`]): it
+    /// keeps that frontier within a fixed window of what it has delivered, and the
+    /// pull leg runs at most its pull-ahead bound past it.
     passed: StdMutex<PassedLeaves>,
     /// Woken each time [`Self::pass_leaf`] hands over a leaf.
     passed_grew: Notify,
@@ -855,7 +822,7 @@ impl FillSession {
 
     /// Adopt the hash's canonical outboard (shared with sibling sessions). Called
     /// once, under the registry lock, before this session drives a pull or mints a
-    /// reader — so every later capture / read lands in the one shared buffer.
+    /// reader — so every later capture / read lands in the one shared map.
     fn adopt_outboard(&self, shared: Arc<HashOutboard>) {
         *self.outboard.lock().unwrap_or_else(PoisonError::into_inner) = shared;
     }
@@ -896,7 +863,8 @@ impl FillSession {
     }
 
     /// The current PAID content frontier (absolute): how far the observers of
-    /// this fill have paid, and therefore how far past it the pull may run.
+    /// this fill have paid, and for an exclusive fill at most a fixed window past
+    /// delivery. The pull runs at most its pull-ahead bound past it.
     #[must_use]
     pub fn served_paid(&self) -> u64 {
         self.served_paid.get()
@@ -907,6 +875,17 @@ impl FillSession {
     #[must_use]
     pub fn observer_count(&self) -> usize {
         self.observers.load(Ordering::Acquire)
+    }
+
+    /// The bytes of held content the store has read for proof, for every serve of
+    /// this hash since its first live fill. A test hook.
+    #[cfg(any(test, feature = "test-util"))]
+    #[must_use]
+    pub fn proof_bytes_read(&self) -> u64 {
+        self.outboard()
+            .proof_chunks_read
+            .load(Ordering::Relaxed)
+            .saturating_mul(CHUNK_BYTES)
     }
 
     /// Whether the pull has been cancelled because the last observer left.
@@ -934,8 +913,8 @@ impl FillSession {
     /// Mint a serve-side [`SessionOutboardReader`] over this hash's shared outboard.
     /// The reader snapshots the (already-adopted) outboard and holds this session so
     /// its termination race can reach the registry. A serve path attaches the store
-    /// ([`SessionOutboardReader::with_store_fallback`]); without it, a load of a node
-    /// no live fill captures fails.
+    /// ([`SessionOutboardReader::with_store`]); without it, a load of a node over
+    /// content no live fill fetches waits for that fill to end, then fails.
     #[must_use]
     pub fn outboard_reader(self: &Arc<Self>) -> SessionOutboardReader {
         SessionOutboardReader {
@@ -1057,18 +1036,18 @@ impl FillSession {
     }
 
     /// Capture one internal node's `(left, right)` hash pair into the per-hash
-    /// outboard. Idempotent; a leaf (no outboard slot) is ignored. Every
-    /// `admit_bao_stream` for the hash, from any pull or source, calls this — so the
-    /// one shared buffer accumulates the whole tree's proof.
+    /// outboard. Idempotent; a leaf (no hash pair) is ignored. The caller
+    /// passes only a verified node of this blob's tree. The admit path captures through
+    /// [`Self::capture_many`], which wakes parked readers once per batch.
     pub fn capture(&self, node: TreeNode, pair: (blake3::Hash, blake3::Hash)) {
-        self.outboard().capture(node, pair);
+        self.capture_many([(node, pair)]);
     }
 
     /// Capture a batch of node pairs into the per-hash outboard in one shot, waking
     /// parked serve legs once for the batch rather than once per node. The admit path
     /// hands each leaf's run of proof nodes here just before the leaf, so a serve leg
     /// reads a leaf's proof as soon as that leaf arrives, with at most one wake per
-    /// leaf.
+    /// leaf. The caller passes only verified nodes of this blob's tree.
     pub fn capture_many(
         &self,
         pairs: impl IntoIterator<Item = (TreeNode, (blake3::Hash, blake3::Hash))>,
@@ -1100,11 +1079,11 @@ impl FillSession {
 }
 
 /// Serve-side [`Outboard`] over a hash's shared [`HashOutboard`]. Its
-/// [`Outboard::load`] awaits a not-yet-captured node, racing the registry-wide fill
-/// liveness for the no-hang guarantee: once no live fill still covers the node's
-/// byte range, it reads the node from the local store when the reader carries a
-/// store fallback ([`Self::with_store_fallback`]), and fails when that cannot
-/// supply it. Minted via [`FillSession::outboard_reader`].
+/// [`Outboard::load`] reads a not-yet-captured node from the local store when the
+/// store holds content under it ([`Self::with_store`]), and otherwise awaits its
+/// capture, racing the registry-wide fill liveness for the no-hang guarantee: once
+/// no live fill still covers the node's byte range and the store cannot supply the
+/// node, the load fails. Minted via [`FillSession::outboard_reader`].
 #[derive(Debug)]
 pub struct SessionOutboardReader {
     session: Arc<FillSession>,
@@ -1118,53 +1097,102 @@ pub struct SessionOutboardReader {
     /// stands this value via its [`DemandSlot`] only once it is
     /// starved of encoded bytes ([`Self::parked_on`]).
     parked_on: Arc<AtomicU64>,
-    /// The local store, read for a node no live fill will capture
-    /// ([`Self::with_store_fallback`]). `None` fails such a load.
-    store: Option<StoreFallback>,
+    /// The local store, read for a node over held content ([`Self::with_store`]).
+    /// Without it only a capture resolves a load.
+    store: Option<StoreProofs>,
 }
 
-/// The local store a [`SessionOutboardReader`] reads a node's pair from when no
-/// live fill will capture it.
-#[derive(Debug)]
-struct StoreFallback {
+/// The local store a [`SessionOutboardReader`] reads the pair of a node over held
+/// content from. A pull captures only what it fetches, so the proof of content the
+/// node held before the pull comes from here.
+struct StoreProofs {
     engine: CacheEngine,
-    /// The store's present chunks of the hash as last read. A node they already
-    /// meet needs no fresh read.
+    /// The store's present chunks of the hash as last reported by `watch`, or by
+    /// [`Self::refresh`].
     present: ChunkRanges,
+    /// The live watch that keeps `present` current while a load parks, so no park
+    /// reads the present ranges from the store. Open once the store holds content
+    /// of the blob.
+    watch: Option<PresentRangeWatch>,
 }
 
-impl StoreFallback {
-    /// Capture into `outboard` the pairs `export_bao` emits for ONE chunk group the
-    /// store holds under a node of chunk range `node_range`: every parent on the
-    /// group's proof path, the node among them, plus the right-siblings over
-    /// absent content. The store reads and verifies at most that one group's
-    /// leaves, however much content the node spans. Captures nothing when the
-    /// store holds nothing under the node. Returns whether the export yielded any
+impl std::fmt::Debug for StoreProofs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreProofs")
+            .field("present", &self.present)
+            .field("watching", &self.watch.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl StoreProofs {
+    /// Open the present-range watch unless it is open. `present` then holds the
+    /// store's current ranges. A store that holds nothing of the blob has nothing
+    /// to watch yet, so the next call tries again.
+    async fn watch(&mut self, hash: Hash) -> CacheResult<()> {
+        if self.watch.is_none() {
+            self.refresh(hash).await?;
+            if !self.present.is_empty() {
+                self.watch = Some(self.engine.observe_present_ranges(hash).await?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Read `present` from the store.
+    async fn refresh(&mut self, hash: Hash) -> CacheResult<()> {
+        self.present = self
+            .engine
+            .present_ranges(hash)
+            .await?
+            .chunk_ranges()
+            .clone();
+        Ok(())
+    }
+
+    /// Resolve once the watch reports the store's present ranges again. Pends for
+    /// ever without an open watch.
+    async fn changed(&mut self) {
+        match self.watch.as_mut() {
+            Some(watch) => match watch.next().await {
+                Some(present) => self.present = present,
+                None => self.watch = None, // ended: the next load pass opens it again
+            },
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Capture into `outboard` the pairs `export_bao` emits for ONE chunk group,
+    /// the first the store holds under a node of chunk range `node_range`: every
+    /// parent on the group's proof path, the node among them. The store reads and
+    /// verifies at most that one group, however much content the node spans, so the
+    /// cost of a serve's proof follows what it encodes. Captures nothing when
+    /// `present` has nothing under the node. Returns whether the export yielded any
     /// pairs.
+    ///
+    /// Takes `&mut self` because `watch` is `Send` but not `Sync`, and the serve
+    /// future that holds this borrow across the store read must be `Send`.
     async fn capture(
         &mut self,
+        hash: Hash,
         outboard: &HashOutboard,
         node_range: &ChunkRanges,
     ) -> CacheResult<bool> {
-        let hash = Hash::from_bytes(*outboard.root.as_bytes());
-        if (node_range & &self.present).is_empty() {
-            self.present = self
-                .engine
-                .present_ranges(hash)
-                .await?
-                .chunk_ranges()
-                .clone();
-        }
         let held = node_range & &self.present;
         let Some(first) = held.boundaries().first().copied() else {
             return Ok(false);
         };
         let group_chunks = 1u64 << IROH_BLOCK_SIZE.chunk_log();
         let group_start = first.0 / group_chunks * group_chunks;
-        let group = ChunkRanges::from(
-            ChunkNum(group_start)..ChunkNum(group_start.saturating_add(group_chunks)),
-        );
-        let pairs = self.engine.outboard_pairs(hash, &(&held & &group)).await?;
+        let group = &held
+            & &ChunkRanges::from(
+                ChunkNum(group_start)..ChunkNum(group_start.saturating_add(group_chunks)),
+            );
+        #[cfg(any(test, feature = "test-util"))]
+        outboard
+            .proof_chunks_read
+            .fetch_add(chunk_span(&group), Ordering::Relaxed);
+        let pairs = self.engine.outboard_pairs(hash, &group).await?;
         let exported = !pairs.is_empty();
         outboard.capture_many(pairs);
         Ok(exported)
@@ -1172,16 +1200,15 @@ impl StoreFallback {
 }
 
 impl SessionOutboardReader {
-    /// Read a node no live fill will capture from `engine`, the local store, before
-    /// failing the load. The store can hold content under such a node: a pull that
-    /// faulted landed part of its range first, or an earlier fill stored it. The
-    /// store's outboard then holds the node's pair. Without the fallback such a
-    /// load fails.
+    /// Read a node over content that `engine`, the local store, holds from the
+    /// store. No pull captures such a node when the content was held before the
+    /// pull began, and a pull that faulted may have landed part of its range.
     #[must_use]
-    pub fn with_store_fallback(mut self, engine: CacheEngine) -> Self {
-        self.store = Some(StoreFallback {
+    pub fn with_store(mut self, engine: CacheEngine) -> Self {
+        self.store = Some(StoreProofs {
             engine,
             present: ChunkRanges::empty(),
+            watch: None,
         });
         self
     }
@@ -1194,24 +1221,51 @@ impl SessionOutboardReader {
         Arc::clone(&self.parked_on)
     }
 
-    /// Log a node the store fallback supplied. After a failed pull, or once
-    /// every covering pull ended, the store is the expected source: debug. After
-    /// this session's own pull completed cleanly, the pull should have captured
-    /// the node itself, so the fallback covers a capture defect: warn.
-    fn log_store_hit(&self, node: TreeNode) {
-        let hash = self.outboard.root;
-        if matches!(self.session.outcome(), Some(Ok(()))) {
-            tracing::warn!(
-                %hash,
-                ?node,
-                "a clean pull never captured an outboard node; read it from the store"
-            );
-        } else {
-            tracing::debug!(
-                %hash,
-                ?node,
-                "read an outboard node no live fill will capture from the store"
-            );
+    /// Read `node` from the store. `None` when the store
+    /// holds nothing under it, or the reader carries no store. A pair that a pull
+    /// captures during the read is returned too, whatever the read came to.
+    ///
+    /// While a live fill covers the node (`live`), what the store holds comes from
+    /// the present-range watch. That can lag the store, but the watch wakes the
+    /// parked load once it catches up. A dead range gets no later wake, so there a
+    /// node the last report does not cover is checked against the store itself.
+    async fn load_from_store(
+        &mut self,
+        node: TreeNode,
+        live: bool,
+    ) -> io::Result<Option<(blake3::Hash, blake3::Hash)>> {
+        let Some(store) = self.store.as_mut() else {
+            return Ok(self.outboard.try_load(node));
+        };
+        let hash = Hash::from_bytes(*self.outboard.root.as_bytes());
+        let node_range = &ChunkRanges::from(node.chunk_range());
+        let read = async {
+            if live {
+                store.watch(hash).await?;
+            } else if (node_range & &store.present).is_empty() {
+                store.refresh(hash).await?;
+            }
+            store.capture(hash, &self.outboard, node_range).await
+        }
+        .await;
+        if let Some(pair) = self.outboard.try_load(node) {
+            return Ok(Some(pair));
+        }
+        match read {
+            Ok(false) => Ok(None),
+            Ok(true) => Err(io::Error::other(format!(
+                "the store holds content under outboard node {node:?} but its export did \
+                 not yield the node"
+            ))),
+            Err(err) if live => Err(io::Error::other(format!(
+                "the store read for outboard node {node:?} failed: {}",
+                ErrorChain::new(&err)
+            ))),
+            Err(err) => Err(io::Error::other(format!(
+                "{}; the store read for it failed: {}",
+                self.dead_range_error(node),
+                ErrorChain::new(&err)
+            ))),
         }
     }
 
@@ -1244,62 +1298,39 @@ impl Outboard for SessionOutboardReader {
     }
 
     async fn load(&mut self, node: TreeNode) -> io::Result<Option<(blake3::Hash, blake3::Hash)>> {
-        let Some(offset) = self.outboard.tree.pre_order_offset(node) else {
+        if self.outboard.tree.pre_order_offset(node).is_none() {
             return Ok(None); // leaf: bao_tree sources this from the data reader
-        };
-        let idx = usize::try_from(offset).unwrap_or(usize::MAX);
+        }
         let node_range = ChunkRanges::from(node.chunk_range());
+        // The wakers borrow this handle, not `self`, which the store read needs.
+        let outboard = Arc::clone(&self.outboard);
         loop {
             // Register the wakers BEFORE inspecting shared state, so a capture /
             // fill-end recorded concurrently cannot slip between the check and the
             // await.
-            let captured = self.outboard.captured.notified();
-            let liveness = self.outboard.liveness.notified();
+            let captured = outboard.captured.notified();
+            let liveness = outboard.liveness.notified();
             tokio::pin!(captured);
             tokio::pin!(liveness);
             captured.as_mut().enable();
             liveness.as_mut().enable();
 
-            if let Some(pair) = self.outboard.try_load(idx) {
+            if let Some(pair) = self.outboard.try_load(node) {
                 return Ok(Some(pair));
             }
 
-            // Not captured yet. If no live fill still covers this node's range, no
-            // pull will capture the node — decide now. A clean end may lag one
-            // capture behind the outcome, so re-check once. Then read the node
-            // from the store, which may hold content under it that a fill landed
-            // before it ended, and fail only when the store cannot supply it.
-            if !self.session.range_still_live(&node_range) {
-                if let Some(pair) = self.outboard.try_load(idx) {
-                    return Ok(Some(pair));
-                }
-                let exported = match self.store.as_mut() {
-                    Some(fallback) => fallback.capture(&self.outboard, &node_range).await,
-                    None => Ok(false),
-                };
-                match exported {
-                    Ok(exported) => {
-                        if let Some(pair) = self.outboard.try_load(idx) {
-                            if exported {
-                                self.log_store_hit(node);
-                            }
-                            return Ok(Some(pair));
-                        }
-                        if exported {
-                            return Err(io::Error::other(format!(
-                                "the store holds content under outboard node {node:?} but \
-                                 its export did not yield the node"
-                            )));
-                        }
-                    }
-                    Err(err) => {
-                        return Err(io::Error::other(format!(
-                            "{}; the store read for it failed: {}",
-                            self.dead_range_error(node),
-                            ErrorChain::new(&err)
-                        )));
-                    }
-                }
+            // Not captured yet. Read the node from the store before parking: a live
+            // fill covers its whole request, held content included, but captures
+            // only what it fetches, so a node over held content can have no other
+            // source. A node the pull captures during that read is found here too,
+            // or by the waker registered above.
+            let live = self.session.range_still_live(&node_range);
+            if let Some(pair) = self.load_from_store(node, live).await? {
+                return Ok(Some(pair));
+            }
+            // No live fill covers the node and the store holds nothing under it, so
+            // nothing will supply it.
+            if !live {
                 return Err(self.dead_range_error(node));
             }
 
@@ -1310,11 +1341,19 @@ impl Outboard for SessionOutboardReader {
             self.parked_on
                 .store(node_start.saturating_add(1), Ordering::Relaxed);
 
-            // Await the next capture or a liveness change, then re-check.
+            // Await the next capture, a liveness change or new content in the store,
+            // then re-check.
+            let store_changed = async {
+                match self.store.as_mut() {
+                    Some(store) => store.changed().await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 () = liveness.as_mut() => {}
                 () = captured.as_mut() => {}
+                () = store_changed => {}
             }
         }
     }
@@ -1670,8 +1709,8 @@ impl FillRegistry {
     ///   an overlap a live sibling also covers.
     ///
     /// `make_session` runs under the lock only on an owning branch (never
-    /// built-and-dropped on a pure attach); it does no await (a std lock) and only
-    /// allocates, so holding the lock across it is safe.
+    /// built-and-dropped on a pure attach); it does no await (a std lock) and must
+    /// stay cheap at any blob size, because every other hash's claim waits on this lock.
     pub fn claim(
         self: &Arc<Self>,
         hash: Hash,

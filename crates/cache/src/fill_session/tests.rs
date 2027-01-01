@@ -1,5 +1,6 @@
 use super::{
-    FillError, FillSession, IROH_BLOCK_SIZE, ended_at_held_bytes_cap, is_unlanded, unlanded,
+    FillError, FillSession, IROH_BLOCK_SIZE, ended_at_held_bytes_cap, ended_on_low_disk,
+    is_unlanded, is_unlanded_by_siblings, unlanded,
 };
 use bao_tree::io::fsm::Outboard;
 use bao_tree::{BaoTree, blake3};
@@ -8,8 +9,8 @@ fn h(byte: u8) -> blake3::Hash {
     blake3::Hash::from([byte; 32])
 }
 
-/// A blob spanning several chunk groups, so the tree has interior nodes with
-/// real pre-order offsets to save and read back.
+/// A blob spanning several chunk groups, so the tree has interior nodes with hash
+/// pairs to save and read back.
 const TOTAL: u64 = 5 * 16 * 1024 + 321;
 
 #[tokio::test]
@@ -33,29 +34,64 @@ async fn capture_then_load_round_trips_each_internal_node() {
     }
 }
 
+/// The node at the right edge has the highest pre-order offset, so a store sized by
+/// offset fails here.
 #[tokio::test]
-async fn outboard_buffer_is_allocated_lazily_on_first_capture() {
-    // A freshly built session (as `make_session` builds one under the global
-    // registry lock) must allocate no outboard buffer — the MB-scale zeroing
-    // is deferred to the first capture, off that lock.
-    let session = FillSession::new(h(0xDD), TOTAL);
-    assert!(
-        session.outboard().state.lock().unwrap().bytes.is_empty(),
-        "construction allocates no outboard buffer under the registry lock"
-    );
+async fn a_captured_pair_loads_at_any_blob_size() {
+    let total = 1u64 << 58;
+    let session = FillSession::new(h(0xDD), total);
+    let mut reader = session.outboard_reader();
+    let tree = BaoTree::new(total, IROH_BLOCK_SIZE);
+    let root = tree
+        .pre_order_nodes_iter()
+        .next()
+        .expect("a tree has a root");
+    let mut edge = root;
+    while let Some(child) = edge
+        .right_child()
+        .filter(|n| tree.pre_order_offset(*n).is_some())
+    {
+        edge = child;
+    }
+    assert_ne!(edge, root, "the tree has an interior node below the root");
 
-    // The first capture sizes the buffer to the full pre-order outboard.
+    let pairs = [(root, (h(1), h(2))), (edge, (h(3), h(4)))];
+    session.capture_many(pairs);
+    for (node, pair) in pairs {
+        assert_eq!(reader.load(node).await.unwrap(), Some(pair));
+    }
+    assert_eq!(session.outboard().pairs.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn only_captured_pairs_are_held() {
+    let session = FillSession::new(h(0xDD), TOTAL);
+    let held = || session.outboard().pairs.lock().unwrap().len();
+    assert_eq!(held(), 0, "a fresh session holds no pair");
+
     let tree = BaoTree::new(TOTAL, IROH_BLOCK_SIZE);
     let node = tree
         .pre_order_nodes_iter()
-        .find(|n| tree.pre_order_offset(*n).is_some())
+        .filter(|n| tree.pre_order_offset(*n).is_some())
+        .last()
         .expect("an interior node exists");
     session.capture(node, (h(1), h(2)));
-    assert_eq!(
-        session.outboard().state.lock().unwrap().bytes.len() as u64,
-        tree.outboard_size(),
-        "the first capture sizes the buffer to the whole outboard"
-    );
+    assert_eq!(held(), 1, "one capture holds one pair");
+    session.capture(node, (h(1), h(2)));
+    assert_eq!(held(), 1, "a re-captured node is held once");
+}
+
+#[test]
+fn a_captured_leaf_is_not_held() {
+    let small = 4 * 1024;
+    let session = FillSession::new(h(0xDE), small);
+    let leaf = BaoTree::new(small, IROH_BLOCK_SIZE)
+        .pre_order_nodes_iter()
+        .next()
+        .expect("a tree has a root");
+    session.capture(leaf, (h(1), h(2)));
+    session.capture_many([(leaf, (h(1), h(2)))]);
+    assert!(session.outboard().pairs.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -99,6 +135,60 @@ async fn load_awaits_then_resolves_on_capture_many() {
         "load must park until the node is captured"
     );
     session.capture_many([(node, pair)]);
+    assert_eq!(load.await.unwrap().unwrap(), Some(pair));
+}
+
+#[tokio::test]
+async fn one_batch_wakes_every_reader_parked_on_a_node() {
+    let session = FillSession::new(h(0xCF), TOTAL);
+    let tree = BaoTree::new(TOTAL, IROH_BLOCK_SIZE);
+    let node = tree
+        .pre_order_nodes_iter()
+        .find(|n| tree.pre_order_offset(*n).is_some())
+        .expect("an interior node exists");
+    let pair = (h(7), h(9));
+
+    let loads = [session.outboard_reader(), session.outboard_reader()]
+        .map(|mut reader| tokio::spawn(async move { reader.load(node).await }));
+    tokio::task::yield_now().await;
+    assert!(
+        loads.iter().all(|load| !load.is_finished()),
+        "both loads must park until the node is captured"
+    );
+    session.capture_many([(node, pair)]);
+    tokio::task::yield_now().await;
+    assert!(
+        loads.iter().all(tokio::task::JoinHandle::is_finished),
+        "the stored pair wakes both readers"
+    );
+    for load in loads {
+        assert_eq!(load.await.unwrap().unwrap(), Some(pair));
+    }
+}
+
+#[tokio::test]
+async fn a_batch_that_ends_in_a_leaf_wakes_a_parked_reader() {
+    // An odd number of chunk groups, so the last node is a leaf with no hash pair.
+    let total = 5 * 16 * 1024;
+    let session = FillSession::new(h(0xCE), total);
+    let mut reader = session.outboard_reader();
+    let tree = BaoTree::new(total, IROH_BLOCK_SIZE);
+    let (interior, leaves): (Vec<_>, Vec<_>) = tree
+        .pre_order_nodes_iter()
+        .partition(|n| tree.pre_order_offset(*n).is_some());
+    let node = *interior.first().expect("an interior node exists");
+    let leaf = *leaves.first().expect("a leaf node exists");
+    let pair = (h(7), h(9));
+
+    let load = tokio::spawn(async move { reader.load(node).await });
+    tokio::task::yield_now().await;
+    assert!(
+        !load.is_finished(),
+        "load must park until the node is captured"
+    );
+    session.capture_many([(node, pair), (leaf, (h(1), h(2)))]);
+    tokio::task::yield_now().await;
+    assert!(load.is_finished(), "the stored pair wakes the reader");
     assert_eq!(load.await.unwrap().unwrap(), Some(pair));
 }
 
@@ -193,6 +283,34 @@ fn a_held_cap_end_is_found_through_its_wrappers() {
     let wrapped = anyhow::Error::new(read).context("serve read");
     assert!(wrapped.chain().any(ended_at_held_bytes_cap));
     assert!(wrapped.chain().any(is_unlanded));
+}
+
+/// A fill that a low disk ended is found the same way, and so is the store's own
+/// error. Neither a cap end nor another fault is one, not even one that names a
+/// full disk.
+#[test]
+fn a_low_disk_end_is_found_through_its_wrappers() {
+    let low = FillError::low_disk("free disk is low");
+    assert!(ended_on_low_disk(&low) && !ended_at_held_bytes_cap(&low));
+    let read = anyhow::Error::new(low.unlanded("content [0, +1024)")).context("serve read");
+    assert!(read.chain().any(ended_on_low_disk));
+    let store = crate::CacheError::Store(anyhow::Error::new(crate::error::LowDisk::default()));
+    let admit = anyhow::Error::new(store).context("admit");
+    assert!(admit.chain().any(ended_on_low_disk));
+
+    let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+    assert!(!ended_on_low_disk(&full));
+    assert!(!ended_on_low_disk(&FillError::new("upstream reset")));
+    assert!(!ended_on_low_disk(&FillError::held_bytes_cap("the cap")));
+}
+
+/// Only a read whose covering fills were all siblings names no cause.
+#[test]
+fn a_read_that_siblings_left_unlanded_names_no_cause() {
+    let own = FillError::new("upstream reset").unlanded("content [0, +1024)");
+    assert!(is_unlanded(&own) && !is_unlanded_by_siblings(&own));
+    let siblings = anyhow::Error::new(unlanded("no live fill")).context("serve read");
+    assert!(siblings.chain().any(is_unlanded_by_siblings));
 }
 
 /// A fault is no cap end, wrapped or not, and an unlanded read that names

@@ -2,7 +2,9 @@ use hyper::StatusCode;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::{allowed_hosts, load_or_create_token, serve, text, token_matches};
+use super::{
+    ACCEPT_RETRY, accept_loop, allowed_hosts, load_or_create_token, serve, text, token_matches,
+};
 
 #[test]
 fn allowed_hosts_name_the_listen_port_under_every_loopback_name() {
@@ -106,4 +108,40 @@ async fn serve_answers_survives_a_bad_connection_and_stops() {
         .await
         .unwrap()
         .unwrap();
+}
+
+/// After an accept error that is not one connection's own, the loop accepts
+/// again, and only once [`ACCEPT_RETRY`] has passed. One connection's own
+/// error is retried at once.
+#[tokio::test(start_paused = true)]
+async fn a_failed_accept_is_retried_after_a_pause() {
+    use std::io::{Error, ErrorKind};
+    let start = tokio::time::Instant::now();
+    let accepts = std::sync::Mutex::new(Vec::new());
+    let accept = || {
+        let nth = {
+            let mut accepts = accepts.lock().unwrap();
+            accepts.push(start.elapsed());
+            accepts.len()
+        };
+        async move {
+            match nth {
+                1 => Err(Error::from(ErrorKind::ConnectionAborted)),
+                2 | 3 => Err(Error::other("too many open files")),
+                _ => std::future::pending::<std::io::Result<TcpStream>>().await,
+            }
+        }
+    };
+    accept_loop(
+        accept,
+        "test",
+        |_| async { text(StatusCode::OK, "") },
+        tokio::time::sleep(ACCEPT_RETRY * 10),
+    )
+    .await;
+    let zero = std::time::Duration::ZERO;
+    assert_eq!(
+        *accepts.lock().unwrap(),
+        [zero, zero, ACCEPT_RETRY, ACCEPT_RETRY * 2]
+    );
 }

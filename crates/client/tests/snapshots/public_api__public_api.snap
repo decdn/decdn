@@ -146,16 +146,6 @@ impl core::convert::From<decdn_client::buyer_pool::TopUpUnconfirmed> for decdn_c
 pub fn decdn_client::buyer_pool::EscrowUnconfirmed::from(decdn_client::buyer_pool::TopUpUnconfirmed) -> Self
 impl core::fmt::Display for decdn_client::buyer_pool::EscrowUnconfirmed
 pub fn decdn_client::buyer_pool::EscrowUnconfirmed::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-#[non_exhaustive] pub enum decdn_client::buyer_pool::ProgressWrite
-pub decdn_client::buyer_pool::ProgressWrite::Advance
-pub decdn_client::buyer_pool::ProgressWrite::Advance::totals: decdn_incentive::buyer_pool::BuyerLaneProgress
-pub decdn_client::buyer_pool::ProgressWrite::Rebase
-pub decdn_client::buyer_pool::ProgressWrite::Rebase::anchor: decdn_incentive::buyer_pool::BuyerLaneProgress
-pub decdn_client::buyer_pool::ProgressWrite::Rebase::totals: decdn_incentive::buyer_pool::BuyerLaneProgress
-impl decdn_client::buyer_pool::ProgressWrite
-pub fn decdn_client::buyer_pool::ProgressWrite::apply<S: decdn_incentive::buyer_pool::BuyerPoolStore + ?core::marker::Sized>(&self, &S, decdn_client::buyer_pool::WatermarkRow, decdn_incentive::lane::LaneKey) -> anyhow::Result<decdn_incentive::buyer_pool::AdvanceOutcome, decdn_incentive::store::StoreError>
-pub fn decdn_client::buyer_pool::ProgressWrite::of(&decdn_client::VoucherProgress) -> core::option::Option<Self>
-pub const fn decdn_client::buyer_pool::ProgressWrite::totals(&self) -> decdn_incentive::buyer_pool::BuyerLaneProgress
 #[non_exhaustive] pub enum decdn_client::buyer_pool::WatermarkRow
 pub decdn_client::buyer_pool::WatermarkRow::Delegated(decdn_incentive::deployment::Deployment)
 pub decdn_client::buyer_pool::WatermarkRow::Owned
@@ -188,6 +178,12 @@ pub fn decdn_client::buyer_pool::OwnedPayer::sole(alloc::sync::Arc<alloy_signer_
 impl core::fmt::Debug for decdn_client::buyer_pool::OwnedPayer
 pub fn decdn_client::buyer_pool::OwnedPayer::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::buyer_pool::PoolNotOpen
+pub struct decdn_client::buyer_pool::ProgressWrite
+impl decdn_client::buyer_pool::ProgressWrite
+pub fn decdn_client::buyer_pool::ProgressWrite::apply<S: decdn_incentive::buyer_pool::BuyerPoolStore + ?core::marker::Sized>(&self, &S, decdn_client::buyer_pool::WatermarkRow, decdn_incentive::lane::LaneKey) -> anyhow::Result<decdn_incentive::buyer_pool::AdvanceOutcome, decdn_incentive::store::StoreError>
+pub const fn decdn_client::buyer_pool::ProgressWrite::new(decdn_incentive::buyer_pool::BuyerLaneProgress) -> Self
+pub fn decdn_client::buyer_pool::ProgressWrite::of(&decdn_client::VoucherProgress) -> core::option::Option<Self>
+pub const fn decdn_client::buyer_pool::ProgressWrite::totals(&self) -> decdn_incentive::buyer_pool::BuyerLaneProgress
 pub struct decdn_client::buyer_pool::TopUpUnconfirmed
 pub decdn_client::buyer_pool::TopUpUnconfirmed::nonce: u64
 pub decdn_client::buyer_pool::TopUpUnconfirmed::tx: core::option::Option<alloy_primitives::aliases::TxHash>
@@ -432,9 +428,9 @@ pub decdn_client::receipt::ContentKind::Blob
 pub decdn_client::receipt::ContentKind::Bundle
 #[non_exhaustive] pub enum decdn_client::receipt::ReceiptFault
 pub decdn_client::receipt::ReceiptFault::Claim
-pub decdn_client::receipt::ReceiptFault::Claim::proved: core::option::Option<decdn_client::receipt::ReceiptAmount>
+pub decdn_client::receipt::ReceiptFault::Claim::proved: core::option::Option<u64>
 pub decdn_client::receipt::ReceiptFault::Claim::provider: alloy_primitives::bits::address::Address
-pub decdn_client::receipt::ReceiptFault::Claim::stated: decdn_client::receipt::ReceiptAmount
+pub decdn_client::receipt::ReceiptFault::Claim::stated: u64
 pub decdn_client::receipt::ReceiptFault::ClaimBelowPrior
 pub decdn_client::receipt::ReceiptFault::ClaimBelowPrior::provider: alloy_primitives::bits::address::Address
 pub decdn_client::receipt::ReceiptFault::ResponseHash
@@ -542,12 +538,11 @@ pub decdn_client::receipt::ReceiptSummary::settled_lanes: usize
 pub decdn_client::receipt::ReceiptSummary::unproved_lanes: usize
 pub struct decdn_client::receipt::ReceiptVoucher
 pub decdn_client::receipt::ReceiptVoucher::amount: u64
-pub decdn_client::receipt::ReceiptVoucher::bytes_delivered: u64
 pub decdn_client::receipt::ReceiptVoucher::chain_root: alloy_primitives::aliases::B256
 pub decdn_client::receipt::ReceiptVoucher::chunk_price: u64
 pub decdn_client::receipt::ReceiptVoucher::signature: alloy_primitives::bytes_::Bytes
 impl decdn_client::receipt::ReceiptVoucher
-pub fn decdn_client::receipt::ReceiptVoucher::claim(&self, u8) -> core::option::Option<decdn_client::receipt::ReceiptAmount>
+pub fn decdn_client::receipt::ReceiptVoucher::claim(&self, u8) -> core::option::Option<u64>
 impl core::convert::From<&decdn_protocol::client::Voucher> for decdn_client::receipt::ReceiptVoucher
 pub fn decdn_client::receipt::ReceiptVoucher::from(&decdn_protocol::client::Voucher) -> Self
 pub struct decdn_client::receipt::ReceiptWindow
@@ -631,6 +626,7 @@ pub mod decdn_client::source
 pub use decdn_client::source::SourceFuture
 #[non_exhaustive] pub enum decdn_client::source::Recovery
 pub decdn_client::source::Recovery::Replaced(decdn_client::source::PoolReplaced)
+pub decdn_client::source::Recovery::Settled(decdn_client::source::Settled)
 pub decdn_client::source::Recovery::ToppedUp(alloy_primitives::aliases::U256)
 pub decdn_client::source::Recovery::Unavailable
 pub struct decdn_client::source::PeerSource<'a>
@@ -641,6 +637,13 @@ pub fn decdn_client::source::PeerSource<'_>::fmt(&self, &mut core::fmt::Formatte
 pub struct decdn_client::source::PoolReplaced
 pub decdn_client::source::PoolReplaced::closed: decdn_incentive::lane::PoolId
 pub decdn_client::source::PoolReplaced::opened: decdn_incentive::lane::PoolId
+pub struct decdn_client::source::Settled
+pub decdn_client::source::Settled::deposit: alloy_primitives::aliases::U256
+pub decdn_client::source::Settled::remaining: alloy_primitives::aliases::U256
+pub decdn_client::source::Settled::unread: core::option::Option<alloc::string::String>
+pub decdn_client::source::Settled::working_deposit: alloy_primitives::aliases::U256
+impl core::fmt::Display for decdn_client::source::Settled
+pub fn decdn_client::source::Settled::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub trait decdn_client::source::Funder: core::marker::Send + core::marker::Sync
 pub fn decdn_client::source::Funder::pool_spent(&self) -> core::option::Option<alloy_primitives::aliases::U256>
 pub fn decdn_client::source::Funder::recover(&self, alloy_primitives::aliases::U256) -> decdn_bao_range::ingest::SourceFuture<'_, decdn_client::source::Recovery>
@@ -655,6 +658,7 @@ pub decdn_client::source_set::Holder::coverage: core::option::Option<decdn_proto
 pub decdn_client::source_set::Holder::discovered_holder: bool
 pub decdn_client::source_set::Holder::provider: alloy_primitives::bits::address::Address
 pub decdn_client::source_set::Holder::rank: f64
+pub decdn_client::source_set::Holder::standby: bool
 pub struct decdn_client::source_set::NoAffordableSource
 pub decdn_client::source_set::NoAffordableSource::deposit: alloy_primitives::aliases::U256
 #[non_exhaustive] pub struct decdn_client::source_set::NoNodeWillServe
@@ -662,6 +666,10 @@ pub decdn_client::source_set::NoNodeWillServe::reasons: alloc::vec::Vec<decdn_cl
 impl core::fmt::Display for decdn_client::source_set::NoNodeWillServe
 pub fn decdn_client::source_set::NoNodeWillServe::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct decdn_client::source_set::NoSourceHasBlob
+#[non_exhaustive] pub struct decdn_client::source_set::SourcesDeclined
+pub decdn_client::source_set::SourcesDeclined::reasons: alloc::vec::Vec<decdn_client::source_set::DeclineReason>
+impl core::fmt::Display for decdn_client::source_set::SourcesDeclined
+pub fn decdn_client::source_set::SourcesDeclined::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::source_set::StaticSources<S>
 impl<S> decdn_client::source_set::StaticSources<S>
 pub fn decdn_client::source_set::StaticSources<S>::holders(&self) -> alloc::vec::Vec<decdn_client::source_set::Holder>
@@ -812,6 +820,7 @@ pub decdn_client::FundingNeeded::PublisherPool
 pub decdn_client::FundingNeeded::PublisherPool::pool: alloy_primitives::aliases::B256
 #[non_exhaustive] pub enum decdn_client::Recovery
 pub decdn_client::Recovery::Replaced(decdn_client::source::PoolReplaced)
+pub decdn_client::Recovery::Settled(decdn_client::source::Settled)
 pub decdn_client::Recovery::ToppedUp(alloy_primitives::aliases::U256)
 pub decdn_client::Recovery::Unavailable
 #[non_exhaustive] pub enum decdn_client::VerifiedReader<S>
@@ -853,8 +862,6 @@ pub fn decdn_client::credential::CredentialSlot::with_swap_wait(self, core::time
 pub struct decdn_client::Cumulative
 pub decdn_client::Cumulative::amount: alloy_primitives::aliases::U256
 pub decdn_client::Cumulative::bytes: alloy_primitives::aliases::U256
-impl core::convert::From<&decdn_protocol::client::WatermarkBundle> for decdn_client::Cumulative
-pub fn decdn_client::Cumulative::from(&decdn_protocol::client::WatermarkBundle) -> Self
 impl core::convert::TryFrom<decdn_client::Cumulative> for decdn_client::receipt::ReceiptAmount
 pub type decdn_client::receipt::ReceiptAmount::Error = ruint::from::FromUintError<u64>
 pub fn decdn_client::receipt::ReceiptAmount::try_from(decdn_client::Cumulative) -> core::result::Result<Self, Self::Error>
@@ -885,6 +892,7 @@ pub decdn_client::Holder::coverage: core::option::Option<decdn_protocol::coverag
 pub decdn_client::Holder::discovered_holder: bool
 pub decdn_client::Holder::provider: alloy_primitives::bits::address::Address
 pub decdn_client::Holder::rank: f64
+pub decdn_client::Holder::standby: bool
 pub struct decdn_client::LiveReader<S>
 impl<S: decdn_bao_range::ingest::StreamStore> core::fmt::Debug for decdn_client::streamer::LiveReader<S>
 pub fn decdn_client::streamer::LiveReader<S>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -963,7 +971,6 @@ pub fn decdn_client::PoolLedger::committed(&self) -> decdn_client::Cumulative
 pub fn decdn_client::PoolLedger::new(decdn_client::Cumulative) -> Self
 pub fn decdn_client::PoolLedger::paid_bytes(&self) -> alloy_primitives::aliases::U256
 pub fn decdn_client::PoolLedger::settlement(&self) -> decdn_client::Cumulative
-pub fn decdn_client::PoolLedger::take_unsaved_rebase(&self) -> core::option::Option<decdn_client::Cumulative>
 pub fn decdn_client::PoolLedger::trust(&self) -> &alloc::sync::Arc<decdn_client::payer_window::NodeTrust>
 pub fn decdn_client::PoolLedger::wire_bytes(&self) -> u64
 pub struct decdn_client::PoolReplaced
@@ -1002,6 +1009,9 @@ pub const fn decdn_client::PullDeadlines::open(&self) -> core::time::Duration
 pub const fn decdn_client::PullDeadlines::window(&self) -> core::time::Duration
 #[non_exhaustive] pub struct decdn_client::PullStalled
 pub decdn_client::PullStalled::after: core::time::Duration
+pub decdn_client::PullStalled::floor_bps: u64
+impl core::fmt::Display for decdn_client::PullStalled
+pub fn decdn_client::PullStalled::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct decdn_client::PullTimeout
 pub decdn_client::PullTimeout::after: core::time::Duration
 pub struct decdn_client::RateAboveCeiling
@@ -1027,6 +1037,17 @@ pub fn decdn_client::recovery::RecoveryGate::default() -> Self
 pub struct decdn_client::ScratchStores<'a>
 impl<'a> decdn_client::streamer::ScratchStores<'a>
 pub const fn decdn_client::streamer::ScratchStores<'a>::new(&'a std::path::Path) -> Self
+pub struct decdn_client::Settled
+pub decdn_client::Settled::deposit: alloy_primitives::aliases::U256
+pub decdn_client::Settled::remaining: alloy_primitives::aliases::U256
+pub decdn_client::Settled::unread: core::option::Option<alloc::string::String>
+pub decdn_client::Settled::working_deposit: alloy_primitives::aliases::U256
+impl core::fmt::Display for decdn_client::source::Settled
+pub fn decdn_client::source::Settled::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub struct decdn_client::SourcesDeclined
+pub decdn_client::SourcesDeclined::reasons: alloc::vec::Vec<decdn_client::source_set::DeclineReason>
+impl core::fmt::Display for decdn_client::source_set::SourcesDeclined
+pub fn decdn_client::source_set::SourcesDeclined::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::StaticSources<S>
 impl<S> decdn_client::source_set::StaticSources<S>
 pub fn decdn_client::source_set::StaticSources<S>::holders(&self) -> alloc::vec::Vec<decdn_client::source_set::Holder>
@@ -1087,16 +1108,13 @@ impl core::fmt::Debug for decdn_client::UpstreamRefused
 pub fn decdn_client::UpstreamRefused::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct decdn_client::UpstreamVoucherRejected
 pub decdn_client::UpstreamVoucherRejected::bundle: core::option::Option<decdn_protocol::client::WatermarkBundle>
-pub decdn_client::UpstreamVoucherRejected::proof_generation: core::option::Option<u64>
 pub decdn_client::UpstreamVoucherRejected::reason: decdn_protocol::client::VoucherRejectReason
 pub struct decdn_client::VoucherProgress
 impl decdn_client::VoucherProgress
 pub fn decdn_client::VoucherProgress::advanced(&self) -> core::option::Option<(alloy_primitives::aliases::U256, alloy_primitives::aliases::U256)>
 pub fn decdn_client::VoucherProgress::from_cumulative(decdn_client::Cumulative, alloy_primitives::aliases::U256) -> Self
 pub fn decdn_client::VoucherProgress::from_ledger(&decdn_client::PoolLedger, alloy_primitives::aliases::U256) -> Self
-pub const fn decdn_client::VoucherProgress::rebase_anchor(&self) -> core::option::Option<decdn_client::Cumulative>
 pub const fn decdn_client::VoucherProgress::totals(&self) -> (alloy_primitives::aliases::U256, alloy_primitives::aliases::U256)
-pub const fn decdn_client::VoucherProgress::with_rebase_anchor(self, core::option::Option<decdn_client::Cumulative>) -> Self
 pub const decdn_client::CREDENTIAL_SWAP_WAIT: core::time::Duration
 pub trait decdn_client::BlobCache: core::marker::Send + core::marker::Sync
 pub fn decdn_client::BlobCache::caches(&self) -> bool

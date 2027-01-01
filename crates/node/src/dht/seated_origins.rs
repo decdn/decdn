@@ -10,8 +10,8 @@
 //! [`SeatedOriginSet`] is the in-memory projection. The snapshot in
 //! [`crate::origin_seat_watcher`] fills it from `OriginAssignment` and keeps it
 //! current. Before the first successful read the set is empty, so no record is
-//! valid: the set fails closed. A lookup that finds no seat asks that snapshot
-//! for an early re-read, so a newly seated origin's records become valid, and
+//! valid: the set fails closed. A lookup for a new attestation or a namespace
+//! that finds no seat asks that snapshot for an early re-read, so a newly seated origin's records become valid, and
 //! its namespace routable, without waiting out the refresh interval. A re-read
 //! that finds a newly seated operator asks the registry snapshot for an early
 //! re-read in turn, because that snapshot reads the `NodeId` of an origin with
@@ -30,8 +30,14 @@ use crate::chain_events::refresh::RefreshTrigger;
 
 /// Read-only view of the seated-origin set.
 pub trait SeatedOrigins: Send + Sync + std::fmt::Debug {
-    /// Whether `operator` holds an origin seat in `namespace`.
+    /// Whether `operator` holds an origin seat in `namespace`. A miss asks for
+    /// an early re-read, so this is for an operator the node meets anew.
     fn is_seated_in(&self, namespace: U256, operator: &Address) -> bool;
+
+    /// Whether the set holds the seat of `operator` in `namespace` now. A miss
+    /// asks for nothing: a seat the node saw before and does not see now was
+    /// lost, and an early re-read would not bring it back.
+    fn still_seated_in(&self, namespace: U256, operator: &Address) -> bool;
 
     /// Whether `operator` holds a seat in at least one non-zero namespace.
     fn holds_seat(&self, operator: &Address) -> bool;
@@ -191,17 +197,20 @@ impl SeatedOriginSet {
 
 impl SeatedOrigins for SeatedOriginSet {
     fn is_seated_in(&self, namespace: U256, operator: &Address) -> bool {
-        let seated = self
-            .seats
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .by_operator
-            .get(operator)
-            .is_some_and(|namespaces| namespaces.contains(&namespace));
+        let seated = self.still_seated_in(namespace, operator);
         if !seated {
             self.on_miss.request();
         }
         seated
+    }
+
+    fn still_seated_in(&self, namespace: U256, operator: &Address) -> bool {
+        self.seats
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .by_operator
+            .get(operator)
+            .is_some_and(|namespaces| namespaces.contains(&namespace))
     }
 
     fn holds_seat(&self, operator: &Address) -> bool {

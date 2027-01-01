@@ -18,6 +18,7 @@ pub mod cli;
 pub mod config;
 pub mod data_dir;
 pub mod disk;
+pub mod exit;
 pub mod identity;
 pub mod net;
 pub mod redact;

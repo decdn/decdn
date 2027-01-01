@@ -1,13 +1,12 @@
 //! Client-side `cdn/dht/v1` request primitives.
 //!
 //! The handler in [`crate::handlers::dht`] is the server half — it
-//! receives `FindNode` / `FindValue` / `Store` / `BatchStore` requests
+//! receives `FindNode` / `FindValue` / `BatchStore` requests
 //! and writes responses. This module is the *client* half: outbound
 //! requests issued by the bootstrap path (initial
-//! `FindNode(self.node_id)`), the republish scheduler (a per-hash
-//! `Store` on eager publish and one `BatchStore` per receiver on the
-//! periodic drain), and the iterative requester-side `FindValue` lookup
-//! in [`crate::dht::lookup`].
+//! `FindNode(self.node_id)`), the publish scheduler (one `BatchStore` per
+//! receiver per drain cycle), and the iterative requester-side `FindValue`
+//! lookup in [`crate::dht::lookup`].
 //!
 //! Each call:
 //! 1. Takes the peer's pooled `cdn/dht/v1` connection from the node's
@@ -41,7 +40,7 @@ use anyhow::Context;
 use decdn_client::{Connections, Lease, WarmConnection};
 use decdn_protocol::{
     ALPN_DHT, ContentHash, Coverage, NodeId, decode_message, dht as wire, encode_message,
-    encode_store_request, read_frame, write_frame,
+    read_frame, write_frame,
 };
 use iroh::endpoint::Connection;
 use iroh::{EndpointAddr, PublicKey};
@@ -114,46 +113,11 @@ pub async fn find_node(
     }
 }
 
-/// Send a single `Store` request to `target` and return the ack.
-///
-/// Used by the republish scheduler's eager publish of a newly advertisable
-/// hash — one call per K+3 closest peer, per ADR 022 §STORE Flow steps 1-2.
-pub async fn store(
-    conns: &Connections,
-    target: EndpointAddr,
-    hash: ContentHash,
-    holder: NodeId,
-    coverage: Coverage,
-    attestation: wire::OriginAttestation,
-) -> anyhow::Result<wire::StoreAck> {
-    let request = wire::StoreRequest {
-        hash,
-        holder,
-        coverage,
-        attestation,
-    };
-    // Encode through the typed extension helper (ADR 005 § Wire framing) so the
-    // client half mirrors the server's `parse_store_request_ext` seam: the
-    // `StoreRequestExt` is appended here (empty today) and the payload is
-    // sent as pre-encoded bytes via `exchange_payload`.
-    let payload =
-        encode_store_request(&request, None).context("dht client: encode store request")?;
-    let response = exchange_payload(conns, target, &payload).await?;
-    match response {
-        wire::DhtMessage::StoreAck(a) => Ok(a),
-        other => anyhow::bail!(
-            "dht client: expected StoreAck, got {} variant",
-            variant_name(&other)
-        ),
-    }
-}
-
 /// Send a single `BatchStore` request to `target` and return the ack
 /// (ADR 022 §STORE Flow Batched STORE). One `bool` per request hash comes
-/// back in request order. Used by the re-publish scheduler, which groups
+/// back in request order. Used by the publish scheduler, which groups
 /// a drain cycle's hashes by receiver and sends each receiver its set via
-/// this. Every
-/// DHT node implements `BatchStore`, so there is no per-hash fallback.
+/// this.
 ///
 /// `entries` MUST be ≤ [`decdn_protocol::dht::MAX_BATCH_STORE_HASHES`];
 /// an oversize batch is rejected by the receiver at wire decode with
@@ -207,21 +171,8 @@ pub async fn find_value(
     }
 }
 
-/// Inner: encode `request`, then [`exchange_payload`].
-async fn exchange(
-    conns: &Connections,
-    target: EndpointAddr,
-    request: &wire::DhtMessage,
-) -> anyhow::Result<wire::DhtMessage> {
-    let payload = encode_message(request).context("dht client: encode request")?;
-    exchange_payload(conns, target, &payload).await
-}
-
-/// Inner: take `target`'s pooled connection, `open_bi`, write a
-/// pre-encoded request frame, read the response frame, decode. The
-/// payload is already encoded so a caller that needs a typed two-phase
-/// encode (e.g. `store` via [`encode_store_request`]) can hand over its
-/// bytes directly.
+/// Inner: encode `request`, take `target`'s pooled connection, `open_bi`,
+/// write the request frame, read the response frame, decode.
 ///
 /// Wraps the whole call, retry included, in one [`DHT_CLIENT_TIMEOUT`]
 /// so a hung peer can't block the caller's scheduler indefinitely, and
@@ -235,11 +186,12 @@ async fn exchange(
 /// A dial that [`DHT_DIAL_TIMEOUT`] cuts off is a bare [`DialTimeout`]; every
 /// other failure carries its stage as context. A failure after a redial
 /// carries the pinned connection's failure as context too.
-async fn exchange_payload(
+async fn exchange(
     conns: &Connections,
     target: EndpointAddr,
-    payload: &[u8],
+    request: &wire::DhtMessage,
 ) -> anyhow::Result<wire::DhtMessage> {
+    let payload = encode_message(request).context("dht client: encode request")?;
     debug_assert_eq!(
         conns.alpn(),
         ALPN_DHT,
@@ -253,7 +205,7 @@ async fn exchange_payload(
         let pinned = lease.is_pinned();
         let warm = lease.into_warm();
         unpin.arm(&warm);
-        let err = match exchange_on(warm.connection(), payload).await {
+        let err = match exchange_on(warm.connection(), &payload).await {
             Ok(resp) => return Ok(resp),
             Err(err) => err,
         };
@@ -274,7 +226,7 @@ async fn exchange_payload(
         );
         let fresh = pooled(conns, &target, peer).await?.into_warm();
         unpin.arm(&fresh);
-        exchange_on(fresh.connection(), payload)
+        exchange_on(fresh.connection(), &payload)
             .await
             .with_context(|| format!("after a redial; the pinned connection failed: {err:#}"))
     })
@@ -389,8 +341,6 @@ const fn variant_name(msg: &wire::DhtMessage) -> &'static str {
     match msg {
         wire::DhtMessage::FindValue(_) => "FindValue",
         wire::DhtMessage::FindValueResponse(_) => "FindValueResponse",
-        wire::DhtMessage::Store(_) => "Store",
-        wire::DhtMessage::StoreAck(_) => "StoreAck",
         wire::DhtMessage::BatchStore(_) => "BatchStore",
         wire::DhtMessage::BatchStoreAck(_) => "BatchStoreAck",
         wire::DhtMessage::FindNode(_) => "FindNode",

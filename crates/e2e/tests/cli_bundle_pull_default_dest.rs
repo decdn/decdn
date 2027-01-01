@@ -6,6 +6,8 @@
 //! `a/.git/config` and the manifest that names both, then run the real `decdn`
 //! binary from a fresh current directory:
 //!
+//! 0. A symbolic link at the bundle's download store ends the pull before it
+//!    opens a pool: the buyer's USDC does not move.
 //! 1. `decdn get decdn:<h>/` with no `-o` pays for the manifest, then refuses
 //!    `a/.git/config`. It exits non-zero, and the current directory holds only
 //!    `<h>/`, with neither entry in it.
@@ -122,6 +124,28 @@ async fn run() -> anyhow::Result<()> {
     let cwd = tempfile::tempdir().context("current-directory tempdir")?;
     let args = bundle_get_argv(&chain, &node, &hex, client_dir.path(), &keystore);
     let bundle_dir = cwd.path().join(&hex);
+
+    // 0. A linked store is refused before the manifest is fetched, which would
+    // open a pool.
+    #[cfg(unix)]
+    {
+        let staging = bundle_dir.join(".decdn-partial");
+        std::fs::create_dir_all(&staging).context("create the staging directory")?;
+        std::os::unix::fs::symlink(client_dir.path(), staging.join("store"))
+            .context("link the store")?;
+        let balance = chain.usdc_balance(buyer.address()).await?;
+        let out = get(client_dir.path(), cwd.path(), &args).await?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::ensure!(
+            !out.status.success() && stderr.contains("is a link"),
+            "a linked store must be refused by name; stderr:\n{stderr}"
+        );
+        anyhow::ensure!(
+            chain.usdc_balance(buyer.address()).await? == balance,
+            "a refused pull must not escrow USDC; stderr:\n{stderr}"
+        );
+        std::fs::remove_dir_all(&bundle_dir).context("remove the linked store")?;
+    }
 
     // 1. No `-o`: refused once the manifest names the hidden entry. The first
     // run can race the node's resolution of the pool it opens, so retry until

@@ -45,7 +45,7 @@ Before any on-chain or protocol activity:
 6. **Configure origin backend (optional).** If the node will act as an origin-backed
    node (serving specific content from S3/R2/B2/NFS/local disk), configure backend
    credentials and content set before proceeding. An origin registers in
-   `OperatorRegistry` with no deposit and never participates
+   `OperatorRegistry` with no deposit, and participation is optional for it
    ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins)). Cache-only
    serving is permissionless at the protocol layer: any node may serve cached blobs and
    pass them on for payment, while it holds a live origin attestation for each blob. An origin node
@@ -81,7 +81,7 @@ Declared capacity is self-attested. No contract checks it against delivery. It b
 
 #### Step 2.2: Fund the deposit
 
-Call `TOKEN.approve(operatorRegistry, amount)`, then `OperatorRegistry.fund(operator, amount)` (`decdn node deposit fund [--epochs N | --amount X] [--for <ADDR>]`). The CLI approves only when the allowance is short. By default it funds 26 epochs: `26 × effectiveMbps(operator) × currentRate()`, all read on chain. `--amount` funds an exact TOKEN amount. `fund` is permissionless, so `--for` funds another operator's deposit from the signer's wallet ([ADR 042 § The deposit](042-participation-and-capacity-burn.md#the-deposit)). A fund from another wallet only adds to the deposit. It never starts a run. It must pay at least one epoch of that operator's burn, and the CLI refuses a smaller amount before it sends a transaction. The operator starts its run with `registerNode` (Step 2.3), with its own `fund`, or with `rejoin()`.
+Call `TOKEN.approve(operatorRegistry, amount)`, then `OperatorRegistry.fund(operator, amount)` (`decdn node deposit fund [--epochs N | --amount X | --for <ADDR> --amount X]`). The CLI approves only when the allowance is short. Without `--epochs`, `--amount` or `--for`, it funds 26 epochs of the signer's own burn: `26 × effectiveMbps(operator) × rate`, all read on chain. `rate` is the live rate `k × totalSupply / 1e18`, which prices the next epoch. `--amount` funds an exact TOKEN amount. `fund` is permissionless, so `--for` funds another operator's deposit from the signer's wallet ([ADR 042 § The deposit](042-participation-and-capacity-burn.md#the-deposit)). `--for` requires `--amount`: the payer names what it pays. With `--dry-run`, the CLI prints that operator's effective capacity and the live rate, and sends no transaction. A fund from another wallet only adds to the deposit. It never starts a run. It must pay at least one epoch of that operator's burn, and the CLI refuses a smaller amount before it sends a transaction. The operator starts its run with `registerNode` (Step 2.3), with its own `fund`, or with `rejoin()`.
 
 The deposit earns nothing and gives no vote. Each epoch the registry burns that epoch's charge from it. The operator withdraws the rest at any time with `decdn node deposit withdraw [--amount X] [--to <ADDR>]`, which withdraws the whole deposit by default.
 
@@ -118,7 +118,7 @@ The node snapshots its followed regional lists as [ADR 011 § Enumerating the de
 
 Query `OperatorRegistry.getParticipatingNodes(offset=0, limit=100)` to bootstrap the local node view. For PoC (tens of nodes) a single call suffices; for larger networks, paginate until the list ends. The list holds only operators with a run. Each page carries `active[i] = isActive(operator)`, the operator's participation in the current epoch, plus `since[i] = participatingSince(operator)` and `boundEpoch[i] = nodeIdBoundEpoch(operator)` for the node's own admission policy.
 
-An origin has no run, so the list does not hold it. At the same block, the node reads `getNodeByAddress` and `nodeIdBoundEpoch` for each seated origin and for its own operator, when the list does not hold them. Thus the origin-seat snapshot comes before the registry snapshot.
+The list does not hold an origin that has no run. At the same block, the node reads the rows of the seated origins and of its own operator, when the list does not hold them. One `getNodesByAddress` call reads up to 100 rows. Thus the origin-seat snapshot comes before the registry snapshot.
 
 This registry snapshot is the initial node view. The node projects participation per epoch from it: a run starts, and a lapse takes effect, only at an epoch boundary, and the node reads the set again at each boundary. A run that its operator ends within an epoch (`deregisterNode`, `migrate` or a `withdraw` that leaves the deposit short) leaves the view at the next periodic read ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates)). The node keeps the view fresh by reading the snapshot again ([§ Chain state reads](#chain-state-reads)).
 
@@ -142,7 +142,7 @@ The registry, origin-seat and notice-list reads target the governance chain. The
 - The registry and origin-seat snapshots read at one snapshot block. The snapshot block is 256 blocks below the head that the RPC reports. A load-balanced RPC reports the head of its newest upstream. An upstream that is behind that head cannot serve it, but all upstreams can serve an older block. If the contract has no code at the snapshot block, the contract is newer than the margin, and the node reads at the head. If the code read at the snapshot block fails with a JSON-RPC error response that is not a rate limit, but the same read at the head succeeds, the node also reads at the head. A provider that keeps no state at the snapshot block causes this.
 - The notice-list snapshot reads at the `safe` block ([ADR 011 § Enumerating the deny-set](011-content-takedown.md#enumerating-the-deny-set)).
 
-The operator-share read (the payment chain pool's immutable `operatorBps`) uses the same retry. It retries for 1 minute at most, inside the same deadline. It runs after the registry and origin-seat snapshots. This limit keeps time for the `usdc()` and notice-list reads that come after it. When it fails, the node does not stop. It holds no operator share and makes no upstream purchase until a later read of `operatorBps` succeeds ([ADR 041](041-refuse-to-serve.md#adr-041-refuse-to-serve-economics)).
+The operator-share read (the payment chain pool's immutable `operatorBps`) uses the same retry. It retries for 1 minute at most, inside the same deadline. It runs after the registry and origin-seat snapshots. This limit keeps time for the `usdc()` and notice-list reads that come after it. When it fails, the node does not stop. It uses a fallback share of 4000 until the next start. The share sets only the gross figure of the node's settlement ledger. It changes no payment and no price.
 
 #### Chain state reads
 
@@ -150,16 +150,16 @@ The node reads all chain state by `eth_call`. It reads no event log. After boot,
 
 | State | Interval | Read | Block |
 |-------|----------|------|-------|
-| Registry: participating set, `NodeId → operator` bindings, regions, multiaddrs | 5 minutes, and at each epoch boundary | `getParticipatingNodes`, paged, then `getNodeByAddress` and `nodeIdBoundEpoch` for each seated origin and for the own operator, when they have no run | Snapshot block |
+| Registry: participating set, `NodeId → operator` bindings, regions, multiaddrs | 5 minutes, and at each epoch boundary | `getParticipatingNodes`, paged, then `getNodesByAddress`, in batches, for the seated origins and the own operator, when they have no run | Snapshot block |
 | Seated origins | 10 minutes | The full seat set | Snapshot block |
 | `ContentBlacklist` tag set | `content_blacklist_poll_interval_sec`, at most 5 minutes | `mutationCount`, own `regionHint`, then `getMutations` for new records | `safe` |
-| Payment pools with a live lane | 30 seconds | `getPool` and `getAuthorizations` | Head |
+| Payment pools with a live lane | 30 seconds | `getPoolsByIds` and `getAuthorizations` | Head |
 
 - A seat lookup that misses triggers a seat read before the interval ends. The trigger runs at most once a minute.
 - A seat read that finds a newly seated operator triggers a registry read before the interval ends. The trigger runs at most once a minute.
 - A failed refresh keeps the state that the node already holds. A failed registry read tries again after one minute, so a newly seated origin does not lose its early read. A failed registry read at an epoch boundary tries again after 10 seconds. Each other read tries again at its next interval.
-- A payment pool that the node sees for the first time at admission costs one `getPool` read. A read stays valid for 30 seconds. A pool with no live lane is not read again until a request names it.
-- The node learns its own redemptions from the receipts of its own `redeemMany` transactions. It reads `getWatermarks` before each redemption. It reads `getPool` before each redemption to learn whether the pool is closing. It records each sent transaction hash and reads the receipt again after a restart ([ADR 003 § Off-chain voucher state persistence](003-payments.md#off-chain-voucher-state-persistence)).
+- A payment pool that the node sees for the first time at admission costs one read, which the node batches with the reads of other requests. A read stays valid for 30 seconds. A pool with no live lane is not read again until a request names it.
+- The node learns its own redemptions from the receipts of its own `redeemMany` transactions. It reads `getWatermarks` before each redemption. Before each redemption it also reads each pool that it holds no fresh read of, with `getPoolsByIds`, to learn whether the pool is closing and what it can pay. It records each sent transaction hash and reads the receipt again after a restart ([ADR 003 § Off-chain voucher state persistence](003-payments.md#off-chain-voucher-state-persistence)).
 
 #### Step 3.3 — Configure local rate
 

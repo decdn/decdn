@@ -145,6 +145,7 @@ async fn health_returns_hex_node_id_and_uptime() -> anyhow::Result<()> {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(Metrics::new()),
+        None,
     );
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
@@ -178,6 +179,7 @@ async fn unknown_method_returns_method_not_found() -> anyhow::Result<()> {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(Metrics::new()),
+        None,
     );
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
@@ -228,8 +230,7 @@ async fn lanes_round_trips_seeded_store() -> anyhow::Result<()> {
             U256::from(1_000_000_000u64), // cap — irrelevant to the snapshot
             u64::MAX,                     // expiry — irrelevant to the snapshot
             U256::from(last_amount),
-            U256::from(last_amount), // bytes_delivered — irrelevant to the snapshot
-            Some([0u8; 65]),         // signature — `owed()` is 0 on a lane holding none
+            Some([0u8; 65]), // signature — `owed()` is 0 on a lane holding none
             decdn_incentive::LaneChain::NONE,
         )
     };
@@ -260,6 +261,7 @@ async fn lanes_round_trips_seeded_store() -> anyhow::Result<()> {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(Metrics::new()),
+        None,
     )
     .with_lanes(LaneStatusHandles {
         pools: vec![decdn_node::admin::AdminPool {
@@ -326,6 +328,7 @@ async fn lanes_without_handles_returns_empty_over_http() -> anyhow::Result<()> {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(Metrics::new()),
+        None,
     );
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
@@ -374,6 +377,7 @@ async fn pools_round_trips_seeded_store() -> anyhow::Result<()> {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(Metrics::new()),
+        None,
     )
     .with_buyer_pools(store as Arc<dyn BuyerPoolStore>);
     let (url, stop_tx, join) = spawn_admin(state).await?;
@@ -410,6 +414,7 @@ async fn pools_without_buyer_leg_is_an_error_over_http() -> anyhow::Result<()> {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(Metrics::new()),
+        None,
     );
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
@@ -497,6 +502,7 @@ async fn admin_v1_drain_returns_initiated_true() -> anyhow::Result<()> {
         None,
         Arc::clone(&drain_trigger),
         Arc::new(Metrics::new()),
+        None,
     );
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
@@ -540,6 +546,7 @@ async fn admin_v1_drain_without_params_is_rejected() -> anyhow::Result<()> {
         None,
         Arc::clone(&drain_trigger),
         Arc::new(Metrics::new()),
+        None,
     );
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
@@ -577,6 +584,7 @@ async fn cli_drain_wait_returns_immediately_when_idle() -> anyhow::Result<()> {
         None,
         Arc::clone(&drain_trigger),
         Arc::new(Metrics::new()),
+        None,
     );
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
@@ -772,6 +780,7 @@ async fn cli_drain_wait_times_out_on_stuck_stream() -> anyhow::Result<()> {
         None,
         Arc::clone(&drain_trigger),
         Arc::clone(&metrics),
+        None,
     );
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
@@ -829,6 +838,7 @@ async fn admin_shutdown_closes_listener() -> anyhow::Result<()> {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(Metrics::new()),
+        None,
     );
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
@@ -867,6 +877,7 @@ async fn status_round_trips_dht_health() -> anyhow::Result<()> {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(Metrics::new()),
+        None,
     )
     .with_dht(seeded_dht_handles())
     .with_operator_address(
@@ -975,7 +986,6 @@ async fn earnings_round_trips_seeded_ledger() -> anyhow::Result<()> {
         landed_at_unix: landed_at,
         gross_micro_usdc: net * 10 / 6,
         net_micro_usdc: net,
-        bytes_delivered: 1_000 * block,
         operator: Address::repeat_byte(0xEE),
     };
     ledger.record_settlement(&row(10, now - 40 * 86_400, 100))?;
@@ -988,7 +998,6 @@ async fn earnings_round_trips_seeded_ledger() -> anyhow::Result<()> {
         Address::repeat_byte(0xEE),
         U256::from(1_000_000_000u64),
         u64::MAX,
-        U256::from(900_000u64),
         U256::from(900_000u64),
         Some([0u8; 65]),
         decdn_incentive::LaneChain::NONE,
@@ -1005,6 +1014,7 @@ async fn earnings_round_trips_seeded_ledger() -> anyhow::Result<()> {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(Metrics::new()),
+        None,
     )
     .with_operator_address(Address::repeat_byte(0xEE))
     .with_earnings(EarningsHandles {
@@ -1067,6 +1077,7 @@ async fn earnings_unavailable_without_handles() -> anyhow::Result<()> {
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(Metrics::new()),
+        None,
     );
     let (url, stop_tx, join) = spawn_admin(state).await?;
     let client = HttpClientBuilder::default().build(&url)?;
@@ -1095,6 +1106,7 @@ async fn spawn_plain_admin() -> anyhow::Result<(
         None,
         Arc::new(DrainTrigger::new()),
         Arc::new(Metrics::new()),
+        None,
     );
     let (listener, addr) = bind_loopback().await?;
     let (stop_tx, stop_rx) = oneshot::channel::<()>();

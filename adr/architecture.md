@@ -7,7 +7,7 @@
 
 A decentralized CDN with two participant roles:
 
-- **Nodes** (providers) cache and serve content and compete on price and latency. An operator holds a TOKEN deposit in `OperatorRegistry` that pays a per-epoch capacity burn. An operator whose deposit pays an epoch participates in it, and participation gates DHT admission and vote weight ([ADR 042](042-participation-and-capacity-burn.md#adr-042-participation-and-the-capacity-burn)). Some nodes are configured with an origin backend (S3, NFS, local disk) making them the canonical source for specific content. The **cache role** is permissionless: any operator may pull cached blobs from authorized origins and re-serve them. The **origin role** is DAO-governed: a vetter that governance appoints approves a publisher wallet once, by a signed approval the publisher submits, and the vetted publisher then seats its own operators per namespace. An origin registers with no deposit and never participates ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins)). Namespace 0 (content published without a namespace) has no authorized origins. No external origin URL is ever exposed.
+- **Nodes** (providers) cache and serve content and compete on price and latency. An operator holds a TOKEN deposit in `OperatorRegistry` that pays a per-epoch capacity burn. An operator whose deposit pays an epoch participates in it, and participation gates DHT admission and vote weight ([ADR 042](042-participation-and-capacity-burn.md#adr-042-participation-and-the-capacity-burn)). Some nodes are configured with an origin backend (S3, NFS, local disk) making them the canonical source for specific content. The **cache role** is permissionless: any operator may pull cached blobs from authorized origins and re-serve them. The **origin role** is DAO-governed: a vetter that governance appoints approves a publisher wallet once, by a signed approval the publisher submits, and the vetted publisher then seats its own operators per namespace. An origin registers with no deposit, and participation is optional for it ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins)). Namespace 0 (content published without a namespace) has no authorized origins. No external origin URL is ever exposed.
 
 - **Clients** consume content. They pay nodes per MB via off-chain vouchers backed by a shared payment pool on a payment chain. The protocol has two tiers: the governance chain (Ethereum L1) and any number of payment chains ([ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers)).
 
@@ -100,7 +100,7 @@ The governance model that sets the parameters, and the on-chain interaction map.
 
 ### Chapter 7: Operations
 
-Node onboarding, the node-local cache policy, and the refuse-to-serve gate.
+Node onboarding, the node-local cache policy, and the buy ceiling.
 
 1. [ADR 019: Node Onboarding and Bootstrapping Flow](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow)
 2. [ADR 040: Pluggable Cache Admission and Eviction Policies](040-cache-policy.md#adr-040-pluggable-cache-admission-and-eviction-policies)
@@ -147,7 +147,7 @@ Numeric per-ADR index.
 - **[ADR 038: Bao Verified-Range Streaming on cdn/client/v1](038-bao-verified-range-streaming.md#adr-038-bao-verified-range-streaming-on-cdnclientv1)**: verified byte ranges over bao.
 - **[ADR 039: Multi-Source Parallel Fetch Scheduling on cdn/client/v1](039-multi-source-parallel-fetch.md#adr-039-multi-source-parallel-fetch-scheduling-on-cdnclientv1)**: one acquire loop across holders.
 - **[ADR 040: Pluggable Cache Admission and Eviction Policies](040-cache-policy.md#adr-040-pluggable-cache-admission-and-eviction-policies)**: node-local cache admission and eviction.
-- **[ADR 041: Refuse-to-Serve Economics](041-refuse-to-serve.md#adr-041-refuse-to-serve-economics)**: a node declines unprofitable misses.
+- **[ADR 041: Refuse-to-Serve Economics](041-refuse-to-serve.md#adr-041-refuse-to-serve-economics)**: a node never pays more than it charges by default.
 - **[ADR 042: Participation and the Capacity Burn](042-participation-and-capacity-burn.md#adr-042-participation-and-the-capacity-burn)**: deposit pays a per-epoch capacity burn.
 
 ## Key Invariants
@@ -157,7 +157,7 @@ Numeric per-ADR index.
 - A node cannot earn without delivering verifiable bytes: a BLAKE3 hash mismatch voids payment
 - A node enters the DHT only in an epoch its operator participates in: the operator's deposit paid that epoch's burn ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates))
 - An operator holds vote weight only while it participates, and the weight is the capacity it pays the burn for ([ADR 036 § Formula](036-capacity-voting-weight.md#formula))
-- An origin registers with no deposit, never participates and never burns; it serves only the namespaces that seat it
+- An origin registers with no deposit, and burns nothing while it does not participate; as an origin, it serves only the namespaces that seat it
 - The fee path is immutable: `PaymentPool.sweepRecipient` → `CctpSweepReceiver.feeRouter` → `FeeRouter`. Each pool pays `operatorBps` (9000 at launch) to the operator, and `FeeRouter` pays the whole swept fee to the fee recipient in the same call and holds no USDC
 - A proposal that changes the fee recipient or who may act on the protocol is sensitive ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals))
 - A signed response is attributable without a chain read: the requester pays the address that `operator_sig` recovers to ([ADR 005 § Signer binding](005-protocol.md#signer-binding))

@@ -176,7 +176,7 @@ impl ClientHandler {
     /// stream's own proofs claimed covers it, and reads the payer's proofs while
     /// the credit falls short. Returns how the stream ended: `Completed`, a
     /// mid-stream stop (a rejected voucher, a drained pool or signer cap, a
-    /// takedown, a spent proof budget, a stall on a pressured node), or `Refused`
+    /// takedown, a spent proof budget, a stall that the node ended), or `Refused`
     /// when the stream answered before admission and its admission refused at the
     /// payer's first proof.
     ///
@@ -187,10 +187,9 @@ impl ClientHandler {
     ///
     /// # Errors
     ///
-    /// A client disconnect, a rate-check bail, a store or encode fault, or a broken
+    /// A client disconnect, a store or encode fault, or a broken
     /// accounting invariant. The peer-attributable errors carry
-    /// [`PeerFault`](super::wire::PeerFault) or
-    /// [`ClientPaymentFault`](super::wire::ClientPaymentFault); the rest reach the
+    /// [`PeerFault`](super::wire::PeerFault); the rest reach the
     /// dispatch sink's `error!` as node faults. An error after a proof credited
     /// bytes also carries [`PaidProgress`](super::wire::PaidProgress), and one
     /// after a frame followed the request carries
@@ -314,7 +313,7 @@ impl ClientHandler {
         if total_bytes == 0 {
             drop(export);
             return self
-                .complete_delivery(send, recv, &mut waits, None, hash, 0, None)
+                .complete_delivery(send, recv, &mut waits, None, hash, 0)
                 .await;
         }
         // The wait for the proof is the payer's: the first-byte clock leaves it
@@ -430,7 +429,8 @@ impl ClientHandler {
                 )
                 .await?;
             if !written {
-                return Ok(Self::end_stalled_write(send, recv, hash, delivered));
+                let stop = guards.stalled();
+                return Ok(Self::end_stalled_write(send, recv, hash, delivered, stop));
             }
             guards.sent(len);
             if let Some(clock) = first_byte.take() {
@@ -441,16 +441,8 @@ impl ClientHandler {
             self.metrics.bytes_served(len);
         }
 
-        self.complete_delivery(
-            send,
-            recv,
-            &mut waits,
-            Some(&mut guards),
-            hash,
-            delivered,
-            payer.as_ref().map(|payer| payer.lane_key.deployment),
-        )
-        .await
+        self.complete_delivery(send, recv, &mut waits, Some(&mut guards), hash, delivered)
+            .await
     }
 
     /// End a delivery cleanly: the whole request is on the wire and every byte
@@ -458,7 +450,6 @@ impl ClientHandler {
     /// stream, and records the served request. `guards` is `None` for the empty
     /// blob, which holds nothing. A stream that stalls on the `StreamEnd`, with
     /// a client that does not read, ends as any other stalled write.
-    #[allow(clippy::too_many_arguments)]
     async fn complete_delivery(
         &self,
         send: &mut SendStream,
@@ -467,7 +458,6 @@ impl ClientHandler {
         mut guards: Option<&mut SendGuards>,
         hash: Hash,
         delivered: u64,
-        deployment: Option<super::Deployment>,
     ) -> anyhow::Result<ServeEnd> {
         let end = self.write_message(send, &ClientMessage::StreamEnd);
         let written = match guards.as_deref_mut() {
@@ -475,7 +465,10 @@ impl ClientHandler {
             None => waits.time(Wait::Send, end).await.map(|()| true)?,
         };
         if !written {
-            return Ok(Self::end_stalled_write(send, recv, hash, delivered));
+            let stop = guards.map_or(super::outcome::ServeStop::Stalled, |guards| {
+                guards.stalled()
+            });
+            return Ok(Self::end_stalled_write(send, recv, hash, delivered, stop));
         }
         let _ = send.finish();
         // Drain the client's send half to its FIN before `recv` drops, so its
@@ -492,14 +485,6 @@ impl ClientHandler {
         // read on the miss paths that reach `deliver`. This is what makes a hot RESIDENT
         // blob — served here on every hit — accumulate frequency and become promotable.
         self.cache.observe_hit(hash);
-        // ADR 041: credit the realized operator margin back to the source that
-        // speculatively warmed this blob (a no-op for an untagged / non-speculative
-        // hash), on the same clean-completion edge as the ADR 040 hit sighting,
-        // at the operator share of the pool that paid for it. The empty blob
-        // sells no byte and a free stream pays nothing, so neither names a pool.
-        if let Some(deployment) = deployment {
-            self.credit_warming_serve(deployment, hash, delivered);
-        }
         Ok(ServeEnd::Completed { bytes: delivered })
     }
 }

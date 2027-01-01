@@ -8,8 +8,10 @@
 //! from the next epoch: `newAddress` holds none in the epoch of the move. The
 //! old address never participates again, so a share swept for it after the
 //! move credits no vote weight. `acceptance` is the new key's EIP-191
-//! signature over `migrationDigest(old, new)`, which commits to the chain, the
-//! registry, both addresses and the current operator terms hash. The new
+//! signature over a message that commits to the chain, the registry, both
+//! addresses and the current operator terms hash. The command computes that
+//! message from its own values: the configured chain id and registry address,
+//! the two keystore addresses, and the terms embedded in the binary. The new
 //! keystore therefore signs, and the current keystore sends.
 //!
 //! What moves and what does not:
@@ -22,7 +24,9 @@
 //! - The old address is marked migrated and can never register again.
 //! - Each origin seat moves at a prune. After the migration the command reads
 //!   every `OriginAssignment` namespace that still seats the old address and
-//!   sends one `pruneInactiveOrigin(namespace, old)` for each. The contract
+//!   sends one `pruneInactiveOrigin(namespace, old)` for each. It also reads
+//!   them before the migration, and sends nothing when that read fails, so it
+//!   never moves the registration away from seats it cannot see. The contract
 //!   moves each seat to the new address. The receipt gives one `state` per
 //!   namespace. The command needs an `OriginAssignment` address
 //!   (`--origin-assignment-address` or `blockchain.origin_assignment_address`).
@@ -46,9 +50,10 @@
 use std::io;
 use std::path::Path;
 
-use alloy::primitives::{Address, B256, Bytes, U256};
+use alloy::primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy::providers::Provider;
 use alloy::signers::Signer;
+use alloy::sol_types::SolValue;
 use anyhow::Context;
 use decdn_common::cli;
 use decdn_common::config::FileConfig;
@@ -58,8 +63,12 @@ use decdn_incentive::tx::SendOutcome;
 
 use crate::commands::deposit::tx_hex;
 use crate::commands::rotate_key::confirm_or_bail;
-use crate::commands::seat::{format_namespaces, read_seated};
+use crate::commands::seat::{VersionMismatch, format_namespaces, read_seated};
 use crate::commands::{chain_ctx, terms};
+
+/// The preimage of the registry's `MIGRATE_TAG`, the domain tag of the
+/// acceptance message.
+const MIGRATE_TAG: &str = "decdn.OperatorRegistry.migrate";
 
 /// Entry point for `decdn node rotate-key --key eth`.
 pub(crate) async fn run(
@@ -80,6 +89,15 @@ pub(crate) async fn run(
     let file = chain_ctx::load_config(config_path)?.file;
     let resolved = chain_ctx::resolve(&args.chain, &file)?;
     let registry_addr = resolved.operator_registry_address;
+    // The acceptance commits to the configured chain id, so an endpoint of
+    // another chain is refused here, in a dry run too, and before any password
+    // prompt.
+    decdn_client::provider::ensure_chain_id(
+        &resolved.rpc_url,
+        resolved.chain_id,
+        "--chain-id/config (--rpc-url)",
+    )
+    .await?;
 
     let old_signer =
         chain_ctx::load_operator_signer(&args.chain.common, &resolved.keystore).await?;
@@ -118,6 +136,22 @@ pub(crate) async fn run(
     }
 
     if plan.phase == Phase::Migrate {
+        // The seats are read again after the migration, because they can change
+        // while it confirms. This read proves that they can be read at all.
+        if let Some(assignment) = &assignment
+            && let Err(err) = read_seats(assignment, old_operator).await
+        {
+            let advice = if err.is::<VersionMismatch>() {
+                "use a `decdn` release that matches the deployed contracts, or correct the \
+                 OriginAssignment address"
+            } else {
+                "check the RPC endpoint, then re-run this command"
+            };
+            return Err(err.context(format!(
+                "the origin seats of the old address could not be read, so this command sent \
+                 nothing: {advice}"
+            )));
+        }
         confirm_or_bail(
             |w| write_disclosure(w, &plan, seats.assignment),
             "migration",
@@ -129,7 +163,17 @@ pub(crate) async fn run(
     // reported, because the migration may have landed.
     let mut tx = None;
     let result = match plan.phase {
-        Phase::Migrate => migrate(&registry, &plan, &new_signer, args.accept_terms, &mut tx).await,
+        Phase::Migrate => {
+            migrate(
+                &registry,
+                resolved.chain_id,
+                &plan,
+                &new_signer,
+                args.accept_terms,
+                &mut tx,
+            )
+            .await
+        }
         Phase::Complete => Ok(()),
     };
     let result = match (result, &assignment) {
@@ -374,10 +418,17 @@ async fn move_seats<P: Provider + Clone>(
     old_operator: Address,
     seats: &mut SeatMoves,
 ) -> anyhow::Result<()> {
-    let read = read_seats(assignment, old_operator).await.context(
-        "the registration moved, but the origin seats could not be read; re-run this command \
-         to move them",
-    )?;
+    let read = read_seats(assignment, old_operator).await.map_err(|err| {
+        let advice = if err.is::<VersionMismatch>() {
+            "to move them, run this command from a `decdn` release that matches the deployed \
+             contracts, or correct the OriginAssignment address"
+        } else {
+            "re-run this command to move them"
+        };
+        err.context(format!(
+            "the registration moved, but the origin seats could not be read; {advice}"
+        ))
+    })?;
     prune_each(assignment, old_operator, seats.seats.insert(read)).await
 }
 
@@ -615,17 +666,20 @@ async fn build_plan<P: Provider + Clone>(
 }
 
 /// Accept the current terms, sign the acceptance with the new key, and send
-/// `migrate` from the old address.
+/// `migrate` from the old address. `chain_id` is the configured chain id, the
+/// one the provider binds the transaction to.
 async fn migrate<P: Provider + Clone, S: Signer + Sync>(
     registry: &OperatorRegistry::OperatorRegistryInstance<P>,
+    chain_id: u64,
     plan: &Plan,
     new_signer: &S,
     accept_terms: bool,
     tx: &mut Option<B256>,
 ) -> anyhow::Result<()> {
     let registry_addr = plan.registry;
-    // ADR 016 § Operator-terms acceptance: the acceptance digest commits to the current
-    // terms hash, so the operator accepts those terms here.
+    // ADR 016 § Operator-terms acceptance: the acceptance commits to the current terms
+    // hash, so the operator accepts those terms here. The gate passes only when the
+    // embedded terms are the current ones, so the embedded hash is the one to sign.
     let terms_hash = registry
         .currentTermsHash()
         .call()
@@ -633,24 +687,50 @@ async fn migrate<P: Provider + Clone, S: Signer + Sync>(
         .with_context(|| format!("failed to read currentTermsHash from {registry_addr}"))?;
     terms::ensure_accepted_async(terms_hash, accept_terms).await?;
 
-    let digest = registry
-        .migrationDigest(plan.old_operator, plan.new_operator)
-        .call()
-        .await
-        .with_context(|| format!("failed to read migrationDigest from {registry_addr}"))?;
-    let acceptance = sign_acceptance(new_signer, digest).await?;
+    let message = acceptance_message(
+        chain_id,
+        registry_addr,
+        plan.old_operator,
+        plan.new_operator,
+        terms::terms_hash(),
+    );
+    let acceptance = sign_acceptance(new_signer, message).await?;
     send_migrate(registry, plan.new_operator, acceptance, tx).await
 }
 
-/// Sign `digest` with the new key. The registry returns the EIP-191
-/// eth-signed-message hash already, so the raw 32 bytes are signed as they
-/// are (`sign_hash`), never wrapped a second time.
-pub(crate) async fn sign_acceptance<S: Signer + Sync>(
-    signer: &S,
-    digest: B256,
-) -> anyhow::Result<Bytes> {
+/// The message the new address signs to accept the migration:
+/// `keccak256(abi.encode(tag, chainId, registry, from, newAddress,
+/// currentTermsHash))`, where `tag` is `keccak256(MIGRATE_TAG)`. It is the hash
+/// `OperatorRegistry.migrationDigest` wraps ([ADR 042 § Migrate]).
+///
+/// [ADR 042 § Migrate]: https://github.com/decdn/decdn/blob/main/adr/042-participation-and-capacity-burn.md#migrate
+fn acceptance_message(
+    chain_id: u64,
+    registry: Address,
+    old_operator: Address,
+    new_operator: Address,
+    terms_hash: B256,
+) -> B256 {
+    let tag = keccak256(MIGRATE_TAG);
+    keccak256(
+        (
+            tag,
+            U256::from(chain_id),
+            registry,
+            old_operator,
+            new_operator,
+            terms_hash,
+        )
+            .abi_encode_params(),
+    )
+}
+
+/// Sign `message`, an [`acceptance_message`], with the new key as an EIP-191
+/// personal message. `sign_message` adds the wrap that the registry checks
+/// the signature against.
+async fn sign_acceptance<S: Signer + Sync>(signer: &S, message: B256) -> anyhow::Result<Bytes> {
     let signature = signer
-        .sign_hash(&digest)
+        .sign_message(message.as_slice())
         .await
         .context("failed to sign the migration acceptance with the new key")?;
     Ok(Bytes::from(signature.as_bytes().to_vec()))
@@ -668,8 +748,10 @@ pub(crate) async fn send_migrate<P: Provider + Clone>(
         "migrate",
         Some(
             "the old address must be registered, the new one never registered, bound or \
-             migrated, the acceptance signed by \
-             the new key, and the registry not paused; re-run this command to re-read the state",
+             migrated, and the registry not paused; the acceptance must name the registry's \
+             chain (`--chain-id` or `blockchain.chain_id`) and its current operator terms. \
+             Re-run this command to re-read the state: it names what no longer fits, such as a \
+             `decdn` build whose terms are out of date",
         ),
         tx,
     )

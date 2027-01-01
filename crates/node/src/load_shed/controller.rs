@@ -110,6 +110,13 @@ impl LoadShedController {
         }
     }
 
+    /// On a node whose free disk is low, end the stream that has been stalled
+    /// the longest, whatever the pressure and the policy: the blob it pins can
+    /// then be evicted. Returns whether there was one.
+    pub fn relieve_disk(&self) -> bool {
+        self.state.end_longest_stalled_for_disk()
+    }
+
     /// Feed delivered bytes into the egress meter (delivery hot path). `bytes`
     /// is the per-chunk length also added to the billed `delivered` counter —
     /// the bao-stream content plus interleaved proof, not the full QUIC frame.

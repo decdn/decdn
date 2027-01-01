@@ -68,8 +68,8 @@ impl ClientHandler {
     /// Whether this node may serve `hash` for a request in `ns` (ADR 022
     /// § Origin Attestation): it holds a live, valid origin attestation for
     /// it ([`crate::attestations::Attestations::live`]), or its operator
-    /// holds an origin seat and signs its own now, one in each namespace whose
-    /// origin roots hold the hash. A seated origin re-signs from half the
+    /// holds an origin seat and signs its own now, in the namespaces whose origin
+    /// roots hold the hash ([`crate::attestations::Attestations::attest_own`]). A seated origin re-signs from half the
     /// lifetime on, and a failed re-sign falls back to the live attestation it
     /// holds. `true` for the empty blob, which carries no content to attest or
     /// take down, and when no attestation store is wired (tests without a
@@ -79,9 +79,10 @@ impl ClientHandler {
     /// presence-read budgets. Past them the live attestation stands.
     ///
     /// Every caller holds the blob or proved its own backend does. A `false`
-    /// therefore marks the hash wanted ([`crate::attestations::Attestations::want`]),
-    /// so a blob whose attestation was lost serves again once the DHT yields
-    /// one.
+    /// therefore asks for a refresh of the hash
+    /// ([`crate::attestations::Attestations::want`]), so a blob whose
+    /// attestation was lost or died serves again once the DHT or an origin
+    /// yields one.
     pub(super) async fn attested(&self, hash: Hash, ns: [u8; 32]) -> bool {
         let Some(attestations) = &self.attestations else {
             return true;
@@ -109,7 +110,7 @@ impl ClientHandler {
             }
         }
         if live.is_none() {
-            attestations.want(bytes);
+            attestations.want(bytes, ns);
         }
         live.is_some()
     }
@@ -415,14 +416,15 @@ impl ClientHandler {
             .await
     }
 
-    /// End a stalled stream in the middle of a write: reset it, because the
-    /// message can be partly on the wire. The client reads `RATE_LIMITED` as
-    /// this node shedding load, and asks another node.
+    /// End a stalled stream in the middle of a write, as `stop`: reset it,
+    /// because the message can be partly on the wire. The client reads
+    /// `RATE_LIMITED` as this node shedding load, and asks another node.
     pub(super) fn end_stalled_write(
         send: &mut SendStream,
         recv: &mut RecvStream,
         hash: Hash,
         bytes: u64,
+        stop: super::outcome::ServeStop,
     ) -> super::outcome::ServeEnd {
         tracing::debug!(
             %hash,
@@ -430,10 +432,7 @@ impl ClientHandler {
             "ended a stalled stream that waited in a write"
         );
         super::reset_stream(send, recv, APP_ERR_RATE_LIMITED);
-        super::outcome::ServeEnd::Stopped {
-            stop: super::outcome::ServeStop::Stalled,
-            bytes,
-        }
+        super::outcome::ServeEnd::Stopped { stop, bytes }
     }
 
     /// Write `error` as the stream's last message, named `what` in the logs,
@@ -580,12 +579,12 @@ pub(super) fn chunk_frame_bufs(frame: &FrameChunks) -> anyhow::Result<Vec<Bytes>
 }
 
 /// Whether a finished serve stream's error is the peer's doing rather than this
-/// node's — a [`PeerFault`] or a [`ClientPaymentFault`].
+/// node's — a [`PeerFault`].
 ///
 /// The dispatch sink's node-fault classifier: a `false` here is what routes an
 /// error to `error!` and the node-fault counter.
 pub(super) fn is_peer_attributable(e: &anyhow::Error) -> bool {
-    e.is::<PeerFault>() || e.is::<ClientPaymentFault>()
+    e.is::<PeerFault>()
 }
 
 /// Record `detail` as the `error` field of the current `serve_stream` span.
@@ -602,10 +601,10 @@ pub(super) fn record_stream_error(detail: impl std::fmt::Display) {
 /// refusal. `reason` is the same snake-case value the `serve_stream` span
 /// records; `namespace_id` is the request's, as a decimal. A pull-leg miss adds
 /// its `cause` and the walk's trail (`source`, `discovered`, `skipped`,
-/// `opened`, `unreachable`, `absent`, `dropped`, `holders`, `spans`,
-/// `handshakes`, `last_fault`; #2366); a coverage-gate refusal adds the pull
-/// range, the candidate count and the first uncovered chunk; a throttled line
-/// adds the count of lines it `suppressed`. An absent field is not recorded.
+/// `opened`, `unreachable`, `absent`, `over_ceiling`, `dropped`, `holders`,
+/// `spans`, `handshakes`, `last_fault`; #2366); a coverage-gate refusal adds the
+/// pull range, the candidate count and the first uncovered chunk; a throttled
+/// line adds the count of lines it `suppressed`. An absent field is not recorded.
 fn log_miss_refusal(req: &StreamRequest, refusal: MissRefusal, suppressed: Option<u64>) {
     let leg = match refusal.path {
         MissPath::PullLegMiss(leg) => Some(leg),
@@ -630,6 +629,7 @@ fn log_miss_refusal(req: &StreamRequest, refusal: MissRefusal, suppressed: Optio
         opened = trail.map(|t| t.opened),
         unreachable = trail.map(|t| t.unreachable),
         absent = trail.map(|t| t.absent),
+        over_ceiling = trail.map(|t| t.over_ceiling),
         dropped = trail.map(|t| t.dropped),
         holders = trail.map(|t| t.holders),
         spans = trail.map(|t| t.spans),
@@ -750,27 +750,6 @@ impl std::fmt::Display for PeerFault {
 }
 
 impl std::error::Error for PeerFault {}
-
-/// Marker for a serve-stream error that is a client-attributable payment fault:
-/// a voucher that fails the advertised-rate check with zero bytes or an overflow.
-/// An underpaying voucher is not here: it is a clean `Underpaid` wire reject. The
-/// dispatch sink counts it as a rejected voucher.
-///
-/// The dispatch sink files an unmarked error under "node-side fault" at
-/// `error!`. A client's payment fault is neither a node bug nor a disconnect, and
-/// under a misbehaving client it is noisy, so it carries its own marker and lands
-/// at `debug!`. Attach it with [`anyhow::Error::context`] and recover it with
-/// `anyhow::Error::is`. It marks only the client-attributable stops.
-#[derive(Debug)]
-pub(super) struct ClientPaymentFault;
-
-impl std::fmt::Display for ClientPaymentFault {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("client payment fault")
-    }
-}
-
-impl std::error::Error for ClientPaymentFault {}
 
 /// Marker for a serve-stream error that ended after at least one voucher
 /// credited bytes on the stream.

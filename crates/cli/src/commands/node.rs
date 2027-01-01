@@ -27,7 +27,6 @@ use decdn_common::config::types::ObservabilityConfig;
 use decdn_common::config::{DEFAULT_ADMIN_PORT, DEFAULT_METRICS_PORT};
 use decdn_protocol::Region;
 
-use crate::commands::bundle_pull::human_bytes;
 use crate::commands::chain_ctx;
 use crate::commands::civil_time;
 use crate::commands::seat::{self, Seat, SeatRead};
@@ -676,7 +675,7 @@ pub async fn status(args: &cli::StatusArgs, global_config: Option<&Path>) -> any
         let body = StatusJson {
             status: &parsed,
             seat: match &seat {
-                Ok(s) => SeatRead::Ok(s.view()),
+                Ok(s) => SeatRead::Ok(Box::new(s.view())),
                 Err(reason) => SeatRead::Unavailable {
                     reason: reason.clone(),
                 },
@@ -839,8 +838,8 @@ pub(crate) fn write_earnings(
     )?;
     writeln!(
         w,
-        "{:<42} {:>14} {:>14} {:>12}",
-        "PERIOD", "SETTLED_USDC", "BYTES_SETTLED", "SETTLEMENTS",
+        "{:<42} {:>14} {:>12}",
+        "PERIOD", "SETTLED_USDC", "SETTLEMENTS",
     )?;
     let covered_from = resp.covered_from_unix;
     let mut rows = vec![
@@ -864,9 +863,8 @@ pub(crate) fn write_earnings(
     for (label, period) in rows {
         writeln!(
             w,
-            "{label:<42} {:>14} {:>14} {:>12}",
+            "{label:<42} {:>14} {:>12}",
             format_usdc(period.net_micro_usdc),
-            human_bytes(period.bytes_settled),
             period.settlements,
         )?;
     }
@@ -912,11 +910,10 @@ fn write_pool_earnings(
     };
     writeln!(
         w,
-        "pool {}: net {} USDC, gross {} USDC, {} over {} settlements; {share}",
+        "pool {}: net {} USDC, gross {} USDC over {} settlements; {share}",
         pool.pool,
         format_usdc(settled.net_micro_usdc),
         format_usdc(settled.gross_micro_usdc),
-        human_bytes(settled.bytes_settled),
         settled.settlements,
     )
 }

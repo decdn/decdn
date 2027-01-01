@@ -125,7 +125,7 @@ The multiaddr size and the per-namespace origin count are contract constants, no
 **Safety bound rationale:**
 
 - **Grace window per payment chain.** The `disputeWindow` of each pool is an immutable set per deployment. It must stay above that chain's censorship window, so censorship cannot burn the whole window. A window that is too long locks owner funds for too long ([ADR 003 § L2 sequencer censorship](003-payments.md#l2-sequencer-censorship)).
-- **Max origins per namespace, constant 10.** It prevents storage-cost griefing and bounds the gas of the `getOrigins` copy that nodes read.
+- **Max origins per namespace, constant 10.** It prevents storage-cost griefing and bounds the gas of the seat lists that nodes read.
 - **`k` step 50%–120% per epoch, no fixed range.** TOKEN's price can move by orders of magnitude, so a fixed range would block a needed correction. The step limit keeps the seat price smooth. A fall in `k` is fast, because a high seat price hits every operator at once. A rise is slow, so the seat never jumps on operators that planned around it ([ADR 042 § k](042-participation-and-capacity-burn.md#k)).
 - **`minDeclaredMbps` 100–1000.** The floor sets the least an identity pays. A raise reaches only new runs, so no participating operator's charge changes.
 - **`age_ramp_months` 1–24.** The age ramp defends against "buy your way to instant governance" attacks. 1 month is the operational floor. 24 months delays hostile-fleet votes, while legitimate new operators still reach full weight in a reasonable time. The ramp counts only capacity that the operator paid for during continuous participation ([ADR 036 § Behaviors that follow from the formula](036-capacity-voting-weight.md#behaviors-that-follow-from-the-formula)).

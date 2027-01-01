@@ -28,6 +28,20 @@ optimizer = true
 optimizer_runs = 200
 via_ir = false
 
+# `PaymentPool` compiles through the IR pipeline: `redeemMany` is the one
+# per-payment hot path, and the pipeline takes 5-10% off each lane. Its
+# `optimizer_runs` trades bytecode size for another 1-2%, and stops where the
+# `OperatorRegistry` that the e2e test builds beside the pool still fits the
+# EIP-170 limit. Every file
+# that imports it compiles the same way, so the deploy script embeds the same
+# bytecode the tests measure. A contract built through both pipelines gets one
+# artifact per pipeline (`X.default.json`, `X.via-ir.json`), so a test that
+# imports `PaymentPool` deploys `LoopbackCctp` by name: the e2e fixtures read
+# `out/LoopbackCctp.sol/LoopbackCctp.json`. The whole tree cannot take `via_ir`:
+# solc 0.8.28 fails on it with "Tag too large for reserved space".
+additional_compiler_profiles = [{ name = "via-ir", via_ir = true, optimizer_runs = 2000 }]
+compilation_restrictions = [{ paths = "src/PaymentPool.sol", via_ir = true, optimizer_runs = 2000 }]
+
 # A test's calls share one EVM context, so a gas figure a test pins is the cost
 # of the call alone. Under `isolate` (the forge default) each top-level call is
 # its own transaction: the figure then includes the base transaction cost, and
@@ -59,6 +73,8 @@ invariant = { runs = 1024, depth = 100 }
 [profile.coverage]
 optimizer = false
 via_ir = false
+additional_compiler_profiles = []
+compilation_restrictions = []
 
 [fmt]
 line_length = 120
@@ -81,7 +97,9 @@ number_underscore = "thousands"
 # Suppressing globally avoids ~60 per-line waivers across src/ and test/.
 #
 # `environment-read-across-mutation` warns that the via-IR optimizer may reuse a
-# `block.timestamp` read across `vm.warp`. `via_ir` is off in every profile.
+# `block.timestamp` read across `vm.warp`. Only the files that import
+# `PaymentPool` compile through that pipeline, and their tests read the time
+# before they warp.
 #
 # The rest are lints that Slither also runs. Slither is the CI gate for them
 # (`fail_on: medium`), and each reviewed site carries a `slither-disable`

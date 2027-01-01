@@ -23,7 +23,7 @@
 //!      deposit" bug was ever observable.
 //!   3. **A reseeded lane can still buy bytes.** `PoolLedger` signs
 //!      `prior + accrued`, so a lane resumed from zero signs cumulatives at or
-//!      below the contract's watermark, which `_applyVoucher` treats as
+//!      below the contract's watermark, which `redeemMany` treats as
 //!      transient-empty. The node would stream real bytes and buy none of them;
 //!      only a real provider redeeming real vouchers shows that.
 //!   4. **An operator can read any of it.** `redb` holds an exclusive lock on
@@ -62,7 +62,7 @@ const OVERALL_TIMEOUT: Duration = Duration::from_mins(5);
 const CHUNK_GROUP: usize = 16 * 1024;
 
 /// 0.001 USDC/MB, at the wire cap `MAX_RATE_PER_MB`, priced identically on both
-/// hops so the SERVER's upstream buy clears the ADR 041 margin gate.
+/// hops so the quote is at the SERVER's ADR 041 buy ceiling, its own sell rate.
 const RATE_PER_MB: u64 = 1000;
 
 /// The SERVER's buyer working deposit. Sized generously relative to both blobs
@@ -127,7 +127,7 @@ async fn run() -> anyhow::Result<()> {
     // `second` is deliberately SMALLER than `first`. The reseed is what makes the
     // second pull resume ABOVE the watermark the first one left; without it the
     // lane restarts at zero and signs a cumulative priced on `second` alone,
-    // which is below that watermark — a stale cumulative `_applyVoucher` pays
+    // which is below that watermark — a stale cumulative `redeemMany` pays
     // nothing for. Sizing `second` larger would let a from-zero cumulative clear
     // the watermark by accident and the journey would pass with the reseed gone.
     let first = make_blob(6 * CHUNK_GROUP + 37);
@@ -215,7 +215,7 @@ async fn run() -> anyhow::Result<()> {
             .call()
             .await
             .context("read the SERVER's lane watermark")?;
-        Ok((w.amount > 0).then_some(w))
+        Ok((w > 0).then_some(w))
     })
     .await?
     .context("the provider never redeemed the SERVER's first voucher")?;
@@ -246,7 +246,7 @@ async fn run() -> anyhow::Result<()> {
 
     // (2) The second fetch completes. It can only do so if the adopted pool pays
     // the provider, which requires the lane to have resumed above the contract's
-    // watermark: a lane resumed from zero signs cumulatives `_applyVoucher`
+    // watermark: a lane resumed from zero signs cumulatives `redeemMany`
     // treats as transient-empty, so the provider would be served nothing it could
     // cash and would stop serving.
     let got_second = client
@@ -269,33 +269,24 @@ async fn run() -> anyhow::Result<()> {
             .call()
             .await
             .context("re-read the SERVER's lane watermark")?;
-        Ok((w.amount > watermark.amount).then_some(w))
+        Ok((w > watermark).then_some(w))
     })
     .await?
     .with_context(|| {
         format!(
-            "the lane watermark never advanced past {} after adoption — the resumed lane \
-             signed cumulatives the contract pays nothing for",
-            watermark.amount
+            "the lane watermark never advanced past {watermark} after adoption — the resumed \
+             lane signed cumulatives the contract pays nothing for"
         )
     })?;
-    anyhow::ensure!(
-        advanced.bytesDelivered > watermark.bytesDelivered,
-        "the adopted lane must pay for new bytes (before {}, after {})",
-        watermark.bytesDelivered,
-        advanced.bytesDelivered
-    );
     // The delta is the SECOND blob's own price, not some smaller remainder. A
     // lane resumed from zero could only ever move the watermark by less, because
     // the contract pays the increment over what it already holds.
-    let paid = advanced.amount - watermark.amount;
+    let paid = advanced - watermark;
     let expected = price_micro_usdc(second.len());
     anyhow::ensure!(
         paid == expected,
         "the adopted lane must pay the second blob's full price: expected {expected}, \
-         paid {paid} (watermark {} -> {})",
-        watermark.amount,
-        advanced.amount
+         paid {paid} (watermark {watermark} -> {advanced})"
     );
 
     // (4) Still exactly one pool. A node that failed to adopt would have opened a

@@ -25,22 +25,34 @@ Companion assets (the four dashboards and the alert rules live in
 
 ## Disk full
 
-**Symptoms:** origin pull-through fails with I/O errors; cache writes blocked;
-new content cannot be admitted.
+**Symptoms:** the node refuses every cache miss with `NotFound` and still serves
+hits. The log has `free disk on the cache volume is low`. On a disk with no space
+at all, the node can exit, and a restart can fail to open its stores.
+
+The node stops storing while the cache volume has less than 2 GiB free
+([ADR 040 § Low disk](../adr/040-cache-policy.md#low-disk)). It keeps evicting,
+and it takes misses again by itself once 2 GiB are free. Allow one
+`cache.gc_interval_sec` (default 300 s) for evicted blobs to leave the disk.
 
 **Detect:**
 
+- `decdn_disk_low` is `1` while the free disk is low.
+  `decdn_load_shed_refused_low_disk_total` counts the refused misses,
+  `decdn_serve_stream_midstream_low_disk_total` counts the streams that ended
+  because their fill stopped, and
+  `decdn_serve_stream_low_disk_stalled_total` counts the stalled streams that the
+  node ended so that eviction can take their blobs.
 - `df -h $cache_dir` against the configured `cache.cache_dir` — the
   host-level ground truth.
 - In-node, `decdn_cache_bytes` (current on-disk footprint) against
-  `decdn_cache_size_limit_bytes` (the configured `cache.cache_size_mb`
-  ceiling) shows headroom, and `decdn_cache_gc_bytes_reclaimed_total` shows
+  `decdn_cache_size_limit_bytes` (`cache.cache_size_mb`, less what keeps
+  `cache.disk_headroom_mb` and never under 2 GiB free) shows headroom, and `decdn_cache_gc_bytes_reclaimed_total` shows
   eviction keeping up. That counter reads low: it misses blobs created and
   swept within one GC pass. A footprint pinned at the ceiling with reclaim
   flat means eviction is starved — confirm `cache.gc_interval_sec` is
   non-zero.
-- Existing alert `DecdnServeInternalErrorRate` will fire downstream once
-  origin writes start to fail, but it is not capacity-specific.
+- If the footprint is small and the disk is still low, another process fills the
+  volume. Give `cache.cache_dir` its own volume.
 
 **Remediate:**
 
@@ -59,6 +71,34 @@ new content cannot be admitted.
 3. If pruning manually, prefer evicting whole blob files — never truncate.
    Truncated bytes fail BLAKE3 verification on read, so the node cannot
    serve them.
+
+## A store is dead
+
+**Symptoms:** the node shuts down by itself and exits non-zero. The log has
+`a store is dead; the node must restart` with `store="cache store"` or
+`store="lane store"`, then `shutdown signal received` with `signal=store-failed`.
+
+A store refuses every write after the first one that fails, most often because the
+disk is full or faulty. Only a new process opens it again
+([ADR 040 § A dead store stops the node](../adr/040-cache-policy.md#a-dead-store-stops-the-node)).
+The shutdown still redeems from memory each lane that holds enough to redeem, for as
+long as the shutdown sweep runs (15 s, of which it waits at most 3 s for the flush of
+the lane store).
+
+`decdn gateway` exits in the same way when its cache store dies, with
+`the gateway's cache store is dead` in its last line.
+
+**Remediate:**
+
+1. Read the `error` field of that line. For a full disk, see
+   [Disk full](#disk-full). For an I/O error, check the disk.
+2. Let the supervisor restart the node, or start it by hand. A node that exits
+   again at once cannot open the store: the cause still stands.
+
+A node that only counts `decdn_cache_size_measure_failures_total` does not exit. One
+cache entry that it cannot read fails each listing, and the node then enforces no
+cache ceiling. The entry survives a restart: stop the node, move `cache.cache_dir`
+aside and start it on an empty cache.
 
 ## RPC unreachable
 
@@ -150,7 +190,7 @@ boot chain reads retry. The RPC preflight's own retries show only in its
   5-minute `getParticipatingNodes` refresh fails. One snapshot feeds both the
   participating set and the `NodeId → operator` bindings, so while it fails:
   - The cached participating set drifts from chain state and mis-admits
-    DHT `Store`s.
+    DHT records.
   - The bindings of operators that join, and of newly seated origins, are
     missed, so this node does not find them as providers and rejects the
     origins' records.
@@ -597,7 +637,7 @@ alone cannot tell them apart — this is why the log line exists:
    refundable floor `M`, cannot cover one chunk. Nothing is wrong with this
    node. Expect a low background rate.
 2. **This node's pool read is older than an on-chain top-up.** The seller's view
-   of a pool's deposit comes from a `getPool` read that lives for 30 seconds,
+   of a pool's deposit comes from a pool read that lives for 30 seconds,
    so a client that just topped up can be refused until the next read. A
    view that stays stale means the reads fail. Funded clients are being turned
    away and will route elsewhere.
@@ -639,7 +679,7 @@ counts; see
 
 **Symptoms:** none directly visible. The node keeps serving, discovering and
 settling normally while the cached participating set drifts from chain state,
-gating DHT `Store` admission on stale membership. Records of a newly seated
+gating DHT record admission on stale membership. Records of a newly seated
 origin also stay invalid here, even with a healthy seat set, until a registry
 read learns the origin's registration.
 
@@ -669,7 +709,7 @@ and is the fallback if the provider is healthy and the gauge stays stale.
 **Symptoms:** none directly visible. The node keeps serving while its
 seated-origin set drifts from chain state. DHT records of an origin that lost
 its seat stay valid here. Records of a newly seated origin stay invalid: this
-node rejects their `Store`s (`decdn_dht_store_rejected_unattested_total`) and
+node rejects their records (`decdn_dht_store_rejected_unattested_total`) and
 drops them from its lookups (`decdn_dht_lookup_provider_unattested_total`), so
 that origin's content is not discoverable through it.
 
@@ -726,6 +766,15 @@ config backs but that does not seat the operator (`operator.origin_unseated`),
 and a namespace that seats the operator with no backend
 (`operator.origin_unbacked`).
 
+When the registry answers but `OriginAssignment` does not, the commands still
+show the deposit and say why the seats are missing: `operator.origin_seats` in
+`decdn doctor`, and `seated_namespaces=unread seats_unread_reason="..."` in
+`decdn node status`. An operator with no run whose config backs no namespace
+then reads `no_run`: it is lapsed, or an origin whose seats could not be read.
+If the reason says that the contract and the CLI are from different versions,
+use a `decdn` release that matches the deployed contracts, or correct
+`blockchain.origin_assignment_address`. A retry does not help.
+
 **What it means:** each 7-day epoch, `OperatorRegistry` burns
 `max(declaredMbps, floor) × k × totalSupply / 1e18` from the operator's
 deposit
@@ -753,11 +802,18 @@ before the snapshot of the proposal.
 **Remediate:**
 
 1. Top up: `decdn node deposit fund` (26 epochs at the live rate by
-   default; `--epochs N` or `--amount X` to size it, `--for <addr>` to fund
-   another operator from this wallet). A `fund` from the operator's own key
-   for a registered operator with no run also starts a new run from the next
-   epoch. A `--for` top-up from another wallet must pay at least one epoch
-   (`--epochs 1`). It never starts a run, so follow it with step 2.
+   default; `--epochs N` or `--amount X` to size it). A `fund` from the
+   operator's own key for a registered operator with no run also starts a new
+   run from the next epoch. To fund another operator from this wallet, pass
+   `--for <addr> --amount X`. `--for` takes an amount, not an epoch count.
+   The top-up must pay at least one epoch. Add `--dry-run` for a quote: it
+   prints that operator's effective capacity (`effective_mbps`) and the live
+   rate (`rate_base`), and sends nothing. One epoch burns `effective_mbps ×
+   rate_base` base units; divide by 10^18 for `--amount`. A dry run whose
+   amount is under one epoch, or over the wallet's balance, prints the quote
+   and exits non-zero, and the refusal names the minimum. The rate can rise
+   before the transaction lands, so pay a little more than the minimum. A
+   top-up never starts a run, so follow it with step 2.
 2. If the deposit already covers an epoch, start the run without new TOKEN
    with `decdn node deposit rejoin`.
 3. The node participates again from the next epoch. Tenure, and with it the
@@ -943,8 +999,8 @@ namespaces = [7]
 A miss with a non-zero request namespace reads only the roots that list that
 namespace; a miss with no namespace reads every root. A seated origin signs one
 attestation per namespace that a root holding the hash lists and that it holds
-a seat in, so a root whose list misses the namespace neither serves nor attests
-there. The node serves from the publisher's own files, which the root's
+a seat in, in at most 4 namespaces per hash. A root whose list misses the
+namespace neither serves nor attests there. The node serves from the publisher's own files, which the root's
 `.decdn/{hh}/{H}.meta` objects name. A file changed or removed after the index
 ran is skipped for another path the same `.meta` names when it is missing or
 its first chunk group no longer verifies. A change past the first chunk group
@@ -960,6 +1016,26 @@ store cannot be opened changes nothing and names the entry. After an upload, run
 `decdn origin index <root> <path>...` on the paths it wrote: it indexes the new
 content without reading the rest of the root. Run `decdn origin index <root>`
 with no path to drop the sources of files changed or deleted since.
+
+## Origin too slow
+
+**Symptoms:** clients' downloads of content that only this node's own origin holds
+end early, and a new request can end at the same place.
+
+**Detect:** `decdn_cache_origin_range_timeouts_total` climbs.
+
+**What it means:** one read from the origin, of the outboard or of a data window of
+at most 4 MiB, took longer than its budget: `cache.node_pull_stall_window_sec` plus
+the read's size at `cache.node_pull_min_throughput_bps`. The read fails and the
+client's stream ends. At the defaults (20 s and 65536) a 4 MiB read has 84 seconds,
+so an origin that delivers less than about 50 KiB/s does not keep up.
+`decdn config validate` prints both values on its `origin_read_budget` line.
+
+**Remediate:** check the origin backend and the link to it. If the origin is healthy
+but delivers less than about 50 KiB/s, lower `cache.node_pull_min_throughput_bps`
+below its rate and restart the node. `0` removes the bound, and then a stuck origin
+holds a fill until the client gives up. The same key is the floor for upstream nodes
+when node-to-node pull is on.
 
 ## Delivery hash mismatch
 
@@ -1073,7 +1149,7 @@ window ends: after either, the voucher pays nothing.
    `blockchain.redeem_threshold_micro_usdc = 1` and restart it. The redeemer
    submits a chunk once the chunk's aggregate unredeemed total clears this
    floor (default 0.05 USDC). It also redeems an idle lane alone once the lane
-   clears the chain's `redeem_idle_floor_micro_usdc` (default 0.01 USDC).
+   clears the chain's `redeem_idle_floor_micro_usdc` (default 0.02 USDC).
    Smaller lanes can stay unredeemed at the defaults, so
    `decdn_unredeemed_usdc` may never reach 0. A floor of 1 µUSDC lowers both:
    the self-tick (`blockchain.redeem_interval_secs`) redeems every lane whose
@@ -1084,7 +1160,10 @@ window ends: after either, the voucher pays nothing.
    still serving; the shutdown sweep is the final drain. Also check that
    `decdn_redemption_skipped_insolvent_total` stays flat across a sweep:
    lanes on a drained-but-`Open` pool are held, never enter the gauge, and
-   are only redeemable after the payer tops the pool up. While
+   are only redeemable after the payer tops the pool up. The counter also
+   rises for a lane that a redemption would pay nothing, because its signer
+   has no cap room left or the pool's larger claims take the whole balance.
+   Such a lane stays in the gauge. While
    the pool is not in the list the node does not redeem them, so decide about
    them before proceeding. Then stop the node gracefully and confirm the log
    has no `shutdown redeem deadline elapsed` warning; if it has one, start the
@@ -1106,7 +1185,7 @@ ignores a row from another deployment.
 
 `decdn node earnings` and `decdn node status` answer
 `settlement ledger load failed: corrupt record … settlement ledger row at block
-N log M does not decode` when a row in `settle.redb`'s `settlement_ledger_v2`
+N log M does not decode` when a row in `settle.redb`'s `settlement_ledger_v3`
 table is not in this binary's layout. The redeemer keeps landing redemptions
 and keeps its paid watermarks; only the earnings figures are affected. The
 ledger shares `settle.redb` with the sent `redeemMany` hashes the node reads
@@ -1281,8 +1360,9 @@ epoch and the DHT routing-table position reset.
 `OperatorRegistry.migrate(newAddress, acceptance)` from the current
 keystore. The new keystore signs the acceptance, which also accepts the
 current operator terms (`--accept-terms` for a headless run). Both keystores
-unlock from the same password source. The command checks the target before it
-asks for confirmation. It then sends `OriginAssignment.pruneInactiveOrigin`
+unlock from the same password source. The command checks the target, and that it
+can read the origin seats, before it asks for confirmation. After the migration
+it sends `OriginAssignment.pruneInactiveOrigin`
 for each namespace that seats the old address, which needs
 `--origin-assignment-address` or `blockchain.origin_assignment_address`.
 Without one it moves no seat and warns. A re-run after a landed migration
@@ -1323,9 +1403,12 @@ no address and keeps everything.
 | `rotate-key --key iroh` exits non-zero with `parked_key=<path>` (`submitted=unknown` when the transaction may still be pending) | No receipt read within the 3-minute bound, an unreadable receipt, or no decodable `NodeIdBound` | The new key waits at `node.secret.pending.<node_id>`, not installed. If the transaction confirmed, move it over `node.secret`: no second transaction is needed. If not, delete it and re-run. An ABI-drift diagnosis means the binding probably moved |
 | `decdn node health` reports `binding=mismatch`; the daemon logs a WARN at start | The key on disk was replaced with no `bindNodeId`. No participating address claims the served NodeId, so the DHT does not admit it | Run `decdn node rotate-key --key iroh --bind-existing`, or restore the key the binding names. Restart and confirm `binding=bound` |
 | The node does not start after `bindNodeId` | Bad key install | Restore `node.secret.bak.<ts>`, run `rotate-key --key iroh --bind-existing`, restart |
-| `bindNodeId` or `migrate` reverts `AddressMigrated` or `EnforcedPause` | The address migrated away, or the registry is paused | Rotate from the address `migratedTo` names, or wait for the unpause |
+| `bindNodeId` reverts `AddressMigrated` | The address migrated away | Rotate from the address `migratedTo` names |
+| `bindNodeId` or `migrate` reverts `EnforcedPause` | The registry is paused | Wait for the unpause |
 | `migrate` reverts `MigrationTargetUsed` | The new address registered, claims a NodeId, or migrated before | Create a fresh keystore and re-run |
-| `migrate` reverts `InvalidAcceptance` | Wrong signing key, or the terms hash changed after signing | Re-run; the command signs a fresh digest |
+| `migrate` reverts `InvalidAcceptance` | The operator terms changed after the command checked them | Update `decdn` to a build that ships the current terms, then re-run. An older build refuses with `operator terms mismatch` |
+| `rotate-key --key eth` refuses with `the configured chain_id is <A> but its rpc_url serves chain <B>` | `--chain-id` or `blockchain.chain_id` is not the chain of the RPC endpoint | Correct the chain id or the endpoint, then re-run. The command sent nothing |
+| `rotate-key --key eth` stops with `the origin seats of the old address could not be read, so this command sent nothing` | The RPC endpoint failed, or the `OriginAssignment` contract and the CLI are from different versions; the message says which | For an endpoint failure, re-run. For a version difference, use a `decdn` release that matches the deployed contracts, or correct the `OriginAssignment` address |
 | `rotate-key --key eth` exits non-zero after sending | The command did not confirm the migration | Check the transaction, then re-run. A landed migration reports `phase=complete` |
 
 ## Testnet funds

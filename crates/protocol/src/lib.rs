@@ -15,7 +15,7 @@
 //! | [`framing`] | The length-prefixed frame, [`encode_message`] / [`decode_message`], and the async [`read_frame`] / [`write_frame`] |
 //! | [`client`] | `cdn/client/v1`: [`StreamRequest`], [`StreamResponse`], [`ChunkData`], the wire [`Voucher`], [`StreamError`] |
 //! | [`dht`] | `cdn/dht/v1`: store and find requests, provider records, closer-node lists |
-//! | [`coverage`] | The block coverage bitmap a partial holder advertises |
+//! | [`coverage`] | The ranges of blocks a partial holder advertises |
 //! | [`size_proof`] | The [`SizeProof`] that proves a stated blob size |
 //! | [`identity`] | The 32-byte [`NodeId`] and [`ContentHash`] newtypes |
 //! | [`chain_id`] | The CAIP-2 [`ChainId`] of a chain |
@@ -96,9 +96,8 @@ pub use dht::{
     DhtMessage, FindNodeRequest, FindNodeResponse, FindValueRequest, FindValueResponse,
     FindValueResponseExt, MAX_ATTESTATION_FUTURE_SKEW_US, MAX_ATTESTATION_TTL_SEC,
     MAX_BATCH_STORE_HASHES, MAX_CLOSER_NODES, MAX_DHT_FRAME, MAX_PROVIDERS_PER_HASH,
-    MIN_ATTESTATION_TTL_SEC, OriginAttestation, Provider, StoreAck, StoreRequest, StoreRequestExt,
-    encode_find_value_response, encode_store_request, parse_find_value_response_ext,
-    parse_store_request_ext,
+    MIN_ATTESTATION_TTL_SEC, OriginAttestation, Provider, encode_find_value_response,
+    parse_find_value_response_ext,
 };
 pub use framing::{
     FrameError, TopLevelEnum, decode_message, encode_message, is_unknown_variant, read_frame,

@@ -230,7 +230,6 @@ fn capability_digest_differs_from_voucher_digest() -> anyhow::Result<()> {
         signer: cap.signer,
         provider: address!("00000000000000000000000000000000000000b2"),
         amount: U256::from(cap.spending_cap),
-        bytes_delivered: U256::from(1u64),
         chain_root: B256::ZERO,
         chunk_price: U256::ZERO,
     };

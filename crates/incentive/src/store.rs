@@ -239,6 +239,16 @@ pub enum StoreError {
     },
 }
 
+impl StoreError {
+    /// Whether the storage under the store failed, so that the store refuses
+    /// every later write until its process opens it again. An error about a
+    /// record or about how the file was opened is not one.
+    #[must_use]
+    pub const fn is_storage_fault(&self) -> bool {
+        matches!(self, Self::Io(_) | Self::Backend(_))
+    }
+}
+
 /// In-memory [`PoolStateStore`] for tests and the trait's reference semantics.
 /// Not durable — drops with the process. The runtime uses the redb-backed impl
 /// in `crates/node`.
@@ -375,9 +385,6 @@ pub struct SettlementRecord {
     /// The USDC the operator received in the same transaction: the pool's
     /// `Transfer` to the operator.
     pub net_micro_usdc: u64,
-    /// The bytes this settlement paid for: the `bytesPaid` of every lane the
-    /// pool's `PoolRedeemed` events in the transaction name for the operator.
-    pub bytes_delivered: u64,
     /// The address the payout went to. The ledger outlives an Ethereum key
     /// rotation (`decdn node rotate-key eth` keeps the data directory), so the
     /// earnings figures filter on it rather than attribute an earlier

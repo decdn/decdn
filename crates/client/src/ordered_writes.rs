@@ -5,8 +5,8 @@
 //! and lane as one future), so a durable write made inline there stops every
 //! lane for as long as the disk takes (#2211). These writes are also order
 //! sensitive across the whole command: an open that landed after a later
-//! fault would clear that fault's stamp, and a voucher watermark rebase
-//! replaces the lane row outright. One [`OrderedWrites`] per command
+//! fault would clear that fault's stamp, and a voucher watermark that landed
+//! after a newer one would be refused as a regression. One [`OrderedWrites`] per command
 //! therefore runs a lane's open and fault peer records and its watermark
 //! commits on the blocking pool, one at a time, in queue order. Other state
 //! writes do not go through it: `spawn_harvest`'s `record_sample`,
@@ -147,7 +147,7 @@ impl OrderedWrites {
     /// Wait until every write queued so far has run, so a store read that
     /// follows sees what they record. A write a dropped fetch queued without
     /// waiting counts too.
-    pub(crate) async fn landed(&self) {
+    pub async fn landed(&self) {
         // The barrier write cannot panic, so its receiver resolves once the
         // writes before it have run.
         let _ = self.queue_awaitable(|| ()).await;

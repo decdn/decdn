@@ -88,34 +88,26 @@ fn persist_watermark(
     let Some(write) = ProgressWrite::of(progress) else {
         return;
     };
-    let label = match write {
-        ProgressWrite::Rebase { .. } => "rebased",
-        ProgressWrite::Advance { .. } => "advanced",
-    };
     let outcome = write.apply(store, row, lane);
     // A non-`Advanced` outcome (unknown pool / replaced owner slot / regression)
     // means the watermark did NOT move — same hazard as a backend error — so
-    // surface it too rather than dropping it on the floor. A lost rebase write
-    // heals itself: the next run signs from the old anchor, draws `Underpaid`
-    // again, and rebases again.
+    // surface it too rather than dropping it on the floor.
     let (bytes_delivered, amount) = progress.totals();
     let pool_id = lane.pool_id;
     match outcome {
         Ok(AdvanceOutcome::Advanced) => {}
         Ok(other) => tracing::warn!(
-            write = label,
             %bytes_delivered,
             %amount,
-            "{label} voucher watermark not persisted for pool {pool_id} (provider {}): \
+            "voucher watermark not persisted for pool {pool_id} (provider {}): \
              {other:?}; the next reuse may re-sign a stale watermark, which that provider \
              rejects",
             lane.provider
         ),
         Err(e) => tracing::warn!(
-            write = label,
             %bytes_delivered,
             %amount,
-            "failed to persist {label} voucher watermark for pool {pool_id} (provider {}): \
+            "failed to persist voucher watermark for pool {pool_id} (provider {}): \
              {e}; the next reuse may re-sign a stale watermark, which that provider rejects",
             lane.provider
         ),
@@ -471,11 +463,9 @@ pub(crate) struct FaceLaneHandle {
 /// [`multi_lane_watermarks`] then keys for persistence.
 ///
 /// One watermark per ledger: a lane rebuilt on the run's shared ledger leaves a
-/// second handle on it, and the first read takes the ledger's unsaved rebase,
-/// so a second write for it would only repeat the first. Each rebuild read its
-/// own baseline from the store, and a sibling entry's rebase can have moved
-/// that baseline down since the first build, so the watermark takes the lowest
-/// one: the advance past it still persists.
+/// second handle on it, and a second write for it would only repeat the first.
+/// Each rebuild read its own baseline from the store, so the watermark takes the
+/// lowest one: an advance past any of them persists.
 fn stream_lane_watermarks(lanes: &[FaceLaneHandle]) -> Vec<LaneWatermark> {
     let mut per_ledger: Vec<(&FaceLaneHandle, U256)> = Vec::new();
     for l in lanes {
@@ -494,8 +484,6 @@ fn stream_lane_watermarks(lanes: &[FaceLaneHandle]) -> Vec<LaneWatermark> {
             signer: l.signer,
             provider: l.provider,
             prior_amount,
-            // Taken before the settlement read, so the settlement is at or above it.
-            rebase_anchor: l.ledger.take_unsaved_rebase(),
             settlement: l.ledger.settlement(),
         })
         .collect()
@@ -528,10 +516,8 @@ fn write_watermarks(store: &dyn BuyerPoolStore, row: WatermarkRow, writes: Vec<L
 /// Each write that moves the row is a durable redb commit, and a `bundle
 /// pull`'s lanes share the caller's task, so a commit inline would stop every
 /// lane of the run while it syncs (#2211). The queue keeps the writes in the
-/// order the ledgers were read, across every entry: a rebase replaces the lane
-/// row outright, so a rebase landing after a newer advance, or a stale advance
-/// landing after a rebase, would leave the next run signing from the wrong
-/// progress. The read and the queueing are one synchronous call for that
+/// order the ledgers were read, across every entry: the store refuses an advance
+/// that lands after a newer one. The read and the queueing are one synchronous call for that
 /// reason, and the order holds only while every caller polls on one task, as
 /// a fetch and a bundle pull do.
 ///
@@ -575,8 +561,6 @@ struct LaneWatermark {
     /// The lane's ARMED cumulative: what the lane owes if every voucher it put
     /// on the wire was received.
     settlement: Cumulative,
-    /// The watermark the lane's ledger rebased down to and has not persisted.
-    rebase_anchor: Option<Cumulative>,
 }
 
 /// Pair each lane's own `LaneKey` with the watermark to persist for it.
@@ -605,8 +589,7 @@ fn multi_lane_watermarks(lanes: &[LaneWatermark]) -> Vec<(LaneKey, VoucherProgre
                     signer: l.signer,
                     provider: l.provider,
                 },
-                VoucherProgress::from_cumulative(l.settlement, l.prior_amount)
-                    .with_rebase_anchor(l.rebase_anchor),
+                VoucherProgress::from_cumulative(l.settlement, l.prior_amount),
             )
         })
         .collect()

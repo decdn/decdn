@@ -1,6 +1,7 @@
-//! What the `decdn` servers that answer on a loopback or private address
-//! share: the token their operator routes ask for, the `Host` names they
-//! answer, the plain responses they build, and the accept loop they run
+//! What the CLI's HTTP servers share: the token their operator routes ask
+//! for, the `Host` names a loopback listener answers, the plain responses
+//! they build, and the accept loop that `decdn gateway`,
+//! `decdn pool top-up --watch` and `decdn pool assign --watch` run
 //! ([`serve`]).
 
 use std::convert::Infallible;
@@ -16,12 +17,13 @@ use hyper::header::HeaderMap;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode, header};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 
 /// The request header carrying a loopback server's token.
 pub(crate) const TOKEN_HEADER: &str = "x-decdn-token";
 
-/// The body of every response a loopback server builds.
+/// The body of every response these servers build.
 pub(crate) type Body = BoxBody<Bytes, std::io::Error>;
 
 /// The `Host` header values a server on `listen` answers: its own loopback
@@ -141,24 +143,44 @@ const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 /// A failed accept never ends the loop. One connection's failure (reset or
 /// aborted before it was accepted) is skipped. Any other (out of file
 /// descriptors, out of memory) is logged at error, and the loop accepts again
-/// after [`ACCEPT_RETRY`], so a service the listener only reports on keeps
-/// running.
+/// after [`ACCEPT_RETRY`], so the process keeps the work and the state it
+/// holds in memory.
 pub(crate) async fn serve<H, F>(listener: &TcpListener, handle: H, stop: impl Future<Output = ()>)
 where
+    H: Fn(Request<Incoming>) -> F + Clone + Send + 'static,
+    F: Future<Output = Response<Body>> + Send + 'static,
+{
+    let listen = listener
+        .local_addr()
+        .map_or_else(|_| "unknown".to_owned(), |addr| addr.to_string());
+    let accept = || async { listener.accept().await.map(|(stream, _)| stream) };
+    accept_loop(accept, &listen, handle, stop).await;
+}
+
+/// [`serve`] over the connections `accept` yields. `listen` names the
+/// listener in the log.
+async fn accept_loop<A, S, H, F>(
+    accept: impl Fn() -> A,
+    listen: &str,
+    handle: H,
+    stop: impl Future<Output = ()>,
+) where
+    A: Future<Output = std::io::Result<S>>,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     H: Fn(Request<Incoming>) -> F + Clone + Send + 'static,
     F: Future<Output = Response<Body>> + Send + 'static,
 {
     tokio::pin!(stop);
     loop {
         let accepted = tokio::select! {
-            accepted = listener.accept() => accepted,
+            accepted = accept() => accepted,
             () = &mut stop => return,
         };
         let stream = match accepted {
-            Ok((stream, _)) => stream,
+            Ok(stream) => stream,
             Err(e) if connection_error(&e) => continue,
             Err(e) => {
-                tracing::error!(error = %e, "accept a connection failed; retrying");
+                tracing::error!(error = %e, listen, "accept a connection failed; retrying");
                 tokio::select! {
                     () = tokio::time::sleep(ACCEPT_RETRY) => continue,
                     () = &mut stop => return,
@@ -166,6 +188,7 @@ where
             }
         };
         let handle = handle.clone();
+        let listen = listen.to_owned();
         tokio::spawn(async move {
             let service = service_fn(move |req| {
                 let response = handle(req);
@@ -177,7 +200,7 @@ where
                 .serve_connection(TokioIo::new(stream), service)
                 .await
             {
-                tracing::debug!(error = %e, "local HTTP connection ended");
+                tracing::debug!(error = %e, listen, "HTTP connection ended");
             }
         });
     }

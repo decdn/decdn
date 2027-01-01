@@ -130,6 +130,14 @@ impl ThroughputFloor {
         }
     }
 
+    /// The error of a pull this floor ended after bytes had flowed.
+    pub(crate) const fn stalled(&self) -> crate::PullStalled {
+        crate::PullStalled {
+            after: self.cfg.window,
+            floor_bps: self.cfg.floor_bps,
+        }
+    }
+
     /// When the newest sample was taken, or `None` before the first. A gap to
     /// `now` much longer than the sample period means the reader was not polled.
     pub(crate) fn last_sampled_at(&self) -> Option<Instant> {

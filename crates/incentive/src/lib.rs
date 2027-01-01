@@ -37,7 +37,6 @@
 //!     signer: payer.address(),
 //!     provider: Address::repeat_byte(0x33),
 //!     amount: U256::from(1_000),
-//!     bytes_delivered: U256::from(1_048_576),
 //!     chain_root: B256::ZERO,
 //!     chunk_price: U256::ZERO,
 //! };
@@ -110,7 +109,7 @@ pub use buyer_pool::{
 pub use capability::{Capability, CapabilityError, SignedCapability};
 pub use capability_grant::{CapabilityGrant, GrantError};
 pub use chain::{
-    CHUNK_BYTES, ChainMeterError, MAX_CHAIN_LENGTH, pack_chain_meter, preimage_at, random_seed,
+    CHUNK_BYTES, ClaimWordError, MAX_CHAIN_LENGTH, pack_claim, preimage_at, random_seed,
     root_from_seed, verify_forward,
 };
 pub use client_bridge::{
@@ -118,10 +117,7 @@ pub use client_bridge::{
 };
 pub use deployment::Deployment;
 pub use erc20::Erc20;
-pub use lane::{
-    FoldAxis, LaneChain, LaneKey, LaneState, PoolError, PoolId, PreimageApplied, RedeemClaim,
-    VoucherApplied,
-};
+pub use lane::{LaneChain, LaneKey, LaneState, PoolError, PoolId, PreimageApplied, RedeemClaim};
 pub use origin_attestation::{
     ORIGIN_ATTESTATION_TYPEHASH, origin_attestation_signing_hash,
     recover_origin_attestation_signer, sign_origin_attestation,
@@ -129,7 +125,7 @@ pub use origin_attestation::{
 pub use pool_open_error::{
     PoolLifecycleRevert, PoolOpenFailureReason, is_erc20_allowance_shortfall, is_pool_not_open,
 };
-pub use rate::{BYTES_PER_MB, RateError, min_payment, verify_rate};
+pub use rate::{BYTES_PER_MB, min_payment};
 pub use store::{
     MemoryPoolStateStore, MemorySettlementLedger, PoolStateStore, SettlementKey, SettlementLedger,
     SettlementRecord, StoreError,

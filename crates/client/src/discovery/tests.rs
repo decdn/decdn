@@ -524,7 +524,7 @@ fn partial_holders_carry_their_own_coverage_and_are_admitted_like_full_holders()
             rtt_ms: 10.0,
             rate_per_mb: 1,
             total_bytes: Some(ProvenSize::assume_for_tests(128 * 1024 * 1024)),
-            coverage: Coverage::from_block_indices(2, [0].into_iter()),
+            coverage: Coverage::from_ranges(Some(0..1)),
             payment_pools: None,
         },
         DiscoveredHolder {
@@ -532,7 +532,7 @@ fn partial_holders_carry_their_own_coverage_and_are_admitted_like_full_holders()
             rtt_ms: 12.0,
             rate_per_mb: 1,
             total_bytes: Some(ProvenSize::assume_for_tests(128 * 1024 * 1024)),
-            coverage: Coverage::from_block_indices(2, [1].into_iter()),
+            coverage: Coverage::from_ranges(Some(1..2)),
             payment_pools: None,
         },
     ];

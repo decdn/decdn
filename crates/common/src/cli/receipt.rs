@@ -30,7 +30,8 @@ pub enum ReceiptCommand {
 /// `OperatorRegistry` domain the receipt names), the size of each entry an answer
 /// covers, each voucher against the `PaymentPool` domain, each revealed
 /// preimage against its voucher's hash chain, and that every claim is the one
-/// its voucher proves and sits at or above the prior watermark. On a chain
+/// its voucher gives and sits at or above the prior watermark. No signature
+/// covers the paid bytes, which are printed as the client's statement. On a chain
 /// this build knows, the receipt's contract addresses must match the build's;
 /// on any other chain they are reported unchecked. Nothing is read from the
 /// network. Exits non-zero when any check fails. `adr/appendix-pull-receipts.md`

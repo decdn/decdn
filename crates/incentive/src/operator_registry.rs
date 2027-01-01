@@ -13,7 +13,7 @@
 //!   which is "participates in the current epoch". The page also holds runs
 //!   that start next epoch and lapsed runs nobody has settled, so callers take
 //!   the participating set from `active[]`. A registration with no run, such
-//!   as an origin's, is not in it: `getNodeByAddress` reads that row.
+//!   as an origin's, is not in it: `getNodesByAddress` reads those rows.
 //! - `nodeIdOf` returns `(bytes32 nodeId, bool active)` where the bool is the
 //!   same `isActive` predicate, not a separate "registered" flag.
 
@@ -119,9 +119,6 @@ mod sol_types {
             /// The address an operator migrated its registration to, or zero.
             function migratedTo(address operator) external view returns (address);
 
-            /// The message a new address signs to accept a migration.
-            function migrationDigest(address from, address newAddress) external view returns (bytes32);
-
             // -----------------------------------------------------------------
             // Node registry views
             // -----------------------------------------------------------------
@@ -159,6 +156,14 @@ mod sol_types {
             /// registration flag `deregisterNode` gates on, not `isActive`.
             /// Zero-valued for a never-registered address.
             function getNodeByAddress(address ethAddress) external view returns (NodeInfo memory);
+
+            /// The rows of `operators`, in input order:
+            /// `nodes[i] == getNodeByAddress(operators[i])` and
+            /// `boundEpoch[i] == nodeIdBoundEpoch(operators[i])`.
+            function getNodesByAddress(address[] memory operators)
+                external
+                view
+                returns (NodeInfo[] memory nodes, uint64[] memory boundEpoch);
 
             /// Fixed ceiling (bytes) on the packed `multiaddrs` field.
             function maxMultiaddrSize() external pure returns (uint256);
@@ -219,7 +224,9 @@ mod sol_types {
             /// Move the caller's registration, node id, deposit and declaration
             /// to `newAddress` (`decdn node rotate-key --key eth`).
             /// `acceptance` is `newAddress`'s EIP-191 signature over
-            /// `migrationDigest(msg.sender, newAddress)`.
+            /// `keccak256(abi.encode(tag, chainId, registry, msg.sender,
+            /// newAddress, currentTermsHash))`, where `tag` is
+            /// `keccak256("decdn.OperatorRegistry.migrate")`.
             function migrate(address newAddress, bytes acceptance) external;
 
             /// (Re)publish the caller's packed `multiaddrs`.

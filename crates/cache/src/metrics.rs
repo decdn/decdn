@@ -317,7 +317,8 @@ pub struct CacheMetrics {
     /// denominator of the saturation ratio against `bytes`. The eviction driver
     /// sets it every tick: `cache.cache_size_mb × 1 048 576`, clamped down so the
     /// cache never grows into the last `cache.disk_headroom_mb` of free disk on
-    /// the volume (#1930). It therefore moves with real free space, and reads
+    /// the volume, and never into the last
+    /// [`LOW_DISK_FLOOR_BYTES`](crate::LOW_DISK_FLOOR_BYTES) (#1930). It therefore moves with real free space, and reads
     /// below the configured budget whenever the disk clamp is the binding
     /// ceiling.
     pub size_limit_bytes: Gauge,
@@ -373,7 +374,8 @@ pub struct CacheMetrics {
     /// `size_snapshot()` store walk. Operator-actionable: while nonzero, the
     /// `bytes` gauge is **stale** (the driver returns before refreshing it) and
     /// the ceiling is not being enforced, so a saturation dashboard reading off
-    /// `bytes` alone will look healthy while the cache grows.
+    /// `bytes` alone will look healthy while the cache grows. A store that also
+    /// answers no other request ends the driver, and the process stops.
     ///
     /// Field name omits `_total`: the emitted name is
     /// `decdn_cache_size_measure_failures_total`.

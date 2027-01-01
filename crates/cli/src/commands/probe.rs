@@ -32,7 +32,7 @@ pub(crate) struct ProbeAnswer {
     /// The blob size the answer proves; `None` for a refusal.
     pub(crate) total_bytes: Option<u64>,
     /// How many discovery blocks the node says it holds.
-    pub(crate) coverage_blocks: usize,
+    pub(crate) coverage_blocks: u64,
     /// The request's timestamp, echoed.
     pub(crate) timestamp_us: u64,
     /// The connection's path RTT, in milliseconds.
@@ -54,7 +54,12 @@ impl ProbeAnswer {
             ok: resp.body.ok,
             rate_per_mb: resp.body.rate_per_mb,
             total_bytes: opened.proven_size().map(decdn_client::ProvenSize::get),
-            coverage_blocks: opened.coverage().covered_blocks().count(),
+            coverage_blocks: opened
+                .coverage()
+                .ranges()
+                .iter()
+                .map(|r| r.end - r.start)
+                .sum(),
             timestamp_us: resp.body.timestamp_us,
             rtt_ms: opened.rtt().map_or(0.0, |(ms, _)| ms),
             operator_sig: resp.operator_sig.clone(),

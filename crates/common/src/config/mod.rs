@@ -24,7 +24,7 @@ pub use resolved::{
     ResolvedDht, ResolvedDiscovery, ResolvedDiscoveryPeer, ResolvedIdentity, ResolvedLoadShed,
     ResolvedNetwork, ResolvedObservability, ResolvedOrigin, ResolvedOriginEntry, ResolvedPayment,
     ResolvedPaymentChain, ResolvedS3Config, ResolvedS3Credentials, ResolvedSecurity, ResolvedServe,
-    ResolvedServeEconomics, ResolvedTinyLfu,
+    ResolvedTinyLfu,
 };
 pub use types::FileConfig;
 
@@ -129,34 +129,36 @@ const MIN_RECEIPT_POLL_INTERVAL_MS: u64 = 250;
 pub const DEFAULT_GET_LOGS_MAX_BLOCK_SPAN: u64 = 10_000;
 
 /// Default accrued-claim redemption threshold: 0.05 USDC (`50_000` `µUSDC`).
-/// One first-time `redeemMany` lane costs ~64.6k gas, about $0.002 on
-/// Arbitrum One at a 0.01 gwei base fee and $3,000 ETH, so 0.05 USDC keeps a
-/// lane's gas near 5% of what it redeems with room for a 10x fee spike, while
-/// a lane that ends below the threshold leaves at most 0.05 USDC unredeemed.
+/// One first-time `redeemMany` lane costs ~36.1k gas, about $0.0022 on
+/// Arbitrum One at its 0.02 gwei minimum base fee and $3,000 ETH, so 0.05 USDC
+/// keeps a lane's gas under 5% of what it redeems and still above its gas in a
+/// 10x fee spike, while a lane that ends below the threshold leaves at most
+/// 0.05 USDC unredeemed.
 const DEFAULT_REDEEM_THRESHOLD_MICRO_USDC: u64 = 50_000;
-/// Default idle-lane redemption floor of a payment chain: 0.01 USDC (`10_000`
+/// Default idle-lane redemption floor of a payment chain: 0.02 USDC (`20_000`
 /// `µUSDC`). An idle lane at or above it redeems even when its chunk stays
-/// below the threshold. That is about five times one first-time lane's gas on
-/// Arbitrum One at a 0.01 gwei base fee and $3,000 ETH, and one lane plus a
-/// `redeemMany`'s fixed gas costs less than three lanes, so an idle lane that
-/// redeems alone pays for its whole transaction.
-pub const DEFAULT_REDEEM_IDLE_FLOOR_MICRO_USDC: u64 = 10_000;
+/// below the threshold. That is about nine times one first-time lane's gas on
+/// Arbitrum One at its 0.02 gwei minimum base fee and $3,000 ETH. One lane plus
+/// a `redeemMany`'s fixed gas costs ~94k gas, about $0.0057, so an idle lane
+/// that redeems alone pays for its whole transaction out of the operator's 90%
+/// share, with room for a 3x rise in the gas cost.
+pub const DEFAULT_REDEEM_IDLE_FLOOR_MICRO_USDC: u64 = 20_000;
 /// Default redemption chunk size: 300 vouchers per `redeemMany` transaction.
-/// The benchmarks in `contracts/test/PaymentPool.t.sol` pin two marginals for
-/// one added cold-lane voucher: ~35.4k gas when the signer is already
-/// registered (`test_redeemMany_gas_N…`), and ~64.6k gas when the signer is
-/// first-time and its capability registers in the same call
-/// (`test_redeemMany_gas_firstTime_N…`). A high-fan-out node serving one-time
-/// payers hits the first-time case on every lane, so ~64.6k is the sizing
+/// The benchmarks in `contracts/test/PaymentPool.t.sol` pin the full
+/// transaction gas of one more lane, calldata included: ~13.2k when the lane
+/// redeemed before (`test_redeemMany_gas_returningLane`), ~35.9k when its signer
+/// already paid another node (`test_redeemMany_gas_laterLane`), and ~36.1k
+/// when its signer is first-time and registers in the same call
+/// (`test_redeemMany_gas_firstTimeLane`). A high-fan-out node serving one-time
+/// payers hits the first-time case on every lane, so ~36.1k is the sizing
 /// figure. Registration cost is bounded: the contract verifies a capability
 /// with one `ecrecover` over a static compact pair and at most one issuer
 /// read, so no unbounded signature verification enters a `redeemMany`. Against
 /// Arbitrum One's block gas limit (~32M gas, an external reference — confirm
 /// live via `eth_getBlockByNumber` before a deploy decision), 300 first-time
-/// lanes cost ~19M gas: they fit a full block (the first-time ceiling is ~495
-/// lanes) but exceed a conservative half-block budget (~247 lanes). The
-/// reactive halve-retry in `submit_chunk` splits any chunk that a live block
-/// still rejects, so 300 stays safe with that backstop.
+/// lanes cost ~11M gas: they fit a conservative half-block budget (~440 lanes).
+/// The reactive halve-retry in `submit_chunk` splits any chunk that a live
+/// block still rejects.
 const DEFAULT_REDEEM_MAX_VOUCHERS_PER_TX: u64 = 300;
 /// Default redeemer self-tick interval: 300s (5 min). Kept well below the
 /// hourly expiry sweep so accrued earnings are withdrawn promptly without
@@ -197,9 +199,9 @@ pub const fn inside_capability_expiry_margin(expiry: u64, margin_secs: u64, now:
 const MAX_REDEEM_INTERVAL_SECS: u64 = 6 * 60 * 60;
 /// Default pool-open and refill-target deposit every top-up restores the pool
 /// balance toward: 10 USDC (`10_000_000` `µUSDC`). ADR 003 § Deposit Economics
-/// recommends a 10 USDC practical minimum (gas overhead ~2.3%); it is a
-/// client-side recommendation, not an on-chain floor, so the resolved value is
-/// escrowed as configured (#744).
+/// gives the smallest deposit that suits a client. That is a recommendation,
+/// not an on-chain floor, so the resolved value is escrowed as configured
+/// (#744).
 ///
 /// `pub` so `decdn-cli`'s `--working-deposit-micro-usdc` resolution shares this
 /// single source of truth with the config resolver rather than duplicating it.
@@ -344,24 +346,6 @@ pub const TINYLFU_PROBATION_TARGET_PCT_BOUNDS: (u64, u64) = (1, 50);
 /// and stored but not currently consulted by the shipped sketch.
 pub const DEFAULT_TINYLFU_AGING_HALFLIFE_SEC: u64 = 600;
 
-/// Default `cache.serve_economics.policy` (ADR 041).
-pub const DEFAULT_SERVE_ECONOMICS_POLICY: &str = "margin";
-/// Default `cache.serve_economics.discount` (0.5), expressed in basis points.
-pub const DEFAULT_SERVE_ECONOMICS_DISCOUNT_BPS: u32 = 5000;
-/// Default `cache.serve_economics.n_max` (ADR 041).
-pub const DEFAULT_SERVE_ECONOMICS_N_MAX: u32 = 64;
-/// Default `cache.serve_economics.warming_budget` (ADR 041). $5 in USDC
-/// 6-decimal base units. The per-source net-P&L ledger is debited the full
-/// upstream buy cost on a speculative pull and credited the realized operator
-/// margin on each serve, so a one-hit blob nets the fee skim (~`0.4·P_sell`) as
-/// its lasting loss; on a $0.01/GB flat mesh this `$5` bounds roughly 1,250 GB of
-/// unrecovered one-hit warming per source before it drops to the profit floor.
-pub const DEFAULT_SERVE_ECONOMICS_WARMING_BUDGET: u64 = 5_000_000;
-/// Default `cache.serve_economics.warming_refill` (ADR 041). ~$5/day: honest
-/// sources recover their allowance daily; sustained grief is bounded to
-/// ≤ $5/day/source. Base units/sec ≈ `5_000_000 / 86_400`.
-pub const DEFAULT_SERVE_ECONOMICS_WARMING_REFILL: u64 = 58;
-
 /// Default EIP-712 `chainId` for the `OperatorRegistry` signing domain (ADR 005
 /// § Signer binding).
 /// Arbitrum Sepolia — the initial network target; matches the chain id bound
@@ -419,10 +403,16 @@ pub const DEFAULT_NODE_PULL_TIMEOUT_SEC: u64 = 20;
 /// a total miss: 169 s at defaults.
 pub const DEFAULT_NODE_PULL_STALL_WINDOW_SEC: u64 = 20;
 /// Default minimum sustained upstream throughput (bytes/sec) over
-/// [`DEFAULT_NODE_PULL_STALL_WINDOW_SEC`] (#1797). At ~40× a 100 B/s drip and far below any
-/// honest link, it catches a slow-drip wedge without tripping on a genuinely slow client.
+/// [`DEFAULT_NODE_PULL_STALL_WINDOW_SEC`] (#1797): 64 KiB/s. An upstream must deliver
+/// 1.25 MiB in each window, or end its request, so a source that trickles bytes is dropped
+/// and the pull resumes from another source at the last verified byte. With no other
+/// source, the pull ends, the requester's stream ends early, and the node does not ask
+/// that upstream for the hash again for 30 s. A slow downstream
+/// client does not trip it: the pull waits for that client between upstream requests, and
+/// each request starts a new window. For a read from the node's own origin, it bounds a
+/// 4 MiB data window at 84 s.
 /// `0` disables the throughput test and leaves pure idle detection (one byte per window).
-pub const DEFAULT_NODE_PULL_MIN_THROUGHPUT_BPS: u64 = 4096;
+pub const DEFAULT_NODE_PULL_MIN_THROUGHPUT_BPS: u64 = 64 * 1024;
 
 /// Default serve-path wire-frame target (ADR 005 §`cdn/client/v1`): 1 MiB, matching
 /// the payment quantum so a well-funded stream sends about one frame per priced
@@ -496,13 +486,14 @@ pub fn resolve_config(
         data_dir_valid,
         &mut bag,
     );
+    let payment = resolve_payment_into(&cli.payment, file.payment.as_ref(), &mut bag);
     let cache = resolve_cache_into(
         &cli.cache,
         file.cache.as_ref(),
         &identity.data_dir,
+        payment.rate_per_mb,
         &mut bag,
     );
-    let payment = resolve_payment_into(&cli.payment, file.payment.as_ref(), &mut bag);
     let observability =
         resolve_observability_into(&cli.observability, file.observability.as_ref(), &mut bag);
     let security = resolve_security_into(file.security.as_ref(), &mut bag);
@@ -1678,14 +1669,17 @@ fn resolve_cache(
     file: Option<&types::CacheConfig>,
     data_dir: &std::path::Path,
 ) -> anyhow::Result<ResolvedCache> {
-    one_section(|bag| resolve_cache_into(cli, file, data_dir, bag))
+    one_section(|bag| resolve_cache_into(cli, file, data_dir, DEFAULT_RATE_PER_MB, bag))
 }
 
+/// Resolve `[cache]`. `sell_rate_per_mb` is the resolved `payment.rate_per_mb`,
+/// the default of `cache.max_rate_per_mb`.
 #[allow(clippy::too_many_lines)] // one flat field-by-field resolution; splitting obscures it.
 fn resolve_cache_into(
     cli: &crate::cli::run::CacheArgs,
     file: Option<&types::CacheConfig>,
     data_dir: &std::path::Path,
+    sell_rate_per_mb: u64,
     bag: &mut ConfigDiagnostics,
 ) -> ResolvedCache {
     let cache_dir = cli
@@ -1704,7 +1698,7 @@ fn resolve_cache_into(
         .unwrap_or(DEFAULT_CACHE_SIZE_MB);
 
     // Free-disk headroom the eviction driver defends on the cache volume (#1930).
-    // No range check: `0` is the valid opt-out (only `cache_size_mb` binds), and
+    // No range check: the driver keeps at least 2 GiB free whatever this says, and
     // a headroom larger than the volume simply keeps the effective ceiling pinned
     // to the footprint — degenerate but safe, and `decdn node doctor` flags a
     // headroom that leaves the cache no room to grow.
@@ -1722,12 +1716,11 @@ fn resolve_cache_into(
         .or_else(|| file.and_then(|c| c.max_blob_size_mb))
         .unwrap_or_else(|| DEFAULT_MAX_BLOB_SIZE_MB.min(cache_size_mb));
 
-    // Buyer-side absolute per-MB rate ceiling (#1375); `0` = unlimited (the
-    // default). CLI/env override wins over the file, matching every other knob.
+    // The node never pays more than it charges unless its operator says so (ADR 041).
     let max_rate_per_mb = cli
         .max_rate_per_mb
         .or_else(|| file.and_then(|c| c.max_rate_per_mb))
-        .unwrap_or(0);
+        .unwrap_or(sell_rate_per_mb);
 
     bag.check_with(
         max_blob_size_mb <= cache_size_mb,
@@ -2004,12 +1997,8 @@ fn resolve_cache_into(
     // `sketch_bytes / 4` is the sketch's column count, and the over-report rate
     // `(1 - e^(-N / cols))^4` climbs steeply as that count shrinks. Reject an
     // undersized one at load, never clamp (ADR 040 §Configuration surface).
-    // The check does not consult the policy selectors, and for `sketch_bytes`
-    // that is not a precaution: the estimator is also built when
-    // `serve_economics.policy` is `margin`, which is the default, so this knob
-    // sizes a live sketch on a node whose selectors are `lru`/`always`. The two
-    // checks below gate genuinely selector-only knobs, and are unconditional so
-    // that a value which is wrong stays rejected when an operator switches.
+    // Only a `tinylfu` selector reads these knobs. The checks run whatever the
+    // selectors name, so a wrong value is rejected before an operator switches.
     bag.check_with(
         tinylfu_sketch_bytes >= MIN_TINYLFU_SKETCH_BYTES,
         "cache.tinylfu.sketch_bytes",
@@ -2017,11 +2006,9 @@ fn resolve_cache_into(
             format!(
                 "cache.tinylfu.sketch_bytes ({tinylfu_sketch_bytes}) must be >= \
                  {MIN_TINYLFU_SKETCH_BYTES}: a narrower sketch reports cold blobs \
-                 as hot often enough to move admission, eviction and \
-                 serve-economics decisions. It applies whether or not a policy \
-                 selector names \"tinylfu\" — the default \
-                 cache.serve_economics.policy = \"margin\" builds the same \
-                 sketch."
+                 as hot often enough to move admission and eviction decisions. \
+                 The floor applies whether or not a policy selector names \
+                 \"tinylfu\"."
             )
         },
     );
@@ -2056,54 +2043,6 @@ fn resolve_cache_into(
     let tinylfu_aging_halflife_sec = tinylfu_file
         .and_then(|t| t.aging_halflife_sec)
         .unwrap_or(DEFAULT_TINYLFU_AGING_HALFLIFE_SEC);
-
-    // Refuse-to-serve economics (ADR 041). Unknown policy names and
-    // out-of-range knobs are rejected here, at config load — never a silent
-    // fallback to the default.
-    let se_file = file.and_then(|c| c.serve_economics.as_ref());
-    let se_policy = se_file
-        .and_then(|s| s.policy.clone())
-        .unwrap_or_else(|| DEFAULT_SERVE_ECONOMICS_POLICY.to_string());
-    bag.check_with(
-        matches!(se_policy.as_str(), "off" | "margin"),
-        "cache.serve_economics.policy",
-        || format!("cache.serve_economics.policy ({se_policy}) must be \"off\" or \"margin\""),
-    );
-    let se_discount = se_file.and_then(|s| s.discount);
-    bag.check_with(
-        se_discount.is_none_or(|d| d > 0.0 && d <= 1.0),
-        "cache.serve_economics.discount",
-        || format!("cache.serve_economics.discount ({se_discount:?}) must be within (0.0, 1.0]"),
-    );
-    // Round to bps without float panics; the clamp (on the float, before the
-    // cast) defends the conversion even if validation above is bypassed, so
-    // the truncation/sign-loss casts below are always in `[1, 10_000]`.
-    let se_discount_bps = se_discount.map_or(DEFAULT_SERVE_ECONOMICS_DISCOUNT_BPS, |d| {
-        let bps = (d * 10_000.0).round().clamp(1.0, 10_000.0);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let bps = bps as u32;
-        bps
-    });
-    let se_n_max = se_file
-        .and_then(|s| s.n_max)
-        .unwrap_or(DEFAULT_SERVE_ECONOMICS_N_MAX);
-    bag.check_with(se_n_max >= 1, "cache.serve_economics.n_max", || {
-        format!("cache.serve_economics.n_max ({se_n_max}) must be >= 1")
-    });
-    let se_warming_budget = se_file
-        .and_then(|s| s.warming_budget)
-        .unwrap_or(DEFAULT_SERVE_ECONOMICS_WARMING_BUDGET);
-    bag.check_with(
-        se_warming_budget > 0,
-        "cache.serve_economics.warming_budget",
-        || format!("cache.serve_economics.warming_budget ({se_warming_budget}) must be > 0"),
-    );
-    // `warming_refill` may be 0: that disables time-based refill (allowance
-    // only resets on restart or via the serve-vindicated upgrade), which is
-    // a valid operator choice, not an error.
-    let se_warming_refill = se_file
-        .and_then(|s| s.warming_refill)
-        .unwrap_or(DEFAULT_SERVE_ECONOMICS_WARMING_REFILL);
 
     ResolvedCache {
         cache_dir,
@@ -2141,13 +2080,6 @@ fn resolve_cache_into(
             promotion_threshold: tinylfu_promotion_threshold,
             probation_target_pct: tinylfu_probation_target_pct,
             aging_halflife_sec: tinylfu_aging_halflife_sec,
-        },
-        serve_economics: ResolvedServeEconomics {
-            policy: se_policy,
-            discount_bps: se_discount_bps,
-            n_max: se_n_max,
-            warming_budget: se_warming_budget,
-            warming_refill: se_warming_refill,
         },
     }
 }

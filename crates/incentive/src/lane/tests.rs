@@ -13,11 +13,32 @@ fn hydrate_seeds_registered_until_zero() {
         U256::MAX,
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         LaneChain::NONE,
     );
     assert_eq!(st.registered_until, 0, "hydrate seeds unknown");
+}
+
+/// Terms wider than the contract stores are registered once the chain holds
+/// the largest it stores. Otherwise a self-funded lane, whose capability signs
+/// `u64::MAX` for both, would attach it to every redemption.
+#[test]
+fn terms_past_the_stored_width_count_as_registered() {
+    let mut st = LaneState::hydrate(
+        POOL_ID,
+        Address::repeat_byte(1),
+        PROVIDER,
+        U256::from(u64::MAX),
+        u64::MAX,
+        U256::ZERO,
+        None,
+        LaneChain::NONE,
+    );
+    assert!(!st.terms_registered());
+    (st.registered_cap, st.registered_until) = (MAX_REGISTERED_CAP, MAX_REGISTERED_EXPIRY);
+    assert!(st.terms_registered());
+    st.registered_cap -= 1;
+    assert!(!st.terms_registered());
 }
 
 /// A lane takes a capability whole, and only one that lowers neither of its
@@ -32,7 +53,6 @@ fn a_lane_adopts_a_capability_that_lowers_neither_term() {
             U256::from(cap),
             expiry,
             U256::from(90u64),
-            U256::from(1_000u64),
             Some([7u8; 65]),
             LaneChain::NONE,
         );
@@ -58,7 +78,6 @@ fn a_lane_adopts_a_capability_that_lowers_neither_term() {
             PROVIDER,
             U256::from(cap),
             expiry,
-            U256::ZERO,
             U256::ZERO,
             None,
             LaneChain::NONE,
@@ -97,7 +116,6 @@ fn fixture() -> (PrivateKeySigner, LaneState, Eip712Domain) {
         U256::from(10_000_000u64), // 10 USDC cap
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         LaneChain::NONE,
     );
@@ -107,10 +125,9 @@ fn fixture() -> (PrivateKeySigner, LaneState, Eip712Domain) {
 
 /// Advance `state` by `signed` the way the serve path does, and swap the
 /// successor in.
-fn advance(state: &mut LaneState, signed: &SignedVoucher) -> Result<VoucherApplied, PoolError> {
-    let (next, applied) = state.advance_presigned(signed)?;
-    *state = next;
-    Ok(applied)
+fn advance(state: &mut LaneState, signed: &SignedVoucher) -> Result<(), PoolError> {
+    *state = state.advance_presigned(signed)?;
+    Ok(())
 }
 
 /// Fold a reveal with no off-lock walk, so the lane hashes it against its own
@@ -124,19 +141,12 @@ fn fold(
     state.advance_preimage_verified(root, index, preimage, None, false)
 }
 
-fn build(
-    pool_id: B256,
-    signer: Address,
-    provider: Address,
-    amount: u64,
-    bytes_delivered: u64,
-) -> Voucher {
+fn build(pool_id: B256, signer: Address, provider: Address, amount: u64) -> Voucher {
     Voucher {
         pool_id,
         signer,
         provider,
         amount: U256::from(amount),
-        bytes_delivered: U256::from(bytes_delivered),
         chain_root: B256::ZERO,
         chunk_price: U256::ZERO,
     }
@@ -144,19 +154,12 @@ fn build(
 
 /// A metering voucher: opens (or re-asserts) an epoch on `chain_root` at
 /// `chunk_price`.
-fn build_metering(
-    signer: Address,
-    amount: u64,
-    bytes_delivered: u64,
-    chain_root: B256,
-    chunk_price: u64,
-) -> Voucher {
+fn build_metering(signer: Address, amount: u64, chain_root: B256, chunk_price: u64) -> Voucher {
     Voucher {
         pool_id: POOL_ID,
         signer,
         provider: PROVIDER,
         amount: U256::from(amount),
-        bytes_delivered: U256::from(bytes_delivered),
         chain_root,
         chunk_price: U256::from(chunk_price),
     }
@@ -183,23 +186,18 @@ fn err_of<T: std::fmt::Debug, E>(r: Result<T, E>) -> anyhow::Result<E> {
 #[test]
 fn first_voucher_advances_state() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();
-    let signed =
-        build(POOL_ID, signer.address(), PROVIDER, 1_000, 1_048_576).sign(&signer, &domain)?;
+    let signed = build(POOL_ID, signer.address(), PROVIDER, 1_000).sign(&signer, &domain)?;
 
-    let applied = advance(&mut state, &signed)?;
+    advance(&mut state, &signed)?;
     anyhow::ensure!(state.last_amount == U256::from(1_000u64));
-    anyhow::ensure!(state.last_bytes_delivered == U256::from(1_048_576u64));
-    anyhow::ensure!(applied.amount_delta() == U256::from(1_000u64));
-    anyhow::ensure!(applied.bytes_delta() == U256::from(1_048_576u64));
     Ok(())
 }
 
 #[test]
 fn monotonic_progression_accepted() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();
-    for (amount, bytes) in [(1_000u64, 1_048_576u64), (2_500, 2_621_440)] {
-        let signed =
-            build(POOL_ID, signer.address(), PROVIDER, amount, bytes).sign(&signer, &domain)?;
+    for amount in [1_000u64, 2_500] {
+        let signed = build(POOL_ID, signer.address(), PROVIDER, amount).sign(&signer, &domain)?;
         advance(&mut state, &signed)?;
     }
     anyhow::ensure!(state.last_amount == U256::from(2_500u64));
@@ -209,10 +207,10 @@ fn monotonic_progression_accepted() -> anyhow::Result<()> {
 #[test]
 fn equal_amount_rejected() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();
-    let v1 = build(POOL_ID, signer.address(), PROVIDER, 1_000, 1).sign(&signer, &domain)?;
+    let v1 = build(POOL_ID, signer.address(), PROVIDER, 1_000).sign(&signer, &domain)?;
     advance(&mut state, &v1)?;
 
-    let v2 = build(POOL_ID, signer.address(), PROVIDER, 1_000, 2).sign(&signer, &domain)?;
+    let v2 = build(POOL_ID, signer.address(), PROVIDER, 1_000).sign(&signer, &domain)?;
     let err = err_of(advance(&mut state, &v2))?;
     anyhow::ensure!(matches!(err, PoolError::AmountRegression { .. }), "{err:?}");
     Ok(())
@@ -221,24 +219,12 @@ fn equal_amount_rejected() -> anyhow::Result<()> {
 #[test]
 fn lower_amount_rejected() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();
-    let v1 = build(POOL_ID, signer.address(), PROVIDER, 5_000, 1).sign(&signer, &domain)?;
+    let v1 = build(POOL_ID, signer.address(), PROVIDER, 5_000).sign(&signer, &domain)?;
     advance(&mut state, &v1)?;
 
-    let v2 = build(POOL_ID, signer.address(), PROVIDER, 4_000, 2).sign(&signer, &domain)?;
+    let v2 = build(POOL_ID, signer.address(), PROVIDER, 4_000).sign(&signer, &domain)?;
     let err = err_of(advance(&mut state, &v2))?;
     anyhow::ensure!(matches!(err, PoolError::AmountRegression { .. }), "{err:?}");
-    Ok(())
-}
-
-#[test]
-fn bytes_decrease_rejected() -> anyhow::Result<()> {
-    let (signer, mut state, domain) = fixture();
-    let v1 = build(POOL_ID, signer.address(), PROVIDER, 1_000, 1_048_576).sign(&signer, &domain)?;
-    advance(&mut state, &v1)?;
-
-    let v2 = build(POOL_ID, signer.address(), PROVIDER, 2_000, 524_288).sign(&signer, &domain)?;
-    let err = err_of(advance(&mut state, &v2))?;
-    anyhow::ensure!(matches!(err, PoolError::BytesRegression { .. }), "{err:?}");
     Ok(())
 }
 
@@ -246,8 +232,7 @@ fn bytes_decrease_rejected() -> anyhow::Result<()> {
 fn amount_exceeds_cap_rejected() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();
     // cap is 10_000_000 (10 USDC); attempt 11 USDC.
-    let signed =
-        build(POOL_ID, signer.address(), PROVIDER, 11_000_000, 1).sign(&signer, &domain)?;
+    let signed = build(POOL_ID, signer.address(), PROVIDER, 11_000_000).sign(&signer, &domain)?;
     let err = err_of(advance(&mut state, &signed))?;
     anyhow::ensure!(matches!(err, PoolError::CapExceeded { .. }), "{err:?}");
     anyhow::ensure!(
@@ -265,8 +250,7 @@ fn amount_exceeds_cap_rejected() -> anyhow::Result<()> {
 #[test]
 fn a_metering_voucher_opens_an_epoch_at_index_zero() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();
-    let signed =
-        build_metering(signer.address(), 1_000, 1_048_576, root(), PRICE).sign(&signer, &domain)?;
+    let signed = build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?;
     advance(&mut state, &signed)?;
 
     let chain = state.chain();
@@ -279,20 +263,18 @@ fn a_metering_voucher_opens_an_epoch_at_index_zero() -> anyhow::Result<()> {
 }
 
 /// One tick: a reveal at index 1 adds exactly one `chunk_price` over the
-/// anchor and one `CHUNK_BYTES` on the byte axis.
+/// anchor.
 #[test]
 fn one_reveal_adds_one_chunk_price_over_the_anchor() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();
     advance(
         &mut state,
-        &build_metering(signer.address(), 1_000, 1_048_576, root(), PRICE)
-            .sign(&signer, &domain)?,
+        &build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?,
     )?;
 
     let (next, applied) = fold(&state, root(), 1, reveal(1))?;
     anyhow::ensure!(applied.advanced());
     anyhow::ensure!(applied.amount_delta() == U256::from(PRICE));
-    anyhow::ensure!(applied.bytes_delta() == U256::from(crate::chain::CHUNK_BYTES));
     anyhow::ensure!(next.chain().verified_index == 1);
     anyhow::ensure!(next.chain().tip == reveal(1));
     anyhow::ensure!(next.owed() == U256::from(1_000 + PRICE));
@@ -306,7 +288,7 @@ fn a_skipped_gap_credits_every_step_it_crossed() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();
     advance(
         &mut state,
-        &build_metering(signer.address(), 1_000, 0, root(), PRICE).sign(&signer, &domain)?,
+        &build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?,
     )?;
 
     let (next, applied) = fold(&state, root(), 7, reveal(7))?;
@@ -325,7 +307,7 @@ fn preimage_frontier_names_the_walk_target_or_none() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();
     advance(
         &mut state,
-        &build_metering(signer.address(), 1_000, 0, root(), PRICE).sign(&signer, &domain)?,
+        &build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?,
     )?;
     // Fresh epoch: index 3 walks from the root at index 0.
     anyhow::ensure!(state.preimage_frontier(root(), 3) == Some((0, root())));
@@ -352,7 +334,7 @@ fn a_verified_walk_against_the_live_frontier_matches_an_in_lock_walk() -> anyhow
     let (signer, mut state, domain) = fixture();
     advance(
         &mut state,
-        &build_metering(signer.address(), 1_000, 0, root(), PRICE).sign(&signer, &domain)?,
+        &build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?,
     )?;
     let walked = state.preimage_frontier(root(), 4);
     let Some((wv, wtip)) = walked else {
@@ -382,7 +364,7 @@ fn a_stale_walk_is_re_hashed_against_the_live_frontier() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();
     advance(
         &mut state,
-        &build_metering(signer.address(), 1_000, 0, root(), PRICE).sign(&signer, &domain)?,
+        &build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?,
     )?;
     // This stream snapshots the fresh frontier for a walk to index 5.
     let stale = state.preimage_frontier(root(), 5);
@@ -413,7 +395,7 @@ fn a_true_verdict_on_a_stale_frontier_cannot_bypass_the_walk() -> anyhow::Result
     let (signer, mut state, domain) = fixture();
     advance(
         &mut state,
-        &build_metering(signer.address(), 1_000, 0, root(), PRICE).sign(&signer, &domain)?,
+        &build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?,
     )?;
     let stale = state.preimage_frontier(root(), 5);
     let (advanced, _) = fold(&state, root(), 3, reveal(3))?;
@@ -437,7 +419,7 @@ fn a_covered_reveal_ignores_the_walk_verdict() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();
     advance(
         &mut state,
-        &build_metering(signer.address(), 1_000, 0, root(), PRICE).sign(&signer, &domain)?,
+        &build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?,
     )?;
     let (advanced, _) = fold(&state, root(), 5, reveal(5))?;
     let (next, applied) = advanced.advance_preimage_verified(root(), 3, reveal(3), None, false)?;
@@ -457,7 +439,7 @@ fn a_reveal_at_or_below_the_frontier_is_already_covered() -> anyhow::Result<()> 
     let (signer, mut state, domain) = fixture();
     advance(
         &mut state,
-        &build_metering(signer.address(), 1_000, 0, root(), PRICE).sign(&signer, &domain)?,
+        &build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?,
     )?;
     let (state, _) = fold(&state, root(), 5, reveal(5))?;
 
@@ -476,7 +458,7 @@ fn a_foreign_preimage_is_rejected() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();
     advance(
         &mut state,
-        &build_metering(signer.address(), 1_000, 0, root(), PRICE).sign(&signer, &domain)?,
+        &build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?,
     )?;
 
     let foreign = crate::chain::preimage_at(B256::repeat_byte(0x5F), 3);
@@ -505,7 +487,7 @@ fn a_sealed_voucher_cannot_be_extended() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();
     advance(
         &mut state,
-        &build(POOL_ID, signer.address(), PROVIDER, 1_000, 0).sign(&signer, &domain)?,
+        &build(POOL_ID, signer.address(), PROVIDER, 1_000).sign(&signer, &domain)?,
     )?;
     anyhow::ensure!(state.chain().chain_root.is_zero());
 
@@ -525,7 +507,7 @@ fn a_correctly_folded_rollover_preserves_the_total() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();
     advance(
         &mut state,
-        &build_metering(signer.address(), 1_000, 0, root(), PRICE).sign(&signer, &domain)?,
+        &build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?,
     )?;
     let (state_at_3, _) = fold(&state, root(), 3, reveal(3))?;
     let owed_before = state_at_3.owed();
@@ -533,15 +515,9 @@ fn a_correctly_folded_rollover_preserves_the_total() -> anyhow::Result<()> {
 
     let next_seed = B256::repeat_byte(0x6E);
     let next_root = crate::chain::root_from_seed(next_seed);
-    let folded = build_metering(
-        signer.address(),
-        1_000 + 3 * PRICE,
-        3 * crate::chain::CHUNK_BYTES,
-        next_root,
-        PRICE,
-    )
-    .sign(&signer, &domain)?;
-    let (rolled, _) = state_at_3.advance_presigned(&folded)?;
+    let folded = build_metering(signer.address(), 1_000 + 3 * PRICE, next_root, PRICE)
+        .sign(&signer, &domain)?;
+    let rolled = state_at_3.advance_presigned(&folded)?;
 
     anyhow::ensure!(rolled.owed() == owed_before, "the fold must lose nothing");
     anyhow::ensure!(rolled.chain().chain_root == next_root);
@@ -562,26 +538,20 @@ fn an_under_folded_rollover_is_refused() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();
     advance(
         &mut state,
-        &build_metering(signer.address(), 1_000, 0, root(), PRICE).sign(&signer, &domain)?,
+        &build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?,
     )?;
     let (state_at_9, _) = fold(&state, root(), 9, reveal(9))?;
     let owed_before = state_at_9.owed();
 
     // Folds only 2 of the 9 chunks the node holds a preimage for.
     let next_root = crate::chain::root_from_seed(B256::repeat_byte(0x6E));
-    let stingy = build_metering(
-        signer.address(),
-        1_000 + 2 * PRICE,
-        2 * crate::chain::CHUNK_BYTES,
-        next_root,
-        PRICE,
-    )
-    .sign(&signer, &domain)?;
+    let stingy = build_metering(signer.address(), 1_000 + 2 * PRICE, next_root, PRICE)
+        .sign(&signer, &domain)?;
 
     anyhow::ensure!(
         matches!(
             state_at_9.advance_presigned(&stingy),
-            Err(PoolError::UnderFold { axis: FoldAxis::Amount, owed, got })
+            Err(PoolError::UnderFold { owed, got })
                 if owed == owed_before && got == U256::from(1_000 + 2 * PRICE)
         ),
         "an under-folding rollover must be refused, naming the fold it owed"
@@ -605,17 +575,17 @@ fn a_rollover_at_the_anchor_over_a_proved_frontier_is_an_under_fold() -> anyhow:
     let (signer, mut state, domain) = fixture();
     advance(
         &mut state,
-        &build_metering(signer.address(), 1_000, 0, root(), PRICE).sign(&signer, &domain)?,
+        &build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?,
     )?;
     let (state_at_1, _) = fold(&state, root(), 1, reveal(1))?;
 
     let next_root = crate::chain::root_from_seed(B256::repeat_byte(0x6E));
     let at_anchor =
-        build_metering(signer.address(), 1_000, 0, next_root, PRICE).sign(&signer, &domain)?;
+        build_metering(signer.address(), 1_000, next_root, PRICE).sign(&signer, &domain)?;
     anyhow::ensure!(
         matches!(
             state_at_1.advance_presigned(&at_anchor),
-            Err(PoolError::UnderFold { axis: FoldAxis::Amount, owed, got })
+            Err(PoolError::UnderFold { owed, got })
                 if owed == state_at_1.owed() && got == U256::from(1_000u64)
         ),
         "a rollover at the anchor over a proved frontier must be an under-fold"
@@ -625,7 +595,7 @@ fn a_rollover_at_the_anchor_over_a_proved_frontier_is_an_under_fold() -> anyhow:
     // ordering regression: the live claim is the anchor, and the node may
     // adopt the new root.
     let at_zero =
-        build_metering(signer.address(), 1_000, 0, next_root, PRICE).sign(&signer, &domain)?;
+        build_metering(signer.address(), 1_000, next_root, PRICE).sign(&signer, &domain)?;
     anyhow::ensure!(
         matches!(
             state.advance_presigned(&at_zero),
@@ -647,10 +617,10 @@ fn a_rollover_at_the_anchor_over_a_proved_frontier_is_an_under_fold() -> anyhow:
 fn a_late_sealed_close_at_the_anchor_is_not_an_under_fold() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();
     let sealed_close =
-        build_metering(signer.address(), 1_000, 0, B256::ZERO, 0).sign(&signer, &domain)?;
+        build_metering(signer.address(), 1_000, B256::ZERO, 0).sign(&signer, &domain)?;
     advance(
         &mut state,
-        &build_metering(signer.address(), 1_000, 0, root(), PRICE).sign(&signer, &domain)?,
+        &build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?,
     )?;
     let (state_at_1, _) = fold(&state, root(), 1, reveal(1))?;
 
@@ -664,50 +634,12 @@ fn a_late_sealed_close_at_the_anchor_is_not_an_under_fold() -> anyhow::Result<()
     Ok(())
 }
 
-/// The fold binds the byte axis too. A rollover that pays the whole claim
-/// but signs fewer bytes than the frontier proved is refused the same way:
-/// adopting it would retire proved chunks from the lane's byte claim.
-#[test]
-fn a_rollover_folding_short_on_bytes_is_refused() -> anyhow::Result<()> {
-    let (signer, mut state, domain) = fixture();
-    advance(
-        &mut state,
-        &build_metering(signer.address(), 1_000, 0, root(), PRICE).sign(&signer, &domain)?,
-    )?;
-    let (state_at_9, _) = fold(&state, root(), 9, reveal(9))?;
-    let bytes_before = state_at_9.owed_bytes();
-
-    // Folds all 9 chunks on the money axis, only 2 on the byte axis.
-    let next_root = crate::chain::root_from_seed(B256::repeat_byte(0x6E));
-    let short_bytes = build_metering(
-        signer.address(),
-        1_000 + 9 * PRICE,
-        2 * crate::chain::CHUNK_BYTES,
-        next_root,
-        PRICE,
-    )
-    .sign(&signer, &domain)?;
-
-    anyhow::ensure!(
-        matches!(
-            state_at_9.advance_presigned(&short_bytes),
-            Err(PoolError::UnderFold { axis: FoldAxis::Bytes, owed, got })
-                if owed == bytes_before && got == U256::from(2 * crate::chain::CHUNK_BYTES)
-        ),
-        "a rollover short on bytes must be refused, naming the bytes it owed"
-    );
-    anyhow::ensure!(state_at_9.owed_bytes() == bytes_before);
-    anyhow::ensure!(state_at_9.chain().chain_root == root());
-    Ok(())
-}
-
 /// The refusal is watermark-gated, which is what makes it recoverable: the
 /// wire reason a rejected under-fold maps to is the one the node attaches a
 /// resume bundle to, so the payer learns the frontier it has to fold.
 #[test]
 fn the_under_fold_refusal_carries_a_resume_bundle() {
     let reason = crate::client_bridge::voucher_reject_reason(&PoolError::UnderFold {
-        axis: FoldAxis::Amount,
         owed: U256::from(1_090u64),
         got: U256::from(1_020u64),
     });
@@ -728,19 +660,13 @@ fn a_reveal_for_a_superseded_epoch_folds_nothing() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();
     advance(
         &mut state,
-        &build_metering(signer.address(), 1_000, 0, root(), PRICE).sign(&signer, &domain)?,
+        &build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?,
     )?;
     let (state_at_3, _) = fold(&state, root(), 3, reveal(3))?;
     let next_root = crate::chain::root_from_seed(B256::repeat_byte(0x6E));
-    let (rolled, _) = state_at_3.advance_presigned(
-        &build_metering(
-            signer.address(),
-            1_000 + 3 * PRICE,
-            3 * crate::chain::CHUNK_BYTES,
-            next_root,
-            PRICE,
-        )
-        .sign(&signer, &domain)?,
+    let rolled = state_at_3.advance_presigned(
+        &build_metering(signer.address(), 1_000 + 3 * PRICE, next_root, PRICE)
+            .sign(&signer, &domain)?,
     )?;
     let (after, applied) = fold(&rolled, root(), 4, reveal(4))?;
     anyhow::ensure!(!applied.advanced());
@@ -756,14 +682,14 @@ fn re_asserting_the_same_root_holds_the_frontier() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();
     advance(
         &mut state,
-        &build_metering(signer.address(), 1_000, 0, root(), PRICE).sign(&signer, &domain)?,
+        &build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?,
     )?;
     let (state_at_6, _) = fold(&state, root(), 6, reveal(6))?;
 
     // A later voucher on the SAME epoch (a partial-chunk settlement, say).
     let same_epoch =
-        build_metering(signer.address(), 1_500, 0, root(), PRICE).sign(&signer, &domain)?;
-    let (after, _) = state_at_6.advance_presigned(&same_epoch)?;
+        build_metering(signer.address(), 1_500, root(), PRICE).sign(&signer, &domain)?;
+    let after = state_at_6.advance_presigned(&same_epoch)?;
     anyhow::ensure!(after.chain().verified_index == 6, "frontier must survive");
     anyhow::ensure!(after.chain().tip == reveal(6));
     anyhow::ensure!(after.owed() == U256::from(1_500 + 6 * PRICE));
@@ -778,7 +704,7 @@ fn a_full_depth_chain_is_claimable() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();
     advance(
         &mut state,
-        &build_metering(signer.address(), 1_000, 0, root(), PRICE).sign(&signer, &domain)?,
+        &build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?,
     )?;
     let (deep, applied) = fold(
         &state,
@@ -792,9 +718,6 @@ fn a_full_depth_chain_is_claimable() -> anyhow::Result<()> {
         .live_claim()
         .ok_or_else(|| anyhow::anyhow!("expected a claim"))?;
     anyhow::ensure!(claim.value() == deep.owed());
-    anyhow::ensure!(
-        claim.bytes_value() == U256::from(255u64) * U256::from(crate::chain::CHUNK_BYTES)
-    );
     Ok(())
 }
 
@@ -810,14 +733,14 @@ fn a_non_advancing_voucher_replaces_a_chain_that_proved_nothing() -> anyhow::Res
     let (signer, mut state, domain) = fixture();
     advance(
         &mut state,
-        &build_metering(signer.address(), 1_000, 0, root(), PRICE).sign(&signer, &domain)?,
+        &build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?,
     )?;
 
     // A fresh root at the SAME cumulative — nothing was metered under the
     // old one, so there is nothing to lose by retiring it.
     let next_root = crate::chain::root_from_seed(B256::repeat_byte(0x6E));
     let opening =
-        build_metering(signer.address(), 1_000, 0, next_root, PRICE).sign(&signer, &domain)?;
+        build_metering(signer.address(), 1_000, next_root, PRICE).sign(&signer, &domain)?;
     let adopted = state
         .adopt_chain(&opening)
         .ok_or_else(|| anyhow::anyhow!("an unproved chain must yield to a fresh root"))?;
@@ -836,7 +759,6 @@ fn a_non_advancing_voucher_replaces_a_chain_that_proved_nothing() -> anyhow::Res
             signer: signer.address(),
             provider: PROVIDER,
             amount: claim.amount,
-            bytes_delivered: claim.bytes_delivered,
             chain_root: claim.chain.chain_root,
             chunk_price: claim.chain.chunk_price,
         },
@@ -873,13 +795,13 @@ fn a_re_asserting_voucher_cannot_reprice_the_lane() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();
     advance(
         &mut state,
-        &build_metering(signer.address(), 1_000, 0, root(), PRICE).sign(&signer, &domain)?,
+        &build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?,
     )?;
     let (proved, _) = fold(&state, root(), 4, reveal(4))?;
 
     // The same root, re-asserted at a higher price after a quote move.
     let repriced =
-        build_metering(signer.address(), 1_000, 0, root(), PRICE * 2).sign(&signer, &domain)?;
+        build_metering(signer.address(), 1_000, root(), PRICE * 2).sign(&signer, &domain)?;
     anyhow::ensure!(
         proved.adopt_chain(&repriced).is_none(),
         "an already-satisfied voucher pays for nothing and may not reprice the frontier"
@@ -896,7 +818,6 @@ fn a_re_asserting_voucher_cannot_reprice_the_lane() -> anyhow::Result<()> {
             signer: signer.address(),
             provider: PROVIDER,
             amount: claim.amount,
-            bytes_delivered: claim.bytes_delivered,
             chain_root: claim.chain.chain_root,
             chunk_price: claim.chain.chunk_price,
         },
@@ -916,13 +837,12 @@ fn a_non_advancing_voucher_cannot_retire_a_proved_chain() -> anyhow::Result<()> 
     let (signer, mut state, domain) = fixture();
     advance(
         &mut state,
-        &build_metering(signer.address(), 1_000, 0, root(), PRICE).sign(&signer, &domain)?,
+        &build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?,
     )?;
     let (proved, _) = fold(&state, root(), 4, reveal(4))?;
 
     let next_root = crate::chain::root_from_seed(B256::repeat_byte(0x6E));
-    let stale =
-        build_metering(signer.address(), 1_000, 0, next_root, PRICE).sign(&signer, &domain)?;
+    let stale = build_metering(signer.address(), 1_000, next_root, PRICE).sign(&signer, &domain)?;
     anyhow::ensure!(
         proved.adopt_chain(&stale).is_none(),
         "a proved frontier must survive a voucher that paid nothing for it"
@@ -946,24 +866,18 @@ fn a_voucher_that_folds_the_proved_frontier_may_open_a_fresh_chain() -> anyhow::
     let (signer, mut state, domain) = fixture();
     advance(
         &mut state,
-        &build_metering(signer.address(), 1_000, 0, root(), PRICE).sign(&signer, &domain)?,
+        &build_metering(signer.address(), 1_000, root(), PRICE).sign(&signer, &domain)?,
     )?;
     let (proved, _) = fold(&state, root(), 4, reveal(4))?;
     let folded_amount = 1_000 + 4 * PRICE;
     anyhow::ensure!(proved.owed() == U256::from(folded_amount));
 
-    // Exactly what `Cumulative::from(&WatermarkBundle)` now hands a resuming
-    // payer: the anchor with the frontier folded in, under a fresh root.
+    // What a resuming payer signs from a `WatermarkBundle`: the anchor with the
+    // frontier folded in, under a fresh root.
     let next_root = crate::chain::root_from_seed(B256::repeat_byte(0x6E));
-    let resumed = build_metering(
-        signer.address(),
-        folded_amount,
-        4 * crate::chain::CHUNK_BYTES,
-        next_root,
-        PRICE,
-    )
-    .sign(&signer, &domain)?;
-    let (healed, _) = proved.advance_presigned(&resumed)?;
+    let resumed =
+        build_metering(signer.address(), folded_amount, next_root, PRICE).sign(&signer, &domain)?;
+    let healed = proved.advance_presigned(&resumed)?;
 
     anyhow::ensure!(
         healed.chain().chain_root == next_root,
@@ -1001,13 +915,12 @@ fn a_reveal_past_the_spending_cap_is_refused() -> anyhow::Result<()> {
         cap,
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         LaneChain::NONE,
     );
     advance(
         &mut state,
-        &build_metering(signer.address(), anchor, 0, root(), PRICE).sign(&signer, &domain)?,
+        &build_metering(signer.address(), anchor, root(), PRICE).sign(&signer, &domain)?,
     )?;
 
     let (at_cap, _) = fold(&state, root(), 2, reveal(2))?;
@@ -1045,19 +958,18 @@ fn a_same_root_voucher_whose_frontier_crosses_the_cap_is_refused() -> anyhow::Re
             U256::from(cap),
             u64::MAX,
             U256::ZERO,
-            U256::ZERO,
             None,
             LaneChain::NONE,
         );
         advance(
             &mut state,
-            &build_metering(signer.address(), anchor, 0, root(), PRICE).sign(&signer, &domain)?,
+            &build_metering(signer.address(), anchor, root(), PRICE).sign(&signer, &domain)?,
         )?;
         Ok(fold(&state, root(), 2, reveal(2))?.0)
     };
-    let bump = build_metering(signer.address(), bumped, 0, root(), PRICE).sign(&signer, &domain)?;
+    let bump = build_metering(signer.address(), bumped, root(), PRICE).sign(&signer, &domain)?;
 
-    let (at_cap, _) = lane(claim)?.advance_presigned(&bump)?;
+    let at_cap = lane(claim)?.advance_presigned(&bump)?;
     anyhow::ensure!(
         at_cap.owed() == U256::from(claim),
         "a bump whose claim lands exactly ON the cap is still payable"
@@ -1076,7 +988,7 @@ fn a_same_root_voucher_whose_frontier_crosses_the_cap_is_refused() -> anyhow::Re
     // The adopted price counts: the same amount at a higher price re-values
     // the kept frontier past the cap.
     let repriced =
-        build_metering(signer.address(), bumped, 0, root(), PRICE + 1).sign(&signer, &domain)?;
+        build_metering(signer.address(), bumped, root(), PRICE + 1).sign(&signer, &domain)?;
     let err = err_of(lane(claim)?.advance_presigned(&repriced))?;
     anyhow::ensure!(
         matches!(err, PoolError::CapExceeded { .. }),

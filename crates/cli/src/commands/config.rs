@@ -262,8 +262,11 @@ pub fn write_validate_summary<W: std::io::Write>(
         resolved.cache.max_blob_size_mb
     )?;
     match resolved.cache.max_rate_per_mb {
-        0 => writeln!(w, "  max_rate_per_mb:          unlimited (buyer)")?,
-        n => writeln!(w, "  max_rate_per_mb:          {n} (buyer ceiling)")?,
+        0 => writeln!(
+            w,
+            "  max_rate_per_mb:          0 (buys only at a zero quote)"
+        )?,
+        n => writeln!(w, "  max_rate_per_mb:          {n} (buy ceiling)")?,
     }
     match resolved.cache.gc_interval_sec {
         0 => writeln!(w, "  gc_interval_sec:          disabled")?,
@@ -297,6 +300,21 @@ pub fn write_validate_summary<W: std::io::Write>(
         writeln!(w, "  node_to_node_pull:        disabled")?;
     } else {
         writeln!(w, "  node_to_node_pull:        disabled (origin node)")?;
+    }
+    // The pull's stall window and throughput floor also bound each read of this
+    // node's own origins (ADR 037), with node-to-node pull off or on.
+    if !resolved.cache.origins.is_empty() {
+        let window = resolved.cache.node_pull_stall_window_sec;
+        match resolved.cache.node_pull_min_throughput_bps {
+            0 => writeln!(
+                w,
+                "  origin_read_budget:       unbounded (stall_window_sec={window}, min_throughput_bps=0)"
+            )?,
+            floor => writeln!(
+                w,
+                "  origin_read_budget:       stall_window_sec={window} plus the read size at min_throughput_bps={floor}"
+            )?,
+        }
     }
     if resolved.cache.relay_foreign_namespaces {
         writeln!(w, "  relay_foreign_namespaces: true")?;
@@ -732,7 +750,7 @@ fn render_client_blockchain_section(chain: &known_chains::KnownChain) -> anyhow:
          rpc_url = \"{rpc}\"\n\
          chain_id = {chain_id}\n\
          # eth_keystore = \"~/.decdn/client/keystore.json\"   # defaults to <data_dir>/keystore.json\n\
-         # buyer_working_deposit_micro_usdc = 10000000  # deposit when OPENING a pool and refill target; must be > 0; default 10 USDC\n\
+         # buyer_working_deposit_micro_usdc = 10000000  # deposit when OPENING a pool and refill target; must be > 0; keep it at least 1.25 times (a node's refundable floor + the price of one chunk); default 10 USDC\n\
          # buyer_max_approve = false          # exact deposit-sized USDC approvals (client default); true opts into an unlimited standing approval\n\
          # --- Node registry and signing domain ---\n\
          operator_registry_address       = \"{operator_registry}\"\n\
@@ -924,7 +942,7 @@ const CLIENT_CONFIG: &str = r#"# deCDN client configuration — fetch-only consu
 # rpc_url = ""                       # REQUIRED: governance-chain JSON-RPC URL
 # chain_id = 421614                  # governance-chain EIP-712 chain id; default Arbitrum Sepolia
 # eth_keystore = "~/.decdn/client/keystore.json"   # defaults to <data_dir>/keystore.json; create with `decdn key-gen --output-dir ~/.decdn/client`
-# buyer_working_deposit_micro_usdc = 10000000  # deposit when OPENING a pool and refill target; must be > 0; default 10 USDC
+# buyer_working_deposit_micro_usdc = 10000000  # deposit when OPENING a pool and refill target; must be > 0; keep it at least 1.25 times (a node's refundable floor + the price of one chunk); default 10 USDC
 # buyer_max_approve = false          # exact deposit-sized USDC approvals (client default); true opts into an unlimited standing approval
 # One table per payment chain, after every other [blockchain] key. The client
 # opens its pool on a listed PaymentPool; the token is the pool's own usdc().
@@ -1015,14 +1033,14 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # rpc_url = ""                       # REQUIRED: payment-chain JSON-RPC URL
 # chain_id = 84532                   # REQUIRED: payment-chain EIP-155 id (voucher and capability domains)
 # payment_pools = [""]               # REQUIRED: one or more 0x-prefixed PaymentPool addresses
-# redeem_idle_floor_micro_usdc = 10000  # a lane with no voucher for half a redeem interval redeems at this µUSDC, below the threshold; size it above this chain's gas for one lane plus one tx; past a fixed count of idle lanes below it, the node gives up the lowest never-redeemed claims; default 0.01 USDC, must be > 0
+# redeem_idle_floor_micro_usdc = 20000  # a lane with no voucher for half a redeem interval redeems at this µUSDC, below the threshold; size it above this chain's gas for one lane plus one tx; past a fixed count of idle lanes below it, the node gives up the lowest never-redeemed claims; default 0.02 USDC, must be > 0
 
 [cache]
 # cache_dir = "~/.decdn/cache"
 # cache_size_mb = 102400                  # UPPER bound on the cache; the eviction driver clamps it down to keep disk_headroom_mb free on the volume (#1930). Set it large to let free disk size the cache.
-# disk_headroom_mb = 8192                  # free disk (MiB) the eviction driver keeps unused on the cache_dir volume, defended against ANY process (#1930); default 8 GiB. 0 opts out (only cache_size_mb binds)
+# disk_headroom_mb = 8192                  # free disk (MiB) the eviction driver keeps unused on the cache_dir volume, defended against ANY process (#1930); default 8 GiB. A value below 2 GiB, 0 included, keeps 2 GiB: below that the node stores nothing and refuses cache misses
 # max_blob_size_mb = 51200             # cap on the bytes of one blob held (an own-origin blob over it streams the rest from the origin unstored; a pull-through serves any offset while the bytes held fit); unset => 50 GB capped to cache_size_mb. Must be <= cache_size_mb; 0 = unlimited
-# max_rate_per_mb = 0                      # buyer-side per-MB rate ceiling for paid cache-miss pulls (USDC base units); 0 = unlimited (#1375). Refuses a provider quote above the lower of this and the rate the candidate quoted at discovery, before paying. A buyer-side ceiling only; the node never bounds its own sell rate
+# max_rate_per_mb = 10                     # the most this node pays another node per MB on a cache miss (USDC base units, ADR 041); unset => payment.rate_per_mb, so the node never pays more than it charges. An explicit value wins, higher or lower; 0 buys only from a node that quotes this one zero
 # pinned_hashes = []                       # blob hashes (hex) exempted from LRU eviction (#276)
 # user_agent = "decdn-node/<version>"      # User-Agent on HTTP origin pull-through (#435); default embeds the crate version
 # Pull-through origin (singular). Mutually exclusive with the plural [[cache.origins]] form below.
@@ -1085,20 +1103,14 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # node_pull_open_fanout = 5               # providers a node-to-node pull opens a discovery stream on before ranking (#831)
 # node_pull_timeout_sec = 20               # per-upstream STREAM-OPEN timeout (connect/handshake/response) on a node-to-node miss; NOT the pool open, which has its own 5s budget. The overall pull-through deadline is derived from this, the pool-open budget, and the stall window, so every ranked upstream can be tried before falling back (#831, #859)
 # node_pull_stall_window_sec = 20          # per-upstream THROUGHPUT-FLOOR window while streaming (#1797); bytes are counted off the stream sub-frame, so it trips only when throughput falls below the floor — not on a large blob or a big frame. Budgeted per candidate, so raising it raises the worst-case client wait ~3x (169s at defaults); also the head start of each own-origin range-pull read's time budget (ADR 037)
-# node_pull_min_throughput_bps = 4096      # minimum sustained upstream throughput (bytes/sec) over node_pull_stall_window_sec (#1797); catches a slow-drip wedge. 0 = idle detection only (one byte per window). The abort is requester-local and does not score the upstream's reputation; also the average throughput each own-origin range-pull read (the outboard or one data window) must sustain after that head start, 0 = those reads unbounded
+# node_pull_min_throughput_bps = 65536     # minimum sustained upstream throughput (bytes/sec) over node_pull_stall_window_sec (#1797); catches a slow-drip wedge. 0 = idle detection only (one byte per window). The abort is requester-local and does not score the upstream's reputation. With no other source, the pull and the requester's stream end, and this node asks that upstream for the blob again only after 30 s. Also the average throughput each own-origin range-pull read (the outboard or one data window) must sustain after that head start, 0 = those reads unbounded; lower it if your own origin delivers less than about 50 KiB/s
 # eviction_policy = "lru"                  # ADR 040: "lru" or "tinylfu"; restart-required
 # admission_policy = "always"              # ADR 040: "always" or "tinylfu"; restart-required
-# [cache.tinylfu]                          # W-TinyLFU tuning (ADR 040); promotion_threshold/probation_target_pct apply only under a "tinylfu" selector, but sketch_bytes also sizes the serve_economics "margin" heat estimator (the default), so it is live on a stock node
+# [cache.tinylfu]                          # W-TinyLFU tuning (ADR 040); applies only under a "tinylfu" selector
 # sketch_bytes = 262144                    # count-min sketch size, shared by admission and eviction; minimum 16384
 # promotion_threshold = 2                  # prior sightings before a probation member promotes to main
 # probation_target_pct = 10                # % of cache_size_mb the probation segment is capped to; bounds [1,50]
 # aging_halflife_sec = 600                 # reserved: not yet consulted by the shipped sketch (fixed observation-count window)
-# [cache.serve_economics]                  # refuse-to-serve economics (ADR 041)
-# policy = "margin"                        # "off" or "margin"
-# discount = 0.5                           # (0.0, 1.0]; discount applied to the sell price for the margin gate
-# n_max = 64                               # max concurrent speculative-warming sources; >= 1
-# warming_budget = 5000000                 # per-source warming allowance, in payment base units; > 0
-# warming_refill = 58                      # per-source allowance refill rate, base units/sec; 0 disables time-based refill
 
 [payment]
 # rate_per_mb = 10

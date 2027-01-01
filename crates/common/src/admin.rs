@@ -100,8 +100,9 @@ pub struct HealthResponse {
     /// `node_id`) and, more usefully, for [`BindingStatus::Mismatch`], where it
     /// names the key to restore. `None` for `Unbound` and `Unknown`.
     pub bound_node_id: Option<String>,
-    /// Whether this node is in the on-chain participating set right now
-    /// (ADR 019 §Phase 4, criterion 1; #1030).
+    /// Whether this node's operator participates on-chain right now with this
+    /// node's id (ADR 019 §Phase 4, criterion 1; #1030). Another operator that
+    /// claims the same id does not make this `true`.
     ///
     /// Purely diagnostic. The daemon does **not** gate delivery on it — a node
     /// policing its own registration constrains only operators who were never
@@ -587,10 +588,6 @@ pub struct EarningsPeriod {
     /// share: each settlement's net scaled by `10000 / operatorBps`, rounded
     /// up. `gross − net` is the protocol share the pool holds until a sweep.
     pub gross_micro_usdc: u64,
-    /// Bytes the settlements paid for: the sum of the `bytesPaid` of the
-    /// operator's `PoolRedeemed` lanes. Bytes served but not yet redeemed are
-    /// not in this figure.
-    pub bytes_settled: u64,
     /// How many `redeemMany` transactions landed in the period.
     pub settlements: u64,
 }

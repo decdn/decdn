@@ -22,13 +22,11 @@ pub fn sum_period<'a>(
         from_unix,
         net_micro_usdc: 0,
         gross_micro_usdc: 0,
-        bytes_settled: 0,
         settlements: 0,
     };
     for row in rows {
         period.net_micro_usdc = period.net_micro_usdc.saturating_add(row.net_micro_usdc);
         period.gross_micro_usdc = period.gross_micro_usdc.saturating_add(row.gross_micro_usdc);
-        period.bytes_settled = period.bytes_settled.saturating_add(row.bytes_delivered);
         period.settlements = period.settlements.saturating_add(1);
     }
     period

@@ -254,6 +254,14 @@ pub struct DepositPolicy {
     /// The deposit a new pool opens at, and the target a reused pool's
     /// low-water refill and a funding recovery step restore toward. Zero for a
     /// delegated signer, which owns no pool it could fund.
+    ///
+    /// Size it to at least 1.25 times what a seller needs to serve: its
+    /// refundable floor `M` plus the price of one chunk. A funding recovery
+    /// step sends no top-up while the pool lacks less than a fifth of this
+    /// deposit, so a pool can stay at just over four fifths of it, and four
+    /// fifths of 1.25 is 1. Below that size, a seller can refuse a pool that
+    /// the step does not top up, and the fetch ends "funding needed". The
+    /// defaults are a working deposit of 10 USDC and a floor of 1 USDC.
     pub working_deposit: U256,
     /// Approve an unlimited standing USDC allowance instead of the exact
     /// amount each deposit escrows.

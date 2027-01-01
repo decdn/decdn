@@ -64,7 +64,6 @@ pub enum decdn_protocol::client::VoucherRejectReason
 pub decdn_protocol::client::VoucherRejectReason::AmountRegression
 pub decdn_protocol::client::VoucherRejectReason::BadPreimage
 pub decdn_protocol::client::VoucherRejectReason::BadSignature
-pub decdn_protocol::client::VoucherRejectReason::BytesRegression
 pub decdn_protocol::client::VoucherRejectReason::CapabilityExpired
 pub decdn_protocol::client::VoucherRejectReason::ChainIndexZero
 pub decdn_protocol::client::VoucherRejectReason::ChunkPriceMismatch
@@ -133,7 +132,6 @@ pub const fn decdn_protocol::client::StreamResponseExt::validate(&self, bool) ->
 pub fn decdn_protocol::client::StreamResponseExt::with_payment_pools(self, alloc::vec::Vec<decdn_protocol::pool_account::PoolAccount>) -> Self
 pub struct decdn_protocol::client::Voucher
 pub decdn_protocol::client::Voucher::amount: u64
-pub decdn_protocol::client::Voucher::bytes_delivered: u64
 pub decdn_protocol::client::Voucher::chain_root: [u8; 32]
 pub decdn_protocol::client::Voucher::chunk_price: u64
 pub decdn_protocol::client::Voucher::signature: alloc::vec::Vec<u8>
@@ -142,7 +140,6 @@ impl decdn_protocol::client::Voucher
 pub const fn decdn_protocol::client::Voucher::validate(&self) -> core::result::Result<(), decdn_protocol::message::MessageValidationError>
 pub struct decdn_protocol::client::WatermarkBundle
 pub decdn_protocol::client::WatermarkBundle::amount: u64
-pub decdn_protocol::client::WatermarkBundle::bytes_delivered: u64
 pub decdn_protocol::client::WatermarkBundle::chain_root: [u8; 32]
 pub decdn_protocol::client::WatermarkBundle::chunk_price: u64
 pub decdn_protocol::client::WatermarkBundle::last_signature: alloc::vec::Vec<u8>
@@ -175,24 +172,27 @@ pub fn decdn_protocol::client::parse_stream_response_ext(&[u8]) -> core::result:
 pub mod decdn_protocol::coverage
 pub struct decdn_protocol::coverage::Coverage
 impl decdn_protocol::coverage::Coverage
-pub fn decdn_protocol::coverage::Coverage::covered_blocks(&self) -> impl core::iter::traits::iterator::Iterator<Item = u32> + '_
-pub fn decdn_protocol::coverage::Coverage::covers(&self, u32) -> bool
+pub fn decdn_protocol::coverage::Coverage::advertised(&self, core::option::Option<&core::ops::range::Range<u64>>) -> Self
+pub fn decdn_protocol::coverage::Coverage::covers(&self, u64) -> bool
 pub fn decdn_protocol::coverage::Coverage::covers_byte_range(&self, u64, u64) -> bool
+pub fn decdn_protocol::coverage::Coverage::covers_range(&self, core::ops::range::Range<u64>) -> bool
+pub fn decdn_protocol::coverage::Coverage::difference(&self, &Self) -> Self
 pub fn decdn_protocol::coverage::Coverage::empty() -> Self
-pub fn decdn_protocol::coverage::Coverage::for_wire(u32, impl core::iter::traits::iterator::Iterator<Item = u32>) -> Self
-pub fn decdn_protocol::coverage::Coverage::from_block_indices(u32, impl core::iter::traits::iterator::Iterator<Item = u32>) -> Self
-pub fn decdn_protocol::coverage::Coverage::full(u32) -> Self
-pub fn decdn_protocol::coverage::Coverage::is_empty(&self) -> bool
+pub fn decdn_protocol::coverage::Coverage::from_ranges(impl core::iter::traits::collect::IntoIterator<Item = core::ops::range::Range<u64>>) -> Self
+pub fn decdn_protocol::coverage::Coverage::full(u64) -> Self
+pub fn decdn_protocol::coverage::Coverage::intersection(&self, &Self) -> Self
+pub const fn decdn_protocol::coverage::Coverage::is_empty(&self) -> bool
+pub fn decdn_protocol::coverage::Coverage::range_at(&self, u64) -> core::option::Option<&core::ops::range::Range<u64>>
+pub fn decdn_protocol::coverage::Coverage::ranges(&self) -> &[core::ops::range::Range<u64>]
+pub fn decdn_protocol::coverage::Coverage::union(&self, &Self) -> Self
 pub struct decdn_protocol::coverage::TestBlockSizeGuard
 impl core::ops::drop::Drop for decdn_protocol::coverage::TestBlockSizeGuard
 pub fn decdn_protocol::coverage::TestBlockSizeGuard::drop(&mut self)
 pub const decdn_protocol::coverage::DISCOVERY_BLOCK_BYTES: u64
-pub const decdn_protocol::coverage::MAX_COVERAGE_BLOCKS: u32
-pub const decdn_protocol::coverage::MAX_COVERAGE_BYTES: usize
-pub const decdn_protocol::coverage::MAX_DISCOVERABLE_BLOB_BYTES: u64
+pub const decdn_protocol::coverage::MAX_COVERAGE_RANGES: usize
 pub fn decdn_protocol::coverage::byte_range_blocks(u64, u64) -> core::ops::range::Range<u64>
 pub fn decdn_protocol::coverage::discovery_block_bytes() -> u64
-pub fn decdn_protocol::coverage::num_blocks(u64) -> u32
+pub fn decdn_protocol::coverage::num_blocks(u64) -> u64
 pub fn decdn_protocol::coverage::override_discovery_block_bytes_for_test(u64) -> decdn_protocol::coverage::TestBlockSizeGuard
 pub mod decdn_protocol::deny_tag
 pub const decdn_protocol::deny_tag::DENY_TAG_CONTEXT: &str
@@ -206,8 +206,6 @@ pub decdn_protocol::dht::DhtMessage::FindNode(decdn_protocol::dht::FindNodeReque
 pub decdn_protocol::dht::DhtMessage::FindNodeResponse(decdn_protocol::dht::FindNodeResponse)
 pub decdn_protocol::dht::DhtMessage::FindValue(decdn_protocol::dht::FindValueRequest)
 pub decdn_protocol::dht::DhtMessage::FindValueResponse(decdn_protocol::dht::FindValueResponse)
-pub decdn_protocol::dht::DhtMessage::Store(decdn_protocol::dht::StoreRequest)
-pub decdn_protocol::dht::DhtMessage::StoreAck(decdn_protocol::dht::StoreAck)
 impl decdn_protocol::framing::TopLevelEnum for decdn_protocol::dht::DhtMessage
 pub const decdn_protocol::dht::DhtMessage::VARIANT_COUNT: u32
 pub struct decdn_protocol::dht::BatchStoreAck
@@ -259,15 +257,6 @@ pub struct decdn_protocol::dht::Provider
 pub decdn_protocol::dht::Provider::attestation: decdn_protocol::dht::OriginAttestation
 pub decdn_protocol::dht::Provider::coverage: decdn_protocol::coverage::Coverage
 pub decdn_protocol::dht::Provider::node: decdn_protocol::identity::NodeId
-pub struct decdn_protocol::dht::StoreAck
-pub decdn_protocol::dht::StoreAck::accepted: bool
-pub decdn_protocol::dht::StoreAck::hash: decdn_protocol::identity::ContentHash
-pub struct decdn_protocol::dht::StoreRequest
-pub decdn_protocol::dht::StoreRequest::attestation: decdn_protocol::dht::OriginAttestation
-pub decdn_protocol::dht::StoreRequest::coverage: decdn_protocol::coverage::Coverage
-pub decdn_protocol::dht::StoreRequest::hash: decdn_protocol::identity::ContentHash
-pub decdn_protocol::dht::StoreRequest::holder: decdn_protocol::identity::NodeId
-pub struct decdn_protocol::dht::StoreRequestExt
 pub const decdn_protocol::dht::DEFAULT_ATTESTATION_TTL_SEC: u32
 pub const decdn_protocol::dht::MAX_ATTESTATION_FUTURE_SKEW_US: u64
 pub const decdn_protocol::dht::MAX_ATTESTATION_TTL_SEC: u32
@@ -277,9 +266,7 @@ pub const decdn_protocol::dht::MAX_DHT_FRAME: u32
 pub const decdn_protocol::dht::MAX_PROVIDERS_PER_HASH: usize
 pub const decdn_protocol::dht::MIN_ATTESTATION_TTL_SEC: u32
 pub fn decdn_protocol::dht::encode_find_value_response(&decdn_protocol::dht::FindValueResponse, core::option::Option<&decdn_protocol::dht::FindValueResponseExt>) -> core::result::Result<alloc::vec::Vec<u8>, postcard::error::Error>
-pub fn decdn_protocol::dht::encode_store_request(&decdn_protocol::dht::StoreRequest, core::option::Option<&decdn_protocol::dht::StoreRequestExt>) -> core::result::Result<alloc::vec::Vec<u8>, postcard::error::Error>
 pub fn decdn_protocol::dht::parse_find_value_response_ext(&[u8]) -> core::result::Result<decdn_protocol::dht::FindValueResponseExt, postcard::error::Error>
-pub fn decdn_protocol::dht::parse_store_request_ext(&[u8]) -> core::result::Result<decdn_protocol::dht::StoreRequestExt, postcard::error::Error>
 pub mod decdn_protocol::framing
 pub enum decdn_protocol::framing::FrameError
 pub decdn_protocol::framing::FrameError::Decode(postcard::error::Error)
@@ -432,8 +419,6 @@ pub decdn_protocol::DhtMessage::FindNode(decdn_protocol::dht::FindNodeRequest)
 pub decdn_protocol::DhtMessage::FindNodeResponse(decdn_protocol::dht::FindNodeResponse)
 pub decdn_protocol::DhtMessage::FindValue(decdn_protocol::dht::FindValueRequest)
 pub decdn_protocol::DhtMessage::FindValueResponse(decdn_protocol::dht::FindValueResponse)
-pub decdn_protocol::DhtMessage::Store(decdn_protocol::dht::StoreRequest)
-pub decdn_protocol::DhtMessage::StoreAck(decdn_protocol::dht::StoreAck)
 impl decdn_protocol::framing::TopLevelEnum for decdn_protocol::dht::DhtMessage
 pub const decdn_protocol::dht::DhtMessage::VARIANT_COUNT: u32
 pub enum decdn_protocol::FrameError
@@ -479,7 +464,6 @@ pub enum decdn_protocol::VoucherRejectReason
 pub decdn_protocol::VoucherRejectReason::AmountRegression
 pub decdn_protocol::VoucherRejectReason::BadPreimage
 pub decdn_protocol::VoucherRejectReason::BadSignature
-pub decdn_protocol::VoucherRejectReason::BytesRegression
 pub decdn_protocol::VoucherRejectReason::CapabilityExpired
 pub decdn_protocol::VoucherRejectReason::ChainIndexZero
 pub decdn_protocol::VoucherRejectReason::ChunkPriceMismatch
@@ -565,14 +549,19 @@ impl core::fmt::Display for decdn_protocol::identity::ContentHash
 pub fn decdn_protocol::identity::ContentHash::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_protocol::Coverage
 impl decdn_protocol::coverage::Coverage
-pub fn decdn_protocol::coverage::Coverage::covered_blocks(&self) -> impl core::iter::traits::iterator::Iterator<Item = u32> + '_
-pub fn decdn_protocol::coverage::Coverage::covers(&self, u32) -> bool
+pub fn decdn_protocol::coverage::Coverage::advertised(&self, core::option::Option<&core::ops::range::Range<u64>>) -> Self
+pub fn decdn_protocol::coverage::Coverage::covers(&self, u64) -> bool
 pub fn decdn_protocol::coverage::Coverage::covers_byte_range(&self, u64, u64) -> bool
+pub fn decdn_protocol::coverage::Coverage::covers_range(&self, core::ops::range::Range<u64>) -> bool
+pub fn decdn_protocol::coverage::Coverage::difference(&self, &Self) -> Self
 pub fn decdn_protocol::coverage::Coverage::empty() -> Self
-pub fn decdn_protocol::coverage::Coverage::for_wire(u32, impl core::iter::traits::iterator::Iterator<Item = u32>) -> Self
-pub fn decdn_protocol::coverage::Coverage::from_block_indices(u32, impl core::iter::traits::iterator::Iterator<Item = u32>) -> Self
-pub fn decdn_protocol::coverage::Coverage::full(u32) -> Self
-pub fn decdn_protocol::coverage::Coverage::is_empty(&self) -> bool
+pub fn decdn_protocol::coverage::Coverage::from_ranges(impl core::iter::traits::collect::IntoIterator<Item = core::ops::range::Range<u64>>) -> Self
+pub fn decdn_protocol::coverage::Coverage::full(u64) -> Self
+pub fn decdn_protocol::coverage::Coverage::intersection(&self, &Self) -> Self
+pub const fn decdn_protocol::coverage::Coverage::is_empty(&self) -> bool
+pub fn decdn_protocol::coverage::Coverage::range_at(&self, u64) -> core::option::Option<&core::ops::range::Range<u64>>
+pub fn decdn_protocol::coverage::Coverage::ranges(&self) -> &[core::ops::range::Range<u64>]
+pub fn decdn_protocol::coverage::Coverage::union(&self, &Self) -> Self
 pub struct decdn_protocol::FindNodeRequest
 pub decdn_protocol::FindNodeRequest::requester: decdn_protocol::identity::NodeId
 pub decdn_protocol::FindNodeRequest::target: decdn_protocol::identity::NodeId
@@ -662,15 +651,6 @@ pub fn decdn_protocol::size_proof::SizeProof::new(u64, impl core::convert::Into<
 pub const fn decdn_protocol::size_proof::SizeProof::size(&self) -> u64
 pub struct decdn_protocol::SizeProofTooLong
 pub decdn_protocol::SizeProofTooLong::len: usize
-pub struct decdn_protocol::StoreAck
-pub decdn_protocol::StoreAck::accepted: bool
-pub decdn_protocol::StoreAck::hash: decdn_protocol::identity::ContentHash
-pub struct decdn_protocol::StoreRequest
-pub decdn_protocol::StoreRequest::attestation: decdn_protocol::dht::OriginAttestation
-pub decdn_protocol::StoreRequest::coverage: decdn_protocol::coverage::Coverage
-pub decdn_protocol::StoreRequest::hash: decdn_protocol::identity::ContentHash
-pub decdn_protocol::StoreRequest::holder: decdn_protocol::identity::NodeId
-pub struct decdn_protocol::StoreRequestExt
 pub struct decdn_protocol::StreamRequest
 pub decdn_protocol::StreamRequest::byte_len: u64
 pub decdn_protocol::StreamRequest::byte_offset: u64
@@ -712,7 +692,6 @@ impl core::ops::drop::Drop for decdn_protocol::coverage::TestBlockSizeGuard
 pub fn decdn_protocol::coverage::TestBlockSizeGuard::drop(&mut self)
 pub struct decdn_protocol::Voucher
 pub decdn_protocol::Voucher::amount: u64
-pub decdn_protocol::Voucher::bytes_delivered: u64
 pub decdn_protocol::Voucher::chain_root: [u8; 32]
 pub decdn_protocol::Voucher::chunk_price: u64
 pub decdn_protocol::Voucher::signature: alloc::vec::Vec<u8>
@@ -762,15 +741,13 @@ pub fn decdn_protocol::discovery_block_bytes() -> u64
 pub fn decdn_protocol::encode_chunk_frame(&[u8]) -> core::result::Result<alloc::vec::Vec<u8>, decdn_protocol::message::MessageValidationError>
 pub fn decdn_protocol::encode_find_value_response(&decdn_protocol::dht::FindValueResponse, core::option::Option<&decdn_protocol::dht::FindValueResponseExt>) -> core::result::Result<alloc::vec::Vec<u8>, postcard::error::Error>
 pub fn decdn_protocol::encode_message<M: serde_core::ser::Serialize>(&M) -> core::result::Result<alloc::vec::Vec<u8>, decdn_protocol::framing::FrameError>
-pub fn decdn_protocol::encode_store_request(&decdn_protocol::dht::StoreRequest, core::option::Option<&decdn_protocol::dht::StoreRequestExt>) -> core::result::Result<alloc::vec::Vec<u8>, postcard::error::Error>
 pub fn decdn_protocol::encode_stream_request(&decdn_protocol::client::StreamRequest, core::option::Option<&decdn_protocol::client::StreamRequestExt>) -> core::result::Result<alloc::vec::Vec<u8>, postcard::error::Error>
 pub fn decdn_protocol::encode_stream_response(&decdn_protocol::client::StreamResponse, core::option::Option<&decdn_protocol::client::StreamResponseExt>) -> core::result::Result<alloc::vec::Vec<u8>, postcard::error::Error>
 pub fn decdn_protocol::is_unknown_variant<M: decdn_protocol::framing::TopLevelEnum>(&[u8]) -> bool
 pub fn decdn_protocol::is_valid_region(&str) -> bool
-pub fn decdn_protocol::num_blocks(u64) -> u32
+pub fn decdn_protocol::num_blocks(u64) -> u64
 pub fn decdn_protocol::override_discovery_block_bytes_for_test(u64) -> decdn_protocol::coverage::TestBlockSizeGuard
 pub fn decdn_protocol::parse_find_value_response_ext(&[u8]) -> core::result::Result<decdn_protocol::dht::FindValueResponseExt, postcard::error::Error>
-pub fn decdn_protocol::parse_store_request_ext(&[u8]) -> core::result::Result<decdn_protocol::dht::StoreRequestExt, postcard::error::Error>
 pub fn decdn_protocol::parse_stream_request_ext(&[u8]) -> core::result::Result<decdn_protocol::client::StreamRequestExt, postcard::error::Error>
 pub fn decdn_protocol::parse_stream_response_ext(&[u8]) -> core::result::Result<decdn_protocol::client::StreamResponseExt, postcard::error::Error>
 pub async fn decdn_protocol::read_frame<R: tokio::io::async_read::AsyncRead + core::marker::Unpin>(&mut R, u32) -> core::result::Result<alloc::vec::Vec<u8>, decdn_protocol::framing::FrameError>

@@ -86,10 +86,12 @@ pub struct Cli {
     pub config: Option<PathBuf>,
 
     /// Enable client-side logging at this level. Off by default (the CLI is a
-    /// terminal UI); `RUST_LOG` overrides this when set. Useful for diagnosing
-    /// a stalled `decdn get` from the client side. Deliberately not bound to
-    /// an environment variable: the CLI stays silent unless logging is asked
-    /// for on this invocation, even when the daemon's log-level env is exported.
+    /// terminal UI), except that `gateway`, `pool top-up --watch` and
+    /// `pool assign --watch` log at `info`; `RUST_LOG` overrides this when
+    /// set. Useful for diagnosing a stalled `decdn get` from the client side.
+    /// Deliberately not bound to an environment variable: no other command logs
+    /// unless this invocation asks for it, even when the daemon's log-level env
+    /// is exported.
     #[arg(long, global = true, value_name = "LEVEL")]
     pub log_level: Option<common::LogLevel>,
 

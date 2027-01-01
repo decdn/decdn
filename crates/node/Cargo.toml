@@ -54,14 +54,12 @@ default = []
 # `insert_raw_buyer_record` seam (the #763 reconciliation e2e seeds an
 # undecodable row through it).
 anvil-e2e = ["decdn-incentive/test-util"]
-# Compiles the inline, contract-violating sink fake (`DirectWarmingCreditSink`)
-# that lets a test read the warming ledger synchronously right after a serve. It
-# deliberately breaks its trait's non-blocking contract, so the gate keeps it out
-# of every production build — a normal `cargo build -p decdn-node` cannot link it
-# onto the serve path. The lib's own `#[cfg(test)]` build reaches it through
-# the `any(test, …)` arm; the cross-crate integration tests reach it through the
-# self dev-dependency below, which turns this feature on for the lib they link (a `cfg(test)` does not
-# cross the crate boundary). It also flips `decdn-protocol` into its
+# Compiles the test-only seams of the lib (`NodeOrigin::pull_for_test` and
+# others), which stay out of every production build. The lib's own
+# `#[cfg(test)]` build reaches them through the `any(test, …)` arm; the
+# cross-crate integration tests reach them through the self dev-dependency
+# below, which turns this feature on for the lib they link (a `cfg(test)` does
+# not cross the crate boundary). It also flips `decdn-protocol` into its
 # `test-support` mode so the block-spanning planner's discovery-block size is
 # overridable (`override_discovery_block_bytes_for_test`) — the two-holder
 # ranged-assembly loopback drives tiny blocks that way rather than a 64 MiB blob.
@@ -134,8 +132,8 @@ alloy-json-rpc = { workspace = true }
 
 [dev-dependencies]
 # Self dev-dependency that turns on `test-support` for the `decdn-node` library
-# the integration tests in `tests/` link, so they can name the gated
-# `DirectWarmingCreditSink` fake. A cross-crate `cfg(test)` does not propagate,
+# the integration tests in `tests/` link, so they can name its gated test seams.
+# A cross-crate `cfg(test)` does not propagate,
 # so the feature — not `cfg(test)` — is what exposes it here; same shape as the `test-util` dev-deps below.
 decdn-node = { path = ".", features = ["test-support"] }
 # Enable the `decdn-client` test helpers (the in-memory `stream_fetch*` wrappers,
@@ -164,7 +162,7 @@ proptest = { workspace = true }
 # integration tests can deliver real signals from inside the test process
 # without violating the workspace `unsafe_code = "forbid"` lint that would
 # otherwise force us to use `libc::raise` directly.
-nix = { version = "0.32", default-features = false, features = ["signal"] }
+nix = { version = "0.32", default-features = false, features = ["fs", "signal"] }
 wiremock = { workspace = true }
 # `tests/origin_range_pull.rs` builds the pre-order outboard a
 # range-pull origin must publish, so the e2e test can verify the cold ranged

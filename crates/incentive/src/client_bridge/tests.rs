@@ -14,14 +14,12 @@ fn wire_voucher_roundtrip() -> anyhow::Result<()> {
     let signer = PrivateKeySigner::random();
     let domain = voucher_domain(421_614, VERIFYING);
     let pool_id = B256::repeat_byte(0xC1);
-    let bytes_delivered = U256::from(1_048_576u64);
 
     let signed = Voucher {
         pool_id,
         signer: signer.address(),
         provider: PROVIDER,
         amount: U256::from(10_000u64),
-        bytes_delivered,
         chain_root: B256::repeat_byte(0xA7),
         chunk_price: U256::from(10u64),
     }
@@ -41,7 +39,6 @@ fn bad_signature_length_rejected() -> anyhow::Result<()> {
     let wire = WireVoucher {
         signature: vec![0u8; 10],
         amount: 0u64,
-        bytes_delivered: 0u64,
         chain_root: [0u8; 32],
         chunk_price: 0u64,
         stream_bytes: 0u64,
@@ -65,7 +62,6 @@ fn valid_length_invalid_parity_rejected() -> anyhow::Result<()> {
     let wire = WireVoucher {
         signature,
         amount: 0u64,
-        bytes_delivered: 0u64,
         chain_root: [0u8; 32],
         chunk_price: 0u64,
         stream_bytes: 0u64,
@@ -86,7 +82,6 @@ fn amount_narrows_to_u64() -> anyhow::Result<()> {
         signer: signer.address(),
         provider: PROVIDER,
         amount: U256::from(0x0102_0304u64),
-        bytes_delivered: U256::ZERO,
         chain_root: B256::ZERO,
         chunk_price: U256::ZERO,
     }
@@ -94,7 +89,6 @@ fn amount_narrows_to_u64() -> anyhow::Result<()> {
 
     let wire = signed_to_wire_voucher(&signed)?;
     anyhow::ensure!(wire.amount == 0x0102_0304u64);
-    anyhow::ensure!(wire.bytes_delivered == 0u64);
     Ok(())
 }
 
@@ -110,7 +104,6 @@ fn amount_above_u64_max_is_refused() -> anyhow::Result<()> {
         signer: signer.address(),
         provider: PROVIDER,
         amount: U256::from(u64::MAX) + U256::from(1u64),
-        bytes_delivered: U256::ZERO,
         chain_root: B256::ZERO,
         chunk_price: U256::ZERO,
     }
@@ -138,18 +131,10 @@ fn voucher_reject_reason_is_exhaustive() {
         ),
         (
             PoolError::UnderFold {
-                axis: crate::FoldAxis::Amount,
                 owed: U256::ZERO,
                 got: U256::ZERO,
             },
             VoucherRejectReason::UnderFold,
-        ),
-        (
-            PoolError::BytesRegression {
-                last: U256::ZERO,
-                got: U256::ZERO,
-            },
-            VoucherRejectReason::BytesRegression,
         ),
         (
             PoolError::CapExceeded {

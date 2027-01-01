@@ -14,7 +14,7 @@
 //! [`INBOUND_FAILURE_REASONS`]: crate::metrics::INBOUND_FAILURE_REASONS
 
 use super::ServeRejectReason;
-use super::wire::{ClientPaymentFault, FrameSeen, PaidProgress, is_peer_attributable};
+use super::wire::{FrameSeen, PaidProgress, is_peer_attributable};
 use crate::metrics::Metrics;
 use tracing::Span;
 
@@ -90,6 +90,7 @@ pub(super) const fn refusal_reason(reason: ServeRejectReason) -> &'static str {
         ServeRejectReason::PoolUnconfirmed => "pool_unconfirmed",
         ServeRejectReason::PoolClosing { .. } => "pool_closing",
         ServeRejectReason::SignerCapExhausted => "signer_cap_exhausted",
+        ServeRejectReason::SignerUnregistered => "signer_unregistered",
         ServeRejectReason::CapabilityExpired => "capability_expired",
         ServeRejectReason::LoadShedHit => "load_shed_hit",
         ServeRejectReason::LoadShedMiss => "load_shed_miss",
@@ -133,6 +134,13 @@ pub(super) enum ServeStop {
     /// The client had stopped paying or reading, and a new stream took this
     /// one's place on a pressured node (ADR 005 § Stalled streams).
     Stalled,
+    /// The client had stopped paying or reading while the node's free disk was
+    /// low, and the stream pinned a blob (ADR 005 § Stalled streams).
+    LowDiskStalled,
+    /// The pull-through fill ended because free disk is low, so the rest of the
+    /// range cannot land here. The node sends a `NotFound` refusal, and the
+    /// requester asks another node.
+    LowDiskFill,
 }
 
 impl ServeStop {
@@ -149,6 +157,8 @@ impl ServeStop {
             Self::ProofBudgetExhausted => "proof_budget_exhausted",
             Self::BlobTooLarge => "blob_too_large",
             Self::Stalled => "stalled",
+            Self::LowDiskStalled => "low_disk_stalled",
+            Self::LowDiskFill => "low_disk_fill",
         }
     }
 }
@@ -184,6 +194,8 @@ impl ServeEnd {
                 ServeStop::ProofBudgetExhausted => metrics.serve_stream_proof_budget_exhausted(),
                 ServeStop::BlobTooLarge => metrics.serve_stream_midstream_blob_too_large(),
                 ServeStop::Stalled => metrics.serve_stream_midstream_stalled(),
+                ServeStop::LowDiskStalled => metrics.serve_stream_low_disk_stalled(),
+                ServeStop::LowDiskFill => metrics.serve_stream_midstream_low_disk(),
             },
             Self::Reset(cause) => match cause {
                 ResetCause::StreamCapFull => metrics.serve_stream_rejected_stream_cap_full(),
@@ -241,6 +253,9 @@ fn meter_refusal(metrics: &Metrics, reason: ServeRejectReason) {
         ServeRejectReason::SignerCapExhausted => {
             metrics.serve_stream_rejected_signer_cap_exhausted();
         }
+        ServeRejectReason::SignerUnregistered => {
+            metrics.serve_stream_rejected_signer_unregistered();
+        }
         ServeRejectReason::CapabilityExpired => {
             metrics.serve_stream_rejected_capability_expired();
         }
@@ -271,8 +286,6 @@ fn meter_refusal(metrics: &Metrics, reason: ServeRejectReason) {
 pub(super) enum ErrEnd {
     /// No peer marker: a fault this node caused.
     NodeFault,
-    /// A [`ClientPaymentFault`]: a voucher that fails the rate check.
-    VoucherRejected,
     /// A peer that left or broke the protocol after a voucher credited bytes
     /// ([`PaidProgress`]).
     ClientAbandoned,
@@ -286,8 +299,7 @@ pub(super) enum ErrEnd {
 
 impl ErrEnd {
     /// Classify `e`. The node-fault test runs first, so a node fault that a serve
-    /// loop tagged [`PaidProgress`] stays a node fault; a rate-check bail comes
-    /// before the payment split, so it stays a rejected voucher after payment.
+    /// loop tagged [`PaidProgress`] stays a node fault.
     ///
     /// A peer-attributable end splits three ways: abandoned after a voucher
     /// credited bytes, declined after a frame followed the request, and
@@ -303,8 +315,6 @@ impl ErrEnd {
     pub(super) fn of(e: &anyhow::Error) -> Self {
         if !is_peer_attributable(e) {
             Self::NodeFault
-        } else if e.is::<ClientPaymentFault>() {
-            Self::VoucherRejected
         } else if e.is::<PaidProgress>() {
             Self::ClientAbandoned
         } else if e.is::<FrameSeen>() {
@@ -318,7 +328,6 @@ impl ErrEnd {
     pub(super) fn meter(self, metrics: &Metrics) {
         match self {
             Self::NodeFault => metrics.serve_stream_node_fault(),
-            Self::VoucherRejected => metrics.serve_stream_voucher_rejected(),
             Self::ClientAbandoned => metrics.serve_stream_client_abandoned(),
             Self::ClientDeclined => metrics.serve_stream_client_declined(),
             Self::Unclaimed => metrics.serve_stream_unclaimed(),

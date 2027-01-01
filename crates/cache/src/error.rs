@@ -104,6 +104,22 @@ pub enum CacheError {
     },
 }
 
+/// Free disk on the cache volume is low, so the store takes no more bytes
+/// ([`crate::CacheEngine::set_low_disk`]). The root of the
+/// [`CacheError::Store`] that such an admit ends with;
+/// [`crate::ended_on_low_disk`] finds it.
+#[derive(Debug, thiserror::Error)]
+#[error("free disk on the cache volume is low")]
+pub(crate) struct LowDisk(#[source] std::io::Error);
+
+impl Default for LowDisk {
+    /// The I/O kind says that only this machine can fix it, so a pull blames no
+    /// source for it.
+    fn default() -> Self {
+        Self(std::io::ErrorKind::StorageFull.into())
+    }
+}
+
 impl CacheError {
     /// Render this error and every cause under it on one line
     /// (`store error: context: root cause`). Use it wherever a bare

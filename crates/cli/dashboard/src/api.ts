@@ -310,7 +310,6 @@ export interface EarningsPeriod {
   from_unix: number;
   net_micro_usdc: number;
   gross_micro_usdc: number;
-  bytes_settled: number;
   settlements: number;
 }
 
@@ -348,10 +347,11 @@ export interface EarningsResponse {
 /**
  * Where an operator stands in the registry this epoch. `origin` is a
  * registered operator with no run that is backed or seated in a namespace:
- * participation is optional for an origin.
+ * participation is optional for an origin. `no_run` is a registered operator
+ * with no run that is lapsed, or an origin whose seats could not be read.
  */
 export type Participation =
-  "unregistered" | "participating" | "joining" | "origin" | "lapsed";
+  "unregistered" | "participating" | "joining" | "origin" | "lapsed" | "no_run";
 
 /**
  * The operator's seat in the registry: its TOKEN deposit, the per-epoch
@@ -363,14 +363,16 @@ export interface SeatView {
   registered: boolean;
   participation: Participation;
   participating: boolean;
-  /** Registered with no run, and no origin. */
+  /** Registered with no run, and no origin; false for `no_run`. */
   lapsed: boolean;
-  /** Backed or seated in a namespace, whether or not it participates. */
+  /** Known to be backed or seated in a namespace, participating or not. */
   origin: boolean;
   /** The namespaces the node config gives an origin backend for. */
   backed_namespaces: number[];
-  /** The namespaces that seat the operator on-chain. */
-  seated_namespaces: number[];
+  /** The namespaces that seat the operator on-chain; null when unread. */
+  seated_namespaces: number[] | null;
+  /** Why `seated_namespaces` is null; null otherwise. */
+  seats_unread_reason: string | null;
   /** The first epoch of the current run; null with no run. */
   participating_since: number | null;
   deposit_base: string;

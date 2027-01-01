@@ -1,8 +1,8 @@
 //! Disk & cache-budget group. The eviction driver sizes the cache to real free
 //! disk: each tick it clamps the effective ceiling to
 //! `min(cache_size_mb, footprint + max(0, free - disk_headroom_mb))`, keeping
-//! `disk_headroom_mb` of the `cache_dir` volume free (ADR 040 §Free-disk-aware
-//! ceiling, #1930). So `cache_size_mb` is an upper bound and a large value is
+//! `disk_headroom_mb` of the `cache_dir` volume free, and at least
+//! [`LOW_DISK_FLOOR_BYTES`] (ADR 040 §Free-disk-aware ceiling, #1930). So `cache_size_mb` is an upper bound and a large value is
 //! expected — free disk, not the budget, normally binds. This group is the
 //! pre-boot advisory: it checks the volume and `disk_headroom_mb` leave room for
 //! a useful cache before the node starts and the reactive clamp takes over.
@@ -12,6 +12,7 @@
 
 use std::path::Path;
 
+use decdn_cache::{LOW_DISK_FLOOR_BYTES, headroom_bytes};
 use decdn_common::config::ResolvedConfig;
 use decdn_common::disk::statvfs_target;
 
@@ -70,6 +71,19 @@ pub(crate) fn evaluate_disk(
         gib(fs_total),
     );
 
+    // Below the floor the node stores nothing, whatever the headroom says.
+    if fs_avail < LOW_DISK_FLOOR_BYTES {
+        return base(
+            Severity::Warn,
+            "free disk is low: the node refuses cache misses".into(),
+            data,
+            Some(
+                "free disk space until 2 GiB are available, or move cache.cache_dir to a larger \
+                 volume"
+                    .into(),
+            ),
+        );
+    }
     // Headroom at or above the entire volume can never be satisfied: the
     // effective ceiling is pinned to the footprint forever, so the cache can
     // never hold anything. A misconfiguration worth surfacing, but the node
@@ -95,11 +109,13 @@ pub(crate) fn evaluate_disk(
             Severity::Warn,
             "little room for the cache above the disk headroom".into(),
             data,
-            Some(
+            Some(if headroom_bytes > LOW_DISK_FLOOR_BYTES {
                 "free disk space, lower cache.disk_headroom_mb, or move cache.cache_dir to a \
                  larger volume"
-                    .into(),
-            ),
+                    .into()
+            } else {
+                "free disk space, or move cache.cache_dir to a larger volume".into()
+            }),
         );
     }
     base(
@@ -114,7 +130,7 @@ pub(crate) fn evaluate_disk(
 pub(crate) fn check_disk(report: &mut Report, cfg: &ResolvedConfig, live_footprint: Option<u64>) {
     let cache_dir = &cfg.cache.cache_dir;
     let budget = cfg.cache.cache_size_mb.saturating_mul(BYTES_PER_MB);
-    let headroom = cfg.cache.disk_headroom_mb.saturating_mul(BYTES_PER_MB);
+    let headroom = headroom_bytes(cfg.cache.disk_headroom_mb);
 
     // headroom vs free disk (needs statvfs on an existing dir; fall back to the
     // nearest existing ancestor when cache_dir does not exist yet).
@@ -127,7 +143,8 @@ pub(crate) fn check_disk(report: &mut Report, cfg: &ResolvedConfig, live_footpri
                 space.avail,
                 live_footprint.unwrap_or(0),
             ));
-            // A single max-size blob larger than free disk can fill the volume.
+            // A fill of a max-size blob larger than free disk stops at the low-disk
+            // floor, so the node never holds that blob whole.
             let max_blob = cfg.cache.max_blob_size_mb.saturating_mul(BYTES_PER_MB);
             if max_blob > space.avail {
                 report.push(Finding {

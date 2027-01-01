@@ -288,6 +288,12 @@ pub struct BlockchainConfig {
     /// at the cost of more capital locked. Absent => default (10 USDC =
     /// `10_000_000`). Must be nonzero (the pool's `openPool` reverts on a zero
     /// deposit).
+    ///
+    /// Size a client's to at least 1.25 times what a node needs to serve, which
+    /// is the sum of its refundable floor `M` and the price of one chunk: a
+    /// client's recovery step tops up only a shortfall of at least a fifth of
+    /// this deposit (ADR 003 § Deposit Economics). The daemon's step tops up
+    /// any shortfall.
     pub buyer_working_deposit_micro_usdc: Option<u64>,
     /// Whether to issue an unlimited (max) USDC approval for the
     /// `PaymentPool` contract so the buyer path can join a pool (#744).
@@ -304,9 +310,9 @@ pub struct BlockchainConfig {
     /// function of the safety factor `k`, the price per bandwidth-time `ρ`, the
     /// aggregate bandwidth `B` the pool is defended against, and the detection
     /// delay `Δ`). The node stops serving a pool once its remaining on-chain
-    /// balance minus `M` can no longer cover the next credit window, so a buyer
-    /// that drains its pool balance cannot leave the node's already-delivered,
-    /// not-yet-redeemed bytes stranded. Absent => default (1 USDC =
+    /// balance minus `M` can no longer cover the next credit window, so the
+    /// reserve still pays the claims it has not redeemed. `M` reserves pool
+    /// balance only, not a signer's cap room, which every provider shares. Absent => default (1 USDC =
     /// `1_000_000` `µUSDC`), a conservative static value at the redeem-threshold
     /// scale; sizing this precisely per ADR 003 is governance/ops policy, not a
     /// build-time constant.
@@ -367,9 +373,10 @@ pub struct CacheConfig {
     /// `cache_dir` volume, defended against *any* process, not just this cache
     /// (#1930). Absent => [`crate::config::DEFAULT_DISK_HEADROOM_MB`] (8192, 8
     /// GiB). Each tick the effective ceiling is
-    /// `footprint + max(0, free_disk - disk_headroom_mb)`, capped by
+    /// `footprint + max(0, free_disk - headroom)`, capped by
     /// [`Self::cache_size_mb`]; below the headroom the driver evicts to claw disk
-    /// back. `0` opts out of the disk clamp (only `cache_size_mb` binds). A slow
+    /// back. A value below 2 GiB, `0` included, keeps 2 GiB: below that much free
+    /// disk the node stores nothing and refuses cache misses. A slow
     /// soft-evict/GC cycle means the margin is defended reactively, so keep it
     /// comfortably above one GC interval's worth of writes.
     pub disk_headroom_mb: Option<u64>,
@@ -378,12 +385,12 @@ pub struct CacheConfig {
     /// the rest from the origin without storing it. A pull-through serves a
     /// range at any offset of a larger blob while the bytes held for it fit.
     pub max_blob_size_mb: Option<u64>,
-    /// Buyer-side ABSOLUTE per-MB rate ceiling for paid pulls (#1375), in the same
-    /// per-MB units as the wire `StreamResponse.rate_per_mb`. Absent / `0` =
-    /// unlimited. Bounds what this node, as a BUYER on a cache-miss pull, will
-    /// accept a provider to quote — on top of the always-applied bound to the
-    /// rate the chosen candidate quoted at discovery. This is a buyer-side
-    /// ceiling; the node never bounds its own sell rate.
+    /// The most this node pays another node per MB on a cache-miss pull (ADR 041),
+    /// in the same units as the wire `StreamResponse.rate_per_mb`. Absent =>
+    /// `payment.rate_per_mb`, so the node never pays more than it charges. An
+    /// explicit value wins, higher or lower; `0` buys only from a node that
+    /// quotes this one zero. A pull is also bound by the rate its candidate
+    /// quoted at discovery.
     pub max_rate_per_mb: Option<u64>,
     /// Single origin backend for cache pull-through (#437). Absent =>
     /// no origin (unless [`Self::origins`] is set); the node serves only
@@ -644,11 +651,13 @@ pub struct CacheConfig {
     pub node_pull_stall_window_sec: Option<u64>,
     /// Minimum sustained upstream throughput in bytes per second over
     /// [`Self::node_pull_stall_window_sec`] (#1797). Absent =>
-    /// [`crate::config::DEFAULT_NODE_PULL_MIN_THROUGHPUT_BPS`] (4096). A stream whose
+    /// [`crate::config::DEFAULT_NODE_PULL_MIN_THROUGHPUT_BPS`] (65536). A stream whose
     /// throughput stays below this floor for a full window is abandoned — catching both a
     /// wedged upstream (throughput to zero) and a slow drip (a trickle that never trips a
-    /// bare idle timeout). `0` disables the throughput test and leaves pure idle detection:
-    /// at least one byte per window.
+    /// bare idle timeout). With no other source, the pull ends, the requester's stream ends
+    /// early, and the node does not ask that upstream for the hash again for 30 s. `0`
+    /// disables the throughput test and leaves pure idle detection: at least one byte per
+    /// window.
     ///
     /// It also sets the average throughput each own-origin range-pull read must sustain
     /// after the [`Self::node_pull_stall_window_sec`] head start (ADR 037). A read past that
@@ -670,10 +679,6 @@ pub struct CacheConfig {
     /// [`Self::eviction_policy`] or [`Self::admission_policy`] is `"tinylfu"`;
     /// otherwise unused. Absent => every field defaults.
     pub tinylfu: Option<TinyLfuConfig>,
-    /// Refuse-to-serve economics tuning (ADR 041): the margin policy, its
-    /// discount, and per-source speculative-warming allowance. Absent =>
-    /// every field defaults.
-    pub serve_economics: Option<ServeEconomicsConfig>,
 }
 
 /// W-TinyLFU tuning knobs (ADR 040). See [`CacheConfig::tinylfu`].
@@ -699,36 +704,6 @@ pub struct TinyLfuConfig {
     /// ages on a fixed observation-count window rather than a wall-clock
     /// half-life.
     pub aging_halflife_sec: Option<u64>,
-}
-
-/// Refuse-to-serve economics tuning knobs (ADR 041). See
-/// [`CacheConfig::serve_economics`].
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ServeEconomicsConfig {
-    /// Refuse-to-serve policy selector. `"off"` or `"margin"`. Absent =>
-    /// [`crate::config::DEFAULT_SERVE_ECONOMICS_POLICY`] (`"margin"`). An
-    /// unrecognized name is rejected at config load rather than silently
-    /// falling back.
-    pub policy: Option<String>,
-    /// Discount applied to the sell price when deciding whether a
-    /// speculative pull clears its margin gate. Within `(0.0, 1.0]`. Absent
-    /// => [`crate::config::DEFAULT_SERVE_ECONOMICS_DISCOUNT_BPS`] (5000,
-    /// i.e. `0.5`).
-    pub discount: Option<f64>,
-    /// Maximum number of concurrent speculative-warming sources. `>= 1`.
-    /// Absent => [`crate::config::DEFAULT_SERVE_ECONOMICS_N_MAX`] (64).
-    pub n_max: Option<u32>,
-    /// Per-source speculative-warming allowance, in payment base units.
-    /// `> 0`. Absent =>
-    /// [`crate::config::DEFAULT_SERVE_ECONOMICS_WARMING_BUDGET`]
-    /// (5,000,000).
-    pub warming_budget: Option<u64>,
-    /// Per-source allowance refill rate, in payment base units per second.
-    /// `>= 0`; `0` disables time-based refill (allowance only resets on
-    /// restart or via the serve-vindicated upgrade). Absent =>
-    /// [`crate::config::DEFAULT_SERVE_ECONOMICS_WARMING_REFILL`] (58).
-    pub warming_refill: Option<u64>,
 }
 
 /// Origin backend selection (#437). Tagged on the inner `kind` field.

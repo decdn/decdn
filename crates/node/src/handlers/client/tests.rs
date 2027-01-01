@@ -18,13 +18,13 @@ const fn tpool_byte(byte: u8) -> PoolKey {
     tpool(B256::repeat_byte(byte))
 }
 
-/// A lane loaded from the store starts with every paid byte claimed: its paid
-/// bytes cover the signed bytes AND the chunks its chain proved, and no stream
+/// A lane loaded from the store starts with all its money claimed: what it is
+/// owed covers the signed amount AND the chunks its chain proved, and no stream
 /// of the new process may draw a payment made before the load (ADR 003 §
 /// Credit Window). Credit lives with the streams that claimed it.
 #[tokio::test]
 async fn a_loaded_lane_has_nothing_left_to_claim() {
-    use decdn_incentive::chain::{CHUNK_BYTES, preimage_at, root_from_seed};
+    use decdn_incentive::chain::{preimage_at, root_from_seed};
 
     let seed = B256::repeat_byte(0x5E);
     let lane = LaneState::hydrate(
@@ -34,7 +34,6 @@ async fn a_loaded_lane_has_nothing_left_to_claim() {
         U256::MAX,
         u64::MAX,
         U256::from(3_000u64),
-        U256::from(3 * CHUNK_BYTES),
         Some([9u8; 65]),
         decdn_incentive::LaneChain {
             chain_root: root_from_seed(seed),
@@ -43,8 +42,7 @@ async fn a_loaded_lane_has_nothing_left_to_claim() {
             tip: preimage_at(seed, 5),
         },
     );
-    let owed_bytes = lane.owed_bytes();
-    assert_eq!(owed_bytes, U256::from(8 * CHUNK_BYTES));
+    assert_eq!(lane.owed(), U256::from(8_000u64));
 
     let store = Arc::new(decdn_incentive::store::MemoryPoolStateStore::new());
     store.record(&lane).expect("record the seeded lane");
@@ -56,16 +54,10 @@ async fn a_loaded_lane_has_nothing_left_to_claim() {
         .get(&tid(lane.key()))
         .map(|e| Arc::clone(e.value()))
         .expect("the handler loads the stored lane");
-    let mut guard = loaded.lock().await;
-    assert_eq!(guard.paid_bytes, owed_bytes);
-    assert_eq!(
-        guard.unclaimed(),
-        0,
-        "a loaded lane holds no unclaimed payment"
-    );
-    assert_eq!(
-        guard.claim(CHUNK_BYTES),
-        0,
+    let guard = loaded.lock().await;
+    assert_eq!(guard.claimed, lane.owed());
+    assert!(
+        !guard.covers(&guard.state, U256::from(1u64)),
         "a proof replayed after the load claims nothing"
     );
 }
@@ -384,7 +376,6 @@ async fn distinct_lanes_register_resolve_and_forget_concurrently() {
             U256::from(1_000_000u64),
             u64::MAX,
             U256::ZERO,
-            U256::ZERO,
             None,
             decdn_incentive::LaneChain::NONE,
         );
@@ -506,7 +497,6 @@ async fn lane_count_gauge_tracks_the_live_map() {
         U256::from(10u64),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     );
@@ -558,7 +548,6 @@ async fn lane_gauge_matches_live_count_after_concurrent_register_and_remove() {
                 lane.provider,
                 U256::from(10u64),
                 u64::MAX,
-                U256::ZERO,
                 U256::ZERO,
                 None,
                 decdn_incentive::LaneChain::NONE,
@@ -622,7 +611,6 @@ async fn concurrent_first_streams_on_one_lane_count_it_once() {
                 lane.provider,
                 U256::from(10u64),
                 u64::MAX,
-                U256::ZERO,
                 U256::ZERO,
                 None,
                 decdn_incentive::LaneChain::NONE,
@@ -724,7 +712,6 @@ async fn a_lane_registered_during_its_drop_keeps_its_store_row() {
         U256::from(10u64),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     );
@@ -775,7 +762,6 @@ async fn a_lane_registered_while_forget_lane_drops_it_keeps_its_store_row() {
         Address::repeat_byte(0x23),
         U256::from(10u64),
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
@@ -843,7 +829,6 @@ async fn racing_first_streams_record_the_fresh_lane_once() {
                 U256::from(10u64),
                 u64::MAX,
                 U256::ZERO,
-                U256::ZERO,
                 None,
                 decdn_incentive::LaneChain::NONE,
             );
@@ -910,6 +895,7 @@ fn the_funding_refusals_are_unfunded() {
     for reason in [
         ServeRejectReason::InsufficientDeposit,
         ServeRejectReason::SignerCapExhausted,
+        ServeRejectReason::SignerUnregistered,
         ServeRejectReason::CapabilityExpired,
         ServeRejectReason::PoolClosing { proven: true },
     ] {
@@ -944,7 +930,7 @@ async fn intake(
     pool_owner: Address,
     capability: &decdn_protocol::client::WireCapability,
 ) {
-    if let Some(lane) = handler
+    if let Ok(lane) = handler
         .verify_capability(
             deployment,
             pool_id,
@@ -1228,10 +1214,20 @@ struct IssuerPoolView {
     owner: Address,
     issuer: Address,
     valid_until: Option<u64>,
+    signer: decdn_incentive::payment_pool::SignerAuthorization,
 }
 
 #[async_trait::async_trait]
 impl crate::pool_view::PoolView for IssuerPoolView {
+    async fn signer_authorization(
+        &self,
+        _pool_id: B256,
+        _signer: Address,
+        _priority: crate::pool_view::ReadPriority,
+    ) -> Option<decdn_incentive::payment_pool::SignerAuthorization> {
+        Some(self.signer)
+    }
+
     async fn status(
         &self,
         pool_id: B256,
@@ -1295,6 +1291,7 @@ async fn intake_accepts_a_live_issuer_capability() {
             owner,
             issuer: issuer.address(),
             valid_until,
+            signer: decdn_incentive::payment_pool::SignerAuthorization::Unregistered,
         });
         let (handler, _dir) = handler_with_pool_view(&metrics, view).await;
         let lane = handler
@@ -1308,7 +1305,7 @@ async fn intake_accepts_a_live_issuer_capability() {
             )
             .await;
         assert_eq!(
-            lane.is_some(),
+            lane.is_ok(),
             dropped.is_none(),
             "issuer valid until {valid_until:?} at {now}"
         );
@@ -1316,13 +1313,178 @@ async fn intake_accepts_a_live_issuer_capability() {
     }
 }
 
-/// The funding gates of a capability-carrying request from `signer` on
-/// `pool_id`, against `handler`'s fixed-owner pool view.
+/// A lane this node holds is served while the pool holds a registration for its
+/// signer, or while the request presents a capability this node can still
+/// register. An issuer read that faults refuses as unconfirmed, never as a
+/// signer that cannot pay.
+#[tokio::test]
+async fn a_held_lane_with_no_registration_needs_a_live_capability() {
+    use decdn_incentive::payment_pool::SignerAuthorization::{Registered, Unregistered};
+
+    let registered = Registered {
+        cap: 1_000_000,
+        expiry: u64::MAX,
+        spent: 0,
+    };
+    let active = Some(u64::MAX);
+    let revoked = Some(1_900_000_000);
+    let unpaid = Some("signer_unregistered");
+    for (name, valid_until, presents, signer_auth, refused) in [
+        ("active issuer", active, true, Unregistered, None),
+        ("revoked issuer", revoked, true, Unregistered, unpaid),
+        ("no capability", active, false, Unregistered, unpaid),
+        (
+            "issuer read faulted",
+            None,
+            true,
+            Unregistered,
+            Some("pool_unconfirmed"),
+        ),
+        ("registered, revoked", revoked, true, registered, None),
+        ("registered, no capability", active, false, registered, None),
+    ] {
+        let metrics = Arc::new(Metrics::new());
+        let issuer = PrivateKeySigner::random();
+        let view = Arc::new(IssuerPoolView {
+            owner: Address::repeat_byte(0x0A),
+            issuer: issuer.address(),
+            valid_until,
+            signer: signer_auth,
+        });
+        let (handler, _dir) = handler_with_pool_view(&metrics, view).await;
+        let pool_id = B256::repeat_byte(0x7e);
+        let signer = Address::repeat_byte(0x17);
+        let expiry = handler.coarse_clock.unix_seconds() + 86_400;
+        let grant = Capability {
+            signer,
+            spending_cap: 1_000_000,
+            pool_id,
+            expiry,
+        }
+        .sign(&issuer, &TEST_DEPLOYMENT.voucher_domain())
+        .expect("sign capability");
+        let owner_sig = grant.signature.as_bytes();
+        let mut lane = LaneState::hydrate(
+            pool_id,
+            signer,
+            handler.eth_signer.address(),
+            U256::from(1_000_000u64),
+            expiry,
+            U256::from(1u64),
+            Some([9u8; 65]),
+            decdn_incentive::LaneChain::NONE,
+        );
+        lane.owner_sig = Some(owner_sig);
+        handler
+            .register_lane(TEST_DEPLOYMENT, lane)
+            .expect("register lane");
+        let capability = presents.then(|| decdn_protocol::client::WireCapability {
+            spending_cap: 1_000_000,
+            expiry,
+            owner_signature: owner_sig.to_vec(),
+        });
+        let outcome = funding_gates_with_capability(&handler, pool_id, signer, capability).await;
+        assert_eq!(
+            outcome.err().map(super::outcome::refusal_reason),
+            refused,
+            "{name}"
+        );
+    }
+}
+
+/// A lane keeps its own capability when a request presents one with a lower cap
+/// or expiry, or one inside the expiry margin. The node then lands the lane's
+/// capability, so for an unregistered signer that one decides: the request is
+/// served while the lane's capability can still register.
+#[tokio::test]
+async fn a_capability_the_lane_does_not_take_rests_on_the_one_it_holds() {
+    use decdn_incentive::payment_pool::SignerAuthorization::Unregistered;
+
+    const CAP: u64 = 1_000_000;
+    const DAY: u64 = 86_400;
+    for (name, cap, lifetime, lane_issuer_active, refused) in [
+        ("a lower cap", CAP / 2, DAY, true, None),
+        ("an earlier expiry", CAP, DAY - 3_600, true, None),
+        (
+            "a lower cap and a later expiry",
+            CAP / 2,
+            DAY * 2,
+            true,
+            None,
+        ),
+        ("inside the expiry margin", CAP, 1, true, None),
+        (
+            "a lower cap, the lane's issuer inactive",
+            CAP / 2,
+            DAY,
+            false,
+            Some("signer_unregistered"),
+        ),
+    ] {
+        let metrics = Arc::new(Metrics::new());
+        let issuer = PrivateKeySigner::random();
+        let view = Arc::new(IssuerPoolView {
+            owner: Address::repeat_byte(0x0A),
+            issuer: issuer.address(),
+            valid_until: Some(u64::MAX),
+            signer: Unregistered,
+        });
+        let (handler, _dir) = handler_with_pool_view(&metrics, view).await;
+        let pool_id = B256::repeat_byte(0x7e);
+        let signer = Address::repeat_byte(0x17);
+        let now = handler.coarse_clock.unix_seconds();
+        let sign_terms = |spending_cap, expiry, by: &PrivateKeySigner| {
+            Capability {
+                signer,
+                spending_cap,
+                pool_id,
+                expiry,
+            }
+            .sign(by, &TEST_DEPLOYMENT.voucher_domain())
+            .expect("sign capability")
+            .signature
+            .as_bytes()
+        };
+        let lane_issuer = if lane_issuer_active {
+            issuer.clone()
+        } else {
+            PrivateKeySigner::random()
+        };
+        let mut lane = LaneState::hydrate(
+            pool_id,
+            signer,
+            handler.eth_signer.address(),
+            U256::from(CAP),
+            now + DAY,
+            U256::from(1u64),
+            Some([9u8; 65]),
+            decdn_incentive::LaneChain::NONE,
+        );
+        lane.owner_sig = Some(sign_terms(CAP, now + DAY, &lane_issuer));
+        handler
+            .register_lane(TEST_DEPLOYMENT, lane)
+            .expect("register lane");
+        let offered = decdn_protocol::client::WireCapability {
+            spending_cap: cap,
+            expiry: now + lifetime,
+            owner_signature: sign_terms(cap, now + lifetime, &issuer).to_vec(),
+        };
+        let outcome = funding_gates_with_capability(&handler, pool_id, signer, Some(offered)).await;
+        assert_eq!(
+            outcome.err().map(super::outcome::refusal_reason),
+            refused,
+            "{name}"
+        );
+    }
+}
+
+/// The funding gates of a request from `signer` on `pool_id` that carries
+/// `capability`, if any, against `handler`'s fixed-owner pool view.
 async fn funding_gates_with_capability(
     handler: &ClientHandler,
     pool_id: B256,
     signer: Address,
-    capability: decdn_protocol::client::WireCapability,
+    capability: impl Into<Option<decdn_protocol::client::WireCapability>>,
 ) -> Result<super::admission::Funding, ServeRejectReason> {
     let req = decdn_protocol::client::StreamRequest {
         hash: [0x42; 32],
@@ -1334,7 +1496,7 @@ async fn funding_gates_with_capability(
         timestamp_us: 0,
     };
     let ext = decdn_protocol::client::StreamRequestExt {
-        capability: Some(capability),
+        capability: capability.into(),
         ..Default::default()
     };
     let lane_key = LaneKey {
@@ -1677,7 +1839,6 @@ async fn only_a_lane_that_has_paid_reads_first() {
                 U256::from(1_000_000u64),
                 expiry,
                 U256::from(amount),
-                U256::ZERO,
                 held.voucher.map(|_| [9u8; 65]),
                 chain,
             );
@@ -1905,7 +2066,6 @@ async fn a_later_expiry_serves_a_lane_whose_capability_ran_out() {
         U256::from(1_000_000u64),
         now,
         U256::from(500u64),
-        U256::from(1_000u64),
         Some([9u8; 65]),
         decdn_incentive::LaneChain::NONE,
     );
@@ -1938,8 +2098,8 @@ async fn a_later_expiry_serves_a_lane_whose_capability_ran_out() {
     let state = lane.lock().await.state.clone();
     assert_eq!(state.expiry, expiry);
     assert_eq!(
-        (state.last_amount(), state.last_bytes_delivered()),
-        (U256::from(500u64), U256::from(1_000u64)),
+        state.last_amount(),
+        U256::from(500u64),
         "the voucher watermark stays (#527)"
     );
 }
@@ -1966,7 +2126,6 @@ async fn old_unpaid_lanes_are_dropped() {
             U256::from(1_000_000u64),
             u64::MAX,
             U256::from(amount),
-            U256::ZERO,
             voucher.map(|_| [9u8; 65]),
             chain,
         )
@@ -2065,7 +2224,6 @@ async fn an_unpaid_lane_loaded_from_disk_is_dropped_at_any_age_limit() {
         U256::from(1_000_000u64),
         u64::MAX,
         U256::ZERO,
-        U256::ZERO,
         Some([9u8; 65]),
         decdn_incentive::LaneChain::opened(B256::repeat_byte(0x77), U256::from(5u64)),
     );
@@ -2090,7 +2248,6 @@ fn chain_lane(amount: u64, chunks: u8) -> LaneState {
         U256::from(1_000_000u64),
         u64::MAX,
         U256::from(amount),
-        U256::ZERO,
         Some([9u8; 65]),
         decdn_incentive::LaneChain {
             verified_index: chunks,
@@ -3119,11 +3276,9 @@ async fn lane_activity_clock_ages_reports_stamped_and_omits_unstamped() {
                 U256::MAX,
                 u64::MAX,
                 U256::ZERO,
-                U256::ZERO,
                 None,
                 decdn_incentive::LaneChain::NONE,
             ),
-            paid_bytes: U256::ZERO,
             claimed: U256::ZERO,
             last_voucher_at: AtomicU64::new(stamp),
             registered_at: 0,
@@ -3377,7 +3532,8 @@ async fn a_suspended_namespace_serves_under_another_namespaces_attestation() -> 
 }
 
 /// A hash the node is asked to serve with no attestation held is refused and
-/// marked wanted, so the refresh task looks one up in the DHT.
+/// queued for a refresh, which also asks the origins of the request's
+/// namespace.
 #[tokio::test]
 async fn an_unattested_hash_is_refused_and_wanted() {
     use crate::dht::attestation::test_support::verifier;
@@ -3390,34 +3546,47 @@ async fn an_unattested_hash_is_refused_and_wanted() {
     let (handler, _dir) =
         handler_for_tests_with(&metrics, U256::ZERO, Some(Arc::clone(&store))).await;
     let hash = Hash::new(b"held with no attestation");
-    assert!(!handler.attested(hash, [0; 32]).await);
+    let namespace = [7; 32];
+    assert!(!handler.attested(hash, namespace).await);
     let now = crate::handlers::timestamp_skew::now_us();
-    assert_eq!(store.wanted_due(now, 8), vec![*hash.as_bytes()]);
+    let due = store.claim_requested(now).expect("queued");
+    assert_eq!(due.hash, *hash.as_bytes());
+    assert_eq!(due.namespaces, vec![(namespace, None)]);
 }
 
 // ---------------------------------------------------------------------------
-// Stream claims (ADR 003 § Credit Window): `LaneDeliveryState::claim` on a lone
-// delivery state, no handler or wire involved.
+// Stream claims (ADR 003 § Credit Window): `LaneDeliveryState::covers` and its
+// moves on a lone delivery state, no handler or wire involved.
 // ---------------------------------------------------------------------------
 
-const MIB: u64 = 1 << 20;
-
-/// A delivery state over a fresh lane that has since been paid `paid` bytes.
+/// A delivery state over a fresh lane that has since been paid `paid` base
+/// units.
 fn paid_lane(paid: u64) -> LaneDeliveryState {
-    let state = LaneState::hydrate(
-        B256::repeat_byte(0x21),
-        Address::repeat_byte(0x33),
-        Address::repeat_byte(0x55),
-        U256::MAX,
-        u64::MAX,
-        U256::ZERO,
-        U256::ZERO,
-        None,
-        decdn_incentive::LaneChain::NONE,
-    );
-    let mut lane = LaneDeliveryState::hydrated(state, 0);
-    lane.paid_bytes = U256::from(paid);
+    let at = |amount: u64| {
+        LaneState::hydrate(
+            B256::repeat_byte(0x21),
+            Address::repeat_byte(0x33),
+            Address::repeat_byte(0x55),
+            U256::MAX,
+            u64::MAX,
+            U256::from(amount),
+            (amount > 0).then_some([9u8; 65]),
+            decdn_incentive::LaneChain::NONE,
+        )
+    };
+    let mut lane = LaneDeliveryState::hydrated(at(0), 0);
+    lane.commit(at(paid), U256::ZERO);
     lane
+}
+
+/// Claim `cost` for one stream on the lane as it stands, if it is there.
+fn claim(lane: &mut LaneDeliveryState, cost: u64) -> bool {
+    let (state, cost) = (lane.state.clone(), U256::from(cost));
+    let covered = lane.covers(&state, cost);
+    if covered {
+        lane.commit(state, cost);
+    }
+    covered
 }
 
 /// Each stream's claim is granted out of what the lane paid and no stream has
@@ -3425,64 +3594,77 @@ fn paid_lane(paid: u64) -> LaneDeliveryState {
 /// from one stream to another.
 #[test]
 fn claims_split_a_lane_payment_in_any_arrival_order() {
-    // Stream B's later reveal folds A's chunk into the lane's paid bytes before
+    // Stream B's later reveal folds A's chunk into the lane's money before
     // A's own reveal arrives. Each still claims its own one chunk.
-    let mut lane = paid_lane(2 * MIB);
-    assert_eq!(lane.claim(MIB), MIB, "B claims its chunk");
-    assert_eq!(
-        lane.claim(MIB),
-        MIB,
+    let mut lane = paid_lane(200);
+    assert!(claim(&mut lane, 100), "B claims its chunk");
+    assert!(
+        claim(&mut lane, 100),
         "A's late reveal still claims its chunk"
     );
-    assert_eq!(lane.unclaimed(), 0);
+    assert!(!claim(&mut lane, 1), "nothing is left");
 }
 
-/// A replayed or overstated claim draws only what the lane has paid and no
-/// stream has claimed, never more than the lane's payment in total.
+/// A replayed or overstated claim finds only what the lane has paid and no
+/// stream has claimed, and takes nothing when that falls short.
 #[test]
 fn a_claim_never_draws_past_the_lane_payment() {
-    let mut lane = paid_lane(MIB + MIB / 2);
-    assert_eq!(lane.claim(MIB), MIB);
-    assert_eq!(lane.claim(MIB), MIB / 2, "only what is left unclaimed");
-    assert_eq!(lane.claim(MIB), 0, "a replay claims nothing");
-    assert_eq!(lane.claim(u64::MAX), 0, "nor does an overstated share");
+    let mut lane = paid_lane(150);
+    assert!(claim(&mut lane, 100));
+    assert!(!claim(&mut lane, 100), "a replay finds half its price");
+    assert!(claim(&mut lane, 50), "the short claim took nothing");
+    assert!(!claim(&mut lane, u64::MAX), "nor does an overstated share");
 }
 
 /// The credit a refused stream returns is the lane's to grant again, once.
 #[test]
 fn an_unclaimed_credit_is_granted_once_more() {
-    let mut lane = paid_lane(2 * MIB);
-    assert_eq!(lane.claim(MIB), MIB, "the stream that keeps its credit");
-    assert_eq!(lane.claim(MIB), MIB, "the stream the node refuses");
-    lane.unclaim(MIB);
-    assert_eq!(lane.claim(u64::MAX), MIB, "only the returned credit");
-    assert_eq!(lane.claim(MIB), 0);
+    let mut lane = paid_lane(200);
+    assert!(claim(&mut lane, 100), "the stream that keeps its credit");
+    assert!(claim(&mut lane, 100), "the stream the node refuses");
+    lane.unclaim(U256::from(100u64));
+    assert!(!claim(&mut lane, 101), "only the returned credit");
+    assert!(claim(&mut lane, 100));
+    assert!(!claim(&mut lane, 1));
 }
 
 /// A proof that assigns nothing to its stream, such as an anchor voucher,
 /// claims nothing and leaves the payment for the stream it pays.
 #[test]
 fn a_zero_share_claims_nothing() {
-    let mut lane = paid_lane(MIB);
-    assert_eq!(lane.claim(0), 0);
-    assert_eq!(lane.unclaimed(), MIB);
+    let mut lane = paid_lane(100);
+    assert!(claim(&mut lane, 0));
+    assert!(claim(&mut lane, 100));
 }
 
-/// A blob past `MAX_DISCOVERABLE_BLOB_BYTES` is served with a coverage the
-/// payer decodes: `full_coverage` cuts the bitmap at the wire bound, and the
-/// served answer still agrees with the signed body for any span.
+/// A stream's credit prices, in one sum, to what its proofs claimed one by one:
+/// whole chunks price exactly, and one residual rounds up once. So returning a
+/// refused stream's credit gives its lane back every base unit, and no more.
 #[test]
-fn full_coverage_of_a_blob_past_the_wire_bound_decodes() -> anyhow::Result<()> {
-    use decdn_protocol::coverage::{MAX_COVERAGE_BYTES, MAX_DISCOVERABLE_BLOB_BYTES};
+fn a_returned_credit_prices_to_what_its_proofs_claimed() {
+    for rate in [1u64, 7, 999, 1_000_003] {
+        for residual in [0u64, 1, CHUNK_BYTES / 3, CHUNK_BYTES - 1] {
+            for chunks in 0u64..4 {
+                let claimed = U256::from(chunks) * min_payment(CHUNK_BYTES, rate)
+                    + min_payment(residual, rate);
+                assert_eq!(
+                    min_payment(chunks * CHUNK_BYTES + residual, rate),
+                    claimed,
+                    "rate {rate}, {chunks} chunks + {residual}"
+                );
+            }
+        }
+    }
+}
 
-    let size = 10 * MAX_DISCOVERABLE_BLOB_BYTES;
+/// A blob of any size is served with a coverage of one range, and the served
+/// answer agrees with the signed body for any span.
+#[test]
+fn full_coverage_of_a_huge_blob_is_one_range() -> anyhow::Result<()> {
+    let size = 1 << 58;
     let coverage = super::fill::full_coverage(size);
+    anyhow::ensure!(coverage.ranges().len() == 1);
     let encoded = postcard::to_allocvec(&coverage)?;
-    anyhow::ensure!(
-        encoded.len() <= MAX_COVERAGE_BYTES + 2,
-        "{} B",
-        encoded.len()
-    );
     let decoded: decdn_protocol::Coverage = postcard::from_bytes(&encoded)?;
     let ext = decdn_protocol::client::StreamResponseExt::served(
         decdn_protocol::SizeProof::new(size, Vec::new())?,
@@ -3673,7 +3855,6 @@ async fn a_capability_that_waits_out_a_drop_registers_a_fresh_lane() {
         lane.provider,
         lane.cap + U256::from(1u64),
         u64::MAX,
-        U256::ZERO,
         U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,

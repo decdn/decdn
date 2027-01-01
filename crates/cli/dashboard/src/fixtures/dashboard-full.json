@@ -319,21 +319,18 @@
           "from_unix": 1792913600,
           "net_micro_usdc": 120000,
           "gross_micro_usdc": 133333,
-          "bytes_settled": 120000000,
           "settlements": 3
         },
         "last_7d": {
           "from_unix": 1792395200,
           "net_micro_usdc": 910000,
           "gross_micro_usdc": 1011111,
-          "bytes_settled": 910000000,
           "settlements": 3
         },
         "since_ledger_start": {
           "from_unix": 1790000000,
           "net_micro_usdc": 4400000,
           "gross_micro_usdc": 4888888,
-          "bytes_settled": 4400000000,
           "settlements": 3
         },
         "since": null,
@@ -392,6 +389,7 @@
         "origin": false,
         "backed_namespaces": [],
         "seated_namespaces": [],
+        "seats_unread_reason": null,
         "participating_since": 2960,
         "deposit_base": "1300250000000000000000",
         "rate_base": "500000000000000000",

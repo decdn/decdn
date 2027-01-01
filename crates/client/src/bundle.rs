@@ -75,7 +75,7 @@ pub use crate::lane_sources::FaultContext;
 /// The directory under the output root where a pull stages the blobs it
 /// fetches: the run's download store (`store/`, one for every entry) while a
 /// blob is in flight, and `<hex>` once it is verified and before it lands at
-/// its paths.
+/// its paths. A pull refuses a symbolic link here, or in the store.
 pub const STAGING_DIR: &str = ".decdn-partial";
 
 /// The largest bundle manifest a pull fetches, in bytes. A manifest fetch
@@ -986,7 +986,9 @@ impl BundlePuller {
     /// The bytes gather in a store beside `dest` (`<dest>.decdn`), which a
     /// later fetch to the same `dest` resumes, as `decdn get` does, and which
     /// is removed once the blob is whole. A `dest` that already holds the blob
-    /// is left as it is. Any other file there is replaced.
+    /// is left as it is. Any other file there is replaced. So is a link, and the
+    /// file it names stays as it is. A store that is a symbolic link, or that
+    /// holds one, is refused before any node is asked.
     ///
     /// A fired `cancel` ends the fetch [`BundleEnd::Interrupted`] with its
     /// store closed, so another fetch can resume it at once. A fetch that does

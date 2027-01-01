@@ -336,9 +336,7 @@ impl ClientHandler {
     /// framing fault — is the operator's only signal that a delivery was
     /// abandoned, since the client only ever sees a short stream. It logs at
     /// `error!` and bumps `decdn_serve_stream_node_fault_total`, so the rate is
-    /// alertable rather than only greppable. A client payment fault
-    /// ([`ClientPaymentFault`](super::wire::ClientPaymentFault)) is a rejected
-    /// voucher and bumps `decdn_serve_stream_voucher_rejected_total`. A
+    /// alertable rather than only greppable. A
     /// peer-attributable error ([`PeerFault`](super::wire::PeerFault)) is a peer
     /// that left or broke the protocol: `decdn_serve_stream_client_abandoned_total`
     /// when the serve loop tagged it [`PaidProgress`](super::wire::PaidProgress),
@@ -834,6 +832,24 @@ impl ClientHandler {
             self.metrics.serve_cache_miss();
             request_class = RequestClass::CacheMiss;
 
+            // A fill stores what it pulls, and on a low disk the store takes no
+            // more bytes. So no miss passes, not even one that this node's own
+            // origin holds: "not now", as any other shed of miss work. The answer
+            // still names the blocks the node holds, which it serves.
+            if self.cache.is_low_disk() {
+                self.metrics.load_shed_refused_low_disk();
+                let coverage = self.miss_coverage(hash, &req).await;
+                return self
+                    .respond_refusal(
+                        &mut send,
+                        &req,
+                        ServeRejectReason::LoadShedMiss,
+                        rate_per_mb,
+                        coverage,
+                    )
+                    .await;
+            }
+
             // The fault latch (#1129): declared before the first tier so every
             // tier's `CacheError::Store` lands in it.
             let mut fault_seen = false;
@@ -957,10 +973,13 @@ impl ClientHandler {
                 }
             }
 
-            // The network miss path (ADR 005 § Discovery opens) runs only for a
+            // The network miss path (ADR 005 § Pull-through) runs only for a
             // requester that is not a participating operator: a node that pulls
             // for another node would chain proxies and close pull loops among
-            // partial holders. A participating operator, and any requester of a
+            // partial holders. The address the requester's binding proved
+            // decides, with the NodeId that address claims: a node binds each
+            // upstream open, and a NodeId claim alone is any operator's
+            // statement. A participating operator, and any requester of a
             // node with no pull-through wired, get a refusal at once, with no
             // pool, chain or upstream work: `NotFound`, or `InternalError` when
             // the own-origin probe above hit a fault (#1129). The refusal
@@ -969,7 +988,10 @@ impl ClientHandler {
             // blocks.
             let no_miss_path = match self.pull_through_origin.as_ref() {
                 None => Err(MissPath::NoPullThrough),
-                Some(origin) if origin.is_participating(client_node_id.0) => {
+                Some(origin)
+                    if verified_client
+                        .is_some_and(|op| origin.is_participating(&op, client_node_id.0)) =>
+                {
                     Err(MissPath::ParticipatingRequester)
                 }
                 Some(origin) => Ok(origin),
@@ -1181,7 +1203,9 @@ pub(super) fn range_out_of_bounds(byte_offset: u64, byte_len: u64, total_bytes: 
 /// [`ServeRejectReason::PoolUnconfirmed`]. A registration at or past its expiry
 /// at `now` refuses as [`ServeRejectReason::CapabilityExpired`]. A live
 /// registration whose headroom cannot pay `floor_micro` refuses as
-/// [`ServeRejectReason::SignerCapExhausted`]. `None` from this function admits.
+/// [`ServeRejectReason::SignerCapExhausted`]. `None` from this function passes
+/// the gate; `funding_gates` still refuses an unregistered signer that no
+/// capability can register.
 pub(super) fn signer_refusal(
     auth: Option<SignerAuthorization>,
     floor_micro: U256,

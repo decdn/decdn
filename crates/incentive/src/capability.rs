@@ -39,22 +39,31 @@ mod sol_types {
 
 use sol_types::Capability as CapabilitySol;
 
+/// The largest cap a registration holds, in token base units: the contract
+/// stores the cap in 48 bits (about $281 million) and lands a larger one as
+/// this.
+pub const MAX_REGISTERED_CAP: u64 = (1 << 48) - 1;
+
+/// The latest expiry a registration holds, in Unix seconds (the year 2106): the
+/// contract stores the expiry in 32 bits and lands a later one as this.
+pub const MAX_REGISTERED_EXPIRY: u64 = (1 << 32) - 1;
+
 /// A pool owner's spending grant in its unsigned form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capability {
     /// The address the owner delegates spend to — the voucher-signing key.
     pub signer: Address,
     /// Maximum cumulative amount (token base units) the `signer` may spend
-    /// against `pool_id` under this grant. A `u64` to match the
-    /// `PaymentPool.spendingCap` storage/calldata width exactly; the EIP-712
-    /// type-string still hashes it as a `uint256` word (the signing hash widens
-    /// it with `U256::from`).
+    /// against `pool_id` under this grant. The EIP-712 type-string hashes it as
+    /// a `uint256` word (the signing hash widens it with `U256::from`). It
+    /// registers as at most [`MAX_REGISTERED_CAP`].
     pub spending_cap: u64,
     /// The pool this capability draws from — the on-chain `PaymentPool`
     /// deposit id.
     pub pool_id: B256,
     /// Unix-seconds expiry. After it, vouchers under this capability are no
-    /// longer redeemable and the node stops accepting them.
+    /// longer redeemable and the node stops accepting them. It registers as at
+    /// most [`MAX_REGISTERED_EXPIRY`].
     pub expiry: u64,
 }
 
@@ -62,9 +71,9 @@ impl Capability {
     fn to_sol(&self) -> CapabilitySol {
         CapabilitySol {
             signer: self.signer,
-            // The contract hashes its `uint64 spendingCap` as a zero-padded
-            // `uint256` word (the type-string says `uint256`), so widening the
-            // `u64` here reproduces the contract's EIP-712 digest byte-for-byte.
+            // The contract hashes the signed cap as a `uint256` word (the
+            // type-string says `uint256`), so widening the `u64` here reproduces
+            // the contract's EIP-712 digest byte-for-byte.
             spendingCap: U256::from(self.spending_cap),
             poolId: self.pool_id,
             expiry: self.expiry,

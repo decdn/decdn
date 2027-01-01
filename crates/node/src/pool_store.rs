@@ -3,14 +3,14 @@
 //! Implements [`PoolStateStore`] against a set of `redb` database files under
 //! `<data_dir>`, one file per durable write family:
 //!
-//! - `lanes.redb` — seller lane frontier (`lane_state_v2`). Each record also
+//! - `lanes.redb` — seller lane frontier (`lane_state_v3`). Each record also
 //!   carries its lane's owner-signed capability material (`owner_sig`), so the
 //!   redeemer's registration payload lands in the same durable write as the
 //!   frontier it backs.
 //! - `settle.redb` — the settlement
-//!   ledger (`settlement_ledger_v2`): one row per landed `redeemMany`, read by
+//!   ledger (`settlement_ledger_v3`): one row per landed `redeemMany`, read by
 //!   `admin_v1_earnings`, with the time the ledger started recording
-//!   (`settlement_ledger_start_v1`), and the `redeemMany` hashes sent and not
+//!   (`settlement_ledger_start_v2`), and the `redeemMany` hashes sent and not
 //!   yet decoded (`sent_redeem_v1`).
 //! - `buyer.redb` — the buyer pool state and its owner index.
 //!
@@ -57,7 +57,7 @@
 //!
 //! See [`decdn_incentive::store`] for the trait contract and
 //! [ADR 003 §Off-chain voucher state persistence] for the protocol rule
-//! this implements: a node MUST advance `(last_amount, last_bytes_delivered)`
+//! this implements: a node MUST advance `last_amount` and the chain frontier
 //! for the lane before it continues delivery, and mirror the advance to disk on
 //! a background timer. Without the on-disk mirror a restart re-opens the lane at
 //! amount zero and a client can replay a previously-accepted voucher for a
@@ -160,7 +160,7 @@ const SANE_TRAILER_MAX_BYTES: usize = 256;
 /// `[u8; 100]`), so one deployment's lanes are one contiguous key range.
 /// Value: postcard-encoded [`StoredLaneState`] (variable length).
 const LANE_TABLE: TableDefinition<'_, &[u8; LANE_KEY_LEN], &[u8]> =
-    TableDefinition::new("lane_state_v2");
+    TableDefinition::new("lane_state_v3");
 
 /// redb table holding the settlement ledger (#2598): one row per `redeemMany`
 /// that paid, decoded from its receipt and read by `admin_v1_earnings`.
@@ -171,7 +171,7 @@ const LANE_TABLE: TableDefinition<'_, &[u8; LANE_KEY_LEN], &[u8]> =
 /// is chain order within each deployment. Value: postcard-encoded
 /// [`StoredSettlement`].
 const SETTLEMENT_LEDGER_TABLE: TableDefinition<'_, &[u8; SETTLEMENT_KEY_LEN], &[u8]> =
-    TableDefinition::new("settlement_ledger_v2");
+    TableDefinition::new("settlement_ledger_v3");
 
 /// redb table holding the time [`SETTLEMENT_LEDGER_TABLE`] started recording:
 /// the open of `settle.redb` that found no stamp (see
@@ -182,7 +182,7 @@ const SETTLEMENT_LEDGER_TABLE: TableDefinition<'_, &[u8; SETTLEMENT_KEY_LEN], &[
 ///
 /// One row, key [`SETTLEMENT_LEDGER_START_KEY`], value Unix seconds.
 const SETTLEMENT_LEDGER_START_TABLE: TableDefinition<'_, &str, u64> =
-    TableDefinition::new("settlement_ledger_start_v1");
+    TableDefinition::new("settlement_ledger_start_v2");
 
 /// The one key of [`SETTLEMENT_LEDGER_START_TABLE`].
 const SETTLEMENT_LEDGER_START_KEY: &str = "started_at";
@@ -241,7 +241,6 @@ struct StoredSettlement {
     landed_at_unix: u64,
     gross_micro_usdc: u64,
     net_micro_usdc: u64,
-    bytes_delivered: u64,
     operator: [u8; 20],
 }
 
@@ -253,7 +252,6 @@ impl StoredSettlement {
             landed_at_unix: row.landed_at_unix,
             gross_micro_usdc: row.gross_micro_usdc,
             net_micro_usdc: row.net_micro_usdc,
-            bytes_delivered: row.bytes_delivered,
             operator: row.operator.into(),
         }
     }
@@ -278,7 +276,6 @@ impl StoredSettlement {
             landed_at_unix: self.landed_at_unix,
             gross_micro_usdc: self.gross_micro_usdc,
             net_micro_usdc: self.net_micro_usdc,
-            bytes_delivered: self.bytes_delivered,
             operator: Address::from(self.operator),
         })
     }
@@ -393,7 +390,6 @@ fn lane_key_range(deployment: Deployment) -> ([u8; LANE_KEY_LEN], [u8; LANE_KEY_
 struct StoredLaneState {
     schema_version: u32,
     last_amount: [u8; 32],
-    last_bytes_delivered: [u8; 32],
     signature: Vec<u8>,
     cap: [u8; 32],
     expiry: u64,
@@ -441,7 +437,6 @@ impl From<&LaneState> for StoredLaneState {
         Self {
             schema_version: SUPPORTED_SCHEMA_VERSION,
             last_amount: state.last_amount().to_be_bytes(),
-            last_bytes_delivered: state.last_bytes_delivered().to_be_bytes(),
             signature: state.last_signature().map_or_else(Vec::new, |s| s.to_vec()),
             cap: state.cap.to_be_bytes(),
             expiry: state.expiry,
@@ -506,7 +501,6 @@ impl StoredLaneState {
             U256::from_be_bytes(self.cap),
             self.expiry,
             U256::from_be_bytes(self.last_amount),
-            U256::from_be_bytes(self.last_bytes_delivered),
             last_signature,
             LaneChain {
                 chain_root: B256::from(self.chain_root),
@@ -1187,40 +1181,26 @@ impl PoolStateStore for PersistentPoolStateStore {
     fn flush(&self) -> Result<(), StoreError> {
         // Drain the work-list, deduplicating: a lane touched N times since the
         // last flush sits in the queue N times, but we re-read its slot once.
-        let mut drained: HashSet<LaneKey> = HashSet::new();
-        while let Some(key) = self.dirty.pop() {
-            drained.insert(key);
-        }
-        if drained.is_empty() {
+        // Every key goes back unless the commit succeeds.
+        let drained = Drained::take(&self.dirty);
+        if drained.keys.is_empty() {
             return Ok(());
         }
 
         let mut writes: Vec<(LaneKey, Vec<u8>)> = Vec::new();
         let mut tombstones: Vec<LaneKey> = Vec::new();
-        for key in &drained {
+        for key in &drained.keys {
             // Clone the slot out under the shard lock, then release it before
             // encoding so a concurrent `record` on this lane never waits on the
             // postcard encode.
             let slot = self.lanes.get(key).map(|entry| entry.value().clone());
             match slot {
                 Some(LaneSlot::Live(state)) => {
-                    match postcard::to_allocvec(&StoredLaneState::from(&state)) {
-                        Ok(encoded) => writes.push((*key, encoded)),
-                        Err(err) => {
-                            // Nothing has been committed yet, but the drain
-                            // already emptied these keys out of the work-list.
-                            // Re-push every drained key so the next flush retries
-                            // them — an early return here without the re-push
-                            // would leave the un-encoded lanes permanently
-                            // "clean" and never reach disk.
-                            for key in &drained {
-                                self.dirty.push(*key);
-                            }
-                            return Err(StoreError::Codec(format!(
-                                "postcard encode failed: {err}"
-                            )));
-                        }
-                    }
+                    let encoded =
+                        postcard::to_allocvec(&StoredLaneState::from(&state)).map_err(|err| {
+                            StoreError::Codec(format!("postcard encode failed: {err}"))
+                        })?;
+                    writes.push((*key, encoded));
                 }
                 Some(LaneSlot::Tombstoned) => tombstones.push(*key),
                 // Drained key with no slot: a `forget` re-pushed this key after a
@@ -1236,17 +1216,6 @@ impl PoolStateStore for PersistentPoolStateStore {
 
         // Fsynced commit with NO lane shard lock held.
         if let Err(err) = self.commit_snapshot(&snapshot) {
-            // The commit failed after the work-list was drained. Re-push the
-            // snapshotted keys so the next flush retries them (the background
-            // flusher logs "retrying next tick"). A concurrent `record`/`forget`
-            // that superseded a key in the meantime keeps its newer slot; the
-            // re-pushed key just re-reads whatever `lanes` now holds.
-            for (key, _) in &snapshot.writes {
-                self.dirty.push(*key);
-            }
-            for key in &snapshot.tombstones {
-                self.dirty.push(*key);
-            }
             tracing::warn!(
                 dirty_lanes = snapshot.writes.len() + snapshot.tombstones.len(),
                 error = %err,
@@ -1254,6 +1223,7 @@ impl PoolStateStore for PersistentPoolStateStore {
             );
             return Err(err);
         }
+        drained.committed();
 
         // Commit succeeded: reap tombstoned slots whose row is now gone. Guard
         // with `remove_if` so a `record` that resurrected the lane to `Live`
@@ -1263,6 +1233,37 @@ impl PoolStateStore for PersistentPoolStateStore {
                 .remove_if(key, |_, slot| matches!(slot, LaneSlot::Tombstoned));
         }
         Ok(())
+    }
+}
+
+/// The keys that one flush took out of the dirty work-list. They go back when
+/// this drops, so a flush that fails or panics loses no lane: a key left out of
+/// the list would read as clean and never reach disk. A concurrent
+/// `record`/`forget` that superseded a key in the meantime keeps its newer slot;
+/// the key just re-reads whatever `lanes` then holds.
+struct Drained<'a> {
+    dirty: &'a SegQueue<LaneKey>,
+    keys: HashSet<LaneKey>,
+}
+
+impl<'a> Drained<'a> {
+    /// Take every key out of `dirty`.
+    fn take(dirty: &'a SegQueue<LaneKey>) -> Self {
+        let keys = std::iter::from_fn(|| dirty.pop()).collect();
+        Self { dirty, keys }
+    }
+
+    /// The keys are on disk, so none goes back.
+    fn committed(mut self) {
+        self.keys.clear();
+    }
+}
+
+impl Drop for Drained<'_> {
+    fn drop(&mut self) {
+        for key in self.keys.drain() {
+            self.dirty.push(key);
+        }
     }
 }
 
@@ -1376,7 +1377,7 @@ impl PoolStoreFiles {
 /// [`BuyerPoolStore`] adapter over the shared [`PoolStoreFiles`].
 ///
 /// Holds an `Arc` to the same files the seller views use. The seller's
-/// `lane_state_v2` table and the buyer pool table sit in separate redb files
+/// `lane_state_v3` table and the buyer pool table sit in separate redb files
 /// (`lanes.redb` and `buyer.redb`), so neither family's commit waits on the
 /// other's writer slot. Hand this to the buyer service as
 /// `Arc<dyn BuyerPoolStore>`.
@@ -1453,19 +1454,6 @@ impl BuyerPoolStore for BuyerPoolStoreHandle {
             .advance_progress(deployment, owner, pool_id, lane, bytes, amount)
     }
 
-    fn rebase_progress(
-        &self,
-        deployment: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: LaneKey,
-        anchor: BuyerLaneProgress,
-        totals: BuyerLaneProgress,
-    ) -> Result<AdvanceOutcome, StoreError> {
-        self.table()
-            .rebase_progress(deployment, owner, pool_id, lane, anchor, totals)
-    }
-
     fn seed_progress(
         &self,
         deployment: Deployment,
@@ -1507,17 +1495,6 @@ impl BuyerPoolStore for BuyerPoolStoreHandle {
     ) -> Result<AdvanceOutcome, StoreError> {
         self.table()
             .advance_delegate_progress(deployment, lane, totals)
-    }
-
-    fn rebase_delegate_progress(
-        &self,
-        deployment: Deployment,
-        lane: LaneKey,
-        anchor: BuyerLaneProgress,
-        totals: BuyerLaneProgress,
-    ) -> Result<AdvanceOutcome, StoreError> {
-        self.table()
-            .rebase_delegate_progress(deployment, lane, anchor, totals)
     }
 
     fn lane_salt(&self) -> Result<decdn_incentive::lane_signer::LaneSalt, StoreError> {

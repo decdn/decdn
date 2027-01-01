@@ -93,7 +93,7 @@ fn a_candidates_measured_coverage_reaches_its_holder() -> anyhow::Result<()> {
         nb >= 2,
         "test needs a multi-block blob to tell partial from full"
     );
-    let partial = decdn_protocol::Coverage::from_block_indices(nb, [0].into_iter());
+    let partial = decdn_protocol::Coverage::full(1);
     let led = Arc::new(PoolLedger::new(Cumulative::default()));
 
     let mut c0 = candidate((), Arc::clone(&led), 1);

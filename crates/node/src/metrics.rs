@@ -94,6 +94,7 @@ pub const INBOUND_FAILURE_REASONS: &[&str] = &[
     "decdn_serve_stream_rejected_range_not_satisfiable_total",
     "decdn_serve_stream_rejected_region_denied_total",
     "decdn_serve_stream_rejected_signer_cap_exhausted_total",
+    "decdn_serve_stream_rejected_signer_unregistered_total",
     "decdn_serve_stream_rejected_stream_cap_full_total",
     "decdn_serve_stream_rejected_timestamp_skew_total",
     "decdn_serve_stream_rejected_unaccepted_pool_total",
@@ -106,6 +107,8 @@ pub const INBOUND_FAILURE_REASONS: &[&str] = &[
     "decdn_serve_stream_midstream_lane_dropped_total",
     "decdn_serve_stream_midstream_blob_too_large_total",
     "decdn_serve_stream_midstream_stalled_total",
+    "decdn_serve_stream_low_disk_stalled_total",
+    "decdn_serve_stream_midstream_low_disk_total",
     "decdn_serve_stream_terminated_takedown_total",
     "decdn_serve_stream_terminated_unattested_total",
     "decdn_serve_stream_voucher_rejected_total",
@@ -145,8 +148,9 @@ struct StreamLabels {
 /// Why capability intake dropped an owner-signed capability or failed to
 /// register its lane, as the `reason` label on
 /// `decdn_capability_intake_dropped_total`. A dropped capability registers no
-/// lane, so the client hears the same unknown-lane refusal as an
-/// ordinary miss; each drop site also logs its cause, and this label is the
+/// lane, so a client with no lane hears the same unknown-lane refusal as an
+/// ordinary miss, and one that holds a lane is refused only while its signer is
+/// unregistered; each drop site also logs its cause, and this label is the
 /// operator's only aggregate view of it. The derive renders variants in
 /// `snake_case`.
 #[derive(
@@ -366,29 +370,6 @@ struct RpcMethodLabels {
     method: RpcMethod,
 }
 
-/// Which buy-ceiling regime an ADR 041 serve-economics refusal was decided
-/// under, dispatched to the matching sibling counter by
-/// [`Metrics::serve_economics_refused`].
-///
-/// Not a metric label: per `adr/appendix-observability.md` § Reason splits the
-/// convention is sibling counters, and the two regimes have distinct operator
-/// remedies. `Warming` means the source still had allowance, so the ceiling was
-/// the market price `max(sell, amortized)` and the market itself is above it —
-/// the market is too hot to relay into. `Amortized` means the source's warming
-/// allowance is spent (or warming is off), so the ceiling had already dropped
-/// to the grief-proof floor — the node's own sell rate or margin config is too
-/// tight. The regime is also emitted as a structured `debug!` field at the
-/// refusal site so a single event carries the candidate rate and ceiling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ServeEconomicsRegime {
-    /// The source had warming allowance: the ceiling was the market price and
-    /// the market is above it.
-    Warming,
-    /// The source's warming allowance is spent (or warming is off): the ceiling
-    /// was the amortized floor and this node's serve economics are too tight.
-    Amortized,
-}
-
 /// deCDN-specific counters and gauges surfaced at `/metrics`.
 ///
 /// The group name becomes the metric-name prefix, so fields appear as
@@ -430,6 +411,19 @@ pub struct DecdnMetrics {
     /// each read of an empty wallet, and `decdn node status` shows the last
     /// read on its `pull_through=` line.
     pub buyer_wallet_usdc: Gauge,
+    /// `decdn_operator_gas_gwei`: the operator key's gas balance in gwei, the
+    /// lowest over the payment chains this node accepts.
+    ///
+    /// The key pays the gas of every redemption, so at zero the node still
+    /// serves and collects nothing. Read at start and every five minutes. A
+    /// failed read keeps the last balance of its chain and counts on
+    /// `decdn_operator_gas_read_failures_total`. The gauge reads zero until every
+    /// chain has answered once.
+    pub operator_gas_gwei: Gauge,
+    /// `decdn_operator_gas_read_failures_total`: failed reads of the operator
+    /// key's gas balance, one per payment chain and five-minute round. While it
+    /// rises, `decdn_operator_gas_gwei` can be old. A `warn!` names the chain.
+    pub operator_gas_read_failures: Counter,
     /// `decdn_buyer_lane_seed_failures_total`: this node could not establish a
     /// lane's already-paid watermark, so it refused the pull rather than
     /// resuming the lane from zero.
@@ -655,19 +649,19 @@ pub struct DecdnMetrics {
     /// failures without scraping debug-level logs. Operator-visible name:
     /// `decdn_dht_requests_failed_total`.
     pub dht_requests_failed: Counter,
-    /// `Store` rejected because `holder != authenticated NodeId` (ADR
-    /// 022 §STORE Flow line 140). This is the lying-`holder` attack
-    /// signal — a non-zero value means at least one peer is trying to
-    /// publish records on behalf of someone else's `NodeId`. Operator-
-    /// visible name: `decdn_dht_store_rejected_holder_mismatch_total`.
+    /// `BatchStore` rejected whole because `holder != authenticated NodeId`
+    /// (ADR 022 §STORE Flow), counted once per batch. A non-zero value means
+    /// at least one peer sent records that name another `NodeId` as their
+    /// holder. Operator-visible name:
+    /// `decdn_dht_store_rejected_holder_mismatch_total`.
     pub dht_store_rejected_holder_mismatch: Counter,
-    /// `Store` rejected because the holder is not in the participating
-    /// set (ADR 022 §STORE Flow line 140). Sustained growth from many
-    /// distinct holders without matching `decdn_dht_store_accepted`
-    /// growth is a Sybil-attempt indicator. Operator-visible name:
+    /// Record rejected because the holder is not in the participating
+    /// set (ADR 022 §STORE Flow). Sustained growth means publishers
+    /// outside the participating set keep sending records. Operator-visible
+    /// name:
     /// `decdn_dht_store_rejected_non_participating_total`.
     pub dht_store_rejected_non_participating: Counter,
-    /// `Store` rejected because its origin attestation does not recover to a
+    /// Record rejected because its origin attestation does not recover to a
     /// seated origin (ADR 022 § Origin Attestation): a holder advertising
     /// content no vetted origin served, or a record whose origin lost its
     /// seat. An attestation that is not live or carries a TTL out of bounds
@@ -699,14 +693,15 @@ pub struct DecdnMetrics {
     /// with a stale timestamp means the refresh loop stopped. Operator-visible
     /// name: `decdn_origin_seat_reseed_failures_total`.
     pub origin_seat_reseed_failures: Counter,
-    /// `Store` rejected because the publisher is at the per-publisher
-    /// quota (ADR 022 §Content Records and TTL — 200-record hard cap).
+    /// Record rejected because the publisher is at the per-publisher
+    /// quota (ADR 022 §Content Records and TTL — 100,000-record hard cap).
     /// Normal load shouldn't trip this. Operator-visible name:
     /// `decdn_dht_store_rejected_quota_total`.
     pub dht_store_rejected_quota: Counter,
-    /// `Store` admitted to the record store (newly inserted OR
-    /// refreshed). Pair with the three `dht_store_rejected_*` counters
-    /// to compute admission rate. Operator-visible name:
+    /// Record admitted to the record store (newly inserted OR
+    /// refreshed). Pair with the three per-record `dht_store_rejected_*`
+    /// counters (non-participating, unattested, quota) to compute
+    /// admission rate. Operator-visible name:
     /// `decdn_dht_store_accepted_total`.
     pub dht_store_accepted: Counter,
     /// `BatchStore` requests that passed stage-1 rate limiting and the
@@ -714,16 +709,17 @@ pub struct DecdnMetrics {
     /// per-hash admission (ADR 022 §STORE Flow Batched STORE, #648). The
     /// per-hash outcomes still land in the shared `dht_store_*` counters
     /// above, so this counts batches, not hashes — pair the two to see
-    /// average admitted batch size and batch adoption. Operator-visible
+    /// average admitted batch size. Operator-visible
     /// name: `decdn_dht_batch_store_received_total`.
     pub dht_batch_store_received: Counter,
     /// Hashes in a `BatchStore` acked `false` purely because the
     /// two-stage rate-limit budget was exhausted before reaching them
     /// (the `n - k` tail, ADR 022 § DHT Rate Limiting) — NOT
-    /// counted as a per-hash `Store` rejection because they were never
+    /// counted as a per-hash rejection because they were never
     /// processed. Sustained growth means publishers are sending batches
     /// larger than the per-peer burst allows in one window; the publisher
-    /// retries the tail. Operator-visible name:
+    /// sends a refused record again at its next re-publish, or sooner when no
+    /// receiver accepted it. Operator-visible name:
     /// `decdn_dht_batch_store_hashes_deferred_rate_limit_total`.
     pub dht_batch_store_hashes_deferred_rate_limit: Counter,
     /// Times the republisher lost its cache-commit event window — the
@@ -815,26 +811,6 @@ pub struct DecdnMetrics {
     /// `decdn_redemption_reconcile_failures_total`. Operator-visible name:
     /// `decdn_redeem_hints_parked_total`.
     pub redeem_hints_parked: Counter,
-    /// ADR 041 warming serve credits dropped before they reached the ledger,
-    /// counted once per dropped credit. Either the bounded aggregator queue was
-    /// full (`try_send` → `Full`) or the aggregator was gone (`Closed`). A drop
-    /// is conservative — it leaves the source's ledger lower than reality,
-    /// never higher — so it can only block speculative warming,
-    /// never over-fund it. But a sustained non-zero rate means warming is being
-    /// throttled by lost bookkeeping rather than by real losses, and a rate that
-    /// tracks the serve rate exactly means the aggregator task is gone and every
-    /// source will drift to blocked. Operator-visible name:
-    /// `decdn_warming_credits_dropped_total`.
-    pub warming_credits_dropped: Counter,
-    /// ADR 041 warming serve credits the aggregator applied to a source ledger.
-    /// The success sibling of `warming_credits_dropped`, and the reason a zero
-    /// drop count means something: zero drops beside zero applies is a node
-    /// whose serve path never reached the ledger at all — an unwired
-    /// [`crate::warming_allowance::WarmingCreditSink`] leaves the inert
-    /// `NoopWarmingCreditSink` in place, which drops nothing because it enqueues
-    /// nothing. A node serving tagged blobs must show this climbing.
-    /// Operator-visible name: `decdn_warming_credits_applied_total`.
-    pub warming_credits_applied: Counter,
     /// Redemption steps that failed: a `redeemMany` chunk that reverted
     /// on-chain or that the RPC refused at `send`, a lane whose plan failed,
     /// or a hint-path lane that could not be read from the lane store. An
@@ -855,7 +831,10 @@ pub struct DecdnMetrics {
     /// Lanes the redeemer held or dropped for the pool's chain-observed
     /// solvency (`pool_is_redeemable`, ADR 003): a drained `Open` pool is held
     /// for a top-up, and a drained `Closing` pool, or one whose close deadline
-    /// falls within the redeemer's landing slack, is dropped.
+    /// falls within the redeemer's landing slack, is dropped. A lane that a
+    /// redemption would pay nothing (`cap_to_payable`) is left out of the pass
+    /// and stays in `unredeemed_usdc`: its signer has no cap room left, or the
+    /// pool's larger claims take the whole balance.
     /// Counted once per skipped lane per planning pass. A sustained non-zero
     /// rate means real unredeemed value is stuck behind pools this node can no
     /// longer collect from. Operator-visible name:
@@ -878,7 +857,7 @@ pub struct DecdnMetrics {
     /// `decdn_redemption_skipped_rejected_total`.
     pub redemption_skipped_rejected: Counter,
     /// Lanes the redeemer kept out of a submit because their pool stayed
-    /// unknown after its pre-submit `getPool`: the read faulted, a fault ended
+    /// unknown after its pre-submit read: the read faulted, a fault ended
     /// the reads before this pool's, or the chain shows the pool absent or
     /// `Closed`. A fault clears on a later cycle; an absent or `Closed` pool
     /// logs a `warn!` naming it and stays out. Counted once per skipped lane per
@@ -1007,10 +986,10 @@ pub struct DecdnMetrics {
     /// and the buyer contend for the key's nonces. Operator-visible name:
     /// `decdn_buyer_topup_nonce_lost_total`.
     pub buyer_topup_nonce_lost: Counter,
-    /// Lane-store background flushes that failed (the dirty set is retained and
-    /// retried next tick). A sustained non-zero rate means the store cannot be
-    /// fsynced — the frontier-only replay surface is widening. Operator-visible
-    /// name: `decdn_lane_flush_failures_total`.
+    /// Lane-store flushes that failed, on the timer, before a redemption or at
+    /// shutdown. A record that does not encode stays in memory for the next
+    /// flush. A storage fault on the timer stops the node, which exits with an
+    /// error. Operator-visible name: `decdn_lane_flush_failures_total`.
     pub lane_flush_failures: Counter,
     /// Settlement ledger rows (#2598) that decoded from a landed `redeemMany`
     /// but could not be written to `settle.redb`. The redemption stands; the
@@ -1027,7 +1006,7 @@ pub struct DecdnMetrics {
     pub settlement_ledger_skipped_rows: Counter,
     /// `decdn_operator_registry_resync_failures_total`: registry re-reads
     /// (`getParticipatingNodes` and the by-address rows) that could not read chain state and kept the
-    /// projections they already had. The participating set gates DHT `Store`
+    /// projections they already had. The participating set gates DHT `BatchStore`
     /// admission, so a persistently failing re-read leaves it stale. Pairs
     /// with the liveness gauge below. Field has no `_total` suffix because the
     /// `OpenMetrics` encoder appends it.
@@ -1192,44 +1171,17 @@ pub struct DecdnMetrics {
     /// provider's reputation. A sustained rate
     /// means this node's ceiling is below the content it is trying to warm.
     pub node_pull_too_large: Counter,
-    /// `decdn_node_pull_rate_above_ceiling_total` (#1375): an upstream signed a
-    /// `StreamResponse` quoting a per-MB rate above this node's effective buyer
-    /// ceiling (the configured `cache.max_rate_per_mb`, lowered by the
-    /// serve-economics buy cap when one applies), so the buyer refused before
-    /// paying any voucher. Sibling of [`Self::node_pull_too_large`]: a buyer-side
+    /// `decdn_node_pull_rate_above_ceiling_total` (ADR 041): an upstream signed a
+    /// `StreamResponse` quoting a per-MB rate above this node's buy ceiling
+    /// (`cache.max_rate_per_mb`, by default `payment.rate_per_mb`), on a
+    /// discovery open or on a pull's stream, so the node refused before paying
+    /// any voucher. Sibling of [`Self::node_pull_too_large`]: a buyer-side
     /// policy decision that does NOT tar the provider, because the ceiling is this
-    /// node's own policy. A sustained rate is the operator's signal that the
+    /// node's own policy. A miss with no upstream under the ceiling answers the
+    /// client `NotFound`, so the price reason shows only here and in the
+    /// refusal's log line. A sustained rate is the operator's signal that the
     /// upstreams it finds quote above what it is configured to pay.
     pub node_pull_rate_above_ceiling: Counter,
-    /// `decdn_serve_economics_refused_total` (ADR 041): candidates existed for a
-    /// cache-miss buy but every one quoted above this node's serve-economics buy
-    /// ceiling, so the buyer declined an unprofitable relay rather than paying for
-    /// bytes it cannot resell for a margin. Sibling of
-    /// [`Self::node_pull_rate_above_ceiling`]: a buyer-side policy decision, so it
-    /// does not tar the provider's reputation. The node still signs the client a
-    /// `NotFound` for this — the pricing floor never reaches the wire — so a
-    /// sustained rate is visible only here, and means this node's serve economics
-    /// (or the market it is buying into) are too tight to relay profitably.
-    ///
-    /// The aggregate over both regime siblings below, mirroring the
-    /// `pool_open_failures_*` shape: bumped on every refusal beside the regime
-    /// counter, so a dashboard can rate the total and drill into the split.
-    pub serve_economics_refused: Counter,
-    /// `decdn_serve_economics_refused_warming_total` (ADR 041): the subset of
-    /// [`Self::serve_economics_refused`] where the source still had warming
-    /// allowance, so the ceiling was the market price `max(sell, amortized)` and
-    /// the market itself is above it. Remedy: the market is too hot to relay
-    /// into — there is no local config fix, so it is dashboard-only. See
-    /// [`ServeEconomicsRegime`].
-    pub serve_economics_refused_warming: Counter,
-    /// `decdn_serve_economics_refused_amortized_total` (ADR 041): the subset of
-    /// [`Self::serve_economics_refused`] where the source's warming allowance was
-    /// spent (or warming is off), so the ceiling was already the amortized floor.
-    /// Remedy: this node's own sell rate or margin config is too tight. A rising
-    /// split toward this regime is the operator-actionable one, and the one the
-    /// reference `DecdnServeEconomicsTooTight` alert fires on. See
-    /// [`ServeEconomicsRegime`].
-    pub serve_economics_refused_amortized: Counter,
     /// `decdn_node_pull_timeout_total` (#857): a buyer→upstream pull hit one of this node's
     /// own deadlines. Like a pool-open failure this is a buyer-side condition (a possibly
     /// mis-sized local budget), NOT evidence the provider is unreachable, so it does NOT tar
@@ -1309,8 +1261,8 @@ pub struct DecdnMetrics {
     /// to a candidate was shed at the transport with `APP_ERR_RATE_LIMITED`
     /// (`0x10`, ADR 005 § Application error codes) — the upstream's connection
     /// limiter, request limiter, or per-connection stream cap refused the work, or
-    /// the upstream ended a stalled stream or connection under load (ADR 005
-    /// § Stalled streams). The transport-level twin of a load-shed `NotFound`
+    /// the upstream ended a stalled stream or connection, under load or on a low
+    /// disk (ADR 005 § Stalled streams). The transport-level twin of a load-shed `NotFound`
     /// refusal, treated the same way: NO reputation outcome is recorded, and the
     /// `(peer, hash)` pair is suppressed for the short refusal TTL except on a
     /// node-origin leg, where the shed is backpressure (#2178). So this is the
@@ -1487,9 +1439,11 @@ pub struct DecdnMetrics {
     /// credit-paced serve loop paused the upstream pull because the pull
     /// frontier reached the downstream lane's paid frontier plus
     /// `PULL_AHEAD_BYTES` (ADR 003 § Credit Window) and it waited for the
-    /// downstream proof to clear. A high rate is benign (the pacer is
-    /// doing its job bounding unpaid pull); a flat zero under real pull-through
-    /// traffic means the bound never binds.
+    /// downstream proof to clear. A fill of an own-origin blob larger than
+    /// `max_blob_size` also pauses 8 MiB past delivery, whatever the client paid,
+    /// until the client reads. A high rate is benign (the pacer is doing its job
+    /// bounding unpaid pull and pass-through memory); a flat zero under real
+    /// pull-through traffic means the bound never binds.
     pub node_pull_through_window_paused: Counter,
     /// `decdn_node_pull_through_min_draw_waits_total` (#2061): times the
     /// credit-paced serve loop paused the upstream pull because the lane's
@@ -1501,12 +1455,13 @@ pub struct DecdnMetrics {
     pub node_pull_through_min_draw_waits: Counter,
     /// `decdn_node_pull_through_wait_seconds`: how long one window-paced pause
     /// (window full or minimum draw) held the upstream pull before a downstream
-    /// payment or a parked serve leg released it, or its leg cancelled it. One
-    /// observation per pause.
+    /// payment, delivery progress or a parked serve leg released it, or its leg
+    /// cancelled it. One observation per pause.
     /// Most pauses end within a voucher round trip; a tail near the top bucket
-    /// means a payer that stalls or a pacing regression that parks the pull
-    /// with no serve leg left to wake it. A pause past `PULL_WAIT_WARN_AFTER` (45 s)
-    /// also logs a warning.
+    /// means a client that stops paying or reads slowly, or a pacing regression
+    /// that parks the pull with no serve leg left to wake it. A pause past
+    /// `PULL_WAIT_WARN_AFTER` (45 s) also logs a warning, or a debug line for a
+    /// fill that waits for its client to read.
     #[default(Histogram::new(FIRST_BYTE_BUCKETS.to_vec()))]
     pub node_pull_through_wait_seconds: Histogram,
     /// `decdn_node_pull_through_client_abandoned_total` (#856): credit-paced
@@ -1777,7 +1732,8 @@ pub struct DecdnMetrics {
     /// the pool on-chain — the pool has no on-chain record, is closed/reclaimed, or
     /// the admit-path pool read faulted — or could not confirm the voucher signer:
     /// the admit-path signer read faulted and the node holds no cached
-    /// registered read of the signer. Either read also refuses when no round
+    /// registered read of the signer, or the signer is unregistered and the read
+    /// of its capability's issuer faulted, also on a lane this node holds. Each read also refuses when no round
     /// takes it in time, which `serve_admit_read_slot_timeouts` counts
     /// apart. Wire class `NotFound`, like a cache miss,
     /// so this counter is the only place the reason lives;
@@ -1802,7 +1758,8 @@ pub struct DecdnMetrics {
     /// `getAuthorization` fault never counts here (see `pool_unconfirmed`), and
     /// an expired registration counts on `capability_expired`. Wire class
     /// `Unfunded`: the requester holds a verified binding for a registered
-    /// signer, so it is proven (ADR 005 §Open-time refusal classes). The
+    /// signer, so it is proven (ADR 005 §Open-time refusal classes). An
+    /// unregistered signer counts on `signer_unregistered`. The
     /// `serve_stream` span `reason` is `signer_cap_exhausted`. A rising
     /// value flags capabilities presented whose signer has drained its shared
     /// `cap` at other nodes; the owner raises the signer's cap or delegates a
@@ -1811,6 +1768,16 @@ pub struct DecdnMetrics {
     /// A deferred admission (ADR 005 § Admission) sends the refusal as a
     /// `StreamError` after the signed answer, not as a signed `ok: false`.
     pub serve_stream_rejected_signer_cap_exhausted: Counter,
+    /// `decdn_serve_stream_rejected_signer_unregistered_total`: delivery
+    /// refused at admission on a lane this node holds, because the pool holds no
+    /// registration for the voucher signer and no capability can register it:
+    /// the request presents none this node can register, or the lane keeps one
+    /// whose issuer is no longer active (ADR 003 § Pool solvency and the
+    /// refundable floor `M`). Wire class `Unfunded`. The `serve_stream` span
+    /// `reason` is `signer_unregistered`. A rise after an issuer revocation is
+    /// expected; the client needs a capability from the pool owner or an active
+    /// issuer.
+    pub serve_stream_rejected_signer_unregistered: Counter,
     /// Delivery refused at admission because the request's voucher signer holds
     /// an on-chain registration at or past its expiry, or its lane's capability
     /// is inside the node's expiry margin (ADR 003 §Revocation). Wire class
@@ -1884,6 +1851,22 @@ pub struct DecdnMetrics {
     /// `security.max_concurrent_handlers` for lost work slots, if the node has
     /// room for them.
     pub serve_stream_midstream_stalled: Counter,
+    /// `decdn_serve_stream_low_disk_stalled_total`: paid streams this node
+    /// ended because its free disk was low ([`Self::disk_low`]) and their client
+    /// had stopped paying or reading (ADR 005 § Stalled streams). The node ends
+    /// at most one each second, so that eviction can take the blob it pinned.
+    /// Each of these ends counts here and not on
+    /// `serve_stream_midstream_stalled`. Remedy: free disk on the cache volume.
+    pub serve_stream_low_disk_stalled: Counter,
+    /// `decdn_serve_stream_midstream_low_disk_total`: pull-through serves this
+    /// node ended after the first chunk because free disk got low
+    /// ([`Self::disk_low`]) and the fill stored no more: the node served the
+    /// bytes that landed and refuses the rest with a mid-stream `NotFound`, so
+    /// the requester asks another node (ADR 040 § Low disk). A serve whose fill
+    /// ended before its first chunk counts on
+    /// `serve_stream_rejected_load_shed_miss` instead. Remedy: free disk on the
+    /// cache volume.
+    pub serve_stream_midstream_low_disk: Counter,
     /// `decdn_serve_origin_passthrough_streams_total`: own-origin serves that
     /// passed at least one leaf through from the origin without storing it,
     /// because this node holds its cap on bytes of the blob (`max_blob_size`,
@@ -1960,33 +1943,43 @@ pub struct DecdnMetrics {
     /// origins were offline longer than their TTL. Visible name:
     /// `decdn_serve_stream_rejected_unattested_total`.
     pub serve_stream_rejected_unattested: Counter,
-    /// Held origin attestations refreshed from a fresher one in the DHT
-    /// records for the hash (ADR 022 § Origin Attestation, refresh source 2).
+    /// Hashes whose attestation came from the DHT records for the hash (ADR 022 § Origin Attestation, refresh source 2).
     /// On a cache node this is the usual source. Visible name:
     /// `decdn_attestation_refreshed_dht_total`.
     pub attestation_refreshed_dht: Counter,
-    /// Held origin attestations refreshed from a voucher-less stream open to
-    /// a seated origin of the attested namespace (refresh source 3). A high
+    /// Hashes whose attestation came from a voucher-less stream open to a
+    /// seated origin of a held or a requested namespace (refresh source 3). A high
     /// share against the DHT source says the DHT records lag the origin.
     /// Visible name: `decdn_attestation_refreshed_origin_total`.
     pub attestation_refreshed_origin: Counter,
-    /// Held origin attestations this node re-signed as the seated origin of
+    /// Hashes whose attestation this node signed anew as the seated origin of
     /// the content, whose own backend holds the hash (refresh source 1).
     /// Visible name: `decdn_attestation_refreshed_self_total`.
     pub attestation_refreshed_self: Counter,
-    /// Attestation refreshes that found nothing fresher; the node retries
-    /// after `REFRESH_RETRY_US` (10 minutes). A sustained rate says the seated
-    /// origins of a namespace do not answer. Visible name:
+    /// Attestation refreshes of a hash that found nothing better, a hash that
+    /// holds no attestation included; the node retries after
+    /// `REFRESH_RETRY_US` (10 minutes). A refresh put off until the node can
+    /// ask other nodes does not count. A sustained rate says the
+    /// seated origins of a namespace do not answer. Visible name:
     /// `decdn_attestation_refresh_failed_total`.
     pub attestation_refresh_failed: Counter,
-    /// Held origin attestations that expired with no fresher one found,
-    /// counted once per expiry: the node stops serving and publishing the
-    /// hash. It keeps retrying while it holds the blob, and drops the
-    /// attestation once it no longer holds the blob. A rise after a takedown
-    /// is the withdrawn hash leaving this node; a rise with no takedown says a
+    /// Held hashes whose refresh ran with no valid attestation left (each one
+    /// expired, or its signer lost its seat or its registration) and found
+    /// none, counted once until the hash holds a valid one again: the node does not serve or publish the hash.
+    /// It keeps retrying while it holds the blob. A rise after a takedown is
+    /// the withdrawn hash leaving this node; a rise with no takedown says a
     /// namespace's origins were offline longer than their TTL. Visible name:
     /// `decdn_attestation_expired_total`.
     pub attestation_expired: Counter,
+    /// Hashes whose attestation refresh waits: those the last scan (each 60 s)
+    /// found due, the requested ones, and those put off until the node can ask
+    /// other nodes. A hash the scan found and a request asked for counts twice.
+    /// The refresh runs 8 at a time without a pause, so a value that stays
+    /// above 0 for many scans says the refreshes do not keep up, and
+    /// attestations expire before their turn. It reads 0 while the node knows
+    /// no origin ([`Self::seated_origins`]). Visible name:
+    /// `decdn_attestation_refresh_backlog`.
+    pub attestation_refresh_backlog: Gauge,
     /// A serve refused because the node has been unable to reach the chain for
     /// longer than `blockchain.chain_staleness_grace_sec` (ADR 011 § Serving
     /// while chain-stale): its deny-set, pool-solvency, and signer-cap guards
@@ -2028,8 +2021,8 @@ pub struct DecdnMetrics {
     /// `decdn_load_shed_refused_*` siblings.
     pub serve_stream_rejected_load_shed_hit: Counter,
     /// `decdn_serve_stream_rejected_load_shed_miss_total`: cache-miss serves shed
-    /// under node overload, for any of the three shed reasons (concurrency
-    /// pressure, egress saturation, or per-client fairness), or on an
+    /// under node overload, for any of the four shed reasons (concurrency
+    /// pressure, egress saturation, per-client fairness, or a low disk), or on an
     /// origin-only node whose presence-read budget for the hash is spent
     /// (`decdn_cache_origin_presence_budget_refusals_total`,
     /// `decdn_cache_origin_presence_known_budget_refusals_total`). Sibling of
@@ -2050,7 +2043,9 @@ pub struct DecdnMetrics {
     pub serve_frame_accounting_fault: Counter,
     /// `decdn_serve_stream_node_fault_total`: a `cdn/client/v1` delivery ended on a
     /// fault this node caused — an encode fault, an alignment error, a store fault,
-    /// a framing fault — rather than on a peer hang-up or a client payment fault.
+    /// a framing fault, a fill that failed after the first chunk — rather than on a
+    /// peer hang-up or a client payment fault. A fill that ends on a low disk is
+    /// not one (`serve_stream_midstream_low_disk`).
     ///
     /// The client sees only a short stream, so without this counter the whole class
     /// is visible solely in the `error!` log line beside it. Any nonzero value is a
@@ -2087,8 +2082,8 @@ pub struct DecdnMetrics {
     /// `decdn_serve_stream_voucher_rejected_total`: paying `cdn/client/v1`
     /// streams the node stopped because it rejected a voucher or a chunk
     /// preimage: for example a wrong pool or signer, a bad signature, an
-    /// underpayment, a regression, an expired capability, or a voucher that fails
-    /// the rate check. Counted for both the cache-hit and the miss serve loop; on
+    /// underpayment, a regression, or an expired capability. Counted for both
+    /// the cache-hit and the miss serve loop; on
     /// the miss loop the same exit also counts on
     /// `decdn_node_pull_through_client_abandoned_total`. A rejection counts here
     /// even when the peer leaves before it reads the reject frame.
@@ -2154,20 +2149,18 @@ pub struct DecdnMetrics {
     /// so it is dashboard- and log-only and carries no alert.
     /// See [`Self::load_shed_refused_node_at_capacity`].
     pub load_shed_refused_client_at_capacity: Counter,
-    /// `decdn_warming_speculative_blocked_total` (ADR 041): times an above-floor
-    /// (speculative) warming buy was downgraded to the amortized floor because
-    /// the upstream source's per-source allowance was spent. Counted only when
-    /// warming is enabled (`warming_budget > 0`), so a node with warming off does
-    /// not report every source as blocked. A sustained rate means one or more
-    /// sources are being griefed down — pair it with
-    /// [`Self::warming_sources_blocked`] for how many.
-    pub warming_speculative_blocked: Counter,
-    /// `decdn_warming_sources_blocked` (ADR 041): how many upstream sources
-    /// currently hold no warming allowance (spent ledger, refill projected
-    /// forward), sampled beside the egress EWMA. A rising gauge with a rising
-    /// [`Self::warming_speculative_blocked`] is warming being throttled by real
-    /// per-source losses; either at zero means warming is unconstrained.
-    pub warming_sources_blocked: Gauge,
+    /// `decdn_load_shed_refused_low_disk_total`: cache misses refused because
+    /// the free disk of the cache volume was low ([`Self::disk_low`]). A miss
+    /// that the node's own origin could fill is refused too.
+    /// `serve_stream_rejected_load_shed_miss` counts the same refusals.
+    /// Remedy: free disk on the cache volume, or give the cache its own volume.
+    /// See [`Self::load_shed_refused_node_at_capacity`].
+    pub load_shed_refused_low_disk: Counter,
+    /// `decdn_disk_low`: 1 while the free disk of the cache volume is below
+    /// [`decdn_cache::LOW_DISK_FLOOR_BYTES`], else 0. While it is 1 the node
+    /// stores no more bytes, refuses cache misses and keeps serving hits. A
+    /// probe that fails counts as not low.
+    pub disk_low: Gauge,
 
     // ---- Chain-state refresh liveness ----
     /// `decdn_operator_registry_last_resync_timestamp_seconds`: Unix time
@@ -2360,6 +2353,12 @@ pub struct DecdnMetrics {
     /// `decdn_dht_store_published_total`: DHT `STORE` records a peer accepted
     /// from this node. A batched `STORE` adds one per accepted hash.
     pub dht_store_published: Counter,
+    /// `decdn_dht_republish_lag_seconds`: how long the record that waits longest
+    /// for its turn to be published has waited (ADR 022 §STORE Flow "Drain
+    /// cycle"). It stays within a few seconds while the publisher keeps up. Above
+    /// 600, records expire at their receivers before their refresh, so this node
+    /// holds more blobs than it can keep announced.
+    pub dht_republish_lag_seconds: Gauge,
     /// `decdn_dht_routing_table_size`: distinct entries in the local Kademlia
     /// routing table, set after bootstrap and on every bucket-refresh tick.
     pub dht_routing_table_size: Gauge,
@@ -2642,6 +2641,16 @@ impl Metrics {
         self.decdn.buyer_wallet_usdc.set(sat_u256(balance));
     }
 
+    /// Publish the operator key's lowest gas balance over the payment chains.
+    pub(crate) fn set_operator_gas_gwei(&self, gwei: U256) {
+        self.decdn.operator_gas_gwei.set(sat_u256(gwei));
+    }
+
+    /// Count a failed read of the operator key's gas balance on one chain.
+    pub(crate) fn operator_gas_read_failure(&self) {
+        self.decdn.operator_gas_read_failures.inc();
+    }
+
     /// Count a refused pull whose lane watermark could not be established.
     pub(crate) fn buyer_lane_seed_failure(&self) {
         self.decdn.buyer_lane_seed_failures.inc();
@@ -2715,20 +2724,6 @@ impl Metrics {
                 self.decdn.pool_open_failures_rpc_error.inc();
             }
         }
-    }
-
-    /// Record an ADR 041 serve-economics refusal: bumps the
-    /// `decdn_serve_economics_refused_total` aggregate and the matching regime
-    /// sibling. Enum-dispatch shape of [`Self::pool_open_failure_by_reason`];
-    /// both counters are plain siblings on `self.decdn`, so they export at zero
-    /// from a fresh registry without pre-materialization. Pairs with the
-    /// structured `debug!` at the refusal site in [`crate::node_origin`].
-    pub fn serve_economics_refused(&self, regime: ServeEconomicsRegime) {
-        self.decdn.serve_economics_refused.inc();
-        match regime {
-            ServeEconomicsRegime::Warming => self.decdn.serve_economics_refused_warming.inc(),
-            ServeEconomicsRegime::Amortized => self.decdn.serve_economics_refused_amortized.inc(),
-        };
     }
 
     /// Record a load-shed refusal broken out by cause into its sibling counter
@@ -2979,17 +2974,6 @@ recorders! {
     /// fault on the hint path (#2340). The next sweep retries the lane.
     redeem_hint_parked => redeem_hints_parked.inc();
 
-    /// An ADR 041 warming serve credit was dropped before it reached the ledger
-    /// — the bounded aggregator queue was full, or the aggregator was gone. The
-    /// drop is conservative (the source ledger stays lower than reality), but a
-    /// sustained rate throttles speculative warming.
-    warming_credit_dropped => warming_credits_dropped.inc();
-
-    /// An ADR 041 warming serve credit reached the ledger. Paired with
-    /// `warming_credit_dropped` so an operator can tell "no credits dropped"
-    /// from "no credits at all".
-    warming_credit_applied => warming_credits_applied.inc();
-
     /// A redemption step failed: a `redeemMany` chunk reverted or was refused
     /// at `send`, or a lane could not be planned or loaded. Pairs with the
     /// `warn!` at each site.
@@ -3004,8 +2988,8 @@ recorders! {
     /// (ADR 003 §Revocation).
     redemption_skipped_expired => redemption_skipped_expired.inc();
 
-    /// `n` lanes were held or dropped by `pool_is_redeemable` in one planning
-    /// pass (ADR 003); the batched form of `redemption_skipped_insolvent`.
+    /// `n` lanes were held or dropped by `pool_is_redeemable` or
+    /// `cap_to_payable` in one planning pass (ADR 003); the batched form of `redemption_skipped_insolvent`.
     redemption_skipped_insolvent_by(n: u64) => redemption_skipped_insolvent.inc_by(n);
 
     /// A landed `redeemMany`'s `ClaimsRejected` named `n` claims.
@@ -3016,7 +3000,7 @@ recorders! {
     redemption_skipped_rejected_by(n: u64) => redemption_skipped_rejected.inc_by(n);
 
     /// `n` lanes were kept out of a submit because their pool stayed unknown
-    /// after the pre-submit `getPool` (`resolve_unknown_pools`).
+    /// after the pre-submit pool read (`resolve_unknown_pools`).
     redemption_skipped_pool_unresolved_by(n: u64) => redemption_skipped_pool_unresolved.inc_by(n);
 
     /// No admit round took an admission chain read within its wait.
@@ -3082,10 +3066,10 @@ recorders! {
     /// `fund_pool`.
     buyer_topup_nonce_lost => buyer_topup_nonce_lost.inc();
 
-    /// A lane-store background flush failed — the dirty in-memory set is
-    /// retained and retried on the next timer tick, or a final flush on
-    /// shutdown failed. Pairs with the `warn!`s in the background flush task
-    /// and the shutdown flush in `runtime/mod.rs`.
+    /// A lane-store flush failed: on the timer, before a redemption or at
+    /// shutdown. Pairs with the `warn!`s in the flush timer and the shutdown
+    /// flush in `runtime/mod.rs`, and in `payment_settlement.rs`; a storage
+    /// fault on the timer reports the store dead instead.
     lane_flush_failure => lane_flush_failures.inc();
 
     /// A settlement ledger row decoded from a landed `redeemMany` could not be
@@ -3212,6 +3196,10 @@ recorders! {
     /// floor) — a capability this node could never cash.
     serve_stream_rejected_signer_cap_exhausted => serve_stream_rejected_signer_cap_exhausted.inc();
 
+    /// Record a `serve_stream` admission refused because the pool holds no
+    /// registration for the voucher signer and no capability can register it.
+    serve_stream_rejected_signer_unregistered => serve_stream_rejected_signer_unregistered.inc();
+
     /// Record a `serve_stream` admission refused because the request's voucher
     /// signer's registration has expired, or its lane's capability is inside the
     /// node's expiry margin.
@@ -3232,6 +3220,14 @@ recorders! {
     /// Record a paid stream ended because it had stalled and a new stream took
     /// its place.
     serve_stream_midstream_stalled => serve_stream_midstream_stalled.inc();
+
+    /// Record a paid stream ended because it had stalled while the free disk was
+    /// low.
+    serve_stream_low_disk_stalled => serve_stream_low_disk_stalled.inc();
+
+    /// Record a pull-through serve stopped mid-stream because its fill ended on a
+    /// low disk.
+    serve_stream_midstream_low_disk => serve_stream_midstream_low_disk.inc();
 
     /// Record an own-origin serve that passed at least one leaf through from the
     /// origin without storing it.
@@ -3271,20 +3267,23 @@ recorders! {
     /// live origin attestation for the hash.
     serve_stream_rejected_unattested => serve_stream_rejected_unattested.inc();
 
-    /// Record a held attestation refreshed from the DHT.
+    /// Record a hash whose attestation came from the DHT.
     attestation_refreshed_dht => attestation_refreshed_dht.inc();
 
-    /// Record a held attestation refreshed from a seated origin.
+    /// Record a hash whose attestation came from a seated origin.
     attestation_refreshed_origin => attestation_refreshed_origin.inc();
 
-    /// Record a held attestation re-signed by this node as the origin.
+    /// Record a hash whose attestation this node signed as the origin.
     attestation_refreshed_self => attestation_refreshed_self.inc();
 
-    /// Record an attestation refresh that found nothing fresher.
+    /// Record an attestation refresh that found nothing better.
     attestation_refresh_failed => attestation_refresh_failed.inc();
 
-    /// Record a held attestation that expired with no fresher one found.
+    /// Record a held hash left with no valid attestation.
     attestation_expired => attestation_expired.inc();
+
+    /// Publish how many hashes wait for an attestation refresh.
+    attestation_refresh_backlog(n: usize) => attestation_refresh_backlog.set(sat(n));
 
     /// Record a `serve_stream` request refused because the node's chain reads
     /// are stale past `blockchain.chain_staleness_grace_sec` (ADR 011 § Serving
@@ -3350,17 +3349,15 @@ recorders! {
     /// Record whether the load-shed policy considers the node pressured (1 for yes, 0 for no).
     load_shed_pressure_active(active: bool) => load_shed_pressure_active.set(i64::from(active));
 
+    /// Record a cache miss refused because the free disk was low.
+    load_shed_refused_low_disk => load_shed_refused_low_disk.inc();
+
+    /// Record whether the free disk of the cache volume is low (1 for yes, 0 for no).
+    disk_low(low: bool) => disk_low.set(i64::from(low));
+
     /// Publish node-wide serves in flight, sampled from the shed controller
     /// beside the egress EWMA. `u32 -> i64` is lossless.
     load_shed_streams_in_flight(n: u32) => load_shed_streams_in_flight.set(i64::from(n));
-
-    /// Record an above-floor warming buy downgraded to the amortized floor
-    /// because the source's per-source allowance was spent (ADR 041).
-    warming_speculative_blocked => warming_speculative_blocked.inc();
-
-    /// Publish how many upstream sources currently hold no warming allowance
-    /// (ADR 041), sampled beside the egress EWMA.
-    warming_sources_blocked(n: usize) => warming_sources_blocked.set(sat(n));
 
     /// The credit-paced serve loop paused the upstream pull at the lane's
     /// credit frontier (plus `PULL_AHEAD_BYTES`) to wait for the downstream
@@ -3565,15 +3562,15 @@ recorders! {
     /// timeout, etc).
     dht_request_failed => dht_requests_failed.inc();
 
-    /// Record a `Store` rejected by the `holder != authenticated NodeId`
-    /// check (ADR 022 §STORE Flow line 140 — lying-holder attack).
+    /// Count a `BatchStore` rejected whole by the `holder != authenticated
+    /// NodeId` check (ADR 022 §STORE Flow), once per batch.
     dht_store_rejected_holder_mismatch => dht_store_rejected_holder_mismatch.inc();
 
-    /// Record a `Store` rejected by the participating-set filter (ADR 022
-    /// §STORE Flow line 140 — non-participating publisher).
+    /// Count a record rejected by the participating-set filter (ADR 022
+    /// §STORE Flow).
     dht_store_rejected_non_participating => dht_store_rejected_non_participating.inc();
 
-    /// Record a `Store` whose origin attestation is not valid (ADR 022
+    /// Count a record whose origin attestation is not valid (ADR 022
     /// § Origin Attestation).
     dht_store_rejected_unattested => dht_store_rejected_unattested.inc();
 
@@ -3587,11 +3584,11 @@ recorders! {
     /// the `warn!` in [`crate::origin_seat_watcher`].
     origin_seat_reseed_failure => origin_seat_reseed_failures.inc();
 
-    /// Record a `Store` rejected by the per-publisher quota (ADR 022
-    /// §Content Records and TTL — 200-record hard cap).
+    /// Count a record rejected by the per-publisher quota (ADR 022
+    /// §Content Records and TTL — 100,000-record hard cap).
     dht_store_rejected_quota => dht_store_rejected_quota.inc();
 
-    /// Record a `Store` admitted to the record store (newly inserted or
+    /// Count a record admitted to the record store (newly inserted or
     /// refreshed).
     dht_store_accepted => dht_store_accepted.inc();
 
@@ -3700,6 +3697,9 @@ recorders! {
     dht_lookup_dial_timeout => dht_lookup_dial_timeouts.inc();
     /// `count` peers accepted a `STORE` record from this node.
     dht_store_published(count: u64) => dht_store_published.inc_by(count);
+    /// Publish how long the record that waits longest for its turn has waited.
+    dht_republish_lag(lag: std::time::Duration) => dht_republish_lag_seconds
+        .set(i64::try_from(lag.as_secs()).unwrap_or(i64::MAX));
     /// Publish the routing table's entry count.
     dht_routing_table_size(entries: usize) => dht_routing_table_size.set(sat(entries));
     /// A bucket refresh failed.

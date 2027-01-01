@@ -5,9 +5,11 @@ use alloy::primitives::{Bytes, U64};
 use alloy::providers::ProviderBuilder;
 use alloy::providers::mock::Asserter;
 use alloy::sol_types::SolCall;
+use decdn_incentive::test_rpc::ScriptedRpc;
 
 use super::*;
-use crate::chain_events::boot_retry::BOOT_CHAIN_RETRY_BUDGET;
+use crate::chain_events::boot_retry::{BOOT_CHAIN_RETRY_BUDGET, is_permanent_boot_error};
+use crate::chain_events::test_support::bounded;
 
 struct Stub {
     seats: Mutex<Vec<(U256, Address)>>,
@@ -170,29 +172,115 @@ fn mocked() -> (Asserter, impl Provider + Clone + 'static) {
     (asserter, provider)
 }
 
-/// An empty `assignedNamespaces` page below the count read at the same block
+/// The production reads over `provider`.
+fn contract_reads<P: Provider + Clone>(provider: P) -> ContractReads<P> {
+    ContractReads {
+        origin: OriginAssignment::new(Address::repeat_byte(0x22), provider),
+        metrics: Arc::new(Metrics::new()),
+    }
+}
+
+/// Push the answer to one `assignedNamespaceCount` read.
+fn push_count(asserter: &Asserter, count: u64) {
+    asserter.push_success(&Bytes::from(
+        OriginAssignment::assignedNamespaceCountCall::abi_encode_returns(&U256::from(count)),
+    ));
+}
+
+/// Push the answer to one `assignedOrigins` read.
+fn push_page(asserter: &Asserter, namespaces: Vec<u64>, origins: Vec<Vec<Address>>) {
+    let ids: Vec<U256> = namespaces.into_iter().map(U256::from).collect();
+    asserter.push_success(&Bytes::from(
+        OriginAssignment::assignedOriginsCall::abi_encode_returns_tuple(&(ids, origins)),
+    ));
+}
+
+/// An empty `assignedOrigins` page below the count read at the same block
 /// fails the read instead of returning a short seat list.
 #[tokio::test]
 async fn an_empty_page_below_the_count_fails_the_seat_read() {
     let (asserter, provider) = mocked();
-    asserter.push_success(&Bytes::from(
-        OriginAssignment::assignedNamespaceCountCall::abi_encode_returns(&U256::from(2)),
-    ));
-    asserter.push_success(&Bytes::from(
-        OriginAssignment::assignedNamespacesCall::abi_encode_returns(&Vec::<U256>::new()),
-    ));
-    let reads = ContractReads {
-        origin: OriginAssignment::new(Address::repeat_byte(0x22), provider),
-        metrics: Arc::new(Metrics::new()),
-    };
+    push_count(&asserter, 2);
+    push_page(&asserter, Vec::new(), Vec::new());
 
-    let err = reads.seats_at(7).await.unwrap_err();
+    let err = contract_reads(provider).seats_at(7).await.unwrap_err();
 
     assert!(
         format!("{err:#}").contains("empty page below the count 2"),
         "{err:#}"
     );
     assert!(asserter.read_q().is_empty());
+}
+
+/// A read over two pages asks for one page per call, all at one block, and
+/// keeps each origin under its own namespace. A namespace with no counted
+/// origin, such as a suspended one, adds no seat.
+#[tokio::test]
+async fn a_read_over_two_pages_takes_one_call_a_page_at_one_block() {
+    let op = Address::repeat_byte;
+    let (asserter, provider) = mocked();
+    push_count(&asserter, 3);
+    push_page(&asserter, vec![5, 6], vec![vec![op(1), op(2)], Vec::new()]);
+    push_page(&asserter, vec![9], vec![vec![op(1)]]);
+
+    let seats = contract_reads(provider).seats_at(0x2a).await.unwrap();
+
+    assert_eq!(
+        seats,
+        vec![
+            (U256::from(5), op(1)),
+            (U256::from(5), op(2)),
+            (U256::from(9), op(1)),
+        ]
+    );
+    let calls: Vec<String> = asserter
+        .take_requests()
+        .iter()
+        .map(|r| format!("{r:?}"))
+        .collect();
+    assert_eq!(calls.len(), 3, "the count, then one call a page");
+    for call in &calls {
+        assert!(call.contains("0x2a"), "{call}");
+    }
+    let page_call = |offset: u64| {
+        let input = OriginAssignment::assignedOriginsCall {
+            offset: U256::from(offset),
+            limit: U256::from(ASSIGNED_ORIGINS_PAGE),
+        };
+        alloy::hex::encode(input.abi_encode())
+    };
+    for (call, offset) in calls.iter().skip(1).zip([0, 2]) {
+        assert!(call.contains(&page_call(offset)), "offset {offset}: {call}");
+    }
+}
+
+/// A page with fewer origin lists than namespaces fails the read instead of
+/// dropping the last namespace's seats, and a boot read does not retry it.
+#[tokio::test]
+async fn a_page_with_a_missing_origin_list_fails_the_seat_read() {
+    let (asserter, provider) = mocked();
+    push_count(&asserter, 2);
+    push_page(&asserter, vec![5, 6], vec![vec![Address::repeat_byte(1)]]);
+
+    let err = contract_reads(provider).seats_at(7).await.unwrap_err();
+
+    assert!(format!("{err:#}").contains("(2 vs 1)"), "{err:#}");
+    assert!(is_permanent_boot_error(&err), "{err:#}");
+}
+
+/// A page call that gets no answer fails the read at the per-call bound.
+#[tokio::test(start_paused = true)]
+async fn a_page_call_with_no_answer_times_out() {
+    let count = OriginAssignment::assignedNamespaceCountCall::abi_encode_returns(&U256::from(2));
+    let rpc = ScriptedRpc::parked_send().answering_calls([Bytes::from(count)]);
+    let read = contract_reads(rpc.provider());
+    let err = bounded("the seat read", read.seats_at(7))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("assignedOrigins timed out"),
+        "{err:#}"
+    );
 }
 
 /// The boot read passes the node's metrics to the snapshot block, so a head
@@ -210,9 +298,7 @@ async fn a_boot_read_counts_fallbacks_and_stamps_the_gauge() {
         .unwrap(),
     );
     asserter.push_success(&Bytes::from_static(&[0x60]));
-    asserter.push_success(&Bytes::from(
-        OriginAssignment::assignedNamespaceCountCall::abi_encode_returns(&U256::ZERO),
-    ));
+    push_count(&asserter, 0);
     let metrics = Arc::new(Metrics::new());
     let before = now_secs();
 

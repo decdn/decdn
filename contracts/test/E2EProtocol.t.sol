@@ -9,7 +9,6 @@ import { BaseProtocolDeploy } from "../script/BaseProtocolDeploy.s.sol";
 import { PaymentPool } from "../src/PaymentPool.sol";
 import { PaymentPoolBase } from "../src/PaymentPoolBase.sol";
 import { IMessageTransmitterV2, ITokenMessengerV2 } from "../src/interfaces/ICctpV2.sol";
-import { LoopbackCctp } from "../testnet/LoopbackCctp.sol";
 
 contract E2EUSDC is ERC20 {
     constructor() ERC20("USDC", "USDC") {
@@ -38,7 +37,9 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
     Deployment internal d;
     DeployConfig internal cfg;
     E2EUSDC internal usdc;
-    LoopbackCctp internal cctp;
+    /// @dev The `LoopbackCctp`, deployed by artifact name: an import would build
+    ///      it through `PaymentPool`'s compiler pipeline too (`foundry.toml`).
+    address internal cctp;
     PaymentPool internal pool;
 
     uint256 internal constant OWNER_PK = 0xC11E27;
@@ -59,13 +60,11 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
     uint64 internal constant DEPOSIT = 1000e6;
     uint64 internal constant SPENDING_CAP = 800e6;
     uint64 internal constant SETTLE_AMOUNT = 800e6;
-    uint64 internal constant SETTLE_BYTES = 80_000_000;
 
     bytes32 internal constant CAPABILITY_TYPEHASH =
         keccak256("Capability(address signer,uint256 spendingCap,bytes32 poolId,uint64 expiry)");
-    bytes32 internal constant VOUCHER_TYPEHASH = keccak256(
-        "Voucher(bytes32 poolId,address signer,address provider,uint256 amount,uint256 bytesDelivered,bytes32 chainRoot,uint256 chunkPrice)"
-    );
+    bytes32 internal constant VOUCHER_TYPEHASH =
+        keccak256("Voucher(bytes32 poolId,address provider,uint256 amount,bytes32 chainRoot,uint256 chunkPrice)");
 
     function setUp() public {
         owner = vm.addr(OWNER_PK);
@@ -75,7 +74,7 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
         vm.warp(1_000_000);
 
         usdc = new E2EUSDC();
-        cctp = new LoopbackCctp(0);
+        cctp = deployCode("LoopbackCctp.sol:LoopbackCctp", abi.encode(uint32(0)));
         cfg = DeployConfig({
             usdc: usdc,
             deployer: address(this),
@@ -90,14 +89,14 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
             bootstrapMultisig: address(0),
             launchK: LAUNCH_K,
             currentTermsHash: keccak256("decdn operator terms v1"),
-            cctpMessageTransmitter: IMessageTransmitterV2(address(cctp)),
-            cctpTokenMessenger: address(cctp)
+            cctpMessageTransmitter: IMessageTransmitterV2(cctp),
+            cctpTokenMessenger: cctp
         });
         d = _runFullDeploy(cfg);
 
         pool = new PaymentPool({
             usdc_: usdc,
-            tokenMessenger_: ITokenMessengerV2(address(cctp)),
+            tokenMessenger_: ITokenMessengerV2(cctp),
             sweepRecipient_: address(d.sweepReceiver),
             sweepDomain_: 0,
             disputeWindow_: 48 hours,
@@ -138,9 +137,8 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
         _assertCapacity(DECLARED_MBPS);
 
         // Watermark + authorization advanced.
-        PaymentPoolBase.Lane memory lane = pool.getWatermark(poolId, signer, operator);
-        assertEq(lane.amount, SETTLE_AMOUNT, "watermark cumulative advanced");
-        assertEq(lane.bytesDelivered, SETTLE_BYTES, "watermark bytes advanced");
+        assertEq(pool.getWatermark(poolId, signer, operator), SETTLE_AMOUNT, "watermark cumulative advanced");
+        assertEq(pool.getAuthorization(poolId, signer).spent, SETTLE_AMOUNT, "signer spend advanced");
     }
 
     /// @notice An operator that never joined the registry is paid in the
@@ -251,27 +249,16 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
         uint64 expiry = uint64(block.timestamp + 365 days);
         PaymentPoolBase.CapabilityReg[] memory caps = new PaymentPoolBase.CapabilityReg[](1);
         (bytes32 cr, bytes32 cvs) = _capabilitySig(poolId, signer, SPENDING_CAP, expiry, OWNER_PK);
-        caps[0] = PaymentPoolBase.CapabilityReg({
-            signer: signer, spendingCap: SPENDING_CAP, expiry: expiry, r: cr, vs: cvs
-        });
-        (bytes32 vr, bytes32 vvs) = _voucherSig(poolId, signer, operator, SETTLE_AMOUNT, SETTLE_BYTES, SIGNER_PK);
+        caps[0] = PaymentPoolBase.CapabilityReg({ terms: (uint256(SPENDING_CAP) << 64) | expiry, r: cr, vs: cvs });
+        (bytes32 vr, bytes32 vvs) = _voucherSig(poolId, operator, SETTLE_AMOUNT, SIGNER_PK);
         PaymentPoolBase.LaneVoucher[] memory vouchers = new PaymentPoolBase.LaneVoucher[](1);
-        vouchers[0] = PaymentPoolBase.LaneVoucher({
-            signer: signer,
-            cumulative: SETTLE_AMOUNT,
-            bytesDelivered: SETTLE_BYTES,
-            r: vr,
-            vs: vvs,
-            chainRoot: bytes32(0),
-            preimage: bytes32(0),
-            chainMeter: 0
-        });
+        vouchers[0] =
+            PaymentPoolBase.LaneVoucher({ claim: uint256(SETTLE_AMOUNT) << 72, r: vr, vs: vvs, preimage: bytes32(0) });
         PaymentPoolBase.PoolBatch[] memory batches = new PaymentPoolBase.PoolBatch[](1);
         batches[0] = PaymentPoolBase.PoolBatch({ poolId: poolId, capabilities: caps, vouchers: vouchers });
 
-        PaymentPoolBase.LaneSettled[] memory expected = new PaymentPoolBase.LaneSettled[](1);
-        expected[0] =
-            PaymentPoolBase.LaneSettled({ signer: signer, newPaidCumulative: SETTLE_AMOUNT, bytesPaid: SETTLE_BYTES });
+        uint256[] memory expected = new uint256[](1);
+        expected[0] = (uint256(uint160(signer)) << 96) | SETTLE_AMOUNT;
 
         vm.expectEmit(true, true, true, true, address(pool));
         emit PoolRedeemed(poolId, operator, expected);
@@ -286,7 +273,7 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
         Vm.Log[] memory logs = vm.getRecordedLogs();
         bytes32 sig = keccak256("MessageSent(bytes)");
         for (uint256 i = logs.length; i > 0; i--) {
-            if (logs[i - 1].emitter == address(cctp) && logs[i - 1].topics[0] == sig) {
+            if (logs[i - 1].emitter == cctp && logs[i - 1].topics[0] == sig) {
                 return abi.decode(logs[i - 1].data, (bytes));
             }
         }
@@ -319,25 +306,20 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
 
     /// @dev The EIP-2098 compact pair the contract takes: `vs` is `s` with the
     ///      recovery bit folded into its top bit.
-    function _voucherSig(
-        bytes32 poolId,
-        address signer_,
-        address provider_,
-        uint64 amount,
-        uint64 bytesDelivered,
-        uint256 pk
-    ) internal view returns (bytes32, bytes32) {
+    function _voucherSig(bytes32 poolId, address provider_, uint64 amount, uint256 pk)
+        internal
+        view
+        returns (bytes32, bytes32)
+    {
         // The cooperative close: a sealed voucher (zero root, zero price)
         // settling exactly `amount`, which is the shape a finalized delivery
         // actually redeems (ADR 003 § Two payment resolutions).
-        bytes32 structHash = keccak256(
-            abi.encode(VOUCHER_TYPEHASH, poolId, signer_, provider_, amount, bytesDelivered, bytes32(0), uint256(0))
-        );
+        bytes32 structHash = keccak256(abi.encode(VOUCHER_TYPEHASH, poolId, provider_, amount, bytes32(0), uint256(0)));
         bytes32 digest = keccak256(abi.encodePacked("\x19\x01", _domainSeparator(address(pool)), structHash));
         (uint8 v, bytes32 r, bytes32 sv) = vm.sign(pk, digest);
         return (r, bytes32(uint256(sv) | (uint256(v - 27) << 255)));
     }
 
     /// @dev Mirrors `PaymentPoolBase.PoolRedeemed` for `vm.expectEmit`.
-    event PoolRedeemed(bytes32 indexed poolId, address indexed provider, PaymentPoolBase.LaneSettled[] lanes);
+    event PoolRedeemed(bytes32 indexed poolId, address indexed provider, uint256[] lanes);
 }

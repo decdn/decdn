@@ -134,14 +134,9 @@ pub struct AdminState {
     /// [`BindingReport::unknown`] — the honest answer for a state that was
     /// never sampled, and the one the unit tests here construct.
     binding: BindingReport,
-    /// The SAME ADR 041 per-source warming allowance the buy loop debits, the
-    /// serve path credits, and the eviction driver forgets from, attached via
-    /// [`AdminState::with_warming`]. `admin_v1_evict` durably removes a blob
-    /// exactly like a governance takedown does, so it must also drop the
-    /// hash's `source_of` provenance tag — otherwise a re-admitted hash could
-    /// spuriously credit its old source. `None` (unit tests that don't wire
-    /// it) means the evict handler simply skips the forget.
-    warming: Option<Arc<crate::warming_allowance::WarmingAllowance>>,
+    /// The origin attestations this node holds, so `admin_v1_evict` also drops
+    /// the evicted hash's. `None` in a test that holds none.
+    attestations: Option<Arc<crate::attestations::Attestations>>,
     /// Live on-chain participating set, attached via
     /// [`AdminState::with_participating_set`] (#1030). `None` (unit tests, and any
     /// build with no chain wiring) reports `registry_active: false`: an unwired
@@ -151,9 +146,11 @@ pub struct AdminState {
     /// The operator Ethereum address this node runs under, attached via
     /// [`AdminState::with_operator_address`]. Sampled once at bring-up from the
     /// loaded eth keystore — the same value the node-id binding check derives —
-    /// so `admin_v1_status` can report it without an extra chain round-trip.
+    /// so `admin_v1_status` can report it, and `admin_v1_health` can look up
+    /// this node's own registration, without an extra chain round-trip.
     /// `None` (unit tests, and any build with no chain wiring) reports
-    /// `operator_address: None`, the honest answer when nothing supplied one.
+    /// `operator_address: None` and `registry_active: false`, the honest
+    /// answers when nothing supplied one.
     operator_address: Option<Address>,
     /// Settlement ledger, lane store and redeemer schedule backing
     /// `admin_v1_earnings` (#2598), attached via [`AdminState::with_earnings`].
@@ -429,7 +426,10 @@ impl AdminState {
     // lets the production runtime opt in without touching any of them.
     /// Assemble the admin surface's view of the running node. `reload_hook`
     /// is `None` when the daemon started with no config path, which is what
-    /// makes reload unavailable rather than merely inert.
+    /// makes reload unavailable rather than merely inert. `attestations` are
+    /// the ones the serve gate reads: `admin_v1_evict` drops those of the hash
+    /// it evicts, on disk too. An argument and no builder method, because a
+    /// takedown that leaves them behind looks like one that worked.
     pub const fn new(
         node_id: [u8; 32],
         started_at: Instant,
@@ -437,6 +437,7 @@ impl AdminState {
         reload_hook: Option<ReloadHook>,
         drain_trigger: Arc<DrainTrigger>,
         metrics: Arc<Metrics>,
+        attestations: Option<Arc<crate::attestations::Attestations>>,
     ) -> Self {
         Self {
             node_id,
@@ -451,27 +452,33 @@ impl AdminState {
             buyer_wallet: None,
             earnings: None,
             binding: BindingReport::unknown(),
-            warming: None,
+            attestations,
             participating_set: None,
             operator_address: None,
         }
     }
 
-    /// Whether this node is in the on-chain participating set right now
-    /// (#1030), read from the same shared projection that feeds DHT admission
-    /// so the two can never disagree.
+    /// Whether this node's operator participates on-chain right now and claims
+    /// this node's id (#1030), read from the same shared projection that feeds
+    /// DHT admission. Admission asks about the `NodeId` alone; this asks about
+    /// the operator too, because any operator can claim any `NodeId`, and
+    /// another's claim is not this node's registration.
     ///
     /// Diagnostic only — nothing in the serve path consults it. See
     /// [`decdn_common::admin::HealthResponse::registry_active`] for why the
     /// daemon does not gate delivery on its own registration.
     ///
-    /// `false` when no set is attached: an unwired `AdminState` cannot confirm
-    /// registration, and the optimistic answer would claim something nothing
-    /// checked.
+    /// `false` when no set or no operator address is attached: an unwired
+    /// `AdminState` cannot confirm registration, and the optimistic answer
+    /// would claim something nothing checked.
     fn registry_active(&self) -> bool {
-        self.participating_set.as_ref().is_some_and(|set| {
-            set.is_active(&crate::dht::routing::NodeId::from_bytes(self.node_id))
-        })
+        self.participating_set
+            .as_ref()
+            .zip(self.operator_address.as_ref())
+            .is_some_and(|(set, operator)| {
+                let node = crate::dht::routing::NodeId::from_bytes(self.node_id);
+                set.is_operator_node(operator, &node)
+            })
     }
 
     /// Attach the bring-up node-id binding check so `admin_v1_health` can
@@ -549,25 +556,13 @@ impl AdminState {
         self
     }
 
-    /// Attach the shared ADR 041 warming allowance so `admin_v1_evict` can
-    /// forget an evicted hash's `source_of` provenance tag (issue #1751
-    /// review). The production runtime calls this once after `new` with the
-    /// SAME `Arc` the buy loop, the eviction driver, and the warming-credit
-    /// aggregator share; without it, an admin evict leaves the tag in place.
-    #[must_use]
-    pub fn with_warming(
-        mut self,
-        warming: Arc<crate::warming_allowance::WarmingAllowance>,
-    ) -> Self {
-        self.warming = Some(warming);
-        self
-    }
-
     /// Attach the operator Ethereum address so `admin_v1_status` can report the
-    /// wallet this node runs under. The production runtime calls this once after
-    /// `new` with the loaded eth signer's address (the same value the bring-up
-    /// binding check derives); without it, `status` reports
-    /// `operator_address: None`.
+    /// wallet this node runs under and `admin_v1_health` can tell this node's
+    /// registration from another operator's claim of its `NodeId`. The
+    /// production runtime calls this once after `new` with the loaded eth
+    /// signer's address (the same value the bring-up binding check derives);
+    /// without it, `status` reports `operator_address: None` and `health`
+    /// reports `registry_active: false`.
     #[must_use]
     pub const fn with_operator_address(mut self, operator_address: Address) -> Self {
         self.operator_address = Some(operator_address);
@@ -683,10 +678,8 @@ impl AdminRpcServer for AdminRpcImpl {
                 .evict(hash)
                 .await
                 .map_err(|err| cache_error_to_rpc(&err))?;
-            // ADR 041: drop the warming tag for the evicted hash, so a later
-            // reuse of this slot can never credit a stale source's allowance.
-            if let Some(warming) = self.state.warming.as_ref() {
-                warming.forget(hash);
+            if let Some(attestations) = self.state.attestations.as_ref() {
+                attestations.forget(hash.as_bytes());
             }
         }
 

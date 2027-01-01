@@ -161,7 +161,7 @@ async def finish(download: decdn.Download) -> bool:
 |---|---|
 | `NewCapability` | The capability is spent, expired or refused. Get a new one. |
 | `PublisherPool` | The publisher's pool cannot pay. The publisher tops it up. |
-| `OwnFunds` | The key lacks USDC or ETH, or the nodes refuse its pool. |
+| `OwnFunds` | The key lacks USDC or ETH, or the nodes refuse its pool. `error.reason` says which. If the pool holds most of its deposit and the nodes still refuse it, set a larger `deposit`: more USDC in the wallet does not help. |
 | `NoProgress` | No byte arrived for 10 minutes, as when no node has the content. |
 | `DepositUnconfirmed` | A deposit of the key's own USDC was sent and is not known to have arrived. The content can be in place. Start the download again with the same client: it waits up to a minute for that deposit. It deposits again only once that deposit has arrived or is lost, and otherwise fails the same way. A client opened anew does not know of the deposit. |
 | `KeyInUse` | Another download or reader pays with the key of a swap. |

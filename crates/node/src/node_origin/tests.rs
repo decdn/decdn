@@ -6,7 +6,7 @@ use decdn_protocol::{Coverage, VoucherRejectReason};
 /// as participating; its pull leg finds no candidate and misses cleanly.
 #[test]
 fn an_unprovisioned_origin_knows_no_participant() {
-    assert!(!NodeOrigin::new().is_participating([4u8; 32]));
+    assert!(!NodeOrigin::new().is_participating(&Address::repeat_byte(4), [4u8; 32]));
 }
 
 /// The wedge is a FIXED [`WEDGED_PROVIDER_SUPPRESSION_SECS`] window measured from the
@@ -309,14 +309,12 @@ fn rejected(reason: VoucherRejectReason, bundle: bool) -> anyhow::Error {
         reason,
         bundle: bundle.then(|| decdn_protocol::client::WatermarkBundle {
             amount: 0,
-            bytes_delivered: 0,
             chain_root: [0; 32],
             verified_index: 0,
             tip: [0; 32],
             chunk_price: 0,
             last_signature: Vec::new(),
         }),
-        proof_generation: None,
     })
 }
 
@@ -502,51 +500,6 @@ fn only_our_own_fault_may_withhold_a_not_found() {
     );
 }
 
-/// A [`PullMiss::BelowMargin`] answers the same wire code as [`PullMiss::Clean`]:
-/// declining an unprofitable relay must not leak the serve-economics floor to the
-/// client as a distinct signal (that would let a client infer this node's buy
-/// ceiling by probing for the wire difference).
-#[test]
-fn below_margin_is_wire_identical_to_clean() {
-    // The serve miss answers `InternalError` only for a local fault.
-    assert!(!PullMiss::Clean.is_local_fault());
-    assert!(!PullMiss::BelowMargin.is_local_fault());
-}
-
-/// A [`PullMiss::BelowMargin`] never masks, and is never masked by, a
-/// [`PullMiss::LocalFault`] in the fold: `LocalFault` outranks everything else
-/// regardless of position, in both argument orders. A [`PullMiss::BelowMargin`]
-/// DOES outrank a plain [`PullMiss::Clean`], again in both orders, because the
-/// fold's job is to carry the strongest signal seen anywhere in the walk forward
-/// — losing a below-margin classification to a later clean miss would report a
-/// genuinely empty walk when an economics refusal actually happened partway
-/// through it.
-#[test]
-fn below_margin_never_masks_or_is_masked_by_a_local_fault() {
-    assert_eq!(
-        PullMiss::LocalFault.or(PullMiss::BelowMargin),
-        PullMiss::LocalFault,
-        "a local fault must survive being folded against a later economics refusal"
-    );
-    assert_eq!(
-        PullMiss::BelowMargin.or(PullMiss::LocalFault),
-        PullMiss::LocalFault,
-        "a local fault reached later in the walk must still win over an earlier \
-         economics refusal"
-    );
-    assert_eq!(
-        PullMiss::BelowMargin.or(PullMiss::Clean),
-        PullMiss::BelowMargin,
-        "an economics refusal must survive being folded against a later clean miss"
-    );
-    assert_eq!(
-        PullMiss::Clean.or(PullMiss::BelowMargin),
-        PullMiss::BelowMargin,
-        "an economics refusal reached later in the walk must still win over an \
-         earlier clean miss"
-    );
-}
-
 /// A local fault LATCHES across a walk: one candidate's fault is not erased by the next
 /// candidate's honest miss.
 ///
@@ -638,6 +591,7 @@ fn our_deadline_and_their_silence_get_opposite_verdicts() {
     .context("pull from candidate");
     let theirs = anyhow::Error::new(PullStalled {
         after: Duration::from_secs(20),
+        floor_bps: 0,
     })
     .context("pull from candidate");
     assert_eq!(cause_of(&ours), Cause::OurDeadline);
@@ -813,7 +767,7 @@ fn holder(coverage: Coverage, total_bytes_hint: Option<u64>) -> Candidate {
 fn coverage_spans_needs_every_block_from_a_sized_holder() {
     let hash = [7u8; 32];
     let size = 3 * decdn_protocol::DISCOVERY_BLOCK_BYTES;
-    let blocks = |set: &[u32]| Coverage::from_block_indices(3, set.iter().copied());
+    let blocks = |set: &[u64]| Coverage::from_ranges(set.iter().map(|&b| b..b + 1));
 
     assert!(
         coverage_spans(hash, &[holder(Coverage::full(3), Some(size))]),
@@ -865,7 +819,7 @@ fn coverage_spans_needs_every_block_from_a_sized_holder() {
         !coverage_spans(hash, &[]),
         "an empty candidate set spans nothing"
     );
-    // A two-block holder whose wire bitmap also sets bit 2 claims nothing
+    // A two-block holder whose wire coverage also names block 2 claims nothing
     // past its own size, so a third block stays uncovered.
     let spurious = holder(
         Coverage::full(3),
@@ -873,8 +827,32 @@ fn coverage_spans_needs_every_block_from_a_sized_holder() {
     );
     assert!(
         !coverage_spans(hash, &[spurious, holder(blocks(&[0]), Some(size))]),
-        "a coverage bit past the holder's own block count does not count"
+        "a block past the holder's own block count does not count"
     );
+}
+
+/// Partial holders of a blob of any size span it together, and one block that
+/// none of them holds leaves the union open.
+#[test]
+fn partial_holders_span_a_huge_blob() {
+    let hash = [7u8; 32];
+    for size in [200u64 << 30, 1 << 58, u64::MAX] {
+        let blocks = decdn_protocol::num_blocks(size);
+        let part = |range| Coverage::from_ranges(Some(range));
+        let head = holder(part(0..blocks / 2), Some(size));
+        assert!(coverage_spans(
+            hash,
+            &[head.clone(), holder(part(blocks / 2..blocks), None)]
+        ));
+        assert!(!coverage_spans(
+            hash,
+            &[head.clone(), holder(part(blocks / 2 + 1..blocks), None)]
+        ));
+        assert!(
+            !coverage_spans(hash, &[head, holder(part(0..blocks), None)]),
+            "a refusal that claims every block counts none of them"
+        );
+    }
 }
 
 /// A refusal of a span to the end states no size, so its receiver cannot judge
@@ -885,13 +863,8 @@ fn coverage_spans_needs_every_block_from_a_sized_holder() {
 fn a_refusal_that_claims_every_block_does_not_close_the_union() {
     let hash = [7u8; 32];
     let size = 3 * decdn_protocol::DISCOVERY_BLOCK_BYTES;
-    let blocks = |set: &[u32]| Coverage::from_block_indices(3, set.iter().copied());
-    let liar = || {
-        holder(
-            Coverage::full(decdn_protocol::coverage::MAX_COVERAGE_BLOCKS),
-            None,
-        )
-    };
+    let blocks = |set: &[u64]| Coverage::from_ranges(set.iter().map(|&b| b..b + 1));
+    let liar = || holder(Coverage::full(decdn_protocol::num_blocks(u64::MAX)), None);
 
     assert!(
         !coverage_spans(hash, &[holder(blocks(&[0]), Some(size)), liar()]),
@@ -962,8 +935,9 @@ fn coverage_spans_for_the_empty_root_needs_one_admitted_holder() {
 }
 
 /// Each open drop lands in one trail count: a failed open is unreachable, a
-/// refusal from a peer that holds no block is absent, and every drop on this
-/// node's own policy is dropped. The fold copies the round's counts over the
+/// refusal from a peer that holds no block is absent, a quote above the buy
+/// ceiling is over the ceiling, and every drop on another policy of this node
+/// is dropped. The fold copies the round's counts over the
 /// trail and leaves the walk's own fields alone (#2366).
 #[test]
 fn each_open_drop_lands_in_one_trail_count() {
@@ -1001,7 +975,8 @@ fn each_open_drop_lands_in_one_trail_count() {
             opened: 7,
             unreachable: 1,
             absent: 1,
-            dropped: 6,
+            over_ceiling: 1,
+            dropped: 5,
             holders: 2,
             spans: true,
             handshakes: 1,

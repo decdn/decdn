@@ -23,8 +23,9 @@ const NAME_TRIES: usize = 16;
 /// points back inside.
 ///
 /// The staging directory (`.decdn-partial/`) and the pull's own state files
-/// are read by their own paths: a staging directory that is a symlink the
-/// handle refuses still lands its blobs, by a copy.
+/// are read by their own paths. A pull refuses a staging directory that is a
+/// symlink before it stages a blob there
+/// ([`refuse_link`](crate::ranged_store::refuse_link)).
 #[derive(Debug)]
 pub(super) struct Landing {
     /// The output directory, as the caller named it.
@@ -114,9 +115,8 @@ impl Landing {
     /// The blob has no reader after its first destination lands, so a rename
     /// replaces the full copy [`Self::materialize`] makes — no second write of
     /// the blob and no second copy on disk. `staging` is already verified: the
-    /// store's export checks it. A rename the handle refuses (a staging directory
-    /// that is a symlink the handle refuses) or the filesystem cannot do (a
-    /// destination on another filesystem, `EXDEV`) falls back to
+    /// store's export checks it. A rename that fails, such as one to a
+    /// destination on another filesystem (`EXDEV`), falls back to
     /// [`Self::materialize`], which leaves `staging` in place for the next
     /// writable path.
     ///

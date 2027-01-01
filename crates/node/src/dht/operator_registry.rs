@@ -7,7 +7,7 @@
 //! pinned block, beside the per-operator participation history
 //! ([`Participation`]). That list holds the operators with a run only, because
 //! a registration costs just gas and an unbounded list of them would let anyone
-//! slow every node's read. An origin registers with no deposit and has no run,
+//! slow every node's read. An origin registers with no deposit and needs no run,
 //! so the snapshot also reads, by address, the registration of each seated
 //! origin ([`SeatedOriginSet`]) and of the node's own operator when the list
 //! does not hold them. The node re-reads that snapshot every
@@ -88,7 +88,6 @@ use alloy::providers::Provider;
 use anyhow::{Context, Result};
 use decdn_incentive::node_register::decode_dial_addrs;
 use decdn_protocol::Region;
-use futures_util::{StreamExt, TryStreamExt};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -106,22 +105,21 @@ use crate::metrics::Metrics;
 use decdn_common::redact::sanitize_err_chain;
 use decdn_incentive::operator_registry::OperatorRegistry;
 
-/// Page size for the paginated `getParticipatingNodes` read. Matches the `limit=100`
-/// read in ADR 019 § Step 3.2 — Build initial node view from on-chain registry.
-const PAGE_SIZE: u64 = 100;
+/// Page size for the paginated `getParticipatingNodes` read, and the addresses
+/// one `getNodesByAddress` call names. Matches the `limit=100` read in ADR 019
+/// § Step 3.2 — Build initial node view from on-chain registry.
+/// `contracts/test/OperatorRegistry.t.sol` measures the gas of a full batch.
+const PAGE_SIZE: usize = 100;
 
 /// How often the registry snapshot is re-read. Five minutes keeps a deposit,
 /// lapse or region change visible within one DHT republish cycle, at one
-/// paginated read per interval plus two calls for each seated origin with no
-/// run.
+/// paginated read per interval plus one call for each `PAGE_SIZE` seated
+/// origins with no run.
 pub(crate) const REGISTRY_REFRESH_INTERVAL: Duration = Duration::from_mins(5);
 
 /// The least time between two registry reads when a newly seated origin, or a
 /// re-read that installed nothing, pulls one forward.
 pub(crate) const EARLY_REFRESH_GAP: Duration = Duration::from_mins(1);
-
-/// How many by-address registration reads one snapshot runs at once.
-const ROW_READ_CONCURRENCY: usize = 8;
 
 /// Seconds in one `OperatorRegistry` epoch, the contract's `EPOCH_LENGTH`
 /// (7 days). The contract numbers epochs `block.timestamp / EPOCH_LENGTH_SECS`.
@@ -194,9 +192,8 @@ pub struct OwnOperator {
     /// Warn when the deposit covers fewer epochs than this
     /// (`blockchain.deposit_warn_epochs`).
     pub warn_epochs: u64,
-    /// The seated-origin set. An origin registers with no deposit and never
-    /// participates, so the check does not warn that a seated operator has no
-    /// run.
+    /// The seated-origin set. Participation is optional for an origin, so the
+    /// check does not warn that a seated operator has no run.
     pub seats: Arc<dyn SeatedOrigins>,
 }
 
@@ -664,9 +661,13 @@ pub(crate) async fn run_epoch_watch<R: RegistryChainReads>(
 /// `getParticipatingNodes` computes `isActive` per entry on-chain and returns it
 /// as a parallel `active[]`, so a single call per page derives every
 /// projection with no per-entry round-trip. Every read is at `at`, so the
-/// pages agree with each other and with the by-address rows: a load-balanced
-/// provider cannot answer one read from a lagging upstream and the next from a
-/// current one.
+/// pages agree with each other, with the count and with the by-address rows: a
+/// load-balanced provider cannot answer one read from a lagging upstream and
+/// the next from a current one.
+///
+/// The pages must reach the registry's own count. An empty page below it is a
+/// bad answer, not the end of the list: taken as the end, it would drop the
+/// rest of the network from every projection.
 async fn bootstrap_registry<P>(
     registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     by_address: &[Address],
@@ -692,8 +693,16 @@ where
             decode_dial_addrs(&node.multiaddrs),
         );
     };
+    let count = timed(
+        None,
+        "getParticipatingNodeCount",
+        registry.getParticipatingNodeCount().block(at).call(),
+    )
+    .await
+    .context("getParticipatingNodeCount")?;
+    let count = u64::try_from(count).context("getParticipatingNodeCount exceeds u64")?;
     let mut offset = 0u64;
-    loop {
+    while offset < count {
         let resp = timed(
             None,
             "getParticipatingNodes",
@@ -721,7 +730,10 @@ where
             .into());
         }
         if resp.page.is_empty() {
-            break;
+            anyhow::bail!(
+                "getParticipatingNodes(offset={offset}) returned an empty page below the count \
+                 {count} at block {at}"
+            );
         }
         let page_len = len as u64;
         let rows = resp
@@ -745,46 +757,67 @@ where
         .copied()
         .filter(|op| !snap.participation.contains_key(op))
         .collect();
-    let rows: Vec<_> = futures_util::stream::iter(without_run)
-        .map(|op| registration(registry, op, at))
-        .buffer_unordered(ROW_READ_CONCURRENCY)
-        .try_collect()
-        .await?;
-    for (node, bound_epoch) in rows.into_iter().flatten() {
-        // The pages hold every run at `at`, so this operator has none.
-        let run = Participation {
-            active: false,
-            since: 0,
-            bound_epoch,
-        };
-        add(&mut snap, &node, run);
+    let without_run: Vec<Address> = without_run.into_iter().collect();
+    for operators in without_run.chunks(PAGE_SIZE) {
+        for (node, bound_epoch) in registrations(registry, operators, at).await? {
+            // The pages hold every run at `at`, so this operator has none.
+            let run = Participation {
+                active: false,
+                since: 0,
+                bound_epoch,
+            };
+            add(&mut snap, &node, run);
+        }
     }
     snap.dial_addrs = claims.merge();
     Ok(snap)
 }
 
-/// `operator`'s registration and the epoch its `NodeId` was bound, or `None`
-/// when it is not registered: a seat outlives its operator's registration.
-async fn registration<P>(
+/// The registration of each of `operators` that has one, with the epoch its
+/// `NodeId` was bound. A seat outlives its operator's registration, so an
+/// operator with none is left out.
+async fn registrations<P>(
     registry: &OperatorRegistry::OperatorRegistryInstance<P>,
-    operator: Address,
+    operators: &[Address],
     at: BlockId,
-) -> Result<Option<(OperatorRegistry::NodeInfo, u64)>>
+) -> Result<Vec<(OperatorRegistry::NodeInfo, u64)>>
 where
     P: Provider + Clone,
 {
-    let node = registry.getNodeByAddress(operator).block(at);
-    let bound_epoch = registry.nodeIdBoundEpoch(operator).block(at);
-    let (node, bound_epoch) = tokio::try_join!(
-        timed(None, "getNodeByAddress", node.call()),
-        timed(None, "nodeIdBoundEpoch", bound_epoch.call()),
+    let asked = operators.len();
+    let resp = timed(
+        None,
+        "getNodesByAddress",
+        registry
+            .getNodesByAddress(operators.to_vec())
+            .block(at)
+            .call(),
     )
-    .with_context(|| format!("read the registration of {operator}"))?;
-    if !node.active {
-        debug!(%operator, "operator has no registration; left out of the registry snapshot");
-        return Ok(None);
+    .await
+    .with_context(|| format!("read the registrations of {asked} operators"))?;
+    // The contract answers one row per address. The `zip` below would drop the
+    // operators past a shorter answer, so fail loudly, as for the pages.
+    if resp.nodes.len() != asked || resp.boundEpoch.len() != asked {
+        return Err(BootFault(format!(
+            "getNodesByAddress answered {} nodes and {} boundEpoch rows for {asked} operators: \
+             ABI or decoder fault",
+            resp.nodes.len(),
+            resp.boundEpoch.len()
+        ))
+        .into());
     }
-    Ok(Some((node, bound_epoch)))
+    let rows = resp.nodes.into_iter().zip(resp.boundEpoch);
+    Ok(operators
+        .iter()
+        .zip(rows)
+        .filter_map(|(operator, (node, bound_epoch))| {
+            if !node.active {
+                debug!(%operator, "operator has no registration; left out of the registry snapshot");
+                return None;
+            }
+            Some((node, bound_epoch))
+        })
+        .collect())
 }
 
 /// Read `OperatorRegistry` once at a pinned block and return the projections with
@@ -906,8 +939,11 @@ fn assemble<R: RegistryChainReads>(
     // The boot snapshot is a successful re-read: installing it stamps the
     // liveness gauge, which the staleness alert's `> 0` guard needs.
     sync.install(boot_block, None, snapshot);
-    let participating_set: Arc<dyn ParticipatingSet> =
-        Arc::new(ChainParticipatingSet::from_parts(Arc::clone(&sync.active)));
+    let participating_set: Arc<dyn ParticipatingSet> = Arc::new(ChainParticipatingSet::from_parts(
+        Arc::clone(&sync.active),
+        Arc::clone(&sync.participation),
+        Arc::clone(&sync.operator_to_node),
+    ));
     let handles = RegistryHandles {
         participating_set,
         regions: Arc::clone(&sync.regions),

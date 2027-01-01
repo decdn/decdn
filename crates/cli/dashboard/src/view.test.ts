@@ -24,6 +24,7 @@ import {
   pools,
   recentPulls,
   seatLine,
+  seatsUnreadNote,
   severity,
   staleSecs,
   stalestSecs,
@@ -652,6 +653,7 @@ describe("seatLine", () => {
     origin: false,
     backed_namespaces: [],
     seated_namespaces: [],
+    seats_unread_reason: null,
     participating_since: 2960,
     deposit_base: "1300250000000000000000",
     rate_base: "500000000000000000",
@@ -743,6 +745,37 @@ describe("seatLine", () => {
     );
     expect(both.alert).toBe(false);
   });
+
+  it("does not call an operator lapsed while its seats are unread", () => {
+    const unread: SeatView = {
+      ...seat,
+      participation: "no_run",
+      participating: false,
+      participating_since: null,
+      seated_namespaces: null,
+      seats_unread_reason: "timed out",
+    };
+    const line = seatLine(unread);
+    expect(line.alert).toBe(true);
+    expect(line.text).toContain("unless it is an origin");
+    expect(line.fix).toBeNull();
+    expect(seatsUnreadNote(unread)).toContain("timed out");
+    expect(seatsUnreadNote(seat)).toBeNull();
+  });
+
+  it("names the backed namespaces of an origin whose seats are unread", () => {
+    const origin = seatLine({
+      ...seat,
+      participation: "origin",
+      participating: false,
+      origin: true,
+      backed_namespaces: [7],
+      seated_namespaces: null,
+      seats_unread_reason: "timed out",
+      participating_since: null,
+    });
+    expect(origin.text).toContain("Origin for namespace 7");
+  });
 });
 
 describe("earningsRows", () => {
@@ -750,7 +783,6 @@ describe("earningsRows", () => {
     from_unix,
     net_micro_usdc: 0,
     gross_micro_usdc: 0,
-    bytes_settled: 0,
     settlements: 0,
   });
 

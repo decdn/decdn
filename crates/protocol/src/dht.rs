@@ -8,7 +8,7 @@
 //!
 //! # Authentication model
 //!
-//! [`StoreRequest`] has no per-record holder signature. The receiver instead
+//! [`BatchStoreRequest`] has no holder signature. The receiver instead
 //! checks that `holder` equals the authenticated `NodeId` of the inbound QUIC
 //! connection (`NodeId`s are 32-byte Ed25519 public keys; iroh's QUIC handshake
 //! binds the connection to that key). This depends on records being pushed
@@ -26,14 +26,10 @@
 //!
 //! # `BatchStore` wire types
 //!
-//! `BatchStoreRequest` / `BatchStoreAck` are part of `cdn/dht/v1` at
-//! [`DhtMessage`] discriminants 4 and 5, ahead of `FindNode` /
-//! `FindNodeResponse` at 6 and 7 to match ADR 022's variant order. They
-//! carry the bandwidth optimization in which one holder publishes many
-//! hashes to one receiver in a single RPC (ADR 022 §STORE Flow Batched
-//! STORE). The receiver-side admission and two-stage rate-limit
-//! accounting live in `decdn-node`; every DHT node implements them, so
-//! there is no per-hash fallback or support negotiation.
+//! `BatchStoreRequest` / `BatchStoreAck` are the only messages that publish
+//! a record: one holder publishes one or many hashes to one receiver in a
+//! single RPC (ADR 022 §STORE Flow Batched STORE). The receiver-side
+//! admission and two-stage rate-limit accounting live in `decdn-node`.
 //!
 //! # Bounded-Vec deserialization
 //!
@@ -53,8 +49,8 @@ use crate::identity::{ContentHash, NodeId};
 use crate::message::OPERATOR_SIG_LEN;
 
 /// Wire-level maximum number of providers a [`FindValueResponse`] may carry
-/// (ADR 022 §Content Records and TTL). With 200-byte coverage bitmaps and full
-/// origin attestations it bounds a full response to the 18,025 bytes in
+/// (ADR 022 §Content Records and TTL). With 193-byte coverages and full
+/// origin attestations it bounds a full response to the 17,575 bytes in
 /// ADR 022 §DHT Bandwidth Analysis, inside [`MAX_DHT_FRAME`].
 ///
 /// Enforced at the wire boundary by `deserialize_providers`; oversize values
@@ -82,9 +78,9 @@ pub const MAX_BATCH_STORE_HASHES: usize = 192;
 /// Every DHT read passes this to [`crate::read_frame`], for requests and
 /// responses alike. The largest legitimate message is a full
 /// [`BatchStoreRequest`]: [`MAX_BATCH_STORE_HASHES`] entries, each a 32-byte
-/// hash, a [`Coverage`] of up to 202 bytes and an [`OriginAttestation`] of up
-/// to 113 bytes, plus the holder — 66,659 bytes. The largest response is a full
-/// [`FindValueResponse`] at 18,025 bytes. The
+/// hash, a [`Coverage`] of up to 193 bytes and an [`OriginAttestation`] of up
+/// to 113 bytes, plus the holder — 64,931 bytes. The largest response is a full
+/// [`FindValueResponse`] at 17,575 bytes. The
 /// `dht_frame_ceiling_holds_the_largest_message` test pins the margin.
 pub const MAX_DHT_FRAME: u32 = 72 * 1024;
 
@@ -266,26 +262,22 @@ pub enum DhtMessage {
     FindValue(FindValueRequest),
     /// discriminant 1 — asserted by `dht_message_find_value_response_discriminant_is_one`
     FindValueResponse(FindValueResponse),
-    /// discriminant 2 — asserted by `dht_message_store_discriminant_is_two`
-    Store(StoreRequest),
-    /// discriminant 3 — asserted by `dht_message_store_ack_discriminant_is_three`
-    StoreAck(StoreAck),
-    /// discriminant 4 — asserted by `dht_message_batch_store_discriminant_is_four`.
+    /// discriminant 2 — asserted by `dht_message_batch_store_discriminant_is_two`.
     /// Batched publish; handled by `decdn-node` (see module docs).
     BatchStore(BatchStoreRequest),
-    /// discriminant 5 — asserted by `dht_message_batch_store_ack_discriminant_is_five`.
+    /// discriminant 3 — asserted by `dht_message_batch_store_ack_discriminant_is_three`.
     /// Per-hash ack for [`Self::BatchStore`].
     BatchStoreAck(BatchStoreAck),
-    /// discriminant 6 — asserted by `dht_message_find_node_discriminant_is_six`
+    /// discriminant 4 — asserted by `dht_message_find_node_discriminant_is_four`
     FindNode(FindNodeRequest),
-    /// discriminant 7 — asserted by `dht_message_find_node_response_discriminant_is_seven`
+    /// discriminant 5 — asserted by `dht_message_find_node_response_discriminant_is_five`
     FindNodeResponse(FindNodeResponse),
 }
 
 impl crate::framing::TopLevelEnum for DhtMessage {
-    /// `FindValue` (0) … `FindNodeResponse` (7). Pinned by
+    /// `FindValue` (0) … `FindNodeResponse` (5). Pinned by
     /// `dht_message_variant_count_matches_discriminants`.
-    const VARIANT_COUNT: u32 = 8;
+    const VARIANT_COUNT: u32 = 6;
 }
 
 /// Query for providers of a specific content hash (ADR 022 §Message Types).
@@ -336,7 +328,7 @@ pub struct Provider {
 /// in XOR keyspace, used by the requester to continue iterative lookup.
 ///
 /// Responders MUST NOT emit more than [`MAX_PROVIDERS_PER_HASH`] providers or
-/// more than [`MAX_CLOSER_NODES`] closer nodes — the 18,025-byte worst case in
+/// more than [`MAX_CLOSER_NODES`] closer nodes — the 17,575-byte worst case in
 /// ADR 022 §DHT Bandwidth Analysis, and so [`MAX_DHT_FRAME`], depend on these
 /// bounds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,28 +346,6 @@ pub struct FindValueResponse {
     pub closer_nodes: CloserNodes,
 }
 
-/// Publish a content record: "I hold this hash" (ADR 022 §Message Types,
-/// §STORE Flow). Sent by the holder to each of the K+3 nodes closest to
-/// `hash` in keyspace.
-///
-/// There is no per-record holder signature: the receiver MUST instead check
-/// that `holder` equals the authenticated `NodeId` of the inbound QUIC
-/// connection. Records are never relayed peer-to-peer; if that changes, a
-/// per-record signature MUST be reintroduced (see module docs). The receiver
-/// also verifies `attestation` before it stores the record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoreRequest {
-    /// BLAKE3 hash of the content being advertised.
-    pub hash: ContentHash,
-    /// The `NodeId` claiming to hold this hash. MUST equal the authenticated
-    /// QUIC `NodeId` of the connection; the receiver rejects mismatches.
-    pub holder: NodeId,
-    /// Discovery blocks the holder reports covering for `hash`.
-    pub coverage: Coverage,
-    /// A seated origin's attestation for `hash`.
-    pub attestation: OriginAttestation,
-}
-
 /// Optional [`FindValueResponse`] extension fields, carried as trailing bytes
 /// after the message in the same frame (ADR 005 § Wire framing; see
 /// [`encode_find_value_response`] / [`parse_find_value_response_ext`]).
@@ -388,15 +358,6 @@ pub struct StoreRequest {
 /// hint the requester may act on only where a lying responder gains nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FindValueResponseExt {}
-
-/// Optional [`StoreRequest`] extension fields, carried as trailing bytes after
-/// the message in the same frame (ADR 005 § Wire framing; see
-/// [`encode_store_request`] / [`parse_store_request_ext`]).
-///
-/// It holds no fields. It is the site where a record would gain a TTL hint or
-/// a partial-holding range from the publisher side.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct StoreRequestExt {}
 
 /// Encode a [`DhtMessage::FindValueResponse`] with its optional trailing
 /// [`FindValueResponseExt`] (ADR 005 § Wire framing).
@@ -412,23 +373,6 @@ pub fn encode_find_value_response(
     ext: Option<&FindValueResponseExt>,
 ) -> Result<Vec<u8>, postcard::Error> {
     let mut buf = postcard::to_allocvec(&DhtMessage::FindValueResponse(resp.clone()))?;
-    if let Some(ext) = ext {
-        buf.extend_from_slice(&postcard::to_allocvec(ext)?);
-    }
-    Ok(buf)
-}
-
-/// Encode a [`DhtMessage::Store`] with its optional trailing [`StoreRequestExt`]
-/// (ADR 005 § Wire framing). Typed per variant, as above.
-///
-/// # Errors
-///
-/// Propagates a [`postcard::Error`] if serialization fails.
-pub fn encode_store_request(
-    req: &StoreRequest,
-    ext: Option<&StoreRequestExt>,
-) -> Result<Vec<u8>, postcard::Error> {
-    let mut buf = postcard::to_allocvec(&DhtMessage::Store(req.clone()))?;
     if let Some(ext) = ext {
         buf.extend_from_slice(&postcard::to_allocvec(ext)?);
     }
@@ -455,39 +399,6 @@ pub fn parse_find_value_response_ext(
     } else {
         Ok(postcard::take_from_bytes::<FindValueResponseExt>(remainder)?.0)
     }
-}
-
-/// Parse the trailing [`StoreRequestExt`] bytes returned as the remainder by
-/// [`crate::decode_message`] after a `DhtMessage::Store`.
-///
-/// An empty remainder ⇒ [`StoreRequestExt::default`]. Bytes after the known
-/// fields are ignored.
-///
-/// # Errors
-///
-/// Returns a [`postcard::Error`] if a non-empty remainder is not a valid
-/// `StoreRequestExt` prefix. While [`StoreRequestExt`] holds no fields it consumes
-/// no bytes and cannot fail; the signature carries the error so that a field
-/// added to it needs no signature change here.
-pub fn parse_store_request_ext(remainder: &[u8]) -> Result<StoreRequestExt, postcard::Error> {
-    if remainder.is_empty() {
-        Ok(StoreRequestExt::default())
-    } else {
-        Ok(postcard::take_from_bytes::<StoreRequestExt>(remainder)?.0)
-    }
-}
-
-/// Acknowledgement for a [`StoreRequest`] (ADR 022 §Message Types).
-///
-/// `accepted == false` means the record was rejected — most commonly the
-/// holder is over per-publisher quota or is not in the receiver's cached
-/// participating set (ADR 022 §Content Records and TTL, §STORE Flow).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoreAck {
-    /// Echoes the published hash.
-    pub hash: ContentHash,
-    /// True iff the record was admitted to the receiver's record store.
-    pub accepted: bool,
 }
 
 /// Kademlia node lookup — used during routing-table bootstrap and bucket
@@ -522,14 +433,22 @@ pub struct FindNodeResponse {
     pub closer_nodes: CloserNodes,
 }
 
-/// Batched publication of multiple content records from one holder to one
-/// receiver (ADR 022 §STORE Flow). A bandwidth optimization over `n`
-/// separate [`StoreRequest`]s: the re-publish scheduler groups due hashes
-/// by receiver and sends each its set in one of these. Admission and
-/// two-stage rate-limit accounting live in the `decdn-node` handler.
+/// Publish content records from one holder to one receiver: "I serve these
+/// blocks of each of these hashes" (ADR 022 §Message Types, §STORE Flow). The
+/// publish scheduler groups due hashes by receiver and sends each receiver
+/// its set in one of these. Admission and two-stage rate-limit accounting
+/// live in the `decdn-node` handler.
+///
+/// There is no holder signature: the receiver MUST instead check that
+/// `holder` equals the authenticated `NodeId` of the inbound QUIC connection.
+/// Records are never relayed peer-to-peer; if that changes, a per-record
+/// signature MUST be reintroduced (see module docs). The receiver also
+/// verifies each attestation before it stores its record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchStoreRequest {
-    /// `(hash, coverage, attestation)` entries being published in this batch.
+    /// `(hash, coverage, attestation)` entries being published in this batch:
+    /// the content's BLAKE3 hash, the discovery blocks the holder serves of
+    /// it, and a seated origin's attestation for it.
     /// Capped at [`MAX_BATCH_STORE_HASHES`] (ADR 022 §STORE Flow); oversize
     /// values fail decode (the handler maps that to `MALFORMED_MESSAGE` 0x03
     /// per ADR 005 § Application error codes).

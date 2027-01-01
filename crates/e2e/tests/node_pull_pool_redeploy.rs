@@ -71,7 +71,7 @@ const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::HEAVY;
 const CHUNK_GROUP: usize = 16 * 1024;
 
 /// 0.001 USDC/MB, at the wire cap `MAX_RATE_PER_MB`, priced identically on every
-/// hop so the SERVER's upstream buy clears the ADR 041 margin gate.
+/// hop so the quote is at the SERVER's ADR 041 buy ceiling, its own sell rate.
 const RATE_PER_MB: u64 = 1000;
 
 /// The SERVER's buyer working deposit on #1: what its leg-1 pool escrows.
@@ -494,16 +494,9 @@ async fn stale_row_from_first_deployment(leg_two: LegTwoProvider) -> anyhow::Res
     );
 
     // Real, redeemed progress: PROVIDER #1 cashed the leg-1 voucher on #1.
-    wait_redeemed(
-        &on_1,
-        tracked,
-        owner,
-        provider1_addr,
-        first_price,
-        first_wire,
-    )
-    .await
-    .context("PROVIDER #1 redeeming the SERVER's leg-1 voucher")?;
+    wait_redeemed(&on_1, tracked, owner, provider1_addr, first_price)
+        .await
+        .context("PROVIDER #1 redeeming the SERVER's leg-1 voucher")?;
 
     // The deposit a fresh #2 open escrows. This call restarts the SERVER while it
     // still points at #1, where the row is on the configured deployment and is
@@ -673,7 +666,6 @@ impl Redeploy {
             self.owner,
             provider,
             price,
-            bytes,
         )
         .await
         .context("the leg-2 provider redeeming the SERVER's leg-2 voucher")
@@ -758,30 +750,27 @@ async fn wait_lane(
 }
 
 /// Wait until the on-chain watermark of `(pool_id, signer, provider)` reaches
-/// `amount`, then require exactly `amount` for exactly `bytes`.
+/// `amount`, then require exactly `amount`.
 async fn wait_redeemed(
     pool: &PaymentPool::PaymentPoolInstance<DynProvider>,
     pool_id: B256,
     signer: Address,
     provider: Address,
     amount: u64,
-    bytes: u64,
 ) -> anyhow::Result<()> {
     let redeemed = decdn_e2e::poll(SETTLE, || async {
-        let w = pool
+        let paid = pool
             .getWatermark(pool_id, signer, provider)
             .call()
             .await
             .context("getWatermark")?;
-        Ok((w.amount >= amount).then_some(w))
+        Ok((paid >= amount).then_some(paid))
     })
     .await?
     .with_context(|| format!("the watermark never reached {amount}"))?;
     anyhow::ensure!(
-        redeemed.amount == amount && redeemed.bytesDelivered == bytes,
-        "the lane must be paid {amount} for {bytes} bytes, got {} for {}",
-        redeemed.amount,
-        redeemed.bytesDelivered
+        redeemed == amount,
+        "the lane must be paid {amount}, got {redeemed}"
     );
     Ok(())
 }

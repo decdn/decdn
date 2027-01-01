@@ -225,7 +225,6 @@ fn only_funding_needed_ends_the_whole_pull() {
     let rejected = anyhow::Error::new(crate::UpstreamVoucherRejected {
         reason: decdn_protocol::client::VoucherRejectReason::SpendingCapExhausted,
         bundle: None,
-        proof_generation: None,
     })
     .context("entry");
     assert!(!ends_the_pull(&rejected));
@@ -1799,6 +1798,46 @@ fn hash_file_matches_direct_blake3_of_file_contents() {
 
     let got = hash_file(&p).expect("hash_file");
     assert_eq!(got, *blake3::hash(&data).as_bytes());
+}
+
+/// A link at the staging directory is refused: every export would follow it.
+#[cfg(unix)]
+#[test]
+fn staging_path_refuses_a_link_at_the_staging_directory() {
+    let (out, other) = (
+        tempfile::tempdir().expect("tmp"),
+        tempfile::tempdir().expect("tmp"),
+    );
+    std::os::unix::fs::symlink(other.path(), out.path().join(STAGING_DIR)).expect("symlink");
+    let err = staging_path(out.path(), [0xabu8; 32]).expect_err("a link is refused");
+    assert!(format!("{err:#}").contains("is a link"), "{err:#}");
+    assert!(ends_the_pull(&err), "every entry meets it: {err:#}");
+}
+
+/// A finished staging blob is taken only as a file of the pull's own. A link to
+/// a file that holds the blob is removed, because the move into place would
+/// hand the link to the user. So is a file that holds other bytes.
+#[cfg(unix)]
+#[tokio::test]
+async fn only_a_file_of_its_own_is_a_finished_staging_blob() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let hash = *blake3::hash(b"blob").as_bytes();
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::write(&elsewhere, b"blob").expect("write");
+    let staging = dir.path().join("staging");
+
+    std::os::unix::fs::symlink(&elsewhere, &staging).expect("symlink");
+    assert!(!finished_staging(&staging, hash).await.expect("a link"));
+    assert!(staging.symlink_metadata().is_err(), "the link is removed");
+    assert_eq!(std::fs::read(&elsewhere).expect("read"), b"blob");
+
+    std::fs::write(&staging, b"other").expect("write");
+    assert!(!finished_staging(&staging, hash).await.expect("other bytes"));
+    assert!(!staging.exists(), "other bytes are removed");
+
+    std::fs::write(&staging, b"blob").expect("write");
+    assert!(finished_staging(&staging, hash).await.expect("the blob"));
+    assert!(staging.exists());
 }
 
 #[test]
@@ -3500,4 +3539,27 @@ fn a_manifest_fetch_runs_under_the_manifest_cap() {
     assert_eq!(manifest_cap_bytes(1 << 40), manifest_cap);
     assert_eq!(manifest_cap_bytes(0), manifest_cap);
     assert_eq!(manifest_cap_bytes(1 << 20), 1 << 20);
+}
+
+/// An entry whose every holder is paid through another pool waits for that
+/// pool's pass: a standby on this pass's pool does not count as a holder.
+#[test]
+fn a_standby_is_no_payable_holder() {
+    let holder = |standby: bool| crate::Holder {
+        provider: Address::repeat_byte(1),
+        coverage: None,
+        rank: 1.0,
+        discovered_holder: !standby,
+        standby,
+    };
+    let paid = |holders: Vec<crate::Holder>, elsewhere: bool| {
+        super::payable(holders, || elsewhere)
+            .map(|paid| paid.len())
+            .ok()
+    };
+    assert_eq!(paid(vec![], true), None);
+    assert_eq!(paid(vec![holder(true), holder(true)], true), None);
+    assert_eq!(paid(vec![holder(true), holder(false)], true), Some(2));
+    // Nothing waits for another pass, so the standbys are asked.
+    assert_eq!(paid(vec![holder(true)], false), Some(1));
 }

@@ -16,6 +16,9 @@
 //! A miss passes the decision on a pressured node while a stalled stream
 //! exists, so one stalled stream can let several misses past it. The decision
 //! itself ends no stream, because the proof it runs on is not checked yet.
+//! While the node's free disk is low, it also ends one stalled stream each
+//! second, pressured or not, because the blob that the stream pins cannot be
+//! evicted.
 //!
 //! The decision is a pluggable [`LoadShedPolicy`]; the node wiring layer selects
 //! the implementation from config, mirroring the ADR 040 eviction/admission

@@ -6,7 +6,7 @@ use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData, SpanExporter};
 use tracing_subscriber::prelude::*;
 
 use super::super::dispatch::{record_request, serve_stream_span};
-use super::super::wire::{ClientPaymentFault, FrameSeen, PeerFault, tag_paid_progress};
+use super::super::wire::{FrameSeen, PeerFault, tag_paid_progress};
 use super::{ErrEnd, ResetCause, ServeEnd, ServeStop};
 use crate::handlers::client::{ServeRejectReason, StreamRequest};
 use crate::metrics::{INBOUND_FAILURE_REASONS, Metrics};
@@ -167,6 +167,7 @@ const fn refusal_is_listed(reason: ServeRejectReason) {
         | ServeRejectReason::InsufficientDeposit
         | ServeRejectReason::PoolUnconfirmed
         | ServeRejectReason::SignerCapExhausted
+        | ServeRejectReason::SignerUnregistered
         | ServeRejectReason::CapabilityExpired
         | ServeRejectReason::LoadShedHit
         | ServeRejectReason::LoadShedMiss
@@ -199,6 +200,7 @@ fn every_failed_end_counts_on_exactly_one_listed_reason() {
         ServeRejectReason::InsufficientDeposit,
         ServeRejectReason::PoolUnconfirmed,
         ServeRejectReason::SignerCapExhausted,
+        ServeRejectReason::SignerUnregistered,
         ServeRejectReason::CapabilityExpired,
         ServeRejectReason::LoadShedHit,
         ServeRejectReason::LoadShedMiss,
@@ -223,6 +225,8 @@ fn every_failed_end_counts_on_exactly_one_listed_reason() {
         ServeStop::ProofBudgetExhausted,
         ServeStop::BlobTooLarge,
         ServeStop::Stalled,
+        ServeStop::LowDiskStalled,
+        ServeStop::LowDiskFill,
     ];
     let resets = [
         ResetCause::StreamCapFull,
@@ -256,10 +260,6 @@ fn every_failed_end_counts_on_exactly_one_listed_reason() {
             tag_paid_progress(anyhow::anyhow!("store fault"), 1),
             ErrEnd::NodeFault,
         ),
-        (
-            tag_paid_progress(anyhow::Error::new(ClientPaymentFault).context("rate"), 1),
-            ErrEnd::VoucherRejected,
-        ),
         (tag_paid_progress(peer_gone(), 1), ErrEnd::ClientAbandoned),
         (
             tag_paid_progress(peer_gone().context(FrameSeen), 0),
@@ -269,12 +269,9 @@ fn every_failed_end_counts_on_exactly_one_listed_reason() {
     ];
     for (err, want) in errors {
         assert_eq!(ErrEnd::of(&err), want, "classify {err:#}");
-        // A rate-check bail is a rejected voucher, so it shares the
-        // `Stopped { VoucherRejected }` counter; the other error ends each
-        // have a counter no `ServeEnd` reaches.
+        // Each error end has a counter no `ServeEnd` reaches.
         let expected = match want {
             ErrEnd::NodeFault => "decdn_serve_stream_node_fault_total",
-            ErrEnd::VoucherRejected => "decdn_serve_stream_voucher_rejected_total",
             ErrEnd::ClientAbandoned => "decdn_serve_stream_client_abandoned_total",
             ErrEnd::ClientDeclined => "decdn_serve_stream_client_declined_total",
             ErrEnd::Unclaimed => "decdn_serve_stream_unclaimed_total",
@@ -282,8 +279,7 @@ fn every_failed_end_counts_on_exactly_one_listed_reason() {
         assert_eq!(only_reason(|m| want.meter(m)), expected, "{want:?}");
         let shared = reached.get(expected);
         assert!(
-            shared.is_none_or(|end| *end == format!("{want:?}")
-                || (want == ErrEnd::VoucherRejected && end.contains("VoucherRejected"))),
+            shared.is_none_or(|end| *end == format!("{want:?}")),
             "{want:?} shares {expected} with {shared:?}"
         );
         reached

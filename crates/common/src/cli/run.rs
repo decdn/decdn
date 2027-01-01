@@ -154,11 +154,10 @@ pub struct CacheArgs {
     #[arg(long, value_name = "MB", env = "DECDN_MAX_BLOB_SIZE_MB")]
     pub max_blob_size_mb: Option<u64>,
 
-    /// Buyer-side ABSOLUTE per-MB rate ceiling for paid cache-miss pulls, in USDC
-    /// base units (same units as `--rate-per-mb`) [default: 0 = unlimited]. This
-    /// node refuses a provider quote above the lower of this and the rate the
-    /// chosen candidate quoted at discovery, before paying (#1375). Distinct from
-    /// the seller-side `--delivery-ceiling` clamp.
+    /// The most this node pays another node per MB on a cache-miss pull, in USDC
+    /// base units [default: `--rate-per-mb`, so the node never pays more than it
+    /// charges]. An explicit value wins, higher or lower; `0` buys only from a
+    /// node that quotes this one zero.
     #[arg(long, value_name = "UNITS", env = "DECDN_MAX_RATE_PER_MB")]
     pub max_rate_per_mb: Option<u64>,
 }

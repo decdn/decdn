@@ -4,9 +4,10 @@
 # The workflow builds the archives, both container images and their SBOMs,
 # but signs nothing and publishes nothing — the GitHub Release is left as a
 # draft and every image manifest is pushed untagged. This script is the human
-# step: a maintainer verifies what CI produced, signs it with their own GPG key,
-# promotes the image tags, and publishes. There is no signing key in Actions
-# secrets.
+# step: a maintainer verifies what CI produced, holds the draft's files to the
+# copies the release run keeps as its own artifacts, signs them with their own
+# GPG key, promotes the image tags, and publishes. There is no signing key in
+# Actions secrets.
 #
 # Usage:  scripts/sign-release.sh v0.1.2
 #
@@ -96,6 +97,21 @@ for img in "${IMAGES[@]}"; do
   SIGN_TARGETS+=( "${img}-image-digest.txt" "${img}-${VERSION}-sbom.spdx.json" )
 done
 
+# Where release.yml's run keeps its own copy of each of those files: the
+# artifact's name, keyed by file. test_sign_release_publish.py holds the names
+# to the workflow's.
+MANIFEST_ARTIFACT="release-manifest"
+declare -A ARTIFACT_OF=(
+  [SHA256SUMS]="$MANIFEST_ARTIFACT"
+  [source-commit.txt]="$MANIFEST_ARTIFACT"
+)
+ARTIFACTS=( "$MANIFEST_ARTIFACT" )
+for img in "${IMAGES[@]}"; do
+  ARTIFACT_OF[${img}-image-digest.txt]="image-${img}"
+  ARTIFACT_OF[${img}-${VERSION}-sbom.spdx.json]="sbom-${img}"
+  ARTIFACTS+=( "image-${img}" "sbom-${img}" )
+done
+
 # DECDN_DOCKERHUB_REPO names the base repository, and the node image appends
 # `-node` to it. A value that already ends in `-node` would mirror the node
 # image to `<it>-node` and the CLI image onto the node repository's `latest`,
@@ -148,7 +164,7 @@ fi
 
 # ---- preconditions -------------------------------------------------------
 
-for tool in gh gpg git sha256sum minisign; do
+for tool in gh gpg git sha256sum minisign cmp; do
   command -v "$tool" >/dev/null || die "$tool not found on PATH"
 done
 
@@ -423,6 +439,41 @@ $START_UPLOADS" ;;
   *) die "unexpected isDraft value from gh: '$IS_DRAFT' (expected true or false)" ;;
 esac
 
+# The run that built the tag: the newest one the push of this tag started at the
+# commit the tag names. Its artifacts are what the draft is compared with below.
+# An older success does not count, because a newer run that is still going, or
+# that failed, may have replaced half of the draft.
+RUN=$(gh run list --repo "$REPO" --workflow release.yml --event push \
+  --branch "$TAG" --commit "$LOCAL_TAG" --limit 1 \
+  --json databaseId,status,conclusion \
+  --jq '.[0] // empty | "\(.databaseId) \(.status) \(.conclusion)"') ||
+  die "could not list the release.yml runs of $REPO"
+[[ -n "$RUN" ]] || die \
+  "no release.yml run for $TAG at $LOCAL_TAG; the draft cannot be checked without it.
+Check: gh run list --repo $REPO --workflow release.yml --branch $TAG"
+read -r RUN_ID RUN_STATUS RUN_CONCLUSION <<< "$RUN"
+[[ "$RUN_STATUS" == completed ]] || die \
+  "release run $RUN_ID has not finished ($RUN_STATUS). Wait for it, then retry:
+  gh run watch $RUN_ID --repo $REPO"
+[[ "$RUN_CONCLUSION" == success ]] || die \
+  "release run $RUN_ID ended with '$RUN_CONCLUSION', so the draft may be incomplete.
+See gh run view $RUN_ID --repo $REPO, then RELEASING.md § Recovery."
+
+# Whether the release keeps the API promise its version number makes. It only
+# warns: semver.yml installs the newest tools on every run, so it can fail for a
+# reason that says nothing about the release.
+SEMVER=$(gh run list --repo "$REPO" --workflow semver.yml --event push \
+  --branch "$TAG" --commit "$LOCAL_TAG" --limit 1 \
+  --json status,conclusion,url \
+  --jq '.[0] // empty | "\(.url) \(.status) \(.conclusion)"') || SEMVER=""
+read -r SEMVER_URL SEMVER_RESULT <<< "$SEMVER"
+if [[ -z "$SEMVER" ]]; then
+  echo "warning: found no Semver run for $TAG, so nothing says whether it breaks a public API." >&2
+elif [[ "$SEMVER_RESULT" != "completed success" ]]; then
+  echo "warning: the Semver run for $TAG did not pass, $SEMVER_RESULT: $SEMVER_URL" >&2
+  echo "Read it before you publish (RELEASING.md § Signing and publishing)." >&2
+fi
+
 # ---- download and check --------------------------------------------------
 
 # Picked up by the EXIT trap installed above; kept on failure so the operator
@@ -432,6 +483,14 @@ WORKDIR=$(mktemp -d)
 echo "==> Downloading $TAG assets"
 gh release download "$TAG" --repo "$REPO" --dir "$WORKDIR" ||
   die "could not download the draft's assets; is the workflow still running?"
+
+echo "==> Downloading the artifacts of release run $RUN_ID"
+RUN_DIR="$WORKDIR/release-run"
+gh run download "$RUN_ID" --repo "$REPO" --dir "$RUN_DIR" \
+  "${ARTIFACTS[@]/#/--name=}" ||
+  die "could not download the artifacts of release run $RUN_ID. Retry.
+If they have expired, which they do after 90 days, that run can no longer be
+re-run either: cut the release again (RELEASING.md § Recovery)."
 
 cd "$WORKDIR"
 
@@ -443,20 +502,38 @@ The release workflow's \`attach\` job uploads each *-image-digest.txt and
 source-commit.txt. Re-run the failed jobs, then retry."
 done
 
-# The release run writes the commit it built into source-commit.txt. The tag
-# checks above prove which commit $TAG names now, not which commit the draft's
-# assets came from: a tag moved after its run filled the draft passes them
-# while the assets are still the old commit's. One line, equal to the tag's
-# commit, or nothing is signed.
+# A draft can change after the run fills it, and one whose archive and SHA256SUMS
+# line were replaced together still agrees with itself, so the run's own
+# artifacts are the reference. Each file a signature covers must be the one the
+# run built, byte for byte; the manifest checks below then tie every archive to
+# that run.
+echo "==> Comparing the draft with release run $RUN_ID"
+for f in "${SIGN_TARGETS[@]}"; do
+  built="$RUN_DIR/${ARTIFACT_OF[$f]}/$f"
+  # `gh run download` skips a name the run does not have when it finds another.
+  [[ -f "$built" ]] || die \
+    "release run $RUN_ID has no $f in its ${ARTIFACT_OF[$f]} artifact.
+Re-run all of its jobs, then retry. GitHub allows that for 30 days; an older
+release is cut again (RELEASING.md § Recovery)."
+  cmp -s -- "$built" "$f" || die \
+    "the draft's $f is not the file release run $RUN_ID built.
+DO NOT sign it. Either something other than that run wrote to the draft, or the
+run was started again after this script read it (gh run view $RUN_ID --repo $REPO).
+Compare $WORKDIR/$f
+   with $built, then see RELEASING.md § Recovery."
+done
+
+# The run writes the commit it built into source-commit.txt, and the comparison
+# above proved the draft carries that file. One line, equal to the tag's commit,
+# or nothing is signed: this signature is what binds the release to a commit.
 echo "==> Checking the draft was built from $TAG ($LOCAL_TAG)"
 [[ $(grep -c '' source-commit.txt) -le 1 ]] ||
   die "source-commit.txt has more than one line"
 SOURCE_COMMIT=$(tr -d '\r' < source-commit.txt | head -n1)
 [[ "$SOURCE_COMMIT" == "$LOCAL_TAG" ]] || die \
   "the draft was built from '$SOURCE_COMMIT', but $TAG names $LOCAL_TAG.
-Signing now would vouch for another commit's artifacts under $TAG. If $TAG was
-moved, wait for the release run it queued to replace the draft's assets, then
-retry."
+Signing now would vouch for another commit's artifacts under $TAG.
+Delete the draft and the tag and cut the release again (RELEASING.md § Recovery)."
 
 # --strict, because without it a malformed line is only a warning: a truncated
 # or mangled entry would scroll past amid a wall of OK lines and that archive
@@ -481,6 +558,26 @@ done
   "these published archives are not covered by SHA256SUMS: ${uncovered[*]}
 Signing would vouch for a release whose manifest is incomplete.
 Re-run the upload-assets job, then retry."
+
+# Publishing the draft publishes every file on it, so a file no signature covers
+# would go out under the release's name. An unknown signature is not one of
+# them: it vouches for nothing on the draft, and the upload step warns of it.
+echo "==> Checking the draft holds no other file"
+declare -A KNOWN=()
+while IFS= read -r f; do
+  KNOWN[$f]=1
+done < <(printf '%s\n' "${SIGN_TARGETS[@]}"; awk 'NF {print $2}' SHA256SUMS)
+extra=()
+while IFS= read -r -d '' f; do
+  f="${f#./}"
+  [[ "$f" == *.asc || "$f" == *.minisig || -n "${KNOWN[$f]:-}" ]] || extra+=("$f")
+done < <(find . -maxdepth 1 -type f -print0)
+(( ${#extra[@]} == 0 )) || die \
+  "the draft holds files release run $RUN_ID did not build:
+$(printf '  %s\n' "${extra[@]}")
+DO NOT publish them. Find out who uploaded them, and remove each with
+  gh release delete-asset $TAG <file> --repo $REPO
+A re-run of the release does not remove them (RELEASING.md § Recovery)."
 
 # Each image's signed digest, keyed by stage.
 declare -A DIGEST=()

@@ -151,7 +151,6 @@ fn seed_lane(
         U256::from(DEPOSIT_MICRO_USDC), // cap
         u64::MAX,                       // expiry: far future, never expires in-test
         U256::ZERO,
-        U256::ZERO,
         None,
         decdn_incentive::LaneChain::NONE,
     ))?;
@@ -181,15 +180,6 @@ fn assert_lane_advanced(
     let only = store
         .get(lane)?
         .ok_or_else(|| anyhow::anyhow!("{hop}: lane {lane:?} not in store"))?;
-    // ADR 038: metered quantity is bao wire bytes (content + interleaved Merkle
-    // proof), not the content length, so the recorded watermark is the whole-blob
-    // wire size — same for every hop, each metered in wire bytes.
-    let wire_bytes = support::bao_wire_len_whole(PAYLOAD_LEN as u64);
-    anyhow::ensure!(
-        only.last_bytes_delivered() == U256::from(wire_bytes),
-        "{hop}: bytes_delivered {} != expected wire {wire_bytes}",
-        only.last_bytes_delivered()
-    );
     anyhow::ensure!(
         only.last_amount() == expected_amount(rate),
         "{hop}: amount {} != expected {}",
@@ -544,15 +534,15 @@ async fn client_disconnect_mid_stream_leaves_lane_reusable() -> anyhow::Result<(
     }
 
     // Property 1: no voucher accepted — the lane never advanced.
-    // Bytes-delivered must still read zero (its initial state), ruling out any
+    // Its amount must still read zero (its initial state), ruling out any
     // partial accounting committed for the unpaid chunk.
     let after_abort = store
         .get(lane)?
         .ok_or_else(|| anyhow::anyhow!("lane vanished after the abort"))?;
     anyhow::ensure!(
-        after_abort.last_bytes_delivered() == U256::ZERO,
-        "an aborted pull committed {} bytes of accounting",
-        after_abort.last_bytes_delivered()
+        after_abort.last_amount() == U256::ZERO,
+        "an aborted pull committed {} base units of accounting",
+        after_abort.last_amount()
     );
 
     // Property 2: the same lane still serves. A fresh-context honest pull

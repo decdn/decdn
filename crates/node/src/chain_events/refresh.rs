@@ -32,6 +32,13 @@ impl RefreshTrigger {
     pub fn request(&self) {
         self.notify.notify_one();
     }
+
+    /// Whether a request is pending. Takes it.
+    #[cfg(test)]
+    pub(crate) fn take(&self) -> bool {
+        use futures_util::FutureExt as _;
+        self.notify.notified().now_or_never().is_some()
+    }
 }
 
 /// Run `refresh` every `interval` after the snapshot taken at start, and early

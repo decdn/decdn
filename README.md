@@ -232,9 +232,15 @@ has a new hash, so it lands in its own directory; to update the old directory in
 `-o <the old bundle's directory>`: the pull replaces the files that changed and skips the
 rest. `--overwrite` fetches every file again.
 
+A blob URI replaces a file at `-o`, or a symbolic link there, once the blob is complete. The
+file such a link names stays as it is. `get` keeps a partial download in `<file>.decdn/`, or
+in `.decdn-partial/` inside a bundle's directory, and refuses one that is a symbolic link or
+that holds one. To keep partial downloads on another disk, put the output there.
+
 `get` opens an unpaid stream to participating nodes and pays on the one that holds the blob,
 nearest first, cancelling the rest. When none holds it, `get` tries
-participating non-holders nearest first. Each fills the miss from its own origin, or from a peer
+participating non-holders nearest first. When a node holds it but no holder can serve, `get`
+uses the non-holders too, one at a time. Each fills the miss from its own origin, or from a peer
 if it has pull-through on. A node with neither answers not-found, and `get` moves to
 the next. One pool pays every provider, so there is no per-provider setup. Use
 `decdn pool {…}` to inspect, close, or reclaim a pool.
@@ -268,8 +274,8 @@ and prints a go/no-go summary ([ADR 019](adr/019-node-onboarding.md)).
   ([ADR 042 § The burn](adr/042-participation-and-capacity-burn.md#the-burn),
   [§ The floor](adr/042-participation-and-capacity-burn.md#the-floor)). The node joins the
   DHT from the epoch after its deposit covers one epoch. `decdn node deposit fund
-  [--epochs N | --amount X] [--for <addr>]` tops it up (26 epochs by default, from any wallet;
-  a top-up from another wallet pays at least one epoch and never starts a run),
+  [--epochs N | --amount X]` tops it up (26 epochs by default). `--for <addr> --amount X` tops
+  up another operator from any wallet: it pays at least one epoch and never starts a run.
   `decdn node deposit withdraw [--amount X] [--to <addr>]` takes back what is not yet burned,
   and `decdn node declare --mbps <n>` changes the declared capacity from the next epoch.
   `--dry-run` prints the live amounts (it unlocks the keystore first). A deposit that runs out
@@ -463,7 +469,7 @@ how they interact.
 |------|--------|------|
 | Content | Blobs are BLAKE3-addressed, and the receiver verifies every byte. The hash is a Merkle root, so any byte range verifies on its own, which makes resume and multi-source fetch safe. Publishers may encrypt content before upload; key distribution stays outside the protocol. | [002](adr/002-content-addressing.md), [038](adr/038-bao-verified-range-streaming.md) |
 | Discovery | Clients never query the DHT: they pick participating nodes from their peer store or the `OperatorRegistry` by measured RTT. Nodes find holders for a cache miss through the `cdn/dht/v1` Kademlia DHT; for a namespaced request, the on-chain origin set is the directory of last resort. Latency-driven proxy warming creates regional copies where demand is. | [012](adr/012-client.md), [022](adr/022-content-discovery.md), [037](adr/037-regional-proxy-warming.md) |
-| Delivery | A large fetch spreads disjoint byte ranges across several holders, at most one per operator, and reassigns ranges as sources finish or stall. Cache admission and eviction are node-local. A node refuses a cache miss whose upstream price leaves no margin after the fee split. | [039](adr/039-multi-source-parallel-fetch.md), [040](adr/040-cache-policy.md), [041](adr/041-refuse-to-serve.md) |
+| Delivery | A large fetch spreads disjoint byte ranges across several holders, at most one per operator, and reassigns ranges as sources finish or stall. Cache admission and eviction are node-local. On a cache miss a node pays an upstream no more than it charges, unless its operator sets a higher limit. | [039](adr/039-multi-source-parallel-fetch.md), [040](adr/040-cache-policy.md), [041](adr/041-refuse-to-serve.md) |
 | Payments | A client funds one shared `PaymentPool` and pays each provider with cumulative off-chain vouchers. Only the provider redeems its own vouchers, so a pool owner's close cannot understate what a node earned. A close starts a grace window in which nodes keep redeeming, and each node's periodic sweep redeems well inside it. | [003](adr/003-payments.md) |
 | Tokenomics | USDC pays for bytes: the operator keeps 90% of each redemption, and the 10% fee goes in full to the fee recipient. Each epoch, an operator burns `max(declaredMbps, floor) × k × totalSupply` TOKEN from its deposit, so TOKEN supply only falls. Participation (a paid epoch) gates the DHT and vote weight. Governance moves `k` by at most 50% down or 20% up per epoch. Origins register free. | [026](adr/026-tokenomics.md), [042](adr/042-participation-and-capacity-burn.md), [016](adr/016-contract-interactions.md) |
 | Enforcement | Every `StreamResponse` carries a secp256k1 EIP-712 signature by the operator's Ethereum key, and the client pays the address that signature recovers to. The client protects itself: it verifies every byte and signs the price into each voucher. The Ed25519 NodeId authenticates connections. A node serves a hash only under a live origin attestation, so a publisher withdraws content network-wide. Each node follows its region's notice list of one-way content tags. An operator withdraws the unburned deposit at any time, also during a pause. Reputation is a local per-peer EWMA. | [005](adr/005-protocol.md#signer-binding), [011](adr/011-content-takedown.md), [042](adr/042-participation-and-capacity-burn.md#the-deposit), [008](adr/008-reputation.md) |

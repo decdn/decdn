@@ -1,7 +1,8 @@
 //! Chain-backed [`ParticipatingSet`] implementation.
 //!
-//! This module owns the **projection** only: the cached `NodeId → active?` set
-//! and its accessors. The `OperatorRegistry` snapshot that keeps it current lives in
+//! This module owns the **projection** only: the cached `NodeId → active?` set,
+//! the per-operator participation and `NodeId` claims, and their accessors. The
+//! `OperatorRegistry` snapshot that keeps it current lives in
 //! [`crate::dht::operator_registry`], which builds this via
 //! `ChainParticipatingSet::from_parts` and shares one `getParticipatingNodes` read with
 //! the other registry projections.
@@ -27,10 +28,13 @@
 //! `decdn_operator_registry_last_resync_timestamp_seconds` reports when
 //! the last one succeeded, and `decdn_participating_set_count` the set size.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
-use crate::dht::chain_projection::ChainProjection;
+use alloy::primitives::Address;
+
+use crate::dht::chain_projection::{ChainProjection, with_read};
+use crate::dht::operator_registry::Participation;
 use crate::dht::participating_set::ParticipatingSet;
 use crate::dht::routing::NodeId;
 
@@ -42,13 +46,21 @@ const LABEL: &str = "ChainParticipatingSet active set";
 #[derive(Debug)]
 pub struct ChainParticipatingSet {
     proj: ChainProjection<HashSet<NodeId>>,
+    participation: Arc<RwLock<HashMap<Address, Participation>>>,
+    operator_to_node: Arc<RwLock<HashMap<Address, NodeId>>>,
 }
 
 impl ChainParticipatingSet {
-    /// Assemble from the active-set state owned by `operator_registry`.
-    pub(super) const fn from_parts(active: Arc<RwLock<HashSet<NodeId>>>) -> Self {
+    /// Assemble from the state owned by `operator_registry`.
+    pub(super) const fn from_parts(
+        active: Arc<RwLock<HashSet<NodeId>>>,
+        participation: Arc<RwLock<HashMap<Address, Participation>>>,
+        operator_to_node: Arc<RwLock<HashMap<Address, NodeId>>>,
+    ) -> Self {
         Self {
             proj: ChainProjection::from_parts(active, LABEL),
+            participation,
+            operator_to_node,
         }
     }
 }
@@ -56,6 +68,14 @@ impl ChainParticipatingSet {
 impl ParticipatingSet for ChainParticipatingSet {
     fn is_active(&self, node_id: &NodeId) -> bool {
         self.proj.read(|s| s.contains(node_id))
+    }
+
+    fn is_operator_node(&self, operator: &Address, node_id: &NodeId) -> bool {
+        with_read(&self.participation, "chain participation map", |m| {
+            m.get(operator).is_some_and(|p| p.active)
+        }) && with_read(&self.operator_to_node, "chain operator reverse map", |m| {
+            m.get(operator) == Some(node_id)
+        })
     }
 
     fn active_nodes(&self) -> Vec<NodeId> {

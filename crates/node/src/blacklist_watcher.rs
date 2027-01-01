@@ -44,11 +44,11 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::attestations::Attestations;
 use crate::chain_events::boot_retry::{BootFault, BootRetry};
 use crate::chain_events::{DEFAULT_RPC_CALL_TIMEOUT, timed};
 use crate::chain_freshness::ChainFreshness;
 use crate::metrics::Metrics;
-use crate::warming_allowance::WarmingAllowance;
 
 /// Result reported exactly once when the first snapshot either establishes
 /// compliance or proves startup cannot safely continue.
@@ -92,13 +92,16 @@ impl<P: Provider + Clone> RegionSource for OperatorRegions<P> {
 /// The cache side of the sync: what it enforces and where.
 pub(crate) struct Enforcer {
     cache: CacheEngine,
-    warming: Arc<WarmingAllowance>,
+    attestations: Arc<Attestations>,
 }
 
 impl Enforcer {
     /// An enforcer over `cache`.
-    pub(crate) const fn new(cache: CacheEngine, warming: Arc<WarmingAllowance>) -> Self {
-        Self { cache, warming }
+    pub(crate) const fn new(cache: CacheEngine, attestations: Arc<Attestations>) -> Self {
+        Self {
+            cache,
+            attestations,
+        }
     }
 
     /// Publish the live tag set of `state` to the cache, then evict every held
@@ -130,13 +133,12 @@ impl Enforcer {
         failed
     }
 
-    /// Evict one listed blob and drop its warming tag (ADR 041), so a later
-    /// reuse of the slot never credits a stale source's allowance.
+    /// Evict one listed blob, and drop its origin attestations (ADR 022).
     async fn evict(&self, hash: Hash) -> Result<(), String> {
         match self.cache.evict(hash).await {
             Ok(()) => {
                 info!(%hash, "evicted a blob a regional notice list names (ADR 011)");
-                self.warming.forget(hash);
+                self.attestations.forget(hash.as_bytes());
                 Ok(())
             }
             Err(err) => {
@@ -218,7 +220,7 @@ pub(crate) async fn bootstrap<P>(
     provider: P,
     target: SyncTarget,
     cache: CacheEngine,
-    warming: Arc<WarmingAllowance>,
+    attestations: Arc<Attestations>,
     initial_sync_tx: oneshot::Sender<InitialSyncResult>,
     metrics: &Arc<Metrics>,
     chain_freshness: ChainFreshness,
@@ -239,7 +241,7 @@ where
     );
     let result = boot_sync(
         reads,
-        Enforcer::new(cache, warming),
+        Enforcer::new(cache, attestations),
         chain_freshness,
         Arc::clone(metrics),
         boot,

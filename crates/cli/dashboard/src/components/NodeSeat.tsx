@@ -1,6 +1,6 @@
 import type { EarningsResponse, Part, SeatView } from "../api";
 import { formatToken, formatUsdc } from "../format";
-import { partValue, seatLine } from "../view";
+import { partValue, seatLine, seatsUnreadNote } from "../view";
 import { Cell, PartPanel, Table } from "./Panel";
 
 function Line(props: { s: SeatView }) {
@@ -17,6 +17,15 @@ function Line(props: { s: SeatView }) {
           Run <code className="font-mono text-xs">{line.fix}</code>.
         </>
       ) : null}
+    </p>
+  );
+}
+
+function UnreadSeats(props: { s: SeatView }) {
+  const note = seatsUnreadNote(props.s);
+  return note === null ? null : (
+    <p role="alert" className="text-sm break-words text-critical-ink">
+      ⛔ {note}
     </p>
   );
 }
@@ -42,6 +51,7 @@ export function NodeSeat(props: {
       {(s) => (
         <div className="flex flex-col gap-3">
           <Line s={s} />
+          <UnreadSeats s={s} />
           <Table head={["", "Per epoch", "Deposit", "Epochs left"]}>
             <tr>
               <Cell>Burn</Cell>

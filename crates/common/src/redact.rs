@@ -205,7 +205,7 @@ pub fn sanitize_error_sources(err: &(dyn std::error::Error + 'static)) -> String
 /// no raw `rpc_url` is echoed, and at watcher `tracing` sites so the reason
 /// survives. The latter is not a style preference: a chain read is wrapped by
 /// `chain_events::timed`, whose "… timed out after 10s" is the *cause*, and
-/// call sites add context above it (`getOrigins(namespace=1)`,
+/// call sites add context above it (`assignedOrigins(offset=0)`,
 /// `nodeIdOf(0x…)`). Rendering such an error with plain Display prints only
 /// that context and drops the timeout entirely — the operator sees a bare
 /// restatement of what was attempted, never why it failed.

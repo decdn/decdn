@@ -47,7 +47,7 @@ use alloy::primitives::{Address, B256, U256};
 use alloy::signers::local::PrivateKeySigner;
 use dashmap::DashMap;
 use decdn_cache::{CHUNK_GROUP_BYTES, CacheEngine, Hash};
-use decdn_incentive::rate::{RateError, min_payment, verify_rate};
+use decdn_incentive::rate::min_payment;
 use decdn_incentive::store::{PoolStateStore, StoreError};
 use decdn_incentive::{
     Capability, Deployment, LaneKey, LaneState, SignedCapability, SignedVoucher, StreamSigData,
@@ -179,17 +179,13 @@ pub struct PoolRoute {
     /// accrued claim advanced; sent on every accepted voucher. `None` when no
     /// settlement service is wired.
     pub redeem_hint: Option<mpsc::Sender<LaneKey>>,
-    /// The pool's operator share (`PaymentPool.operatorBps()`), the `(1 − f)`
-    /// numerator the ADR 041 serve credit realizes. Zero (tests) credits
-    /// nothing.
-    pub operator_shares: crate::fee_shares::OperatorShares,
     /// The voucher and capability EIP-712 domain of [`Self::deployment`].
     voucher_domain: Eip712Domain,
 }
 
 impl PoolRoute {
-    /// A route for `deployment` over `store`, with no pool view, no redeem
-    /// hint and a zero operator share; the runtime sets each.
+    /// A route for `deployment` over `store`, with no pool view and no redeem
+    /// hint; the runtime sets each.
     #[must_use]
     pub fn new(deployment: Deployment, store: Arc<dyn PoolStateStore>) -> Self {
         Self {
@@ -197,7 +193,6 @@ impl PoolRoute {
             store,
             pool_view: None,
             redeem_hint: None,
-            operator_shares: crate::fee_shares::OperatorShares::new(0),
             voucher_domain: deployment.voucher_domain(),
         }
     }
@@ -279,24 +274,21 @@ impl LaneId {
 /// it.
 pub type PoolKey = (Deployment, B256);
 
-/// Per-lane delivery state: the validated voucher watermark, the lane-wide
-/// cumulative bytes its claim covers, and the bytes of that
-/// payment the lane's streams have claimed (ADR 003 § Credit Window).
+/// Per-lane delivery state: the validated voucher watermark, and how much of
+/// the money it is owed the lane's streams have claimed (ADR 003 § Credit
+/// Window).
 ///
-/// Credit belongs to a stream. Each proof claims a share of the lane's payment
-/// for the stream that carries it, and [`Self::claim`] grants it only out of
-/// the paid bytes no stream has claimed. So the sum of every stream's credit
-/// never exceeds what the lane paid, however the payer splits it and in
-/// whatever order sibling streams' proofs arrive.
+/// Credit belongs to a stream. Each proof assigns some bytes to the stream that
+/// carries it. The node prices them at the stream's quoted rate and claims that
+/// cost out of the lane's money no stream has claimed. So the cost of every
+/// stream's credit never exceeds what the lane paid, however the payer splits
+/// it and in whatever order sibling streams' proofs arrive.
 #[derive(Debug)]
 struct LaneDeliveryState {
     state: LaneState,
-    /// Lane-wide cumulative bytes the lane's claim covers: the signed bytes
-    /// extended by the chunks the chain has proved.
-    paid_bytes: U256,
-    /// The bytes of [`Self::paid_bytes`] that streams have claimed. In memory
-    /// only: a lane this process loads starts with every paid byte claimed,
-    /// so no stream draws a payment made before the load.
+    /// The part of [`LaneState::owed`] that streams have claimed, in token base
+    /// units. In memory only: a lane this process loads starts with all of it
+    /// claimed, so no stream draws a payment made before the load.
     claimed: U256,
     /// Wall-clock (Unix milliseconds) of the last accepted voucher on this lane,
     /// or `0` when this process has accepted none since it hydrated the lane
@@ -316,46 +308,39 @@ struct LaneDeliveryState {
 
 impl LaneDeliveryState {
     /// The delivery state for a lane this process loads or registers at
-    /// `registered_at`. Every byte the lane has paid so far counts as claimed:
-    /// credit lives with the streams that claimed it, and those streams did
-    /// not survive the load.
+    /// `registered_at`. All the money the lane has paid so far counts as
+    /// claimed: credit lives with the streams that claimed it, and those streams
+    /// did not survive the load.
     fn hydrated(state: LaneState, registered_at: u64) -> Self {
-        let paid_bytes = state.owed_bytes();
+        let claimed = state.owed();
         Self {
             state,
-            paid_bytes,
-            claimed: paid_bytes,
+            claimed,
             last_voucher_at: AtomicU64::new(0),
             registered_at,
         }
     }
 
-    /// The paid bytes no stream has claimed yet.
-    fn unclaimed(&self) -> u64 {
-        u64::try_from(self.paid_bytes.saturating_sub(self.claimed)).unwrap_or(u64::MAX)
+    /// Whether a proof that brings the lane to `next` leaves `cost` that no
+    /// stream has claimed. A proof replayed on another stream, or a share the
+    /// payer overstates, finds less.
+    fn covers(&self, next: &LaneState, cost: U256) -> bool {
+        next.owed().saturating_sub(self.claimed) >= cost
     }
 
-    /// Whether a proof that brings the lane's paid bytes to `paid_bytes` finds
-    /// its whole `share` of them unclaimed. A proof replayed on another stream,
-    /// or a share the payer overstates, finds less.
-    fn covers_share(&self, paid_bytes: U256, share: u64) -> bool {
-        paid_bytes.saturating_sub(self.claimed) >= U256::from(share)
+    /// Take the lane to `next`, a successor that [`Self::covers`] `cost`, and
+    /// claim that cost for the stream whose proof brought it there.
+    const fn commit(&mut self, next: LaneState, cost: U256) {
+        self.state = next;
+        self.claimed = self.claimed.saturating_add(cost);
     }
 
-    /// Claim up to `want` bytes of the lane's payment for one stream, and
-    /// return the bytes granted: never more than [`Self::unclaimed`].
-    fn claim(&mut self, want: u64) -> u64 {
-        let granted = want.min(self.unclaimed());
-        self.claimed = self.claimed.saturating_add(U256::from(granted));
-        granted
-    }
-
-    /// Return `bytes` that [`Self::claim`] granted to a stream the node refuses
-    /// before any `ChunkData`. The payer takes such a refusal as one of its
-    /// proof and rewinds it, so the proof it sends again on its next stream must
-    /// find these bytes unclaimed.
-    fn unclaim(&mut self, bytes: u64) {
-        self.claimed = self.claimed.saturating_sub(U256::from(bytes));
+    /// Return a `cost` claimed for a stream the node refuses before any
+    /// `ChunkData`. The payer takes such a refusal as one of its proof and
+    /// rewinds it, so the proof it sends again on its next stream must find this
+    /// money unclaimed.
+    const fn unclaim(&mut self, cost: U256) {
+        self.claimed = self.claimed.saturating_sub(cost);
     }
 }
 
@@ -430,7 +415,6 @@ impl LaneActivityClock {
                 U256::MAX,
                 u64::MAX,
                 U256::ZERO,
-                U256::ZERO,
                 None,
                 decdn_incentive::LaneChain::NONE,
             );
@@ -438,7 +422,6 @@ impl LaneActivityClock {
                 key,
                 Arc::new(Mutex::new(LaneDeliveryState {
                     state,
-                    paid_bytes: U256::ZERO,
                     claimed: U256::ZERO,
                     last_voucher_at: AtomicU64::new(now),
                     registered_at: 0,
@@ -501,6 +484,17 @@ impl ClientHandler {
     }
 }
 
+/// Why capability intake returned no lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapabilityDrop {
+    /// No capability can register: none presented, malformed, an expiry of 0,
+    /// or signed by neither the pool owner nor an active issuer.
+    Unusable,
+    /// The issuer read faulted or found no read round in time, so nothing says
+    /// whether the capability can register.
+    IssuerUnconfirmed,
+}
+
 /// Server-side classification of a `serve_stream` refusal, used to pick the
 /// per-reason reject counter (#876). Finer-grained than the wire `StreamError`,
 /// which carries only the three open-time refusal classes (ADR 005 §Open-time
@@ -557,9 +551,17 @@ enum ServeRejectReason {
     /// whose signer has already drawn its full `cap` at other nodes — is
     /// uncashable here: the node would serve for vouchers it could never redeem.
     /// The owner raises the signer's cap or delegates a fresh capability. Ships
-    /// [`StreamError::Unfunded`] (see [`Self::wire_error`]): the gate keys on a
-    /// verified binding for a registered signer, so the requester is proven.
+    /// [`StreamError::Unfunded`] (see [`Self::wire_error`]): the gate runs only
+    /// for a requester that holds a lane here or presents a verified capability,
+    /// so the requester is proven.
     SignerCapExhausted,
+    /// The pool holds no registration for the request's voucher signer, and no
+    /// capability can register it: the request presents none this node can
+    /// register, or the lane keeps one whose issuer is no longer active. The
+    /// client needs a capability from the pool owner or an active issuer. Ships
+    /// [`StreamError::Unfunded`]: only a request on a lane this node holds gets
+    /// it, so the requester is proven.
+    SignerUnregistered,
     /// The request's voucher signer holds an on-chain registration at or past
     /// its expiry, or its lane's capability is inside this node's expiry margin
     /// (ADR 003 §Revocation). No voucher it signs can redeem in time, so the
@@ -579,8 +581,8 @@ enum ServeRejectReason {
     /// `NotFound` as no fault).
     LoadShedHit,
     /// A serve in the miss tier shed under node overload — concurrency pressure,
-    /// per-client fairness, egress saturation, or, on an origin-only node, a
-    /// spent presence-read budget. See [`Self::LoadShedHit`].
+    /// per-client fairness, egress saturation, a low free disk, or, on an
+    /// origin-only node, a spent presence-read budget. See [`Self::LoadShedHit`].
     LoadShedMiss,
     /// The requested range starts at or past the blob's proven size. Ships
     /// [`StreamError::Declined`] (ADR 005 §Open-time refusal classes).
@@ -645,13 +647,15 @@ impl ServeRejectReason {
     const fn wire_error(self) -> StreamError {
         match self {
             // "No at the current funding". Spoken only to a proven requester: the
-            // floor and signer gates run past the lane-ownership proof or key on a
-            // verified binding for a registered signer, and a closing pool names
-            // its audience in `proven`. That requester already reads the pool's
-            // `remaining` and its signer's `{cap, expiry, spent}`, so the class
-            // leaks it nothing (ADR 003 §Pool solvency).
+            // floor gate runs past the lane-ownership proof, the signer gates run
+            // for a requester that holds a lane or presents a verified capability,
+            // and a closing pool names its audience in `proven`. That requester
+            // already reads the pool's `remaining` and its signer's
+            // `{cap, expiry, spent}`, so the class leaks it nothing (ADR 003
+            // §Pool solvency).
             Self::InsufficientDeposit
             | Self::SignerCapExhausted
+            | Self::SignerUnregistered
             | Self::CapabilityExpired
             | Self::PoolClosing { proven: true } => StreamError::Unfunded,
             // "Not now": try other nodes, and this one may answer differently
@@ -693,18 +697,17 @@ enum MissPath {
     /// This node runs no network miss path: no pull-through is wired.
     NoPullThrough,
     /// The requester is a participating operator, so this node runs no network miss
-    /// path for it (ADR 005 § Discovery opens).
+    /// path for it (ADR 005 § Pull-through).
     ParticipatingRequester,
     /// The pull leg opened, but its ranked candidates do not cover part of the
     /// range this node does not hold (#2195).
     CoverageGate(CoverageShortfall),
     /// The pull leg open ended without a target, for the reason the
     /// [`PullMiss`](crate::node_origin::PullMiss) names: no reachable provider
-    /// or every candidate declined (`clean_miss`), every candidate quoted above
-    /// the buy ceiling (`below_margin`), a fault in this node (`local_fault`),
-    /// this node's own wallet unable to fund a pool (`funding_needed`), or every
-    /// candidate refusing this node's funding with no recovery step left
-    /// (`unfunded`). It carries the walk's
+    /// at or below the buy ceiling, or every candidate declined (`clean_miss`),
+    /// a fault in this node (`local_fault`), this node's own wallet unable to
+    /// fund a pool (`funding_needed`), or every candidate refusing this node's
+    /// funding with no recovery step left (`unfunded`). It carries the walk's
     /// [`PullLegTrail`](crate::node_origin::PullLegTrail), which the refusal's
     /// log line records (#2366).
     PullLegMiss(crate::node_origin::PullLegMiss),
@@ -875,17 +878,6 @@ pub struct ClientHandlerDeps {
     /// [`crate::pool_view::POOL_RECHECK_INTERVAL`]; a shorter value is set at
     /// construction only by tests, so a drain case need not wait a real interval.
     pub pool_recheck_interval: Option<Duration>,
-    /// ADR 041 serve-credit boundary in front of the per-source warming
-    /// allowance — the ledger the buy loop
-    /// ([`crate::node_origin::NodeOriginConfig`]) debits and eviction forgets. On
-    /// each clean serve the handler enqueues the realized operator margin for the
-    /// source that speculatively warmed the blob (a no-op for an untagged /
-    /// non-speculative hash), so the stream task never waits on the ledger lock.
-    /// Defaults to the inert [`crate::warming_allowance::NoopWarmingCreditSink`];
-    /// the runtime overwrites it with the channel sink from
-    /// [`crate::warming_allowance::spawn_warming_creditor`], and a handler left
-    /// with the default simply applies no warming credit.
-    pub warming_credit: Arc<dyn crate::warming_allowance::WarmingCreditSink>,
     /// Origin-only policy (#1759). When `false`, `serve_stream` declines any
     /// hash its own backend does not hold — including a cache HIT for a
     /// foreign hash — before any discovery, lane accounting, or spend. `true`
@@ -955,7 +947,6 @@ impl ClientHandlerDeps {
             frame_target_bytes: decdn_common::config::DEFAULT_FRAME_TARGET_BYTES,
             idle_timeout: None,
             pool_recheck_interval: None,
-            warming_credit: Arc::new(crate::warming_allowance::NoopWarmingCreditSink),
             relay_foreign_namespaces: decdn_common::config::DEFAULT_RELAY_FOREIGN_NAMESPACES,
             coarse_clock: None,
             redeem_interval_secs: decdn_common::config::DEFAULT_REDEEM_INTERVAL_SECS,
@@ -1211,10 +1202,6 @@ pub struct ClientHandler {
     /// [`crate::pool_view::POOL_RECHECK_INTERVAL`]; a shorter value is set at
     /// construction via [`ClientHandlerDeps`] only by tests.
     pool_recheck_interval: Option<Duration>,
-    /// ADR 041 serve-credit sink in front of the per-source warming allowance the
-    /// buy loop and eviction share. Enqueues the realized operator margin on each
-    /// clean serve (a no-op for an untagged hash) without taking the ledger lock.
-    warming_credit: Arc<dyn crate::warming_allowance::WarmingCreditSink>,
     /// Origin-only policy (#1759), set at construction via
     /// [`ClientHandlerDeps::relay_foreign_namespaces`]. Read by the gate at the
     /// top of `serve_stream`.
@@ -1322,7 +1309,6 @@ impl ClientHandler {
             pool_recheck_stale_warn: WarnThrottle::new(Self::POOL_RECHECK_STALE_WARN_INTERVAL),
             idle_timeout: deps.idle_timeout,
             pool_recheck_interval: deps.pool_recheck_interval,
-            warming_credit: deps.warming_credit,
             relay_foreign_namespaces: deps.relay_foreign_namespaces,
             // A handler with no clock wired (tests) reads the live wall clock on
             // every call.
@@ -1335,19 +1321,6 @@ impl ClientHandler {
         })
     }
 
-    /// ADR 041 serve credit: return the realized operator margin to the source that
-    /// speculatively warmed `hash`, for a clean serve of `served_bytes`. The credit
-    /// is `(operator_bps / 10_000) · P_sell · MB(served_bytes)`, matching the
-    /// buy-loop debit's units. A no-op for an untagged hash (own-namespace or
-    /// non-speculative), so calling it unconditionally on every serve is correct.
-    ///
-    /// The arithmetic runs here and the ledger update is handed to the wired
-    /// [`crate::warming_allowance::WarmingCreditSink`], so this — the stream
-    /// task's last act on a clean completion — costs whatever that sink costs.
-    /// The runtime's channel sink is one tag-map shard read and one bounded
-    /// `try_send`, and never waits on the bucket lock the buy loop takes, which
-    /// is what the sink contract requires of anything on this path. The
-    /// operator share is that of the pool the serve was paid on.
     /// The rate this node quotes `peer`: zero for a peer in
     /// `payment.free_peers`, `rate_per_mb` for every other peer (ADR 005 §
     /// Quote rules). The public rate is never zero, so a zero quote marks a
@@ -1358,19 +1331,6 @@ impl ClientHandler {
         } else {
             self.rate_per_mb
         }
-    }
-
-    fn credit_warming_serve(&self, deployment: Deployment, hash: Hash, served_bytes: u64) {
-        let operator_bps = self
-            .pool_route(deployment)
-            .map_or(0, |route| route.operator_shares.bps());
-        let sell_rate = self.rate_per_mb;
-        let margin_per_mb = sell_rate
-            .saturating_mul(u64::from(operator_bps))
-            .saturating_div(10_000);
-        let mb = served_bytes.div_ceil(decdn_protocol::MB_BYTES);
-        self.warming_credit
-            .credit(hash, mb.saturating_mul(margin_per_mb));
     }
 
     /// The wall-clock cadence for the mid-stream pool-solvency re-check (ADR 003
@@ -1617,7 +1577,7 @@ impl ClientHandler {
 
     /// Verify a capability presented at session start (ADR 003 §Capability
     /// delegation) against the on-chain pool owner and its issuers, and return
-    /// the lane it authorizes, or `None` when the grant drops. The caller
+    /// the lane it authorizes, or why the grant drops. The caller
     /// registers the lane ([`Self::register_grant`]) once the request passes its
     /// funding gates, so the voucher path serves it and the redeemer can
     /// land it with the lane's next redemption. `signer` is the
@@ -1641,10 +1601,12 @@ impl ClientHandler {
     /// ([`Self::is_issuer`]). A signature of any other length drops.
     ///
     /// Each drop logs and counts on one `reason` of
-    /// `decdn_capability_intake_dropped_total`: to the client, a drop is an
-    /// unknown-lane refusal, the same as an ordinary miss. A peer can present a
+    /// `decdn_capability_intake_dropped_total`: to a client with no lane, a drop
+    /// is an unknown-lane refusal, the same as an ordinary miss. On a held lane
+    /// it refuses only an unregistered signer. A peer can present a
     /// wrong-owner grant at any rate, so that `warn!` line is throttled.
-    #[allow(clippy::cognitive_complexity)] // linear decode → recover → compare sequence.
+    // Linear decode → recover → compare sequence.
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     async fn verify_capability(
         &self,
         deployment: Deployment,
@@ -1653,9 +1615,11 @@ impl ClientHandler {
         pool_owner: Address,
         capability: &decdn_protocol::client::WireCapability,
         priority: crate::pool_view::ReadPriority,
-    ) -> Option<LaneState> {
+    ) -> Result<LaneState, CapabilityDrop> {
         use crate::metrics::CapabilityIntakeDropReason;
-        let route = self.pool_route(deployment)?;
+        let route = self
+            .pool_route(deployment)
+            .ok_or(CapabilityDrop::Unusable)?;
         let spending_cap = capability.spending_cap;
         let expiry = capability.expiry;
         // The on-chain `PaymentPool` reads an expiry of `0` as already expired
@@ -1667,7 +1631,7 @@ impl ClientHandler {
             tracing::debug!(%pool_id, %signer, "dropping capability: expiry 0 is never redeemable");
             self.metrics
                 .capability_intake_dropped(CapabilityIntakeDropReason::ExpiryZero);
-            return None;
+            return Err(CapabilityDrop::Unusable);
         }
         // Only the common EOA (65-byte) owner signature is recoverable off-chain;
         // a contract-wallet signature is dropped rather than persisted unverified.
@@ -1675,13 +1639,13 @@ impl ClientHandler {
             tracing::debug!(%pool_id, %signer, "dropping capability: owner signature is not a recoverable EOA signature");
             self.metrics
                 .capability_intake_dropped(CapabilityIntakeDropReason::NotEoaSignature);
-            return None;
+            return Err(CapabilityDrop::Unusable);
         };
         let Ok(signature) = alloy::primitives::Signature::from_raw(&sig_bytes) else {
             tracing::debug!(%pool_id, %signer, "dropping capability: malformed owner signature");
             self.metrics
                 .capability_intake_dropped(CapabilityIntakeDropReason::MalformedSignature);
-            return None;
+            return Err(CapabilityDrop::Unusable);
         };
         let grant = SignedCapability {
             capability: Capability {
@@ -1726,7 +1690,7 @@ impl ClientHandler {
                         }
                         self.metrics
                             .capability_intake_dropped(CapabilityIntakeDropReason::WrongOwner);
-                        return None;
+                        return Err(CapabilityDrop::Unusable);
                     }
                     None => {
                         tracing::debug!(
@@ -1738,7 +1702,7 @@ impl ClientHandler {
                         self.metrics.capability_intake_dropped(
                             CapabilityIntakeDropReason::IssuerUnconfirmed,
                         );
-                        return None;
+                        return Err(CapabilityDrop::IssuerUnconfirmed);
                     }
                 }
             }
@@ -1751,7 +1715,7 @@ impl ClientHandler {
                 );
                 self.metrics
                     .capability_intake_dropped(CapabilityIntakeDropReason::InvalidSignature);
-                return None;
+                return Err(CapabilityDrop::Unusable);
             }
         }
 
@@ -1777,12 +1741,36 @@ impl ClientHandler {
             U256::from(spending_cap),
             expiry,
             U256::ZERO,
-            U256::ZERO,
             None,
             decdn_incentive::LaneChain::NONE,
         );
         lane.owner_sig = Some(signature.as_bytes());
-        Some(lane)
+        Ok(lane)
+    }
+
+    /// Why the capability `lane` holds can no longer register its signer, or
+    /// `None` while it can. Checked like a presented one
+    /// ([`Self::verify_capability`]).
+    async fn held_capability_drop(
+        &self,
+        deployment: Deployment,
+        pool_id: B256,
+        signer: Address,
+        pool_owner: Address,
+        lane: &Arc<Mutex<LaneDeliveryState>>,
+        priority: crate::pool_view::ReadPriority,
+    ) -> Option<CapabilityDrop> {
+        let held = {
+            let lane = lane.lock().await;
+            decdn_protocol::client::WireCapability {
+                spending_cap: lane.state.cap.saturating_to(),
+                expiry: lane.state.expiry,
+                owner_signature: lane.state.owner_sig.map_or_else(Vec::new, Vec::from),
+            }
+        };
+        self.verify_capability(deployment, pool_id, signer, pool_owner, &held, priority)
+            .await
+            .err()
     }
 
     /// Whether `key` is an active issuer of `pool_id`: `Some(true)` when the
@@ -2457,7 +2445,7 @@ impl ClientHandler {
 enum VoucherStop {
     /// Verified and advanced in memory; keep serving. `credited_bytes` is the
     /// wire bytes the proof credited to the stream that carried it: the share
-    /// it claims, within what the lane has paid and no stream has claimed. A
+    /// it assigns, whose cost the lane has paid and no other stream claimed. A
     /// proof that claims nothing, such as an anchor voucher, credits zero.
     Continue { credited_bytes: u64 },
     /// Rejected — the reject frame was written and the stream finishes cleanly;
@@ -2466,8 +2454,8 @@ enum VoucherStop {
     /// The node dropped the stream's lane, so it took no proof. Nothing was
     /// written.
     LaneDropped,
-    /// No proof came, and the stream must end to make room for another: it has
-    /// stalled on a pressured node. Nothing was written.
+    /// No proof came, and the stalled stream must end: to make room for another on
+    /// a pressured node, or because free disk is low. Nothing was written.
     Stalled,
 }
 

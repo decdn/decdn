@@ -47,10 +47,10 @@ use super::backend_source::BackendSource;
 use super::miss_pull::run_pull_leg;
 use super::timed_source::{TimedReader, timed_open};
 use super::{
-    Discovery, EconGate, HeldOpen, NodeOrigin, NodeOriginDeps, OpenSpec, OpenStreams, OpenTally,
-    PullMiss, PullOutcome, bind_upstream_ctx, cached_candidates, classify_pool_open_arm,
-    classify_pull_failure, count_u16, coverage_spans, discover, discovery_ctx, economic_ceiling,
-    heat_of, lane_ledger, open_and_rank, record_backpressure_refusal, record_pool_open_failure,
+    Discovery, HeldOpen, NodeOrigin, NodeOriginDeps, OpenSpec, OpenStreams, OpenTally, PullMiss,
+    PullOutcome, bind_upstream_ctx, cached_candidates, classify_pool_open_arm,
+    classify_pull_failure, count_u16, coverage_spans, discover, discovery_ctx, lane_ledger,
+    lane_rate_ceiling, open_and_rank, record_backpressure_refusal, record_pool_open_failure,
 };
 use crate::dht::negative_cache::Hash as DhtHash;
 use crate::dht::routing::NodeId as DhtNodeId;
@@ -103,12 +103,11 @@ impl PullLegTarget {
         self.candidates.len()
     }
 
-    /// The part of `gap` no candidate covers ([`super::miss_pull::uncovered`]),
-    /// judged against the handshake's proven `total_bytes`.
+    /// The part of `gap` no candidate covers ([`super::miss_pull::uncovered`]).
     pub(crate) fn uncovered(&self, gap: &ChunkRanges) -> ChunkRanges {
         let coverages: Vec<decdn_protocol::Coverage> =
             self.candidates.iter().map(|c| c.coverage.clone()).collect();
-        super::miss_pull::uncovered(gap, self.total_bytes, &coverages)
+        super::miss_pull::uncovered(gap, &coverages)
     }
 
     /// The target's parts for the pull, and the handshake's primed pull.
@@ -228,18 +227,11 @@ impl PrimeLeg {
                 .saturating_mul(CHUNK_GROUP_BYTES)
                 .min(total_bytes)
         };
-        let first_block = u32::try_from(start / block_bytes).ok()?;
-        if start >= request_end || !coverage.covers(first_block) {
+        if start >= request_end {
             return None;
         }
-        let blocks = decdn_protocol::num_blocks(total_bytes);
-        let mut last_block = first_block;
-        while last_block.saturating_add(1) < blocks && coverage.covers(last_block + 1) {
-            last_block += 1;
-        }
-        let span_end = (u64::from(last_block) + 1)
-            .saturating_mul(block_bytes)
-            .min(request_end);
+        let run = coverage.range_at(start / block_bytes)?;
+        let span_end = run.end.saturating_mul(block_bytes).min(request_end);
         let mut draw = (span_end - start).min(Self::first_draw(start, total_bytes));
         if max_blob_size_bytes > 0 {
             // Predicted for a store holding none of the blob, so the cap's whole
@@ -284,7 +276,7 @@ impl PrimeLeg {
     /// pull's first block, or `None` when none does. The pull starts that
     /// holder first, so its first leg is the pull's own first leg.
     fn first_run_source(&self, coverages: &[decdn_protocol::Coverage]) -> Option<usize> {
-        let block = u32::try_from(self.offset / decdn_protocol::discovery_block_bytes()).ok()?;
+        let block = self.offset / decdn_protocol::discovery_block_bytes();
         coverages.iter().position(|coverage| coverage.covers(block))
     }
 }
@@ -315,9 +307,8 @@ fn covered_handshake_range(
     coverage: &decdn_protocol::Coverage,
     total_bytes: Option<u64>,
 ) -> Option<(u64, u64)> {
-    let blocks = total_bytes.map_or(u32::MAX, decdn_protocol::num_blocks);
-    let first = coverage.covered_blocks().find(|&block| block < blocks)?;
-    let start = u64::from(first).checked_mul(decdn_protocol::discovery_block_bytes())?;
+    let first = coverage.ranges().first()?.start;
+    let start = first.checked_mul(decdn_protocol::discovery_block_bytes())?;
     match total_bytes {
         Some(total) => (start < total).then(|| (start, CHUNK_GROUP_BYTES.min(total - start))),
         None => Some((start, CHUNK_GROUP_BYTES)),
@@ -438,19 +429,26 @@ pub(super) struct DownstreamWait {
     /// The session's downstream frontiers.
     watch: DownstreamWatch,
     /// Bumps `node_pull_through_window_paused` on each window-full pause — the pull
-    /// hit its ADR 037 window and is waiting for downstream payment to clear or a
-    /// serve leg to park at its frontier — and `node_pull_through_min_draw_waits` on
+    /// hit its ADR 037 window and is waiting for the downstream frontier to advance
+    /// (payment, or delivery for an exclusive fill) or a serve leg to park at its
+    /// frontier — and `node_pull_through_min_draw_waits` on
     /// each pause for the minimum draw. Records each pause's length in
     /// `node_pull_through_wait_seconds`, a cancelled pause included.
     metrics: Arc<crate::metrics::Metrics>,
     /// The pull's no-progress clock, held for each pause: a pull that waits on
     /// its downstream payer waits on no source.
     clock: Option<Arc<decdn_client::ProgressClock>>,
+    /// The fill is exclusive, so the pull also waits for its client to read.
+    exclusive: bool,
 }
 
 /// How long one window-paced pause runs before [`DownstreamWait`] logs a warning.
 /// The pause keeps waiting after the warning: a payer that stalls is the serve
 /// leg's to end, not the pull's.
+///
+/// An exclusive fill logs at debug level instead. Its frontier moves once per
+/// origin read delivered, so a healthy client that paid ahead and reads slowly
+/// holds the pull this long.
 ///
 /// The threshold exceeds the time a serve leg needs to notice a vanished payer.
 /// The serve leg of a payer that vanishes without a `CONNECTION_CLOSE` ends at the
@@ -485,6 +483,7 @@ impl DownstreamWait {
             watch: session.downstream_watch(),
             metrics,
             clock: None,
+            exclusive: session.is_exclusive(),
         }
     }
 
@@ -529,15 +528,27 @@ impl PacingWait for DownstreamWait {
                 .await
                 .is_err()
             {
-                warn!(
-                    hash = %self.hash,
-                    ?reason,
-                    served_paid = observed.served_paid,
-                    serve_demand = observed.serve_demand,
-                    waited_secs = PULL_WAIT_WARN_AFTER.as_secs(),
-                    "pull still paused on its downstream frontiers; a stalled payer or a \
-                     pacing regression holds it",
-                );
+                if self.exclusive {
+                    debug!(
+                        hash = %self.hash,
+                        ?reason,
+                        frontier = observed.served_paid,
+                        serve_demand = observed.serve_demand,
+                        waited_secs = PULL_WAIT_WARN_AFTER.as_secs(),
+                        "pull still paused on its delivery window; its client reads slowly \
+                         or stopped",
+                    );
+                } else {
+                    warn!(
+                        hash = %self.hash,
+                        ?reason,
+                        served_paid = observed.served_paid,
+                        serve_demand = observed.serve_demand,
+                        waited_secs = PULL_WAIT_WARN_AFTER.as_secs(),
+                        "pull still paused on its downstream frontiers; a stalled payer or a \
+                         pacing regression holds it",
+                    );
+                }
                 past.await;
             }
         })
@@ -661,9 +672,11 @@ pub(crate) struct PullLegTrail {
     pub(crate) unreachable: u16,
     /// Opens refused by a peer that holds no block of the blob.
     pub(crate) absent: u16,
-    /// Opens dropped on this node's own policy: shed by the peer's rate
-    /// limiter, a refused timestamp, an answer that does not verify, a quote
-    /// above `max_rate_per_mb`, or a peer with no operator address.
+    /// Opens dropped because the peer quoted above the buy ceiling (ADR 041).
+    pub(crate) over_ceiling: u16,
+    /// Opens dropped on any other policy of this node: shed by the peer's rate
+    /// limiter, a refused timestamp, an answer that does not verify, or a peer
+    /// with no operator address.
     pub(crate) dropped: u16,
     /// Candidates the handshake walk has: admitted by the rounds, less the
     /// requester.
@@ -685,6 +698,7 @@ impl PullLegTrail {
         opened: 0,
         unreachable: 0,
         absent: 0,
+        over_ceiling: 0,
         dropped: 0,
         holders: 0,
         spans: false,
@@ -710,8 +724,8 @@ pub enum TestPull {
     /// The pull leg filled the whole blob into the cache.
     Filled,
     /// The pull leg open ended without a target. The string names the
-    /// [`PullMiss`] the serve answers with (`clean_miss`, `below_margin`,
-    /// `local_fault`, `funding_needed` or `unfunded`).
+    /// [`PullMiss`] the serve answers with (`clean_miss`, `local_fault`,
+    /// `funding_needed` or `unfunded`).
     Refused(&'static str),
     /// The pull leg opened, then ended before the blob was whole.
     Ended(String),
@@ -1096,23 +1110,6 @@ impl NodeOrigin {
             debug!("node-origin: pull-leg candidate has no answered operator; skipping");
             return Err(HandshakeFault::clean("no_address"));
         }
-        // ADR 041 buy-side gate: refuse a candidate quoting above this node's buy
-        // ceiling BEFORE opening or reusing the pool. A skip folds into the walk as
-        // `BelowMargin`.
-        let heat = heat_of(deps, hash_bytes);
-        // The lane's ceiling: the candidate's discovery quote, under the buy cap.
-        let rate_ceiling =
-            match economic_ceiling(deps, candidate.node_id.into(), heat, candidate.rate_per_mb) {
-                EconGate::Allow { rate_ceiling, .. } => {
-                    decdn_client::RateCeiling::quoted(rate_ceiling, candidate.rate_per_mb)
-                }
-                EconGate::Skip => {
-                    return Err(HandshakeFault {
-                        miss: PullMiss::BelowMargin,
-                        why: "below_margin",
-                    });
-                }
-            };
         let ctx = match deps
             .buyer
             .open_or_reuse_pool(provider_addr, POOL_OPEN_CALLER_BUDGET)
@@ -1158,7 +1155,7 @@ impl NodeOrigin {
             &deps.stream_domain,
             namespace_bytes,
             deps.config.max_blob_size_bytes,
-            rate_ceiling,
+            lane_rate_ceiling(deps, candidate),
             deadlines,
             Some(deps.connections.clone()),
         );
@@ -1559,7 +1556,10 @@ pub(crate) async fn run_local_pull_leg(
     // An internal fault (an encode panic or a broken invariant) is a code bug, not
     // the origin's: say so, so the operator does not audit a healthy origin. A
     // clean leg that moved neither frontier gets its own counter and log for the
-    // same reason.
+    // same reason, and a leg that a low disk ended gets its own log.
+    let low_disk = result
+        .as_ref()
+        .is_err_and(|err| err.chain().any(decdn_cache::ended_on_low_disk));
     if !cancelled && let Err(err) = &result {
         if let Some(stuck) = err.downcast_ref::<LegNoProgress>() {
             // Not the origin's fault: the store or the bookkeeping ledger did not
@@ -1571,6 +1571,12 @@ pub(crate) async fn run_local_pull_leg(
                 %hash,
                 error = %format_args!("{err:#}"),
                 "own-origin pull leg failed on an internal fault (code bug), not the origin"
+            );
+        } else if low_disk {
+            metrics.node_pull_local_fault();
+            tracing::info!(
+                %hash,
+                "own-origin pull leg ended: free disk on the cache volume is low"
             );
         } else {
             metrics.node_pull_local_fault();
@@ -1585,7 +1591,14 @@ pub(crate) async fn run_local_pull_leg(
     // Record the terminal outcome so the serve leg can decide a gap it is waiting on
     // (`mark_ended` sets the outcome then wakes waiters). `anyhow::Error` is not
     // `Clone`, so flatten it into a `FillError` message.
-    session.mark_ended(result.map_err(|e| FillError::new(format!("{e:#}"))));
+    session.mark_ended(result.map_err(|e| {
+        let msg = format!("{e:#}");
+        if low_disk {
+            FillError::low_disk(msg)
+        } else {
+            FillError::new(msg)
+        }
+    }));
 }
 
 #[allow(

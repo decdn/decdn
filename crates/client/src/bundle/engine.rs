@@ -82,7 +82,7 @@ use crate::lane_sources::{FirstLeg, LaneSources, discovery_span};
 use crate::lanes::{LaneDeps, LanePayer, STALL_WINDOW, SettleOnDrop};
 use crate::ordered_writes::OrderedWrites;
 use crate::pool_route::PoolPasses;
-use crate::ranged_store::BlobDir;
+use crate::ranged_store::{BlobDir, check_store_dir, refuse_link, refuse_links_in};
 use crate::receipt::ReceiptEvidence;
 use crate::scheduler::{BUILD_DRAIN, fold_late_escrow};
 use crate::session::{ChainConfig, DepositPolicy, DiscoveryOptions, PaymentPoolChain, PullSite};
@@ -910,6 +910,26 @@ impl PullRun {
     }
 }
 
+/// `holders`, the ones a pass pays, unless all are standbys
+/// ([`crate::Holder::standby`]) and a holder is `routed_elsewhere`
+/// ([`PullCtx::routed_elsewhere`]).
+///
+/// # Errors
+///
+/// Every holder takes another pool: a standby is no holder.
+fn payable(
+    holders: Vec<crate::Holder>,
+    routed_elsewhere: impl FnOnce() -> bool,
+) -> anyhow::Result<Vec<crate::Holder>> {
+    if holders.iter().all(|h| h.standby) && routed_elsewhere() {
+        return Err(anyhow!(
+            "every holder of this entry takes payment through another pool; that pool's \
+             pass fetches it"
+        ));
+    }
+    Ok(holders)
+}
+
 /// The pool replacement that ended `run`, when a funding recovery step opened
 /// a new pool and the pass was not interrupted: the one the rest runs again
 /// against. Any other replacement runs nothing again: a sibling entry's step
@@ -1694,7 +1714,7 @@ impl<P: Provider + Clone> PullCtx<P> {
     ///
     /// # Errors
     ///
-    /// The store cannot open.
+    /// As [`RunStore::open`].
     async fn entry_store(&self, staging: &Path) -> anyhow::Result<BlobDir> {
         Ok(self.run_store.open(out_root_of(staging)?).await?.clone())
     }
@@ -1861,20 +1881,15 @@ impl<P: Provider + Clone> PullCtx<P> {
     ///
     /// # Errors
     ///
-    /// Every holder takes another pool ([`Self::routed_elsewhere`]).
+    /// Every holder takes another pool ([`payable`]).
     fn payable_holders(
         &self,
         sources: &LaneSources<'_, P>,
         targets: &ResolvedTargets,
     ) -> anyhow::Result<Vec<crate::Holder>> {
-        let holders = sources.holders_from(targets);
-        if holders.is_empty() && self.routed_elsewhere(targets) {
-            return Err(anyhow!(
-                "every holder of this entry takes payment through another pool; that pool's \
-                 pass fetches it"
-            ));
-        }
-        Ok(holders)
+        payable(sources.holders_from(targets), || {
+            self.routed_elsewhere(targets)
+        })
     }
 
     /// Fill blob `hash` into `store` through the acquire loop, across
@@ -2155,6 +2170,10 @@ impl<P: Provider + Clone> PullCtx<P> {
             None => None,
             Some(true) => Some(Ok(())),
             Some(false) => loop {
+                // Before any node is asked too.
+                if let Err(refused) = check_store_dir(dest).await {
+                    break Some(Err(refused));
+                }
                 let pass = &mut self.pass;
                 leave_carried_replacement(&pass.recovery, &mut pass.ledgers, &mut pass.funding);
                 let ended = self.fetch_blob_once(hash, dest, progress, cancel).await;
@@ -2679,6 +2698,10 @@ impl<P: Provider + Clone> PullCtx<P> {
     /// nothing further to resume once its bytes are safely in memory.
     async fn fetch_to_memory(&self, hash: [u8; 32], out_root: &Path) -> anyhow::Result<Vec<u8>> {
         let staging = staging_path(out_root, hash)?;
+        // Before any node is asked, which can open a pool: the store of the
+        // entries, and the manifest's own.
+        refuse_links_in(RunStore::path(out_root)).await?;
+        check_store_dir(&staging).await?;
         // The manifest blob fetch is silent (no bar): `progress` is disabled here
         // anyway, and the per-file bars belong to the entries, not the manifest.
         let _slot = FetchSlot::acquire(&self.gate).await?;
@@ -2956,20 +2979,11 @@ impl<P: Provider + Clone> PullCtx<P> {
         // `staging` to each destination, so re-hash it once as a cheap guard and
         // return. On a mismatch (a corrupt leftover) drop it and fall through to
         // a normal fetch.
-        if staging.try_exists().unwrap_or(false) {
-            let staging_buf = staging.to_path_buf();
-            let verified = tokio::task::spawn_blocking(move || {
-                hash_file(&staging_buf).is_ok_and(|got| got == hash)
-            })
-            .await
-            .map_err(|e| anyhow!("staging verify task: {e}"))?;
-            if verified {
-                if let (Some(cb), Some(total)) = (progress, total) {
-                    cb(total, total);
-                }
-                return Ok(EntryBytes::default());
+        if finished_staging(staging, hash).await? {
+            if let (Some(cb), Some(total)) = (progress, total) {
+                cb(total, total);
             }
-            remove_staging_off_runtime(staging).await;
+            return Ok(EntryBytes::default());
         }
 
         // What earlier runs already fetched of this blob: read now, before
@@ -3085,7 +3099,7 @@ impl<P: Provider + Clone> PullCtx<P> {
         // an all-skipped group.
         let staging = match staging_path(landing.root(), hash) {
             Ok(p) => p,
-            Err(e) => return GroupRun::done(fail_all(slots, &e)),
+            Err(e) => return GroupRun::fetch_failed(slots, e),
         };
 
         // One per-file bar for this group's single pull, labeled by its destination
@@ -3341,11 +3355,44 @@ fn manifest_cap_bytes(max_blob_bytes: u64) -> u64 {
 /// Creates the staging directory (idempotent, and only ever called once a
 /// group has real work to do — an all-skipped group never creates one) but
 /// not the file itself; the store's export does that.
+///
+/// # Errors
+///
+/// The staging directory is a link, which the store and its exports would
+/// follow, or it cannot be created.
 fn staging_path(out_root: &Path, hash: [u8; 32]) -> anyhow::Result<PathBuf> {
     let dir = out_root.join(STAGING_DIR);
+    refuse_link(&dir, &dir)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let name = blake3::Hash::from_bytes(hash).to_hex().to_string();
     Ok(dir.join(name))
+}
+
+/// Whether `staging` is a file of its own that holds the finished blob `hash`.
+/// Anything else there is removed, so the entry fetches the blob. A link counts
+/// as anything else, whatever it names: the move into place would make the link
+/// itself the entry.
+///
+/// # Errors
+///
+/// The hash task ends early.
+async fn finished_staging(staging: &Path, hash: [u8; 32]) -> anyhow::Result<bool> {
+    let Ok(meta) = tokio::fs::symlink_metadata(staging).await else {
+        return Ok(false);
+    };
+    if meta.is_file() {
+        let staging_buf = staging.to_path_buf();
+        let verified = tokio::task::spawn_blocking(move || {
+            hash_file(&staging_buf).is_ok_and(|got| got == hash)
+        })
+        .await
+        .map_err(|e| anyhow!("staging verify task: {e}"))?;
+        if verified {
+            return Ok(true);
+        }
+    }
+    remove_staging_off_runtime(staging).await;
+    Ok(false)
 }
 
 /// [`remove_staging`] on the blocking pool: unlinking a multi-GB blob can take

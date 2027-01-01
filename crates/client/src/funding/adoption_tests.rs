@@ -38,13 +38,8 @@ fn still_open(owner: Address) -> Bytes {
     pool(owner, WORKING, 0).abi_encode().into()
 }
 
-fn lane(amount: u64, bytes: u64) -> Bytes {
-    PaymentPool::Lane {
-        amount,
-        bytesDelivered: bytes,
-    }
-    .abi_encode()
-    .into()
+fn lane(amount: u64) -> Bytes {
+    amount.abi_encode().into()
 }
 
 /// Run `open_or_reuse_pool` with its `eth_call`s answered in order from
@@ -152,7 +147,7 @@ async fn a_lost_row_adopts_the_live_pool_and_resumes_from_the_chain_watermark() 
             Some(pool(owner, 10_000_000, 10_000_000).abi_encode().into()),
             Some(pool(owner, 10_000_000, 1_106_908).abi_encode().into()),
             Some(TOKEN.abi_encode().into()),
-            Some(lane(1_106_908, 1_106_908_000)),
+            Some(lane(1_106_908)),
         ],
         &funding,
     )
@@ -168,7 +163,7 @@ async fn a_lost_row_adopts_the_live_pool_and_resumes_from_the_chain_watermark() 
     );
     assert_eq!(
         (ctx.prior_bytes_delivered, ctx.prior_amount),
-        (U256::from(1_106_908_000u64), U256::from(1_106_908u64)),
+        (U256::ZERO, U256::from(1_106_908u64)),
         "the lane resumes from the chain watermark; from zero, every voucher at or \
          below it would redeem nothing"
     );
@@ -267,7 +262,7 @@ async fn a_refused_open_still_reuses_a_tracked_pool() {
         &store,
         &signer,
         (ChainAdoption::Allowed, PoolOpen::Refused),
-        vec![Some(still_open(signer.address())), Some(lane(0, 0))],
+        vec![Some(still_open(signer.address())), Some(lane(0))],
         &RunFunding::default(),
     )
     .await;
@@ -294,7 +289,7 @@ async fn a_refused_open_still_adopts_a_live_pool() {
             Some(vec![id].abi_encode().into()),
             Some(pool(owner, WORKING, 0).abi_encode().into()),
             Some(TOKEN.abi_encode().into()),
-            Some(lane(0, 0)),
+            Some(lane(0)),
         ],
         &RunFunding::default(),
     )
@@ -334,7 +329,7 @@ async fn a_tracked_pool_resumes_a_new_lane_from_the_chain_watermark() {
         &store,
         &signer,
         ChainAdoption::Allowed,
-        vec![Some(still_open(signer.address())), Some(lane(500, 500_000))],
+        vec![Some(still_open(signer.address())), Some(lane(500))],
     )
     .await
     .expect("a tracked pool reuses without touching getPools");
@@ -342,7 +337,7 @@ async fn a_tracked_pool_resumes_a_new_lane_from_the_chain_watermark() {
     assert_eq!(ctx.pool_id, id);
     assert_eq!(
         (ctx.prior_bytes_delivered, ctx.prior_amount),
-        (U256::from(500_000u64), U256::from(500u64))
+        (U256::ZERO, U256::from(500u64))
     );
 }
 
@@ -910,10 +905,7 @@ async fn an_untracked_lanes_chain_watermark_counts_toward_the_pool_spend() {
         ))
         .unwrap();
 
-    let mut calls = vec![
-        Some(still_open(signer.address())),
-        Some(lane(1_000_000, 1_000_000_000)),
-    ];
+    let mut calls = vec![Some(still_open(signer.address())), Some(lane(1_000_000))];
     calls.extend(refill_fails_with_wallet(0));
     let (result, drained) = run_in(
         &store,
@@ -1090,7 +1082,7 @@ async fn an_adopted_pool_drained_by_other_lanes_refills_and_buys_on_its_remainde
         Some(pool(owner, 10_000_000, 9_500_000).abi_encode().into()),
         Some(TOKEN.abi_encode().into()),
         // This lane itself has spent nothing — the drain is elsewhere.
-        Some(lane(0, 0)),
+        Some(lane(0)),
     ];
     calls.extend(refill_fails_with_wallet(0));
     let funding = RunFunding::default();
@@ -1143,7 +1135,7 @@ async fn a_reused_adopted_row_keeps_the_pools_redeemed_spend() {
             Some(vec![id].abi_encode().into()),
             Some(pool(owner, 10_000_000, 3_000_000).abi_encode().into()),
             Some(TOKEN.abi_encode().into()),
-            Some(lane(1_000_000, 1_000_000_000)),
+            Some(lane(1_000_000)),
         ],
         &RunFunding::default(),
     )
@@ -1215,7 +1207,7 @@ async fn two_data_dirs_adopt_one_pool_on_disjoint_lanes() {
             Some(vec![id].abi_encode().into()),
             Some(pool(owner, WORKING, 0).abi_encode().into()),
             Some(TOKEN.abi_encode().into()),
-            Some(lane(0, 0)),
+            Some(lane(0)),
         ]
     };
     let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1267,7 +1259,7 @@ async fn a_tracked_row_counts_what_another_data_dir_redeemed() {
 
     let mut calls = vec![
         Some(pool(owner, WORKING, 9_000_000).abi_encode().into()),
-        Some(lane(0, 0)),
+        Some(lane(0)),
     ];
     calls.extend(refill_fails_with_wallet(0));
     let (result, drained) = run_in(
@@ -1376,10 +1368,7 @@ fn run_funding_follows_each_lanes_largest_ledger() {
     let lane = lane_key(id, owner, PROVIDER);
     let paid = ledger_at(0);
     funding.join_lane(lane, spend(1_000, 0, false, false), &paid);
-    assert!(paid.reseed(Cumulative {
-        bytes: U256::from(300_000u64),
-        amount: U256::from(300u64),
-    }));
+    assert!(paid.reseed(U256::from(300u64)));
     assert_eq!(funding.pool_spent(), Some(U256::from(1_300u64)));
 
     funding.join_lane(lane, spend(1_000, 0, false, false), &ledger_at(0));
@@ -1604,11 +1593,206 @@ async fn a_full_open_pool_settles_without_a_top_up() {
     asserter.push_success(&full_pool_on_chain(0));
     asserter.push_success(&alloy::primitives::U64::from(50_000u64));
     let stepped = step_on_a_full_pool(asserter.clone()).await.0.unwrap();
-    assert_matches!(stepped, Recovery::ToppedUp(d) if d == U256::from(WORKING));
+    assert_eq!(settled_at(stepped).deposit, U256::from(WORKING));
     assert!(
         asserter.read_q().is_empty(),
         "only the pool read and the estimate ran"
     );
+}
+
+/// What a step that sent no transaction reports.
+fn settled_at(stepped: Recovery) -> Settled {
+    let settled = match stepped {
+        Recovery::Settled(settled) => Ok(settled),
+        other => Err(other),
+    };
+    settled.expect("the step must settle")
+}
+
+/// A fifth of the working deposit: the smallest shortfall a recovery step tops
+/// up.
+const FIFTH: u64 = WORKING / 5;
+
+/// The RPC methods `asserter`'s provider was asked for, in order.
+fn methods_asked(asserter: &Asserter) -> Vec<String> {
+    asserter
+        .take_requests()
+        .iter()
+        .map(|request| request.method().to_owned())
+        .collect()
+}
+
+/// An open pool that lacks less than a fifth of its working deposit settles
+/// like a full one: the step sends no approval and no `topUp`, and reports the
+/// deposit the pool holds, so the settle window asks the nodes again.
+#[tokio::test]
+async fn a_shortfall_below_a_fifth_settles_without_a_transaction() {
+    for shortfall in [1, FIFTH - 1] {
+        let asserter = Asserter::new();
+        asserter.push_success(&full_pool_on_chain(0));
+        asserter.push_success(&alloy::primitives::U64::from(50_000u64));
+        let (stepped, opens) =
+            step_on_the_pool(asserter.clone(), None, false, WORKING - shortfall).await;
+        assert_eq!(
+            methods_asked(&asserter),
+            ["eth_call", "eth_estimateGas"],
+            "only the pool read and the estimate ran at a shortfall of {shortfall}"
+        );
+        let expected = Settled {
+            deposit: U256::from(WORKING),
+            remaining: U256::from(WORKING - shortfall),
+            working_deposit: U256::from(WORKING),
+            unread: None,
+        };
+        assert_eq!(settled_at(stepped.unwrap()), expected);
+        assert!(opens.is_empty(), "{opens:?}");
+    }
+}
+
+/// A step that cannot read the pool goes by the run's own count. Below the
+/// minimum it sends nothing, and reports the failed read, without the RPC URL.
+#[tokio::test]
+async fn a_small_shortfall_sends_nothing_when_the_pool_read_fails() {
+    let asserter = Asserter::new();
+    asserter.push_failure_msg("no answer from https://rpc.example/secret-key");
+    asserter.push_success(&alloy::primitives::U64::from(50_000u64));
+    let (stepped, opens) = step_on_the_pool(asserter.clone(), None, false, WORKING - 1).await;
+    assert_eq!(methods_asked(&asserter), ["eth_call", "eth_estimateGas"]);
+    let settled = settled_at(stepped.unwrap());
+    assert_eq!(settled.remaining, U256::from(WORKING - 1));
+    let unread = settled.unread.expect("the failed read is reported");
+    assert!(unread.contains("no answer from"), "{unread}");
+    assert!(!unread.contains("secret-key"), "{unread}");
+    assert!(opens.is_empty(), "{opens:?}");
+}
+
+/// A step that needs no top-up needs no USDC and no earlier `topUp`: a wallet
+/// known to be empty, and a `topUp` of the run that is still unconfirmed, both
+/// leave it to settle.
+#[tokio::test]
+async fn a_small_shortfall_settles_whatever_the_wallet_and_earlier_top_ups_hold() {
+    let short = RunFunding::default();
+    *short.shortfall.lock().unwrap() = Some("wallet 0x01 holds 0 µUSDC".to_owned());
+    let pending = RunFunding::default();
+    pending.escrows().hold_pending_for_test(HELD);
+    for (case, funding) in [("empty wallet", short), ("unconfirmed topUp", pending)] {
+        let asserter = Asserter::new();
+        asserter.push_success(&full_pool_on_chain(0));
+        asserter.push_success(&alloy::primitives::U64::from(50_000u64));
+        let stepped = step_in(asserter.clone(), &funding, WORKING - 1).await;
+        assert_eq!(
+            settled_at(stepped.expect(case)).deposit,
+            U256::from(WORKING),
+            "{case}"
+        );
+    }
+}
+
+/// An exact approval is spent by the deposit it was made for, so the settle
+/// step's `topUp` estimate on a healthy pool reverts for want of allowance. The
+/// step then reads the pool's status, and keeps the open pool.
+#[tokio::test]
+async fn a_small_shortfall_keeps_an_open_pool_whose_allowance_is_spent() {
+    let asserter = Asserter::new();
+    asserter.push_success(&full_pool_on_chain(0));
+    asserter.push_failure_msg("ERC20: insufficient allowance");
+    asserter.push_success(&full_pool_on_chain(0));
+    let (stepped, opens) = step_on_the_pool(asserter.clone(), None, false, WORKING - 1).await;
+    assert_eq!(
+        methods_asked(&asserter),
+        ["eth_call", "eth_estimateGas", "eth_call"],
+        "the pool read, the estimate and the status read ran"
+    );
+    assert_eq!(settled_at(stepped.unwrap()).deposit, U256::from(WORKING));
+    assert!(opens.is_empty(), "{opens:?}");
+}
+
+/// A closing pool that lacks less than a fifth of its working deposit gets a
+/// replacement open, as a full one does.
+#[tokio::test]
+async fn a_small_shortfall_on_a_closing_pool_sends_a_replacement_open() {
+    let asserter = Asserter::new();
+    asserter.push_success(&full_pool_on_chain(0));
+    answer_a_top_up_reverting_pool_not_open(&asserter);
+    answer_a_replacement_open(&asserter);
+    let (stepped, opens) = step_on_the_pool(asserter.clone(), None, false, WORKING - 1).await;
+    assert_replaced_without_a_top_up(stepped, &opens, &asserter);
+}
+
+/// A shortfall of exactly a fifth of the working deposit is topped up: one
+/// `topUp` that restores the working deposit.
+#[tokio::test(start_paused = true)]
+async fn a_shortfall_of_a_fifth_sends_one_top_up() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = client_store(&dir);
+    let signer = Arc::new(PrivateKeySigner::random());
+    let funding = RunFunding::default();
+    funding.note_pool(a_spent_pool(&store, &signer));
+    let rpc = ScriptedRpc::mined(mined_top_up()).answering_calls(refill_reads(signer.address()));
+    let stepped = recover_scripted_at(&store, &signer, &rpc, &funding, WORKING - FIFTH)
+        .await
+        .expect("the step tops the pool up");
+    assert_matches!(stepped, Recovery::ToppedUp(d) if d == U256::from(WORKING + FIFTH));
+    assert_eq!(rpc.sent_nonces().len(), 1, "one topUp");
+}
+
+/// Successive steps of a download that costs several working deposits keep its
+/// pool funded. Each leg spends a twentieth of the deposit before a node refuses, so three steps
+/// of four settle, and the fourth, a fifth of the deposit after the last
+/// `topUp`, sends the next one.
+#[tokio::test(start_paused = true)]
+async fn successive_steps_top_up_once_a_fifth_of_the_deposit_is_spent() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = client_store(&dir);
+    let signer = Arc::new(PrivateKeySigner::random());
+    store
+        .record(&tracked_row(
+            STEPPED_POOL,
+            signer.address(),
+            lane_of(&store, &signer),
+            WORKING,
+            &[],
+        ))
+        .unwrap();
+    let funding = RunFunding::default();
+    funding.note_pool(STEPPED_POOL);
+    let lane = lane_key(STEPPED_POOL, signer.address(), PROVIDER);
+    let mut deposit = WORKING;
+    for leg in 1..=60u64 {
+        let spent = leg * (WORKING / 20);
+        funding.join_lane(lane, spend(0, 0, false, false), &ledger_at(spent));
+        let on_chain: Bytes = pool(signer.address(), deposit, 0).abi_encode().into();
+        let remaining = deposit - spent;
+        if leg % 4 == 0 {
+            let rpc = ScriptedRpc::mined(mined_top_up())
+                .answering_calls([on_chain, Bytes::from(U256::MAX.abi_encode())]);
+            deposit += FIFTH;
+            let stepped = recover_scripted_at(&store, &signer, &rpc, &funding, remaining)
+                .await
+                .expect("the step tops the pool up");
+            assert_matches!(stepped, Recovery::ToppedUp(d) if d == U256::from(deposit));
+            assert_eq!(rpc.sent_nonces().len(), 1, "one topUp at leg {leg}");
+        } else {
+            let asserter = Asserter::new();
+            asserter.push_success(&on_chain);
+            asserter.push_success(&alloy::primitives::U64::from(50_000u64));
+            let rpc = ProviderBuilder::new()
+                .layer(SendLegLayer)
+                .connect_mocked_client(asserter.clone());
+            let stepped = recover_on(&store, &signer, &rpc, &funding, remaining).await;
+            assert_eq!(
+                methods_asked(&asserter),
+                ["eth_call", "eth_estimateGas"],
+                "no transaction at leg {leg}"
+            );
+            assert_eq!(settled_at(stepped.unwrap()).deposit, U256::from(deposit));
+        }
+    }
+    assert_eq!(deposit, 4 * WORKING, "three deposits' worth was spent");
 }
 
 /// #2468 review: another data dir on the wallet redeemed 9 of the pool's 10
@@ -1919,7 +2103,7 @@ async fn a_pool_the_command_saw_live_is_not_replaced_on_a_lagging_read() {
     // The settle path's `topUp` gas estimate answers: the pool accepts funds.
     asserter.push_success(&alloy::primitives::U64::from(50_000u64));
     let (stepped, opens) = step_on_the_pool(asserter.clone(), None, true, WORKING).await;
-    assert_matches!(stepped.unwrap(), Recovery::ToppedUp(d) if d == U256::from(WORKING));
+    assert_eq!(settled_at(stepped.unwrap()).deposit, U256::from(WORKING));
     assert!(
         asserter.read_q().is_empty(),
         "only the pool read and the estimate ran"
@@ -2279,18 +2463,6 @@ impl BuyerPoolStore for UnreadableDelegateLanes {
         self.0
             .advance_progress(d, owner, pool_id, lane, bytes, amount)
     }
-    fn rebase_progress(
-        &self,
-        d: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: LaneKey,
-        anchor: decdn_incentive::BuyerLaneProgress,
-        totals: decdn_incentive::BuyerLaneProgress,
-    ) -> Result<AdvanceOutcome, decdn_incentive::StoreError> {
-        self.0
-            .rebase_progress(d, owner, pool_id, lane, anchor, totals)
-    }
     fn seed_progress(
         &self,
         d: Deployment,
@@ -2330,16 +2502,6 @@ impl BuyerPoolStore for UnreadableDelegateLanes {
         totals: decdn_incentive::BuyerLaneProgress,
     ) -> Result<AdvanceOutcome, decdn_incentive::StoreError> {
         self.0.advance_delegate_progress(deployment, lane, totals)
-    }
-    fn rebase_delegate_progress(
-        &self,
-        deployment: Deployment,
-        lane: LaneKey,
-        anchor: decdn_incentive::BuyerLaneProgress,
-        totals: decdn_incentive::BuyerLaneProgress,
-    ) -> Result<AdvanceOutcome, decdn_incentive::StoreError> {
-        self.0
-            .rebase_delegate_progress(deployment, lane, anchor, totals)
     }
 
     fn lane_salt(
@@ -2539,18 +2701,42 @@ async fn recover_until_err(
 }
 
 /// Run a recovery step for `signer`'s pool on `rpc` for at most twice
-/// [`RECEIPT_TIMEOUT`].
+/// [`RECEIPT_TIMEOUT`], the run seeing none of the pool's deposit left.
 async fn recover_scripted(
     store: &dyn BuyerPoolStore,
     signer: &Arc<PrivateKeySigner>,
     rpc: &decdn_incentive::test_rpc::ScriptedRpc,
     funding: &RunFunding,
 ) -> anyhow::Result<Recovery> {
-    let provider = rpc.clone().provider();
+    recover_scripted_at(store, signer, rpc, funding, 0).await
+}
+
+/// [`recover_scripted`] for a run that sees `remaining` of the pool's deposit.
+async fn recover_scripted_at(
+    store: &dyn BuyerPoolStore,
+    signer: &Arc<PrivateKeySigner>,
+    rpc: &decdn_incentive::test_rpc::ScriptedRpc,
+    funding: &RunFunding,
+    remaining: u64,
+) -> anyhow::Result<Recovery> {
+    recover_on(store, signer, &rpc.clone().provider(), funding, remaining).await
+}
+
+/// [`recover_scripted_at`] on any `provider`.
+async fn recover_on<P>(
+    store: &dyn BuyerPoolStore,
+    signer: &Arc<PrivateKeySigner>,
+    provider: &P,
+    funding: &RunFunding,
+    remaining: u64,
+) -> anyhow::Result<Recovery>
+where
+    P: alloy::providers::Provider + Clone,
+{
     let contract = PaymentPool::new(PP, provider.clone());
     let funder = PoolFunder {
         contract: &contract,
-        rpc: &provider,
+        rpc: provider,
         store,
         owner: signer.address(),
         deployment: DEPLOYMENT,
@@ -2561,7 +2747,7 @@ async fn recover_scripted(
         open: PoolOpen::Allowed,
         funding,
     };
-    tokio::time::timeout(RECEIPT_TIMEOUT * 2, funder.recover(U256::ZERO))
+    tokio::time::timeout(RECEIPT_TIMEOUT * 2, funder.recover(U256::from(remaining)))
         .await
         .expect("the recovery step must end within twice RECEIPT_TIMEOUT")
 }
@@ -2961,18 +3147,6 @@ impl BuyerPoolStore for StoreFaults {
         self.inner
             .advance_progress(d, owner, pool_id, lane, bytes, amount)
     }
-    fn rebase_progress(
-        &self,
-        d: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: LaneKey,
-        anchor: decdn_incentive::BuyerLaneProgress,
-        totals: decdn_incentive::BuyerLaneProgress,
-    ) -> Result<AdvanceOutcome, decdn_incentive::StoreError> {
-        self.inner
-            .rebase_progress(d, owner, pool_id, lane, anchor, totals)
-    }
     fn seed_progress(
         &self,
         d: Deployment,
@@ -3023,16 +3197,6 @@ impl BuyerPoolStore for StoreFaults {
     ) -> Result<AdvanceOutcome, decdn_incentive::StoreError> {
         self.inner
             .advance_delegate_progress(deployment, lane, totals)
-    }
-    fn rebase_delegate_progress(
-        &self,
-        deployment: Deployment,
-        lane: LaneKey,
-        anchor: decdn_incentive::BuyerLaneProgress,
-        totals: decdn_incentive::BuyerLaneProgress,
-    ) -> Result<AdvanceOutcome, decdn_incentive::StoreError> {
-        self.inner
-            .rebase_delegate_progress(deployment, lane, anchor, totals)
     }
 
     fn lane_salt(

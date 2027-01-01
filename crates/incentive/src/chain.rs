@@ -25,8 +25,8 @@
 //! `chain_root` sits at index `0` and index `k` reveals `keccak^(N−k)(s)`,
 //! which redemption checks as `keccak^k(preimage) == chain_root`. The wire byte
 //! carries the index as itself — no offset on send, no increment on receipt —
-//! and the same byte is the low byte of the on-chain packed `chainMeter` word,
-//! so no off-by-one is possible anywhere along the path.
+//! and the same byte is the low byte of the on-chain packed `claim` word, so no
+//! off-by-one is possible anywhere along the path.
 //!
 //! # One chain per lane
 //!
@@ -107,38 +107,44 @@ pub fn verify_forward(preimage: B256, steps: u8, tip: B256) -> bool {
     hash_forward(preimage, steps) == tip
 }
 
-/// Pack `chunk_price` and `chain_index` into the single `chainMeter` word the
-/// contract's `LaneVoucher` carries (ADR 003 §Voucher signatures are compact).
+/// Pack a voucher's signed `amount` and `chunk_price` with the `chain_index` it
+/// is redeemed at into the `claim` word the contract's `LaneVoucher` carries
+/// (ADR 003 §Voucher signatures are compact).
 ///
 /// ```text
-///  byte  0                     22 23            30 31
-///       +------------------------+----------------+--+
-///       |  reserved — MUST be 0  |   chunkPrice   |ci|
-///       +------------------------+----------------+--+
-///          23 bytes                 8 bytes (u64)  1 byte (u8)
+///  byte  0             14 15           22 23            30 31
+///       +----------------+---------------+----------------+--+
+///       |       0        |    amount     |   chunkPrice   |ci|
+///       +----------------+---------------+----------------+--+
+///          15 bytes        8 bytes (u64)   8 bytes (u64)   1 byte (u8)
 /// ```
 ///
-/// Packing two fields into one word is what keeps `LaneVoucher` at 8 static
-/// words instead of 9. The reserved span stays zero so a later field can claim
-/// those bits without any voucher signed today becoming reinterpretable — the
-/// contract rejects a non-zero reserved span rather than masking it away.
+/// The contract reads every bit above `chunkPrice` as the amount it rebuilds the
+/// digest from, so a set bit in the zero span breaks the signature.
 ///
 /// # Errors
 ///
-/// [`ChainMeterError::PriceExceedsWireWidth`] when `chunk_price` does not fit
-/// the 8 bytes the word gives it. The on-chain pool caps every USDC counter at
-/// `uint64`, so such a price is unredeemable; it is refused rather than
-/// truncated into a *different, cheaper* price the node would then be paid at.
-pub fn pack_chain_meter(chunk_price: U256, chain_index: u8) -> Result<U256, ChainMeterError> {
-    let price = u64::try_from(chunk_price).map_err(|_| ChainMeterError::PriceExceedsWireWidth)?;
-    Ok((U256::from(price) << 8) | U256::from(chain_index))
+/// [`ClaimWordError`] when `amount` or `chunk_price` does not fit `uint64`, the
+/// width of both on the wire. Such a claim is refused rather than truncated
+/// into a *different, cheaper* one.
+pub fn pack_claim(
+    amount: U256,
+    chunk_price: U256,
+    chain_index: u8,
+) -> Result<U256, ClaimWordError> {
+    let amount = u64::try_from(amount).map_err(|_| ClaimWordError::AmountExceedsWireWidth)?;
+    let price = u64::try_from(chunk_price).map_err(|_| ClaimWordError::PriceExceedsWireWidth)?;
+    Ok((U256::from(amount) << 72) | (U256::from(price) << 8) | U256::from(chain_index))
 }
 
-/// Why [`pack_chain_meter`] refused.
+/// Why [`pack_claim`] refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum ChainMeterError {
+pub enum ClaimWordError {
+    /// `amount` exceeds `uint64`.
+    #[error("amount exceeds the uint64 width of the packed claim word")]
+    AmountExceedsWireWidth,
     /// `chunk_price` exceeds the `uint64` the packed word gives it.
-    #[error("chunk_price exceeds the uint64 width of the packed chainMeter word")]
+    #[error("chunk_price exceeds the uint64 width of the packed claim word")]
     PriceExceedsWireWidth,
 }
 

@@ -12,7 +12,7 @@
 //! identical 32-byte values:
 //!
 //! - the **authenticated** peer id (`conn.remote_id()`), and
-//! - **wire-provided** ids a peer puts in a request body (`StoreRequest.holder`,
+//! - **wire-provided** ids a peer puts in a request body (`BatchStoreRequest.holder`,
 //!   `FindNodeRequest.requester`, …).
 //!
 //! Conflating them is the routing-table-poisoning bug class caught in PR #643:

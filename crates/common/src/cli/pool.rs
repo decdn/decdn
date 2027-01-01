@@ -11,7 +11,7 @@
 //! refunds the residual once that window has elapsed (`reclaim`, callable by
 //! anyone); `assign` issues an owner-signed spending capability delegating a
 //! bounded spend on the pool to a delegate signer key, printing the `dcap1:`
-//! token to hand off. Each of `top-up`/`close`/`reclaim`/`assign` names its
+//! token to hand off, or registering it on a gateway. Each of `top-up`/`close`/`reclaim`/`assign` names its
 //! target pool explicitly via `--pool-id` — there is no implicit per-provider
 //! lookup, because one pool fans out to every provider the owner pays
 //! (ADR 003). `close` and `reclaim` also accept `--all`, which enumerates every
@@ -35,6 +35,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
+use url::Url;
 
 /// `decdn pool <subcommand>`.
 #[derive(Args, Debug)]
@@ -94,7 +95,9 @@ pub enum PoolCommand {
     Reclaim(PoolReclaimArgs),
     /// Sign a spending capability that delegates a bounded spend on a pool to
     /// a delegate `--signer` key, and print the `dcap1:` token to hand to that
-    /// delegated client (ADR 003 §Capability delegation). The keystore must
+    /// delegated client (ADR 003 §Capability delegation). With `--gateway`,
+    /// sign it for a `decdn gateway`'s pending key and register it there, once
+    /// or, with `--watch`, whenever the gateway needs another. The keystore must
     /// own the pool or be one of its issuers. Offline-capable: only that
     /// keystore is required to sign. A check that cannot reach the chain warns
     /// and issues the token anyway. A check that reaches the chain and finds
@@ -104,7 +107,13 @@ pub enum PoolCommand {
 }
 
 /// `decdn pool assign` flags.
+///
+/// The `pays_for` group is what a gateway registration must state: `--host` or
+/// `--any-host`.
 #[derive(Args, Debug)]
+#[command(group(
+    clap::ArgGroup::new("pays_for").multiple(true).args(["hosts", "any_host"])
+))]
 pub struct PoolAssignArgs {
     /// The pool to delegate spend on (0x-prefixed 32-byte `poolId`). The
     /// keystore that signs the capability must own the pool or be one of its
@@ -113,9 +122,24 @@ pub struct PoolAssignArgs {
     pub pool_id: String,
 
     /// The delegate's Ethereum address (0x-prefixed) — the voucher-signing key
-    /// authorized to spend against the pool under this capability.
-    #[arg(long, value_name = "0xADDR")]
-    pub signer: String,
+    /// authorized to spend against the pool under this capability. Exactly one
+    /// of `--signer` and `--gateway` is required.
+    #[arg(
+        long,
+        value_name = "0xADDR",
+        required_unless_present = "gateway",
+        conflicts_with = "gateway"
+    )]
+    pub signer: Option<String>,
+
+    /// Fund the `decdn gateway` at this origin, such as
+    /// `https://gw1.example.com`: read its pending key, sign the capability
+    /// for that key, and register it there. The gateway's certificate is
+    /// verified, and a redirect is refused. Plain `http` is accepted for a
+    /// loopback IP address only, such as `http://127.0.0.1:8484`. Needs
+    /// `--host` or `--any-host`.
+    #[arg(long, value_name = "URL", requires = "pays_for")]
+    pub gateway: Option<Url>,
 
     /// The delegate's cumulative spend ceiling, in micro-USDC (USDC base units).
     #[arg(long, value_name = "MICRO_USDC")]
@@ -146,6 +170,72 @@ pub struct PoolAssignArgs {
     /// reaches the gateway can then spend its cap on any content.
     #[arg(long, conflicts_with = "hosts")]
     pub any_host: bool,
+
+    /// The largest object the capability pays for on a `decdn gateway`, in
+    /// MiB. Goes into the registration, so it needs `--host` or `--any-host`.
+    #[arg(
+        long,
+        value_name = "MIB",
+        requires = "pays_for",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub max_blob_mb: Option<u64>,
+
+    /// The size in MiB above which the capability pays, on a public `decdn
+    /// gateway`, only for a client that solved the gateway's challenge; 0
+    /// asks for a challenge at every cache miss. Without it, the gateway's
+    /// own threshold applies. Goes into the registration, so it needs
+    /// `--host` or `--any-host`.
+    #[arg(long, value_name = "MIB", requires = "pays_for")]
+    pub challenge_above_mb: Option<u64>,
+
+    /// With `--gateway`: keep running, and register a new capability, under
+    /// the same terms, when the gateway holds none that this command
+    /// registered (as after a restart), when less than
+    /// `--low-water-micro-usdc` is left under the caps, or when the current
+    /// one nears its expiry. Stops on Ctrl-C or SIGTERM.
+    ///
+    /// A compromised gateway can take the WHOLE POOL, not one cap: it can
+    /// spend a capability, report that it holds none, and get the next one.
+    /// Use a separate pool for each gateway, holding only what you are
+    /// willing to lose there, and alert on the registration rate that
+    /// `--metrics-listen` serves.
+    // `signer` is named too: clap waives `requires = "gateway"` when an
+    // argument that conflicts with `gateway` is present.
+    #[arg(
+        long,
+        requires_all = ["gateway", "low_water_micro_usdc"],
+        conflicts_with_all = ["expiry_at", "signer"]
+    )]
+    pub watch: bool,
+
+    /// With `--watch`: register a new capability once less than this is left
+    /// under the caps of those the gateway holds from this command, in
+    /// micro-USDC. Below `--cap-micro-usdc`.
+    #[arg(
+        long,
+        value_name = "MICRO_USDC",
+        requires = "watch",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub low_water_micro_usdc: Option<u64>,
+
+    /// With `--watch`: how often the gateway is checked, in seconds. A
+    /// restarted gateway pays for nothing until the next check.
+    #[arg(
+        long,
+        value_name = "SECS",
+        requires = "watch",
+        default_value_t = 60,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub interval_secs: u64,
+
+    /// With `--watch`: serve Prometheus metrics at `/metrics` on this
+    /// address, with a count of registrations by reason. Keep it on loopback
+    /// or a private network.
+    #[arg(long, value_name = "ADDR", requires = "watch")]
+    pub metrics_listen: Option<std::net::SocketAddr>,
 
     /// Sign without reading the chain: no check that the keystore owns the
     /// pool or is an active issuer of it, and the local clock for `now`. The

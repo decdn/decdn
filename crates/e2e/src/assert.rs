@@ -84,15 +84,15 @@ pub async fn read_authorization<P: Provider>(
         .context("getAuthorization")
 }
 
-/// A `(signer, provider)` lane's cumulative-paid `(amount, bytesDelivered)`
-/// watermark — the on-chain figure a `PoolRedeemed` advances.
+/// A `(signer, provider)` lane's cumulative-paid amount — the on-chain figure a
+/// `PoolRedeemed` advances.
 pub async fn read_watermark<P: Provider>(
     provider: &P,
     payment_pool: Address,
     pool_id: B256,
     signer: Address,
     provider_addr: Address,
-) -> anyhow::Result<PaymentPool::Lane> {
+) -> anyhow::Result<u64> {
     PaymentPool::new(payment_pool, provider)
         .getWatermark(pool_id, signer, provider_addr)
         .call()

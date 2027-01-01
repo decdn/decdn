@@ -8,6 +8,7 @@ use alloy::primitives::{Address, U256};
 use alloy::signers::local::PrivateKeySigner;
 use clap::Parser as _;
 use decdn_client::Cumulative;
+use decdn_client::ordered_writes::OrderedWrites;
 use decdn_common::cli::ClientFetchArgs;
 use decdn_incentive::CapabilityGrant;
 use decdn_incentive::buyer_pool::{BuyerLaneProgress, lane_snapshot};
@@ -16,7 +17,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Notify, oneshot};
 
 use super::{
-    Backend, Bounds, DelegateLanes, Job, PoolSnapshot, PullWorker, Refused, StallLimit, read_pools,
+    Backend, Bounds, DelegateLanes, Job, PoolSnapshot, PullWorker, Refused, StallLimit,
+    read_landed_pools, read_pools,
 };
 use crate::commands::fetch::{BlobFetch, Credential, Sink};
 
@@ -870,4 +872,33 @@ fn the_store_read_lists_every_queried_keys_lanes() {
     // The same pool and key on the other contract holds no lane.
     let elsewhere = read_pools(&store, &[(DEPLOYMENT, registered.1, registered.2)]).unwrap();
     assert!(elsewhere.delegate_lanes[0].lanes.is_empty());
+}
+
+/// The store read waits for the watermarks queued before it: a dropped pull
+/// queues its own and drops its live ledger without waiting for the write.
+#[tokio::test]
+async fn the_store_read_waits_for_the_queued_watermarks() {
+    let store = Arc::new(decdn_incentive::MemoryBuyerPoolStore::new());
+    let writes = OrderedWrites::default();
+    let key = (
+        DEPLOYMENT,
+        PoolId::repeat_byte(1),
+        Address::repeat_byte(0x11),
+    );
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let queued = Arc::clone(&store);
+    writes.queue(move || {
+        let _ = held.recv();
+        seed_delegate_lane(&queued, key, 100);
+    });
+    let (snapshot, ()) = tokio::join!(read_landed_pools(&writes, store, vec![key]), async {
+        // Time for a read that does not wait to answer from the empty store.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        release.send(()).unwrap();
+    });
+    let delegate = &snapshot.unwrap().delegate_lanes[0];
+    assert_eq!(
+        (delegate.spent_micro_usdc, delegate.bytes_delivered),
+        (100, 1000)
+    );
 }

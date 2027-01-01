@@ -7,13 +7,17 @@
 //! The store holds the verified bytes, their outboard and the present ranges,
 //! so a resumed download reads what an earlier run fetched from the store
 //! alone. Once a blob is complete, `finalize` exports it to its destination.
+//! The store follows symbolic links, so a directory that is one, or that holds
+//! one, is refused.
 //! Each run proves the blob's size again before it plans, so the store keeps
 //! no size of its own beyond what the store's entry proves.
 //!
 //! An export moves the blob's data file to its destination, and the store's
 //! entry then refers to that file. A store that outlives the export holds a
 //! lost export once no file is at that path: the entry reads complete, its
-//! bytes cannot be read, and a fresh import into it is ignored. A fetch that
+//! bytes cannot be read, and a fresh import into it is ignored. An export also
+//! makes one when it removes, at its own destination, an earlier export whose
+//! bytes changed since. A fetch that
 //! meets one ends with `StaleStoreEntry`, and only a new store fetches that
 //! blob again. The store cannot say why a file did not open, so a lost export
 //! is told by the files alone: the store's own data file for the entry is
@@ -143,11 +147,16 @@ pub(crate) struct BlobDir {
 impl BlobDir {
     /// Open (or create) the store in `path`.
     ///
+    /// The store works by path and follows links, so a directory that is a
+    /// symbolic link, or that holds one, is refused ([`refuse_links_in`]).
+    ///
     /// # Errors
     ///
-    /// The directory cannot be created, or the store cannot load: another
-    /// process holds it, or its database is unreadable.
+    /// The directory is a link or holds one, it cannot be checked or created, or
+    /// the store cannot load: another process holds it, or its database is
+    /// unreadable.
     pub(crate) async fn open(path: &Path) -> anyhow::Result<Self> {
+        refuse_links_in(path.to_path_buf()).await?;
         tokio::fs::create_dir_all(path)
             .await
             .with_context(|| format!("create store dir {}", path.display()))?;
@@ -222,6 +231,126 @@ impl BlobDir {
         }
         remove_store_dir(&self.path).await
     }
+}
+
+/// Refuse a download to the file `dest` whose store directory is a symbolic
+/// link, or holds one where the store would follow it. A caller runs it before
+/// the first step that can open a payment pool; the store runs the same check as
+/// it opens.
+///
+/// # Errors
+///
+/// `dest` has no file name, there is such a link, or a path cannot be checked.
+pub async fn check_store_dir(dest: &Path) -> anyhow::Result<()> {
+    refuse_links_in(store_dir_for(dest)?).await
+}
+
+/// Refuse a store directory `dir` that is a symbolic link, or that holds one
+/// where the store would follow it: at its data or temp directory, at its
+/// database, or at a file in its data directory. An entry in the temp directory
+/// needs no check: the store opens only files that it creates there under fresh
+/// random names, and it removes a leftover by its name. A hard link is not
+/// looked for.
+///
+/// # Errors
+///
+/// There is such a link, or a path cannot be checked. Both are this side's
+/// fault ([`refuse_link`]).
+pub(crate) async fn refuse_links_in(dir: PathBuf) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let paths = Options::new(&dir).path;
+        for path in [
+            dir.as_path(),
+            paths.data_path.as_path(),
+            paths.temp_path.as_path(),
+            dir.join("blobs.db").as_path(),
+        ] {
+            refuse_link(path, &dir)?;
+        }
+        let unreadable = || format!("list the store directory {}", paths.data_path.display());
+        let files = match std::fs::read_dir(&paths.data_path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            files => files.with_context(unreadable)?,
+        };
+        for file in files {
+            refuse_link(&file.with_context(unreadable)?.path(), &dir)?;
+        }
+        Ok(())
+    })
+    .await
+    .context("the store link check")?
+}
+
+/// Refuse a symbolic link at `path`, which is `store` or is in it: the
+/// directory whose removal starts the download again. A path with nothing at it
+/// passes.
+///
+/// # Errors
+///
+/// `path` is a link, marked [`decdn_bao_range::StoreFault`], or it cannot be
+/// checked.
+pub(crate) fn refuse_link(path: &Path, store: &Path) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(anyhow::Error::new(
+            decdn_bao_range::StoreFault,
+        )
+        .context(format!(
+            "{} is a link, and a download keeps its partial files only in a directory of its \
+                 own; move what it names back to that path to keep the bytes already downloaded, \
+                 or remove {} to fetch them again",
+            path.display(),
+            store.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("look up {}", path.display())),
+    }
+}
+
+/// Remove what is at the export path `path` when the export would write through
+/// it: a symbolic link, or a file that has another name too. With
+/// `reads_export`, the store reads the blob from an earlier export, which can be
+/// the file at `path`, so that file goes as well: it no longer holds the blob,
+/// and the store cannot copy a file onto itself.
+///
+/// Any other file stays, and the export replaces it: by one rename where the
+/// store moves its data file, and in place otherwise. A directory or a device
+/// also stays, for the export to meet. The removal and the export are separate
+/// steps, so an export that then fails leaves nothing at `path`.
+///
+/// # Errors
+///
+/// `path` cannot be looked up, or what is there cannot be removed. The error
+/// names `path` and keeps its kind.
+async fn clear_export_name(path: &Path, reads_export: bool) -> io::Result<()> {
+    let named = |what: &str, e: io::Error| {
+        io::Error::new(e.kind(), format!("{what} {}: {e}", path.display()))
+    };
+    let meta = match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(named("look up", e)),
+    };
+    let link = meta.file_type().is_symlink();
+    if link || (meta.is_file() && (reads_export || has_other_names(&meta))) {
+        tokio::fs::remove_file(path)
+            .await
+            .map_err(|e| named("remove the file or link at", e))?;
+    }
+    Ok(())
+}
+
+/// Whether the file `meta` describes can have another name.
+#[cfg(unix)]
+fn has_other_names(meta: &std::fs::Metadata) -> bool {
+    std::os::unix::fs::MetadataExt::nlink(meta) > 1
+}
+
+/// Whether the file `meta` describes can have another name. The count is not in
+/// its metadata here, so any file can.
+#[cfg(not(unix))]
+const fn has_other_names(_meta: &std::fs::Metadata) -> bool {
+    true
 }
 
 /// Remove the store directory `path`, if there is one.
@@ -319,8 +448,9 @@ pub struct ClientRangedStore {
     tasks: TaskTracker,
     /// Where `finalize` exports the complete blob, if anywhere.
     export_to: Option<PathBuf>,
-    /// Set once `finalize` exported the blob: the store's entry then refers to
-    /// the exported file, which a second export must not copy onto itself.
+    /// Set once `finalize` exported the blob. The store's entry can then refer
+    /// to the exported file, and a second export would remove that file before
+    /// it read from it.
     exported: AtomicBool,
     /// Where a file store keeps this entry's own data. `None` for a store
     /// that keeps no files.
@@ -450,6 +580,16 @@ impl ClientRangedStore {
             #[cfg(test)]
             write_gate: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Whether the entry of this complete `size`-byte blob reads an earlier
+    /// export: its data is too large for the store's database, and the store's
+    /// own data file for it is gone.
+    async fn reads_an_export(&self, size: u64) -> io::Result<bool> {
+        match &self.own_data {
+            Some(own) if size > own.inlined_up_to => Ok(!tokio::fs::try_exists(&own.path).await?),
+            _ => Ok(false),
+        }
     }
 
     /// Whether the store holds a lost export of the blob ([`StaleStoreEntry`]):
@@ -928,13 +1068,23 @@ impl ClientRangedStore {
     /// Write `items`, the verified items of `[start, end)` under a `size`-byte
     /// claim, to the store as one import, then mark `[start, end)` present and
     /// wake the readers ([`Self::mark_present`]).
+    ///
+    /// It drops the proof nodes after the last leaf, which a leg that ends
+    /// before their leaf leaves behind: a node with no leaf makes no byte
+    /// readable. Nothing is lost, because every leg carries the whole proof of
+    /// its own range.
     async fn commit(
         &self,
         size: NonZeroU64,
-        items: Vec<BaoContentItem>,
+        mut items: Vec<BaoContentItem>,
         start: u64,
         end: u64,
     ) -> anyhow::Result<()> {
+        let leaves_end = items
+            .iter()
+            .rposition(|item| leaf_end(item).is_some())
+            .map_or(0, |last| last.saturating_add(1));
+        items.truncate(leaves_end);
         if items.is_empty() {
             return Ok(());
         }
@@ -1350,7 +1500,10 @@ impl RangedStore for ClientRangedStore {
     }
 
     /// Export the complete blob to its destination, moving the store's data
-    /// file there where the file system allows and copying it otherwise.
+    /// file there where the file system allows and copying it otherwise. A file
+    /// at the destination is replaced. So is a link, and the file it names stays
+    /// as it is ([`clear_export_name`]).
+    ///
     /// Every byte verified as it landed, and the store records the blob
     /// complete only once its whole tree verified, so the export needs no
     /// hash of its own.
@@ -1377,6 +1530,9 @@ impl RangedStore for ClientRangedStore {
                 .map_err(|err| RangedStoreError::Backend(err.into()))?;
             if proven == 0 {
                 if let Some(path) = &self.export_to {
+                    clear_export_name(path, false)
+                        .await
+                        .map_err(export_backend)?;
                     tokio::fs::write(path, b"").await.map_err(export_backend)?;
                 }
                 self.exported.store(true, Ordering::SeqCst);
@@ -1394,6 +1550,10 @@ impl RangedStore for ClientRangedStore {
                 return Err(RangedStoreError::Incomplete);
             }
             if let Some(path) = &self.export_to {
+                let reads_export = self.reads_an_export(proven).await.map_err(export_backend)?;
+                clear_export_name(path, reads_export)
+                    .await
+                    .map_err(export_backend)?;
                 // The store exports only to an absolute path; a download's
                 // destination can be relative to the working directory.
                 let target = std::path::absolute(path).map_err(export_backend)?;

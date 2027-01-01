@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import { GovernedAccessControl } from "./GovernedAccessControl.sol";
 import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import { EnumerableSet } from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
+import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 
 import { IOperatorRegistry } from "./interfaces/IOperatorRegistry.sol";
 import { IPublisherRegistryOwnership } from "./interfaces/IPublisherRegistryOwnership.sol";
@@ -70,9 +71,9 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     ///         lapses.
     uint64 public constant SUSPENSION_TERM = 14 days;
 
-    /// @notice The most origins one namespace seats. `getOrigins` copies the
-    ///         whole seat set into memory for every reader, nodes included, so
-    ///         the bound keeps that read inside a node's `eth_call` gas limit.
+    /// @notice The most origins one namespace seats. `getOrigins` and
+    ///         `assignedOrigins` copy the whole seat set into memory, so
+    ///         the bound keeps a node's read inside its `eth_call` gas limit.
     ///         It is a constant with no setter.
     uint256 public constant MAX_ORIGINS_PER_NAMESPACE = 10;
 
@@ -101,13 +102,13 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     mapping(uint256 namespaceId => EnumerableSet.AddressSet) internal _origins;
 
     /// @notice Every namespace whose authorized set is currently non-empty.
-    /// @dev    Membership within a namespace was always readable via `getOrigins`;
-    ///         the KEY SET was not, which is the sole reason a consumer had to
-    ///         replay seating events from the deploy block just to learn which
-    ///         namespaces exist. Maintained alongside every `_origins` mutation:
-    ///         seated on the 0→1 transition in `addOrigin`, withdrawn once the
-    ///         last operator is removed or pruned, so `contains(ns)` matches
-    ///         `getOrigins(ns).length > 0` exactly.
+    /// @dev    The key set of `_origins`, so a consumer lists the namespaces
+    ///         with `assignedOrigins` and replays no seating event. Maintained
+    ///         alongside every `_origins` mutation: seated on the 0→1
+    ///         transition in `addOrigin`, withdrawn once the last operator is
+    ///         removed or pruned, so `contains(ns)` matches
+    ///         `_origins[ns].length() > 0` exactly. A suspended namespace keeps
+    ///         its seats, so it stays in the set.
     EnumerableSet.UintSet internal _assignedNamespaces;
 
     // -----------------------------------------------------------------
@@ -409,7 +410,7 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     /// @notice The namespace's seated origins, empty while it is suspended. A
     ///         suspension keeps the seats in storage, so they count again when
     ///         it ends.
-    function getOrigins(uint256 namespaceId) external view returns (address[] memory) {
+    function getOrigins(uint256 namespaceId) public view returns (address[] memory) {
         if (isSuspended(namespaceId)) return new address[](0);
         return _origins[namespaceId].values();
     }
@@ -427,23 +428,28 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
         return _assignedNamespaces.length();
     }
 
-    /// @notice A page of the namespaces that currently have origins, so a
-    ///         consumer can bootstrap by paging this and calling `getOrigins` per
-    ///         id, instead of replaying seating events from the deploy block to
-    ///         discover which ids exist.
+    /// @notice A page of the namespaces that currently have seats, each with
+    ///         its origins: `origins[i]` equals `getOrigins(namespaceIds[i])`,
+    ///         so it is empty while that namespace is suspended. A consumer
+    ///         reads every seat by paging this.
     /// @dev    Order is NOT stable across mutations (swap-and-pop on removal), so
     ///         page every offset at ONE pinned block height and re-check
     ///         `assignedNamespaceCount` there. `limit` is clamped against the
     ///         remaining length rather than compared as `offset + limit`, which
     ///         can overflow.
-    function assignedNamespaces(uint256 offset, uint256 limit) external view returns (uint256[] memory page) {
+    function assignedOrigins(uint256 offset, uint256 limit)
+        external
+        view
+        returns (uint256[] memory namespaceIds, address[][] memory origins)
+    {
         uint256 len = _assignedNamespaces.length();
-        if (offset >= len) return new uint256[](0);
-        uint256 n = len - offset;
-        if (n > limit) n = limit;
-        page = new uint256[](n);
+        uint256 n = offset >= len ? 0 : Math.min(limit, len - offset);
+        namespaceIds = new uint256[](n);
+        origins = new address[][](n);
         for (uint256 i = 0; i < n; ++i) {
-            page[i] = _assignedNamespaces.at(offset + i);
+            uint256 namespaceId = _assignedNamespaces.at(offset + i);
+            namespaceIds[i] = namespaceId;
+            origins[i] = getOrigins(namespaceId);
         }
     }
 

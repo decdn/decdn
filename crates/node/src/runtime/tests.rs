@@ -285,7 +285,9 @@ fn cfg_with_origin(origin: Option<ResolvedOrigin>) -> (tempfile::TempDir, Resolv
 }
 
 #[allow(clippy::too_many_lines)] // exhaustive ResolvedConfig test builder
-fn cfg_with_origins(origins: Vec<ResolvedOrigin>) -> (tempfile::TempDir, ResolvedConfig) {
+pub(super) fn cfg_with_origins(
+    origins: Vec<ResolvedOrigin>,
+) -> (tempfile::TempDir, ResolvedConfig) {
     use decdn_common::config::{
         ResolvedBlockchain, ResolvedIdentity, ResolvedNetwork, ResolvedObservability,
         ResolvedPayment, ResolvedSecurity,
@@ -375,13 +377,6 @@ fn cfg_with_origins(origins: Vec<ResolvedOrigin>) -> (tempfile::TempDir, Resolve
                 promotion_threshold: decdn_common::config::DEFAULT_TINYLFU_PROMOTION_THRESHOLD,
                 probation_target_pct: decdn_common::config::DEFAULT_TINYLFU_PROBATION_TARGET_PCT,
                 aging_halflife_sec: decdn_common::config::DEFAULT_TINYLFU_AGING_HALFLIFE_SEC,
-            },
-            serve_economics: decdn_common::config::ResolvedServeEconomics {
-                policy: decdn_common::config::DEFAULT_SERVE_ECONOMICS_POLICY.to_string(),
-                discount_bps: decdn_common::config::DEFAULT_SERVE_ECONOMICS_DISCOUNT_BPS,
-                n_max: decdn_common::config::DEFAULT_SERVE_ECONOMICS_N_MAX,
-                warming_budget: decdn_common::config::DEFAULT_SERVE_ECONOMICS_WARMING_BUDGET,
-                warming_refill: decdn_common::config::DEFAULT_SERVE_ECONOMICS_WARMING_REFILL,
             },
         },
         payment: ResolvedPayment {
@@ -495,46 +490,52 @@ async fn build_cache_wires_the_origin_read_budget() {
     assert_eq!(cache.origin_read_budget_parts(), None);
 }
 
-/// ADR 041 estimator decoupling: `cache.serve_economics.policy = "margin"`
-/// must build and wire the shared frequency estimator even when neither
-/// `cache.eviction_policy` nor `cache.admission_policy` is `"tinylfu"` —
-/// the `margin` policy's `n_hat` buy-ceiling input needs a heat signal
-/// independent of which cache policy is selected. Exercises the real
-/// production wiring function (`wire_cache_policies`), not a re-derivation
-/// of its condition.
-#[tokio::test]
-async fn margin_policy_builds_estimator_without_tinylfu_cache_policy() {
+/// [`node_origin_config`] takes each `cache.node_pull_*` setting of the
+/// node-to-node pull from the resolved config, the stall window and the
+/// throughput floor included, and the buy ceiling (ADR 041).
+#[test]
+fn node_origin_config_wires_the_pull_bounds() {
     let (_tmp, mut cfg) = cfg_with_origin(None);
-    assert_eq!(
-        cfg.cache.eviction_policy, "lru",
-        "test assumes the lru default"
-    );
-    assert_eq!(
-        cfg.cache.admission_policy, "always",
-        "test assumes the always-admit default"
-    );
-    cfg.cache.serve_economics.policy = "margin".to_string();
+    cfg.cache.node_pull_open_fanout = 3;
+    cfg.cache.node_pull_timeout_sec = 11;
+    cfg.cache.node_pull_stall_window_sec = 7;
+    cfg.cache.node_pull_min_throughput_bps = 12_345;
+    cfg.cache.max_rate_per_mb = 42;
 
-    let metrics_handle = Arc::new(metrics::Metrics::new());
-    let cache = build_cache(&cfg, metrics_handle)
-        .await
-        .expect("cache must construct");
-    assert!(
-        !cache.has_frequency_estimator(),
-        "no estimator before wiring runs"
-    );
+    let built = node_origin_config(&cfg);
 
-    let (_eviction_policy, estimator) = wire_cache_policies(&cfg.cache, &cache);
+    assert_eq!(built.open_fanout, 3);
+    assert_eq!(built.pull_timeout, Duration::from_secs(11));
+    assert_eq!(built.stall_window, Duration::from_secs(7));
+    assert_eq!(built.min_throughput_bps, 12_345);
+    assert_eq!(built.max_rate_per_mb, 42);
+}
 
-    assert!(
-        estimator.is_some(),
-        "margin serve-economics policy must build a frequency estimator even under \
-         lru eviction / always admission"
-    );
-    assert!(
-        cache.has_frequency_estimator(),
-        "the built estimator must be installed on the cache engine"
-    );
+/// The shared frequency estimator is built and installed on the engine when a
+/// selector names `tinylfu`, and only then (ADR 040 § The hit signal and its
+/// shared estimator).
+#[tokio::test]
+async fn only_a_tinylfu_selector_builds_the_estimator() {
+    for (eviction, admission, want) in [
+        ("lru", "always", false),
+        ("tinylfu", "always", true),
+        ("lru", "tinylfu", true),
+    ] {
+        let (_tmp, mut cfg) = cfg_with_origin(None);
+        cfg.cache.eviction_policy = eviction.to_string();
+        cfg.cache.admission_policy = admission.to_string();
+        let cache = build_cache(&cfg, Arc::new(metrics::Metrics::new()))
+            .await
+            .expect("cache must construct");
+
+        let _eviction_policy = wire_cache_policies(&cfg.cache, &cache);
+
+        assert_eq!(
+            cache.has_frequency_estimator(),
+            want,
+            "eviction {eviction}, admission {admission}"
+        );
+    }
 }
 
 /// The conversion helper unwraps `SecretString` via `.expose()`.
@@ -626,7 +627,8 @@ fn s3_origin_config_from_resolved_preserves_default_chain() {
     }
 }
 
-// Operators grep `signal=SIGINT` / `signal=SIGTERM` / `signal=admin-drain`
+// Operators grep `signal=SIGINT` / `signal=SIGTERM` / `signal=admin-drain` /
+// `signal=store-failed`
 // in the structured "shutdown signal received" log line; a rename here
 // would silently break dashboards and runbooks.
 #[test]
@@ -635,6 +637,7 @@ fn shutdown_signal_display_is_stable() {
     #[cfg(unix)]
     assert_eq!(ShutdownSignal::Sigterm.to_string(), "SIGTERM");
     assert_eq!(ShutdownSignal::AdminDrain.to_string(), "admin-drain");
+    assert_eq!(ShutdownSignal::StoreFailed.to_string(), "store-failed");
 }
 
 /// A `spawn_periodic` task exits promptly when its stop signal fires, even
@@ -1533,7 +1536,7 @@ async fn build_endpoint_binds_with_discovery_and_custom_relay() {
 
 /// Bind a loopback endpoint with relays off, returning it and a dialable
 /// address.
-async fn loopback_endpoint(alpns: Vec<Vec<u8>>) -> (Endpoint, iroh::EndpointAddr) {
+pub(super) async fn loopback_endpoint(alpns: Vec<Vec<u8>>) -> (Endpoint, iroh::EndpointAddr) {
     decdn_client::test_util::loopback_endpoint(alpns, None)
         .await
         .expect("bind loopback endpoint")
@@ -1815,6 +1818,23 @@ async fn free_loopback_port() -> u16 {
     l.local_addr().unwrap().port()
 }
 
+/// The reload state of a node with `cfg` and no flags.
+pub(super) fn reload_state(cfg: &ResolvedConfig) -> RuntimeReloadState {
+    RuntimeReloadState::new(
+        decdn_common::cli::run::ObservabilityArgs {
+            log_level: None,
+            log_format: None,
+            metrics_port: None,
+            metrics_bind: None,
+            admin_port: None,
+            otlp_endpoint: None,
+        },
+        decdn_common::cli::run::NetworkArgs::default(),
+        cfg,
+        Box::new(|_| Ok(LogLevelApply::Installed)) as LogLevelSetter,
+    )
+}
+
 /// Spawn `run` against `rpc_url` with `/metrics` on `metrics_port` and no
 /// admin listener. Returns the task and the registry `run` serves.
 fn spawn_boot(
@@ -1829,19 +1849,7 @@ fn spawn_boot(
     cfg.blockchain.rpc_url = rpc_url;
     cfg.observability.metrics_port = metrics_port;
     cfg.observability.admin_port = None;
-    let reload_state = Arc::new(RuntimeReloadState::new(
-        decdn_common::cli::run::ObservabilityArgs {
-            log_level: None,
-            log_format: None,
-            metrics_port: None,
-            metrics_bind: None,
-            admin_port: None,
-            otlp_endpoint: None,
-        },
-        decdn_common::cli::run::NetworkArgs::default(),
-        &cfg,
-        Box::new(|_| Ok(LogLevelApply::Installed)) as LogLevelSetter,
-    ));
+    let reload_state = Arc::new(reload_state(&cfg));
     let node_metrics = Arc::new(metrics::Metrics::new());
     let handle = tokio::spawn(run(
         cfg,
@@ -1983,4 +1991,44 @@ async fn rpc_healthy_is_seeded_once_the_preflight_passes() {
         "bring-up must fail after the preflight, not in it: {err:#}"
     );
     assert_eq!(node_metrics.rpc_healthy_value(), 1);
+}
+
+/// A capacity eviction takes the hash's attestation out of the persistent
+/// store, and the blob still serves under it until garbage collection. A hash
+/// the node's own origin holds keeps it stored: the node serves it from there.
+#[tokio::test]
+async fn a_capacity_eviction_moves_the_attestation_to_the_memo() -> anyhow::Result<()> {
+    use crate::dht::attestation::test_support::{attest, self_signing};
+
+    let tmp = tempfile::tempdir()?;
+    let origin_dir = tempfile::tempdir()?;
+    let meta = decdn_cache::test_util::meta_object(b"own", &["own"])?;
+    let meta_path = origin_dir.path().join(&meta.key);
+    std::fs::create_dir_all(meta_path.parent().expect("a key under .decdn"))?;
+    std::fs::write(meta_path, &meta.bytes)?;
+    std::fs::write(origin_dir.path().join("own"), b"own")?;
+    let origin: Arc<dyn decdn_cache::Origin> =
+        Arc::new(decdn_cache::FilesystemOrigin::new(origin_dir.path()).await?);
+    let cache =
+        CacheEngine::open(tmp.path(), vec![decdn_cache::test_util::root(origin)], 1).await?;
+    cache.rescan_origins().await;
+    let own = *decdn_cache::Hash::new(b"own").as_bytes();
+    let relayed = *cache.insert_blob(b"relayed".to_vec()).await?.as_bytes();
+    let attestations = self_signing();
+    for hash in [own, relayed] {
+        assert!(attestations.keep(hash, attest(hash)));
+    }
+    let evicted = on_capacity_eviction(cache, Arc::clone(&attestations));
+    for hash in [own, relayed] {
+        evicted(decdn_cache::Hash::from_bytes(hash));
+        assert!(
+            attestations
+                .live(&hash, decdn_cache::ANY_NAMESPACE)
+                .is_some()
+        );
+    }
+    // Only a stored hash comes due.
+    let expired = attest(own).expires_at_us();
+    assert_eq!(attestations.refresh_due(expired), vec![own]);
+    Ok(())
 }

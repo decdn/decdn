@@ -14,7 +14,7 @@
 
 #![allow(dead_code)]
 
-use alloy::primitives::{Address, B256, U256};
+use alloy::primitives::{Address, B256};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
@@ -99,37 +99,40 @@ pub(crate) fn register_payload(payload: impl AsRef<[u8]>) -> Hash {
     hash
 }
 
-/// The most bytes each lane's raw payer has signed, by pool, signer and provider.
-static SIGNED_BYTES: std::sync::LazyLock<std::sync::Mutex<SignedBytes>> =
+/// The most bytes each lane's raw payer has paid for, by pool, signer and
+/// provider.
+static PAID_BYTES: std::sync::LazyLock<std::sync::Mutex<PaidBytes>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Cumulative signed bytes by `(pool, signer, provider)`.
-type SignedBytes = std::collections::HashMap<(B256, Address, Address), U256>;
+/// Cumulative paid bytes by `(pool, signer, provider)`.
+type PaidBytes = std::collections::HashMap<(B256, Address, Address), u64>;
 
-/// `signed` on the wire, with its stream share stated as an honest payer that
-/// drives one stream at a time states it (ADR 003 § Credit Window): the bytes it
-/// adds to what the lane has signed before.
+/// `signed` on the wire, for a payer whose lane it brings to `lane_bytes` paid
+/// bytes. Its stream share is what an honest payer that drives one stream at a
+/// time states (ADR 003 § Credit Window): the bytes it adds to what the lane
+/// has paid for before.
 #[allow(dead_code)] // not every test binary that links `support` pays by hand
 pub(crate) fn wire_voucher_with_share(
     signed: &decdn_incentive::SignedVoucher,
+    lane_bytes: u64,
 ) -> anyhow::Result<decdn_protocol::client::Voucher> {
     let voucher = &signed.voucher;
     let lane = (voucher.pool_id, voucher.signer, voucher.provider);
     let mut wire = decdn_incentive::signed_to_wire_voucher(signed)?;
-    let mut lanes = SIGNED_BYTES
+    let mut lanes = PAID_BYTES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let before = lanes.entry(lane).or_default();
-    wire.stream_bytes = u64::try_from(voucher.bytes_delivered.saturating_sub(*before))?;
-    *before = voucher.bytes_delivered.max(*before);
+    wire.stream_bytes = lane_bytes.saturating_sub(*before);
+    *before = lane_bytes.max(*before);
     Ok(wire)
 }
 
-/// Forget what `signer` has signed for [`wire_voucher_with_share`], as a payer
+/// Forget what `signer` has paid for in [`wire_voucher_with_share`], as a payer
 /// whose only voucher the node refused rewinds it.
 #[allow(dead_code)] // only a test that replays a refused voucher rewinds
-pub(crate) fn rewind_signed_bytes(signer: Address) {
-    SIGNED_BYTES
+pub(crate) fn rewind_paid_bytes(signer: Address) {
+    PAID_BYTES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|(_, by, _), _| *by != signer);
@@ -651,16 +654,6 @@ pub(crate) fn set_pool_view(
 ) {
     if let Some(pool) = deps.pools.first_mut() {
         pool.pool_view = Some(view);
-    }
-}
-
-/// Set the operator share of the handler's one pool.
-pub(crate) fn set_operator_shares(
-    deps: &mut ClientHandlerDeps,
-    shares: decdn_node::fee_shares::OperatorShares,
-) {
-    if let Some(pool) = deps.pools.first_mut() {
-        pool.operator_shares = shares;
     }
 }
 

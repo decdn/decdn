@@ -3787,6 +3787,7 @@ async fn admit_bao_stream_until_reports_each_chunk_group_and_drains() {
             None,
             crate::AdmitControl {
                 on_progress: Some(&on_progress),
+                on_stored: None,
                 stop_at: None,
                 store_budget: None,
             },
@@ -3826,6 +3827,7 @@ async fn admit_bao_stream_until_refuses_a_controlled_multi_span_admit() {
             None,
             crate::AdmitControl {
                 on_progress: None,
+                on_stored: None,
                 stop_at: Some(&stop_at),
                 store_budget: None,
             },
@@ -3863,6 +3865,7 @@ async fn admit_bao_stream_until_stops_at_a_lowered_end_and_keeps_the_prefix() {
             None,
             crate::AdmitControl {
                 on_progress: None,
+                on_stored: None,
                 stop_at: Some(&stop_at),
                 store_budget: None,
             },
@@ -3909,6 +3912,7 @@ async fn admit_bao_stream_until_hands_leaves_past_the_store_budget_to_the_sessio
             Some(&session),
             crate::AdmitControl {
                 on_progress: Some(&on_progress),
+                on_stored: None,
                 stop_at: None,
                 store_budget: Some(2 * group + group / 2),
             },
@@ -3972,6 +3976,7 @@ async fn admit_bao_stream_until_with_a_zero_budget_stores_nothing_new() {
             Some(&session),
             crate::AdmitControl {
                 on_progress: None,
+                on_stored: None,
                 stop_at: None,
                 store_budget: Some(0),
             },
@@ -3986,6 +3991,198 @@ async fn admit_bao_stream_until_with_a_zero_budget_stores_nothing_new() {
         "the store keeps only what it held"
     );
     assert_eq!(session.passed_bytes(), total - group);
+}
+
+/// The tail of a blob of `1 << levels` chunk groups whose last group is zeroed,
+/// for a test that needs a large size without its bytes: the root, the size,
+/// and the header-less wire of that group, which is `levels` proof nodes and
+/// then the group. The proof names a placeholder hash for each subtree the tail
+/// does not touch, so only the tail verifies.
+fn sparse_tail(levels: u32) -> ([u8; 32], u64, Bytes) {
+    use bao_tree::blake3::{Hasher, hazmat};
+    let group = crate::CHUNK_GROUP_BYTES;
+    let total = group << levels;
+    let leaf = vec![0u8; usize::try_from(group).unwrap()];
+    let mut right = hazmat::HasherExt::finalize_non_root(
+        hazmat::HasherExt::set_input_offset(&mut Hasher::new(), total - group).update(&leaf),
+    );
+    let mut root = right;
+    let mut path = Vec::new();
+    for _ in 0..levels {
+        let left = [7u8; 32];
+        path.push([left, right].concat());
+        root = *hazmat::merge_subtrees_root(&left, &right, hazmat::Mode::Hash).as_bytes();
+        right = hazmat::merge_subtrees_non_root(&left, &right, hazmat::Mode::Hash);
+    }
+    path.reverse();
+    let mut wire = path.concat();
+    wire.extend_from_slice(&leaf);
+    (root, total, Bytes::from(wire))
+}
+
+/// Proof nodes reach the store only with the leaf they prove. A pull that ends
+/// between the two leaves no entry behind, and a later pull of the same range
+/// still lands it.
+#[tokio::test]
+async fn admit_bao_stream_that_ends_before_its_leaf_stores_nothing() {
+    // The last chunk group of a 16 GiB blob.
+    let (root, total, wire) = sparse_tail(20);
+    let group = crate::CHUNK_GROUP_BYTES;
+    let hash = Hash::from(root);
+    let ranges = crate::range_pull::align_range(total - group, group, total)
+        .unwrap()
+        .chunk_ranges()
+        .clone();
+    let proof_len = 20 * 64;
+
+    // The stream ends right after the proof nodes, or inside the leaf, or
+    // carries a leaf that does not verify; with a serve leg beside it or not.
+    let mut corrupt = wire.to_vec();
+    *corrupt.last_mut().unwrap() ^= 0xff;
+    let session = crate::FillSession::new(bao_tree::blake3::Hash::from(root), total);
+    for (what, body, session) in [
+        ("after the proof", wire.slice(..proof_len), None),
+        ("inside the leaf", wire.slice(..proof_len + 1024), None),
+        ("at a bad leaf", Bytes::from(corrupt), None),
+        ("beside a serve", wire.slice(..proof_len), Some(&session)),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = CacheEngine::open(tmp.path(), vec![], 16).await.unwrap();
+        let ended = engine
+            .admit_bao_stream(hash, ranges.clone(), total, body, session)
+            .await;
+        assert!(ended.is_err(), "{what}: the pull did not deliver its range");
+        let status = engine.inner.store.blobs().status(hash).await.unwrap();
+        assert_matches!(
+            status,
+            iroh_blobs::api::blobs::BlobStatus::NotFound,
+            "{what}: a proof with no leaf must not reach the store"
+        );
+
+        let landed = engine
+            .admit_bao_stream(hash, ranges.clone(), total, wire.clone(), None)
+            .await;
+        assert!(landed.is_ok(), "{what}: the next pull lands the range");
+        assert_eq!(
+            engine.present_ranges(hash).await.unwrap().held_bytes(),
+            group
+        );
+    }
+}
+
+/// The decode fault is the admit's error, and a store fault behind it reaches
+/// the log.
+#[tokio::test]
+async fn a_decode_fault_does_not_hide_a_store_fault() {
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = CacheEngine::open(tmp.path(), vec![], 16).await.unwrap();
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let feed = || std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+    let settle = |store: Result<Result<(), std::io::Error>, std::io::Error>| {
+        engine.settle_admit(Hash::from([7; 32]), 1024, Err(feed()), store, None)
+    };
+
+    let err = settle(Ok(Ok(()))).await.unwrap_err();
+    assert_matches!(err, CacheError::Feed { .. });
+    assert!(log.0.lock().unwrap().is_empty(), "the store has no fault");
+
+    let err = settle(Ok(Err(std::io::Error::other("disk is full"))))
+        .await
+        .unwrap_err();
+    assert_matches!(err, CacheError::Feed { .. });
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        text.contains("WARN") && text.contains("disk is full"),
+        "{text}"
+    );
+}
+
+/// A proof node stays out of the store when its leaf goes to the serve leg
+/// instead, and when an admit under a budget ends before the leaf.
+#[tokio::test]
+async fn admit_bao_stream_until_stores_no_proof_of_a_leaf_past_its_budget() {
+    let (root, total, wire) = sparse_tail(20);
+    let group = crate::CHUNK_GROUP_BYTES;
+    let hash = Hash::from(root);
+    let ranges = crate::range_pull::align_range(total - group, group, total)
+        .unwrap()
+        .chunk_ranges()
+        .clone();
+    for (what, body, passed) in [
+        ("a passed leaf", wire.clone(), group),
+        ("no leaf", wire.slice(..20 * 64), 0),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = CacheEngine::open(tmp.path(), vec![], 16).await.unwrap();
+        let session = crate::FillSession::new(bao_tree::blake3::Hash::from(root), total);
+        session.mark_exclusive();
+        let ended = engine
+            .admit_bao_stream_until(
+                hash,
+                ranges.clone(),
+                total,
+                body,
+                Some(&session),
+                crate::AdmitControl {
+                    on_progress: None,
+                    on_stored: None,
+                    stop_at: None,
+                    store_budget: Some(0),
+                },
+            )
+            .await;
+        assert_eq!(ended.is_ok(), passed > 0, "{what}");
+        assert_eq!(session.passed_bytes(), passed, "{what}");
+        let status = engine.inner.store.blobs().status(hash).await.unwrap();
+        assert_matches!(
+            status,
+            iroh_blobs::api::blobs::BlobStatus::NotFound,
+            "{what}: its proof must not reach the store"
+        );
+    }
+}
+
+/// A pull that ends on proof nodes keeps the leaves it verified before them.
+#[tokio::test]
+async fn admit_bao_stream_that_ends_on_proof_nodes_keeps_its_verified_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = CacheEngine::open(tmp.path(), vec![], 16).await.unwrap();
+    let group = crate::CHUNK_GROUP_BYTES;
+    let total = 8 * group;
+    let (root, plaintext, outboard) = synth_blob(total as usize);
+    let (hash, ranges, bao) = bao_for(root, &plaintext, outboard, 0, total, total);
+    // Four groups and the four nodes over them, then the two nodes over the
+    // fifth group.
+    let cut = (4 * group + 4 * 64 + 2 * 64) as usize;
+
+    let ended = engine
+        .admit_bao_stream(hash, ranges, total, bao.slice(8..).slice(..cut), None)
+        .await;
+
+    assert!(ended.is_err());
+    assert_eq!(
+        engine.present_ranges(hash).await.unwrap().chunk_ranges(),
+        &bao_tree::ChunkRanges::from(..bao_tree::ChunkNum(4 * group / 1024)),
+        "exactly the verified prefix is present"
+    );
 }
 
 #[tokio::test]
@@ -4028,10 +4225,9 @@ async fn admit_bao_stream_captures_proof_into_the_session_during_import() {
     }
 }
 
-/// #2328: once the pull has faulted, a serve reader with the store fallback
-/// reads every node the store holds content under from the store's outboard.
-/// A node over absent content still fails, and so does a reader without the
-/// fallback.
+/// #2328: once the pull has faulted, a serve reader with the store reads every
+/// node the store holds content under from the store's outboard. A node over
+/// absent content still fails, and so does a reader without the store.
 #[tokio::test]
 async fn a_dead_reader_reads_a_node_over_held_content_from_the_store() {
     use bao_tree::io::fsm::Outboard;
@@ -4073,12 +4269,10 @@ async fn a_dead_reader_reads_a_node_over_held_content_from_the_store() {
         )
         .await
         .is_err(),
-        "without the fallback a dead node fails"
+        "without the store a dead node fails"
     );
 
-    let mut reader = session
-        .outboard_reader()
-        .with_store_fallback(engine.clone());
+    let mut reader = session.outboard_reader().with_store(engine.clone());
     for node in internal {
         let loaded = reader.load(node).await;
         if over_held(&node) {
@@ -4089,6 +4283,190 @@ async fn a_dead_reader_reads_a_node_over_held_content_from_the_store() {
             assert!(err.to_string().contains("upstream pull failed"), "{err}");
         }
     }
+}
+
+/// A 16-group blob, its true outboard, an engine that holds its groups 4-7 from
+/// before any fill, and a live fill of the whole blob that has captured nothing.
+struct HeldBeforeFill {
+    engine: CacheEngine,
+    tmp: tempfile::TempDir,
+    root: [u8; 32],
+    plaintext: Vec<u8>,
+    outboard: Bytes,
+    total: u64,
+    truth: bao_tree::io::outboard::PreOrderMemOutboard,
+    session: Arc<crate::FillSession>,
+}
+
+impl HeldBeforeFill {
+    async fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = CacheEngine::open(tmp.path(), vec![], 16).await.unwrap();
+        let group = crate::CHUNK_GROUP_BYTES;
+        let total = 16 * group;
+        let (root, plaintext, outboard) = synth_blob(total as usize);
+        let truth = bao_tree::io::outboard::PreOrderMemOutboard::create(
+            &plaintext,
+            crate::range_pull::IROH_BLOCK_SIZE,
+        );
+        let held = Self {
+            engine,
+            tmp,
+            root,
+            plaintext,
+            outboard,
+            total,
+            truth,
+            session: crate::FillSession::new(bao_tree::blake3::Hash::from(root), total),
+        };
+        held.land(4, 4).await;
+        held
+    }
+
+    /// Store `count` groups from group `first`, with no capture.
+    async fn land(&self, first: u64, count: u64) {
+        let group = crate::CHUNK_GROUP_BYTES;
+        let (hash, ranges, bao) = bao_for(
+            self.root,
+            &self.plaintext,
+            self.outboard.clone(),
+            first * group,
+            count * group,
+            self.total,
+        );
+        self.engine
+            .admit_bao_stream(hash, ranges, self.total, bao.slice(8..), None)
+            .await
+            .map_err(|(_reader, e)| e)
+            .unwrap();
+    }
+
+    fn reader(&self) -> crate::SessionOutboardReader {
+        self.session
+            .outboard_reader()
+            .with_store(self.engine.clone())
+    }
+
+    /// The internal nodes whose span meets groups `[first, first + count)`.
+    fn nodes_over(&self, first: u64, count: u64) -> Vec<bao_tree::TreeNode> {
+        let per = crate::CHUNK_GROUP_BYTES / 1024;
+        let span = ChunkRanges::from(
+            bao_tree::ChunkNum(first * per)..bao_tree::ChunkNum((first + count) * per),
+        );
+        self.truth
+            .tree
+            .pre_order_nodes_iter()
+            .filter(|n| self.truth.tree.pre_order_offset(*n).is_some())
+            .filter(|n| !(&ChunkRanges::from(n.chunk_range()) & &span).is_empty())
+            .collect()
+    }
+
+    /// The root's node, first in pre-order.
+    fn root_node(&self) -> bao_tree::TreeNode {
+        self.nodes_over(0, 16)[0]
+    }
+
+    fn pair(
+        &self,
+        node: bao_tree::TreeNode,
+    ) -> Option<(bao_tree::blake3::Hash, bao_tree::blake3::Hash)> {
+        bao_tree::io::sync::Outboard::load(&self.truth, node).unwrap()
+    }
+}
+
+/// A live fill covers its whole request but captures only what it fetches. A load
+/// of a node over content the store already held reads it from the store and does
+/// not wait for that fill. That includes the root, which spans held and missing
+/// content.
+#[tokio::test]
+async fn a_live_reader_reads_a_node_over_held_content_from_the_store() {
+    use bao_tree::io::fsm::Outboard;
+    let fx = HeldBeforeFill::new().await;
+    let mut reader = fx.reader();
+    let nodes = fx.nodes_over(4, 4);
+    assert!(nodes.len() > 3, "the held subtree and its path to the root");
+    for node in nodes {
+        let loaded = tokio::time::timeout(Duration::from_secs(10), reader.load(node))
+            .await
+            .expect("a node over held content never waits for the pull");
+        assert_eq!(loaded.unwrap(), fx.pair(node), "node {node:?}");
+    }
+    assert!(fx.session.outcome().is_none(), "the fill is still live");
+}
+
+/// One load reads one chunk group, however much content the node spans.
+#[tokio::test]
+async fn a_root_load_reads_one_chunk_group() {
+    use bao_tree::io::fsm::Outboard;
+    let fx = HeldBeforeFill::new().await;
+    let root = fx.root_node();
+    fx.reader().load(root).await.unwrap();
+    assert_eq!(fx.session.proof_bytes_read(), crate::CHUNK_GROUP_BYTES);
+    fx.reader().load(root).await.unwrap();
+    assert_eq!(
+        fx.session.proof_bytes_read(),
+        crate::CHUNK_GROUP_BYTES,
+        "a second reader of the hash shares the first one's capture"
+    );
+}
+
+/// A node over content the store lacks parks, and content that lands in the store
+/// without a capture wakes it. A fill that plans its gaps after such a landing
+/// never fetches that content, so nothing else would wake the load.
+#[tokio::test]
+async fn content_that_lands_uncaptured_wakes_a_parked_load() {
+    use bao_tree::io::fsm::Outboard;
+    let fx = HeldBeforeFill::new().await;
+    let node = fx
+        .nodes_over(8, 1)
+        .pop()
+        .expect("the lowest node over group 8");
+    let mut reader = fx.reader();
+    let mut load = Box::pin(reader.load(node));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), load.as_mut())
+            .await
+            .is_err(),
+        "the store holds nothing under the node, so the load parks"
+    );
+    fx.land(8, 2).await;
+    let loaded = tokio::time::timeout(Duration::from_secs(10), load)
+        .await
+        .expect("the landed content wakes the load");
+    assert_eq!(loaded.unwrap(), fx.pair(node));
+}
+
+/// The store read of a proof node over corrupt held content ends the load with an
+/// error that names the read, although a live fill covers the node, and withdraws
+/// the hash.
+#[tokio::test]
+async fn a_failed_proof_read_ends_the_load_and_quarantines_corrupt_content() {
+    use bao_tree::io::fsm::Outboard;
+    use std::io::{Seek, SeekFrom, Write};
+    let fx = HeldBeforeFill::new().await;
+    let hash = Hash::from(fx.root);
+    let data = fx
+        .tmp
+        .path()
+        .join("data")
+        .join(format!("{}.data", hash.to_hex()));
+    let mut file = std::fs::OpenOptions::new().write(true).open(data).unwrap();
+    file.seek(SeekFrom::Start(4 * crate::CHUNK_GROUP_BYTES))
+        .unwrap();
+    file.write_all(&[0u8; 1024]).unwrap();
+    file.sync_all().unwrap();
+
+    let mut reader = fx.reader();
+    let err = tokio::time::timeout(Duration::from_secs(10), reader.load(fx.root_node()))
+        .await
+        .expect("a failed store read never parks the load")
+        .expect_err("the held content is corrupt");
+    let text = err.to_string();
+    assert!(
+        text.contains("the store read for outboard node") && text.contains("outboard_pairs"),
+        "the error names the failed read: {text}"
+    );
+    assert!(fx.engine.is_quarantined(hash));
 }
 
 #[tokio::test]
@@ -4220,6 +4598,62 @@ async fn admit_bao_stream_rejects_corrupt_bao() {
 }
 
 // -- coverage: cached-block derivation (#1506) --
+
+/// `covered_blocks` against each block taken alone: a block is covered when no
+/// chunk of it is missing. Every pair of present ranges with ends at, or one
+/// chunk off, a block bound or the blob's end.
+#[test]
+fn covered_blocks_are_the_blocks_with_no_missing_chunk() {
+    let per = chunks_per_block();
+    let span = |start: u64, end: u64| {
+        ChunkRanges::from(bao_tree::ChunkNum(start)..bao_tree::ChunkNum(end))
+    };
+    for total_chunks in [per, 3 * per, 3 * per + 7] {
+        // A last chunk of one byte.
+        let size = (total_chunks - 1) * BAO_CHUNK_BYTES + 1;
+        let blocks = decdn_protocol::num_blocks(size);
+        let mut bounds: Vec<u64> = (0..=blocks)
+            .flat_map(|b| [(b * per).saturating_sub(1), b * per, b * per + 1])
+            .chain([total_chunks - 1, total_chunks])
+            .filter(|&chunk| chunk <= total_chunks)
+            .collect();
+        bounds.sort_unstable();
+        bounds.dedup();
+        for (i, &a) in bounds.iter().enumerate() {
+            for (j, &b) in bounds.iter().enumerate().skip(i) {
+                for &c in bounds.iter().skip(j) {
+                    let present = span(a, b) | span(c, total_chunks);
+                    let want = (0..blocks).filter(|&block| {
+                        let end = ((block + 1) * per).min(total_chunks);
+                        (span(block * per, end) - &present).is_empty()
+                    });
+                    assert_eq!(
+                        covered_blocks(size, &present),
+                        decdn_protocol::Coverage::from_ranges(want.map(|b| b..b + 1)),
+                        "{total_chunks} chunks, present {present:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The derivation reads the present ranges, so a blob of 2^38 blocks costs what
+/// a small one does.
+#[test]
+fn covered_blocks_of_a_huge_blob_are_a_few_ranges() {
+    let per = chunks_per_block();
+    let blocks = decdn_protocol::num_blocks(u64::MAX);
+    assert_eq!(
+        covered_blocks(u64::MAX, &ChunkRanges::all()),
+        decdn_protocol::Coverage::full(blocks)
+    );
+    let hole = ChunkRanges::from(bao_tree::ChunkNum(5 * per)..bao_tree::ChunkNum(5 * per + 1));
+    assert_eq!(
+        covered_blocks(u64::MAX, &(ChunkRanges::all() - hole)).ranges(),
+        [0..5, 6..blocks]
+    );
+}
 
 #[tokio::test]
 async fn coverage_of_absent_hash_is_empty() {

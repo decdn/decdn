@@ -43,21 +43,17 @@ fn any_voucher() -> impl Strategy<Value = Voucher> {
         any_address(),
         any_address(),
         any_u256(),
-        any_u256(),
         any_b256(),
         any_u256(),
     )
         .prop_map(
-            |(pool_id, signer, provider, amount, bytes_delivered, chain_root, chunk_price)| {
-                Voucher {
-                    pool_id,
-                    signer,
-                    provider,
-                    amount,
-                    bytes_delivered,
-                    chain_root,
-                    chunk_price,
-                }
+            |(pool_id, signer, provider, amount, chain_root, chunk_price)| Voucher {
+                pool_id,
+                signer,
+                provider,
+                amount,
+                chain_root,
+                chunk_price,
             },
         )
 }
@@ -65,9 +61,8 @@ fn any_voucher() -> impl Strategy<Value = Voucher> {
 proptest! {
     /// Signing then recovering returns the signer's own address, and
     /// `verify_signer` accepts it — for every voucher across the full
-    /// `U256` range, including `amount = 0` and
-    /// `bytes_delivered = u64::MAX`. A truncation in the digest path would
-    /// surface here as a recovered-address mismatch.
+    /// `U256` range, including `amount = 0`. A truncation in the digest path
+    /// would surface here as a recovered-address mismatch.
     #[test]
     fn sign_then_recover_is_the_signer(
         voucher in any_voucher(),
@@ -98,29 +93,25 @@ proptest! {
         prop_assert_eq!(voucher.signing_hash(&domain_a), voucher_b.signing_hash(&domain_b));
     }
 
-    /// Changing any single field to a different value changes the digest —
-    /// no field is silently dropped from the signed payload. Each mutated
+    /// Changing any single signed field to a different value changes the
+    /// digest — none is silently dropped from the signed payload. Each mutated
     /// value is `prop_assume!`d distinct from the original up front, so
     /// every surviving case asserts all five bindings unconditionally (no
     /// field is skipped on a value collision).
     #[test]
-    fn every_field_is_bound_into_the_digest(
+    fn every_signed_field_is_bound_into_the_digest(
         voucher in any_voucher(),
         chain_id in any::<u64>(),
         verifying in any_address(),
         other_pool in any_b256(),
-        other_signer in any_address(),
         other_provider in any_address(),
         other_amount in any_u256(),
-        other_bytes in any_u256(),
         other_root in any_b256(),
         other_price in any_u256(),
     ) {
         prop_assume!(other_pool != voucher.pool_id);
-        prop_assume!(other_signer != voucher.signer);
         prop_assume!(other_provider != voucher.provider);
         prop_assume!(other_amount != voucher.amount);
-        prop_assume!(other_bytes != voucher.bytes_delivered);
         prop_assume!(other_root != voucher.chain_root);
         prop_assume!(other_price != voucher.chunk_price);
 
@@ -130,17 +121,11 @@ proptest! {
         let with_pool = Voucher { pool_id: other_pool, ..voucher.clone() };
         prop_assert_ne!(with_pool.signing_hash(&domain), base, "pool_id not bound");
 
-        let with_signer = Voucher { signer: other_signer, ..voucher.clone() };
-        prop_assert_ne!(with_signer.signing_hash(&domain), base, "signer not bound");
-
         let with_provider = Voucher { provider: other_provider, ..voucher.clone() };
         prop_assert_ne!(with_provider.signing_hash(&domain), base, "provider not bound");
 
         let with_amount = Voucher { amount: other_amount, ..voucher.clone() };
         prop_assert_ne!(with_amount.signing_hash(&domain), base, "amount not bound");
-
-        let with_bytes = Voucher { bytes_delivered: other_bytes, ..voucher.clone() };
-        prop_assert_ne!(with_bytes.signing_hash(&domain), base, "bytes_delivered not bound");
 
         // The two PayWord fields carry real money: `chain_root` decides
         // which released preimages extend this voucher at all, and

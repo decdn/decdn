@@ -8,8 +8,8 @@
 //! - the operator is in the node's current registered set: the
 //!   `OperatorRegistry` snapshot, which reads each seated origin's
 //!   registration by address, binds it to a `NodeId`. Registration is the
-//!   whole test. An origin registers with no deposit and never participates,
-//!   so the participating set does not gate an attestation. A seat outlives
+//!   whole test. Participation is optional for an origin, so the
+//!   participating set does not gate an attestation. A seat outlives
 //!   its operator's registration until someone prunes it, so the seat alone
 //!   does not admit;
 //! - this node's deny-set does not name the operator;
@@ -72,6 +72,16 @@ impl RegisteredOperators {
         self.node_of(operator).is_some()
     }
 
+    /// Whether the registry snapshot holds no binding at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        crate::dht::chain_projection::with_read(
+            &self.operator_to_node,
+            "chain operator reverse map",
+            HashMap::is_empty,
+        )
+    }
+
     /// The `NodeId` the registry snapshot binds `operator` to, or `None` when
     /// it holds no binding for it.
     #[must_use]
@@ -124,12 +134,13 @@ impl AttestationVerifier {
         &self.domain
     }
 
-    /// Whether `operator` may sign its own attestations in `namespace` now:
-    /// it holds a seat there and [`Self::admits`] it. A seated node signs one
-    /// in each such namespace whose origin roots hold the hash.
+    /// Whether `operator` may attest in `namespace` now, as [`Self::admits`]
+    /// says, with no early seat re-read on a miss.
     #[must_use]
     pub fn may_attest(&self, namespace: U256, operator: &Address) -> bool {
-        self.admits(namespace, operator)
+        !namespace.is_zero()
+            && self.seated.still_seated_in(namespace, operator)
+            && self.registered.is_registered(operator)
     }
 
     /// Whether `operator` may attest in at least one namespace now: it holds
@@ -137,6 +148,14 @@ impl AttestationVerifier {
     #[must_use]
     pub fn may_attest_any(&self, operator: &Address) -> bool {
         self.seated.holds_seat(operator) && self.registered.is_registered(operator)
+    }
+
+    /// Whether the node knows any origin: neither the seat set nor the
+    /// registered set is empty. While one is, no attestation can verify, and
+    /// that says nothing about the attestations.
+    #[must_use]
+    pub fn knows_origins(&self) -> bool {
+        !self.seated.is_empty() && !self.registered.is_empty()
     }
 
     /// Ask the seat set for an early re-read, rate-limited by the seat
@@ -183,12 +202,13 @@ impl AttestationVerifier {
             return None;
         }
         self.recover(hash, attestation)
-            .filter(|signer| self.still_valid(attestation, signer, now_us))
+            .filter(|signer| self.admits(U256::from_be_bytes(attestation.namespace_id), signer))
     }
 
     /// Whether `attestation`, whose signature already recovered to `signer`,
-    /// is valid at `now_us`. A caller that cached the signer skips the
-    /// recovery with this.
+    /// is valid at `now_us`. For an attestation the node already took: the
+    /// caller cached the signer, so this recovers no signature, and a lost seat
+    /// asks for no early re-read.
     #[must_use]
     pub fn still_valid(
         &self,
@@ -198,7 +218,7 @@ impl AttestationVerifier {
     ) -> bool {
         attestation.ttl_in_bounds()
             && attestation.is_live_at(now_us)
-            && self.admits(U256::from_be_bytes(attestation.namespace_id), signer)
+            && self.may_attest(U256::from_be_bytes(attestation.namespace_id), signer)
     }
 
     /// The signer of `attestation` for `hash` when it is valid now, else

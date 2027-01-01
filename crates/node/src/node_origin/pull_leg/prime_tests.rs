@@ -65,11 +65,11 @@ fn the_predicted_leg_cuts_the_request_like_the_first_drive_leg() {
         align_range(0, CHUNK_GROUP_BYTES, total).ok()
     );
     // The draw is cut to the source's covered span.
-    let first_block = Coverage::from_block_indices(num_blocks(total), [0, 2].into_iter());
+    let first_block = Coverage::from_ranges([0..1, 2..3]);
     let covered = PrimeLeg::new(0, 0).predicted_leg(total, &first_block, 0);
     assert!(covered.is_some());
     // A source that does not cover the first block runs no first leg here.
-    let later = Coverage::from_block_indices(num_blocks(total), [1].into_iter());
+    let later = Coverage::from_ranges(Some(1..2));
     assert_eq!(prime.predicted_leg(total, &later, 0), None);
     // A request past the hinted end has no leg.
     let past = PrimeLeg::new(total, 0);
@@ -87,8 +87,8 @@ async fn the_predicted_leg_is_the_first_runs_first_leg() {
     let total = 3 * DISCOVERY_BLOCK_BYTES - 5 * CHUNK_GROUP_BYTES - 7;
     let blocks = num_blocks(total);
     let full = Coverage::full(blocks);
-    let tail = Coverage::from_block_indices(blocks, [1, 2].into_iter());
-    let head = Coverage::from_block_indices(blocks, [0].into_iter());
+    let tail = Coverage::from_ranges(Some(1..3));
+    let head = Coverage::from_ranges(Some(0..1));
     let group = CHUNK_GROUP_BYTES;
     // (offset, len, cap on bytes held, coverages)
     let cases: Vec<(u64, u64, u64, Vec<Coverage>)> = vec![
@@ -112,11 +112,11 @@ async fn the_predicted_leg_is_the_first_runs_first_leg() {
         } else {
             (offset + len).min(total)
         };
-        let mut block = u32::try_from(offset / DISCOVERY_BLOCK_BYTES).unwrap();
+        let mut block = offset / DISCOVERY_BLOCK_BYTES;
         while block + 1 < blocks && coverage.covers(block + 1) {
             block += 1;
         }
-        let run_end = (u64::from(block + 1) * DISCOVERY_BLOCK_BYTES).min(request_end);
+        let run_end = ((block + 1) * DISCOVERY_BLOCK_BYTES).min(request_end);
         let start = offset - offset % group;
         let want = first_leg(
             &store,
@@ -135,10 +135,8 @@ async fn the_predicted_leg_is_the_first_runs_first_leg() {
 /// the one the first run uses, and keeps each candidate's ranked index.
 #[test]
 fn the_handshake_visits_the_first_runs_holder_first() {
-    let total = 3 * DISCOVERY_BLOCK_BYTES;
-    let blocks = num_blocks(total);
-    let later = Coverage::from_block_indices(blocks, [1, 2].into_iter());
-    let head = Coverage::from_block_indices(blocks, [0].into_iter());
+    let later = Coverage::from_ranges(Some(1..3));
+    let head = Coverage::from_ranges(Some(0..1));
     let prime = PrimeLeg::new(0, 0);
     assert_eq!(handshake_order(&[later, head], Some(prime)), vec![1, 0]);
 }
@@ -146,10 +144,8 @@ fn the_handshake_visits_the_first_runs_holder_first() {
 /// Without a prime, the handshake walks the rank order.
 #[test]
 fn without_a_prime_the_handshake_walks_the_rank_order() {
-    let total = 3 * DISCOVERY_BLOCK_BYTES;
-    let blocks = num_blocks(total);
-    let later = Coverage::from_block_indices(blocks, [1, 2].into_iter());
-    let head = Coverage::from_block_indices(blocks, [0].into_iter());
+    let later = Coverage::from_ranges(Some(1..3));
+    let head = Coverage::from_ranges(Some(0..1));
     assert_eq!(handshake_order(&[later, head], None), vec![0, 1]);
 }
 
@@ -157,10 +153,8 @@ fn without_a_prime_the_handshake_walks_the_rank_order() {
 /// the rank order, even though a later block has a holder.
 #[test]
 fn with_no_holder_of_the_first_block_the_handshake_walks_the_rank_order() {
-    let total = 3 * DISCOVERY_BLOCK_BYTES;
-    let blocks = num_blocks(total);
-    let last = Coverage::from_block_indices(blocks, [2].into_iter());
-    let middle = Coverage::from_block_indices(blocks, [1].into_iter());
+    let last = Coverage::from_ranges(Some(2..3));
+    let middle = Coverage::from_ranges(Some(1..2));
     let prime = PrimeLeg::new(0, 0);
     assert_eq!(handshake_order(&[last, middle], Some(prime)), vec![0, 1]);
 }
@@ -218,6 +212,7 @@ fn the_open_span_starts_at_the_predicted_leg_and_covers_it() {
         CHUNK_GROUP_BYTES / 2,
         3 * DISCOVERY_BLOCK_BYTES,
         64 * DISCOVERY_BLOCK_BYTES,
+        1 << 58,
     ] {
         let full = Coverage::full(num_blocks(total));
         for prime in [
@@ -273,7 +268,7 @@ fn a_pull_serves_a_leg_from_its_start_through_its_end() {
 #[test]
 fn a_handshake_range_needs_no_proven_size() {
     let block = DISCOVERY_BLOCK_BYTES;
-    let second = Coverage::from_block_indices(2, [1].into_iter());
+    let second = Coverage::from_ranges(Some(1..2));
     assert_eq!(
         super::covered_handshake_range(&second, None),
         Some((block, CHUNK_GROUP_BYTES))

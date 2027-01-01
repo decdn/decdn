@@ -4,9 +4,9 @@
 //! seat in at least one namespace — and keeps it current. A DHT record is
 //! valid only when its attestation recovers to an operator in that set.
 //!
-//! The snapshot reads `assignedNamespaces` and `getOrigins` for each namespace
-//! at one pinned block, because the contract's swap-and-pop removal reorders
-//! the namespace list between blocks. The node re-reads it every
+//! The snapshot pages `assignedOrigins`, which lists each namespace with its
+//! origins, at one pinned block, because the contract's swap-and-pop removal
+//! reorders the namespace list between blocks. The node re-reads it every
 //! `SEAT_REFRESH_INTERVAL`, and early when an attestation names an operator
 //! the set does not hold, at most once per `UNKNOWN_SEAT_REFRESH_GAP`. It
 //! reads no event log. A re-read that finds a newly seated operator pulls the
@@ -29,11 +29,11 @@ use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
 use anyhow::{Context, Result};
 use decdn_common::redact::sanitize_err_chain;
-use decdn_incentive::origin_assignment::OriginAssignment;
+use decdn_incentive::origin_assignment::{ASSIGNED_ORIGINS_PAGE, OriginAssignment};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::chain_events::boot_retry::BootRetry;
+use crate::chain_events::boot_retry::{BootFault, BootRetry};
 use crate::chain_events::refresh::run_refresh_loop;
 use crate::chain_events::snapshot::snapshot_block;
 use crate::chain_events::timed;
@@ -50,9 +50,6 @@ const SEAT_REFRESH_INTERVAL: Duration = Duration::from_mins(10);
 /// naming unseated operators costs at most one read a minute.
 const UNKNOWN_SEAT_REFRESH_GAP: Duration = Duration::from_mins(1);
 
-/// Namespaces read per `assignedNamespaces` page.
-const PAGE_SIZE: u64 = 256;
-
 /// The chain reads the snapshot makes, behind a trait so the refresh is
 /// testable without a provider.
 pub(crate) trait SeatReads: Send + Sync {
@@ -62,7 +59,8 @@ pub(crate) trait SeatReads: Send + Sync {
     /// Every `(namespace, operator)` seat at block `at`. A page that ends the
     /// list below the count read at `at` fails the read: a pinned block
     /// cannot shrink the list, so that answer is an inconsistent provider
-    /// view, and installing it would drop seated origins.
+    /// view, and installing it would drop seated origins. A page that does not
+    /// answer one origin list for each namespace fails the read too.
     fn seats_at(&self, at: u64) -> impl Future<Output = Result<Vec<(U256, Address)>>> + Send;
 }
 
@@ -95,29 +93,34 @@ impl<P: Provider + Clone> SeatReads for ContractReads<P> {
         while offset < count {
             let page = timed(
                 None,
-                "assignedNamespaces",
+                "assignedOrigins",
                 self.origin
-                    .assignedNamespaces(U256::from(offset), U256::from(PAGE_SIZE))
+                    .assignedOrigins(U256::from(offset), U256::from(ASSIGNED_ORIGINS_PAGE))
                     .block(block)
                     .call(),
             )
             .await
-            .with_context(|| format!("assignedNamespaces(offset={offset})"))?;
-            if page.is_empty() {
+            .with_context(|| format!("assignedOrigins(offset={offset})"))?;
+            // The contract fills both arrays in one loop, so a divergence is an
+            // ABI or decoder fault. The `zip` below would drop the seats past
+            // the shorter array.
+            let len = page.namespaceIds.len();
+            if page.origins.len() != len {
+                return Err(BootFault(format!(
+                    "assignedOrigins(offset={offset}) returned mismatched namespaceIds/origins \
+                     lengths ({len} vs {}): ABI or decoder fault",
+                    page.origins.len()
+                ))
+                .into());
+            }
+            if len == 0 {
                 anyhow::bail!(
-                    "assignedNamespaces(offset={offset}) returned an empty page below the \
+                    "assignedOrigins(offset={offset}) returned an empty page below the \
                      count {count} at block {at}"
                 );
             }
-            offset = offset.saturating_add(page.len() as u64);
-            for namespace in page {
-                let operators = timed(
-                    None,
-                    "getOrigins",
-                    self.origin.getOrigins(namespace).block(block).call(),
-                )
-                .await
-                .with_context(|| format!("getOrigins(namespace={namespace})"))?;
+            offset = offset.saturating_add(len as u64);
+            for (namespace, operators) in page.namespaceIds.into_iter().zip(page.origins) {
                 seats.extend(operators.into_iter().map(|op| (namespace, op)));
             }
         }

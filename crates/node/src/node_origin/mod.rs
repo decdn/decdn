@@ -90,18 +90,6 @@ use decdn_client::{
     sign_client_binding,
 };
 
-/// The lower of two per-MB rate ceilings, `0` meaning "unbounded" on each
-/// input: the node's configured `max_rate_per_mb` and the serve-economics buy
-/// cap. Returns `0` only when both are unbounded.
-const fn lower_rate_ceiling(a: u64, b: u64) -> u64 {
-    match (a, b) {
-        (0, b) => b,
-        (c, 0) => c,
-        (c, b) if c < b => c,
-        (_, b) => b,
-    }
-}
-
 /// Throttle for the `warn!` on an upstream that refused this node's request
 /// timestamp (`APP_ERR_TIMESTAMP_SKEW`). Process-wide: every pull and
 /// discovery open shares one window, because a wrong local clock trips it on every
@@ -153,11 +141,11 @@ fn record_upstream_timestamp_rejected(
 /// the blob (#1506).
 ///
 /// A served answer proves the blob size, and that size pins how many blocks
-/// the blob has. Such a holder's coverage bits past that count are ignored,
-/// because an untrusted wire bitmap may set spurious high bits (see
-/// `Coverage`). A partial holder's refusal proves no size, so its blocks join
-/// the union as they stand. The union spans the blob only once some holder has
-/// proved a size, and only the blocks below that size count.
+/// the blob has. Such a holder's blocks past that count are ignored, because
+/// an untrusted wire coverage may name any block (see `Coverage`). A partial
+/// holder's refusal proves no size, so its blocks join the union as they
+/// stand. The union spans the blob only once some holder has proved a size, and
+/// only the blocks below that size count.
 ///
 /// A refusal that covers every block below the proven size contradicts
 /// itself: a node that holds every block serves the blob. Its receiver could
@@ -177,12 +165,12 @@ struct CoverageUnionTracker {
     /// only when `empty_root` is set.
     holders: usize,
     /// Covered discovery blocks of the holders that proved a size.
-    blocks: std::collections::BTreeSet<u32>,
+    blocks: decdn_protocol::Coverage,
     /// The coverage of each holder that proved no size, judged against
     /// `target` in [`Self::spans`].
     sizeless: Vec<decdn_protocol::Coverage>,
     /// The largest block count any holder has proved for this blob.
-    target: u32,
+    target: u64,
 }
 
 impl CoverageUnionTracker {
@@ -191,7 +179,7 @@ impl CoverageUnionTracker {
         Self {
             empty_root: hash_bytes == decdn_protocol::EMPTY_ROOT,
             holders: 0,
-            blocks: std::collections::BTreeSet::new(),
+            blocks: decdn_protocol::Coverage::empty(),
             sizeless: Vec::new(),
             target: 0,
         }
@@ -215,12 +203,8 @@ impl CoverageUnionTracker {
         };
         let holder_blocks = decdn_protocol::num_blocks(bytes);
         self.target = self.target.max(holder_blocks);
-        self.blocks.extend(
-            candidate
-                .coverage
-                .covered_blocks()
-                .filter(|&block| block < holder_blocks),
-        );
+        let blob = decdn_protocol::Coverage::full(holder_blocks);
+        self.blocks = self.blocks.union(&candidate.coverage.intersection(&blob));
     }
 
     /// Every block `0..target` is in the union. False while no holder has
@@ -230,15 +214,12 @@ impl CoverageUnionTracker {
         if self.empty_root {
             return self.holders > 0;
         }
-        let consistent: Vec<&decdn_protocol::Coverage> = self
-            .sizeless
+        // With no size proved the span is empty, and no coverage covers it.
+        self.sizeless
             .iter()
-            .filter(|coverage| !(0..self.target).all(|block| coverage.covers(block)))
-            .collect();
-        self.target > 0
-            && (0..self.target).all(|block| {
-                self.blocks.contains(&block) || consistent.iter().any(|c| c.covers(block))
-            })
+            .filter(|coverage| !coverage.covers_range(0..self.target))
+            .fold(self.blocks.clone(), |union, coverage| union.union(coverage))
+            .covers_range(0..self.target)
     }
 }
 
@@ -515,43 +496,20 @@ pub struct NodeOriginConfig {
     /// could only land past the cap. Metered on the bytes that ACTUALLY arrive and
     /// are stored, never on the peer's `total_bytes` (#1895).
     pub max_blob_size_bytes: u64,
-    /// Buyer-side ABSOLUTE per-MB rate ceiling (`cache.max_rate_per_mb`), `0` =
-    /// unlimited (#1375). Discovery excludes a holder whose open answer quotes
-    /// above it, and every pull refuses a stream quote above it (folded with the
-    /// serve-economics buy cap under the `margin` policy) before paying.
+    /// The buy ceiling (ADR 041): the most this node pays an upstream per MB
+    /// (`cache.max_rate_per_mb`, by default `payment.rate_per_mb`). Discovery
+    /// excludes a holder that quotes above it, and every pull refuses a stream
+    /// quote above it before paying. The value is literal: `0` buys only at a
+    /// zero quote.
     pub max_rate_per_mb: u64,
     /// How often an upstream re-reads a live pool's `getPool`
     /// (`pool_view::POOL_REFRESH_INTERVAL`), used to size the settle window
     /// after a funding recovery step's top-up (#1530). See
     /// `funder::settle_wait_budget`.
     pub upstream_pool_refresh: Duration,
-    /// DHT lookup tuning.
+    /// DHT lookup tuning. A cache miss turns
+    /// [`LookupConfig::final_batch`] on for its own lookups.
     pub lookup: LookupConfig,
-    /// ADR 041 buy-side profitability gate: the most this node pays upstream,
-    /// per MB, on a cache-miss relay leg. `select_policy(&cfg.cache.serve_economics)`
-    /// picks `OffPolicy` (no ceiling) or `MarginPolicy` at construction.
-    pub serve_economics: Arc<dyn crate::serve_economics::ServeEconomicsPolicy>,
-    /// Operator fee-share (basis points), the `(1 - f)` numerator the `margin`
-    /// serve-economics policy amortizes over: the lowest immutable
-    /// `PaymentPool.operatorBps()` of the accepted pools, read at startup.
-    pub operator_shares: crate::fee_shares::OperatorShares,
-    /// ADR 040 shared frequency estimator, when built (`cache.eviction_policy`
-    /// / `cache.admission_policy` == `"tinylfu"`, or `cache.serve_economics.policy`
-    /// == `"margin"`). Feeds the `margin` policy's heat-estimate ceiling input;
-    /// `None` when no consumer needs it.
-    pub frequency_estimator: Option<Arc<dyn decdn_cache::FrequencyEstimator>>,
-    /// This node's configured served rate per MB (`payment.rate_per_mb`) — the
-    /// sell rate `P_sell`, the serve-economics policy's other input. The same
-    /// base value the client handler quotes.
-    pub sell_rate_base: u64,
-    /// ADR 041 per-source warming allowance: bounds the loss from speculative
-    /// above-floor buys per upstream source node. The buy loop reads
-    /// `available(source)` to pick the warm-at-market vs amortized-floor regime,
-    /// and debits the full buy cost on a successful speculative pull. The SAME
-    /// `Arc` is shared with the eviction path (which forgets a dropped hash's
-    /// tag) and with the warming-credit aggregator, which applies the realized
-    /// margin the serve path enqueues on each re-serve.
-    pub warming: Arc<crate::warming_allowance::WarmingAllowance>,
 }
 
 impl NodeOriginConfig {
@@ -605,6 +563,9 @@ pub struct NodeOriginDeps {
     pub dht_connections: Connections,
     /// DHT routing table handle for `find_providers`.
     pub routing_table: Arc<Mutex<RoutingTable>>,
+    /// The records peers publish to this node, shared with its `cdn/dht/v1`
+    /// handler. `find_providers` starts from them.
+    pub record_store: Arc<Mutex<crate::dht::RecordStore>>,
     /// Participating set (lookup integrity filter).
     pub participating_set: Arc<dyn ParticipatingSet>,
     /// The origin attestations this node holds and the verifier the lookup
@@ -786,17 +747,20 @@ impl NodeOrigin {
         Arc::clone(&self.deps)
     }
 
-    /// Whether `requester` is a participating operator: a node, not a client. The serve
-    /// path runs its network miss path only for a requester that is not one
-    /// (ADR 005 § Discovery opens). A node that pulled for another node would
+    /// Whether the requester on `node_id`, whose binding proved the address
+    /// `operator`, is a participating operator's node, not a client. The `NodeId`
+    /// alone does not say so: any operator can claim any `NodeId`, and an
+    /// operator that downloads from another `NodeId` is a client there. The serve
+    /// path runs its network miss path only for a requester that is not a node
+    /// (ADR 005 § Pull-through). A node that pulled for another node would
     /// chain proxies, and partial holders that pulled for each other would loop
     /// (#2224). Serving from this node's own origin backend is not a miss
     /// path, so an origin still answers a node. `false` on an unprovisioned
     /// origin, which knows no participating set and whose pull leg finds no candidate.
-    pub(crate) fn is_participating(&self, requester: [u8; 32]) -> bool {
+    pub(crate) fn is_participating(&self, operator: &Address, node_id: [u8; 32]) -> bool {
         self.deps.get().is_some_and(|deps| {
             deps.participating_set
-                .is_active(&DhtNodeId::from_bytes(requester))
+                .is_operator_node(operator, &DhtNodeId::from_bytes(node_id))
         })
     }
 
@@ -886,9 +850,15 @@ async fn discover(
         &deps.participating_set,
         deps.attestations.verifier(),
         &deps.negative_cache,
+        &deps.record_store,
         deps.self_id,
         target,
-        deps.config.lookup,
+        // A client waits on this miss, and an empty answer costs it the
+        // directory fallback or a refusal, so the lookup widens once first.
+        LookupConfig {
+            final_batch: true,
+            ..deps.config.lookup
+        },
         Some(&deps.metrics),
     )
     .await;
@@ -963,7 +933,7 @@ enum OpenDrop {
     /// The answer failed verification: its shape, its echoed fields, its
     /// `operator_sig` recovery, its size proof, or its coverage.
     Unverifiable,
-    /// The peer quoted above this node's `max_rate_per_mb`.
+    /// The peer quoted above this node's buy ceiling (ADR 041).
     OverCeiling,
     /// The peer's `payment_pools` hint does not route it to the buyer's pool,
     /// so it refuses that pool as `Declined`.
@@ -985,7 +955,9 @@ struct OpenTally {
     unreachable: u16,
     /// Opens refused by a peer that holds no block of the blob.
     absent: u16,
-    /// Opens dropped on this node's own policy.
+    /// Opens dropped because the peer quoted above the buy ceiling.
+    over_ceiling: u16,
+    /// Opens dropped on any other policy of this node.
     dropped: u16,
     /// Candidates admitted.
     holders: u16,
@@ -999,11 +971,11 @@ impl OpenTally {
         let slot = match drop {
             OpenDrop::Unreachable => &mut self.unreachable,
             OpenDrop::Absent => &mut self.absent,
+            OpenDrop::OverCeiling => &mut self.over_ceiling,
             OpenDrop::RateLimited
             | OpenDrop::TimestampRejected
             | OpenDrop::NoAddress
             | OpenDrop::Unverifiable
-            | OpenDrop::OverCeiling
             | OpenDrop::PoolNotAccepted
             | OpenDrop::Unattested => &mut self.dropped,
         };
@@ -1016,6 +988,7 @@ impl OpenTally {
         trail.opened = self.opened;
         trail.unreachable = self.unreachable;
         trail.absent = self.absent;
+        trail.over_ceiling = self.over_ceiling;
         trail.dropped = self.dropped;
         trail.holders = self.holders;
         trail.spans = self.spans;
@@ -1605,8 +1578,8 @@ async fn open_candidate(
     }
     let rate_per_mb = opened.rate_per_mb();
     let max_rate = deps.config.max_rate_per_mb;
-    if max_rate > 0 && rate_per_mb > max_rate {
-        // Above this node's configured ceiling, so no pull to it could pay. The
+    if rate_per_mb > max_rate {
+        // Above this node's buy ceiling (ADR 041), so no pull buys from it. The
         // quote is durable for this (peer, hash) — asking again gets the same
         // rate — so the pair is suppressed briefly, as a pull's `RateCeiling`
         // is. Reputation-neutral: the ceiling is our policy.
@@ -1813,10 +1786,6 @@ pub enum PullMiss {
     /// VERIFY a signature we produced, or a cache store that could not take the
     /// bytes. Says nothing about whether the content exists.
     LocalFault,
-    /// Candidates existed but every one quoted above the serve-economics buy
-    /// ceiling; the node declined an unprofitable relay. Wire-identical to
-    /// [`Self::Clean`].
-    BelowMargin,
     /// This node's own wallet cannot fund a buyer pool, so it can pay no
     /// provider and the fill ends "funding needed". The funding problem is this
     /// node's, not the requester's, so it is wire-identical to [`Self::Clean`]
@@ -1837,7 +1806,6 @@ impl PullMiss {
         match self {
             Self::Clean => "clean_miss",
             Self::LocalFault => "local_fault",
-            Self::BelowMargin => "below_margin",
             Self::FundingNeeded => "funding_needed",
             Self::Unfunded => "unfunded",
         }
@@ -1880,8 +1848,8 @@ impl PullMiss {
         }
     }
 
-    /// Fold another attempt's miss into this one: a local fault LATCHES, and an
-    /// economics refusal outranks a clean miss.
+    /// Fold another attempt's miss into this one: a local fault LATCHES, and a
+    /// funding miss outranks a clean one.
     ///
     /// A walk reports a local fault if ANY of its attempts hit one, mirroring the
     /// serve path's `fault_seen` latch — a later candidate's clean miss must not
@@ -1891,14 +1859,8 @@ impl PullMiss {
     /// followed by one that succeeds is a plain success, and the walk returns the
     /// payload without consulting the latch at all.
     ///
-    /// Below a local fault, a [`Self::BelowMargin`] outranks a [`Self::Clean`] the
-    /// same way, for the same reason at one rung down: it preserves the "an
-    /// economics refusal happened somewhere in this walk" signal so the buy loop
-    /// can tell a below-margin miss apart from a genuinely empty one, rather than
-    /// letting a later candidate's honest miss erase the fact that an earlier one
-    /// quoted above this node's buy ceiling. A [`Self::FundingNeeded`] sits
-    /// between the two: every attempt hits the same wallet, so it names the walk
-    /// whatever an attempt's quote was. An [`Self::Unfunded`] candidate ranks
+    /// Below a local fault sits [`Self::FundingNeeded`]: every attempt hits the
+    /// same wallet, so it names the walk. An [`Self::Unfunded`] candidate ranks
     /// just below it: the walk's funding recovery step decides whether it
     /// becomes funding needed.
     const fn or(self, other: Self) -> Self {
@@ -1906,7 +1868,6 @@ impl PullMiss {
             (Self::LocalFault, _) | (_, Self::LocalFault) => Self::LocalFault,
             (Self::FundingNeeded, _) | (_, Self::FundingNeeded) => Self::FundingNeeded,
             (Self::Unfunded, _) | (_, Self::Unfunded) => Self::Unfunded,
-            (Self::BelowMargin, _) | (_, Self::BelowMargin) => Self::BelowMargin,
             (Self::Clean, Self::Clean) => Self::Clean,
         }
     }
@@ -1917,129 +1878,13 @@ impl PullMiss {
     }
 }
 
-/// The ADR 041 buy-side economic decision for one ranked candidate.
-enum EconGate {
-    /// The candidate's quote is above this node's buy ceiling: skip it. The walk
-    /// records the skip as a [`PullMiss::BelowMargin`], so an exhausted walk whose
-    /// only failures were economic answers `NotFound` — distinct from a clean
-    /// no-provider miss for observability, identical on the wire.
-    Skip,
-    /// The candidate is buyable. `rate_ceiling` is the per-MB ceiling to enforce
-    /// on the stream (the lower of the static `max_rate_per_mb` and — under the
-    /// `margin` policy — the economic buy cap, so a stream quote above the cap is
-    /// refused before paying). `speculative` is true when
-    /// the quote sits above the amortized profit-guaranteed floor: a successful pull
-    /// then debits the source's warming allowance by the full buy cost.
-    Allow {
-        rate_ceiling: u64,
-        speculative: bool,
-    },
-}
-
-/// The ADR 041 buy ceiling for one candidate: derive this node's sell rate and the
-/// policy's two-regime buy cap, fold the cap into the effective stream ceiling, and
-/// decide whether to buy at all.
-///
-/// `source` is the candidate's node id — the warming-allowance key. `heat` is the
-/// ADR 040 frequency estimate for the hash, computed once per miss. `candidate_rate`
-/// is the per-MB rate the candidate signed on its discovery open's answer.
-///
-/// With `OffPolicy` (no economic gate) the only bound is the static
-/// `max_rate_per_mb`, and no allowance is touched (never speculative). Under
-/// `MarginPolicy` the cap is `max(sell, amortized)` while the source has warming
-/// allowance, else the amortized floor; a quote above the cap is refused, and a
-/// quote merely above the amortized floor is allowed but flagged speculative.
-fn economic_ceiling(
-    deps: &NodeOriginDeps,
-    source: crate::warming_allowance::SourceId,
-    heat: u32,
-    candidate_rate: u64,
-) -> EconGate {
-    let sell = deps.config.sell_rate_base;
-    let operator_bps = deps.config.operator_shares.bps();
-    let warm = deps.config.warming.available(source);
-    // A short, stable identifier for the upstream source, computed only in the
-    // cold telemetry branches below (not on every candidate).
-    let source_hex = || -> String {
-        use std::fmt::Write as _;
-        source
-            .as_bytes()
-            .iter()
-            .take(8)
-            .fold(String::with_capacity(16), |mut acc, b| {
-                let _ = write!(acc, "{b:02x}");
-                acc
-            })
-    };
-    // A spent per-source allowance downgrades this source from the market-price
-    // (warming) ceiling to the amortized floor. Count it only when warming is
-    // configured, so a node that runs warming off does not report every source
-    // as griefed down.
-    if !warm && deps.config.warming.enabled() {
-        deps.metrics.warming_speculative_blocked();
-        debug!(
-            source = %source_hex(),
-            "node-origin: warming allowance spent for source; buying at amortized floor only"
-        );
-    }
-    let mk = |warming_available| crate::serve_economics::ServeEconomicsCtx {
-        sell_rate_per_mb: sell,
-        operator_bps,
-        heat_estimate: heat,
-        warming_available,
-    };
-    // `ceiling` is the actual buy cap under the live warming regime; `amortized_floor`
-    // is the profit-guaranteed price (the spent-allowance regime). A buy above the
-    // floor is speculative and debits the source's allowance on success.
-    let ceiling = deps.config.serve_economics.max_buy_per_mb(&mk(warm));
-    let amortized_floor = deps.config.serve_economics.max_buy_per_mb(&mk(false));
-    match ceiling {
-        // No economic gate: only the static ceiling applies, no allowance interaction.
-        None => EconGate::Allow {
-            rate_ceiling: deps.config.max_rate_per_mb,
-            speculative: false,
-        },
-        Some(max_buy) if candidate_rate > max_buy => {
-            let regime = if warm {
-                crate::metrics::ServeEconomicsRegime::Warming
-            } else {
-                crate::metrics::ServeEconomicsRegime::Amortized
-            };
-            deps.metrics.serve_economics_refused(regime);
-            debug!(
-                source = %source_hex(),
-                candidate_rate,
-                max_buy,
-                ?regime,
-                heat,
-                "node-origin: candidate rate above serve-economics ceiling; declining relay"
-            );
-            EconGate::Skip
-        }
-        Some(max_buy) => {
-            // Fold `max_buy` into the pull-commit ceiling, so a later stream that
-            // quotes above the cap is refused before paying.
-            let speculative = candidate_rate > amortized_floor.unwrap_or(candidate_rate);
-            EconGate::Allow {
-                rate_ceiling: lower_rate_ceiling(deps.config.max_rate_per_mb, max_buy),
-                speculative,
-            }
-        }
-    }
-}
-
-/// Bytes to whole MB (round up), the unit the warming allowance accounts in.
-const fn mb_of(bytes: u64) -> u64 {
-    bytes.div_ceil(decdn_protocol::MB_BYTES)
-}
-
-/// The ADR 040 frequency estimate for `hash_bytes` — the `margin` policy's heat
-/// input. `0` (cold) when no estimator is wired.
-fn heat_of(deps: &NodeOriginDeps, hash_bytes: [u8; 32]) -> u32 {
-    deps.config
-        .frequency_estimator
-        .as_ref()
-        .map_or(0, |e| e.estimate(Hash::from(hash_bytes)))
+/// The rate ceiling of a lane to `candidate`: its discovery quote, which
+/// [`open_candidate`] admits only at or below the node's buy ceiling
+/// (ADR 041). A later stream of the lane that quotes above it is refused
+/// before paying. The quote binds even at a buy ceiling of `0`, which
+/// [`decdn_client::RateCeiling`] alone reads as "none".
+fn lane_rate_ceiling(deps: &NodeOriginDeps, candidate: &Candidate) -> decdn_client::RateCeiling {
+    decdn_client::RateCeiling::quoted(deps.config.max_rate_per_mb, candidate.rate_per_mb)
 }
 
 /// Attach this node's ADR 005 client identity binding to an upstream pull's
@@ -2312,7 +2157,8 @@ const _: () = assert!(WEDGED_PROVIDER_SUPPRESSION_SECS > REFUSAL_SUPPRESSION_TTL
 ///
 /// A `NotFound` after delivered bytes is backpressure too: a loaded upstream ends
 /// a stalled stream with it to make room for another (ADR 005 § Stalled
-/// streams). A leg that ends in a refusal does not restore the pull's wait
+/// streams), and one whose disk is low ends a stream with it (ADR 040 § Low
+/// disk). A leg that ends in a refusal does not restore the pull's wait
 /// budget, whatever it delivered, so a source that serves some bytes and then
 /// refuses each time still leaves the pull.
 ///
