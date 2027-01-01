@@ -35,7 +35,6 @@ the Dockerfile names no `rust:` tag.
 mentions of the old version in PROSE_FILES, and then runs the same check, so
 a site the writer misses fails the run. The check does not read the prose
 files.
-`.github/workflows/toolchain-bump.yml` runs it for each new stable release.
 
 Run: .github/scripts/check-toolchain-pin.sh [--set X.Y.Z]
 """

@@ -102,7 +102,6 @@ WRITE_JOBS: dict[str, dict[str, set[str]]] = {
     ".github/workflows/sdk-contract.yml": {},
     ".github/workflows/security.yml": {},
     ".github/workflows/semver.yml": {},
-    ".github/workflows/toolchain-bump.yml": {},
     ".github/workflows/wheels.yml": {},
 }
 # The workflows that build or upload what a release publishes.
