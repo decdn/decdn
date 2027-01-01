@@ -10,7 +10,7 @@ import { MintableUSDC } from "./MintableUSDC.sol";
 ///         `BurnMessageV2` lay it out (header: sourceDomain 4, sender 44,
 ///         recipient 76, destinationCaller 108, body 148; burn body:
 ///         mintRecipient 36, amount 68, messageSender 100, feeExecuted 164,
-///         hookData 228).
+///         expirationBlock 196, hook data from 228, which a sweep leaves out).
 library CctpMessage {
     struct Burn {
         uint32 sourceDomain;
@@ -25,20 +25,11 @@ library CctpMessage {
         bytes32 messageSender;
         uint256 maxFee;
         uint256 feeExecuted;
-        bytes hookData;
     }
 
     function encode(Burn memory b) internal pure returns (bytes memory) {
         bytes memory body = abi.encodePacked(
-            uint32(1),
-            b.burnToken,
-            b.mintRecipient,
-            b.amount,
-            b.messageSender,
-            b.maxFee,
-            b.feeExecuted,
-            uint256(0),
-            b.hookData
+            uint32(1), b.burnToken, b.mintRecipient, b.amount, b.messageSender, b.maxFee, b.feeExecuted, uint256(0)
         );
         return abi.encodePacked(
             uint32(1),
@@ -126,21 +117,19 @@ contract MockTokenMessengerV2 is ITokenMessengerV2 {
         return fee == 0 && minFeeBps != 0 ? 1 : fee;
     }
 
-    function depositForBurnWithHook(
+    function depositForBurn(
         uint256 amount,
         uint32 destinationDomain,
         bytes32 mintRecipient,
         address burnToken,
         bytes32 destinationCaller,
         uint256 maxFee,
-        uint32 minFinalityThreshold,
-        bytes calldata hookData
+        uint32 minFinalityThreshold
     ) external {
         require(amount > 0, "Amount must be nonzero");
         require(maxFee < amount, "Max fee must be less than amount");
         require(minFinalityThreshold == 2000, "test expects standard finality");
         if (hasMinFee) require(maxFee >= this.getMinFeeAmount(amount), "Insufficient max fee");
-        require(hookData.length > 0, "Hook data is empty");
         IERC20(burnToken).transferFrom(msg.sender, address(0xdead), amount);
         lastMessage = CctpMessage.encode(
             CctpMessage.Burn({
@@ -155,8 +144,7 @@ contract MockTokenMessengerV2 is ITokenMessengerV2 {
                 amount: amount,
                 messageSender: CctpMessage.toBytes32(msg.sender),
                 maxFee: maxFee,
-                feeExecuted: 0,
-                hookData: hookData
+                feeExecuted: 0
             })
         );
     }

@@ -3,8 +3,8 @@
 //!
 //! A `redeemMany` that paid anything pays the operator share in the same
 //! transaction: one USDC `Transfer` from the pool to the operator, the exact
-//! net income. The pool keeps the rest as the pending protocol share, which
-//! `PaymentPool.pending(operator)` reports until a sweep. The node's settlement
+//! net income. The pool keeps the rest as the protocol share, one total over all
+//! operators that `PaymentPool.unsweptFees()` reports until a sweep. The node's settlement
 //! ledger decodes its own receipts with it, and `decdn node earnings --address`
 //! decodes the receipts of the transfers it finds on chain, so the two tables
 //! agree.

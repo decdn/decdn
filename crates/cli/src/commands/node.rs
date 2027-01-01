@@ -185,10 +185,6 @@ pub async fn node_dispatch(
         cli::NodeCommand::Status(s) => status(s, global_config).await,
         cli::NodeCommand::Lanes(c) => lanes(c, global_config).await,
         cli::NodeCommand::Earnings(e) => earnings(e, global_config).await,
-        cli::NodeCommand::Sweep(s) => crate::commands::sweep::sweep(s, global_config).await,
-        cli::NodeCommand::ReceiveSweeps(r) => {
-            crate::commands::sweep::receive_sweeps(r, global_config).await
-        }
         cli::NodeCommand::Evict(e) => evict(e, global_config).await,
         cli::NodeCommand::Reload(r) => reload(r, global_config).await,
         cli::NodeCommand::Drain(d) => drain(d, global_config).await,
@@ -886,30 +882,15 @@ pub(crate) fn write_earnings(
     Ok(())
 }
 
-/// One pool's line of [`write_earnings`]: what its settlements paid, and the
-/// protocol share it holds for `decdn node sweep`.
+/// One pool's line of [`write_earnings`]: what its settlements paid.
 fn write_pool_earnings(
     w: &mut impl io::Write,
     pool: &decdn_common::admin::PoolEarnings,
 ) -> io::Result<()> {
     let settled = &pool.settled;
-    let share = match &pool.protocol_share {
-        None => "protocol share unknown".to_owned(),
-        Some(share) => {
-            let ready = if share.pending_micro_usdc > 0 {
-                " (ready: decdn node sweep)"
-            } else {
-                ""
-            };
-            format!(
-                "protocol share {} USDC pending{ready}",
-                format_usdc(share.pending_micro_usdc),
-            )
-        }
-    };
     writeln!(
         w,
-        "pool {}: net {} USDC, gross {} USDC over {} settlements; {share}",
+        "pool {}: net {} USDC, gross {} USDC over {} settlements",
         pool.pool,
         format_usdc(settled.net_micro_usdc),
         format_usdc(settled.gross_micro_usdc),

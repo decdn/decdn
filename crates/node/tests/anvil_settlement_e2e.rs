@@ -15,7 +15,7 @@
 //!      and the serve handler registers a lane from that capability and persists a
 //!      genuine client-signed voucher. The seller redeemer then submits `redeem`;
 //!      the contract's `ECDSA.recover` accepts the normalized voucher signature,
-//!      `getWatermark` advances, and the operator's `pending` sweep grows.
+//!      `getWatermark` advances, and the pool's unswept fee total grows.
 //!   2. **Live receipt decode.** The [`PoolSettlementService`] redeemer decodes
 //!      its own `redeemMany` receipt against a live RPC (`PoolRedeemed` drives
 //!      the paid watermark that gates redemption).
@@ -40,8 +40,8 @@
 //!    pointed at the anvil RPC.
 //! 4. Seller path — a buyer opens a pool on-chain, runs a real iroh paid-delivery
 //!    roundtrip carrying its self-capability so a genuine voucher is produced, and
-//!    the redeemer's `redeem` lands: `getWatermark` advances and the operator's
-//!    `pending` sweep grows.
+//!    the redeemer's `redeem` lands: `getWatermark` advances and the pool's
+//!    unswept fee total grows.
 //! 5. Buyer path — a [`BuyerPoolService`] opens a pool, delivers over the
 //!    service-produced context, tops the pool up, then closes + reclaims after the
 //!    grace window, asserting the full deposit refunds and the record drops.
@@ -578,14 +578,14 @@ async fn run_e2e() -> anyhow::Result<()> {
     // pointed at it: the governance suite, then the payment pool.
     let usdc_addr = deploy_mock_usdc(&admin, &contracts).await?;
     let cctp = anvil_deploy::deploy_loopback_cctp(&admin, &contracts).await?;
-    run_deploy_script(&contracts, &rpc_url, (usdc_addr, cctp), node_addr).await?;
+    run_deploy_script(&contracts, &rpc_url, usdc_addr, node_addr).await?;
     let (operator_registry, token) = read_manifest(&manifest)?;
-    let receiver = anvil_deploy::manifest_contract(&manifest, "CctpSweepReceiver")?;
+    let fee_router = anvil_deploy::manifest_contract(&manifest, "FeeRouter")?;
     let payment_pool = anvil_deploy::deploy_payment_pool(
         &contracts,
         &rpc_url,
         (DEPLOYER_KEY, DEPLOYER_ADDR),
-        (usdc_addr, cctp, receiver),
+        (usdc_addr, cctp, fee_router),
         &payment_manifest,
     )
     .await?;
@@ -787,7 +787,7 @@ async fn run_e2e() -> anyhow::Result<()> {
     // SELLER PATH — the `client` account opens a pool, delivers one paid stream
     // carrying its self-capability (producing a genuine voucher), and the
     // redeemer redeems it. Assert the on-chain watermark advances and the byte
-    // delta is credited to the operator's pending sweep.
+    // delta is credited to the pool's unswept fee total.
     // ============================================================
     // `openPool` takes the pool's own `uint64` USDC width.
     let deposit = DEPOSIT_MICRO_USDC;
@@ -893,13 +893,13 @@ async fn run_e2e() -> anyhow::Result<()> {
     );
 
     // Protocol share: the redeem credited the protocol's USDC share to the
-    // operator's pending sweep (`pending(operator)`), which a sweep carries to
+    // pool's fee total (`unsweptFees()`), which a sweep carries to
     // the governance chain's `FeeRouter`. Which voucher the single redeem
     // lands on is timing-dependent, so assert it grew, not an exact value.
-    let pending = pool_read.pending(node_addr).call().await?;
+    let unswept = pool_read.unsweptFees().call().await?;
     anyhow::ensure!(
-        pending > U256::ZERO,
-        "PaymentPool.pending did not credit the operator's protocol share: {pending}"
+        unswept > U256::ZERO,
+        "PaymentPool.unsweptFees did not credit the protocol share: {unswept}"
     );
 
     // ------------------------------------------------------------
@@ -1565,7 +1565,7 @@ async fn deploy_mock_usdc<P: Provider>(provider: &P, contracts: &Path) -> anyhow
 async fn run_deploy_script(
     contracts: &Path,
     rpc_url: &str,
-    (usdc, cctp): (Address, Address),
+    usdc: Address,
     initial_token_holder: Address,
 ) -> anyhow::Result<()> {
     for attempt in 1..=DEPLOY_ATTEMPTS {
@@ -1583,8 +1583,6 @@ async fn run_deploy_script(
                 DEPLOYER_ADDR,
             ])
             .env("USDC_ADDRESS", usdc.to_string())
-            .env("CCTP_MESSAGE_TRANSMITTER", cctp.to_string())
-            .env("CCTP_TOKEN_MESSENGER", cctp.to_string())
             .env("INITIAL_TOKEN_HOLDER", initial_token_holder.to_string())
             .env("EMERGENCY_MULTISIG", DEPLOYER_ADDR)
             .env("FOUNDATION", DEPLOYER_ADDR)

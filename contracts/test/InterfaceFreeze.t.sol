@@ -3,9 +3,20 @@ pragma solidity 0.8.28;
 
 import { Test } from "forge-std/Test.sol";
 
+import { FeeRouter } from "../src/FeeRouter.sol";
 import { PaymentPool } from "../src/PaymentPool.sol";
 
-/// @title InterfaceFreezeTest — public-surface stability snapshot for
+/// @title FeeRouterInterfaceFreezeTest — pins the two `FeeRouter` functions a
+///        party that moves the service fee calls (ADR 016 § Bridge variants).
+contract FeeRouterInterfaceFreezeTest is Test {
+    function test_feeRouter_abiFrozen() public view {
+        FeeRouter r = FeeRouter(address(0));
+        assertEq(r.forward.selector, bytes4(keccak256("forward()")), "forward");
+        assertEq(r.feeRecipient.selector, bytes4(keccak256("feeRecipient()")), "feeRecipient");
+    }
+}
+
+/// @title PaymentPoolInterfaceFreezeTest — public-surface stability snapshot for
 ///        `PaymentPool` (ADR 003). Each assertion pins a function's
 ///        compiler-derived selector to its canonical signature string; any
 ///        signature drift on this surface flips the selector and fails the
@@ -34,8 +45,8 @@ contract PaymentPoolInterfaceFreezeTest is Test {
         );
         assertEq(p.closePool.selector, bytes4(keccak256("closePool(bytes32)")), "closePool");
         assertEq(p.reclaim.selector, bytes4(keccak256("reclaim(bytes32)")), "reclaim");
-        assertEq(p.sweep.selector, bytes4(keccak256("sweep(address[])")), "sweep");
-        assertEq(p.pending.selector, bytes4(keccak256("pending(address)")), "pending");
+        assertEq(p.sweep.selector, bytes4(keccak256("sweep()")), "sweep");
+        assertEq(p.unsweptFees.selector, bytes4(keccak256("unsweptFees()")), "unsweptFees");
         assertEq(p.pause.selector, bytes4(keccak256("pause()")), "pause");
         assertEq(p.unpause.selector, bytes4(keccak256("unpause()")), "unpause");
 
@@ -60,7 +71,7 @@ contract PaymentPoolInterfaceFreezeTest is Test {
         assertEq(p.operatorBps.selector, bytes4(keccak256("operatorBps()")), "operatorBps");
         assertEq(p.minDeposit.selector, bytes4(keccak256("minDeposit()")), "minDeposit");
         assertEq(p.pauser.selector, bytes4(keccak256("pauser()")), "pauser");
-        assertEq(p.MAX_SWEEP_BATCH.selector, bytes4(keccak256("MAX_SWEEP_BATCH()")), "MAX_SWEEP_BATCH");
+        assertEq(p.MIN_SWEEP.selector, bytes4(keccak256("MIN_SWEEP()")), "MIN_SWEEP");
         assertEq(p.tokenMessenger.selector, bytes4(keccak256("tokenMessenger()")), "tokenMessenger");
         assertEq(p.sweepRecipient.selector, bytes4(keccak256("sweepRecipient()")), "sweepRecipient");
         assertEq(p.sweepDomain.selector, bytes4(keccak256("sweepDomain()")), "sweepDomain");

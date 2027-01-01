@@ -4,7 +4,6 @@ pragma solidity 0.8.28;
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 import { BaseProtocolDeploy } from "./BaseProtocolDeploy.s.sol";
-import { IMessageTransmitterV2 } from "../src/interfaces/ICctpV2.sol";
 
 /// @title DeployProtocol — production v3 contract surface deployer (issue #694)
 /// @notice Single `forge script` entry point that deploys every production
@@ -18,13 +17,13 @@ import { IMessageTransmitterV2 } from "../src/interfaces/ICctpV2.sol";
 ///
 /// @dev    This is the governance-chain deploy. Each payment chain deploys its
 ///         `PaymentPool` with `DeployPaymentPool.s.sol`, pointed at the
-///         `CctpSweepReceiver` this script deploys.
+///         `FeeRouter` this script deploys. CCTP refuses a burn to its own
+///         chain, so a payment chain that uses Circle's CCTP is never this
+///         chain. This suite itself calls no CCTP contract.
 ///
 ///         Required env vars:
 ///           - `USDC_ADDRESS`              — governance-chain USDC (e.g. Ethereum
 ///                                            Sepolia USDC `0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238`)
-///           - `CCTP_MESSAGE_TRANSMITTER`  — local CCTP V2 `MessageTransmitterV2`
-///           - `CCTP_TOKEN_MESSENGER`      — local CCTP V2 `TokenMessengerV2`
 ///           - `EMERGENCY_MULTISIG`        — 3-of-5 multisig per ADR 009
 ///           - `FOUNDATION`                — holder of `FOUNDATION_ROLE`, the
 ///                                            legal representative's multisig
@@ -39,7 +38,7 @@ import { IMessageTransmitterV2 } from "../src/interfaces/ICctpV2.sol";
 ///           - `LAUNCH_K`                  — launch burn share per Mbps per epoch,
 ///                                            18 decimals (ADR 042 § k); no default
 ///           - `FEE_RECIPIENT`             — the address `FeeRouter` pays every
-///                                            deposit; no default. The deploy
+///                                            fee; no default. The deploy
 ///                                            reverts `FeeRecipientRequired` when
 ///                                            it is zero and `FeeRecipientIsTimelock`
 ///                                            when it names the TimelockController
@@ -120,8 +119,6 @@ contract DeployProtocol is BaseProtocolDeploy {
 
     function _readConfig() internal view returns (DeployConfig memory cfg) {
         cfg.usdc = IERC20(vm.envAddress("USDC_ADDRESS"));
-        cfg.cctpMessageTransmitter = IMessageTransmitterV2(vm.envAddress("CCTP_MESSAGE_TRANSMITTER"));
-        cfg.cctpTokenMessenger = vm.envAddress("CCTP_TOKEN_MESSENGER");
         cfg.emergencyMultisig = vm.envAddress("EMERGENCY_MULTISIG");
         cfg.foundation = vm.envAddress("FOUNDATION");
         cfg.initialTokenHolder = vm.envAddress("INITIAL_TOKEN_HOLDER");
@@ -187,7 +184,6 @@ contract DeployProtocol is BaseProtocolDeploy {
         string memory path = _manifestPath();
 
         string memory contracts = "contracts";
-        vm.serializeAddress(contracts, "CctpSweepReceiver", address(d.sweepReceiver));
         vm.serializeAddress(contracts, "ContentBlacklist", address(d.blacklist));
         vm.serializeAddress(contracts, "DecdnGovernor", address(d.governor));
         vm.serializeAddress(contracts, "FeeRouter", address(d.router));
@@ -204,8 +200,6 @@ contract DeployProtocol is BaseProtocolDeploy {
         // bootstrap multisig holding the Timelock's PROPOSER_ROLE/CANCELLER_ROLE
         // until it transitions. It never holds GOVERNANCE_ROLE on the targets.
         vm.serializeAddress(deps, "bootstrapMultisig", cfg.bootstrapMultisig);
-        vm.serializeAddress(deps, "cctpMessageTransmitter", address(cfg.cctpMessageTransmitter));
-        vm.serializeAddress(deps, "cctpTokenMessenger", cfg.cctpTokenMessenger);
         vm.serializeAddress(deps, "emergencyMultisig", cfg.emergencyMultisig);
         vm.serializeAddress(deps, "foundation", cfg.foundation);
         string memory depsJson = vm.serializeAddress(deps, "usdc", address(cfg.usdc));

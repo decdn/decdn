@@ -39,9 +39,9 @@ contract PaymentPoolHandler is Test {
     /// @dev Most pools the handler opens, so the per-action monotonicity scan
     ///      stays cheap.
     uint256 internal constant MAX_POOLS = 12;
-    /// @dev Where `MockTokenMessengerV2.lastMessage` holds the hook data: the
-    ///      148-byte header, then the burn body's 228-byte fixed part.
-    uint256 internal constant HOOK_OFFSET = 148 + 228;
+    /// @dev Where `MockTokenMessengerV2.lastMessage` holds the burn amount: the
+    ///      148-byte header, then 68 bytes into the burn body.
+    uint256 internal constant AMOUNT_OFFSET = 148 + 68;
 
     PaymentPool internal pool;
     /// @dev `pool.pauser()`, read once: a view call between `expectRevert`
@@ -245,7 +245,7 @@ contract PaymentPoolHandler is Test {
             _batches(poolSeed, provider, actorSeed, capSeed, voucherSeed);
 
         uint256 usdcBefore = usdc.balanceOf(provider);
-        uint256 pendingBefore = pool.pending(provider);
+        uint256 feesBefore = pool.unsweptFees();
         uint64[] memory redeemedBefore = new uint64[](batches.length);
         for (uint256 g = 0; g < batches.length; g++) {
             redeemedBefore[g] = pool.getPool(batches[g].poolId).totalRedeemed;
@@ -285,7 +285,7 @@ contract PaymentPoolHandler is Test {
             bool moved = pool.getPool(batches[g].poolId).totalRedeemed != redeemedBefore[g];
             if (moved && !_redeemable(batches[g].poolId)) ghostPaidWhenClosed = true;
         }
-        _checkRedeemPayout(provider, paid, returned, usdcBefore, pendingBefore);
+        _checkRedeemPayout(provider, paid, returned, usdcBefore, feesBefore);
 
         if (returned != 0) paidRedemptions++;
         if (batches.length == 2) multiPoolBatches++;
@@ -293,19 +293,19 @@ contract PaymentPoolHandler is Test {
     }
 
     /// @dev `redeemMany` returns exactly what the lanes were paid; the
-    ///      provider receives `operatorBps` of it, and `pending` accrues the
+    ///      provider receives `operatorBps` of it, and the fee total takes the
     ///      rest.
     function _checkRedeemPayout(
         address provider,
         uint256 paid,
         uint256 returned,
         uint256 usdcBefore,
-        uint256 pendingBefore
+        uint256 feesBefore
     ) internal {
         uint256 share = paid * pool.operatorBps() / 10_000;
         if (
             returned != paid || usdc.balanceOf(provider) != usdcBefore + share
-                || pool.pending(provider) != pendingBefore + (paid - share)
+                || pool.unsweptFees() != feesBefore + (paid - share)
         ) ghostRecipientMismatch = true;
     }
 
@@ -382,45 +382,24 @@ contract PaymentPoolHandler is Test {
         r.authBefore = pool.getAuthorization(poolId, r.signer);
     }
 
-    /// @notice Sweep a non-empty subset of the operators, picked by the bits
-    ///         of `mask`. The bridge payload must carry the pending share of
-    ///         each swept operator that has a pending share, as it stood
-    ///         before the sweep, in batch order.
-    function sweep(uint256 mask) external checked {
-        mask = bound(mask, 1, 2 ** _providers.length - 1);
-        address[] memory ops = new address[](_providers.length);
-        PaymentPoolBase.SweepShare[] memory found = new PaymentPoolBase.SweepShare[](_providers.length);
-        uint256 n = 0;
-        uint256 k = 0;
-        uint256 total = 0;
-        for (uint256 i = 0; i < _providers.length; i++) {
-            if ((mask / 2 ** i) % 2 == 1) {
-                address op = _providers[i];
-                ops[n++] = op;
-                uint256 amount = pool.pending(op);
-                total += amount;
-                if (amount != 0) found[k++] = PaymentPoolBase.SweepShare(op, amount);
-            }
-        }
-        address[] memory batch = new address[](n);
-        for (uint256 i = 0; i < n; i++) {
-            batch[i] = ops[i];
-        }
-        if (total == 0) {
-            vm.expectRevert(PaymentPoolBase.NothingToSweep.selector);
-            pool.sweep(batch);
+    /// @notice Sweep the fee total. Below the minimum it reverts. At or above
+    ///         it, one burn carries the whole total and the total restarts at
+    ///         zero.
+    function sweep() external checked {
+        uint256 total = pool.unsweptFees();
+        uint256 min = pool.MIN_SWEEP();
+        if (total < min) {
+            vm.expectRevert(abi.encodeWithSelector(PaymentPoolBase.BelowMinSweep.selector, total, min));
+            pool.sweep();
             return;
         }
-        pool.sweep(batch);
+        uint256 held = usdc.balanceOf(address(pool));
+        pool.sweep();
         sweeps++;
-
-        PaymentPoolBase.SweepShare[] memory want = new PaymentPoolBase.SweepShare[](k);
-        for (uint256 i = 0; i < k; i++) {
-            want[i] = found[i];
-        }
-        if (keccak256(_hookData(messenger.lastMessage())) != keccak256(abi.encode(want))) {
-            ghostRecipientMismatch = true;
-        }
+        if (
+            _sentAmount(messenger.lastMessage()) != total || usdc.balanceOf(address(pool)) != held - total
+                || pool.unsweptFees() != 0
+        ) ghostRecipientMismatch = true;
     }
 
     function closePool(uint256 poolSeed) external checked {
@@ -531,11 +510,11 @@ contract PaymentPoolHandler is Test {
         return _paused && block.timestamp <= pool.pauseDeadline();
     }
 
-    /// @dev The hook data of a `MockTokenMessengerV2` burn message.
-    function _hookData(bytes memory m) internal pure returns (bytes memory out) {
-        out = new bytes(m.length - HOOK_OFFSET);
-        for (uint256 i = 0; i < out.length; i++) {
-            out[i] = m[HOOK_OFFSET + i];
+    /// @dev The burn amount of a `MockTokenMessengerV2` message.
+    function _sentAmount(bytes memory m) internal pure returns (uint256 amount) {
+        uint256 at = AMOUNT_OFFSET + 32;
+        assembly ("memory-safe") {
+            amount := mload(add(m, at))
         }
     }
 
@@ -755,7 +734,7 @@ contract PaymentPoolHandler is Test {
 
 /// @title PaymentPool invariants
 /// @notice The pool holds exactly every live pool's unspent deposit plus
-///         the unswept protocol share accrued under every operator; each
+///         the unswept fee total; each
 ///         pool's redeemed total is what its signers spent and its lanes were
 ///         paid; no pool pays out more than its deposit and no signer more
 ///         than its cap; a capability from the owner or a valid issuer sets
@@ -791,6 +770,7 @@ contract PaymentPoolInvariantTest is Test {
             disputeWindow_: DISPUTE_WINDOW,
             operatorBps_: OPERATOR_BPS,
             minDeposit_: 0,
+            minSweep_: 25e6,
             pauser_: address(0xDEAD)
         });
         handler = new PaymentPoolHandler(pool, usdc, messenger);
@@ -815,7 +795,7 @@ contract PaymentPoolInvariantTest is Test {
         assertEq(pool.paused(), handler.isPaused(), "the pause differs from its sunset model");
     }
 
-    function invariant_balanceEqualsLiveDepositsAndPending() public view {
+    function invariant_balanceEqualsLiveDepositsAndFees() public view {
         _assertGhosts();
         bytes32[] memory ids = handler.poolIds();
         uint256 owed;
@@ -823,11 +803,7 @@ contract PaymentPoolInvariantTest is Test {
             PaymentPoolBase.Pool memory p = pool.getPool(ids[i]);
             if (p.status != PaymentPoolBase.Status.Closed) owed += p.deposit - p.totalRedeemed;
         }
-        address[] memory ops = handler.providers();
-        for (uint256 i = 0; i < ops.length; i++) {
-            owed += pool.pending(ops[i]);
-        }
-        assertEq(usdc.balanceOf(address(pool)), owed);
+        assertEq(usdc.balanceOf(address(pool)), owed + pool.unsweptFees());
     }
 
     function invariant_redeemedWithinDeposit() public view {

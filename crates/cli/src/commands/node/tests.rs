@@ -1154,8 +1154,7 @@ mod earnings {
         }
     }
 
-    /// Each pool gets a line: what its settlements paid and the protocol
-    /// share waiting for `decdn node sweep`.
+    /// Each pool gets a line: what its settlements paid.
     #[test]
     fn write_earnings_renders_one_line_per_pool() {
         let mut resp = response();
@@ -1163,40 +1162,22 @@ mod earnings {
             decdn_common::admin::PoolEarnings {
                 pool: "eip155:84532:0xb0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0".to_owned(),
                 settled: period(COVERED_FROM, 600_000, 2),
-                protocol_share: Some(decdn_common::admin::ProtocolShare {
-                    pending_micro_usdc: 1_500_000,
-                }),
             },
             decdn_common::admin::PoolEarnings {
                 pool: "eip155:421614:0xc0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0".to_owned(),
                 settled: period(COVERED_FROM, 0, 0),
-                protocol_share: None,
-            },
-            decdn_common::admin::PoolEarnings {
-                pool: "eip155:8453:0xd0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0".to_owned(),
-                settled: period(COVERED_FROM, 0, 0),
-                protocol_share: Some(decdn_common::admin::ProtocolShare {
-                    pending_micro_usdc: 0,
-                }),
             },
         ];
         let s = render(&resp);
         let lines: Vec<&str> = s.lines().collect();
-        let first = lines.get(7).copied().unwrap_or_default();
-        assert!(
-            first.starts_with("pool eip155:84532:0xb0b0")
-                && first.contains("net 0.600000 USDC")
-                && first.contains("gross 1.000000 USDC")
-                && first.contains("protocol share 1.500000 USDC pending")
-                && first.contains("ready: decdn node sweep"),
-            "{first}"
-        );
-        let second = lines.get(8).copied().unwrap_or_default();
-        assert!(second.contains("protocol share unknown"), "{second}");
-        let third = lines.get(9).copied().unwrap_or_default();
-        assert!(
-            third.ends_with("protocol share 0.000000 USDC pending"),
-            "an empty share has nothing to sweep: {third}"
+        assert_eq!(
+            lines.get(7..).unwrap_or_default(),
+            [
+                "pool eip155:84532:0xb0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0: \
+                 net 0.600000 USDC, gross 1.000000 USDC over 2 settlements",
+                "pool eip155:421614:0xc0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0: \
+                 net 0.000000 USDC, gross 0.000000 USDC over 0 settlements",
+            ]
         );
     }
 

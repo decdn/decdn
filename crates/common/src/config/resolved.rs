@@ -92,9 +92,6 @@ pub struct ResolvedBlockchain {
     /// The payment chains in configured order. Successful resolution yields
     /// at least one, each with at least one pool, and no pool twice.
     pub payment_chains: Vec<ResolvedPaymentChain>,
-    /// Governance-chain `CctpSweepReceiver` contract address, when configured.
-    /// Read only by the CLI command that submits attested sweeps.
-    pub cctp_sweep_receiver_address: Option<String>,
     /// `OperatorRegistry` contract address.
     pub operator_registry_address: String,
     /// `OriginAssignment` contract address. `Some` only when the operator opts

@@ -39,7 +39,7 @@ Key parameters:
 
 - **Payment quantum.** `chunk_bytes` = 1 MiB delivered per meter tick, a fixed constant ([Chunk Cadence](#chunk-cadence)). A tick is a released hash-chain preimage, not a signature: one signed voucher opens a 255-chunk chain and a second closes it, so signatures are O(1) per transfer.
 - **Minimum deposit.** The immutable `minDeposit`, dormant at 0 in the reference deployment. Deposit sizing is node-informed policy ([Deposit Economics](#deposit-economics)).
-- **Fee routing.** Each redemption pays the operator `operatorBps` (90% in the reference deployment) in the same transaction. The remainder is the service fee. It accrues in the pool, and a sweep sends it to the governance-chain `FeeRouter`, which pays all of it to the fee recipient ([ADR 026 § Fee split](026-tokenomics.md#fee-split), [FeeRouter Integration](#feerouter-integration)).
+- **Fee routing.** Each redemption pays the operator `operatorBps` (90% in the reference deployment) in the same transaction. The remainder is the service fee. It accrues in the pool, and a sweep sends it to the governance-chain `FeeRouter`, which forwards all of it to the fee recipient ([ADR 026 § Fee split](026-tokenomics.md#fee-split), [FeeRouter Integration](#feerouter-integration)).
 - **No fee discount.** The payment contract has no fee-discount mechanic. An operator's TOKEN pays only for participation ([ADR 042 § The burn](042-participation-and-capacity-burn.md#the-burn)). TOKEN is not used for delivery payments.
 
 ### Capability delegation
@@ -333,7 +333,7 @@ The chain adds no storage: `chainIndex` and `preimage` are calldata that the con
 
 **Rollover is safe because payment is cumulative.** A node refuses a voucher that folds less than the index it has verified ([Chain length and rollover](#chain-length-and-rollover)), so it never holds a retired chain alongside a live one. Redeeming a superseded chain after a newer one pays 0.
 
-**Batch settlement.** A group names its pool once, so its status gate, its `totalRedeemed` write and its one `PoolRedeemed` event are per pool, not per lane. Every voucher pays `msg.sender`, so after every group the call pays `msg.sender` its `operatorBps` share of the batch total once and adds the rest to `pending[msg.sender]`. An all-empty batch writes nothing.
+**Batch settlement.** A group names its pool once, so its status gate, its `totalRedeemed` write and its one `PoolRedeemed` event are per pool, not per lane. Every voucher pays `msg.sender`, so after every group the call pays `msg.sender` its `operatorBps` share of the batch total once and adds the rest to the fee total `unsweptFees`. An all-empty batch writes nothing.
 
 **A bad claim is rejected, not reverted.** The call skips an invalid entry and reports it in one `ClaimsRejected(provider, items[])` event, each item `{poolId, index, reason}` in input order. `index` is the position in the `vouchers` of the group. A wrong field changes the key that a voucher recovers to, so the position, not the signer, tells the node which claim failed. The reasons:
 
@@ -551,12 +551,12 @@ The `PaymentPool` contract holds payment-token pools on a payment chain. The USD
 | Issuers | `setIssuer(poolId, issuer)` | Owner-only. Make `issuer` active (`issuerValidUntil = type(uint64).max`). Also re-activates a revoked issuer. Emits `IssuerSet`. |
 | Issuers | `revokeIssuer(poolId, issuer)` | Owner-only. Set an active issuer's `issuerValidUntil` to `block.timestamp + disputeWindow`. Reverts `IssuerNotActive` otherwise. Emits `IssuerRevoked`. |
 | Lifecycle | `redeemMany(batches[])` | The sole redemption entry point ([Redemption and Close](#redemption-and-close)). Returns the total paid. |
-| Lifecycle | `sweep(operators[])` | Permissionless. Sends the pending protocol share of 1 to `MAX_SWEEP_BATCH` (32) operators in one CCTP transfer ([FeeRouter Integration](#feerouter-integration)). |
+| Lifecycle | `sweep()` | Permissionless. Sends the whole fee total in one CCTP transfer. Reverts `BelowMinSweep` while the total is below `MIN_SWEEP` ([FeeRouter Integration](#feerouter-integration)). |
 | Lifecycle | `closePool(poolId)` | Owner-only. Start the grace window. Emits `PoolCloseInitiated`. |
 | Lifecycle | `reclaim(poolId)` | Any caller, after the grace window. Refund `deposit − totalRedeemed` to the owner. Emits `PoolReclaimed`. |
 | View | `getPool(poolId)`, `getAuthorization(poolId, signer)`, `getWatermark(poolId, signer, provider)` and their batch forms | Read pool, signer and lane state. [ADR 016 § Off-Chain Read API](016-contract-interactions.md#off-chain-read-api-client--node-bootstrap) lists the batch reads. |
 | View | `issuerValidUntil(poolId, issuer)`, `isIssuer(poolId, issuer)`, `getIssuers(poolIds[], issuers[])` | Issuer state: `type(uint64).max` while active, `0` if never set. |
-| View | `pending(operator)`, `minDeposit()` | The unswept protocol share of `operator`, and the immutable minimum deposit. |
+| View | `unsweptFees()`, `MIN_SWEEP()`, `minDeposit()` | The unswept protocol share of all operators, the immutable minimum for one sweep, and the immutable minimum deposit. |
 
 `PaymentPool` has no governance, no roles and no setter. Every state-mutating function that makes an external call is `nonReentrant` and follows checks-effects-interactions. `pause()` by the immutable `pauser` blocks `openPool` and `topUp` only, and expires after 365 days ([ADR 016 § Access Control Matrix](016-contract-interactions.md#access-control-matrix)).
 
@@ -564,9 +564,9 @@ A node tracks the paid side of each lane from the `PoolRedeemed` events in the r
 
 #### Initial deployment values
 
-The constructor takes `(usdc, tokenMessenger, sweepRecipient, sweepDomain, disputeWindow, operatorBps, minDeposit, pauser)`, every one immutable. It rejects a zero address among `(usdc, tokenMessenger, sweepRecipient, pauser)` and an `operatorBps` above 10000. `sweepRecipient` is the governance-chain `CctpSweepReceiver` and `sweepDomain` its CCTP domain ([ADR 016 § Bridge adapters](016-contract-interactions.md#bridge-adapters)).
+The constructor takes `(usdc, tokenMessenger, sweepRecipient, sweepDomain, disputeWindow, operatorBps, minDeposit, minSweep, pauser)`, every one immutable. It rejects a zero address among `(usdc, tokenMessenger, sweepRecipient, pauser)`, an `operatorBps` above 10000 and a zero `minSweep`. `sweepRecipient` is the governance-chain `FeeRouter` and `sweepDomain` its CCTP domain ([ADR 016 § Bridge variants](016-contract-interactions.md#bridge-variants)).
 
-Reference deployment values: `disputeWindow` is **172800 seconds (48 hours)**, `operatorBps` is **9000** (90%), and `minDeposit` is **0**. Governance cannot change any of them.
+Reference deployment values: `disputeWindow` is **172800 seconds (48 hours)**, `operatorBps` is **9000** (90%), `minDeposit` is **0**, and `MIN_SWEEP` is **25000000** (25 USDC). A testnet deployment can set a lower `MIN_SWEEP`. Governance cannot change any of them.
 
 **Rate bound.** The wire constant `MAX_RATE_PER_MB` = 1000 base units per MB (~$1/GB; [ADR 005](005-protocol.md#adr-005-wire-protocol)) is the upper bound honest requesters reject above. The expected market rate is 10 USDC base units per MB ($0.01/GB).
 
@@ -586,8 +586,7 @@ An owner, or a colluding sequencer or validator group, calls `closePool` and cen
 | `ClaimsRejected` | `redeemMany` | `provider` | `items[]`: one `{poolId, index, reason}` per rejected entry; `index` is zero for `PoolClosed` |
 | `PoolCloseInitiated` | `closePool` | `poolId`, `owner` | `disputeDeadline` |
 | `PoolReclaimed` | `reclaim` | `poolId`, `owner` | `ownerRefund` |
-| `Swept` | `sweep` | `operator` | `usdc`; one per operator in the batch |
-| `SweepSent` | `sweep` | | `usdc` (batch total), `maxFee` |
+| `SweepSent` | `sweep` | | `amount` (the whole fee total), `maxFee` |
 
 `signer` rides in the `lanes` array rather than a topic, so one event carries a whole group. An operator filters `PoolRedeemed` on its `provider` address to list every lane it is paid on.
 
@@ -601,9 +600,11 @@ The pool enforces no price floor and reads no byte count. It settles each vouche
 
 ### FeeRouter Integration
 
-The pool and the governance-chain `FeeRouter` meet through a sweep. The pool pays the operator its share on the payment chain. `FeeRouter` receives the protocol share on the governance chain and pays all of it to the fee recipient in the same call. The split lives in [ADR 026 § Fee split](026-tokenomics.md#fee-split). The `IFeeRouter` interface is canonical in [ADR 016 § Contract: FeeRouter](016-contract-interactions.md#contract-feerouter).
+The pool and the governance-chain `FeeRouter` meet through a sweep. The pool pays the operator its share on the payment chain. `FeeRouter` receives the protocol share on the governance chain, and its `forward()` pays all of it to the fee recipient. The split lives in [ADR 026 § Fee split](026-tokenomics.md#fee-split). The `IFeeRouter` interface is canonical in [ADR 016 § Contract: FeeRouter](016-contract-interactions.md#contract-feerouter).
 
-**The sweep.** `sweep(operators[])` is permissionless. It skips an operator with no pending share (a repeated operator reads zero after its first entry), so a sweep that lists another operator never reverts the batch. The batch total must be non-zero, and the pool sets no floor on it. The sweep resets each `pending[operator]` before the external call. It calls CCTP V2 `depositForBurnWithHook` once for the total, with standard finality, with `mintRecipient` and `destinationCaller` set to `sweepRecipient`, and with `hookData = abi.encode(SweepShare[])`, one `(operator, amount)` entry per swept operator in input order. It sets `maxFee` to the messenger's `getMinFeeAmount(total)` at call time, or 0 when the messenger does not expose it. The pool reads the fee at each sweep, so an immutable pool keeps sweeping if Circle adds a fee. A sweep earns no vote weight, so any party can send it. Many small operators share one governance-chain receive in one batch. Circle can cap one burn. A sweep over that cap reverts and its shares stay in the pool, so operators sweep often and split a refused batch.
+**The sweep.** `sweep()` is permissionless. It sends the whole fee total, and it reverts while the total is below `MIN_SWEEP`. It resets the total before the external call. It calls CCTP V2 `depositForBurn` once, with standard finality, with `mintRecipient` set to `sweepRecipient`, and with a zero `destinationCaller`, so any account can receive the message. It sets `maxFee` to the messenger's `getMinFeeAmount(total)` at call time, or 0 when the messenger does not expose it. The pool reads the fee at each sweep, so an immutable pool keeps sweeping if Circle adds a fee. A sweep earns no vote weight, so any party can send it.
+
+The fee accumulates on the payment chain between sweeps. The fee recipient can wait for cheap gas on the governance chain before it sweeps, receives and forwards. Any other account can make each call earlier, and pays the gas of that call. Operators earn nothing from a sweep. [ADR 016 § Bridge variants](016-contract-interactions.md#bridge-variants) lists the accepted limits of this path.
 
 **Redemption-path invariants.**
 

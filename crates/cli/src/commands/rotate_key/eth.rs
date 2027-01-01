@@ -789,11 +789,7 @@ pub(crate) fn write_disclosure(
          move to the new address. The node id stays, so the node key on disk keeps serving.",
         p.deposit, p.declared_mbps,
     )?;
-    writeln!(
-        w,
-        "The capacity applies from the next epoch. Sweep and receive the old address's \
-         pending shares first: a share swept for it after the move credits no vote weight.",
-    )?;
+    writeln!(w, "The capacity applies from the next epoch.")?;
     if !p.target_deposit.is_zero() {
         writeln!(
             w,

@@ -541,18 +541,6 @@ fn expand_env_per_field_error_context() -> anyhow::Result<()> {
                 ..Default::default()
             });
         }),
-        ("blockchain.cctp_sweep_receiver_address", |c, v| {
-            c.blockchain = Some(types::BlockchainConfig {
-                cctp_sweep_receiver_address: Some(v.to_string()),
-                ..Default::default()
-            });
-        }),
-        ("blockchain.cctp_iris_url", |c, v| {
-            c.blockchain = Some(types::BlockchainConfig {
-                cctp_iris_url: Some(v.to_string()),
-                ..Default::default()
-            });
-        }),
         ("blockchain.operator_registry_address", |c, v| {
             c.blockchain = Some(types::BlockchainConfig {
                 origin_assignment_address: None,
@@ -1186,8 +1174,7 @@ fn empty_blockchain_cli() -> BlockchainArgs {
 #[test]
 fn split_config_resolves_governance_and_payment_chains() -> anyhow::Result<()> {
     let resolved = resolve_blockchain_toml(&blockchain_toml(&format!(
-        "cctp_sweep_receiver_address = \"{ALT_ADDR_3}\"\n\
-         [[blockchain.payment_chains]]\n\
+        "[[blockchain.payment_chains]]\n\
          rpc_url = \"https://base.example/rpc\"\n\
          chain_id = 84532\n\
          payment_pools = [\"{ALT_ADDR_1}\", \"{ALT_ADDR_2}\"]\n\
@@ -1198,7 +1185,6 @@ fn split_config_resolves_governance_and_payment_chains() -> anyhow::Result<()> {
     )))?;
     anyhow::ensure!(resolved.rpc_url == "https://gov.example/rpc");
     anyhow::ensure!(resolved.chain_id == 11_155_111);
-    anyhow::ensure!(resolved.cctp_sweep_receiver_address.as_deref() == Some(ALT_ADDR_3));
     let one: Address = ALT_ADDR_1.parse()?;
     let two: Address = ALT_ADDR_2.parse()?;
     anyhow::ensure!(

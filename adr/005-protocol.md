@@ -18,7 +18,7 @@ Two core protocols negotiated via ALPN:
 | `cdn/client/v1` | requester ↔ node | Holder discovery and paid blob delivery (client→node, node→node on cache miss). A discovery open is a stream that carries no voucher yet |
 | `cdn/dht/v1` | any node ↔ any node | Kademlia content discovery (FIND_VALUE / STORE / FIND_NODE). See [ADR 022](022-content-discovery.md#adr-022--content-discovery-at-scale) |
 
-There is no protocol-level role for settlement monitoring. Settlement events are public on the payment chain and vote-weight sweeps are public on the governance chain, so anyone may analyze them off-chain.
+There is no protocol-level role for settlement monitoring. Settlement and sweep events are public on the payment chain, and fee forwards are public on the governance chain, so anyone may analyze them off-chain.
 
 Discovery and delivery use one protocol. A requester learns the quote, the proven size and the coverage of a node from the answer to a stream. The requester then pays on that stream, or cancels it ([§ Discovery opens](#discovery-opens)). A DHT lookup ([ADR 022](022-content-discovery.md#adr-022--content-discovery-at-scale)) gives the candidates for those opens.
 

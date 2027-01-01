@@ -388,17 +388,11 @@ export interface SeatView {
   floor_mbps: number;
 }
 
-export interface ProtocolShare {
-  pending_micro_usdc: number;
-}
-
 /** Earnings through one PaymentPool contract. */
 export interface PoolEarnings {
   /** The contract, as a CAIP-10 account. */
   pool: string;
   settled: EarningsPeriod;
-  /** Null when the read failed. */
-  protocol_share: ProtocolShare | null;
 }
 
 export interface BuyerLaneSnapshot {

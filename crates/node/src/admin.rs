@@ -22,9 +22,9 @@ use decdn_common::admin::{
     BuyerPoolsResponse, CACHE_ERROR_CODE, CONFIG_PATH_UNSET_CODE, DHT_POISONED_CODE,
     DHT_UNAVAILABLE_CODE, DrainRequest, DrainResponse, EARNINGS_UNAVAILABLE_CODE, EarningsRequest,
     EarningsResponse, EvictPreview, EvictRequest, EvictResponse, HealthResponse, LaneSnapshot,
-    LanesResponse, POOL_STORE_ERROR_CODE, PendingRedeem, PoolEarnings, ProtocolShare,
-    RELOAD_ERROR_CODE, RecordStoreHealth, ReloadResponse, RepublishHealth, RoutingHealth,
-    StatusResponse, parse_hash_arg,
+    LanesResponse, POOL_STORE_ERROR_CODE, PendingRedeem, PoolEarnings, RELOAD_ERROR_CODE,
+    RecordStoreHealth, ReloadResponse, RepublishHealth, RoutingHealth, StatusResponse,
+    parse_hash_arg,
 };
 use decdn_common::admin_token::AdminToken;
 use decdn_incentive::buyer_pool::BuyerPoolStore;
@@ -52,7 +52,6 @@ use crate::payment_settlement::{RedeemSchedule, capability_expired, unix_now};
 use crate::runtime::RuntimeReloadState;
 
 pub mod pool_owners;
-pub mod protocol_share;
 mod token_guard;
 
 /// Cap concurrent admin connections. The surface is local-operator-only,
@@ -176,28 +175,8 @@ pub struct EarningsHandles {
     /// (`PersistentPoolStateStore::ledger_started_at_unix`): the ledger records
     /// every settlement landed from this time on.
     pub ledger_started_at_unix: u64,
-    /// Every accepted pool, in configuration order, with the source of its
-    /// pending protocol share.
-    pub pools: Vec<EarningsPool>,
-}
-
-/// One accepted pool for `admin_v1_earnings`.
-#[derive(Clone)]
-pub struct EarningsPool {
-    /// The pool.
-    pub deployment: decdn_incentive::Deployment,
-    /// Reads the operator's pending protocol share in the pool. `None` (unit
-    /// tests, hand-built admin states) reports no share.
-    pub share: Option<Arc<dyn protocol_share::ProtocolShareSource>>,
-}
-
-// The trait-object source carries no `Debug` bound; name the pool only.
-impl std::fmt::Debug for EarningsPool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EarningsPool")
-            .field("deployment", &self.deployment)
-            .finish_non_exhaustive()
-    }
+    /// Every accepted pool, in configuration order.
+    pub pools: Vec<decdn_incentive::Deployment>,
 }
 
 // `AdminState` derives `Debug`; the trait objects carry no `Debug` bound, so
@@ -1032,7 +1011,6 @@ impl AdminRpcServer for AdminRpcImpl {
             tracing::error!(error = %message, "admin_v1_earnings load failed");
             ErrorObjectOwned::owned(POOL_STORE_ERROR_CODE, message, None::<()>)
         })?;
-        let shares = protocol_shares(&h.pools, self.state.operator_address).await;
         Ok(build_earnings_response(
             &rows,
             &lanes,
@@ -1041,36 +1019,9 @@ impl AdminRpcServer for AdminRpcImpl {
             req.since_unix,
             &h.schedules,
             h.ledger_started_at_unix,
-            &shares,
+            &h.pools,
         ))
     }
-}
-
-/// Each pool's deployment with `operator`'s pending protocol share, read
-/// concurrently. A pool with no source, no operator, or a failed read reports
-/// no share; the failure is logged, and the rest of the response stands.
-async fn protocol_shares(
-    pools: &[EarningsPool],
-    operator: Option<Address>,
-) -> Vec<(decdn_incentive::Deployment, Option<ProtocolShare>)> {
-    let reads = pools.iter().map(|pool| async move {
-        let share = match (&pool.share, operator) {
-            (Some(source), Some(operator)) => match source.share(operator).await {
-                Ok(share) => Some(share),
-                Err(err) => {
-                    tracing::warn!(
-                        error = %decdn_common::redact::sanitize_err_chain(&err),
-                        pool = %pool.deployment.pool_account(),
-                        "admin_v1_earnings could not read the pending protocol share"
-                    );
-                    None
-                }
-            },
-            _ => None,
-        };
-        (pool.deployment, share)
-    });
-    futures_util::future::join_all(reads).await
 }
 
 /// Seconds in the two fixed `admin_v1_earnings` periods.
@@ -1088,7 +1039,7 @@ const WEEK_SECS: u64 = 7 * DAY_SECS;
 /// landed before this ledger's first open, or by clock skew (the start is
 /// wall-clock time, a row's is block time). The pending section is
 /// [`pending_redeem`]. Each of `pools` gets one [`PoolEarnings`]: the rows of
-/// its deployment summed, and its pending protocol share.
+/// its deployment summed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_earnings_response(
     rows: &[SettlementRecord],
@@ -1098,7 +1049,7 @@ pub(crate) fn build_earnings_response(
     since_unix: Option<u64>,
     schedules: &[RedeemSchedule],
     ledger_started_at_unix: u64,
-    pools: &[(decdn_incentive::Deployment, Option<ProtocolShare>)],
+    pools: &[decdn_incentive::Deployment],
 ) -> EarningsResponse {
     // Only this operator's rows: the ledger outlives an Ethereum key rotation
     // that kept the data directory. With no operator (a hand-built admin
@@ -1129,7 +1080,7 @@ pub(crate) fn build_earnings_response(
         pending: Some(pending_redeem(lanes, operator, now_unix, schedules)),
         pools: pools
             .iter()
-            .map(|(deployment, share)| PoolEarnings {
+            .map(|deployment| PoolEarnings {
                 pool: deployment.pool_account().to_string(),
                 settled: sum_period(
                     covered_from_unix,
@@ -1137,7 +1088,6 @@ pub(crate) fn build_earnings_response(
                         .copied()
                         .filter(|row| row.deployment == *deployment),
                 ),
-                protocol_share: share.clone(),
             })
             .collect(),
     }

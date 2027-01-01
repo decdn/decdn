@@ -1595,10 +1595,9 @@ mod earnings {
         )
     }
 
-    /// Each pool gets its own settled sum and its pending protocol share; a
-    /// pool whose share read failed reports none.
+    /// Each pool gets its own settled sum, and the totals span every pool.
     #[test]
-    fn each_pool_reports_its_settlements_and_protocol_share() {
+    fn each_pool_reports_its_settlements() {
         let first = decdn_incentive::Deployment {
             chain_id: 31_337,
             payment_pool: Address::repeat_byte(0x9c),
@@ -1611,9 +1610,6 @@ mod earnings {
         other.deployment = second;
         let mut all = rows();
         all.push(other);
-        let share = ProtocolShare {
-            pending_micro_usdc: 30,
-        };
         let resp = build_earnings_response(
             &all,
             &[],
@@ -1622,7 +1618,7 @@ mod earnings {
             None,
             &[RedeemSchedule::default()],
             STARTED,
-            &[(first, Some(share.clone())), (second, None)],
+            &[first, second],
         );
         let pools: Vec<_> = resp
             .pools
@@ -1633,7 +1629,6 @@ mod earnings {
                     p.settled.settlements,
                     p.settled.net_micro_usdc,
                     p.settled.gross_micro_usdc,
-                    p.protocol_share.clone(),
                 )
             })
             .collect();
@@ -1644,15 +1639,13 @@ mod earnings {
                     "eip155:31337:0x9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c",
                     3,
                     70,
-                    140,
-                    Some(share)
+                    140
                 ),
                 (
                     "eip155:421614:0x9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d",
                     1,
                     5,
-                    9,
-                    None
+                    9
                 ),
             ]
         );

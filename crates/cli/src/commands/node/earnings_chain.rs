@@ -8,9 +8,7 @@
 //! `redeemMany`; its receipt decodes into one settlement row exactly as the
 //! daemon's ledger decodes its own ([`settlement_from_receipt`]): the net is
 //! the transfer, the gross is `ceil(net × 10000 / operatorBps)`, and the bytes
-//! come from the operator's `PoolRedeemed` lanes in the same receipt. The
-//! pool's `pending(operator)` gives the protocol share that waits for
-//! `decdn node sweep`.
+//! come from the operator's `PoolRedeemed` lanes in the same receipt.
 //!
 //! Period cutoffs are block numbers found per chain by a binary search over
 //! block timestamps, so the cost is a few dozen header reads however many
@@ -20,8 +18,8 @@
 //! The figures cover every settlement from each scan's first block on, so the
 //! response reports the earliest first block's time as `covered_from_unix`.
 //! The header helpers here ([`bounded`], [`block_at_or_after`],
-//! [`print_retry`], [`scan_failed`]) also serve the receipt and sweep commands'
-//! chain reads.
+//! [`print_retry`], [`scan_failed`]) also serve the receipt command's chain
+//! reads.
 
 use std::future::IntoFuture;
 use std::num::NonZeroU64;
@@ -35,7 +33,7 @@ use alloy::rpc::types::Filter;
 use alloy::sol_types::SolEvent;
 use anyhow::Context;
 use decdn_client::session::PaymentPoolChain;
-use decdn_common::admin::{EarningsResponse, PoolEarnings, ProtocolShare};
+use decdn_common::admin::{EarningsResponse, PoolEarnings};
 use decdn_common::cli;
 use decdn_common::config::types::PaymentChainConfig;
 use decdn_common::config::{DEFAULT_GET_LOGS_MAX_BLOCK_SPAN, FileConfig};
@@ -56,7 +54,7 @@ const WEEK_SECS: u64 = 7 * DAY_SECS;
 /// How long one RPC read may take. The read-only provider sets no request
 /// timeout of its own, and an endpoint that accepts the connection but never
 /// answers would otherwise hang the command.
-pub(crate) const RPC_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const RPC_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Await `call` for at most [`RPC_CALL_TIMEOUT`]; an elapsed deadline is an
 /// error naming `what`.
@@ -78,11 +76,11 @@ where
 
 /// One pool a chain scan reads, from the block it starts at.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct ScanTarget {
+struct ScanTarget {
     /// The pool and its payment chain's RPC endpoint.
-    pub(crate) pool: PaymentPoolChain,
+    pool: PaymentPoolChain,
     /// The first block to scan.
-    pub(crate) from_block: u64,
+    from_block: u64,
 }
 
 /// The pools a chain scan reads: `--pool`, else every configured pool, else
@@ -93,7 +91,7 @@ pub(crate) struct ScanTarget {
 ///
 /// No pool resolves, a pool has no RPC endpoint, or no first block is known
 /// for a pool's chain.
-pub(crate) fn scan_targets(
+fn scan_targets(
     select: &cli::PoolSelectArgs,
     from_block: Option<u64>,
     file: &FileConfig,
@@ -219,8 +217,6 @@ pub(super) struct PoolScan {
     /// How many of `rows`, counted from the end, landed in the `--since`
     /// period.
     pub(super) in_since: usize,
-    /// The pending protocol share.
-    pub(super) share: Option<ProtocolShare>,
 }
 
 impl PoolScan {
@@ -278,7 +274,6 @@ pub(super) fn aggregate(
             .map(|scan| PoolEarnings {
                 pool: scan.pool.clone(),
                 settled: sum_period(scan.from_unix, &scan.rows),
-                protocol_share: scan.share.clone(),
             })
             .collect(),
     }
@@ -289,7 +284,7 @@ pub(super) fn aggregate(
 /// requests, and a line per request would drown the terminal.
 const PROGRESS_EVERY_WINDOWS: u32 = 50;
 
-/// Scan one pool for `operator`'s settlements and read its protocol share.
+/// Scan one pool for `operator`'s settlements.
 ///
 /// # Errors
 ///
@@ -363,11 +358,6 @@ async fn scan_pool(
         None => 0,
     };
 
-    let pending = bounded(
-        "PaymentPool.pending(operator)",
-        contract.pending(operator).call(),
-    )
-    .await?;
     Ok(PoolScan {
         pool: account,
         from_unix,
@@ -375,9 +365,6 @@ async fn scan_pool(
         in_day,
         in_week,
         in_since,
-        share: Some(ProtocolShare {
-            pending_micro_usdc: u64::try_from(pending).unwrap_or(u64::MAX),
-        }),
     })
 }
 
@@ -423,7 +410,7 @@ async fn settlement_rows<P: Provider>(
 
 /// Progress lines for a scan: every [`PROGRESS_EVERY_WINDOWS`]th accepted
 /// window and the last one, and each retry with its cause and delay.
-pub(crate) fn scan_progress() -> impl FnMut(ScanEvent) {
+fn scan_progress() -> impl FnMut(ScanEvent) {
     let mut windows = 0u32;
     move |event| match event {
         ScanEvent::Window { end, to } => {

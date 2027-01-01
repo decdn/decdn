@@ -2,15 +2,15 @@
 pragma solidity 0.8.28;
 
 /// @title IFeeRouter
-/// @notice External surface of `FeeRouter`: the governance-chain receiver of
+/// @notice External surface of `FeeRouter`: the governance-chain recipient of
 ///         payment-chain sweeps (ADR 016 § Contract: FeeRouter, ADR 026 §
-///         Fee split). It moves the USDC a bridge adapter received to the
-///         fee recipient and holds none.
+///         Fee split). It pays the USDC that bridges mint to it to the fee
+///         recipient.
 interface IFeeRouter {
-    /// @notice Move `amount` USDC from the caller (normally a bridge adapter;
-    ///         any caller may call it) to the fee recipient.
-    function deposit(uint256 amount) external;
+    /// @notice Pay the router's whole USDC balance to the fee recipient. Any
+    ///         caller may call it.
+    function forward() external;
 
-    /// @notice The address every deposit pays.
+    /// @notice The address `forward` pays.
     function feeRecipient() external view returns (address);
 }

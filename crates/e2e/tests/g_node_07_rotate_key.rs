@@ -280,13 +280,13 @@ async fn run_rotation() -> anyhow::Result<()> {
     //
     // Backwards: the delivery paid for under the OLD identity settles. The
     // closing partial-group voucher may or may not have landed by read time,
-    // so assert the pool holds a non-zero pending protocol share rather than
+    // so assert the pool holds a non-zero unswept protocol share rather than
     // an exact figure (#1381).
-    let pending = poll(Duration::from_secs(90), || async {
+    let unswept = poll(Duration::from_secs(90), || async {
         let p = chain
-            .pending_usdc(operator)
+            .unswept_fees()
             .await
-            .context("read pending protocol share")?;
+            .context("read the unswept protocol share")?;
         Ok((p > U256::ZERO).then_some(p))
     })
     .await?
@@ -294,7 +294,7 @@ async fn run_rotation() -> anyhow::Result<()> {
         "vouchers signed against the pre-rotation identity never settled on-chain — rotation \
          must not strand a lane the operator already earned on",
     )?;
-    assert!(pending > U256::ZERO, "pending protocol share {pending}");
+    assert!(unswept > U256::ZERO, "unswept protocol share {unswept}");
     let lane = decdn_e2e::assert::read_watermark(
         chain.admin(),
         chain.addrs().payment_pool,
