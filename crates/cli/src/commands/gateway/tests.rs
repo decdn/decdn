@@ -322,6 +322,7 @@ async fn test_gateway_cached(
             rpc_url: "http://127.0.0.1:1".to_owned(),
             chain_id: 421_614,
             operator_registry: Address::repeat_byte(2),
+            origin_assignment: None,
         },
         vec![decdn_client::session::PaymentPoolChain {
             rpc_url: "http://127.0.0.1:1".to_owned(),
@@ -2404,6 +2405,7 @@ fn a_gateway_follows_its_region_and_the_configured_ones() {
             rpc_url: "http://127.0.0.1:1".to_owned(),
             chain_id: 421_614,
             operator_registry: Address::repeat_byte(2),
+            origin_assignment: None,
         },
         vec![decdn_client::session::PaymentPoolChain {
             rpc_url: "http://127.0.0.1:1".to_owned(),

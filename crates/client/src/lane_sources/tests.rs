@@ -140,6 +140,7 @@ fn a_node_with_no_answered_operator_is_no_holder() {
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
         holds_none: false,
+        last_resort: false,
     };
     let mut nodes = super::Nodes::default();
     let holders = holders_from(&targets, &no_stream(), &mut nodes);
@@ -171,6 +172,7 @@ fn one_operator_yields_one_holder_the_nearer_by_rank() {
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
         holds_none: false,
+        last_resort: false,
     };
     let mut nodes = super::Nodes::default();
     let holders = holders_from(&targets, &no_stream(), &mut nodes);
@@ -244,6 +246,7 @@ fn a_holder_with_a_stream_starts_first() {
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
         holds_none: false,
+        last_resort: false,
     };
     let rtt_of = |holders: &[crate::Holder], who: &crate::discovery::NodeCandidate| {
         holders
@@ -351,11 +354,15 @@ fn a_late_holder_takes_its_operators_standby_place() -> anyhow::Result<()> {
     let mut best = 200.0_f64;
     let mut answer = |nodes: &mut super::Nodes, outcome| {
         super::late_join(outcome, &mut best, warming(false))
-            .and_then(|join| super::admit_late(nodes, join))
+            .and_then(|join| super::admit_late(nodes, join, false))
     };
     let standby = answer(&mut nodes, late_non_holder(4, 120.0))
         .ok_or_else(|| anyhow::anyhow!("a non-holder stands by"))?;
-    assert!(standby.standby && !standby.discovered_holder && standby.coverage.is_none());
+    assert!(
+        (standby.role == crate::SourceRole::Standby)
+            && !standby.discovered_holder
+            && standby.coverage.is_none()
+    );
     assert!((standby.rank - 120.0).abs() < f64::EPSILON);
     assert!(nodes.get(&standby.provider).is_some(), "connect finds it");
     assert!(
@@ -365,7 +372,7 @@ fn a_late_holder_takes_its_operators_standby_place() -> anyhow::Result<()> {
 
     let holder = answer(&mut nodes, late_holder(4, 180.0))
         .ok_or_else(|| anyhow::anyhow!("the holder joins"))?;
-    assert!(!holder.standby && holder.discovered_holder);
+    assert!(!(holder.role == crate::SourceRole::Standby) && holder.discovered_holder);
     assert!(answer(&mut nodes, late_non_holder(4, 90.0)).is_none());
     assert!(nodes.standbys.is_empty());
     Ok(())
@@ -394,7 +401,10 @@ fn standbys_follow_the_holders_one_per_operator() {
     targets.standbys = vec![same_operator, stands_by.clone(), node(0x53, 0x51)];
     let mut nodes = super::Nodes::default();
     let holders = holders_from(&targets, &no_stream(), &mut nodes);
-    let seen: Vec<_> = holders.iter().map(|h| (h.provider, h.standby)).collect();
+    let seen: Vec<_> = holders
+        .iter()
+        .map(|h| (h.provider, (h.role == crate::SourceRole::Standby)))
+        .collect();
     assert_eq!(
         seen,
         vec![
@@ -406,7 +416,7 @@ fn standbys_follow_the_holders_one_per_operator() {
     assert!(
         holders
             .iter()
-            .filter(|h| h.standby)
+            .filter(|h| h.role == crate::SourceRole::Standby)
             .all(|h| !h.discovered_holder
                 && h.coverage.is_none()
                 && (h.rank - 7.0).abs() < f64::EPSILON)
@@ -446,7 +456,7 @@ fn a_late_node_joins_only_for_a_new_operator() -> anyhow::Result<()> {
     else {
         anyhow::bail!("a late holder joins");
     };
-    assert!(admit_late(&mut nodes, LateJoin::Holder(same_operator)).is_none());
+    assert!(admit_late(&mut nodes, LateJoin::Holder(same_operator), false).is_none());
     assert_eq!(nodes.get(&near.operator), Some(&near));
 
     let Some(LateJoin::Holder(other)) =
@@ -454,7 +464,7 @@ fn a_late_node_joins_only_for_a_new_operator() -> anyhow::Result<()> {
     else {
         anyhow::bail!("a late holder joins");
     };
-    let holder = admit_late(&mut nodes, LateJoin::Holder(other));
+    let holder = admit_late(&mut nodes, LateJoin::Holder(other), false);
     assert!(holder.as_ref().is_some_and(|h| h.discovered_holder));
     assert!(nodes.get(&Address::repeat_byte(6)).is_some());
     Ok(())
@@ -502,6 +512,7 @@ fn a_rediscovery_refreshes_an_operators_node() {
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
         holds_none: false,
+        last_resort: false,
     };
     let mut nodes = super::Nodes::default();
     holders_from(&targets(node(1)), &no_stream(), &mut nodes);
@@ -936,6 +947,7 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
             rpc_url: "http://gov:8545".to_string(),
             chain_id: 1,
             operator_registry: Address::repeat_byte(0x44),
+            origin_assignment: Some(Address::repeat_byte(0x55)),
         },
         vec![pool_a.clone(), pool_b.clone()],
     )?;
@@ -993,6 +1005,7 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
         ]),
         refuted: Vec::new(),
         holds_none: false,
+        last_resort: false,
     };
     // A standby paid through pool B alone.
     let standby_on_b = crate::Holder {
@@ -1000,12 +1013,14 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
         coverage: None,
         rank: 1.0,
         discovered_holder: false,
-        standby: true,
+        role: crate::SourceRole::Standby,
     };
     let b_hint = [pool_b.deployment.pool_account()];
     assert_eq!(targets.first_pass(&passes), pool_a.deployment);
 
-    let providers_in_pass = |pool: &PaymentPoolChain| -> anyhow::Result<Vec<Address>> {
+    // The holders the pass on `pool` pays, and whether it may ask origins.
+    let providers_in_pass = |pool: &PaymentPoolChain| -> anyhow::Result<(Vec<Address>, bool)> {
+        use crate::SourceProvider as _;
         let contract = PaymentPool::new(pool.deployment.payment_pool, rpc.clone());
         let deps = LaneDeps {
             marks: None,
@@ -1027,7 +1042,7 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
                 adoption: ChainAdoption::Refused,
                 open: PoolOpen::Allowed,
             },
-            namespace_id: decdn_protocol::client::NO_NAMESPACE,
+            namespace_id: alloy::primitives::U256::from(NAMESPACE).to_be_bytes(),
             max_rate_per_mb: 0,
             max_blob_bytes: 0,
             deadlines: crate::PullDeadlines::new(
@@ -1069,28 +1084,44 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
                 payment_pools: Some(b_hint.to_vec()),
             }),
             None,
+            false,
         );
         assert_eq!(
             late.is_some(),
             pool.deployment == pool_b.deployment,
             "late standby"
         );
-        Ok(holders.iter().map(|h| h.provider).collect())
+        let asks_origins = sources.has_origins();
+        // In the last pass, an origin that takes its pool is paid, and one that
+        // takes only pool A sends the fetch back there.
+        if asks_origins {
+            let origin = crate::Holder {
+                role: crate::SourceRole::Origin,
+                ..standby_on_b.clone()
+            };
+            let a_hint = [pool_a.deployment.pool_account()];
+            let both = [a_hint.as_slice(), b_hint.as_slice()].concat();
+            assert!(sources.pays(&origin, Some(&both)));
+            assert!(!sources.routed_elsewhere());
+            assert!(!sources.pays(&origin, Some(&a_hint)));
+            assert!(sources.routed_elsewhere());
+        }
+        Ok((holders.iter().map(|h| h.provider).collect(), asks_origins))
     };
 
     // Pass A: the holder routed to A, and the one with no hint, which takes
-    // the first configured pool.
+    // the first configured pool. A node waits for B, so A asks no origins.
     assert_eq!(
         providers_in_pass(&pool_a)?,
-        vec![on_a.operator, no_hint.operator]
+        (vec![on_a.operator, no_hint.operator], false)
     );
-    // Pass B: the holder routed to B alone.
+    // Pass B: the holder routed to B alone, and the last pass.
     assert_eq!(passes.next(), Some(pool_b.deployment));
     assert_eq!(
         providers_in_pass(&pool_b)?,
-        vec![on_b.operator, Address::repeat_byte(5)]
+        (vec![on_b.operator, Address::repeat_byte(5)], true)
     );
-    assert_eq!(passes.next(), None);
+    assert_eq!(passes.next(), Some(pool_a.deployment));
     ep.close().await;
     Ok(())
 }
@@ -1785,6 +1816,7 @@ async fn a_late_holder_joins_with_its_answered_coverage() -> anyhow::Result<()> 
         )])),
         best_holder_rtt_ms: 200.0,
         warming: warming(true),
+        last_resort: false,
     });
     let mut arrivals = sources
         .arrivals()
@@ -1822,6 +1854,7 @@ async fn answers_left_by_one_reader_reach_the_next() -> anyhow::Result<()> {
             (late_holder(7, 90.0), None),
         ])),
         best_holder_rtt_ms: 200.0,
+        last_resort: false,
         warming: warming(true),
     });
     let mut joined = Vec::new();
@@ -1878,6 +1911,7 @@ async fn a_built_lane_carries_the_fetch_rate_ceiling() -> anyhow::Result<()> {
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
         holds_none: false,
+        last_resort: false,
     };
     let holders = sources.holders_from(&targets);
     let holder = holders
@@ -1945,6 +1979,7 @@ async fn a_built_lane_seeds_from_the_watermark_writes_queued_before_it() -> anyh
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
         holds_none: false,
+        last_resort: false,
     };
     let holders = sources.holders_from(&targets);
     let holder = holders
@@ -2125,6 +2160,7 @@ async fn a_lane_built_on_the_runs_context_presents_the_swapped_capability() -> a
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
         holds_none: false,
+        last_resort: false,
     };
     let holders = sources.holders_from(&targets);
     let holder = holders
@@ -2142,6 +2178,221 @@ async fn a_lane_built_on_the_runs_context_presents_the_swapped_capability() -> a
         .map(|signed| signed.capability.spending_cap);
     anyhow::ensure!(cap == Some(2_000), "the swapped capability, not {cap:?}");
     drop(lane);
+    drop(sources);
+    fx.ep.close().await;
+    Ok(())
+}
+
+/// The namespace the origin tests fetch in.
+const NAMESPACE: u64 = 7;
+
+/// A fixture whose chain names an `OriginAssignment` that seats `origins` in
+/// [`NAMESPACE`].
+async fn seating(
+    origins: &[&crate::opened::fake_node::FakeNode],
+    fx: &mut LaneFixture,
+) -> anyhow::Result<()> {
+    fx.chain.governance.origin_assignment = Some(Address::repeat_byte(0x55));
+    let rows = origins
+        .iter()
+        .map(|node| node.candidate())
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    fx.chain
+        .origins
+        .keep(alloy::primitives::U256::from(NAMESPACE), rows)
+        .await
+}
+
+/// An origin that answers joins as a last resort, and nothing about it is kept
+/// for the peer store: the store's fast path would otherwise pick it before
+/// any node on the next fetch.
+#[tokio::test]
+async fn an_origin_joins_last_and_stays_out_of_the_peer_store() -> anyhow::Result<()> {
+    use crate::SourceProvider as _;
+    let mut fx = LaneFixture::delegated(0).await?;
+    let blob = served_blob();
+    let hash = *blake3::hash(&blob).as_bytes();
+    let node = crate::opened::fake_node::FakeNode::spawn(
+        crate::opened::fake_node::Answer::Serve { blob, rate: 5 },
+        fx.stream_dom.clone(),
+    )
+    .await?;
+    seating(&[&node], &mut fx).await?;
+    let mut deps = fx.deps(0)?;
+    deps.namespace_id = alloy::primitives::U256::from(NAMESPACE).to_be_bytes();
+    let sources = fx.sources(&deps);
+    anyhow::ensure!(sources.has_origins());
+    anyhow::ensure!(sources.origins_note().is_none(), "no round ran yet");
+    let holders = sources.discover_origins(hash).await?;
+    anyhow::ensure!(
+        holders
+            .iter()
+            .map(|h| (h.provider, (h.role == crate::SourceRole::Origin)))
+            .eq([(node.operator_address(), true)]),
+        "{holders:?}"
+    );
+    anyhow::ensure!(
+        sources.answers.lock().is_ok_and(|a| a.is_empty()),
+        "no answer waits for the peer store"
+    );
+    sources.persist_watermarks().await;
+    anyhow::ensure!(
+        crate::PeerStore::open(&fx.site.data_dir)
+            .load_all()
+            .is_empty()
+    );
+    let said = sources.origins_note().map_or_default(|n| n.to_string());
+    anyhow::ensure!(said.contains("1 origin(s) of namespace 7"), "{said}");
+    drop(sources);
+    fx.ep.close().await;
+    Ok(())
+}
+
+/// An origin that answers after its round ended joins as a last resort too,
+/// with no peer-store sample. One that lacks the blob does not join: it would
+/// otherwise be a standby, which comes before every origin.
+#[tokio::test]
+async fn a_late_origin_joins_last() -> anyhow::Result<()> {
+    use crate::SourceProvider as _;
+    use futures_util::StreamExt as _;
+    let fx = LaneFixture::delegated(0).await?;
+    let deps = fx.deps(0)?;
+    let sources = fx.sources(&deps);
+    let round = crate::targets::ResolvedTargets {
+        late: crate::targets::LateSlot::new(crate::targets::LateOpens {
+            tail: Box::pin(futures_util::stream::iter(vec![
+                (late_non_holder(7, 90.0), None),
+                (late_holder(6, 100.0), None),
+            ])),
+            best_holder_rtt_ms: 200.0,
+            warming: warming(false),
+            last_resort: false,
+        }),
+        standbys: vec![crate::discovery::NodeCandidate {
+            node_id: iroh::SecretKey::from_bytes(&[8; 32]).public(),
+            operator: Address::repeat_byte(8),
+            region_hint: None,
+            multiaddrs: alloy::primitives::Bytes::new(),
+        }],
+        ..crate::targets::ResolvedTargets::none()
+    }
+    .into_last_resort();
+    anyhow::ensure!(sources.holders_from(&round).is_empty());
+    let joined: Vec<_> = sources
+        .arrivals()
+        .ok_or_else(|| anyhow::anyhow!("the late slot holds a round"))?
+        .map(|h| {
+            (
+                h.provider,
+                (h.role == crate::SourceRole::Origin),
+                (h.role == crate::SourceRole::Standby),
+            )
+        })
+        .collect()
+        .await;
+    anyhow::ensure!(
+        joined == [(Address::repeat_byte(6), true, false)],
+        "{joined:?}"
+    );
+    anyhow::ensure!(sources.answers.lock().is_ok_and(|a| a.is_empty()));
+    drop(sources);
+    fx.ep.close().await;
+    Ok(())
+}
+
+/// The nodes' answers did not verify and no origin serves: the fault ends the
+/// fetch. An origin that serves keeps it going.
+#[tokio::test]
+async fn a_held_config_fault_ends_only_a_fetch_no_origin_serves() -> anyhow::Result<()> {
+    use crate::SourceProvider as _;
+    use crate::opened::fake_node::{Answer, FakeNode};
+    use crate::targets::{ResolveConfigFault, ResolvedTargets, holders_or_none};
+    let blob = served_blob();
+    let hash = *blake3::hash(&blob).as_bytes();
+    let answers = [
+        Answer::Refuse {
+            error: decdn_protocol::client::StreamError::Declined,
+            rate: 5,
+        },
+        Answer::Serve { blob, rate: 5 },
+    ];
+    for (answer, serves) in answers.into_iter().zip([false, true]) {
+        let mut fx = LaneFixture::delegated(0).await?;
+        let node = FakeNode::spawn(answer, fx.stream_dom.clone()).await?;
+        seating(&[&node], &mut fx).await?;
+        let mut deps = fx.deps(0)?;
+        deps.namespace_id = alloy::primitives::U256::from(NAMESPACE).to_be_bytes();
+        let sources = fx.sources(&deps);
+        let fault = || -> anyhow::Result<ResolvedTargets> {
+            Err(anyhow::Error::new(ResolveConfigFault(
+                "bad registry".into(),
+            )))
+        };
+        anyhow::ensure!(
+            holders_or_none(fault(), false).is_err(),
+            "with no origins to ask, the fault ends the command"
+        );
+        let start = holders_or_none(fault(), sources.has_origins())?;
+        anyhow::ensure!(sources.holders_from(&start).is_empty());
+        let asked = sources.discover_origins(hash).await?;
+        anyhow::ensure!(asked.len() == usize::from(serves), "{asked:?}");
+        let said = sources
+            .origins_note()
+            .map_or_default(|note| note.to_string());
+        let answered = if serves {
+            "1 hold the blob"
+        } else {
+            "1 declined the blob"
+        };
+        anyhow::ensure!(said.contains(answered), "{said}");
+        let (now, deposit) = (tokio::time::Instant::now(), alloy::primitives::U256::ZERO);
+        let mut set = crate::SourceSet::new(&sources, hash, std::sync::Arc::default(), Vec::new());
+        set.discovery_done(fault().map(|_| Vec::new()), now, deposit);
+        set.origins_done(Ok(asked));
+        let faulted = set
+            .exhausted(deposit, false)
+            .is_some_and(|e| e.downcast_ref::<ResolveConfigFault>().is_some());
+        anyhow::ensure!(faulted != serves, "serves {serves}");
+        drop(set);
+        drop(sources);
+        fx.ep.close().await;
+    }
+    Ok(())
+}
+
+/// A fetch in namespace 0 or with a pinned node has no origins and says
+/// nothing of them. One that names a namespace with no contract configured
+/// says so.
+#[tokio::test]
+async fn a_fetch_with_no_origins_to_ask_says_why() -> anyhow::Result<()> {
+    use crate::SourceProvider as _;
+    let mut fx = LaneFixture::delegated(0).await?;
+    let ns = alloy::primitives::U256::from(NAMESPACE).to_be_bytes();
+    {
+        let mut deps = fx.deps(0)?;
+        deps.namespace_id = ns;
+        let sources = fx.sources(&deps);
+        anyhow::ensure!(!sources.has_origins());
+        let said = sources.origins_note().map_or_default(|n| n.to_string());
+        anyhow::ensure!(
+            said.contains("no OriginAssignment address is set"),
+            "{said}"
+        );
+    }
+    seating(&[], &mut fx).await?;
+    {
+        let deps = fx.deps(0)?;
+        let sources = fx.sources(&deps);
+        anyhow::ensure!(!sources.has_origins() && sources.origins_note().is_none());
+    }
+    fx.discovery.pinned = Some(crate::session::PinnedNode {
+        node_id: iroh::SecretKey::from_bytes(&[9; 32]).public(),
+        addr: None,
+    });
+    let mut deps = fx.deps(0)?;
+    deps.namespace_id = ns;
+    let sources = fx.sources(&deps);
+    anyhow::ensure!(!sources.has_origins() && sources.origins_note().is_none());
     drop(sources);
     fx.ep.close().await;
     Ok(())
@@ -2165,6 +2416,7 @@ async fn an_unreachable_node_does_not_end_the_round() -> anyhow::Result<()> {
         ])),
         best_holder_rtt_ms: 200.0,
         warming: warming(false),
+        last_resort: false,
     });
     let mut arrivals = sources
         .arrivals()
@@ -2195,11 +2447,12 @@ async fn a_late_non_holders_quote_is_its_ceiling() -> anyhow::Result<()> {
         ])),
         best_holder_rtt_ms: 200.0,
         warming: warming(true),
+        last_resort: false,
     });
     let joined: Vec<_> = sources
         .arrivals()
         .ok_or_else(|| anyhow::anyhow!("a round"))?
-        .map(|holder| (holder.provider, holder.standby))
+        .map(|holder| (holder.provider, (holder.role == crate::SourceRole::Standby)))
         .collect()
         .await;
     let (proxy, standby) = (Address::repeat_byte(6), Address::repeat_byte(7));
@@ -2210,5 +2463,61 @@ async fn a_late_non_holders_quote_is_its_ceiling() -> anyhow::Result<()> {
     }
     drop(sources);
     fx.ep.close().await;
+    Ok(())
+}
+
+/// No node is known, and the one origin's answer does not verify. The fault is
+/// the origin's, so the fetch keeps looking.
+#[tokio::test]
+async fn an_origins_bad_answer_is_no_config_fault() -> anyhow::Result<()> {
+    use crate::SourceProvider as _;
+    use crate::opened::fake_node::{Answer, FakeNode};
+    let blob = served_blob();
+    let hash = *blake3::hash(&blob).as_bytes();
+    let mut fx = LaneFixture::delegated(0).await?;
+    let node = FakeNode::spawn(Answer::Inconsistent { blob }, fx.stream_dom.clone()).await?;
+    seating(&[&node], &mut fx).await?;
+    let mut deps = fx.deps(0)?;
+    deps.namespace_id = alloy::primitives::U256::from(NAMESPACE).to_be_bytes();
+    let sources = fx.sources(&deps);
+    let (now, deposit) = (tokio::time::Instant::now(), alloy::primitives::U256::ZERO);
+    let mut set = crate::SourceSet::new(&sources, hash, std::sync::Arc::default(), Vec::new());
+    set.discovery_done(Ok(Vec::new()), now, deposit);
+    set.origins_done(sources.discover_origins(hash).await);
+    let ended = set.exhausted(deposit, false);
+    anyhow::ensure!(ended.is_none(), "{ended:?}");
+    drop(set);
+    drop(sources);
+    fx.ep.close().await;
+    Ok(())
+}
+
+/// Origins that could not be read were not asked, and the note says so. A read
+/// that cannot succeed later counts as asked, so the fetch can end.
+#[tokio::test]
+async fn a_failed_origin_read_is_no_answer() -> anyhow::Result<()> {
+    use crate::SourceProvider as _;
+    for permanent in [false, true] {
+        let mut fx = LaneFixture::delegated(0).await?;
+        fx.chain.governance.origin_assignment = Some(Address::repeat_byte(0x55));
+        fx.chain
+            .origins
+            .keep_failure(alloy::primitives::U256::from(NAMESPACE), permanent)
+            .await;
+        let mut deps = fx.deps(0)?;
+        deps.namespace_id = alloy::primitives::U256::from(NAMESPACE).to_be_bytes();
+        let sources = fx.sources(&deps);
+        let asked = sources.discover_origins([7; 32]).await;
+        anyhow::ensure!(
+            asked.is_ok() == permanent,
+            "permanent {permanent}: {asked:?}"
+        );
+        let said = sources
+            .origins_note()
+            .map_or_default(|note| note.to_string());
+        anyhow::ensure!(said.contains("could not be read: rpc down"), "{said}");
+        drop(sources);
+        fx.ep.close().await;
+    }
     Ok(())
 }

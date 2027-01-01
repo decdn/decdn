@@ -199,7 +199,9 @@ pub struct BlockchainConfig {
     /// (ADR 005 § Signer binding). Required: a wrong address silently produces
     /// signatures no verifier accepts.
     pub operator_registry_address: Option<String>,
-    /// `OriginAssignment` contract address. Optional: when set, the node runs the
+    /// `OriginAssignment` contract address. Optional: when set, a client asks a
+    /// namespace's origins once no node serves a blob (ADR 012 § Origin
+    /// fallback), and the node runs the
     /// chain-backed origin directory for node-to-node routing, resolving a
     /// request's namespace to its seated origins (`getOrigins`, ADR 022) for
     /// the `FIND_VALUE` fallback. Unset => the origin directory is empty, so that

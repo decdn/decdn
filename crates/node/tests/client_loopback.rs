@@ -17524,11 +17524,15 @@ fn peer_lane<'a>(
 /// blob's one holder. The holder is gone when the fetch starts, and the blob
 /// is in the node's origin by then, so the fetch completes from the standby and
 /// pays it alone.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture: two nodes and their lanes"
+)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_that_missed_serves_as_a_standby() -> anyhow::Result<()> {
     use decdn_client::{
-        AcquireEnv, AcquireTarget, BudgetPacer, ClientRangedStore, FakeFunder, Holder,
-        RangedStore as _, Recovery, RecoveryGate, SourceSet, StaticSources, StopPolicy,
+        AcquireEnv, AcquireTarget, BudgetPacer, ClientRangedStore, FakeFunder, RangedStore as _,
+        Recovery, RecoveryGate, SourceRole, SourceSet, StaticSources, StopPolicy,
     };
 
     let payload = vec![0x4Fu8; 3 * 1024 * 1024];
@@ -17582,10 +17586,12 @@ async fn a_node_that_missed_serves_as_a_standby() -> anyhow::Result<()> {
     let holders = lanes
         .holders()
         .into_iter()
-        .map(|holder| Holder {
-            standby: holder.provider == standby_operator,
-            discovered_holder: holder.provider != standby_operator,
-            ..holder
+        .map(|mut holder| {
+            holder.discovered_holder = holder.provider != standby_operator;
+            if !holder.discovered_holder {
+                holder.role = SourceRole::Standby;
+            }
+            holder
         })
         .collect();
     let provider = UndiscoverableSources(lanes);

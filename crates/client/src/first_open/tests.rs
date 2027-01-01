@@ -209,7 +209,11 @@ async fn a_standby_answers_after_the_only_holder_declines() -> anyhow::Result<()
         .into_iter()
         .map(|holder| crate::Holder {
             rank: if holder.provider == A { 9.0 } else { 1.0 },
-            standby: holder.provider == B,
+            role: if holder.provider == B {
+                crate::SourceRole::Standby
+            } else {
+                crate::SourceRole::Node
+            },
             ..holder
         })
         .collect();
@@ -250,6 +254,268 @@ async fn an_empty_set_discovers_until_a_holder_appears() -> anyhow::Result<()> {
     .await?;
     assert_eq!(answered, A);
     assert_eq!(provider.discoveries.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+/// Static lanes to nodes that discovery finds and origins an origin round
+/// finds, with the order the rounds ran in.
+struct NodesThenOrigins {
+    lanes: StaticSources<ScriptedSource>,
+    nodes: Vec<crate::Holder>,
+    origins: Vec<crate::Holder>,
+    /// Holders whose answers arrive late, each two seconds after the last.
+    late: Mutex<Vec<crate::Holder>>,
+    rounds: Mutex<Vec<&'static str>>,
+}
+
+impl crate::SourceProvider for NodesThenOrigins {
+    type Source = ScriptedSource;
+
+    fn discover(&self, _hash: [u8; 32]) -> crate::SourceFuture<'_, Vec<crate::Holder>> {
+        self.rounds.lock().unwrap().push("nodes");
+        let found = self.nodes.clone();
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn has_origins(&self) -> bool {
+        true
+    }
+
+    fn discover_origins(&self, _hash: [u8; 32]) -> crate::SourceFuture<'_, Vec<crate::Holder>> {
+        self.rounds.lock().unwrap().push("origins");
+        let found = self.origins.clone();
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn origins_note(&self) -> Option<crate::OriginsNote> {
+        Some(crate::OriginsNote::Round(
+            "the origins were asked too".to_owned(),
+        ))
+    }
+
+    fn arrivals(&self) -> Option<crate::SourceStream<'_, crate::Holder>> {
+        use futures_util::StreamExt as _;
+        let late = std::mem::take(&mut *self.late.lock().unwrap());
+        (!late.is_empty()).then(|| -> crate::SourceStream<'_, crate::Holder> {
+            Box::pin(futures_util::stream::iter(late).then(|holder| async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                holder
+            }))
+        })
+    }
+
+    fn connect<'a>(
+        &'a self,
+        holder: &'a crate::Holder,
+        ended: &'a tokio_util::sync::CancellationToken,
+    ) -> crate::SourceFuture<'a, StreamCandidate<ScriptedSource>> {
+        self.lanes.connect(holder, ended)
+    }
+}
+
+/// Node `A` and origin `B`.
+fn node_and_origin() -> anyhow::Result<NodesThenOrigins> {
+    let lanes = StaticSources::new(vec![lane(0xA1), lane(0xB2)])?;
+    let (origins, nodes): (Vec<_>, Vec<_>) =
+        lanes.holders().into_iter().partition(|h| h.provider == B);
+    Ok(NodesThenOrigins {
+        lanes,
+        nodes,
+        origins: origins
+            .into_iter()
+            .map(|h| crate::Holder {
+                role: crate::SourceRole::Origin,
+                ..h
+            })
+            .collect(),
+        late: Mutex::default(),
+        rounds: Mutex::new(Vec::new()),
+    })
+}
+
+/// The only node declines while another node's answer is on its way: the open
+/// waits for that answer, and the origins are not asked before it.
+#[tokio::test(start_paused = true)]
+async fn the_origins_wait_for_every_pending_answer() -> anyhow::Result<()> {
+    let mut provider = node_and_origin()?;
+    let nodes = std::mem::take(&mut provider.nodes);
+    // `B` is the late node here: the origin round would find it too.
+    let late = provider.origins.iter().cloned().map(|h| crate::Holder {
+        role: crate::SourceRole::Node,
+        ..h
+    });
+    provider.late = Mutex::new(late.collect());
+    let mut set = SourceSet::new(&provider, [0; 32], Arc::default(), nodes);
+    let (answered, ()) = open_first(&mut set, &policy(None), |lane| async move {
+        if provider_of(&lane) == A {
+            return Err(rejected(VoucherRejectReason::BadSignature));
+        }
+        Ok(())
+    })
+    .await?;
+    assert_eq!(answered, B);
+    assert!(provider.rounds.lock().unwrap().is_empty());
+    Ok(())
+}
+
+/// The start order is the holder, the standby, then the origin, whatever
+/// their distance.
+#[tokio::test(start_paused = true)]
+async fn a_standby_is_asked_before_an_origin() -> anyhow::Result<()> {
+    const O: Address = Address::repeat_byte(0xC3);
+    let sources = StaticSources::new(vec![lane(0xA1), lane(0xB2), lane(0xC3)])?;
+    let holders = sources
+        .holders()
+        .into_iter()
+        .map(|holder| crate::Holder {
+            rank: match holder.provider {
+                A => 9.0,
+                B => 5.0,
+                _ => 1.0,
+            },
+            role: match holder.provider {
+                B => crate::SourceRole::Standby,
+                O => crate::SourceRole::Origin,
+                _ => crate::SourceRole::Node,
+            },
+            ..holder
+        })
+        .collect();
+    let mut set = SourceSet::new(&sources, [0; 32], Arc::default(), holders);
+    let asked = Mutex::new(Vec::new());
+    let (answered, ()) = open_first(&mut set, &policy(None), |lane| {
+        let provider = provider_of(&lane);
+        asked.lock().unwrap().push(provider);
+        async move {
+            if provider == O {
+                return Ok(());
+            }
+            Err(rejected(VoucherRejectReason::BadSignature))
+        }
+    })
+    .await?;
+    assert_eq!(answered, O);
+    assert_eq!(*asked.lock().unwrap(), vec![A, B, O]);
+    Ok(())
+}
+
+/// A node that serves is the only source a fetch asks.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_serves_keeps_the_origins_out() -> anyhow::Result<()> {
+    let provider = node_and_origin()?;
+    let mut set = SourceSet::new(&provider, [0; 32], Arc::default(), Vec::new());
+    let (answered, ()) = open_first(&mut set, &policy(None), |_| async { Ok(()) }).await?;
+    assert_eq!(answered, A);
+    assert_eq!(*provider.rounds.lock().unwrap(), ["nodes"]);
+    Ok(())
+}
+
+/// Every node declines, or none can be reached: a fresh discovery runs, then
+/// the origin serves.
+#[tokio::test(start_paused = true)]
+async fn the_origin_serves_once_no_node_does() -> anyhow::Result<()> {
+    let declined = || anyhow::Error::new(UpstreamRefused::mid_stream(StreamError::Declined));
+    let dead = || anyhow::anyhow!("connection lost");
+    let faults: [fn() -> anyhow::Error; 2] = [declined, dead];
+    for fault in faults {
+        let provider = node_and_origin()?;
+        let nodes = provider.nodes.clone();
+        let mut set = SourceSet::new(&provider, [0; 32], Arc::default(), nodes);
+        let (answered, ()) = open_first(&mut set, &policy(None), |lane| async move {
+            if provider_of(&lane) == A {
+                return Err(fault());
+            }
+            Ok(())
+        })
+        .await?;
+        assert_eq!(answered, B);
+        assert_eq!(*provider.rounds.lock().unwrap(), ["nodes", "origins"]);
+    }
+    Ok(())
+}
+
+/// The node refuses the pool's funds. The origins are asked before the funding
+/// step, which sends a transaction: an origin that serves saves it, and one
+/// that refuses the funds too leaves one step, after its round.
+#[tokio::test(start_paused = true)]
+async fn the_origins_come_before_a_funding_step() -> anyhow::Result<()> {
+    for origin_serves in [true, false] {
+        let provider = node_and_origin()?;
+        let nodes = provider.nodes.clone();
+        let mut set = SourceSet::new(&provider, [0; 32], Arc::default(), nodes);
+        let funder = FakeFunder::new(Recovery::ToppedUp(U256::from(u128::MAX)));
+        let (answered, ()) = first_open(
+            &mut set,
+            &policy(None),
+            &funder,
+            &RecoveryGate::new(),
+            None,
+            None,
+            |lane| {
+                let topped_up = !funder.calls().is_empty();
+                let rounds = provider.rounds.lock().unwrap().clone();
+                async move {
+                    if topped_up {
+                        assert!(rounds.contains(&"origins"), "{rounds:?}");
+                        return Ok(());
+                    }
+                    if origin_serves && provider_of(&lane) == B {
+                        return Ok(());
+                    }
+                    Err(anyhow::Error::new(UpstreamRefused::mid_stream(
+                        StreamError::Unfunded,
+                    )))
+                }
+            },
+        )
+        .await?;
+        assert_eq!(answered, if origin_serves { B } else { A });
+        assert_eq!(funder.calls().len(), usize::from(!origin_serves));
+    }
+    Ok(())
+}
+
+/// The origin declines too: the open ends with the refusal, and says the
+/// origins were asked.
+#[tokio::test(start_paused = true)]
+async fn an_open_the_origins_refuse_too_ends_and_says_so() -> anyhow::Result<()> {
+    let provider = node_and_origin()?;
+    let nodes = provider.nodes.clone();
+    let mut set = SourceSet::new(&provider, [0; 32], Arc::default(), nodes);
+    let err = open_first(&mut set, &policy(None), |_| async {
+        Err::<(), _>(anyhow::Error::new(UpstreamRefused::mid_stream(
+            StreamError::Declined,
+        )))
+    })
+    .await
+    .err()
+    .ok_or_else(|| anyhow::anyhow!("every source declined"))?;
+    assert!(
+        err.downcast_ref::<crate::NoNodeWillServe>().is_some(),
+        "{err:#}"
+    );
+    assert!(format!("{err:#}").contains("origins were asked"), "{err:#}");
+    Ok(())
+}
+
+/// A fetch that gives up says what the origins did.
+#[tokio::test(start_paused = true)]
+async fn a_fetch_that_gives_up_names_the_origins() -> anyhow::Result<()> {
+    let mut provider = node_and_origin()?;
+    provider.nodes.clear();
+    provider.origins.clear();
+    let mut set = SourceSet::new(&provider, [0; 32], Arc::default(), Vec::new());
+    let stop = policy(Some(Duration::from_mins(1)));
+    let err = open_first(&mut set, &stop, |_| async { Ok(()) })
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("nobody serves"))?;
+    assert!(err.downcast_ref::<GaveUp>().is_some(), "{err:#}");
+    assert!(
+        err.downcast_ref::<crate::OriginsNote>()
+            .is_some_and(|note| note.to_string().contains("origins were asked")),
+        "{err:#}"
+    );
     Ok(())
 }
 
@@ -886,7 +1152,7 @@ async fn a_swap_inside_the_wait_resumes_the_first_open() -> anyhow::Result<()> {
             coverage: None,
             rank: 0.0,
             discovered_holder: true,
-            standby: false,
+            role: crate::SourceRole::Node,
         };
         let mut set = SourceSet::new(&sources, [0; 32], Arc::default(), vec![holder]);
         let (funder, gate) = (FakeFunder::new(Recovery::Unavailable), RecoveryGate::new());
@@ -998,7 +1264,7 @@ async fn a_refusal_of_the_old_credential_after_a_swap_is_not_charged() -> anyhow
             coverage: None,
             rank,
             discovered_holder: true,
-            standby: false,
+            role: crate::SourceRole::Node,
         });
         let mut set = SourceSet::new(&sources, [0; 32], Arc::default(), holders.to_vec());
         let (funder, gate) = (FakeFunder::new(Recovery::Unavailable), RecoveryGate::new());
@@ -1365,7 +1631,11 @@ async fn a_standby_held_off_waits() -> anyhow::Result<()> {
         .holders()
         .into_iter()
         .map(|holder| crate::Holder {
-            standby: holder.provider == B,
+            role: if holder.provider == B {
+                crate::SourceRole::Standby
+            } else {
+                crate::SourceRole::Node
+            },
             ..holder
         })
         .collect();
@@ -1413,7 +1683,7 @@ impl crate::SourceProvider for SlowStandbyBuild {
         ended: &'a tokio_util::sync::CancellationToken,
     ) -> crate::SourceFuture<'a, StreamCandidate<ScriptedSource>> {
         Box::pin(async move {
-            if holder.standby {
+            if holder.role == crate::SourceRole::Standby {
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
             self.0.connect(holder, ended).await
@@ -1426,7 +1696,11 @@ fn b_stands_by(holders: Vec<crate::Holder>) -> Vec<crate::Holder> {
     holders
         .into_iter()
         .map(|holder| crate::Holder {
-            standby: holder.provider == B,
+            role: if holder.provider == B {
+                crate::SourceRole::Standby
+            } else {
+                crate::SourceRole::Node
+            },
             ..holder
         })
         .collect()
@@ -1527,7 +1801,7 @@ async fn a_slow_standby_starts_no_second_one() -> anyhow::Result<()> {
         .holders()
         .into_iter()
         .map(|holder| crate::Holder {
-            standby: true,
+            role: crate::SourceRole::Standby,
             ..holder
         })
         .collect();

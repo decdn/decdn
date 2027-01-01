@@ -32,6 +32,8 @@ CONFIG = decdn.ClientConfig(
     payment_rpc_url="https://sepolia-rollup.arbitrum.io/rpc",
     payment_chain_id=421614,
     payment_pool="0x…",  # PaymentPool
+    # Optional: lets a download fall back to its namespace's origins.
+    origin_assignment="0x…",  # OriginAssignment
 )
 
 

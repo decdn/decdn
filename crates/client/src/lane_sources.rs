@@ -10,7 +10,7 @@
 //! reads.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
@@ -28,6 +28,7 @@ use crate::funding::PoolFunder;
 use crate::lanes::{
     FaceLaneHandle, LaneDeps, LanePayer, build_multi_lane, lane_target, queue_face_watermarks,
 };
+use crate::origins::{OriginOutcome, OriginsNote, ask_origins};
 use crate::session::{DiscoveryOptions, ProxyWarmingParams};
 use crate::sink::PullReader;
 use crate::source::{PrimedSource, SourceFuture, SourceStream};
@@ -39,8 +40,8 @@ use crate::targets::{
 };
 use crate::{
     CredentialSlot, Holder, LaneLease, LaneLedgers, OpenedStream, PeerHealth, PeerSource,
-    PoolContext, RateCeiling, RecoveryGate, SourceProvider, SourceSet, StopPolicy, StreamCandidate,
-    UpstreamPullHeader, first_open, is_range_past_end,
+    PoolContext, RateCeiling, RecoveryGate, SourceProvider, SourceRole, SourceSet, StopPolicy,
+    StreamCandidate, UpstreamPullHeader, first_open, is_range_past_end,
 };
 
 /// The first leg the drive after a [`LaneSources::first_claim`] opens, so the
@@ -271,6 +272,12 @@ pub struct LaneSources<'a, P> {
     /// address: its first verified quote, under the fetch's
     /// `max_rate_per_mb`. Every lane built for the provider holds a clone.
     ceilings: Mutex<HashMap<Address, RateCeiling>>,
+    /// What the last origin round found
+    /// ([`SourceProvider::origins_note`]).
+    origins_note: Mutex<Option<OriginsNote>>,
+    /// An answer came from a source that another payment pool pays
+    /// ([`SourceProvider::routed_elsewhere`]).
+    routed_away: AtomicBool,
 }
 
 impl<P> std::fmt::Debug for LaneSources<'_, P> {
@@ -319,6 +326,8 @@ where
             late: Mutex::new(None),
             answers: Mutex::new(Vec::new()),
             ceilings: Mutex::new(HashMap::new()),
+            origins_note: Mutex::new(None),
+            routed_away: AtomicBool::new(false),
         }
     }
 
@@ -339,7 +348,9 @@ where
     /// ([`Self::file_answers`]). Each holder's verified quote in `targets` is
     /// its first quote in the fetch, unless it has one ([`RateCeiling`]).
     /// Each registry row an answer refuted gets a failure in the peer store.
-    /// The nodes that stand by come last ([`Holder::standby`]).
+    /// An origin round's answers ([`ResolvedTargets::last_resort`]) never go
+    /// there: the store's fast path would then pick an origin before a node.
+    /// The nodes that stand by come last ([`SourceRole::Standby`]).
     pub fn holders_from(&self, targets: &ResolvedTargets) -> Vec<Holder> {
         if let Some(hint) = targets.size_hint {
             *self
@@ -390,6 +401,70 @@ where
         holders
     }
 
+    /// Whether the fetch asks origins at all ([`ChainConfig::asks_origins`]).
+    ///
+    /// [`ChainConfig::asks_origins`]: crate::session::ChainConfig::asks_origins
+    fn asks_origins(&self) -> bool {
+        self.deps
+            .chain
+            .asks_origins(self.deps.namespace_id, self.discovery)
+    }
+
+    /// Ask the origins of the fetch's namespace ([`ask_origins`]) and name the
+    /// ones that answer and that this pass pays. Each answer, and each reason
+    /// for none, is kept for [`SourceProvider::origins_note`].
+    ///
+    /// # Errors
+    ///
+    /// The origins could not be asked, and a later try may be able to: the
+    /// payer's context or the origin read failed.
+    async fn ask_origins(&self, hash: [u8; 32]) -> anyhow::Result<Vec<Holder>> {
+        let Some(origin_assignment) = self.deps.chain.governance.origin_assignment else {
+            return Ok(Vec::new());
+        };
+        let note = |said: String| {
+            *self
+                .origins_note
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(OriginsNote::Round(said));
+        };
+        let ctx = self.discovery_ctx().await.inspect_err(|err| {
+            note(format!(
+                "the namespace's origins were not asked: {}",
+                decdn_common::redact::sanitize_err_chain(err)
+            ));
+        })?;
+        let spec = OpenSpec {
+            conns: self.deps.connections,
+            ctx: &ctx,
+            namespace_id: self.deps.namespace_id,
+            span: (0, 0),
+            max_rate_per_mb: self.deps.max_rate_per_mb,
+        };
+        let round = ask_origins(
+            self.deps.chain,
+            origin_assignment,
+            self.relays.first(),
+            hash,
+            spec,
+        )
+        .await;
+        note(round.note);
+        match round.outcome {
+            OriginOutcome::Targets(targets) => {
+                // As after a rediscovery: each lane opens its own legs.
+                cancel_all(targets.opened.take());
+                Ok(self.holders_from(&targets))
+            }
+            OriginOutcome::NoneWill
+            | OriginOutcome::NoneCan
+            | OriginOutcome::Unread { permanent: true } => Ok(Vec::new()),
+            OriginOutcome::Unread { permanent: false } => {
+                anyhow::bail!("could not read the namespace's origins")
+            }
+        }
+    }
+
     /// The context and span a discovery open of this fetch sends: the payer's
     /// pool, key, binding and capability ([`crate::funding::discovery_ctx`]),
     /// on the pool a built lane of the run already pays from when there is
@@ -412,27 +487,40 @@ where
     }
 
     /// Whether this pass pays `holder`, whose discovery answer gave `hint`
-    /// ([`crate::pool_route::PoolPasses::admits`]). A standby routed to another
+    /// ([`crate::pool_route::PoolPasses::admits`], or
+    /// [`crate::pool_route::PoolPasses::admits_origin`] for an origin). A standby routed to another
     /// pool is left out and asks for no pass of its own.
     fn pays(&self, holder: &Holder, hint: Option<&[decdn_protocol::PoolAccount]>) -> bool {
         let (passes, pass) = (self.deps.passes, self.deps.pool.deployment);
-        if holder.standby {
+        if holder.role == SourceRole::Standby {
             return passes.route().choose(hint) == Some(pass);
         }
-        passes.admits(pass, holder.provider, hint)
+        let paid = match holder.role {
+            SourceRole::Origin => passes.admits_origin(pass, holder.provider, hint),
+            SourceRole::Node | SourceRole::Standby => passes.admits(pass, holder.provider, hint),
+        };
+        if !paid {
+            self.routed_away.store(true, Ordering::Relaxed);
+        }
+        paid
     }
 
     /// The [`Holder`] for a late `join` ([`admit_late`]) whose answer signed
     /// `quote`, its first quote in the fetch unless it has one
     /// ([`RateCeiling`]). Each one but a standby counts as joined. `None` when
     /// the join's operator is already in the set, or when this pass does not
-    /// pay it.
-    fn register_late(&self, join: LateJoin, quote: Option<u64>) -> Option<Holder> {
+    /// pay it. `last_resort` marks an origin round's answer.
+    fn register_late(
+        &self,
+        join: LateJoin,
+        quote: Option<u64>,
+        last_resort: bool,
+    ) -> Option<Holder> {
         let hint = match &join {
             LateJoin::Holder(holder) => holder.payment_pools.clone(),
             LateJoin::Proxy(node) | LateJoin::Standby(node) => node.payment_pools.clone(),
         };
-        let holder = admit_late(&mut self.lock_nodes(), join)?;
+        let holder = admit_late(&mut self.lock_nodes(), join, last_resort)?;
         if !self.pays(&holder, hint.as_deref()) {
             return None;
         }
@@ -440,7 +528,7 @@ where
             self.rate_ceiling(holder.provider).note_quote(rate_per_mb);
         }
         if let Some(marks) = self.deps.marks
-            && !holder.standby
+            && holder.role != SourceRole::Standby
         {
             marks.holder_joined();
         }
@@ -890,7 +978,9 @@ where
 
     /// The next holder among the late answers ([`SourceProvider::arrivals`]).
     /// The pending opens stay in [`Self::late`] until the last one has
-    /// answered, so a reader that stops early leaves the rest for the next.
+    /// answered, so a reader that stops early leaves the rest for the next. An
+    /// origin round's answers never go to the peer store, as in
+    /// [`Self::holders_from`].
     fn poll_late(&self, cx: &mut Context<'_>) -> Poll<Option<Holder>> {
         let mut slot = self.lock_late();
         while let Some(late) = slot.as_mut() {
@@ -905,14 +995,19 @@ where
                 });
             }
             let sample = outcome.sample();
-            if let Some(sample) = sample {
+            let last_resort = late.last_resort;
+            if let Some(sample) = sample
+                && !last_resort
+            {
                 self.answers
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push((sample, conn));
             }
-            let joined = late_join(outcome, &mut late.best_holder_rtt_ms, late.warming)
-                .and_then(|join| self.register_late(join, sample.map(|(_, _, rate, _)| rate)));
+            let joined =
+                late_join(outcome, &mut late.best_holder_rtt_ms, late.warming).and_then(|join| {
+                    self.register_late(join, sample.map(|(_, _, rate, _)| rate), last_resort)
+                });
             if joined.is_some() {
                 return Poll::Ready(joined);
             }
@@ -1135,11 +1230,38 @@ where
         })
     }
 
+    /// A node routed to another payment pool is served in that pool's pass, so
+    /// only the last pass asks the origins.
+    fn has_origins(&self) -> bool {
+        self.asks_origins() && self.deps.passes.next().is_none()
+    }
+
+    fn discover_origins(&self, hash: [u8; 32]) -> SourceFuture<'_, Vec<Holder>> {
+        Box::pin(self.ask_origins(hash))
+    }
+
+    fn origins_note(&self) -> Option<OriginsNote> {
+        let asked = self
+            .origins_note
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        asked.or_else(|| {
+            (crate::origins::wanted(self.deps.namespace_id, self.discovery.pinned.is_some())
+                && !self.asks_origins())
+            .then_some(OriginsNote::NotConfigured)
+        })
+    }
+
+    fn routed_elsewhere(&self) -> bool {
+        self.routed_away.load(Ordering::Relaxed) && self.deps.passes.next().is_some()
+    }
+
     /// The late answers of the latest round the holders came from, each
     /// decided as it arrives: each holder, and each non-holder, as a warming
     /// proxy or as a standby ([`late_join`]). Every verified answer is kept
-    /// for the peer store ([`Self::file_answers`]), and a refuted registry row
-    /// gets a failure there.
+    /// for the peer store ([`Self::file_answers`]), except an origin round's,
+    /// and a refuted registry row gets a failure there.
     fn arrivals(&self) -> Option<SourceStream<'_, Holder>> {
         self.lock_late().as_ref()?;
         Some(Box::pin(futures_util::stream::poll_fn(|cx| {
@@ -1240,7 +1362,7 @@ impl PeerEvent {
 pub(crate) struct Nodes {
     /// The ordinary sources' nodes.
     sources: HashMap<Address, NodeCandidate>,
-    /// The standbys' nodes ([`Holder::standby`]). An operator in `sources`
+    /// The standbys' nodes ([`SourceRole::Standby`]). An operator in `sources`
     /// has none.
     standbys: HashMap<Address, NodeCandidate>,
 }
@@ -1343,9 +1465,14 @@ pub(crate) fn late_join(
 /// already has answered first, as in [`holders_from`]. A standby's node gives
 /// way to a holder or a proxy of its operator. A holder carries its answered
 /// coverage; a warming proxy and a standby carry none and are not discovered
-/// holders.
-pub(crate) fn admit_late(nodes: &mut Nodes, join: LateJoin) -> Option<Holder> {
+/// holders. `last_resort` says the answer is an origin round's
+/// ([`SourceRole::Origin`]); a round's origins that lack the blob beside one
+/// that holds it do not join.
+pub(crate) fn admit_late(nodes: &mut Nodes, join: LateJoin, last_resort: bool) -> Option<Holder> {
     let standby = matches!(join, LateJoin::Standby(_));
+    if standby && last_resort {
+        return None;
+    }
     let (candidate, coverage, rank) = match join {
         LateJoin::Holder(holder) => (holder.candidate, Some(holder.coverage), holder.rtt_ms),
         LateJoin::Proxy(node) | LateJoin::Standby(node) => {
@@ -1357,7 +1484,11 @@ pub(crate) fn admit_late(nodes: &mut Nodes, join: LateJoin) -> Option<Holder> {
         discovered_holder: coverage.is_some(),
         coverage,
         rank,
-        standby,
+        role: match (standby, last_resort) {
+            (true, _) => SourceRole::Standby,
+            (false, true) => SourceRole::Origin,
+            (false, false) => SourceRole::Node,
+        },
     };
     let known = if standby {
         nodes.get(&holder.provider)
@@ -1398,7 +1529,7 @@ pub(crate) fn admit_late(nodes: &mut Nodes, join: LateJoin) -> Option<Holder> {
 /// highest RTT in `served`. A proxy-warming target keeps its RTT, so the
 /// nearer proxy still leads (ADR 037). That is the only ranking a holder gets.
 ///
-/// The nodes that stand by follow, each a [`Holder::standby`] at its RTT. An
+/// The nodes that stand by follow, each a [`SourceRole::Standby`] at its RTT. An
 /// operator with a holder, from this resolve or an earlier one, has no
 /// standby.
 pub(crate) fn holders_from(
@@ -1444,7 +1575,11 @@ pub(crate) fn holders_from(
             discovered_holder: targets.pinned || coverage.is_some(),
             coverage,
             rank: rtt_ms,
-            standby: false,
+            role: if targets.last_resort {
+                SourceRole::Origin
+            } else {
+                SourceRole::Node
+            },
         });
         nodes.insert(candidate.clone());
     }
@@ -1456,7 +1591,7 @@ pub(crate) fn holders_from(
                 coverage: None,
                 rank: rtt_of(rank, node),
                 discovered_holder: false,
-                standby: true,
+                role: SourceRole::Standby,
             });
         }
     }

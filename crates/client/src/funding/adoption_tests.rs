@@ -2395,6 +2395,7 @@ async fn delegated_ctx(
         rpc_url: "http://config:8545".to_string(),
         chain_id: DEPLOYMENT.chain_id,
         operator_registry: Address::repeat_byte(0x44),
+        origin_assignment: None,
     };
     let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
         .relay_mode(iroh::RelayMode::Disabled)

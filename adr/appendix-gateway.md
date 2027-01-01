@@ -416,7 +416,9 @@ node sends `NotFound` only when it does not hold the blob and its own
 upstream lookup finds no provider
 ([ADR 005](005-protocol.md#adr-005-wire-protocol)). The answer
 is 404, and the pull frees its slot at once. A discovery that fails ends the
-pull with its failure. A round with an `Unfunded`, `Declined` or other
+pull with its failure. A request that names a namespace asks the namespace's
+origins once before either end
+([ADR 012 § Origin fallback](012-client.md#origin-fallback)). A round with an `Unfunded`, `Declined` or other
 refusal does not end the pull, because a node in that round can hold the
 blob. The gateway keeps the hash and the namespace of a missing blob for 30
 seconds, up to 1024 entries, oldest first out. A repeat request in that time

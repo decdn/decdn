@@ -42,7 +42,7 @@ graph TD
     N2 -.->|opaque fetch| S3
 ```
 
-Clients send discovery opens (`cdn/client/v1` streams with no voucher) to candidate nodes from the on-chain registry (or skip them with a fresh persisted peer store), decide each answer as it arrives ([ADR 005 § Discovery opens](005-protocol.md#discovery-opens)), stream from the first node that serves over that same `cdn/client/v1` stream, and pay via off-chain payment vouchers (denominated in the payment token). On a cache miss, a node performs a DHT FIND_VALUE lookup (`cdn/dht/v1`), sends the returned candidates discovery opens, pays the first that serves, and pulls via `cdn/client/v1` (paid). When DHT returns no providers, or the holders that answer do not cover every block of the blob, the on-chain origin directory ([ADR 022](022-content-discovery.md#adr-022--content-discovery-at-scale)) is the deterministic last-resort fallback. Every byte delivered, client to node or node to node, is paid.
+Clients send discovery opens (`cdn/client/v1` streams with no voucher) to candidate nodes from the on-chain registry (or skip them with a fresh persisted peer store), decide each answer as it arrives ([ADR 005 § Discovery opens](005-protocol.md#discovery-opens)), stream from the first node that serves over that same `cdn/client/v1` stream, and pay via off-chain payment vouchers (denominated in the payment token). When no participating node serves, a client asks the origins of the content's namespace last ([ADR 012 § Origin fallback](012-client.md#origin-fallback)). On a cache miss, a node performs a DHT FIND_VALUE lookup (`cdn/dht/v1`), sends the returned candidates discovery opens, pays the first that serves, and pulls via `cdn/client/v1` (paid). When DHT returns no providers, or the holders that answer do not cover every block of the blob, the on-chain origin directory ([ADR 022](022-content-discovery.md#adr-022--content-discovery-at-scale)) is the deterministic last-resort fallback. Every byte delivered, client to node or node to node, is paid.
 
 ## Reading Order
 
@@ -200,7 +200,7 @@ Two things shape how a defense reads in its home ADR. First: most defenses are *
 
 | Attack | Bounded by | Home |
 |---|---|---|
-| Eclipse | On-chain registry as the sole discovery source, with a persisted peer store as the outage fallback | [ADR 012 § Bootstrap Procedure](012-client.md#bootstrap-procedure) |
+| Eclipse | On-chain contracts as the sole discovery source (the registry, and `OriginAssignment` for the origins), with a persisted peer store as the outage fallback | [ADR 012 § Bootstrap Procedure](012-client.md#bootstrap-procedure) |
 | DHT poisoning / flooding | Holder bound to its QUIC NodeId + origin attestation on every record + DHT rate limiting + a routing table of participating operators only (protocol + node policy) | [ADR 022 § DHT Rate Limiting](022-content-discovery.md#dht-rate-limiting), [§ Routing Table](022-content-discovery.md#routing-table), [§ Origin Attestation](022-content-discovery.md#origin-attestation) |
 | Voucher replay | Cumulative watermark pays `0` on a re-submitted voucher (protocol) | [ADR 003 § Replay attack on vouchers](003-payments.md#replay-attack-on-vouchers) |
 

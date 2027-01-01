@@ -24,6 +24,7 @@ use iroh::{EndpointAddr, PublicKey, RelayUrl};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::discovery::{self, NodeCandidate};
+use crate::origins::OriginOutcome;
 use crate::session::{
     ChainConfig, DiscoveryOptions, FetchMarks, PinnedNode, ProxyWarmingParams, PullSite,
 };
@@ -361,6 +362,9 @@ pub(crate) struct LateOpens {
     pub(crate) best_holder_rtt_ms: f64,
     /// The fetch's proxy-warming knobs.
     pub(crate) warming: ProxyWarmingParams,
+    /// The opens are an origin round's: each late holder is a last resort
+    /// ([`crate::SourceRole::Origin`]).
+    pub(crate) last_resort: bool,
 }
 
 /// What a discovery open sends: the connections it opens on, the payer, the
@@ -495,7 +499,7 @@ pub(crate) fn cancel_all(opened: HashMap<PublicKey, OpenedStream>) {
 struct OpenTally {
     /// The verified holders.
     holders: Vec<discovery::DiscoveredHolder>,
-    /// Asked participating nodes that answered a signed `NotFound` — reachable, with
+    /// Asked nodes that answered a signed `NotFound` — reachable, with
     /// a measured RTT, but not holding the blob in their cache store. They
     /// serve two roles: the proxy-warming candidate pool (ADR 037 § Client
     /// selection policy: latency-driven proxy preference) when a holder exists but is distant, and — when NO holder answers
@@ -584,6 +588,61 @@ impl OpenTally {
             && self.unusable == 0
             && self.dropouts.declined == 0
             && self.dropouts.over_ceiling == 0
+    }
+}
+
+/// What the candidates of one round answered, counted. It displays as the
+/// counts that are not zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RoundAnswers {
+    asked: usize,
+    /// Verified holders, of the blob or a part of it.
+    holders: usize,
+    /// Signed `NotFound` answers that name no held block.
+    lack: usize,
+    unfunded: usize,
+    declined: usize,
+    /// Opens with no answer when the round returned.
+    pending: usize,
+}
+
+impl RoundAnswers {
+    const fn of(tally: &OpenTally, pending: usize) -> Self {
+        Self {
+            asked: tally.dropouts.asked,
+            holders: tally.holders.len(),
+            lack: tally.non_holders.len().saturating_sub(tally.unfunded),
+            unfunded: tally.unfunded,
+            declined: tally.dropouts.declined,
+            pending,
+        }
+    }
+
+    /// Whether every candidate declined the blob.
+    pub(crate) const fn all_declined(&self) -> bool {
+        self.asked > 0 && self.declined == self.asked
+    }
+}
+
+impl std::fmt::Display for RoundAnswers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let named = [
+            (self.holders, "hold the blob"),
+            (self.lack, "do not hold it"),
+            (self.unfunded, "refused the payment pool's funds"),
+            (self.declined, "declined it"),
+            (self.pending, "had not answered yet"),
+        ];
+        let other = named
+            .iter()
+            .fold(self.asked, |left, (n, _)| left.saturating_sub(*n));
+        let named = named.into_iter().chain([(other, "gave no usable answer")]);
+        let mut between = "";
+        for (n, what) in named.filter(|&(n, _)| n > 0) {
+            write!(f, "{between}{n} {what}")?;
+            between = ", ";
+        }
+        Ok(())
     }
 }
 
@@ -799,7 +858,7 @@ pub(crate) fn classify_open(
 /// latency-driven proxy preference): the sequence `fetch`
 /// tries in turn, each entry a fallback for the one before it, until one
 /// delivers the blob. Errors only when no asked candidate is reachable to
-/// serve at all — a cache holder OR a participating non-holder that can pull through
+/// serve at all — a cache holder OR a non-holder that can pull through
 /// (#1911).
 ///
 /// Every open is voucher-less (`open_candidate`):
@@ -841,6 +900,20 @@ pub async fn open_and_order(
     warming: ProxyWarmingParams,
     stream_domain: &alloy::sol_types::Eip712Domain,
 ) -> anyhow::Result<ResolvedTargets> {
+    open_round(candidates, relay_hint, hash, spec, warming, stream_domain)
+        .await
+        .1
+}
+
+/// [`open_and_order`], with the count of what the candidates answered.
+pub(crate) async fn open_round(
+    candidates: &[NodeCandidate],
+    relay_hint: Option<&RelayUrl>,
+    hash: [u8; 32],
+    spec: OpenSpec<'_>,
+    warming: ProxyWarmingParams,
+    stream_domain: &alloy::sol_types::Eip712Domain,
+) -> (RoundAnswers, anyhow::Result<ResolvedTargets>) {
     // Open concurrently in one task. Each open is bounded by its own timeout
     // and stamps its own timestamp, verifies and classifies its own answer.
     // Each open owns its inputs, so the round's pending opens outlive this
@@ -886,6 +959,7 @@ pub async fn open_and_order(
         .collect();
     let tally = OpenTally::of(candidates.len(), outcomes);
     let holds_none = tally.only_not_found();
+    let counts = RoundAnswers::of(&tally, tail.len());
     let OpenTally {
         holders,
         non_holders,
@@ -898,16 +972,16 @@ pub async fn open_and_order(
     // Terminal only when NOTHING can serve — no holder AND no reachable
     // non-holder to pull through. An empty holder set alone is not terminal: a
     // cold blob is origin-only with zero cache holders, the normal first-fetch
-    // state (#1911), so as long as one participating node answered it is a serve target.
+    // state (#1911), so as long as one node answered it is a serve target.
     if holders.is_empty() && non_holders.is_empty() {
-        return Err(no_serve_target_error(dropouts));
+        return (counts, Err(no_serve_target_error(dropouts)));
     }
 
     if holders.is_empty() {
         // No cache holder, but reachable non-holders can serve via pull-through.
         // Log why the fetch is talking to nodes that answered `NotFound`.
         tracing::info!(
-            "no asked node holds the blob in cache; starting on {} reachable participating \
+            "no asked node holds the blob in cache; starting on {} reachable \
              non-holder(s) as pull-through serve targets: a node serves an authorized miss \
              from its own origin (#1911)",
             non_holders.len()
@@ -935,7 +1009,7 @@ pub async fn open_and_order(
              falling back to the holder if it declines (ADR 037)",
         );
     }
-    Ok(ResolvedTargets {
+    let targets = ResolvedTargets {
         candidates: ordered.order,
         standbys: ordered.standbys,
         coverage_by_node: ordered.coverage_by_node,
@@ -948,7 +1022,9 @@ pub async fn open_and_order(
         pool_hints,
         refuted,
         holds_none,
-    })
+        last_resort: false,
+    };
+    (counts, Ok(targets))
 }
 
 /// A round's pending opens as its [`LateSlot`], with the best RTT among the
@@ -1021,6 +1097,7 @@ where
         tail: Box::pin(answers),
         best_holder_rtt_ms,
         warming,
+        last_resort: false,
     })
 }
 
@@ -1073,7 +1150,7 @@ pub(crate) fn pull_through_node(c: &discovery::WarmingCandidate) -> NodeCandidat
 }
 
 /// Assemble the failover order (#1174, ADR 037 § Client selection policy) from
-/// the verified `holders` and the `non_holders` — asked participating nodes that
+/// the verified `holders` and the `non_holders` — asked nodes that
 /// answered a signed `NotFound`.
 ///
 /// The holders form the backbone, in the order they answered, and, absent
@@ -1297,17 +1374,7 @@ fn store_fast_path(
     }
     Some(ResolvedTargets {
         candidates,
-        standbys: Vec::new(),
-        coverage_by_node: HashMap::new(),
-        samples: Vec::new(),
-        answers: Vec::new(),
-        pinned: false,
-        size_hint: None,
-        late: LateSlot::default(),
-        opened: OpenedSlot::default(),
-        pool_hints: HashMap::new(),
-        refuted: Vec::new(),
-        holds_none: false,
+        ..ResolvedTargets::none()
     })
 }
 
@@ -1561,40 +1628,32 @@ pub fn now_secs() -> u64 {
 pub struct ResolveConfigFault(pub String);
 
 /// The holders a command starts from. A resolution the configuration breaks
-/// ([`ResolveConfigFault`]) ends the command. Any other failure, such as a
-/// sole holder that is down at start, starts with no holder: the acquire loop
-/// then discovers with backoff under the stop policy.
+/// ([`ResolveConfigFault`]) ends the command, unless the fetch
+/// `asks_origins` ([`ChainConfig::asks_origins`]): one node can cause the
+/// fault, so the fetch then starts with no holder, and ends with the fault
+/// only if its discovery meets it too and the origins do not serve either. Any other failure, such as a sole
+/// holder that is down at start, starts with no holder: the acquire loop then
+/// discovers with backoff under the stop policy.
 ///
 /// # Errors
 ///
-/// A [`ResolveConfigFault`].
+/// A [`ResolveConfigFault`] of a fetch that asks no origins.
 pub fn holders_or_none(
     resolved: anyhow::Result<ResolvedTargets>,
+    asks_origins: bool,
 ) -> anyhow::Result<ResolvedTargets> {
-    match resolved {
-        Ok(targets) => Ok(targets),
-        Err(err) if err.downcast_ref::<ResolveConfigFault>().is_some() => Err(err),
-        Err(err) => {
-            tracing::warn!(
-                error = %decdn_common::redact::sanitize_err_chain(&err),
-                "no holder resolved yet; the fetch keeps looking"
-            );
-            Ok(ResolvedTargets {
-                candidates: Vec::new(),
-                standbys: Vec::new(),
-                coverage_by_node: HashMap::new(),
-                samples: Vec::new(),
-                answers: Vec::new(),
-                pinned: false,
-                size_hint: None,
-                late: LateSlot::default(),
-                opened: OpenedSlot::default(),
-                pool_hints: HashMap::new(),
-                refuted: Vec::new(),
-                holds_none: false,
-            })
-        }
+    let err = match resolved {
+        Ok(targets) => return Ok(targets),
+        Err(err) => err,
+    };
+    if err.downcast_ref::<ResolveConfigFault>().is_some() && !asks_origins {
+        return Err(err);
     }
+    tracing::warn!(
+        error = %decdn_common::redact::sanitize_err_chain(&err),
+        "no holder resolved yet; the fetch keeps looking"
+    );
+    Ok(ResolvedTargets::none())
 }
 
 /// The holders a command starts from, for a caller that ends at once when
@@ -1618,6 +1677,60 @@ pub fn holders_or_end(
         return Err(anyhow::Error::new(crate::NoSourceHasBlob));
     }
     Ok(targets)
+}
+
+/// [`resolve_target_node`] for a caller that ends at once when no node holds
+/// the blob ([`holders_or_end`]). Before it ends, a fetch that names a
+/// namespace asks the namespace's origins (ADR 012 § Origin fallback).
+///
+/// # Errors
+///
+/// As [`holders_or_end`], once the origins do not serve either. The error
+/// says what the origins answered ([`crate::OriginsNote`]). It is
+/// [`crate::NoSourceHasBlob`] only when no origin has the blob or will serve
+/// it: origins that could not be read, or that may hold it and cannot serve
+/// now, leave open whether the blob exists.
+pub async fn resolve_or_end(
+    opts: &DiscoveryOptions,
+    (chain, site): (&ChainConfig, &PullSite),
+    relays: &[RelayUrl],
+    hash: [u8; 32],
+    open: OpenOpts<'_>,
+) -> anyhow::Result<ResolvedTargets> {
+    let resolved = resolve_target_node(opts, (chain, site), relays, hash, open).await;
+    let err = match holders_or_end(resolved) {
+        Ok(targets) => return Ok(targets),
+        Err(err) => err,
+    };
+    if !crate::origins::wanted(open.spec.namespace_id, opts.pinned.is_some()) {
+        return Err(err);
+    }
+    let Some(origin_assignment) = chain.governance.origin_assignment else {
+        return Err(err.context(crate::OriginsNote::NotConfigured));
+    };
+    let missing = err.downcast_ref::<crate::NoSourceHasBlob>().is_some();
+    let nodes_said = decdn_common::redact::sanitize_err_chain(&err);
+    if missing {
+        tracing::debug!(error = %nodes_said, "no node holds the blob");
+    } else {
+        tracing::warn!(error = %nodes_said, "no node resolved");
+    }
+    let round =
+        crate::origins::ask_origins(chain, origin_assignment, relays.first(), hash, open.spec)
+            .await;
+    let note = crate::OriginsNote::Round(round.note);
+    match round.outcome {
+        OriginOutcome::Targets(mut targets) if !targets.holds_none => {
+            if targets.size_hint.is_none() {
+                targets.size_hint = open.known_size;
+            }
+            Ok(*targets)
+        }
+        OriginOutcome::NoneCan | OriginOutcome::Unread { .. } if missing => {
+            Err(anyhow::anyhow!("no asked node holds the blob").context(note))
+        }
+        _ => Err(err.context(note)),
+    }
 }
 
 /// The ordered holder list plus what discovery learned about each holder.
@@ -1674,6 +1787,10 @@ pub struct ResolvedTargets {
     /// that names no held block ([`holders_or_end`]). `false` on every path
     /// that asked no node.
     pub(crate) holds_none: bool,
+    /// The candidates are the namespace's origins, asked because no
+    /// participating node serves the blob: each is a last resort
+    /// ([`crate::SourceRole::Origin`]), and none enters the peer store.
+    pub(crate) last_resort: bool,
 }
 
 impl std::fmt::Debug for ResolvedTargets {
@@ -1689,6 +1806,43 @@ impl std::fmt::Debug for ResolvedTargets {
 }
 
 impl ResolvedTargets {
+    /// No candidate, and nothing learned.
+    pub(crate) fn none() -> Self {
+        Self {
+            candidates: Vec::new(),
+            standbys: Vec::new(),
+            coverage_by_node: HashMap::new(),
+            samples: Vec::new(),
+            answers: Vec::new(),
+            pinned: false,
+            size_hint: None,
+            late: LateSlot::default(),
+            opened: OpenedSlot::default(),
+            pool_hints: HashMap::new(),
+            refuted: Vec::new(),
+            holds_none: false,
+            last_resort: false,
+        }
+    }
+
+    /// These targets as an origin round's, its late answers included
+    /// ([`Self::last_resort`]). An origin that lacks the blob beside one that
+    /// holds it is left out: a standby is a node, which comes before every
+    /// origin. The round's answers are dropped, so none reaches the peer store,
+    /// whose fast path would pick the origin before any node.
+    pub(crate) fn into_last_resort(mut self) -> Self {
+        self.standbys.clear();
+        self.answers.clear();
+        if let Some(late) = self.late.take() {
+            self.late = LateSlot::new(LateOpens {
+                last_resort: true,
+                ..late
+            });
+        }
+        self.last_resort = true;
+        self
+    }
+
     /// The blob size the resolve proved, or `None` when nothing proved one
     /// (see the `size_hint` field).
     #[doc(hidden)]
@@ -1754,20 +1908,11 @@ pub(crate) fn pinned_targets(node_id: PublicKey, operator: Address) -> ResolvedT
             // `--addr` at the dial site, not from the registry.
             multiaddrs: Bytes::new(),
         }],
-        standbys: Vec::new(),
-        // A pinned node is a full holder whatever it answers.
-        coverage_by_node: HashMap::new(),
-        // A pinned fetch harvests no peer-store sample.
-        samples: Vec::new(),
-        answers: Vec::new(),
+        // A pinned node is a full holder whatever it answers, so it has no
+        // coverage here. A pinned fetch harvests no peer-store sample, and the
+        // node is asked again on a refusal.
         pinned: true,
-        size_hint: None,
-        late: LateSlot::default(),
-        opened: OpenedSlot::default(),
-        pool_hints: HashMap::new(),
-        refuted: Vec::new(),
-        // A pinned node is the one holder, asked again on a refusal.
-        holds_none: false,
+        ..ResolvedTargets::none()
     }
 }
 

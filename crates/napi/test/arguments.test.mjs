@@ -96,6 +96,10 @@ test("a setting that is missing or misspelt is named", async (t) => {
     invalid(/^paymentPool: /),
   );
   await assert.rejects(
+    Client.open({ ...settings, originAssignment: "0x1" }),
+    invalid(/^originAssignment: /),
+  );
+  await assert.rejects(
     Client.open({ ...settings, relayUrls: ["nope"] }),
     invalid(/^relayUrls: /),
   );

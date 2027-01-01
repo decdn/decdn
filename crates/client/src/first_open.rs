@@ -32,13 +32,15 @@ use crate::scheduler::{
     sleep_until_opt,
 };
 use crate::source::{Funder, SourceFuture, SourceStream};
-use crate::source_set::{BUILD_RETRY_BASE, Holder, NoAffordableSource, SourceProvider, SourceSet};
+use crate::source_set::{
+    BUILD_RETRY_BASE, Holder, NoAffordableSource, SourceProvider, SourceRole, SourceSet,
+};
 use crate::stop::StopPolicy;
 use crate::streamer::StreamCandidate;
 
 /// Run `open` on one source of `sources` at a time, nearest first, until one
 /// answers, and return that source's provider and answer. A standby
-/// ([`Holder::standby`]) is tried only when no other source can be, and it
+/// ([`SourceRole::Standby`]) is tried only when no other source can be, and it
 /// holds none back: another source that can start meanwhile is tried beside
 /// it, and the first answer wins.
 ///
@@ -188,6 +190,8 @@ where
     // The sources in `connecting` or `opening`.
     let mut in_flight: HashSet<Address> = HashSet::new();
     let mut discovering: Option<SourceFuture<'p, Vec<Holder>>> = None;
+    // Whether `discovering` is an origin round rather than a discovery.
+    let mut asking_origins = false;
     let mut arrivals: Option<SourceStream<'p, Holder>> = sources.provider().arrivals();
     loop {
         // A halt starts nothing more, so no lane build starts after it.
@@ -198,7 +202,7 @@ where
         // else wakes the loop to pick them again.
         delegate.follow_swap(sources);
         if let Some(holder) = next_source(sources, now, deposit, &held_off, &in_flight) {
-            if holder.standby {
+            if holder.role == SourceRole::Standby {
                 sources.log_standby(&holder);
             }
             in_flight.insert(holder.provider);
@@ -211,9 +215,16 @@ where
             }
         }
         let attempting = !in_flight.is_empty();
-        // While answers can still arrive, they are what a discovery would
-        // wait for.
-        let all_answered = discovering.is_none() && arrivals.is_none();
+        // While answers can still arrive, they are what a discovery or an
+        // origin round would wait for.
+        let mut all_answered = discovering.is_none() && arrivals.is_none();
+        if attempting {
+            sources.origins_not_due();
+        } else if all_answered && sources.wants_origins(now, deposit, false, &HashSet::new()) {
+            asking_origins = true;
+            discovering = Some(sources.provider().discover_origins(sources.hash()));
+            all_answered = false;
+        }
         if !attempting
             && all_answered
             && let Some(err) = sources.exhausted(deposit, false)
@@ -279,7 +290,11 @@ where
             }
             found = poll_some(discovering.as_mut()), if discovering.is_some() => {
                 discovering = None;
-                sources.discovery_done(found, Instant::now(), deposit);
+                if std::mem::take(&mut asking_origins) {
+                    sources.origins_done(found);
+                } else {
+                    sources.discovery_done(found, Instant::now(), deposit);
+                }
                 arrivals = sources.provider().arrivals();
             }
             arrived = next_opt(&mut arrivals), if arrivals.is_some() => match arrived {
@@ -294,9 +309,11 @@ where
 }
 
 /// The source to try next beside those `in_flight`. With none in flight: the
-/// nearest ordinary one that can start and is not in `held_off`, or a standby
-/// when no ordinary one is left to wait for ([`SourceSet::next_standby`]).
-/// Beside a standby: only an ordinary one. Beside an ordinary one: none.
+/// nearest ordinary node that can start and is not in `held_off`, a standby
+/// when no ordinary node is left to wait for ([`SourceSet::next_standby`]), or
+/// an origin of last resort when no node, a held-off one included, can serve
+/// ([`SourceSet::nodes_in_play`]). Beside a standby: only an ordinary node.
+/// Beside any other source: none.
 fn next_source<P: SourceProvider>(
     sources: &SourceSet<'_, P>,
     now: Instant,
@@ -304,16 +321,24 @@ fn next_source<P: SourceProvider>(
     held_off: &HashMap<Address, Instant>,
     in_flight: &HashSet<Address>,
 ) -> Option<Holder> {
-    let stands_by = |p: &Address| sources.holder(*p).is_some_and(|h| h.standby);
+    let stands_by = |p: &Address| {
+        sources
+            .holder(*p)
+            .is_some_and(|h| h.role == SourceRole::Standby)
+    };
     if !in_flight.iter().all(stands_by) {
         return None;
     }
     let busy: HashSet<Address> = held_off.keys().chain(in_flight).copied().collect();
-    let next = sources.next_to_start(now, deposit, &busy);
+    let (origin, node) = match sources.next_to_start(now, deposit, &busy) {
+        Some(next) if next.role == SourceRole::Origin => (Some(next), None),
+        next => (None, next),
+    };
     if !in_flight.is_empty() {
-        return next;
+        return node;
     }
-    next.or_else(|| sources.next_standby(now, deposit, &busy, |_| true))
+    node.or_else(|| sources.next_standby(now, deposit, &busy, |_| true))
+        .or_else(|| origin.filter(|_| !sources.nodes_in_play(now, deposit, &busy)))
 }
 
 /// The first open's recovery step for a pool owner at the exhausted set

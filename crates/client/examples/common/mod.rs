@@ -192,6 +192,8 @@ impl Buyer {
             rpc_url: self.env.rpc_url.clone(),
             chain_id: self.env.chain_id,
             operator_registry: self.env.operator_registry,
+            // These lanes come from one discovery round, with no fallback.
+            origin_assignment: None,
         };
         let deployment = Deployment {
             chain_id: self.env.chain_id,

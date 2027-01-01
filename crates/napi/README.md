@@ -37,6 +37,8 @@ const client = await Client.open({
   paymentRpcUrl: "https://sepolia-rollup.arbitrum.io/rpc",
   paymentChainId: 421614,
   paymentPool: "0x…", // PaymentPool
+  // Optional: lets a download fall back to its namespace's origins.
+  originAssignment: "0x…", // OriginAssignment
 });
 
 /** Asks your backend for a `dcap1:` token for `address`. */

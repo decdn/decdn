@@ -104,6 +104,7 @@ async fn an_owned_lane_binds_its_endpoint_with_the_lane_key() -> anyhow::Result<
         rpc_url: "http://config:8545".to_string(),
         chain_id: deployment.chain_id.wrapping_add(1),
         operator_registry,
+        origin_assignment: None,
     };
     let ctx = attach_client_binding(ctx, &governance, &endpoint)?;
 

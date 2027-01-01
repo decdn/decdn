@@ -14,7 +14,7 @@
 //! take; the loop reports the fault to the [`SourceSet`], which cools the
 //! source, parks it until the deposit rises, or excludes it, and starts
 //! another. With no lane running or building and none to start, one standby
-//! ([`crate::Holder::standby`]) starts. A cooled source comes back on its
+//! ([`crate::SourceRole::Standby`]) starts. A cooled source comes back on its
 //! cached lane. Lane builds and
 //! discovery run as futures inside the loop's one `select!`, so a slow RPC never
 //! pauses a streaming lane.
@@ -151,7 +151,7 @@ use crate::pacer::DownstreamFrontier;
 use crate::recovery::{RecoveryGate, SwapStep, after_step};
 use crate::segment::{split_evenly, steal_split, without_runs};
 use crate::source::{BlobSource, Funder, IngestStore, SourceFuture, SourceStream};
-use crate::source_set::{Holder, NoAffordableSource, SourceProvider, SourceSet};
+use crate::source_set::{Holder, NoAffordableSource, SourceProvider, SourceRole, SourceSet};
 use crate::stop::StopPolicy;
 use crate::streamer::StreamCandidate;
 use crate::{Pacer, PoolContext, PoolLedger};
@@ -870,6 +870,11 @@ struct Work {
     /// pull-through ([`SourceSet::no_pull_through`]): its workers take only
     /// what the lane covers. The loop sets it ([`Work::set_no_uncovered`]).
     no_uncovered: Vec<bool>,
+    /// `last_resort[lane]` is `true` while the lane's source is an origin the
+    /// fetch asked as a last resort ([`SourceRole::Origin`]): its workers
+    /// take nothing while a node's lane can ([`Work::stands_aside`]). The loop
+    /// sets it ([`Work::set_last_resort`]).
+    last_resort: Vec<bool>,
     /// Pick the lowest-offset pending segment first, not the oldest. Set for a
     /// consumption-paced fetch ([`ConsumptionPacing`]): the consumer reads in
     /// offset order, so the earliest missing range is always the one it waits
@@ -894,6 +899,7 @@ impl Work {
             extra: Vec::new(),
             providers: Vec::new(),
             no_uncovered: Vec::new(),
+            last_resort: Vec::new(),
             front_first,
             hash,
         }
@@ -912,6 +918,36 @@ impl Work {
         if let Some(flag) = self.no_uncovered.get_mut(lane) {
             *flag = barred;
         }
+    }
+
+    /// Mark lane `lane`'s source as an origin of last resort, or not.
+    fn set_last_resort(&mut self, lane: usize, last_resort: bool) {
+        if let Some(flag) = self.last_resort.get_mut(lane) {
+            *flag = last_resort;
+        }
+    }
+
+    /// Whether worker slot `i`'s lane is an origin of last resort.
+    fn is_last_resort(&self, i: usize) -> bool {
+        self.lane_of
+            .get(i)
+            .and_then(|&lane| self.last_resort.get(lane))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Whether worker slot `i` takes nothing now: its lane is an origin of
+    /// last resort, and a node's lane runs that may take any range (it is not
+    /// barred from pull-through). The origin finishes the range it holds, and
+    /// the rest goes to the node.
+    fn stands_aside(&self, i: usize) -> bool {
+        self.is_last_resort(i)
+            && (0..self.alive.len()).any(|lane| {
+                self.extra.get(lane) == Some(&false)
+                    && self.alive.get(lane) == Some(&true)
+                    && !self.is_last_resort(lane)
+                    && !self.barred(lane)
+            })
     }
 
     /// Set lane `lane`'s answered coverage, and its extra workers', to
@@ -953,6 +989,7 @@ impl Work {
         self.extra.push(false);
         self.providers.push(None);
         self.no_uncovered.push(false);
+        self.last_resort.push(false);
         slot
     }
 
@@ -1011,8 +1048,9 @@ impl Work {
         self.extra.push(true);
         self.providers
             .push(self.providers.get(lane).copied().flatten());
-        // An extra worker reads its lane's bar through `lane_of`.
+        // An extra worker reads its lane's flags through `lane_of`.
         self.no_uncovered.push(false);
+        self.last_resort.push(false);
         slot
     }
 
@@ -1064,6 +1102,7 @@ impl Work {
             .filter(|&i| {
                 self.alive.get(i) == Some(&true)
                     && self.in_flight.get(i).is_some_and(Option::is_none)
+                    && !self.stands_aside(i)
             })
             .collect();
         let mut wanted = Vec::new();
@@ -1081,6 +1120,7 @@ impl Work {
                     self.extra.get(lane) == Some(&false)
                         && self.alive.get(lane) == Some(&true)
                         && self.in_flight.get(lane).is_some_and(Option::is_some)
+                        && !self.stands_aside(lane)
                         && can_grow(lane)
                         && ((orphan && !self.barred(lane)) || covers(lane, seg))
                 })
@@ -1157,6 +1197,9 @@ impl Work {
         coverage: &Coverage,
         missing: &[(u64, u64)],
     ) -> anyhow::Result<bool> {
+        if self.stands_aside(i) {
+            return Ok(false);
+        }
         let (stealer_rate, slow_from) = self.stealer(i);
         Ok(self
             .plan_steal(total_bytes, coverage, missing, stealer_rate, slow_from)?
@@ -1191,14 +1234,15 @@ impl Work {
             && rate.max(1).saturating_mul(SLOW_VICTIM_FACTOR) <= stealer_rate
     }
 
-    /// The chunks of `seg` no running lane covers.
+    /// The chunks of `seg` no running lane covers. A lane that stands aside
+    /// ([`Work::stands_aside`]) covers nothing.
     fn uncovered_part(&self, seg: &AlignedRange, total_bytes: u64) -> ChunkRanges {
         let mut held = ChunkRanges::empty();
         for (_, coverage) in self
-            .alive
+            .coverage
             .iter()
-            .zip(&self.coverage)
-            .filter(|&(&alive, _)| alive)
+            .enumerate()
+            .filter(|&(i, _)| self.alive.get(i) == Some(&true) && !self.stands_aside(i))
         {
             held |= covered_part(coverage, seg.chunk_ranges(), total_bytes);
         }
@@ -1308,6 +1352,10 @@ impl Work {
         match self.live.get_mut(i) {
             Some(live) => *live = Arc::clone(&unit),
             None => anyhow::bail!("worker index {i} out of range for unit state"),
+        }
+        if self.stands_aside(i) {
+            *self.slot_mut(i)? = None;
+            return Ok(None);
         }
         let covered = |seg: &AlignedRange| {
             covers_byte_range(coverage, seg.fetch_start(), seg.fetch_len(), total_bytes)
@@ -2701,9 +2749,16 @@ fn join_pool<S>(lane: &StreamCandidate<S>, deposit: U256, pool_lanes: &Mutex<Poo
         .push((Arc::clone(&lane.ctx), Arc::clone(&lane.ledger)));
 }
 
-/// Up to `room` holders to start now, nearest first: usable at `now` and
-/// `deposit`, not in `busy`, and with work still to do that each may take
+/// The holders to start now, nearest first, beside the `busy` ones: usable at
+/// `now` and `deposit`, and with work still to do that each may take
 /// ([`has_work`]).
+///
+/// At most `lane_cap` lanes of nodes run, beside those of origins. An origin
+/// ([`SourceRole::Origin`]) starts only while no node can take the work
+/// ([`SourceSet::nodes_in_play`]) and, with nothing busy, no standby can start
+/// ([`standby_to_start`]). Its lane keeps no ordinary node from starting,
+/// unless `one_stream` allows one lane in all.
+#[allow(clippy::too_many_arguments)]
 fn lanes_to_start<P: SourceProvider>(
     sources: &SourceSet<'_, P>,
     work: &Work,
@@ -2711,15 +2766,32 @@ fn lanes_to_start<P: SourceProvider>(
     now: Instant,
     deposit: U256,
     mut busy: HashSet<Address>,
-    room: usize,
+    lane_cap: usize,
+    one_stream: bool,
 ) -> Vec<Holder> {
     let mut out = Vec::new();
-    while out.len() < room {
-        let Some(holder) = sources.next_to_start(now, deposit, &busy) else {
-            break;
+    let mut active = busy.clone();
+    while let Some(holder) = sources.next_to_start(now, deposit, &busy) {
+        let lanes = if (holder.role == SourceRole::Origin) || one_stream {
+            active.len()
+        } else {
+            active
+                .iter()
+                .filter(|&&p| !sources.is_last_resort(p))
+                .count()
         };
+        let node_first = || {
+            sources.nodes_in_play(now, deposit, &active)
+                || (active.is_empty()
+                    && standby_to_start(sources, work, total_bytes, now, deposit).is_some())
+        };
+        // Nodes come before origins, so nothing after this one fits either.
+        if lanes >= lane_cap || ((holder.role == SourceRole::Origin) && node_first()) {
+            break;
+        }
         busy.insert(holder.provider);
         if has_work(sources, work, &holder, total_bytes) {
+            active.insert(holder.provider);
             out.push(holder);
         }
     }
@@ -3403,6 +3475,8 @@ where
     let mut connecting: FuturesUnordered<Connecting<'p, P::Source>> = FuturesUnordered::new();
     let mut connecting_set: HashSet<Address> = HashSet::new();
     let mut discovering: Option<SourceFuture<'p, Vec<Holder>>> = None;
+    // Whether `discovering` is an origin round rather than a discovery.
+    let mut asking_origins = false;
     // Holders the provider pushes after the start, and after each discovery:
     // the answers its round had not yet received. While the stream is open
     // the loop asks for no discovery, and the candidate set is not exhausted:
@@ -3498,7 +3572,8 @@ where
 
             // Start lanes up to the cap, nearest first, for sources that cover work
             // still to do: cached lanes at once, the rest through `connect`. With
-            // no source running or building and none to start, one standby starts.
+            // no source running or building and no ordinary node to start, one
+            // standby starts, and an origin only when no standby can.
             let busy: HashSet<Address> = running
                 .iter()
                 .chain(&connecting_set)
@@ -3506,7 +3581,6 @@ where
                 .chain(ready.iter().map(|(p, _)| *p))
                 .collect();
             let lane_cap = if one_stream { 1 } else { max_lanes };
-            let room = lane_cap.saturating_sub(busy.len());
             let idle = busy.is_empty() && workers.is_empty();
             let starts = {
                 let mut w = work.lock().await;
@@ -3517,13 +3591,23 @@ where
                 sources.expire_pull_through_bars(now);
                 for (&provider, &slot) in &slots {
                     w.set_no_uncovered(slot, sources.no_pull_through(provider));
+                    w.set_last_resort(slot, sources.is_last_resort(provider));
                     if let Some(coverage) =
                         sources.holder(provider).and_then(|h| h.coverage.as_ref())
                     {
                         w.set_coverage(slot, coverage);
                     }
                 }
-                let mut starts = lanes_to_start(sources, &w, total_bytes, now, deposit, busy, room);
+                let mut starts = lanes_to_start(
+                    sources,
+                    &w,
+                    total_bytes,
+                    now,
+                    deposit,
+                    busy,
+                    lane_cap,
+                    one_stream,
+                );
                 if idle && starts.is_empty() {
                     starts.extend(standby_to_start(sources, &w, total_bytes, now, deposit));
                     for standby in &starts {
@@ -3645,6 +3729,7 @@ where
                     }
                     running.insert(provider);
                     w.set_provider(slot, provider);
+                    w.set_last_resort(slot, sources.is_last_resort(provider));
                     lane_at.insert(slot, (provider, Arc::clone(&lane)));
                     let hold = Hold::Own {
                         lease: ReleaseLease(Arc::clone(&lane)),
@@ -3731,14 +3816,27 @@ where
             // is pending, and a fresh discovery found nothing new. With a
             // source priced out, this is the one place the loop adds funds
             // (ADR 003 § Funding recovery). A raised deposit makes the
-            // priced-out sources usable for one more pass.
-            if running.is_empty()
-                && connecting.is_empty()
-                && discovering.is_none()
-                && arrivals.is_none()
-            {
-                let only_uncovered = only_uncovered_left(sources, &*work.lock().await, total_bytes);
-                if let Some(err) = sources.exhausted(deposit, only_uncovered) {
+            // priced-out sources usable for one more pass. Before any of that,
+            // a set no source can serve asks the namespace's origins (ADR 012
+            // § Origin fallback).
+            if !running.is_empty() || !connecting.is_empty() {
+                sources.origins_not_due();
+            } else if discovering.is_none() && arrivals.is_none() {
+                let (only_uncovered, no_work) = {
+                    let w = work.lock().await;
+                    let idle = sources
+                        .holders()
+                        .iter()
+                        .filter(|h| !has_work(sources, &w, h, total_bytes));
+                    (
+                        only_uncovered_left(sources, &w, total_bytes),
+                        idle.map(|h| h.provider).collect(),
+                    )
+                };
+                if sources.wants_origins(now, deposit, only_uncovered, &no_work) {
+                    asking_origins = true;
+                    discovering = Some(sources.provider().discover_origins(sources.hash()));
+                } else if let Some(err) = sources.exhausted(deposit, only_uncovered) {
                     if err.downcast_ref::<NoAffordableSource>().is_none() {
                         return Err(err);
                     }
@@ -3993,8 +4091,12 @@ where
                 }
                 found = poll_opt(&mut discovering), if discovering.is_some() => {
                     discovering = None;
-                    let deposit = pool_deposit(&deposit_rx, &started.0);
-                    sources.discovery_done(found, Instant::now(), deposit);
+                    if std::mem::take(&mut asking_origins) {
+                        sources.origins_done(found);
+                    } else {
+                        let deposit = pool_deposit(&deposit_rx, &started.0);
+                        sources.discovery_done(found, Instant::now(), deposit);
+                    }
                     if arrivals.is_none() {
                         arrivals = sources.provider().arrivals();
                     }
@@ -4006,7 +4108,7 @@ where
                                 provider = %holder.provider,
                                 rank = holder.rank,
                                 discovered_holder = holder.discovered_holder,
-                                standby = holder.standby,
+                                role = ?holder.role,
                                 "a late answer joined"
                             );
                             sources.holders_arrived(vec![holder]);

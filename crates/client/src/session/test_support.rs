@@ -29,7 +29,9 @@ pub(crate) fn one_chain(
             rpc_url: rpc_url.clone(),
             chain_id,
             operator_registry,
+            origin_assignment: None,
         },
+        origins: crate::origins::OriginLookup::default(),
         payment_pools: vec![PaymentPoolChain {
             rpc_url,
             deployment: Deployment {

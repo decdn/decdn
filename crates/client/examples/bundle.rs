@@ -60,6 +60,9 @@ async fn main() -> Result<()> {
             rpc_url: var("DECDN_RPC_URL")?,
             chain_id: var("DECDN_CHAIN_ID")?.parse()?,
             operator_registry: var("DECDN_OPERATOR_REGISTRY")?.parse()?,
+            // Only a pull that names a namespace asks its origins, and this
+            // one names none.
+            origin_assignment: None,
         },
         vec![PaymentPoolChain {
             rpc_url: var("DECDN_PAYMENT_RPC_URL")?,

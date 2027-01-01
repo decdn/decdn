@@ -98,7 +98,7 @@
 //!   from a stale watermark next time, and its provider rejects the vouchers.
 //! - **Funding policy.** A source whose next voucher the deposit cannot cover,
 //!   or that refuses the pool as `Unfunded`, waits for the deposit to rise.
-//!   Once no other source but a standby ([`Holder::standby`]) can serve and a
+//!   Once no other source but a standby ([`SourceRole::Standby`]) can serve and a
 //!   fresh discovery finds nothing new, the fetch runs one funding recovery
 //!   step through your [`Funder`]
 //!   ([`Funder::recover`]): it may top the pool up, open a new pool
@@ -234,6 +234,7 @@ pub mod ledgers;
 mod opened;
 #[doc(hidden)]
 pub mod ordered_writes;
+mod origins;
 /// The pure pacing axis (#1608): [`pacer::Pacer`] / [`pacer::BudgetPacer`] decide
 /// draw / wait / done / refuse for the gap-driven driver, with no I/O.
 #[doc(hidden)]
@@ -321,12 +322,14 @@ pub use driver::PoolExhausted;
 pub use fault::PoolOpenRefused;
 pub use ledger::{Cumulative, PoolLedger};
 pub use opened::{OpenedStream, OperatorMismatch, UnverifiedAnswer, discovery_open};
+pub use origins::OriginsNote;
 pub use rate_ceiling::RateCeiling;
 pub use recovery::RecoveryGate;
 pub use sink::{BlobCache, NoCache, SinkFuture};
 pub use source::{Funder, PeerSource, PoolReplaced, Recovery, Settled, SourceFuture};
 pub use source_set::{
-    Holder, NoAffordableSource, NoNodeWillServe, NoSourceHasBlob, SourcesDeclined, StaticSources,
+    Holder, NoAffordableSource, NoNodeWillServe, NoSourceHasBlob, SourceRole, SourcesDeclined,
+    StaticSources,
 };
 pub use stop::{ClockHold, GaveUp, ProgressClock, StopPolicy};
 pub use streamer::{

@@ -730,8 +730,9 @@ fn render_payment_chains(chain: &known_chains::KnownChain) -> anyhow::Result<Str
 
 /// Build the filled `[blockchain]` section for the client shape of a known
 /// chain. The client consumes `eth_keystore`, the buyer knobs, the payment
-/// chains and `operator_registry_address` (the registry it discovers nodes from
-/// and the domain every answer signs under); the other governance contract
+/// chains, `operator_registry_address` (the registry it discovers nodes from
+/// and the domain every answer signs under) and `origin_assignment_address`
+/// (the origins it asks once no node serves a blob); the other governance contract
 /// addresses are daemon/operator keys the client ignores, kept active so the
 /// same file also passes `decdn config validate` (whose resolver requires
 /// `content_blacklist_address`).
@@ -741,8 +742,9 @@ fn render_client_blockchain_section(chain: &known_chains::KnownChain) -> anyhow:
         "[blockchain]\n\
          # Baked in for {label} (governance chain {chain_id}) from the shipped\n\
          # deployment manifests (contracts/deployments/). The client pays on the\n\
-         # payment chains below and discovers and verifies nodes through\n\
-         # OperatorRegistry; the other governance contract addresses are\n\
+         # payment chains below, discovers and verifies nodes through\n\
+         # OperatorRegistry, and finds a namespace's origins through\n\
+         # OriginAssignment; the other governance contract addresses are\n\
          # daemon/operator keys it ignores, kept active so this file also passes\n\
          # `decdn config validate`. Ready to fetch as-is once the keystore exists\n\
          # (`decdn key-gen --output-dir ~/.decdn/client`) and holds USDC. Point each\n\
@@ -754,9 +756,10 @@ fn render_client_blockchain_section(chain: &known_chains::KnownChain) -> anyhow:
          # buyer_max_approve = false          # exact deposit-sized USDC approvals (client default); true opts into an unlimited standing approval\n\
          # --- Node registry and signing domain ---\n\
          operator_registry_address       = \"{operator_registry}\"\n\
+         # --- Origin fallback: asked once no node serves a blob ---\n\
+         origin_assignment_address       = \"{origin_assignment}\"\n\
          # --- Daemon/operator addresses (ignored by the client) ---\n\
          content_blacklist_address   = \"{content_blacklist}\"\n\
-         origin_assignment_address   = \"{origin_assignment}\"\n\
          publisher_registry_address  = \"{publisher_registry}\"\n\
          cctp_sweep_receiver_address = \"{cctp_sweep_receiver}\"\n\
          {payment}",
@@ -1006,7 +1009,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # rpc_url = ""                       # REQUIRED: governance-chain JSON-RPC URL
 # eth_keystore = "~/.decdn/keystore.json"
 # operator_registry_address = ""        # REQUIRED: 0x-prefixed hex; also the EIP-712 verifyingContract of stream and attestation signatures (ADR 005)
-# origin_assignment_address = ""     # OPTIONAL: 0x-prefixed hex; `decdn publish assign` target, and the chain-backed origin directory for cache-miss pull-through fallback (ADR 022).
+# origin_assignment_address = ""     # OPTIONAL: 0x-prefixed hex; `decdn publish assign` target, the chain-backed origin directory for cache-miss pull-through fallback (ADR 022), and what `decdn get` and `decdn gateway` read to ask a namespace's origins once no node serves (ADR 012).
 # publisher_registry_address = ""    # OPTIONAL: 0x-prefixed hex; `decdn publish namespace create` target (#1029).
 # content_blacklist_address = ""     # REQUIRED: 0x-prefixed hex; deployed ContentBlacklist (ADR 011/031). Absent => startup fails before any ALPN accepts; the zero address is rejected (it is a fail-open compliance trap).
 # content_blacklist_poll_interval_sec = 300  # blacklist mutation-ledger poll cadence (ADR 011); 1 to 300; default 300s

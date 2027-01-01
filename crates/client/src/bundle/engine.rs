@@ -911,7 +911,7 @@ impl PullRun {
 }
 
 /// `holders`, the ones a pass pays, unless all are standbys
-/// ([`crate::Holder::standby`]) and a holder is `routed_elsewhere`
+/// ([`crate::SourceRole::Standby`]) and a holder is `routed_elsewhere`
 /// ([`PullCtx::routed_elsewhere`]).
 ///
 /// # Errors
@@ -921,7 +921,7 @@ fn payable(
     holders: Vec<crate::Holder>,
     routed_elsewhere: impl FnOnce() -> bool,
 ) -> anyhow::Result<Vec<crate::Holder>> {
-    if holders.iter().all(|h| h.standby) && routed_elsewhere() {
+    if holders.iter().all(|h| h.role == crate::SourceRole::Standby) && routed_elsewhere() {
         return Err(anyhow!(
             "every holder of this entry takes payment through another pool; that pool's \
              pass fetches it"
@@ -1733,7 +1733,10 @@ impl<P: Provider + Clone> PullCtx<P> {
         hash: [u8; 32],
         first_leg: FirstLeg,
     ) -> anyhow::Result<ResolvedTargets> {
-        holders_or_none(self.resolve_entry_targets(hash, first_leg).await)
+        holders_or_none(
+            self.resolve_entry_targets(hash, first_leg).await,
+            self.chain.asks_origins(self.namespace_id, &self.discovery),
+        )
     }
 
     /// The context the run's discovery opens send
@@ -2105,6 +2108,8 @@ impl<P: Provider + Clone> PullCtx<P> {
         let left = std::mem::replace(&mut self.pass, pass);
         self.parked.insert(left.pool.deployment, left);
         self.passes.start(next);
+        // The pass that ended can have used up the no-progress limit.
+        self.stop.clock.tick();
         Ok(())
     }
 
