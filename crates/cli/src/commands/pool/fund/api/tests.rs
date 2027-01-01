@@ -3,7 +3,7 @@ use decdn_common::cli::{Cli, Command, PoolArgs, PoolCommand};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use super::super::super::super::gateway::scope::Scope;
+use super::super::super::super::gateway::terms::{Hosts, SignedTerms};
 use super::*;
 
 fn api(origin: &str) -> anyhow::Result<GatewayApi> {
@@ -14,9 +14,12 @@ fn api(origin: &str) -> anyhow::Result<GatewayApi> {
 fn registration() -> RegisterRequest {
     RegisterRequest {
         capability: "dcap1:x".to_owned(),
-        scope: Scope::Any,
-        max_blob_mb: Some(10),
-        challenge_above_mb: None,
+        terms: SignedTerms {
+            hosts: Hosts::Any,
+            max_blob_mb: Some(10),
+            challenge_above_mb: None,
+            signature: alloy::primitives::Bytes::from_static(&[1]),
+        },
     }
 }
 
@@ -100,8 +103,7 @@ async fn a_registration_is_the_gateways_request() {
         .and(path("/_capability"))
         .and(wiremock::matchers::body_json(serde_json::json!({
             "capability": "dcap1:x",
-            "scope": "any",
-            "max_blob_mb": 10,
+            "terms": { "hosts": "any", "max_blob_mb": 10, "signature": "0x01" },
         })))
         .respond_with(ResponseTemplate::new(201))
         .expect(1)

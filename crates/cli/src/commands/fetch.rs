@@ -1514,6 +1514,20 @@ impl Payer {
         })
     }
 
+    /// The bytes the payer's fetches paid for since it was made, summed over
+    /// the lanes they share ([`LaneLedgers::paid_bytes`]); zero for a
+    /// keystore payer, whose lanes live only as long as each fetch.
+    pub(crate) fn paid_bytes(&self) -> alloy::primitives::U256 {
+        let zero = alloy::primitives::U256::ZERO;
+        self.ledgers.as_ref().map_or(zero, |ledgers| {
+            ledgers
+                .all()
+                .iter()
+                .map(|ledgers| ledgers.paid_bytes())
+                .fold(zero, alloy::primitives::U256::saturating_add)
+        })
+    }
+
     /// The route of a fetch this payer pays for. A keystore payer on its own
     /// pools prefers each contract `host`'s store records a pool of `owner`
     /// in ([`PoolRoute::for_buyer`]). A delegated payer pays through its
@@ -2800,7 +2814,8 @@ pub(crate) async fn resolve_delegation(
              payment pool the capability was signed for (--pool, or \
              blockchain.payment_chains)"
         )
-    })?;
+    })?
+    .deployment;
     Ok(Some(Delegation { grant, pool }))
 }
 

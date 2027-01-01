@@ -218,8 +218,8 @@ impl Keeper {
                 self.status.failures.fetch_add(1, Ordering::Relaxed);
                 let gateway = self.api.origin();
                 let error = sanitize_err_chain(&e);
-                // The gateway answers so when the pool cannot pay or the key
-                // may not sign for it: no later check mends either.
+                // The gateway answers so when the pool holds too little or the
+                // key may not sign for it. Its text is in the error.
                 let refused = e
                     .downcast_ref::<Refusal>()
                     .is_some_and(|r| r.status == StatusCode::UNPROCESSABLE_ENTITY);
@@ -228,10 +228,11 @@ impl Keeper {
                         %gateway,
                         pool = %self.terms.pool_id,
                         error,
-                        "the gateway refused the capability; check that the pool is open and \
-                         has a balance, and that the signing key is its owner or an issuer, \
-                         then top the pool up or restart with another pool or key; trying \
-                         again at the next check"
+                        "the gateway refused the capability; check that the pool is open, \
+                         that it has 1 USDC left and 0.10 USDC more for each capability the \
+                         gateway holds from it, this one included, and that the signing key \
+                         is its owner or an issuer, then top the pool up or restart with \
+                         another pool or key; trying again at the next check"
                     );
                 } else {
                     tracing::warn!(

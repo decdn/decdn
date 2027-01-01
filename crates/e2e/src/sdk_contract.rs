@@ -12,8 +12,12 @@
 //!      subprocess, and the harness registers it a capability from an
 //!      owner's pool, as an operator's controller does.
 //!   2. [`Mode::Loopback`]: the gateway holds one pending delegate key, and
-//!      one owner per client flavour opens a pool and issues that key a
-//!      capability from it (`decdn pool assign`), which the suite registers.
+//!      one owner per client flavour opens a pool and signs that key a
+//!      capability from it with its terms (`decdn pool assign`): a ready
+//!      `PUT /_capability` body, which the suite registers. The first
+//!      owner's terms name one host and both size limits, and every other's
+//!      name any host, so the suite sees each kind come back from the
+//!      gateway. A loopback gateway pays for any request under both.
 //!
 //! Each client flavour of a suite (see [`Suite::flavours`]) gets its own
 //! namespace or capability, so no flavour sees another flavour's state. The
@@ -21,8 +25,8 @@
 //! public fixture's `pointer.namespace` names the first.
 //!
 //! The harness writes what the suite needs (URLs, hashes, bytes, the
-//! namespace key, the capabilities) to a JSON file and gives its path to [`Suite::run`]. The
-//! suite connects every request to the gateway's listener and sends the URL's
+//! namespace key, the registrations) to a JSON file and gives its path to
+//! [`Suite::run`]. The suite connects every request to the gateway's listener and sends the URL's
 //! host as `Host`; on the public run this stands in for the TLS proxy in front
 //! of `http://decdn.test`. A run passes only when every collected test passed,
 //! and when the gateway holds what only the suite's own requests create (the
@@ -49,14 +53,24 @@ use crate::chain::ChainFixture;
 use crate::cli::{decdn_command, ensure_decdn_cli_built};
 use crate::node::NodeFixture;
 use crate::pool_owner::{
-    CAP_MICRO_USDC, PoolOwner, chain_flags, node_flags, private_tempdir, public_gateway_flags,
-    register_capability,
+    PoolOwner, chain_flags, node_flags, private_tempdir, public_gateway_flags, register_capability,
 };
 use crate::ports::PortReservation;
 
 mod junit;
 
 const KEYSTORE_PASSWORD: &str = "gateway-sdk-e2e-password";
+/// The `decdn pool assign` flags of the loopback run's first registration:
+/// one host, and both size limits. The suite's content is far below 64 MiB,
+/// and a challenge threshold of 0 is a limit, not the lack of one.
+const RESTRICTED_TERMS: [&str; 6] = [
+    "--host",
+    "www.example.com",
+    "--max-blob-mb",
+    "64",
+    "--challenge-above-mb",
+    "0",
+];
 /// The public origin the gateway serves. Nothing resolves it: the suite sends
 /// every request to the loopback listener with this `Host`.
 const DOMAIN: &str = "decdn.test";
@@ -517,27 +531,33 @@ fn public_fixture(
 }
 
 /// The loopback run's fixture: `content`'s fields, the gateway at `base` on
-/// `connect`, and `capabilities`, one `dcap1:` capability
-/// per client flavour, each from its own pool and all issued to the
-/// gateway's pending key.
+/// `connect`, and `capabilities`, one `PUT /_capability` body per client
+/// flavour: a `dcap1:` capability and its signed terms, each from its own
+/// pool and all issued to the gateway's pending key.
 ///
 /// # Errors
 ///
-/// Fails when `capabilities` is empty.
+/// Fails when `registrations` is empty, or one is not such a body.
 fn loopback_fixture(
     content: &Content,
     base: &str,
     connect: &str,
-    capabilities: &[&str],
+    registrations: &[String],
 ) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
     anyhow::ensure!(
-        !capabilities.is_empty(),
-        "the loopback fixture needs at least one capability"
+        !registrations.is_empty(),
+        "the loopback fixture needs at least one registration"
     );
-    let capabilities: Vec<serde_json::Value> = capabilities
-        .iter()
-        .map(|capability| serde_json::json!({ "capability": capability }))
-        .collect();
+    let mut capabilities = Vec::with_capacity(registrations.len());
+    for registration in registrations {
+        let body: serde_json::Value =
+            serde_json::from_str(registration).context("parse a registration body")?;
+        anyhow::ensure!(
+            body.pointer("/capability").is_some() && body.pointer("/terms/signature").is_some(),
+            "a registration names a capability and its signed terms, not {body}"
+        );
+        capabilities.push(body);
+    }
     let mut fixture = content.fixture();
     fixture.insert("mode".to_owned(), Mode::Loopback.label().into());
     fixture.insert("gatewayUrl".to_owned(), base.into());
@@ -734,7 +754,7 @@ async fn loopback<S: Suite>(suite: &S) -> anyhow::Result<()> {
     let http = http_client()?;
     wait_for_gateway(&mut gateway, &http, &base).await?;
 
-    // ---- The gateway's pending key, and one capability for it per owner ----
+    // ---- The gateway's pending key, and one registration for it per owner ----
     let pending: serde_json::Value = http
         .get(format!("{base}/_delegate"))
         .send()
@@ -748,13 +768,17 @@ async fn loopback<S: Suite>(suite: &S) -> anyhow::Result<()> {
         .and_then(serde_json::Value::as_str)
         .context("the pending key's address")?
         .to_owned();
-    let mut capabilities = Vec::with_capacity(owners.len());
-    for owner in &owners {
-        capabilities.push(owner.assign(&chain, &delegate, CAP_MICRO_USDC).await?);
+    let mut registrations = Vec::with_capacity(owners.len());
+    for (i, owner) in owners.iter().enumerate() {
+        let terms: &[&str] = if i == 0 {
+            &RESTRICTED_TERMS
+        } else {
+            &["--any-host"]
+        };
+        registrations.push(owner.registration(&chain, &delegate, terms).await?);
     }
 
-    let grants: Vec<&str> = capabilities.iter().map(String::as_str).collect();
-    let fixture = loopback_fixture(&content, &base, &listen, &grants)?;
+    let fixture = loopback_fixture(&content, &base, &listen, &registrations)?;
     run_file(suite, Mode::Loopback, &fixture.into()).await?;
 
     // Only the suite's own `registerCapability` gives the key a capability,

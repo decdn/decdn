@@ -1777,7 +1777,7 @@ async fn assign(args: &cli::PoolAssignArgs, config_path: Option<&Path>) -> anyho
             println!("Gateway registration, paying for any content (PUT this to /_capability):");
         } else {
             println!(
-                "Gateway registration, scoped to hosts {:?} (PUT this to /_capability):",
+                "Gateway registration, paying on hosts {:?} (PUT this to /_capability):",
                 terms.hosts
             );
         }

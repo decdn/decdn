@@ -1,3 +1,5 @@
+use super::super::capability_pool::test_chain::Chain;
+use super::terms::Hosts;
 use super::*;
 use crate::commands::fetch::{MALFORMED_MANIFEST, MAX_MANIFEST_MB};
 use alloy::signers::local::PrivateKeySigner;
@@ -121,7 +123,7 @@ fn hold_limited(gateway: &Gateway, pool: u8, limits: Limits) -> Address {
     let mut delegates = gateway.delegates();
     let signer = delegates.pending();
     delegates
-        .register(grant(signer, pool, u64::MAX), TEST_POOL, None, limits)
+        .register(grant(signer, pool, u64::MAX), RICH_POOL, None, limits)
         .unwrap();
     signer
 }
@@ -130,6 +132,12 @@ fn hold_limited(gateway: &Gateway, pool: u8, limits: Limits) -> Address {
 const TEST_POOL: Deployment = Deployment {
     chain_id: 421_614,
     payment_pool: Address::repeat_byte(1),
+};
+
+/// A pool on [`TEST_POOL`] whose balance covers every capability.
+const RICH_POOL: MatchedPool = MatchedPool {
+    deployment: TEST_POOL,
+    remaining: u64::MAX,
 };
 
 /// A pull backend for gateways whose requests all stop before a pull.
@@ -315,8 +323,22 @@ async fn test_gateway_cached(
     bounds: Bounds,
     cache: Option<CacheEngine>,
 ) -> Arc<Gateway> {
+    // Nothing listens there: a request that reads the chain fails.
+    let rpc_url = "http://127.0.0.1:1";
+    test_gateway_on(rpc_url, backend, common, sites, public, bounds, cache).await
+}
+
+/// [`test_gateway_cached`] whose payment chain answers at `rpc_url`.
+async fn test_gateway_on(
+    rpc_url: &str,
+    backend: impl worker::Backend,
+    common: cli::ClientFetchArgs,
+    sites: SiteDomain,
+    public: Option<Public>,
+    bounds: Bounds,
+    cache: Option<CacheEngine>,
+) -> Arc<Gateway> {
     assert_eq!(matches!(sites, SiteDomain::Public { .. }), public.is_some());
-    // Nothing here reaches the chain: every request below stops first.
     let chain = ChainConfig::new(
         decdn_client::session::GovernanceChain {
             rpc_url: "http://127.0.0.1:1".to_owned(),
@@ -325,7 +347,7 @@ async fn test_gateway_cached(
             origin_assignment: None,
         },
         vec![decdn_client::session::PaymentPoolChain {
-            rpc_url: "http://127.0.0.1:1".to_owned(),
+            rpc_url: rpc_url.to_owned(),
             deployment: TEST_POOL,
         }],
     )
@@ -432,7 +454,7 @@ async fn the_pending_key_answers_anyone_until_a_capability_claims_it() {
         .delegates()
         .register(
             grant(pending, 1, u64::MAX),
-            TEST_POOL,
+            RICH_POOL,
             None,
             Limits::default(),
         )
@@ -442,11 +464,19 @@ async fn the_pending_key_answers_anyone_until_a_capability_claims_it() {
     assert_eq!(pending_address(&gateway).await, next);
 }
 
+/// Terms that pay for any request, with a well-formed signature that no key
+/// of the tests made.
+fn any_terms() -> serde_json::Value {
+    let signer = PrivateKeySigner::random();
+    let domain = terms_domain(TEST_POOL.chain_id, TEST_POOL.payment_pool);
+    let (zero, limits) = (alloy::primitives::B256::ZERO, Limits::default());
+    let terms = SignedTerms::sign(&signer, Address::ZERO, zero, Hosts::Any, limits, &domain);
+    serde_json::to_value(terms.unwrap()).unwrap()
+}
+
 /// `PUT /_capability` with `grant` for any request: the status and the body.
 async fn put_capability(gateway: &Arc<Gateway>, grant: &CapabilityGrant) -> (StatusCode, String) {
-    let body = serde_json::json!({ "capability": grant.to_token(), "scope": "any" }).to_string();
-    let (status, _, body) = exchange(gateway, Method::PUT, "/_capability", &[], &body).await;
-    (status, body)
+    put_terms(gateway, grant, any_terms()).await
 }
 
 #[tokio::test]
@@ -461,27 +491,46 @@ async fn a_capability_that_cannot_register_is_refused_before_the_chain_is_read()
     for (body, why) in [
         (
             serde_json::json!({ "capability": token }),
-            "missing field `scope`",
+            "missing field `terms`",
         ),
         (
-            serde_json::json!({ "capability": token, "scope": "*" }),
-            "a scope is \"any\"",
+            serde_json::json!({ "capability": token, "terms": "any" }),
+            "expected struct SignedTerms",
         ),
         (
-            serde_json::json!({ "capability": token, "scope": "all" }),
-            "a scope is \"any\"",
+            serde_json::json!({ "capability": token, "terms": { "hosts": "any" } }),
+            "missing field `signature`",
         ),
         (
-            serde_json::json!({ "capability": token, "scope": "any", "max_blob_mb": 0 }),
+            serde_json::json!({
+                "capability": token, "terms": { "hosts": "all", "signature": "0x00" }
+            }),
+            "\"hosts\" is \"any\" or a list of host names",
+        ),
+        (
+            serde_json::json!({
+                "capability": token,
+                "terms": { "hosts": "any", "max_blob_mb": 0, "signature": "0x00" },
+            }),
             "max_blob_mb is 1 or more",
         ),
         (
-            serde_json::json!({ "capability": token, "scope": "any", "max_blob_mb": -1 }),
-            "\"max_blob_mb\"",
+            serde_json::json!({
+                "capability": token,
+                "terms": { "hosts": "any", "max_blob_mb": -1, "signature": "0x00" },
+            }),
+            "invalid value: integer `-1`",
         ),
         (
-            serde_json::json!({ "capability": token, "scope": "any", "max_mb": 1 }),
+            serde_json::json!({
+                "capability": token,
+                "terms": { "hosts": "any", "max_mb": 1, "signature": "0x00" },
+            }),
             "unknown field `max_mb`",
+        ),
+        (
+            serde_json::json!({ "capability": token, "terms": any_terms(), "max_blob_mb": 1 }),
+            "unknown field `max_blob_mb`",
         ),
     ] {
         let (status, _, answer) = exchange(
@@ -599,6 +648,21 @@ struct Recording {
     replies: HashMap<[u8; 32], Reply>,
     sizes: std::sync::Mutex<HashMap<[u8; 32], u64>>,
     proves: HashMap<[u8; 32], u64>,
+}
+
+impl Recording {
+    /// A backend that answers each blob in `replies` and proves no size.
+    fn replying(replies: HashMap<[u8; 32], Reply>) -> Self {
+        Self {
+            caps: Arc::default(),
+            size_caps: Arc::default(),
+            ranges: Arc::default(),
+            proofs: Arc::default(),
+            replies,
+            sizes: std::sync::Mutex::default(),
+            proves: HashMap::new(),
+        }
+    }
 }
 
 impl worker::Backend for Recording {
@@ -739,12 +803,9 @@ async fn recording_gateway_proving(
     let (caps, proofs) = (Arc::default(), Log::default());
     let backend = Recording {
         caps: Arc::clone(&caps),
-        size_caps: Arc::default(),
-        ranges: Arc::default(),
         proofs: Arc::clone(&proofs),
-        replies,
-        sizes: std::sync::Mutex::default(),
         proves,
+        ..Recording::replying(replies)
     };
     let gateway = test_gateway_slots(backend, flags(args), worker_slots).await;
     hold_capability(&gateway, 0);
@@ -1713,7 +1774,7 @@ async fn an_empty_successful_pull_is_an_empty_body() {
     let (writer, mut reader) = tokio::io::duplex(64);
     let (done_tx, done_rx) = oneshot::channel();
     drop(writer);
-    done_tx.send(Ok(())).unwrap();
+    done_tx.send(Ok(Ended { paid: false })).unwrap();
     let Ok((first, done)) = first_chunk(&mut reader, done_rx).await else {
         panic!("expected an empty body");
     };
@@ -1724,7 +1785,7 @@ async fn an_empty_successful_pull_is_an_empty_body() {
 #[tokio::test]
 async fn the_first_bytes_come_back_before_the_pull_ends() {
     let (mut writer, mut reader) = tokio::io::duplex(64);
-    let (_done_tx, done_rx) = oneshot::channel::<anyhow::Result<()>>();
+    let (_done_tx, done_rx) = oneshot::channel::<anyhow::Result<Ended>>();
     tokio::io::AsyncWriteExt::write_all(&mut writer, b"abc")
         .await
         .unwrap();
@@ -3761,7 +3822,7 @@ async fn the_capability_list_keeps_its_shape() {
         let mut held = grant(signer, 0x01, 1_900_000_000);
         held.spending_cap = 5_000;
         delegates
-            .register(held, TEST_POOL, None, Limits::default())
+            .register(held, RICH_POOL, None, Limits::default())
             .unwrap();
         signer
     };
@@ -3774,7 +3835,7 @@ async fn the_capability_list_keeps_its_shape() {
             max_blob_mb: Some(512),
             challenge_above_mb: Some(0),
         };
-        delegates.register(held, TEST_POOL, None, limits).unwrap();
+        delegates.register(held, RICH_POOL, None, limits).unwrap();
         signer
     };
     let answer = send(&gateway, Method::GET, "127.0.0.1:8484", "/_capability", &[]).await;
@@ -4750,7 +4811,7 @@ async fn a_scoped_capability_pays_only_on_its_host() {
         delegates
             .register(
                 grant(signer, 1, u64::MAX),
-                TEST_POOL,
+                RICH_POOL,
                 hosts(&["7.decdn.test"]),
                 Limits::default(),
             )
@@ -4794,7 +4855,7 @@ async fn a_custom_host_serves_the_namespace_its_dns_names() {
         delegates
             .register(
                 grant(signer, 1, u64::MAX),
-                TEST_POOL,
+                RICH_POOL,
                 hosts(&["www.example.com"]),
                 Limits::default(),
             )
@@ -4938,7 +4999,7 @@ async fn a_bare_host_namespace_serves_its_pointer_on_the_bare_host() {
         delegates
             .register(
                 grant(signer, 1, u64::MAX),
-                TEST_POOL,
+                RICH_POOL,
                 hosts(&["decdn.test", "7.decdn.test"]),
                 Limits::default(),
             )
@@ -5028,7 +5089,7 @@ async fn a_routed_custom_host_serves_a_path_by_its_route() {
         delegates
             .register(
                 grant(signer, 1, u64::MAX),
-                TEST_POOL,
+                RICH_POOL,
                 hosts(&["www.example.com"]),
                 Limits::default(),
             )
@@ -5339,7 +5400,7 @@ async fn a_route_is_not_paid_by_another_hosts_scope() {
         delegates
             .register(
                 grant(signer, 1, u64::MAX),
-                TEST_POOL,
+                RICH_POOL,
                 hosts(&["other.example.com"]),
                 Limits::default(),
             )
@@ -5403,7 +5464,7 @@ async fn a_loopback_gateway_pays_with_a_scoped_capability_for_anything() {
         delegates
             .register(
                 grant(signer, 1, u64::MAX),
-                TEST_POOL,
+                RICH_POOL,
                 hosts(&["www.example.com"]),
                 Limits::default(),
             )
@@ -5462,54 +5523,388 @@ async fn signed_grant(gateway: &Arc<Gateway>, owner: &PrivateKeySigner) -> Capab
     CapabilityGrant::from_signed_capability(&signed)
 }
 
-/// `PUT /_capability` with `grant` and the JSON `scope`: the status and body.
-async fn put_scoped(
+/// `PUT /_capability` with `grant` and the JSON `terms`: the status and body.
+async fn put_terms(
     gateway: &Arc<Gateway>,
     grant: &CapabilityGrant,
-    scope: serde_json::Value,
+    terms: serde_json::Value,
 ) -> (StatusCode, String) {
-    let body = serde_json::json!({ "capability": grant.to_token(), "scope": scope }).to_string();
+    let body = serde_json::json!({ "capability": grant.to_token(), "terms": terms }).to_string();
     let (status, _, body) = exchange(gateway, Method::PUT, "/_capability", &[], &body).await;
     (status, body)
 }
 
-/// A scope must name at least one host, each a lowercase DNS name, and be
-/// signed by the capability's own pool owner; all are checked before the
-/// chain is read. A scope that passes them reaches the chain read, which
-/// this gateway cannot make.
+/// The terms name any request or at least one host, each a lowercase DNS
+/// name, and are signed by the key that signed the capability; all are
+/// checked before the chain is read. Terms that pass reach the chain read,
+/// which this gateway cannot make.
 #[tokio::test]
-async fn a_scope_is_checked_before_the_chain_is_read() {
+async fn the_terms_are_checked_before_the_chain_is_read() {
     let gateway = test_gateway().await;
     let owner = PrivateKeySigner::random();
     let grant = signed_grant(&gateway, &owner).await;
-    let domain = scope::scope_domain(TEST_POOL.chain_id, TEST_POOL.payment_pool);
-    let www = || vec!["www.example.com".to_owned()];
+    let domain = terms_domain(TEST_POOL.chain_id, TEST_POOL.payment_pool);
+    let limits = Limits {
+        max_blob_mb: Some(64),
+        challenge_above_mb: None,
+    };
+    let sign = |by: &PrivateKeySigner, hosts: Hosts| {
+        SignedTerms::sign(by, grant.signer, grant.pool_id, hosts, limits, &domain).unwrap()
+    };
+    let www = || Hosts::Named(vec!["www.example.com".to_owned()]);
 
     let empty = serde_json::json!({ "hosts": [], "signature": "0x00" });
-    let (status, body) = put_scoped(&gateway, &grant, empty).await;
+    let (status, body) = put_terms(&gateway, &grant, empty).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(body.contains("at least one host"), "{body}");
 
     for bad in ["WWW.example.com", "www.example.com:443", "10.0.0.1"] {
-        let scope = serde_json::json!({ "hosts": [bad], "signature": "0x00" });
-        let (status, body) = put_scoped(&gateway, &grant, scope).await;
+        let terms = serde_json::json!({ "hosts": [bad], "signature": "0x00" });
+        let (status, body) = put_terms(&gateway, &grant, terms).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {body}");
         assert!(body.contains("lowercase DNS name"), "{body}");
     }
 
-    let stranger = PrivateKeySigner::random();
-    let foreign =
-        SignedScope::sign(&stranger, grant.signer, grant.pool_id, www(), &domain).unwrap();
-    let (status, body) = put_scoped(&gateway, &grant, serde_json::json!(foreign)).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert!(
-        body.contains("not signed by the key that signed the capability"),
-        "{body}"
-    );
+    // Terms the capability's own key signed, with one of them changed since,
+    // are refused as another key's are.
+    let mut widened = sign(&owner, www());
+    widened.hosts = Hosts::Any;
+    let mut raised = sign(&owner, www());
+    raised.max_blob_mb = None;
+    let foreign = sign(&PrivateKeySigner::random(), Hosts::Any);
+    for terms in [foreign, widened, raised] {
+        let (status, body) = put_terms(&gateway, &grant, serde_json::json!(terms)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(
+            body.contains("not signed by the key that signed the capability"),
+            "{body}"
+        );
+    }
 
-    let own = SignedScope::sign(&owner, grant.signer, grant.pool_id, www(), &domain).unwrap();
-    let (status, body) = put_scoped(&gateway, &grant, serde_json::json!(own)).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    for hosts in [www(), Hosts::Any] {
+        let terms = serde_json::json!(sign(&owner, hosts));
+        let (status, body) = put_terms(&gateway, &grant, terms).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    }
+}
+
+/// A loopback gateway on `backend` whose payment chain answers at `rpc_url`.
+async fn gateway_on_chain(rpc_url: &str, backend: impl worker::Backend) -> Arc<Gateway> {
+    let sites = SiteDomain::Loopback {
+        listen: "127.0.0.1:8484".parse().unwrap(),
+    };
+    test_gateway_on(rpc_url, backend, flags(&[]), sites, None, slots(1), None).await
+}
+
+/// A capability from pool `pool` (every byte `pool`) to `signer` that `owner`
+/// signed, and terms it signed for any request.
+fn signed_any(
+    owner: &PrivateKeySigner,
+    signer: Address,
+    pool: u8,
+) -> (CapabilityGrant, serde_json::Value) {
+    let pool_id = alloy::primitives::B256::repeat_byte(pool);
+    let capability = decdn_incentive::Capability {
+        signer,
+        spending_cap: 1_000,
+        pool_id,
+        expiry: now_secs() + 86_400,
+    };
+    let token = capability.sign(owner, &TEST_POOL.voucher_domain()).unwrap();
+    let domain = terms_domain(TEST_POOL.chain_id, TEST_POOL.payment_pool);
+    let limits = Limits::default();
+    let terms = SignedTerms::sign(owner, signer, pool_id, Hosts::Any, limits, &domain).unwrap();
+    (
+        CapabilityGrant::from_signed_capability(&token),
+        serde_json::to_value(terms).unwrap(),
+    )
+}
+
+/// A pool registers a capability only when its balance covers the
+/// capability's share above the reserve, on a loopback gateway too, and the
+/// refusal names what is missing.
+#[tokio::test]
+async fn a_pool_registers_no_capability_its_balance_does_not_cover() {
+    let owner = PrivateKeySigner::random();
+    let id = alloy::primitives::B256::repeat_byte;
+    let pools = [(id(1), 1_099_999), (id(2), 1_100_000), (id(3), 0)];
+    let chain = Chain::holding(owner.address(), &pools).serve().await;
+    let gateway = gateway_on_chain(&chain.uri(), NoPulls).await;
+    let key = pending_address(&gateway).await;
+    let (short, terms) = signed_any(&owner, key, 1);
+    let (status, body) = put_terms(&gateway, &short, terms).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    for part in ["1.099999 USDC left", "needs 1.100000", "add 0.000001 USDC"] {
+        assert!(body.contains(part), "{body}");
+    }
+    let (spent, terms) = signed_any(&owner, key, 3);
+    let (status, body) = put_terms(&gateway, &spent, terms).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("cannot pay"), "{body}");
+    assert_eq!(pending_address(&gateway).await, key, "no key was claimed");
+    let (enough, terms) = signed_any(&owner, key, 2);
+    let (status, body) = put_terms(&gateway, &enough, terms).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+/// Two registrations that read a pool with one place left at the same time
+/// take it once.
+#[tokio::test]
+async fn concurrent_registrations_take_a_pools_last_place_once() {
+    let owner = PrivateKeySigner::random();
+    let id = alloy::primitives::B256::repeat_byte(1);
+    let mut chain = Chain::holding(owner.address(), &[(id, 1_100_000)]);
+    chain.delay = Duration::from_millis(200);
+    let chain = chain.serve().await;
+    let gateway = gateway_on_chain(&chain.uri(), NoPulls).await;
+    // Each key holds a capability from a pool of its own.
+    let keys = [8, 9].map(|pool| hold_capability(&gateway, pool));
+    let [a, b] = keys.map(|key| {
+        let gateway = Arc::clone(&gateway);
+        let (grant, terms) = signed_any(&owner, key, 1);
+        async move { put_terms(&gateway, &grant, terms).await }
+    });
+    let (a, b) = tokio::join!(a, b);
+    let mut statuses = [a.0, b.0];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::CREATED, StatusCode::UNPROCESSABLE_ENTITY],
+        "{a:?} {b:?}"
+    );
+}
+
+/// A failed pull that finds its pool short on-chain drops every capability of
+/// that pool, and no other pool's.
+#[tokio::test]
+async fn a_short_pool_loses_every_capability_at_one_failed_pull() {
+    let owner = PrivateKeySigner::random();
+    let id = alloy::primitives::B256::repeat_byte;
+    let pools = [(id(1), 1_050_000), (id(2), 2_000_000)];
+    let chain = Chain::holding(owner.address(), &pools).serve().await;
+    let backend = Recording::replying(HashMap::from([(BLOB, Reply::Funding)]));
+    let gateway = gateway_on_chain(&chain.uri(), backend).await;
+    let mut held = Vec::new();
+    for pool in [1, 1, 2] {
+        let mut delegates = gateway.delegates();
+        let signer = delegates.pending();
+        let (grant, _) = signed_any(&owner, signer, pool);
+        delegates
+            .register(grant, RICH_POOL, None, Limits::default())
+            .unwrap();
+        held.push((TEST_POOL, id(pool), signer));
+    }
+    let (status, _) = get(&gateway, &format!("/{}", alloy::hex::encode(BLOB))).await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(gateway.delegates().lanes(), [held[2]]);
+    let reads = chain.received_requests().await.unwrap().len();
+    assert_eq!(
+        reads, 3,
+        "the pool of each payer once, and one registration"
+    );
+}
+
+/// Register a capability that `owner` signed from `pool` to the pending key,
+/// and return its key.
+fn hold_signed(gateway: &Gateway, owner: &PrivateKeySigner, pool: u8) -> DelegateKey {
+    let mut delegates = gateway.delegates();
+    let signer = delegates.pending();
+    let (grant, _) = signed_any(owner, signer, pool);
+    let key = (TEST_POOL, grant.pool_id, signer);
+    delegates
+        .register(grant, RICH_POOL, None, Limits::default())
+        .unwrap();
+    key
+}
+
+/// The capabilities `gateway` holds, in key order.
+fn held_now(gateway: &Gateway) -> Vec<DelegateKey> {
+    let mut lanes = gateway.delegates().lanes();
+    lanes.sort();
+    lanes
+}
+
+/// While the gateway serves, it reads each pool it holds a capability from
+/// once per interval, and drops the capabilities of those that are short or
+/// closed, with no request. A pool that still covers one capability keeps all
+/// it has, and one the chain does not know keeps its own. The reads end with
+/// the gateway.
+#[tokio::test]
+async fn a_serving_gateway_drops_the_capabilities_of_short_pools() {
+    use decdn_incentive::payment_pool::PaymentPool::Status;
+    let owner = PrivateKeySigner::random();
+    let id = alloy::primitives::B256::repeat_byte;
+    let pools = [(id(1), 1_099_999), (id(2), 1_100_000), (id(3), 9_000_000)];
+    let mut chain = Chain::holding(owner.address(), &pools);
+    chain.pools.get_mut(&id(3)).unwrap().status = Status::Closing;
+    let chain = chain.serve().await;
+    let gateway = gateway_on_chain(&chain.uri(), NoPulls).await;
+    let held: Vec<_> = [1, 1, 2, 2, 3, 4]
+        .into_iter()
+        .map(|pool| hold_signed(&gateway, &owner, pool))
+        .collect();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serving = {
+        let gateway = Arc::clone(&gateway);
+        tokio::spawn(async move {
+            serve(&gateway, &listener, async {
+                let _ = stopped.await;
+            })
+            .await;
+        })
+    };
+    // Let the gateway start its wait, then end it.
+    let pass = || async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::pause();
+        tokio::time::advance(POOL_CHECK_INTERVAL).await;
+        tokio::time::resume();
+    };
+    let reads = || async { chain.received_requests().await.unwrap().len() };
+    assert_eq!(reads().await, 0);
+    pass().await;
+    let mut kept = vec![held[2], held[3], held[5]];
+    kept.sort();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while held_now(&gateway) != kept {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(reads().await, 4, "one read for each pool");
+    pass().await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while reads().await < 6 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+    assert_eq!(Arc::strong_count(&gateway), 1, "no check is left");
+    assert_eq!(reads().await, 6);
+    assert_eq!(held_now(&gateway), kept);
+}
+
+/// A capability that registers while its pool is read stays, in a pass over
+/// the pools and after a failed pull: the read does not show its balance.
+#[tokio::test]
+async fn a_capability_registered_during_the_read_of_its_pool_stays() {
+    let owner = PrivateKeySigner::random();
+    let id = alloy::primitives::B256::repeat_byte(1);
+    for failed_pull in [false, true] {
+        let chain = Chain::holding(owner.address(), &[(id, 1_000_000)])
+            .serve_held()
+            .await;
+        let gateway = gateway_on_chain(&chain.url, NoPulls).await;
+        let first = hold_signed(&gateway, &owner, 1);
+        let (paying, _) = gateway.delegates().paying(Select::Every, &[]).unwrap();
+        let read = async {
+            if failed_pull {
+                let mut tried = Vec::new();
+                assert!(gateway.next_pays(&paying, None, false, &mut tried).await);
+            } else {
+                gateway.check_pools().await;
+            }
+        };
+        let ((), later) = tokio::join!(read, async {
+            chain.arrived(1).await;
+            assert_eq!(gateway.delegates().lanes(), [first]);
+            let later = hold_signed(&gateway, &owner, 1);
+            chain.answer();
+            later
+        });
+        assert_eq!(gateway.delegates().lanes(), [later], "{failed_pull}");
+    }
+}
+
+/// A pass reads each pool on its own contract, one pool id on two contracts
+/// included, and a contract whose RPC does not answer holds up no other.
+#[tokio::test]
+async fn a_pass_checks_each_contract_by_itself() {
+    let owner = PrivateKeySigner::random();
+    let id = alloy::primitives::B256::repeat_byte;
+    let short_first = [(id(1), 1_000_000), (id(2), 2_000_000)];
+    let here = Chain::holding(owner.address(), &short_first)
+        .serve_held()
+        .await;
+    let short_second = [(id(1), 2_000_000), (id(2), 1_000_000)];
+    let there = Chain::holding(owner.address(), &short_second).serve().await;
+    let other = Deployment {
+        chain_id: TEST_POOL.chain_id + 1,
+        payment_pool: Address::repeat_byte(0x77),
+    };
+    let mut gateway = gateway_on_chain(&here.url, NoPulls).await;
+    let pools = &mut Arc::get_mut(&mut gateway).unwrap().chain.payment_pools;
+    pools.push(decdn_client::session::PaymentPoolChain {
+        rpc_url: there.uri(),
+        deployment: other,
+    });
+    let register = |deployment, pool| {
+        let mut delegates = gateway.delegates();
+        let signer = delegates.pending();
+        let matched = MatchedPool {
+            deployment,
+            ..RICH_POOL
+        };
+        delegates
+            .register(
+                grant(signer, pool, u64::MAX),
+                matched,
+                None,
+                Limits::default(),
+            )
+            .unwrap();
+        (deployment, id(pool), signer)
+    };
+    let held = [
+        register(TEST_POOL, 1),
+        register(TEST_POOL, 2),
+        register(other, 1),
+        register(other, 2),
+    ];
+    let sorted = |mut keys: Vec<DelegateKey>| {
+        keys.sort();
+        keys
+    };
+    tokio::join!(gateway.check_pools(), async {
+        here.arrived(2).await;
+        let left = sorted(held[..3].to_vec());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while held_now(&gateway) != left {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the contract that answers waits for the other");
+        here.answer();
+    });
+    assert_eq!(held_now(&gateway), sorted(held[1..3].to_vec()));
+    assert_eq!(here.reads(), 2);
+    assert_eq!(there.received_requests().await.unwrap().len(), 2);
+}
+
+/// A failed pull whose read does not know the pool drops nothing: the
+/// backend lags. The next capability takes over only a funding stop.
+#[tokio::test]
+async fn a_pool_the_chain_does_not_know_keeps_its_capabilities() {
+    let owner = PrivateKeySigner::random();
+    let chain = Chain::holding(owner.address(), &[]).serve().await;
+    for funding in [false, true] {
+        let gateway = gateway_on_chain(&chain.uri(), NoPulls).await;
+        let mut held = [1, 1].map(|pool| hold_signed(&gateway, &owner, pool));
+        held.sort();
+        let (paying, _) = gateway.delegates().paying(Select::Every, &[]).unwrap();
+        let mut tried = Vec::new();
+        let next = gateway.next_pays(&paying, None, funding, &mut tried).await;
+        assert_eq!(next, funding);
+        assert_eq!(held_now(&gateway), held);
+    }
+    let reads = chain.received_requests().await.unwrap().len();
+    assert_eq!(reads, 2, "each failed pull reads the pool");
 }
 
 /// A loopback gateway shows its user why a pull failed, without the RPC URL
@@ -5543,7 +5938,8 @@ async fn a_failed_pull_hides_the_rpc_url() {
 #[tokio::test]
 async fn a_malformed_token_is_refused_with_its_fault() {
     let gateway = test_gateway().await;
-    let body = serde_json::json!({ "capability": "dcap1:AAAA", "scope": "any" }).to_string();
+    let body = serde_json::json!({ "capability": "dcap1:AAAA", "terms": any_terms() });
+    let body = body.to_string();
     let (status, _, body) = exchange(&gateway, Method::PUT, "/_capability", &[], &body).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(body.contains("3 bytes, not 133"), "{body}");
@@ -6309,4 +6705,626 @@ async fn a_page_past_the_rewrite_limit_fails_its_response() {
             .unwrap();
         assert!(body.is_err(), "{from}: the page ended as if whole");
     }
+}
+
+/// What a capability's pulls do on [`Purses`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Purse {
+    /// They write the blob and pay for it.
+    Pays,
+    /// They write the blob, and no node charges for it.
+    Free,
+    /// They stop for funding before any byte.
+    Empty,
+    /// They pay for one byte, write it, and stop for funding.
+    RunsOut,
+    /// They pay for one byte, write it, wait for [`Purses::resume`], and then
+    /// pay for the rest and write it.
+    Waits,
+    /// They wait for [`Purses::resume`] before any byte, and then pay for the
+    /// blob and write it.
+    Late,
+}
+
+/// A pull backend that serves each blob of `blobs` as the paying
+/// capability's [`Purse`] says ([`Purse::Pays`] by default), and logs who
+/// paid each pull.
+#[derive(Clone, Default)]
+struct Purses {
+    blobs: HashMap<[u8; 32], Vec<u8>>,
+    /// The blobs whose size only a size lookup tells.
+    unsized_blobs: Arc<std::sync::Mutex<Vec<[u8; 32]>>>,
+    acts: Arc<std::sync::Mutex<HashMap<Address, Purse>>>,
+    pulls: Log<Address>,
+    /// Ends the wait of one [`Purse::Waits`] pull.
+    resume: Arc<tokio::sync::Notify>,
+}
+
+impl Purses {
+    /// The blobs of the public gateway's bundle [`BLOB`], and [`OTHER`].
+    fn site() -> Self {
+        let blobs = HashMap::from([
+            (BLOB, public_manifest()),
+            (ENTRY, b"abc".to_vec()),
+            (PAGE, b"<p>hi</p>".to_vec()),
+            (OTHER, b"other bytes".to_vec()),
+        ]);
+        Self {
+            blobs,
+            ..Self::default()
+        }
+    }
+
+    /// Make `signer`'s pulls do as `purse` says.
+    fn set(&self, signer: Address, purse: Purse) {
+        self.acts.lock().unwrap().insert(signer, purse);
+    }
+
+    /// Who paid each pull since the last call, in order.
+    fn take(&self) -> Vec<Address> {
+        std::mem::take(&mut self.pulls.lock().unwrap())
+    }
+}
+
+impl worker::Backend for Purses {
+    type Host = ();
+    /// The signer, and the bytes its pulls paid for.
+    type Payer = (Address, std::cell::Cell<u64>);
+
+    async fn open(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn payer(&self, credential: Credential) -> anyhow::Result<Self::Payer> {
+        Ok((credential.signer.address(), std::cell::Cell::new(0)))
+    }
+
+    fn size(&self, (): &(), hash: [u8; 32]) -> Option<u64> {
+        if self.unsized_blobs.lock().unwrap().contains(&hash) {
+            return None;
+        }
+        let len = self.blobs.get(&hash)?.len();
+        u64::try_from(len).ok()
+    }
+
+    async fn pull(
+        &self,
+        (): &(),
+        (signer, paid): &Self::Payer,
+        blob: &BlobFetch,
+        sink: &mut super::super::fetch::Sink,
+    ) -> anyhow::Result<()> {
+        if blob.size_only {
+            let mut unknown = self.unsized_blobs.lock().unwrap();
+            unknown.retain(|hash| *hash != blob.hash);
+            return Ok(());
+        }
+        // Read before the pull is logged: a test that saw the pull can set the
+        // next one's purse.
+        let purse = self.acts.lock().unwrap().get(signer).copied();
+        let purse = purse.unwrap_or(Purse::Pays);
+        self.pulls.lock().unwrap().push(*signer);
+        let super::super::fetch::Sink::Writer(writer) = sink else {
+            anyhow::bail!("the gateway pulls into a writer");
+        };
+        if purse == Purse::Late {
+            self.resume.notified().await;
+        }
+        let bytes = &self.blobs[&blob.hash];
+        let written = match purse {
+            Purse::Pays | Purse::Free | Purse::Late => bytes.as_slice(),
+            Purse::Empty => &[],
+            Purse::RunsOut | Purse::Waits => &bytes[..1],
+        };
+        if purse != Purse::Free {
+            paid.set(paid.get() + u64::try_from(written.len())?);
+        }
+        tokio::io::AsyncWriteExt::write_all(writer, written).await?;
+        if written.len() == bytes.len() {
+            return Ok(());
+        }
+        if purse == Purse::Waits {
+            self.resume.notified().await;
+            paid.set(paid.get() + u64::try_from(bytes.len() - 1)?);
+            tokio::io::AsyncWriteExt::write_all(writer, &bytes[1..]).await?;
+            return Ok(());
+        }
+        let pool = alloy::primitives::B256::ZERO;
+        Err(decdn_client::FundingNeeded::PublisherPool { pool }.into())
+    }
+
+    fn paid_bytes(&self, (_, paid): &Self::Payer) -> U256 {
+        U256::from(paid.get())
+    }
+
+    async fn close(&self, (): ()) {}
+}
+
+/// A public gateway on `purses` whose namespaces 7 and 8 both point at
+/// [`BLOB`], the directory of its pointers, and [`BLOB`]'s own site host.
+async fn purse_gateway(purses: &Purses) -> (Arc<Gateway>, tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let sites = SiteDomain::Public {
+        origin: "https://decdn.test".parse().unwrap(),
+    };
+    let public = public_with(dir.path());
+    let gateway = test_gateway_in(purses.clone(), flags(&[]), sites, Some(public), 2).await;
+    for namespace in [7, 8] {
+        let pointer = unsigned_pointer(namespace, BLOB, 1);
+        hold(&gateway, pointer, Address::repeat_byte(7));
+    }
+    let site = Site {
+        hash: BLOB,
+        namespace: None,
+    };
+    let host = gateway.sites.site_host(&site);
+    (gateway, dir, host)
+}
+
+/// Register a capability from `pool` scoped to `names`, or unscoped with
+/// none, and return its key.
+fn hold_on(gateway: &Gateway, pool: u8, names: &[&str]) -> Address {
+    let mut delegates = gateway.delegates();
+    let signer = delegates.pending();
+    let held = grant(signer, pool, u64::MAX);
+    delegates
+        .register(held, RICH_POOL, hosts(names), Limits::default())
+        .unwrap();
+    signer
+}
+
+/// The body of `GET path` on `host`, which succeeds.
+async fn served(gateway: &Arc<Gateway>, host: &str, path: &str) -> String {
+    let answer = request(gateway, host, path, &[]).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    answer.body
+}
+
+/// Whether the capability `signer` holds from `pool` pays last on `host`.
+fn pays_last(gateway: &Gateway, pool: u8, signer: Address, host: Option<&str>) -> bool {
+    let id = alloy::primitives::B256::repeat_byte(pool);
+    gateway.delegates().demoted(&(TEST_POOL, id, signer), host)
+}
+
+/// Wait until `signer`'s capability from `pool` pays last on `host`, or has
+/// its place, as `last` says.
+async fn await_last(gateway: &Gateway, pool: u8, signer: Address, host: Option<&str>, last: bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while pays_last(gateway, pool, signer, host) != last {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// Wait until nothing but the test holds `gateway`: every pull has ended, and
+/// so has every task that waited for one.
+async fn settled(gateway: &Arc<Gateway>) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while Arc::strong_count(gateway) > 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// A scoped capability whose pull stops for funding costs one failed pull: the
+/// next requests on the host start with the unscoped one. It pays first again
+/// only after the other one fails and a pull it pays for ends whole.
+#[tokio::test]
+async fn a_capability_that_stops_for_funding_pays_last_until_it_pays() {
+    let purses = Purses::site();
+    let (gateway, _dir, _) = purse_gateway(&purses).await;
+    let scoped = hold_on(&gateway, 1, &["7.decdn.test"]);
+    let any = hold_on(&gateway, 2, &[]);
+    purses.set(scoped, Purse::Empty);
+    assert_eq!(served(&gateway, "7.decdn.test", "/a.txt").await, "abc");
+    assert_eq!(purses.take(), [scoped, any, any], "the manifest, the entry");
+    served(&gateway, "7.decdn.test", "/a.txt").await;
+    assert_eq!(purses.take(), [any], "the next request starts with it");
+    purses.set(scoped, Purse::Pays);
+    served(&gateway, "7.decdn.test", "/a.txt").await;
+    assert_eq!(purses.take(), [any], "it is not tried while another pays");
+    purses.set(any, Purse::Empty);
+    served(&gateway, "7.decdn.test", "/a.txt").await;
+    assert_eq!(purses.take(), [any, scoped]);
+    served(&gateway, "7.decdn.test", "/a.txt").await;
+    assert_eq!(purses.take(), [scoped], "it pays in its place again");
+}
+
+/// A payment on one host leaves the order of another as it is.
+#[tokio::test]
+async fn a_payment_on_one_host_restores_nothing_on_another() {
+    let purses = Purses::site();
+    let (gateway, _dir, _) = purse_gateway(&purses).await;
+    let both = hold_on(&gateway, 1, &["7.decdn.test", "8.decdn.test"]);
+    let any = hold_on(&gateway, 2, &[]);
+    purses.set(both, Purse::Empty);
+    served(&gateway, "7.decdn.test", "/a.txt").await;
+    served(&gateway, "8.decdn.test", "/a.txt").await;
+    purses.set(both, Purse::Pays);
+    purses.set(any, Purse::Empty);
+    served(&gateway, "8.decdn.test", "/a.txt").await;
+    purses.set(any, Purse::Pays);
+    purses.take();
+    served(&gateway, "8.decdn.test", "/a.txt").await;
+    assert_eq!(purses.take(), [both]);
+    served(&gateway, "7.decdn.test", "/a.txt").await;
+    assert_eq!(purses.take(), [any]);
+}
+
+/// The bare host's raw content and a bundle's own site host share one order,
+/// apart from that of a scoped host.
+#[tokio::test]
+async fn requests_on_no_scoped_host_share_one_order() {
+    let purses = Purses::site();
+    let (gateway, _dir, site_host) = purse_gateway(&purses).await;
+    let first = hold_on(&gateway, 1, &[]);
+    let second = hold_on(&gateway, 2, &[]);
+    purses.set(first, Purse::Empty);
+    let raw = format!("/{}", alloy::hex::encode(OTHER));
+    served(&gateway, "decdn.test", &raw).await;
+    assert_eq!(purses.take(), [first, second]);
+    served(&gateway, &site_host, "/a.txt").await;
+    assert_eq!(purses.take(), [second, second], "the manifest, the entry");
+    served(&gateway, "7.decdn.test", "/a.txt").await;
+    assert_eq!(purses.take(), [first, second]);
+}
+
+/// A loopback gateway tries a capability that stopped for funding last too.
+#[tokio::test]
+async fn a_loopback_gateway_tries_a_stopped_capability_last() {
+    let purses = Purses::site();
+    let gateway = test_gateway_with(purses.clone(), flags(&[])).await;
+    let scoped = hold_on(&gateway, 1, &["a.example"]);
+    let any = hold_on(&gateway, 2, &[]);
+    purses.set(scoped, Purse::Empty);
+    let raw = format!("/{}", alloy::hex::encode(OTHER));
+    for want in [vec![scoped, any], vec![any]] {
+        let (status, body) = get(&gateway, &raw).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "other bytes"));
+        assert_eq!(purses.take(), want);
+    }
+}
+
+/// A funding stop after the first byte ends the body, and the next request
+/// starts with another capability.
+#[tokio::test]
+async fn a_funding_stop_mid_body_puts_the_capability_last() {
+    let purses = Purses::site();
+    let (gateway, _dir, _) = purse_gateway(&purses).await;
+    let first = hold_on(&gateway, 1, &[]);
+    let second = hold_on(&gateway, 2, &[]);
+    purses.set(first, Purse::RunsOut);
+    let raw = format!("/{}", alloy::hex::encode(OTHER));
+    let req = Request::builder()
+        .uri(&raw)
+        .header(header::HOST, "decdn.test")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = Arc::clone(&gateway).handle(req).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await.unwrap_err();
+    await_last(&gateway, 1, first, None, true).await;
+    purses.take();
+    served(&gateway, "decdn.test", &raw).await;
+    assert_eq!(purses.take(), [second]);
+}
+
+/// Only a payment gives a capability its place back: a pull that costs
+/// nothing, a size lookup and a body out of the cache do not.
+#[tokio::test]
+async fn an_unpaid_answer_restores_no_capability() {
+    let purses = Purses::site();
+    let (gateway, _dir, _) = purse_gateway(&purses).await;
+    let only = hold_on(&gateway, 1, &[]);
+    purses.set(only, Purse::Empty);
+    let raw = format!("/{}", alloy::hex::encode(OTHER));
+    let refused = request(&gateway, "decdn.test", &raw, &[]).await;
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(pays_last(&gateway, 1, only, None));
+    purses.set(only, Purse::Free);
+    served(&gateway, "decdn.test", &raw).await;
+    assert_eq!(purses.take(), [only, only]);
+    assert!(
+        pays_last(&gateway, 1, only, None),
+        "a pull that cost nothing"
+    );
+    purses.set(only, Purse::Pays);
+    purses.unsized_blobs.lock().unwrap().push(OTHER);
+    let head = send(&gateway, Method::HEAD, "decdn.test", &raw, &[]).await;
+    assert_eq!(head.header(header::CONTENT_LENGTH), Some("11"));
+    assert!(pays_last(&gateway, 1, only, None), "a size lookup");
+    served(&gateway, "decdn.test", &raw).await;
+    assert!(!pays_last(&gateway, 1, only, None), "a paid pull");
+}
+
+/// The response to `GET path` on `host`, its body not read.
+async fn opened(gateway: &Arc<Gateway>, host: &str, path: &str) -> Response<Body> {
+    let req = Request::builder()
+        .uri(path)
+        .header(header::HOST, host)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    Arc::clone(gateway).handle(req).await
+}
+
+/// A body whose pull was running when the capability stopped for funding
+/// leaves it last; the next paid one gives it its place back.
+#[tokio::test]
+async fn a_body_older_than_the_stop_restores_no_capability() {
+    let purses = Purses::site();
+    let (gateway, _dir, _) = purse_gateway(&purses).await;
+    let only = hold_on(&gateway, 1, &[]);
+    let raw = format!("/{}", alloy::hex::encode(OTHER));
+    purses.set(only, Purse::Waits);
+    let running = opened(&gateway, "decdn.test", &raw).await;
+    assert_eq!(running.status(), StatusCode::OK);
+    purses.set(only, Purse::Empty);
+    let refused = request(&gateway, "decdn.test", &raw, &[]).await;
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    purses.resume.notify_one();
+    let body = running.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body, "other bytes");
+    assert!(pays_last(&gateway, 1, only, None), "the older pull");
+    purses.set(only, Purse::Pays);
+    served(&gateway, "decdn.test", &raw).await;
+    assert!(!pays_last(&gateway, 1, only, None), "a later pull");
+}
+
+/// A pull starts when the gateway hands it to the worker: a stop before its
+/// first byte is later than it.
+#[tokio::test]
+async fn a_pull_with_no_byte_yet_is_older_than_the_stop() {
+    let purses = Purses::site();
+    let (gateway, _dir, _) = purse_gateway(&purses).await;
+    let only = hold_on(&gateway, 1, &[]);
+    let raw = format!("/{}", alloy::hex::encode(OTHER));
+    purses.set(only, Purse::Late);
+    let (body, ()) = tokio::join!(served(&gateway, "decdn.test", &raw), async {
+        while purses.pulls.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        purses.set(only, Purse::Empty);
+        let refused = request(&gateway, "decdn.test", &raw, &[]).await;
+        assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+        purses.resume.notify_one();
+    });
+    assert_eq!(body, "other bytes");
+    assert!(pays_last(&gateway, 1, only, None));
+}
+
+/// A stop counts from when the pull stopped, not from when the chain read that
+/// follows it ends: a pull that starts during the read and is paid gives the
+/// capability its place back, whether it ends before the read or after it.
+#[tokio::test]
+async fn a_pull_paid_during_the_read_after_a_stop_restores_the_capability() {
+    let owner = PrivateKeySigner::random();
+    let id = alloy::primitives::B256::repeat_byte(1);
+    let raw = format!("/{}", alloy::hex::encode(OTHER));
+    for pull_ends_first in [true, false] {
+        let chain = Chain::holding(owner.address(), &[(id, 2_000_000)])
+            .serve_held()
+            .await;
+        let purses = Purses::site();
+        let gateway = gateway_on_chain(&chain.url, purses.clone()).await;
+        let (_, _, only) = hold_signed(&gateway, &owner, 1);
+        purses.set(only, Purse::Empty);
+        let (read_ended, when_read_ended) = oneshot::channel::<()>();
+        let stop = async {
+            let (status, _) = get(&gateway, &raw).await;
+            assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+            let _ = read_ended.send(());
+        };
+        let later = async {
+            chain.arrived(1).await;
+            purses.set(only, Purse::Waits);
+            let running = opened(&gateway, "127.0.0.1:8484", &raw).await;
+            assert_eq!(running.status(), StatusCode::OK);
+            if !pull_ends_first {
+                chain.answer();
+                when_read_ended.await.unwrap();
+            }
+            purses.resume.notify_one();
+            let body = running.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, "other bytes");
+            chain.answer();
+        };
+        tokio::join!(stop, later);
+        assert!(
+            !pays_last(&gateway, 1, only, None),
+            "the pull ends first: {pull_ends_first}"
+        );
+    }
+}
+
+/// A stop that the chain explains drops the capability with its turn.
+#[tokio::test]
+async fn a_stop_the_chain_explains_leaves_no_turn() {
+    let owner = PrivateKeySigner::random();
+    let id = alloy::primitives::B256::repeat_byte(1);
+    let raw = format!("/{}", alloy::hex::encode(OTHER));
+    for (remaining, spent) in [(2_000_000, 500), (1_000_000, 0)] {
+        let mut chain = Chain::holding(owner.address(), &[(id, remaining)]);
+        chain.auth = decdn_incentive::payment_pool::PaymentPool::Authorization {
+            cap: 500,
+            expiry: u64::MAX,
+            spent,
+        };
+        let chain = chain.serve().await;
+        let purses = Purses::site();
+        let gateway = gateway_on_chain(&chain.uri(), purses.clone()).await;
+        let (_, _, only) = hold_signed(&gateway, &owner, 1);
+        purses.set(only, Purse::Empty);
+        get(&gateway, &raw).await;
+        assert_eq!(purses.take(), [only]);
+        assert_eq!(held_now(&gateway), []);
+        assert_eq!(gateway.delegates().turns_held(), 0);
+    }
+}
+
+/// As [`a_body_older_than_the_stop_restores_no_capability`], for a body the
+/// server drops at its declared length.
+#[tokio::test]
+async fn a_dropped_body_older_than_the_stop_restores_no_capability() {
+    let purses = Purses::site();
+    let (gateway, _dir, _) = purse_gateway(&purses).await;
+    let only = hold_on(&gateway, 1, &[]);
+    let raw = format!("/{}", alloy::hex::encode(OTHER));
+    for older in [true, false] {
+        purses.set(only, Purse::Waits);
+        let mut running = None;
+        if older {
+            running = Some(opened(&gateway, "decdn.test", &raw).await);
+        }
+        purses.set(only, Purse::Empty);
+        let refused = request(&gateway, "decdn.test", &raw, &[]).await;
+        assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+        purses.set(only, Purse::Waits);
+        let running = match running {
+            Some(running) => running,
+            None => opened(&gateway, "decdn.test", &raw).await,
+        };
+        purses.resume.notify_one();
+        let mut body = running.into_body();
+        let mut read = 0;
+        while read < "other bytes".len() {
+            let frame = body.frame().await.unwrap().unwrap();
+            read += frame.into_data().unwrap().len();
+        }
+        drop(body);
+        settled(&gateway).await;
+        assert_eq!(pays_last(&gateway, 1, only, None), older);
+    }
+}
+
+/// As [`a_body_older_than_the_stop_restores_no_capability`], for a bundle's
+/// manifest.
+#[tokio::test]
+async fn a_manifest_older_than_the_stop_restores_no_capability() {
+    for older in [true, false] {
+        let purses = Purses::site();
+        let (gateway, _dir, site_host) = purse_gateway(&purses).await;
+        let only = hold_on(&gateway, 1, &[]);
+        let raw = format!("/{}", alloy::hex::encode(OTHER));
+        let stop = async {
+            purses.set(only, Purse::Empty);
+            let refused = request(&gateway, "decdn.test", &raw, &[]).await;
+            assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let mut stop = Some(stop);
+        if !older {
+            stop.take().unwrap().await;
+            purses.take();
+        }
+        purses.set(only, Purse::Waits);
+        let (page, ()) = tokio::join!(request(&gateway, &site_host, "/a.txt", &[]), async {
+            while purses.pulls.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            if let Some(stop) = stop {
+                stop.await;
+            }
+            // The entry's own pull pays nothing, so it restores nothing.
+            purses.set(only, Purse::Free);
+            purses.resume.notify_one();
+        });
+        assert_eq!(page.body, "abc");
+        assert_eq!(pays_last(&gateway, 1, only, None), older);
+    }
+}
+
+/// A body the cache serves gives no capability its place back.
+#[tokio::test]
+async fn a_cache_hit_restores_no_capability() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = cached_text();
+    let len = u64::try_from(text.len()).unwrap();
+    let (cache, hash) = cache_holding(&dir.path().join("cache"), text.as_bytes(), (0, len)).await;
+    let gateway = cached_public_gateway(cache, dir.path()).await;
+    let only = hold_on(&gateway, 1, &[]);
+    let id = alloy::primitives::B256::repeat_byte(1);
+    gateway.delegates().demote(&(TEST_POOL, id, only), None);
+    let cached = format!("/{}", alloy::hex::encode(hash));
+    assert_eq!(served(&gateway, "decdn.test", &cached).await, text);
+    assert_eq!(gateway.metrics.snapshot().cache_hits, 1);
+    assert!(pays_last(&gateway, 1, only, None));
+}
+
+/// The server drops a body once it has read the declared length, before the
+/// pull reports: the paid pull still gives its capability its place back. A
+/// body dropped before that length does not.
+#[tokio::test]
+async fn a_body_dropped_at_its_length_counts_as_paid() {
+    let purses = Purses::site();
+    let (gateway, _dir, _) = purse_gateway(&purses).await;
+    let only = hold_on(&gateway, 1, &[]);
+    let id = alloy::primitives::B256::repeat_byte(1);
+    gateway.delegates().demote(&(TEST_POOL, id, only), None);
+    let raw = format!("/{}", alloy::hex::encode(OTHER));
+    for (read, last) in [(false, true), (true, false)] {
+        let req = Request::builder()
+            .uri(&raw)
+            .header(header::HOST, "decdn.test")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let response = Arc::clone(&gateway).handle(req).await;
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "11");
+        let mut body = response.into_body();
+        if read {
+            let frame = body.frame().await.unwrap().unwrap();
+            assert_eq!(frame.into_data().unwrap(), "other bytes");
+        }
+        drop(body);
+        settled(&gateway).await;
+        assert_eq!(pays_last(&gateway, 1, only, None), last);
+    }
+}
+
+/// With every DNS lookup of the minute spent, a custom host that a held
+/// capability names still resolves, as a `Host` and in `/_host`. One with a
+/// DNS record alone waits, and so does one that an unscoped capability could
+/// pay for.
+#[tokio::test]
+async fn a_host_a_capability_names_resolves_with_the_lookups_spent() {
+    let names = Names::of(&[
+        ("www.example.com", 7),
+        ("check.example.com", 7),
+        ("stranger0.example.com", 7),
+        ("stranger1.example.com", 7),
+        ("stranger2.example.com", 7),
+    ]);
+    let (gateway, _logs, _) = public_gateway_naming(names).await;
+    hold(
+        &gateway,
+        unsigned_pointer(7, BLOB, 1),
+        Address::repeat_byte(7),
+    );
+    hold_on(&gateway, 1, &["www.example.com", "check.example.com"]);
+    hold_on(&gateway, 2, &[]);
+    // A round counts only when no minute turned in it.
+    let mut n = 0;
+    for stranger in ["stranger0", "stranger1", "stranger2"] {
+        let spent = loop {
+            n += 1;
+            let name = format!("h{n}.example.com");
+            let answer = request(&gateway, &name, "/", &[]).await;
+            if answer.status == StatusCode::TOO_MANY_REQUESTS {
+                break now_secs() / 60;
+            }
+        };
+        let paid = request(&gateway, "WWW.example.com:443", "/a.txt", &[]).await;
+        assert_eq!((paid.status, paid.body.as_str()), (StatusCode::OK, "abc"));
+        let check = "/_host?domain=check.example.com";
+        let checked = request(&gateway, "decdn.test", check, &[]).await;
+        assert_eq!(checked.status, StatusCode::OK, "{}", checked.body);
+        let stranger = request(&gateway, &format!("{stranger}.example.com"), "/", &[]).await;
+        if now_secs() / 60 == spent {
+            assert_eq!(stranger.status, StatusCode::TOO_MANY_REQUESTS);
+            return;
+        }
+    }
+    unreachable!("the minute turned in every round");
 }

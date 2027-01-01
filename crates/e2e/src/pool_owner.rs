@@ -108,8 +108,9 @@ impl PoolOwner {
     }
 
     /// The `PUT /_capability` body that registers a capability this owner
-    /// issues `signer`, as `decdn pool assign` prints it: scoped to `hosts`,
-    /// or for any content when `hosts` is empty.
+    /// issues `signer`, as `decdn pool assign` prints it under the flags
+    /// `terms`, which name what it pays for: `--any-host` or `--host`, and its
+    /// size limits.
     ///
     /// # Errors
     ///
@@ -118,18 +119,10 @@ impl PoolOwner {
         &self,
         chain: &ChainFixture,
         signer: &str,
-        hosts: &[&str],
+        terms: &[&str],
     ) -> anyhow::Result<String> {
-        let scope = if hosts.is_empty() {
-            vec!["--any-host".to_owned()]
-        } else {
-            hosts
-                .iter()
-                .flat_map(|&host| ["--host".to_owned(), host.to_owned()])
-                .collect()
-        };
         let assigned = self
-            .pool_assign(chain, signer, CAP_MICRO_USDC, &scope)
+            .pool_assign(chain, signer, CAP_MICRO_USDC, &strs(terms))
             .await?;
         assigned
             .lines()
@@ -256,7 +249,12 @@ pub async fn register_capability(
         .and_then(serde_json::Value::as_str)
         .context("the pending key's address")?
         .to_owned();
-    let body = owner.registration(chain, &delegate, hosts).await?;
+    let terms: Vec<&str> = if hosts.is_empty() {
+        vec!["--any-host"]
+    } else {
+        hosts.iter().flat_map(|&host| ["--host", host]).collect()
+    };
+    let body = owner.registration(chain, &delegate, &terms).await?;
     let registered = http
         .put(format!("{base}/_capability"))
         .header("host", host)

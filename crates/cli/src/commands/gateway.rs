@@ -43,27 +43,32 @@
 //! `dcap1:` capability issued to a key the gateway holds, and its owner
 //! signature must recover the on-chain owner of its pool on one of the
 //! configured `PaymentPool` contracts, which every pull it pays for then
-//! pays through (`capability_pool`). It also takes the capability's scope,
-//! always stated: `"any"` pays for any request, and a host scope its pool
-//! owner signs pays only for those hosts' chosen content (`scope`). A key
+//! pays through (`capability_pool`). It also takes the capability's terms,
+//! which the same key signs: whether it pays for any request or only for the
+//! chosen content of the hosts it names, and its size limits (`terms`). A key
 //! holds at most one capability per pool, a pool id on one contract: a key
 //! the gateway does not hold, or a second capability from one pool, answers
 //! 409.
 //! A zero cap, or an expiry already inside the expiry margin nodes apply
 //! ([`EXPIRY_MARGIN_SECS`]), is refused before the chain is read.
 //! `GET /_capability` lists the capabilities in the order they were
-//! registered, which is the order the gateway pays with them: a pull goes to
-//! the first one, and when a pull fails before its first byte the gateway
+//! registered, which is the order the gateway pays with them (`delegates`): a
+//! pull goes to the first one, and when a pull fails the gateway
 //! reads the chain for whether that capability can still pay. One that
-//! cannot (its pool is closing, closed or spent, its issuer is revoked, or
-//! its registration is spent or expired) is dropped and the next one takes
-//! the request. One inside the expiry margin is dropped too, so the list
-//! holds only capabilities that can pay. The gateway holds several at
-//! once, so an operator registers the next capability before the current one
-//! runs low. These routes take no credential: nothing they do spends money
-//! without a pool owner's signature, and an operator who wants
-//! authentication puts a proxy in front. Keys and capabilities live in memory
-//! only: a restart drops every one, and the operator provisions them again.
+//! cannot (its issuer is revoked, or its registration is spent or expired) is
+//! dropped, every capability of a pool that is not open or holds too little
+//! for one is dropped with it, and the next one takes the request. The gateway
+//! also reads every such pool at an interval, and drops the same ones. One inside the expiry
+//! margin is dropped too. A capability whose pull stops for funding that the
+//! chain does not explain stays, and pays last on that host until a pull that
+//! starts later ends whole and is paid with it there. The gateway holds several at once, so an
+//! operator registers the next capability before the current one runs low. It
+//! holds as many from one pool as the pool's balance covers
+//! (`capability_pool`), and answers 422 to one more. These routes take no
+//! credential: nothing they do spends money without a pool owner's signature,
+//! and an operator who wants authentication puts a proxy in front. Keys and
+//! capabilities live in memory only: a restart drops every one, and the
+//! operator provisions them again.
 //!
 //! **Boundaries.** A loopback gateway takes no token. Every request passes
 //! a browser-header check instead (`site::browser_gate`). A top-level `GET`
@@ -77,9 +82,10 @@
 //! A link on another site opens a site's pages, which spend on what they
 //! load, only once the user continues past its interstitial, and each link
 //! from another site asks again (`consent`).
-//! It answers nothing cross-origin, so a page reads no response. The gateway listens on loopback only and checks
-//! `Host` against DNS rebinding: it answers its own loopback names and
-//! well-formed site names on its port, nothing else.
+//! It answers nothing cross-origin, so a page reads no response. The gateway
+//! listens on loopback only and checks `Host` against DNS rebinding: it
+//! answers its own loopback names and well-formed site names on its port,
+//! nothing else.
 //!
 //! **Public.** With `--public-url <origin>` the gateway serves anyone at that
 //! origin, behind a proxy that terminates TLS: `<origin>/<hash>[/<path>]`,
@@ -201,7 +207,10 @@ use tokio::sync::{Mutex, Semaphore, SemaphorePermit, mpsc, oneshot};
 
 use decdn_cache::{CacheEngine, CacheMetrics, Flights};
 
-use super::capability_pool::{CapabilityPoolError, capability_pool, exhausted, read_pool_signer};
+use super::capability_pool::{
+    CapabilityPoolError, MatchedPool, Standing, capability_pool, read_pool_signer, short_pools,
+    standing,
+};
 use super::fetch::{
     BlobFetch, CacheStores, Credential, MALFORMED_MANIFEST, MAX_MANIFEST_BYTES, manifest_cap_mb,
     resolve_chain,
@@ -220,19 +229,19 @@ mod metrics;
 pub(crate) mod pointer;
 mod rewrite;
 mod routes;
-pub(crate) mod scope;
 mod served;
 mod site;
 mod status;
+pub(crate) mod terms;
 mod worker;
 
-use delegates::{Capability, Delegates, Limits, Select};
+use delegates::{Capability, Delegates, Select};
 use metrics::Metrics;
 use pointer::{Pointers, SetError, SignedPointer, pointer_domain};
 use rewrite::Rewrite;
-use scope::{Scope, SignedScope, scope_domain};
 use site::{Route, Site, SiteDomain};
-use worker::{Bounds, DelegateKey, FetchBackend, Job, PullWorker, Refused};
+use terms::{Limits, SignedTerms, terms_domain};
+use worker::{Bounds, DelegateKey, Ended, FetchBackend, Job, PullWorker, Refused};
 
 /// The capability expiry margin nodes apply at the default redeem interval
 /// (ADR 003 § Revocation): inside it a node accepts no voucher under the
@@ -262,8 +271,17 @@ const KNOWN_SIGNER_LOOKUPS_PER_MINUTE: u32 = 10;
 const OWNER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The least time between two chain reads of whether one capability can pay
-/// ([`Gateway::exhausted`]).
+/// ([`Gateway::standing`]).
 const CAPABILITY_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The time between two passes of [`Gateway::check_pools`]. A closed pool pays
+/// its USDC back to its owner only after the contract's grace window, which a
+/// deployment sets above 24 hours (`MIN_DISPUTE_WINDOW` in
+/// `DeployPaymentPool.s.sol`). So more than a hundred passes see a closed
+/// pool, and drop its capabilities, before its USDC can fund another one.
+/// USDC that a node redeems leaves the pool with no such window, and the next
+/// pass sees it gone. A pass costs the operator's RPC one read for each pool.
+const POOL_CHECK_INTERVAL: Duration = Duration::from_mins(10);
 
 /// A gateway pull that makes no verified progress for this long gives up, so
 /// a stuck request does not hold its pull slot. It is the gateway's default
@@ -820,14 +838,24 @@ async fn serve_metrics(gateway: Arc<Gateway>, listener: TcpListener) {
     local_http::serve(&listener, answer, std::future::pending()).await;
 }
 
-/// Answer requests on `listener` until `stop` resolves.
+/// Answer requests on `listener` until `stop` resolves, and check the held
+/// pools on-chain meanwhile ([`Gateway::check_pools`]).
 async fn serve(gateway: &Arc<Gateway>, listener: &TcpListener, stop: impl Future<Output = ()>) {
-    let gateway = Arc::clone(gateway);
+    let served = Arc::clone(gateway);
     let answer = move |req| {
-        let gateway = Arc::clone(&gateway);
+        let gateway = Arc::clone(&served);
         async move { gateway.handle(req).await }
     };
-    local_http::serve(listener, answer, stop).await;
+    let checks = async {
+        loop {
+            tokio::time::sleep(POOL_CHECK_INTERVAL).await;
+            gateway.check_pools().await;
+        }
+    };
+    tokio::select! {
+        () = local_http::serve(listener, answer, stop) => {}
+        () = checks => {}
+    }
 }
 
 /// The fetch flags the gateway pulls with. The gateway holds its own delegate
@@ -1018,20 +1046,13 @@ fn now_secs() -> u64 {
 pub(crate) struct RegisterRequest {
     /// The `dcap1:` capability.
     pub(crate) capability: String,
-    /// What the capability pays for: `"any"`, or the pool owner's signed
-    /// host scope.
-    pub(crate) scope: Scope,
-    /// The MiB of the largest object the capability pays for; 1 or more.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) max_blob_mb: Option<u64>,
-    /// The MiB above which the capability pays only for a client with a
-    /// clearance; absent to take `--challenge-above-mb`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) challenge_above_mb: Option<u64>,
+    /// What the capability pays for, signed by the key that signed it.
+    pub(crate) terms: SignedTerms,
 }
 
-/// The body of a `201` to `PUT /_capability`, in sorted key order. A scope's
-/// hosts and each size limit appear only when the request set them.
+/// The body of a `201` to `PUT /_capability`, in sorted key order. The hosts
+/// appear only when the terms name them, and each size limit only when the
+/// terms set it.
 #[derive(serde::Serialize)]
 struct Registration {
     /// The MiB above which the capability pays only for a client with a
@@ -1473,6 +1494,9 @@ impl Allowance {
 struct Pays<'a> {
     paying: &'a Credential,
     allowance: Allowance,
+    /// The host whose order of payment the request follows
+    /// ([`Select::host`]).
+    host: Option<&'a str>,
 }
 
 /// `mb` MiB in bytes.
@@ -1569,7 +1593,7 @@ impl Gateway {
             let Some(public) = self.public.as_ref() else {
                 return text(StatusCode::FORBIDDEN, "unknown Host\n");
             };
-            match public.custom_hosts.resolve(host, now_secs()).await {
+            match self.custom_host(public, host).await {
                 custom_host::Resolved::Named(_, record) => {
                     route = Some(Route::Namespace(record.namespace));
                     routes_root = record.routes;
@@ -2102,7 +2126,7 @@ impl Gateway {
                 "the host is in the gateway's own domain\n",
             );
         }
-        match public.custom_hosts.resolve(&domain, now_secs()).await {
+        match self.custom_host(public, &domain).await {
             custom_host::Resolved::Named(host, record) => json(
                 StatusCode::OK,
                 &serde_json::json!({
@@ -2115,6 +2139,14 @@ impl Gateway {
             }
             custom_host::Resolved::Busy(retry) => host_lookups_spent(retry),
         }
+    }
+
+    /// What `host`, outside the gateway's own domain, names in DNS
+    /// ([`custom_host::CustomHosts::resolve`]). A host that the terms of a
+    /// held capability name takes from no lookup budget.
+    async fn custom_host(&self, public: &Public, host: &str) -> custom_host::Resolved {
+        let backed = |name: &str| self.delegates().names_host(name);
+        public.custom_hosts.resolve(host, now_secs(), backed).await
     }
 
     /// `GET /_delegate`: the pending key's address.
@@ -2149,28 +2181,12 @@ impl Gateway {
             Err(e) => {
                 return text(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    &format!(
-                        "expected {{\"capability\", \"scope\"}}, with optional \"max_blob_mb\" \
-                         and \"challenge_above_mb\": {e}\n"
-                    ),
+                    &format!("expected {{\"capability\", \"terms\"}}: {e}\n"),
                 );
             }
         };
-        let limits = Limits {
-            max_blob_mb: request.max_blob_mb,
-            challenge_above_mb: request.challenge_above_mb,
-        };
-        if limits.max_blob_mb == Some(0) {
-            return text(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "max_blob_mb is 1 or more\n",
-            );
-        }
-        let signed_scope = match request.scope {
-            Scope::Any => None,
-            Scope::Hosts(scope) => Some(scope),
-        };
-        if let Some(Err(e)) = signed_scope.as_ref().map(|s| scope::check_hosts(&s.hosts)) {
+        let terms = request.terms;
+        if let Err(e) = terms.check() {
             return text(StatusCode::UNPROCESSABLE_ENTITY, &format!("{e}\n"));
         }
         let grant = match CapabilityGrant::from_token(request.capability.trim()) {
@@ -2199,13 +2215,14 @@ impl Gateway {
             .map(|pool| pool.deployment)
             .collect();
         if let Err(refusal) = self.delegates().admits(&grant, &contracts) {
-            return text(StatusCode::CONFLICT, refusal.text());
+            return text(refusal.status(), &refusal.text());
         }
-        let pool = match self.verify_owner(&grant, signed_scope.as_ref()).await {
-            Ok(pool) => pool,
+        let matched = match self.verify_owner(&grant, &terms).await {
+            Ok(matched) => matched,
             Err((status, e)) => return text(status, &e),
         };
-        let hosts = signed_scope.map(|scope| scope.hosts);
+        let limits = terms.limits();
+        let hosts = terms.hosts.into_names();
         let response = Registration {
             challenge_above_mb: limits.challenge_above_mb,
             expiry: grant.expiry,
@@ -2215,9 +2232,10 @@ impl Gateway {
             signer: grant.signer.to_string(),
         };
         let (signer, pool_id) = (grant.signer, grant.pool_id);
-        if let Err(refusal) = self.delegates().register(grant, pool, hosts, limits) {
-            return text(StatusCode::CONFLICT, refusal.text());
+        if let Err(refusal) = self.delegates().register(grant, matched, hosts, limits) {
+            return text(refusal.status(), &refusal.text());
         }
+        let pool = matched.deployment;
         tracing::info!(
             %signer,
             pool = %pool_id,
@@ -2229,48 +2247,37 @@ impl Gateway {
     }
 
     /// The configured `PaymentPool` contract on which `grant`'s pool owner or
-    /// one of its issuers signed it, with the same key signing its `scope`
-    /// when it has one ([`capability_pool`]), or the status and text to answer
-    /// with: 422 for a malformed signature, a scope the capability's key did
-    /// not sign, or no
-    /// matching pool; 502 when no pool matches and a read failed. The scope
-    /// is checked against each pool's domains before any chain read. A pool
+    /// one of its issuers signed it, with the same key signing its `terms`
+    /// ([`capability_pool`]), or the status and text to answer with: 422 for a
+    /// malformed signature, terms the capability's key did not sign, or no
+    /// matching pool; 502 when no pool matches and a read failed. The terms
+    /// are checked against each pool's domains before any chain read. A pool
     /// that cannot pay (closing, closed, or its deposit spent) matches none.
     async fn verify_owner(
         &self,
         grant: &CapabilityGrant,
-        scope: Option<&SignedScope>,
-    ) -> Result<Deployment, (StatusCode, String)> {
+        terms: &SignedTerms,
+    ) -> Result<MatchedPool, (StatusCode, String)> {
         let unprocessable = |e: String| (StatusCode::UNPROCESSABLE_ENTITY, e);
-        let candidates = match scope {
-            None => self.chain.payment_pools.clone(),
-            Some(scope) => {
-                let mut agree = Vec::new();
-                for pool in &self.chain.payment_pools {
-                    let deployment = pool.deployment;
-                    let signed_by = grant
-                        .owner(&deployment.voucher_domain())
-                        .map_err(|e| unprocessable(format!("{e}\n")))?;
-                    let domain = scope_domain(deployment.chain_id, deployment.payment_pool);
-                    let scoped_by =
-                        scope
-                            .owner(grant.signer, grant.pool_id, &domain)
-                            .map_err(|_| {
-                                unprocessable("the scope signature is malformed\n".to_owned())
-                            })?;
-                    if scoped_by == signed_by {
-                        agree.push(pool.clone());
-                    }
-                }
-                if agree.is_empty() {
-                    return Err(unprocessable(
-                        "the scope is not signed by the key that signed the capability\n"
-                            .to_owned(),
-                    ));
-                }
-                agree
+        let mut candidates = Vec::new();
+        for pool in &self.chain.payment_pools {
+            let deployment = pool.deployment;
+            let signed_by = grant
+                .owner(&deployment.voucher_domain())
+                .map_err(|e| unprocessable(format!("{e}\n")))?;
+            let domain = terms_domain(deployment.chain_id, deployment.payment_pool);
+            let agreed_by = terms
+                .owner(grant.signer, grant.pool_id, &domain)
+                .map_err(|_| unprocessable("the terms signature is malformed\n".to_owned()))?;
+            if agreed_by == signed_by {
+                candidates.push(pool.clone());
             }
-        };
+        }
+        if candidates.is_empty() {
+            return Err(unprocessable(
+                "the terms are not signed by the key that signed the capability\n".to_owned(),
+            ));
+        }
         capability_pool(grant, &candidates, |pool, pool_id, key| {
             let pool = pool.clone();
             async move {
@@ -2347,13 +2354,30 @@ impl Gateway {
         tried: &[DelegateKey],
         visitor: challenge::Visitor,
     ) -> Option<(Credential, Allowance)> {
-        let select = match scope {
+        let select = self.select(scope);
+        let (paying, limits) = self.delegates().paying(select, tried)?;
+        Some((paying, self.allowance(limits, visitor)))
+    }
+
+    /// How a request on the scoped host `scope` or, with `None`, any other
+    /// request selects the capabilities that pay for it.
+    const fn select<'a>(&self, scope: Option<&'a str>) -> Select<'a> {
+        match scope {
             _ if !self.public() => Select::Every,
             Some(host) => Select::Host(host),
             None => Select::Unscoped,
-        };
-        let (paying, limits) = self.delegates().paying(select, tried)?;
-        Some((paying, self.allowance(limits, visitor)))
+        }
+    }
+
+    /// Record that a pull for a request in `host`'s order of payment
+    /// ([`Select::host`]), started at turn `started` ([`Pulling::started`]),
+    /// ended whole with `paying` as its payer: if it paid, the capability
+    /// takes its place there again ([`Delegates::restore`]).
+    fn pulled_whole(&self, paying: &Credential, host: Option<&str>, started: u64, ended: Ended) {
+        if ended.paid {
+            self.delegates()
+                .restore(&delegate_key(paying), host, started);
+        }
     }
 
     /// What a capability with `limits` lets a request from `visitor` pull:
@@ -2373,30 +2397,53 @@ impl Gateway {
     }
 
     /// Whether the next capability takes over a pull that failed on
-    /// `paying`, with a funding stop when `funding`.
+    /// `paying`, with a funding stop when `funding`, for a request in
+    /// `host`'s order of payment ([`Select::host`]).
+    ///
+    /// A funding stop makes the capability pay last on `host`
+    /// ([`Delegates::demote`]) at once, so the next request does not start
+    /// with it. The turn it takes is the stop's, not that of the chain read
+    /// below: a pull that starts during the read is later than the stop, and
+    /// can give the capability its place back.
     ///
     /// A node's refusal is not proof, so the chain decides whether the
-    /// capability is dropped ([`Self::exhausted`]): one the chain shows
-    /// unable to pay is, and the next takes the pull. A funding stop the
-    /// chain does not confirm (nodes count vouchers the chain has not
-    /// redeemed yet) leaves the capability held and adds it to `tried`, so
+    /// capability is dropped ([`Self::standing`]): one the chain shows
+    /// unable to pay is, with every other capability of its pool when the
+    /// pool holds too little for any, and the next takes the pull. A funding
+    /// stop the chain does not confirm (nodes count vouchers the chain has
+    /// not redeemed yet) leaves the capability held and adds it to `tried`, so
     /// this request moves to the next. Any other failure the chain does not
     /// explain is the pull's own.
     async fn next_pays(
         &self,
         paying: &Credential,
+        host: Option<&str>,
         funding: bool,
         tried: &mut Vec<DelegateKey>,
     ) -> bool {
         let key = delegate_key(paying);
-        if self.exhausted(paying, &key).await {
-            tracing::info!(
-                signer = %paying.signer.address(),
-                pool = %paying.grant.pool_id,
-                "a capability cannot pay on-chain; dropping it"
-            );
-            self.delegates().retire(&key);
-            return true;
+        let before = {
+            let mut delegates = self.delegates();
+            if funding {
+                delegates.demote(&key, host);
+            }
+            delegates.next_place()
+        };
+        match self.standing(paying, &key).await {
+            Standing::Pays => {}
+            Standing::Spent => {
+                tracing::info!(
+                    signer = %paying.signer.address(),
+                    pool = %paying.grant.pool_id,
+                    "a capability cannot pay on-chain; dropping it"
+                );
+                self.delegates().retire(&key);
+                return true;
+            }
+            Standing::PoolShort => {
+                self.retire_pool(paying.pool, paying.grant.pool_id, before);
+                return true;
+            }
         }
         if funding {
             tried.push(key);
@@ -2404,12 +2451,49 @@ impl Gateway {
         funding
     }
 
-    /// Whether the chain shows that `paying` can pay nothing more
-    /// ([`exhausted`]). A capability is read at most once per
-    /// [`CAPABILITY_CHECK_INTERVAL`], so failed pulls cost the operator's RPC
-    /// a bounded rate of reads; between reads, and when a read fails, the
-    /// answer is `false`.
-    async fn exhausted(&self, paying: &Credential, key: &DelegateKey) -> bool {
+    /// Drop the capabilities of pool `id` on contract `pool` that registered
+    /// before the place `before` ([`Delegates::retire_pool`]).
+    fn retire_pool(&self, pool: Deployment, id: PoolId, before: u64) {
+        let dropped = self.delegates().retire_pool(pool, id, before);
+        tracing::info!(
+            pool = %id,
+            dropped,
+            "a pool is not open or holds too little on-chain; dropping its capabilities"
+        );
+    }
+
+    /// Read each pool the gateway holds a capability from once, and drop the
+    /// capabilities of each that is not open or covers none ([`short_pools`]).
+    /// A pool that paid part of its balance and still covers one keeps them
+    /// all. A capability that registers during the pass stays: its
+    /// registration read the balance, and the next pass reads it again. The
+    /// contracts are read at the same time, so one whose RPC does not answer
+    /// holds up no other.
+    async fn check_pools(&self) {
+        let (before, held) = {
+            let delegates = self.delegates();
+            (delegates.next_place(), delegates.pools())
+        };
+        let checks = self.chain.payment_pools.iter().filter_map(|pool| {
+            let ids: Vec<PoolId> = held
+                .iter()
+                .filter(|(deployment, _)| *deployment == pool.deployment)
+                .map(|&(_, id)| id)
+                .collect();
+            (!ids.is_empty()).then_some(async move {
+                for id in short_pools(pool, ids).await {
+                    self.retire_pool(pool.deployment, id, before);
+                }
+            })
+        });
+        futures_util::future::join_all(checks).await;
+    }
+
+    /// What the chain shows about whether `paying` can pay ([`standing`]). A
+    /// capability is read at most once per [`CAPABILITY_CHECK_INTERVAL`], so
+    /// failed pulls cost the operator's RPC a bounded rate of reads; between
+    /// reads, and when a read fails, the answer is [`Standing::Pays`].
+    async fn standing(&self, paying: &Credential, key: &DelegateKey) -> Standing {
         let due = self
             .delegates()
             .check_due(key, Instant::now(), CAPABILITY_CHECK_INTERVAL);
@@ -2419,13 +2503,13 @@ impl Gateway {
             .iter()
             .find(|pool| pool.deployment == paying.pool);
         let (true, Some(pool)) = (due, pool) else {
-            return false;
+            return Standing::Pays;
         };
-        exhausted(pool, &paying.grant, now_secs())
+        standing(pool, &paying.grant, now_secs())
             .await
             .unwrap_or_else(|e| {
                 tracing::debug!(error = %sanitize_err_chain(&e), "could not read whether a capability can pay");
-                false
+                Standing::Pays
             })
     }
 
@@ -2502,6 +2586,7 @@ impl Gateway {
         // The strongest refusal a capability's limits gave, for the answer
         // when nothing pays.
         let mut withheld = None;
+        let host = self.select(scope).host();
         loop {
             let Some((paying, allowance)) = self.paying(scope, &tried, visitor) else {
                 if let Some(response) = self.cached_only(uri, present, ask, name).await {
@@ -2520,10 +2605,12 @@ impl Gateway {
                 withheld = withheld.max(Some(Withheld::Uncleared));
                 continue;
             }
-            match self
-                .serve(uri, &paying, allowance, present, ask, name)
-                .await
-            {
+            let pays = Pays {
+                paying: &paying,
+                allowance,
+                host,
+            };
+            match self.serve(uri, pays, present, ask, name).await {
                 Ok(response) => return asked(response, Some(&paying)),
                 Err(PullError::Withheld(why)) => {
                     tried.push(delegate_key(&paying));
@@ -2531,7 +2618,12 @@ impl Gateway {
                 }
                 Err(e @ (PullError::Funding(_) | PullError::Other(_)))
                     if self
-                        .next_pays(&paying, matches!(e, PullError::Funding(_)), &mut tried)
+                        .next_pays(
+                            &paying,
+                            host,
+                            matches!(e, PullError::Funding(_)),
+                            &mut tried,
+                        )
                         .await => {}
                 Err(e) => return asked(pull_failed(e, uri, self.public()), Some(&paying)),
             }
@@ -2620,15 +2712,14 @@ impl Gateway {
             .map(status)
     }
 
-    /// Serve what `uri` names, as `present` says, paid by `paying` for the
-    /// objects `allowance` lets it pull, to `ask`: a `GET` and its `Range`
-    /// header, honoured on a blob or entry of known size, or a blob's `HEAD`.
-    /// `name` names a blob for its type ([`Self::blob`]).
+    /// Serve what `uri` names, as `present` says, paid by `pays`, to `ask`: a
+    /// `GET` and its `Range` header, honoured on a blob or entry of known
+    /// size, or a blob's `HEAD`. `name` names a blob for its type
+    /// ([`Self::blob`]).
     async fn serve(
         self: &Arc<Self>,
         uri: &DecdnUri,
-        paying: &Credential,
-        allowance: Allowance,
+        pays: Pays<'_>,
         present: Present,
         ask: Ask<'_>,
         name: Option<&str>,
@@ -2637,7 +2728,6 @@ impl Gateway {
             Ask::Get { range, .. } => range,
             Ask::Head => None,
         };
-        let pays = Pays { paying, allowance };
         match &uri.target {
             UriTarget::Blob => self.blob(uri, pays, present, ask, name).await,
             UriTarget::BundleEntry(path) => {
@@ -2671,7 +2761,9 @@ impl Gateway {
         ask: Ask<'_>,
         path: Option<&str>,
     ) -> Result<Response<Body>, PullError> {
-        let Pays { paying, allowance } = pays;
+        let Pays {
+            paying, allowance, ..
+        } = pays;
         let name = path.map_or_else(|| alloy::hex::encode(uri.hash), str::to_owned);
         let rewritten = rewrites(present, &name);
         let mut size = self.blob_size(uri.hash).await;
@@ -2705,7 +2797,7 @@ impl Gateway {
         if size == Some(0) {
             return Ok(empty_entry(&name, uri.hash, present));
         }
-        self.stream(uri.hash, uri.namespace, paying, path, extent, present)
+        self.stream(uri.hash, uri.namespace, pays, path, extent, present)
             .await
     }
 
@@ -2749,15 +2841,8 @@ impl Gateway {
         if entry.size == Some(0) {
             return Ok(empty_entry(path, entry.hash, present));
         }
-        self.stream(
-            entry.hash,
-            namespace,
-            pays.paying,
-            Some(path),
-            extent,
-            present,
-        )
-        .await
+        self.stream(entry.hash, namespace, pays, Some(path), extent, present)
+            .await
     }
 
     /// The verified size of the blob `hash` that a fetch here learned
@@ -2832,7 +2917,7 @@ impl Gateway {
             listing: Box::new(()),
         })?;
         let looked = match ended.await {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(_)) => Ok(()),
             Ok(Err(e)) => Err(classify(e)),
             Err(_) => Err(PullError::Other(anyhow::anyhow!(
                 "the size lookup ended without a result"
@@ -3005,7 +3090,9 @@ impl Gateway {
         namespace: Option<u64>,
         pays: Pays<'_>,
     ) -> Result<Arc<BundleManifest>, PullError> {
-        let Pays { paying, allowance } = pays;
+        let Pays {
+            paying, allowance, ..
+        } = pays;
         let blob_cap_mb = self.common.max_blob_mb();
         let cap_mb = manifest_cap_mb(blob_cap_mb);
         let raw = raw_blob_hint(hash, namespace);
@@ -3041,7 +3128,7 @@ impl Gateway {
         {
             return Err(PullError::Other(anyhow::anyhow!("{cause}")));
         }
-        let pulled = self.pull_manifest(hash, namespace, paying, cap_mb).await;
+        let pulled = self.pull_manifest(hash, namespace, pays, cap_mb).await;
         *failed = match &pulled {
             Err(ManifestStop::Pull(PullError::Other(cause))) if self.public() => {
                 Some(format!("{cause:#}"))
@@ -3091,11 +3178,17 @@ impl Gateway {
         self: &Arc<Self>,
         hash: [u8; 32],
         namespace: Option<u64>,
-        paying: &Credential,
+        pays: Pays<'_>,
         cap_mb: u64,
     ) -> Result<(Arc<BundleManifest>, usize), ManifestStop> {
-        let (first, mut reader, done, _delivered) = self
-            .start_pull(hash, namespace, paying, cap_mb, None, None)
+        let Pulling {
+            first,
+            mut reader,
+            done,
+            started,
+            ..
+        } = self
+            .start_pull(hash, namespace, pays.paying, cap_mb, None, None)
             .await
             .map_err(|e| over_manifest_cap(e.into()))?;
         // The buffer's capacity, held against the budget until the fill ends.
@@ -3134,7 +3227,8 @@ impl Gateway {
             finished(done).await.map_err(ManifestStop::from)
         }
         .await;
-        read.map_err(over_manifest_cap)?;
+        let ended = read.map_err(over_manifest_cap)?;
+        self.pulled_whole(pays.paying, pays.host, started, ended);
         // The blob fits under the manifest cap, so it fits under the gateway's.
         let manifest = BundleManifest::parse(&bytes)
             .map_err(|e| ManifestStop::Not(NotManifest::unparsed(e)))?;
@@ -3148,7 +3242,7 @@ impl Gateway {
         self: &Arc<Self>,
         hash: [u8; 32],
         namespace: Option<u64>,
-        paying: &Credential,
+        pays: Pays<'_>,
         path: Option<&str>,
         extent: Extent,
         present: Present,
@@ -3160,11 +3254,17 @@ impl Gateway {
         let (content_type, rewrite) = presentation(present, &name);
         // The pull holds no more than the size the manifest declares or a
         // pull verified, and takes only the window a range asked for.
-        let (first, reader, done, delivered_at) = self
+        let Pulling {
+            first,
+            reader,
+            done,
+            delivered: delivered_at,
+            started,
+        } = self
             .start_pull(
                 hash,
                 namespace,
-                paying,
+                pays.paying,
                 self.common.max_blob_mb(),
                 extent.size,
                 extent.window,
@@ -3175,12 +3275,15 @@ impl Gateway {
             reader,
             done: Some(done),
             rewrite,
+            length: extent.length(),
             delivered: 0,
             delivered_at,
+            paying: pays.paying.clone(),
+            host: pays.host.map(str::to_owned),
+            started,
             gateway: Arc::clone(self),
         };
-        let held = Arc::new(paying.clone());
-        let body = futures_util::stream::unfold(state, move |s| next_frame(s, Arc::clone(&held)));
+        let body = futures_util::stream::unfold(state, next_frame);
         let mut response = streamed_response(&name, &content_type, present, &extent, body)?;
         response.extensions_mut().insert(served::Answered::Pull {
             span: extent.billable(),
@@ -3330,6 +3433,7 @@ impl Gateway {
         let cap_mb = manifest_cap_mb(self.common.max_blob_mb());
         let mut tried = Vec::new();
         let mut withheld = None;
+        let host = self.select(scope).host();
         let manifest = loop {
             let Some((paying, allowance)) = self.paying(scope, &tried, visitor) else {
                 if let Some(Ok(manifest)) = self.known_manifest(site.hash, cap_mb).await {
@@ -3349,6 +3453,7 @@ impl Gateway {
             let pays = Pays {
                 paying: &paying,
                 allowance,
+                host,
             };
             match self.manifest(site.hash, site.namespace, pays).await {
                 Ok(manifest) => break manifest,
@@ -3358,7 +3463,12 @@ impl Gateway {
                 }
                 Err(e @ (PullError::Funding(_) | PullError::Other(_)))
                     if self
-                        .next_pays(&paying, matches!(e, PullError::Funding(_)), &mut tried)
+                        .next_pays(
+                            &paying,
+                            host,
+                            matches!(e, PullError::Funding(_)),
+                            &mut tried,
+                        )
                         .await => {}
                 Err(e) => return pull_failed(e, &uri, true),
             }
@@ -3384,8 +3494,7 @@ impl Gateway {
     /// `size_cap` bytes when the blob's size is known, over the byte window
     /// `range` or the whole blob, and wait for its first verified bytes. The
     /// pull writes into a pipe the response reads from. It is listed as in
-    /// flight until the worker's pull ends; the last value returned is its
-    /// listing's count of delivered bytes.
+    /// flight until the worker's pull ends.
     ///
     /// # Errors
     ///
@@ -3399,16 +3508,9 @@ impl Gateway {
         max_blob_mb: u64,
         size_cap: Option<u64>,
         range: Option<(u64, u64)>,
-    ) -> Result<
-        (
-            Bytes,
-            DuplexStream,
-            oneshot::Receiver<anyhow::Result<()>>,
-            Arc<AtomicU64>,
-        ),
-        PullError,
-    > {
+    ) -> Result<Pulling, PullError> {
         self.not_missing(hash, namespace)?;
+        let started = self.delegates().turn();
         let (writer, mut reader) = tokio::io::duplex(PIPE_BYTES);
         let (done_tx, done_rx) = oneshot::channel();
         let mut common = self.common.clone();
@@ -3438,8 +3540,14 @@ impl Gateway {
             listing: Box::new(guard),
         })?;
         let first = first_chunk(&mut reader, done_rx).await;
-        let (first, done_rx) = self.note_missing(hash, namespace, first)?;
-        Ok((first, reader, done_rx, delivered))
+        let (first, done) = self.note_missing(hash, namespace, first)?;
+        Ok(Pulling {
+            first,
+            reader,
+            done,
+            delivered,
+            started,
+        })
     }
 
     /// `Err(`[`PullError::Missing`]`)` when a pull of `hash` through
@@ -3481,12 +3589,9 @@ impl Gateway {
 /// The next frame of a streaming body, or `None` at its end: the pull's first
 /// bytes, then each chunk off the pipe, passed through the rewrite. A pull
 /// error after the first byte ends the body with an error, so a browser never
-/// takes a verified prefix for the whole file; `held` is the capability a
-/// funding stop checks on-chain ([`Gateway::next_pays`]).
-async fn next_frame(
-    mut s: Streaming,
-    held: Arc<Credential>,
-) -> Option<(Result<Frame<Bytes>, std::io::Error>, Streaming)> {
+/// takes a verified prefix for the whole file; a funding stop checks the
+/// paying capability on-chain ([`Gateway::next_pays`]).
+async fn next_frame(mut s: Streaming) -> Option<(Result<Frame<Bytes>, std::io::Error>, Streaming)> {
     let gateway = Arc::clone(&s.gateway);
     let chunk = if let Some(first) = s.first.take() {
         first
@@ -3494,17 +3599,25 @@ async fn next_frame(
         let mut buf = vec![0u8; CHUNK_BYTES];
         match s.reader.read(&mut buf).await {
             Ok(0) => {
-                if let Err(e) = finished(s.done.take()?).await {
-                    if let PullError::Funding(_) = &e {
-                        // Off the body's path: the chain read must not hold
-                        // the error frame back.
-                        tokio::spawn(async move {
-                            gateway.next_pays(&held, true, &mut Vec::new()).await;
-                        });
+                match finished(s.done.take()?).await {
+                    Ok(ended) => {
+                        gateway.pulled_whole(&s.paying, s.host.as_deref(), s.started, ended);
                     }
-                    s.rewrite = None;
-                    let e = std::io::Error::other(pull_error_text(&e));
-                    return Some((Err(e), s));
+                    Err(e) => {
+                        if let PullError::Funding(_) = &e {
+                            // Off the body's path: the chain read must not hold
+                            // the error frame back.
+                            let (paying, host) = (s.paying.clone(), s.host.clone());
+                            tokio::spawn(async move {
+                                gateway
+                                    .next_pays(&paying, host.as_deref(), true, &mut Vec::new())
+                                    .await;
+                            });
+                        }
+                        s.rewrite = None;
+                        let e = std::io::Error::other(pull_error_text(&e));
+                        return Some((Err(e), s));
+                    }
                 }
                 // The pull is whole: the rewrite lets out its tail.
                 let tail = s.rewrite.take()?.finish().map(Frame::data);
@@ -3696,20 +3809,72 @@ async fn next_cached_frame(
     Some((out.map(Frame::data), s))
 }
 
+/// A pull the worker runs, with its first verified bytes
+/// ([`Gateway::start_pull`]).
+struct Pulling {
+    /// Its first bytes; empty for an empty blob.
+    first: Bytes,
+    /// The pipe the rest arrives on.
+    reader: DuplexStream,
+    /// Its result.
+    done: oneshot::Receiver<anyhow::Result<Ended>>,
+    /// Its listing's count of delivered bytes.
+    delivered: Arc<AtomicU64>,
+    /// The turn it started at ([`Delegates::turn`]).
+    started: u64,
+}
+
 /// A response body in flight: the pull's first bytes until they go out, the
 /// pipe the rest arrives on, the pull's result until it is read, and the
 /// rewrite the bytes pass through, if any.
 struct Streaming {
     first: Option<Bytes>,
     reader: DuplexStream,
-    done: Option<oneshot::Receiver<anyhow::Result<()>>>,
+    done: Option<oneshot::Receiver<anyhow::Result<Ended>>>,
     rewrite: Option<Rewrite>,
+    /// The length the response declares, when it has one.
+    length: Option<u64>,
     /// Content bytes handed to the response so far.
     delivered: u64,
     /// The pull's listing's count of delivered bytes, which `/_status` reads
     /// while the worker runs the pull.
     delivered_at: Arc<AtomicU64>,
+    /// The capability that pays for the pull.
+    paying: Credential,
+    /// The host whose order of payment the request follows
+    /// ([`Select::host`]).
+    host: Option<String>,
+    /// The turn the pull started at ([`Pulling::started`]).
+    started: u64,
     gateway: Arc<Gateway>,
+}
+
+/// The server stops reading a body at the length its response declares, and
+/// drops it before the pull reports. If the capability pays last there, a
+/// task of its own waits for the report, which can give the capability its
+/// place again ([`Gateway::pulled_whole`]). Any other drop ends the pull.
+impl Drop for Streaming {
+    fn drop(&mut self) {
+        let whole = self.length.is_some_and(|length| self.delivered >= length);
+        let Some(done) = self.done.take().filter(|_| whole) else {
+            return;
+        };
+        let key = delegate_key(&self.paying);
+        if !self.gateway.delegates().demoted(&key, self.host.as_deref()) {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (paying, host) = (self.paying.clone(), self.host.take());
+        let started = self.started;
+        let gateway = Arc::clone(&self.gateway);
+        runtime.spawn(async move {
+            if let Ok(ended) = finished(done).await {
+                gateway.pulled_whole(&paying, host.as_deref(), started, ended);
+            }
+        });
+    }
 }
 
 /// Serialize `address` EIP-55 checksummed: every address in `/_status` and
@@ -3859,8 +4024,8 @@ impl Drop for PullGuard {
 /// here, and a successful one is an empty body.
 async fn first_chunk(
     reader: &mut DuplexStream,
-    done_rx: oneshot::Receiver<anyhow::Result<()>>,
-) -> Result<(Bytes, oneshot::Receiver<anyhow::Result<()>>), PullError> {
+    done_rx: oneshot::Receiver<anyhow::Result<Ended>>,
+) -> Result<(Bytes, oneshot::Receiver<anyhow::Result<Ended>>), PullError> {
     let mut first = vec![0u8; CHUNK_BYTES];
     let n = reader
         .read(&mut first)
@@ -3870,17 +4035,17 @@ async fn first_chunk(
         first.truncate(n);
         return Ok((Bytes::from(first), done_rx));
     }
-    finished(done_rx).await?;
+    let ended = finished(done_rx).await?;
     // The body's end-of-stream check then finds the pull already done.
     let (spent_tx, spent_rx) = oneshot::channel();
-    let _ = spent_tx.send(Ok(()));
+    let _ = spent_tx.send(Ok(ended));
     Ok((Bytes::new(), spent_rx))
 }
 
 /// The pull's own result once its bytes are drained.
-async fn finished(done: oneshot::Receiver<anyhow::Result<()>>) -> Result<(), PullError> {
+async fn finished(done: oneshot::Receiver<anyhow::Result<Ended>>) -> Result<Ended, PullError> {
     match done.await {
-        Ok(Ok(())) => Ok(()),
+        Ok(Ok(ended)) => Ok(ended),
         Ok(Err(e)) => Err(classify(e)),
         // The pull thread ended without a result: it panicked, so the bytes
         // it wrote may be short.

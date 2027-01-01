@@ -10,7 +10,6 @@ use hyper::{Method, Request, Response, StatusCode};
 use tokio::net::TcpListener;
 
 use super::super::super::super::gateway::RegisterRequest;
-use super::super::super::super::gateway::scope::Scope;
 use super::super::super::super::local_http::{Body, json, serve, text};
 use super::*;
 
@@ -101,10 +100,7 @@ impl FakeGateway {
             (Method::PUT, "/_capability") => {
                 let request: RegisterRequest = serde_json::from_slice(&body).unwrap();
                 let grant = CapabilityGrant::from_token(&request.capability).unwrap();
-                let hosts = match &request.scope {
-                    Scope::Any => Vec::new(),
-                    Scope::Hosts(scope) => scope.hosts.clone(),
-                };
+                let hosts = request.terms.hosts.names().to_vec();
                 state.received.push(request);
                 if expiring(&grant) || state.register == Register::Refuse {
                     return text(StatusCode::UNPROCESSABLE_ENTITY, "cannot pay\n");
@@ -280,10 +276,10 @@ async fn a_restarted_gateway_is_funded_again() {
             keeper.keystore.address()
         );
         let sent = serde_json::to_value(state.received.first().unwrap()).unwrap();
-        assert_eq!(sent.get("max_blob_mb").unwrap(), 10);
-        assert_eq!(sent.get("challenge_above_mb").unwrap(), 2);
+        assert_eq!(sent.pointer("/terms/max_blob_mb").unwrap(), 10);
+        assert_eq!(sent.pointer("/terms/challenge_above_mb").unwrap(), 2);
         assert_eq!(
-            sent.pointer("/scope/hosts").unwrap(),
+            sent.pointer("/terms/hosts").unwrap(),
             &serde_json::json!(["www.example.com"])
         );
         grant.signer

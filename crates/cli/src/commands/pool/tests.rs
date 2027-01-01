@@ -2332,3 +2332,28 @@ async fn pool_top_up_whose_credit_fails_holds_the_escrow_untracked() {
         holds_the_escrow_untracked(&err, &escrows);
     }
 }
+
+/// `pool assign` signs for no more hosts than a gateway takes.
+#[test]
+fn assign_refuses_more_hosts_than_a_gateway_takes() {
+    use clap::Parser as _;
+    use decdn_common::cli::{Cli, Command, PoolArgs, PoolCommand};
+    let pool = PoolId::repeat_byte(1).to_string();
+    let terms = |hosts: usize| {
+        let mut argv = vec!["decdn".to_owned(), "pool".to_owned(), "assign".to_owned()];
+        argv.extend(["--pool-id".to_owned(), pool.clone()]);
+        argv.extend(["--signer".to_owned(), Address::repeat_byte(2).to_string()]);
+        argv.extend(["--cap-micro-usdc", "5", "--expiry-secs", "60"].map(str::to_owned));
+        argv.extend((0..hosts).flat_map(|i| ["--host".to_owned(), format!("h{i}.example")]));
+        let Command::Pool(PoolArgs {
+            command: PoolCommand::Assign(assign),
+        }) = Cli::try_parse_from(argv).unwrap().command
+        else {
+            unreachable!("not an assign");
+        };
+        terms::Terms::from_args(&assign)
+    };
+    assert_eq!(terms(16).unwrap().hosts.len(), 16);
+    let refused = terms(17).unwrap_err().to_string();
+    assert!(refused.contains("at most 16 hosts"), "{refused}");
+}
