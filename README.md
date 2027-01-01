@@ -274,8 +274,8 @@ token from `admin.token` in its data directory. They look for that directory in
 the `--data-dir` flag of a running `decdn-node run`. As root, or for a daemon started with
 that flag, set `DECDN_DATA_DIR` to the daemon's data directory, or pass the `--config` that
 names it. Where the file cannot be read, as through a tunnel or a port-forward, set
-`DECDN_ADMIN_TOKEN` to what it holds. A URL that is not loopback gets only the token of that
-variable. The token is new at each start of the daemon
+`DECDN_ADMIN_TOKEN` to what it holds. An admin URL with any address other than `127.0.0.1` or
+`localhost` gets only the token of that variable. The token is new at each start of the daemon
 ([Binaries § Admin surface](adr/appendix-binaries.md#admin-surface)).
 
 <details>

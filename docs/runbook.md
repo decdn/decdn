@@ -271,7 +271,9 @@ decrypt.
 
 **Symptoms:** a `decdn node` command, or `decdn pool list` on the node's data
 dir, ends with `admin at <url> refused the request`. `decdn node doctor` warns
-that the running daemon refused the admin token.
+that the server on the admin port refused the admin token. Doctor cannot tell
+that server from another program that answers `401`, so it also warns about each
+port in use.
 
 The daemon writes a new token to `admin.token` in `identity.data_dir` at each
 start (mode `0600`) and answers only a caller that sends it
@@ -293,9 +295,10 @@ message names what is wrong.
   `decdn node doctor` also take `--data-dir`.
 - `is not this node's`: the node started again while the command ran, or
   `--admin-url` names another node. Run the command again, or correct the URL.
-- `another host`: the admin URL is not loopback (`127.0.0.0/8`, `::1` or
-  `localhost`), so the CLI does not send the token of the file. Set
-  `DECDN_ADMIN_TOKEN` to what the file on the node holds.
+- `does not name 127.0.0.1`: the node listens on no other address, so the CLI
+  does not send the token of the file. For a node on this host, use `127.0.0.1`
+  or `localhost` in the admin URL. For another one, set `DECDN_ADMIN_TOKEN` to
+  what the file on that node holds.
 - The CLI cannot read the file, because it reaches the port through a tunnel or
   a port-forward: set `DECDN_ADMIN_TOKEN` to what the file holds. Set it again
   after each restart of the node.

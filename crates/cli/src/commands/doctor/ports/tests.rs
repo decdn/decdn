@@ -54,19 +54,23 @@ fn reachability_counts_a_configured_external_addr() {
 #[test]
 fn free_port_passes() {
     assert_eq!(
-        classify_bind("admin", 9191, Ok(()), false).severity,
+        classify_bind("admin", 9191, Ok(()), Daemon::Offline).severity,
         Severity::Pass
     );
 }
 
 #[test]
-fn in_use_with_daemon_is_pass_without_is_fail() {
+fn a_port_in_use_is_judged_by_what_is_known_of_the_daemon() {
     assert_eq!(
-        classify_bind("admin", 9191, Err(ErrorKind::AddrInUse), true).severity,
+        classify_bind("admin", 9191, Err(ErrorKind::AddrInUse), Daemon::Running).severity,
         Severity::Pass
     );
     assert_eq!(
-        classify_bind("admin", 9191, Err(ErrorKind::AddrInUse), false).severity,
+        classify_bind("admin", 9191, Err(ErrorKind::AddrInUse), Daemon::Unverified).severity,
+        Severity::Warn
+    );
+    assert_eq!(
+        classify_bind("admin", 9191, Err(ErrorKind::AddrInUse), Daemon::Offline).severity,
         Severity::Fail
     );
 }
@@ -74,7 +78,13 @@ fn in_use_with_daemon_is_pass_without_is_fail() {
 #[test]
 fn other_error_warns() {
     assert_eq!(
-        classify_bind("admin", 9191, Err(ErrorKind::PermissionDenied), false).severity,
+        classify_bind(
+            "admin",
+            9191,
+            Err(ErrorKind::PermissionDenied),
+            Daemon::Offline
+        )
+        .severity,
         Severity::Warn
     );
 }

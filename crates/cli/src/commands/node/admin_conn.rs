@@ -9,12 +9,14 @@
 
 use std::ffi::OsString;
 use std::io;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context as _;
 use decdn_common::admin_token::{AdminToken, TOKEN_HEADER};
 use decdn_common::cli;
+use decdn_common::cli::common::expand_tilde;
 use jsonrpsee::core::client::Error as JsonRpcClientError;
 use jsonrpsee_http_client::transport::Error as TransportError;
 use jsonrpsee_http_client::{HeaderMap, HeaderValue, HttpClient, HttpClientBuilder};
@@ -47,8 +49,9 @@ pub(crate) enum TokenSource {
     },
     /// The node's data directory is not known, and why.
     Unlocated(String),
-    /// The URL names another host, and [`TOKEN_ENV`] is not set.
-    OtherHost,
+    /// The URL names an address no node listens on, and [`TOKEN_ENV`] is not
+    /// set.
+    OtherAddress,
 }
 
 impl TokenSource {
@@ -85,35 +88,35 @@ impl TokenSource {
         let env_data_dir = env_data_dir
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from);
-        let file = match &env_data_dir {
+        let dir = match env_data_dir {
             // The env var wins over the config, so the config is not read.
-            Some(_) => decdn_common::config::FileConfig::default(),
-            None => match chain_ctx::load_config(config_path) {
-                Ok(loaded) => loaded.file,
+            Some(dir) => Some(expand_tilde(&dir)),
+            None => match chain_ctx::load_data_dir(config_path) {
+                Ok(dir) => dir.or_else(cli::common::default_data_dir),
                 Err(e) => return Self::Unlocated(one_line(&e)),
             },
         };
-        match chain_ctx::resolve_data_dir(
-            env_data_dir.as_deref(),
-            &file,
-            cli::common::default_data_dir,
-        ) {
-            Ok((dir, _)) => Self::File {
+        match dir {
+            Some(dir) => Self::File {
                 path: AdminToken::path_in(&dir),
                 given: false,
             },
-            Err(_) => Self::Unlocated("there is no home directory to look in".to_owned()),
+            None => Self::Unlocated("there is no home directory to look in".to_owned()),
         }
     }
 
-    /// The source for the node at `url`. A node listens on loopback alone, so
-    /// the token in a file on this host goes to a loopback URL and nowhere
-    /// else. The token of [`TOKEN_ENV`] goes to the node the operator names.
-    fn for_url(self, url: &str) -> Self {
-        match self {
-            Self::Env(_) => self,
-            _ if is_loopback(url) => self,
-            _ => Self::OtherHost,
+    /// The URL to dial for the node at `url`, and the source of its token. A
+    /// node listens on `127.0.0.1` alone, so the token in a file on this host
+    /// goes to that address and nowhere else: on another loopback address, the
+    /// listener can be another user's. The token of [`TOKEN_ENV`] goes to the
+    /// node the operator names.
+    fn for_url(self, url: String) -> (String, Self) {
+        if matches!(self, Self::Env(_)) {
+            return (url, self);
+        }
+        match node_url(&url) {
+            Some(url) => (url, self),
+            None => (url, Self::OtherAddress),
         }
     }
 
@@ -149,10 +152,10 @@ impl TokenSource {
             Self::Unlocated(why) => Err(format!(
                 "cannot tell where the node keeps its token: {why}; set {TOKEN_ENV}"
             )),
-            Self::OtherHost => Err(format!(
-                "the admin URL names another host, and the CLI sends the token of a file only to \
-                 a node on this host; set {TOKEN_ENV} to what admin.token in that node's data \
-                 directory holds"
+            Self::OtherAddress => Err(format!(
+                "the admin URL does not name 127.0.0.1, the one address a node listens on, so \
+                 the CLI does not send it the token of a file; correct the URL, or set \
+                 {TOKEN_ENV} to what admin.token in that node's data directory holds"
             )),
         }
     }
@@ -165,7 +168,7 @@ impl TokenSource {
                  or the file belongs to another node",
                 path.display()
             ),
-            Self::Env(_) | Self::Unlocated(_) | Self::OtherHost => format!(
+            Self::Env(_) | Self::Unlocated(_) | Self::OtherAddress => format!(
                 "the token in {TOKEN_ENV} is not this node's; the node makes a new one at each \
                  start, so set it again from admin.token in the node's data directory"
             ),
@@ -173,18 +176,19 @@ impl TokenSource {
     }
 }
 
-/// Whether `url` names this host's loopback interface. A URL that does not
-/// parse names nothing.
-fn is_loopback(url: &str) -> bool {
-    let Ok(url) = url::Url::parse(url) else {
-        return false;
-    };
-    match url.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.to_canonical().is_loopback(),
+/// `url` when it names `127.0.0.1`. `localhost` becomes that address, because
+/// the name can also resolve to `::1`, where no node listens. `None` for any
+/// other host and for a URL that does not parse.
+fn node_url(url: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(url).ok()?;
+    match parsed.host()? {
+        url::Host::Ipv4(ip) if ip == Ipv4Addr::LOCALHOST => Some(url.to_owned()),
         // `Url` keeps the host of an `http` URL in lower case.
-        Some(url::Host::Domain(name)) => name == "localhost",
-        None => false,
+        url::Host::Domain("localhost") => {
+            parsed.set_ip_host(Ipv4Addr::LOCALHOST.into()).ok()?;
+            Some(parsed.into())
+        }
+        _ => None,
     }
 }
 
@@ -232,7 +236,7 @@ impl AdminConn {
         timeout: Duration,
         source: TokenSource,
     ) -> anyhow::Result<Self> {
-        let source = source.for_url(&url);
+        let (url, source) = source.for_url(url);
         let token = source.read();
         Ok(Self {
             client: client(&url, timeout, token.as_ref().ok())?,

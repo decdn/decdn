@@ -66,10 +66,11 @@ fn offline_json_report_is_wellformed() {
     }
 }
 
-/// A daemon that refuses the admin token is running: the report says what is
-/// wrong with the token, and does not read as an offline diagnosis.
+/// A server that refuses the admin token can be the daemon or any other server:
+/// the report says what is wrong with the token, warns about the port it holds,
+/// and claims nothing about the daemon's stores.
 #[test]
-fn a_refused_admin_token_is_a_running_daemon() {
+fn a_refused_admin_token_does_not_prove_a_running_daemon() {
     use std::io::{Read as _, Write as _};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -85,27 +86,26 @@ fn a_refused_admin_token_is_a_running_daemon() {
     });
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("node.toml");
-    std::fs::write(&cfg, MINIMAL_CONFIG).unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            "{MINIMAL_CONFIG}\n[observability]\nadmin_port = {}\n",
+            addr.port()
+        ),
+    )
+    .unwrap();
     std::fs::write(dir.path().join("keystore.json"), "").unwrap();
 
     let out = common::decdn_command(dir.path())
         .args(["--config", cfg.to_str().unwrap(), "node", "doctor"])
         .args(["--data-dir", dir.path().to_str().unwrap(), "--json"])
         .args(["--rpc-url", "http://127.0.0.1:1", "--timeout-ms", "2000"])
-        .args(["--admin-url", &format!("http://{addr}")])
         .output()
         .unwrap();
 
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    let finding = |id: &str| {
-        v["findings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["id"] == id)
-            .unwrap_or_else(|| panic!("no {id}: {v}"))
-    };
-    let health = finding("live.health");
+    let findings = v["findings"].as_array().unwrap();
+    let health = findings.iter().find(|f| f["id"] == "live.health").unwrap();
     assert_eq!(health["severity"], "warn", "{health}");
     let remedy = health["remediation"].as_str().unwrap();
     let token_file = dir.path().join("admin.token");
@@ -113,11 +113,14 @@ fn a_refused_admin_token_is_a_running_daemon() {
         remedy.contains(&format!("no token at {}", token_file.display())),
         "{remedy}"
     );
+    let admin_port = findings
+        .iter()
+        .find(|f| f["id"] == "port.bind" && f["title"].as_str().unwrap().starts_with("admin port"))
+        .unwrap();
+    assert_eq!(admin_port["severity"], "warn", "{admin_port}");
     assert!(
-        finding("state.redb_integrity")["title"]
-            .as_str()
-            .unwrap()
-            .contains("running daemon")
+        findings.iter().all(|f| f["id"] != "state.redb_integrity"),
+        "{v}"
     );
 }
 

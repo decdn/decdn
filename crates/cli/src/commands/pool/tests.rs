@@ -2366,11 +2366,15 @@ async fn a_refused_admin_token_is_named_beside_the_unknown_column() {
         },
     };
 
+    let token_file = dir.path().join("admin.token");
+    let token = TokenSource::File {
+        path: token_file.clone(),
+        given: true,
+    };
     let mut warnings = Vec::new();
-    let tracked = daemon_pool_ids(&args, None, dir.path(), &mut warnings).await;
+    let tracked = daemon_pool_ids(&args, None, token.clone(), &mut warnings).await;
     assert!(tracked.is_none());
     let warnings = String::from_utf8(warnings).unwrap();
-    let token_file = dir.path().join("admin.token");
     assert!(
         warnings.contains(&format!("no token at {}", token_file.display())),
         "{warnings}"
@@ -2380,7 +2384,7 @@ async fn a_refused_admin_token_is_named_beside_the_unknown_column() {
     // The listener is gone, so the same lookup meets a closed port.
     server.await.unwrap();
     let mut warnings = Vec::new();
-    let tracked = daemon_pool_ids(&args, None, dir.path(), &mut warnings).await;
+    let tracked = daemon_pool_ids(&args, None, token, &mut warnings).await;
     assert!(tracked.is_none());
     assert_eq!(String::from_utf8(warnings).unwrap(), "");
 }

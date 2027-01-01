@@ -10,11 +10,22 @@ use decdn_common::config::ResolvedConfig;
 use super::{Finding, Report, Severity};
 use crate::commands::node::admin_conn::{AdminConn, TokenSource, is_unauthorized};
 
+/// Whether this node's daemon is running, as far as the admin RPC tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Daemon {
+    /// It answered a request that carried its token.
+    Running,
+    /// A server on the admin port refused the token. It can be the daemon, or
+    /// any other server that answers `401`.
+    Unverified,
+    /// No daemon answered, or none was asked.
+    Offline,
+}
+
 /// What the live probe learned, threaded back into other groups.
 pub(crate) struct LiveInfo {
-    /// True when a running daemon answered the admin RPC, also when it
-    /// answered only to refuse the token.
-    pub(crate) daemon_running: bool,
+    /// Whether this node's daemon is running.
+    pub(crate) daemon: Daemon,
     /// The daemon's reported `decdn_cache_bytes` gauge, when scraped.
     pub(crate) cache_bytes: Option<u64>,
     /// The operator address the daemon's `admin_v1_status` reports.
@@ -25,7 +36,7 @@ impl LiveInfo {
     /// No daemon answered, or none was asked.
     pub(crate) const fn offline() -> Self {
         Self {
-            daemon_running: false,
+            daemon: Daemon::Offline,
             cache_bytes: None,
             operator: None,
         }
@@ -115,12 +126,13 @@ pub(crate) async fn probe_live(
             group: "Live",
             id: "live.health",
             severity: Severity::Warn,
-            title: "the running daemon refused the admin token — live checks skipped".into(),
+            title: "the server on the admin port refused the admin token — live checks skipped"
+                .into(),
             detail: None,
             remediation: Some(admin.refusal()),
         });
         return LiveInfo {
-            daemon_running: true,
+            daemon: Daemon::Unverified,
             cache_bytes: scrape_cache_bytes(cfg, dur).await,
             operator: None,
         };
@@ -152,7 +164,7 @@ pub(crate) async fn probe_live(
         .and_then(|status| status.operator_address);
 
     LiveInfo {
-        daemon_running: true,
+        daemon: Daemon::Running,
         cache_bytes,
         operator,
     }

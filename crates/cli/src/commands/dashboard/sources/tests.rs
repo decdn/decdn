@@ -422,10 +422,10 @@ async fn another_host_gets_only_the_token_of_the_env_var() {
     });
     for _ in 0..2 {
         until(&sources, |section| {
-            matches!(&section.state, NodeState::Error { message } if message.contains("another host"))
+            matches!(&section.state, NodeState::Error { message } if message.contains("does not name 127.0.0.1"))
                 && matches!(
                     section.lanes.read(),
-                    Read::Error { message } if message.contains("another host")
+                    Read::Error { message } if message.contains("does not name 127.0.0.1")
                 )
         })
         .await;

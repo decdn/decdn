@@ -44,8 +44,9 @@ use super::buyer_store::{
 };
 use super::chain_ctx;
 use super::interrupt::{Interrupt, Interrupted, name_held_escrows};
-use super::node::admin_conn::{AdminConn, is_unauthorized};
+use super::node::admin_conn::{AdminConn, TokenSource, is_unauthorized};
 use super::node::format_usdc;
+use super::node::resolve_admin_url;
 
 mod fund;
 mod terms;
@@ -2221,7 +2222,8 @@ async fn tracked_pool_ids(
                 // failure is about the file, and asking the daemon would report
                 // it as an unknown column with no reason attached.
                 Err(decdn_incentive::StoreError::AlreadyOpen { .. }) => {
-                    daemon_pool_ids(args, config_path, &data_dir, &mut std::io::stderr()).await
+                    let token = TokenSource::locate(Some(&data_dir), config_path);
+                    daemon_pool_ids(args, config_path, token, &mut std::io::stderr()).await
                 }
                 Err(err) => {
                     warn_unreadable_store(&buyer_db, &err);
@@ -2286,7 +2288,7 @@ fn warn_unreadable_store(path: &Path, err: &decdn_incentive::StoreError) {
 async fn daemon_pool_ids(
     args: &cli::PoolListArgs,
     config_path: Option<&Path>,
-    data_dir: &Path,
+    token: TokenSource,
     warnings: &mut impl std::io::Write,
 ) -> Option<TrackedPools> {
     if args.timeout_ms == 0 {
@@ -2299,13 +2301,8 @@ async fn daemon_pool_ids(
         );
         return None;
     }
-    let admin = AdminConn::open(
-        args.admin_url.as_deref(),
-        config_path,
-        Some(data_dir),
-        args.timeout_ms,
-    )
-    .ok()?;
+    let url = resolve_admin_url(args.admin_url.as_deref(), config_path).ok()?;
+    let admin = AdminConn::dial(url, Duration::from_millis(args.timeout_ms), token).ok()?;
     let resp: BuyerPoolsResponse = match admin.client.pools().await {
         Ok(resp) => resp,
         Err(err) => {

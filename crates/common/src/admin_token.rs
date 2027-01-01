@@ -1,10 +1,12 @@
 //! The token that the admin RPC asks for.
 //!
-//! The daemon makes a new token at each start and writes it, owner-only, to
+//! The daemon makes a new token at each start and writes it to
 //! [`ADMIN_TOKEN_FILE`] in its data directory. It answers an admin request
 //! only when the request carries that token in [`TOKEN_HEADER`]. So the
-//! callers it answers are the processes that can read the file: root, the
-//! node's own user, and whoever one of them hands the token to.
+//! callers it answers are the processes that can read the file: on Unix, where
+//! its mode is `0600`, root and the node's own user. On other platforms the
+//! access rules of the data directory decide, as for the node's secret key
+//! ([`crate::identity`]).
 //!
 //! The token never appears in `Debug` output or in an error.
 
@@ -49,7 +51,7 @@ impl AdminToken {
     }
 
     /// Write the token to [`Self::path_in`] `data_dir`, in place of the one
-    /// there. The file appears whole and is readable by its owner only.
+    /// there. The file appears whole, on Unix with mode `0600`.
     ///
     /// # Errors
     ///

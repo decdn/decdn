@@ -90,11 +90,34 @@ fn a_client_does_not_print_its_token() {
     assert!(!format!("{source:?}").contains(token.expose()));
 }
 
-/// Only a node on this host keeps its token in a file here, so the file goes
-/// to a loopback URL alone. The token of the env var is for the node the
-/// operator names, wherever it is.
+/// A `${VAR}` that only the daemon's environment sets does not hide the data
+/// directory. One in the directory itself does, and is the reason given.
 #[test]
-fn only_a_loopback_url_gets_the_token_of_the_file() {
+fn only_the_data_dir_of_the_config_is_expanded() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("node.toml");
+    let locate = |data_dir: &str| {
+        let rpc_url = "${DECDN_TEST_UNSET_RPC_URL}";
+        std::fs::write(
+            &config,
+            format!("[identity]\ndata_dir = '{data_dir}'\n[blockchain]\nrpc_url = '{rpc_url}'\n"),
+        )
+        .unwrap();
+        TokenSource::locate_from(None, None, None, Some(&config))
+    };
+
+    let source = locate("/from-config");
+    assert_eq!(located_file(&source), token_file(Path::new("/from-config")));
+
+    let why = locate("${DECDN_TEST_UNSET_DIR}").read().unwrap_err();
+    assert!(why.contains("DECDN_TEST_UNSET_DIR"), "{why}");
+}
+
+/// A node listens on `127.0.0.1` alone, so the token of its file goes to that
+/// address alone, and `localhost` is dialed there. The token of the env var is
+/// for the node the operator names, wherever it is.
+#[test]
+fn only_the_address_of_a_node_gets_the_token_of_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let token = AdminToken::generate();
     token.write_to(dir.path()).unwrap();
@@ -108,17 +131,23 @@ fn only_a_loopback_url_gets_the_token_of_the_file() {
         admin
     };
 
-    for url in [
-        "http://127.0.0.1:9191",
-        "http://127.8.9.10:9191",
-        "http://[::1]:9191",
-        "http://localhost:9191",
-        "http://LOCALHOST",
+    for (url, dialed) in [
+        ("http://127.0.0.1:9191", "http://127.0.0.1:9191"),
+        ("http://localhost:9191", "http://127.0.0.1:9191/"),
+        ("http://LOCALHOST", "http://127.0.0.1/"),
     ] {
-        assert_eq!(dial(url, &file).token.as_ref(), Ok(&token), "{url}");
-        assert_eq!(dial(url, &env).token.as_ref(), Ok(&token), "{url}");
+        let admin = dial(url, &file);
+        assert_eq!(admin.token.as_ref(), Ok(&token), "{url}");
+        assert_eq!(admin.url(), dialed);
+        let admin = dial(url, &env);
+        assert_eq!(admin.token.as_ref(), Ok(&token), "{url}");
+        assert_eq!(admin.url(), url, "the operator names this node");
     }
     for url in [
+        "http://127.0.0.2:9191",
+        "http://127.8.9.10:9191",
+        "http://[::1]:9191",
+        "http://[::ffff:127.0.0.1]:9191",
         "http://192.0.2.7:9191",
         "http://0.0.0.0:9191",
         "http://[2001:db8::1]:9191",
@@ -131,7 +160,7 @@ fn only_a_loopback_url_gets_the_token_of_the_file() {
         assert!(admin.token.is_err(), "{url}");
         let why = admin.refusal();
         assert!(why.contains(TOKEN_ENV), "{why}");
-        assert!(why.contains("another host"), "{why}");
+        assert!(why.contains("does not name 127.0.0.1"), "{why}");
         assert_eq!(dial(url, &env).token.as_ref(), Ok(&token), "{url}");
     }
 }

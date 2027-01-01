@@ -16,24 +16,14 @@
 mod common;
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::num::NonZeroU64;
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
-
-/// Test-only helper so call sites stay compact. The `unwrap` is
-/// statically sound for any positive integer literal we pass in.
-const fn nz(v: u64) -> NonZeroU64 {
-    match NonZeroU64::new(v) {
-        Some(n) => n,
-        None => panic!("test value must be > 0"),
-    }
-}
 
 use decdn_cache::CacheEngine;
 use decdn_cli::commands::node as commands;
 use decdn_common::admin::{AdminRpcClient, DrainRequest};
 use decdn_common::admin_token::{AdminToken, TOKEN_HEADER};
-use decdn_common::cli::{DrainArgs, HealthArgs, StatusArgs};
+use decdn_common::cli::{HealthArgs, StatusArgs};
 use decdn_incentive::buyer_pool::{BuyerPoolState, BuyerPoolStore};
 use decdn_incentive::{LaneState, MemoryBuyerPoolStore, MemoryPoolStateStore, PoolStateStore};
 use decdn_node::admin::pool_owners::PoolOwners;
@@ -82,6 +72,37 @@ fn node_dir(token: Option<&AdminToken>) -> anyhow::Result<(tempfile::TempDir, st
         format!("[identity]\ndata_dir = '{}'\n", dir.path().display()),
     )?;
     Ok((dir, config))
+}
+
+/// Run `decdn node drain --wait` against the admin server at `url`. The binary
+/// has a home of its own and no `DECDN_*` variable, so it finds the token
+/// through `config` alone, whatever the shell that runs the test sets.
+async fn decdn_drain(
+    url: &str,
+    config: &std::path::Path,
+    wait_timeout_secs: u64,
+    wait_poll_ms: u64,
+) -> anyhow::Result<std::process::Output> {
+    let home = tempfile::tempdir()?;
+    let mut cmd = common::decdn_command(home.path());
+    cmd.args(["node", "drain", "--wait", "--admin-url", url])
+        .arg("--config")
+        .arg(config)
+        .args(["--wait-timeout-secs", &wait_timeout_secs.to_string()])
+        .args(["--wait-poll-ms", &wait_poll_ms.to_string()]);
+    tokio::task::spawn_blocking(move || {
+        let out = cmd.output();
+        drop(home);
+        Ok(out?)
+    })
+    .await?
+}
+
+/// An error with what the command printed, unless it succeeded.
+fn succeeded(out: &std::process::Output) -> anyhow::Result<()> {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    anyhow::ensure!(out.status.success(), "{stderr}");
+    Ok(())
 }
 
 async fn bind_loopback() -> anyhow::Result<(TcpListener, SocketAddr)> {
@@ -621,16 +642,7 @@ async fn cli_drain_wait_returns_immediately_when_idle() -> anyhow::Result<()> {
     let (url, stop_tx, join) = spawn_admin(state).await?;
 
     let (_dir, config) = node_dir(Some(&TOKEN))?;
-    let args = DrainArgs {
-        admin_url: Some(url.clone()),
-        config: Some(config),
-        json: false,
-        timeout_ms: 5_000,
-        wait: true,
-        wait_timeout_secs: nz(10),
-        wait_poll_ms: nz(50),
-    };
-    commands::drain(&args, None).await?;
+    succeeded(&decdn_drain(&url, &config, 10, 50).await?)?;
 
     // Server-side: drain RPC fired with wait_admin=true.
     assert!(
@@ -676,20 +688,10 @@ async fn cli_drain_wait_refuses_unhonored_server() -> anyhow::Result<()> {
     let handle = server.start(module);
 
     let url = format!("http://{addr}");
-    let args = DrainArgs {
-        admin_url: Some(url.clone()),
-        config: None,
-        json: false,
-        timeout_ms: 5_000,
-        wait: true,
-        wait_timeout_secs: nz(30),
-        wait_poll_ms: nz(250),
-    };
-    let err = commands::drain(&args, None)
-        .await
-        .err()
-        .ok_or_else(|| anyhow::anyhow!("expected unhonored-server error"))?
-        .to_string();
+    let (_dir, config) = node_dir(None)?;
+    let out = decdn_drain(&url, &config, 30, 250).await?;
+    assert!(!out.status.success(), "the drain fails");
+    let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains("wait_admin_honored=false"),
         "error should mention wait_admin_honored=false, got: {err}"
@@ -777,19 +779,11 @@ async fn cli_drain_wait_treats_econnrefused_as_complete() -> anyhow::Result<()> 
     let _ = handle_holder.set(handle.clone());
 
     let url = format!("http://{addr}");
-    let args = DrainArgs {
-        admin_url: Some(url.clone()),
-        config: None,
-        json: false,
-        timeout_ms: 5_000,
-        wait: true,
-        wait_timeout_secs: nz(10),
-        // 25ms poll < 50ms server-side stop delay: the first poll
-        // completes, the server then closes during the next sleep,
-        // and the second poll fires ECONNREFUSED.
-        wait_poll_ms: nz(25),
-    };
-    commands::drain(&args, None).await?;
+    let (_dir, config) = node_dir(None)?;
+    // 25ms poll < 50ms server-side stop delay: the first poll
+    // completes, the server then closes during the next sleep,
+    // and the second poll fires ECONNREFUSED.
+    succeeded(&decdn_drain(&url, &config, 10, 25).await?)?;
 
     handle.stopped().await;
     Ok(())
@@ -833,21 +827,10 @@ async fn cli_drain_wait_times_out_on_stuck_stream() -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("permit acquire"))?;
 
     let (_dir, config) = node_dir(Some(&TOKEN))?;
-    let args = DrainArgs {
-        admin_url: Some(url.clone()),
-        config: Some(config),
-        json: false,
-        timeout_ms: 5_000,
-        wait: true,
-        // Sub-second wait budget so the test completes promptly.
-        wait_timeout_secs: nz(1),
-        wait_poll_ms: nz(50),
-    };
-    let err = commands::drain(&args, None)
-        .await
-        .err()
-        .ok_or_else(|| anyhow::anyhow!("expected timeout error"))?
-        .to_string();
+    // Sub-second wait budget so the test completes promptly.
+    let out = decdn_drain(&url, &config, 1, 50).await?;
+    assert!(!out.status.success(), "the drain fails");
+    let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains("timed out"),
         "error should mention timeout, got: {err}"
@@ -1455,21 +1438,27 @@ async fn an_unreadable_token_names_who_can_read_it() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The token file goes only to a loopback URL. `0.0.0.0` reaches the same
-/// server here without being one, so it stands for another host: the CLI sends
-/// it the token of `DECDN_ADMIN_TOKEN`, and never the one in the file.
+/// The token of the file goes only to `127.0.0.1`, where `localhost` is dialed
+/// too. `0.0.0.0` reaches the same server here without being that address, so it
+/// stands for another host: the CLI sends it the token of `DECDN_ADMIN_TOKEN`,
+/// and never the one in the file.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn another_host_gets_only_the_token_of_the_env_var() -> anyhow::Result<()> {
     let (addr, _drain, stop_tx, join, _tmp) = spawn_plain_admin().await?;
-    let url = format!("http://0.0.0.0:{}", addr.port());
     let (dir, config) = node_dir(Some(&TOKEN))?;
     let config = config.to_string_lossy();
 
+    let url = format!("http://localhost:{}", addr.port());
+    let out = decdn_health(&url, dir.path(), &["--config", &config], &[])?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+
+    let url = format!("http://0.0.0.0:{}", addr.port());
     let out = decdn_health(&url, dir.path(), &["--config", &config], &[])?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{stderr}");
-    assert!(stderr.contains("another host"), "{stderr}");
+    assert!(stderr.contains("does not name 127.0.0.1"), "{stderr}");
     assert!(stderr.contains("DECDN_ADMIN_TOKEN"), "{stderr}");
 
     let env = [("DECDN_ADMIN_TOKEN", TOKEN.expose().as_ref())];
@@ -1533,16 +1522,9 @@ async fn cli_drain_wait_ends_when_the_node_starts_again() -> anyhow::Result<()> 
     let first = server.start(module);
 
     let (dir, config) = node_dir(Some(&TOKEN))?;
-    let args = DrainArgs {
-        admin_url: Some(format!("http://{addr}")),
-        config: Some(config),
-        json: false,
-        timeout_ms: 5_000,
-        wait: true,
-        wait_timeout_secs: nz(20),
-        // Longer than the hand-over, so no poll meets a closed port.
-        wait_poll_ms: nz(2_000),
-    };
+    // Longer than the hand-over, so no poll meets a closed port.
+    let url = format!("http://{addr}");
+    let drained = decdn_drain(&url, &config, 20, 2_000);
     let hand_over = async {
         first_poll.notified().await;
         first.stop().ok();
@@ -1565,8 +1547,8 @@ async fn cli_drain_wait_ends_when_the_node_starts_again() -> anyhow::Result<()> 
         anyhow::Ok((stop_tx, join, tmp))
     };
     let started = Instant::now();
-    let (drained, second) = tokio::join!(commands::drain(&args, None), hand_over);
-    drained?;
+    let (drained, second) = tokio::join!(drained, hand_over);
+    succeeded(&drained?)?;
     assert!(
         started.elapsed() < std::time::Duration::from_secs(15),
         "the wait ended on the answer, not on its deadline"

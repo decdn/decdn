@@ -69,12 +69,15 @@ triggers local actions such as drain and evict.
   node's admin token. It refuses any other request with `401` before it
   reads the body. This applies to every method, health included.
 - The node makes a new random token at each start. It binds the port,
-  writes the token to `admin.token` in its data directory (mode `0600`),
-  and then serves. If it cannot write the file, it does not start.
-- Root and the node's own user can read that file, so they can use the
-  admin surface. Another local user cannot. A web page cannot, because it
-  does not know the token. Thus the server does not check `Host` or
-  `Origin`, and an SSH tunnel or a port-forward works.
+  writes the token to `admin.token` in its data directory, and then
+  serves. If it cannot write the file, it does not start.
+- On Unix, the file has mode `0600`. Root and the node's own user can read
+  it, so they can use the admin surface. Another local user cannot. On
+  Windows, the access list of the data directory applies to this file and
+  to `node.secret`. Keep that directory private to the node's user.
+- A web page cannot use the admin surface, because it does not know the
+  token. Thus the server does not check `Host` or `Origin`, and an SSH
+  tunnel or a port-forward works.
 - The CLI reads the token from the node's data directory. `decdn setup`,
   `decdn pool list` and `decdn node doctor` use the data directory that
   they work on. Any other command looks in `DECDN_DATA_DIR`, then
@@ -84,9 +87,9 @@ triggers local actions such as drain and evict.
 - A CLI that cannot read the file, for example one behind a port-forward,
   takes the token from `DECDN_ADMIN_TOKEN`. This variable has priority
   over the file.
-- The CLI sends the token of the file only to a loopback URL
-  (`127.0.0.0/8`, `::1` or `localhost`), because the node binds only
-  `127.0.0.1`. To any other host it sends only the token of
+- The CLI sends the token of the file only to `127.0.0.1`, because the
+  node binds no other address. It dials `localhost` at `127.0.0.1`. To any
+  other address, `::1` included, it sends only the token of
   `DECDN_ADMIN_TOKEN`.
 - Set an admin port other than the default in the config, not only in the
   environment of the daemon. The CLI then dials the port of the node.
