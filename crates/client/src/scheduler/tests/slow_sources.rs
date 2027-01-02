@@ -1330,3 +1330,255 @@ async fn a_swap_during_a_handover_retires_the_lane() -> anyhow::Result<()> {
     assert_eq!(standby.source.opened_ranges().len(), 1);
     Ok(())
 }
+
+/// A fast source serves its first range and then resets every stream after a
+/// few bytes. It keeps its speed, but takes nothing over from the steady slower
+/// one, which so never cools: the fetch takes no longer than that one needs
+/// alone.
+#[tokio::test(start_paused = true)]
+async fn a_source_that_keeps_failing_takes_nothing_over() -> anyhow::Result<()> {
+    let data = blob(40 * MIB as usize);
+    let steady = Node::new(&data, 0xA1, |s| s.throttled(SLOW))?;
+    let breaks = Node::new(&data, 0xB2, |s| {
+        s.throttled(FAST)
+            .with_fault_after(128 * 1024, || anyhow::anyhow!("scripted reset"))
+            .faulting_from(1)
+    })?;
+    let lanes = lanes_of(&[&steady, &breaks])?;
+    let provider = Watched::new(&lanes);
+    let took = fetch(&data, &provider, Run::over(lanes.holders(), 2)).await?;
+    assert!(
+        provider.causes(0xA1).is_empty(),
+        "{:?}",
+        provider.causes(0xA1)
+    );
+    assert!(provider.causes(0xB2).len() > 3);
+    // The steady one alone needs 103 s for its half.
+    assert!(took < Duration::from_secs(105), "the fetch took {took:?}");
+    Ok(())
+}
+
+/// One reset does not count for long: the fast source completes its next
+/// range, however short, and then takes over from the slow one.
+#[tokio::test(start_paused = true)]
+async fn a_source_that_served_since_its_fault_takes_over() -> anyhow::Result<()> {
+    let data = blob(24 * MIB as usize);
+    let (root, total) = (*blake3::hash(&data).as_bytes(), data.len() as u64);
+    let (store, _dir) = fresh_store(root, total);
+    // The slow source takes the first 12 MiB, and the fast one two short ranges.
+    admit_prefix(&store, &data, 12 * MIB, 4 * MIB).await?;
+    admit_prefix(&store, &data, 18 * MIB, 4 * MIB).await?;
+    let slow = Node::new(&data, 0xA1, |s| s.throttled(4 * SLOW))?;
+    let fast = Node::new(&data, 0xB2, |s| {
+        s.throttled(FAST)
+            .fault_once_after(128 * 1024, || anyhow::anyhow!("scripted reset"))
+            .faulting_from(1)
+    })?;
+    let lanes = lanes_of(&[&slow, &fast])?;
+    let provider = Watched::new(&lanes);
+    let run = Run::over(lanes.holders(), 2);
+    let took = fetch_into(&store, &data, &provider, run).await?;
+    assert_eq!(provider.causes(0xB2).len(), 1);
+    assert_eq!(provider.causes(0xA1), [Cause::Stalled]);
+    assert!(took < Duration::from_secs(45), "the fetch took {took:?}");
+    Ok(())
+}
+
+/// Two sources reach the target together. One breaks for a moment, and the
+/// other, below the target by itself, is no lone source yet: no standby and no
+/// origin starts for it.
+#[tokio::test(start_paused = true)]
+async fn a_short_fault_of_one_source_starts_no_standby_for_the_other() -> anyhow::Result<()> {
+    let data = blob(64 * MIB as usize);
+    for role in [crate::SourceRole::Standby, crate::SourceRole::Origin] {
+        // About 600 KiB/s each.
+        let pace = SLOW / 3;
+        let one = Node::new(&data, 0xA1, |s| s.throttled(pace))?;
+        let breaks = Node::new(&data, 0xB2, |s| {
+            s.throttled(pace)
+                .fault_once_after(22 * MIB as usize, || anyhow::anyhow!("scripted reset"))
+        })?;
+        let last = Node::new(&data, 0xC3, |s| s.throttled(FAST))?;
+        let lanes = lanes_of(&[&one, &breaks, &last])?;
+        let holders = vec![
+            holder_of(&lanes, 0xA1)?,
+            holder_of(&lanes, 0xB2)?,
+            crate::Holder {
+                role,
+                ..holder_of(&lanes, 0xC3)?
+            },
+        ];
+        let provider = Watched::new(&lanes);
+        fetch(&data, &provider, Run::below(TARGET, holders, 4)).await?;
+        assert!(last.source.opened_ranges().is_empty(), "{role:?} started");
+        assert!(provider.causes(0xA1).is_empty(), "{role:?}");
+        assert_eq!(provider.causes(0xB2).len(), 1, "{role:?}");
+    }
+    Ok(())
+}
+
+/// Once the other source is gone for good, the lone one below the target has
+/// 30 s before a standby takes over. What the lost one tries in vain
+/// meanwhile does not count as company, nor do the few bytes it serves before
+/// each further reset.
+#[tokio::test(start_paused = true)]
+async fn a_standby_waits_until_the_slow_source_was_alone_for_a_while() -> anyhow::Result<()> {
+    let data = blob(96 * MIB as usize);
+    let pace = SLOW / 3;
+    for refuses in [true, false] {
+        let one = Node::new(&data, 0xA1, |s| s.throttled(pace))?;
+        let lost = Node::new(&data, 0xB2, |s| {
+            if refuses {
+                s.throttled(pace)
+                    .with_fault_after(22 * MIB as usize, || anyhow::anyhow!("scripted reset"))
+                    .refusing_opens_from(1, || anyhow::anyhow!("scripted refusal"))
+            } else {
+                s.throttled(FAST)
+                    .with_fault_after(128 * 1024, || anyhow::anyhow!("scripted reset"))
+                    .faulting_from(1)
+            }
+        })?;
+        let standby = Node::new(&data, 0xC3, |s| s.throttled(FAST))?;
+        let lanes = lanes_of(&[&one, &lost, &standby])?;
+        let holders = vec![
+            holder_of(&lanes, 0xA1)?,
+            holder_of(&lanes, 0xB2)?,
+            standby_of(&lanes, 0xC3)?,
+        ];
+        let provider = Watched::new(&lanes);
+        fetch(&data, &provider, Run::below(TARGET, holders, 4)).await?;
+        let first = |who| {
+            let faults = provider.faults();
+            faults.iter().find(|f| f.0 == who).map(|&(.., at)| at)
+        };
+        let alone = first(0xA1)
+            .zip(first(0xB2))
+            .map(|(a, b)| a.duration_since(b));
+        assert!(
+            alone.is_some_and(|alone| (30..36).contains(&alone.as_secs())),
+            "gave way after {alone:?}, {refuses}"
+        );
+        assert_eq!(provider.causes(0xA1), [Cause::BelowTarget]);
+        assert!(!standby.source.opened_ranges().is_empty());
+    }
+    Ok(())
+}
+
+/// A source that rests cannot start beside the one that runs when that one has
+/// the only lane: it is not let go, and no log line says that it may start.
+#[tokio::test(start_paused = true)]
+async fn a_source_that_rests_waits_for_a_free_lane() -> anyhow::Result<()> {
+    let data = blob(48 * MIB as usize);
+    for (role, lanes_allowed, back) in [
+        (crate::SourceRole::Node, 1, 0),
+        (crate::SourceRole::Standby, 4, 0),
+        (crate::SourceRole::Node, 4, 1),
+    ] {
+        let first = Node::new(&data, 0xA1, |s| s.throttled(SLOW / 4))?;
+        let second = Node::new(&data, 0xB2, |s| s.throttled(SLOW * 2))?;
+        let lanes = lanes_of(&[&first, &second])?;
+        let holders = vec![
+            crate::Holder {
+                role,
+                rank: -1.0,
+                ..holder_of(&lanes, 0xA1)?
+            },
+            standby_of(&lanes, 0xB2)?,
+        ];
+        let provider = Watched::new(&lanes);
+        let demand = crate::RunDemand::default();
+        let run = Run {
+            demand: Some(&demand),
+            ..Run::below(TARGET, holders, lanes_allowed)
+        };
+        // The whole run reaches the target once the first source gave way.
+        let siblings = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if !provider.faults().is_empty() {
+                    demand.speed.record(2 * TARGET);
+                }
+            }
+        };
+        let fetched = async {
+            tokio::select! {
+                took = fetch(&data, &provider, run) => took,
+                never = siblings => never,
+            }
+        };
+        let log = info_log(fetched).await?;
+        assert_eq!(provider.causes(0xA1), [Cause::BelowTarget], "{role:?}");
+        let case = format!("{role:?} with {lanes_allowed} lanes");
+        assert_eq!(count(&log, "may take it again"), back, "{case}");
+        assert_eq!(first.source.opened_ranges().len(), 1 + back, "{case}");
+    }
+    Ok(())
+}
+
+/// A source that delivered before it gave way cools for the shortest time
+/// however often that happened, as one that stalls does: another blob may have
+/// no other source.
+#[tokio::test(start_paused = true)]
+async fn a_slow_source_never_cools_for_longer() -> anyhow::Result<()> {
+    let data = blob(24 * MIB as usize);
+    let health = Arc::new(PeerHealth::default());
+    for round in 0..3 {
+        let fast = Node::new(&data, 0xA1, |s| s.throttled(FAST))?;
+        let slow = Node::new(&data, 0xB2, |s| s.throttled(SLOW))?;
+        let lanes = lanes_of(&[&fast, &slow])?;
+        let provider = Watched::new(&lanes);
+        let run = Run {
+            health: Arc::clone(&health),
+            ..Run::over(lanes.holders(), 2)
+        };
+        fetch(&data, &provider, run).await?;
+        assert_eq!(provider.causes(0xB2), [Cause::Stalled], "{round}");
+        let cools = health.health(Address::repeat_byte(0xB2));
+        assert!(
+            matches!(cools, Health::Cooling { streak: 1, .. }),
+            "{round}: {cools:?}"
+        );
+        tokio::time::sleep(Duration::from_mins(2)).await;
+    }
+    Ok(())
+}
+
+/// A slow source that was alone for only a moment keeps its work from a standby
+/// and from an origin, but not from an ordinary node that no free lane is left
+/// for: the fetch uses that one beside the others anyway.
+#[tokio::test(start_paused = true)]
+async fn only_a_last_choice_waits_until_the_slow_source_was_alone() -> anyhow::Result<()> {
+    let total = 3 * DISCOVERY_BLOCK_BYTES;
+    let data = blob(1);
+    let (slow, other) = (
+        Node::new(&data, 0xA1, |s| s)?,
+        Node::new(&data, 0xB2, |s| s)?,
+    );
+    let lanes = lanes_of(&[&slow, &other])?;
+    let (mut work, ..) = slow_victim_work(1, Duration::from_secs(40), None).await;
+    work.alive = vec![true, false, false];
+    let mut runner = work
+        .sole_runner(total)
+        .ok_or_else(|| anyhow::anyhow!("the slow node runs alone"))?;
+    assert!(runner.long_alone);
+    let busy = HashSet::from([Address::repeat_byte(0xA1)]);
+    for (role, waits) in [
+        (crate::SourceRole::Node, false),
+        (crate::SourceRole::Standby, true),
+        (crate::SourceRole::Origin, true),
+    ] {
+        let other = crate::Holder {
+            role,
+            ..holder_of(&lanes, 0xB2)?
+        };
+        let holders = vec![holder_of(&lanes, 0xA1)?, other];
+        let sources = SourceSet::new(&lanes, [0; 32], Arc::default(), holders);
+        for long_alone in [true, false] {
+            runner.long_alone = long_alone;
+            let at = (Instant::now(), U256::ZERO, total);
+            let found = super::super::has_taker(&sources, &work, &runner, (&busy, &busy), at);
+            assert_eq!(found, long_alone || !waits, "{role:?}, {long_alone}");
+        }
+    }
+    Ok(())
+}

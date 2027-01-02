@@ -47,12 +47,12 @@
 //! # Slow sources
 //!
 //! A source's speed is that of its streams together, ended ones included, over
-//! the trailing [`PACE_WINDOW`](crate::pace::PACE_WINDOW) in which one of them
-//! streamed. The time before the first byte of a range and a wait for the
-//! consumer do not count. The speed stays with the source for the whole
-//! acquire, so a slow one that starts again is known to be slow. Only a speed
-//! measured over a whole window counts against a source, and only while the
-//! source needs longer than [`RELIEF_GRACE`] for what it has left.
+//! the trailing [`PACE_WINDOW`] in which one of them streamed. The time before
+//! the first byte of a range and a wait for the consumer do not count. The
+//! speed stays with the source for the whole acquire, so a slow one that starts
+//! again is known to be slow. Only a speed measured over a whole window counts
+//! against a source, and only while the source needs longer than
+//! [`RELIEF_GRACE`] for what it has left.
 //!
 //! - **Beside a faster one.** A source that runs at no more than a
 //!   quarter of the speed of a lane with nothing to take
@@ -62,17 +62,21 @@
 //!   pull-through, unless the lane is barred from that. Under consumption
 //!   pacing, a lane parked on the consumer takes over a slow lane ahead of it
 //!   too. A lane's own worker parked with nothing to take looks for such a lane
-//!   every [`STEAL_RECHECK`]. The slow source cools as a stalled one does.
+//!   every [`STEAL_RECHECK`]. The slow source cools as a stalled one does. A
+//!   source whose last range ended in a fault of its own takes nothing over
+//!   until it serves again ([`Work::is_broken`]).
 //! - **Alone below the target.** With [`AcquireEnv::min_throughput_bps`], the
 //!   only source that runs gives its work back while it is below the target, no
 //!   other source starts beside it, and another one can take over at once: a
 //!   lane that waits, or a source that the loop would start then, such as a
 //!   standby, an origin or a node over the lane cap, unless it is known to be no
-//!   faster or its last start failed. The source is held for the base cooldown,
-//!   without blame, and rests until no other source takes the work, the one that
-//!   has it gives way at a lower speed, or that one is so slow that this source
-//!   relieves it by the first rule. Each source gives way like this at most
-//!   once, so a slow link of this side moves the work at most once per source.
+//!   faster or its last start failed. A standby or an origin takes over only
+//!   once the slow source ran alone for a whole window. The source is held for
+//!   the base cooldown, without blame, and rests until no other source takes the
+//!   work, the one that has it gives way at a lower speed, or that one is so slow
+//!   that this source can start beside it and relieve it by the first rule. Each
+//!   source gives way like this at most once, so a slow link of this side moves
+//!   the work at most once per source.
 //!
 //! # Lane correctness: one unit per worker, one worker per lane by default
 //!
@@ -176,10 +180,10 @@ use crate::driver::{
 use crate::fault::{Fault, LaneBuildFault, SourceTooSlow, escrow_untracked};
 use crate::health::PeerHealth;
 use crate::ledgers::LaneLedgers;
-use crate::pace::{PACE_SAMPLE, Pace, PaceTrail};
+use crate::pace::{PACE_SAMPLE, PACE_WINDOW, Pace, PaceTrail};
 use crate::pacer::DownstreamFrontier;
 use crate::recovery::{RecoveryGate, SwapStep, after_step};
-use crate::segment::{split_evenly, steal_split, without_runs};
+use crate::segment::{MIN_STOLEN, split_evenly, steal_split, without_runs};
 use crate::source::{BlobSource, Funder, IngestStore, SourceFuture, SourceStream};
 use crate::source_set::{Holder, NoAffordableSource, SourceProvider, SourceRole, SourceSet};
 use crate::stop::StopPolicy;
@@ -375,7 +379,8 @@ pub struct AcquireEnv<'a, Pc, F> {
     /// its consumer, and only while the caller's run ([`Self::run`]) is below
     /// it too: the entries of a bundle share one link. Each source gives way at
     /// most once per acquire, only to a source that can take over at once, and
-    /// only while no other source starts beside it.
+    /// only while no other source starts beside it. A standby or an origin takes
+    /// over only once the slow source ran alone for 30 s.
     pub min_throughput_bps: Option<NonZeroU64>,
 }
 
@@ -724,6 +729,13 @@ struct LanePace {
     time: Duration,
     bytes: u64,
     trail: PaceTrail,
+    /// `time` as another source last ended a range: the source runs alone since
+    /// then, at most. A source that is broken ([`Work::is_broken`]) is no
+    /// company, however often it tries.
+    shared_until: Duration,
+    /// `bytes` as the source's last range ended in a fault of its own, until
+    /// it completes a range ([`Work::is_broken`]).
+    broke_at: Option<u64>,
 }
 
 /// Which rule a steal took its tail by ([`Work::plan_steal`]).
@@ -768,6 +780,9 @@ struct SoleRunner {
     lane: usize,
     /// Its speed, in bytes per second.
     rate: u64,
+    /// Whether it ran alone for a whole [`PACE_WINDOW`], so that no other
+    /// source had a part in its speed.
+    long_alone: bool,
     /// Each of its streams' worker slot and what that has left past its
     /// verified frontier.
     left: Vec<(usize, AlignedRange)>,
@@ -1227,6 +1242,9 @@ impl Work {
         };
         unit.stop_clock();
         self.count_lane(i);
+        if !self.is_broken(i) {
+            self.end_company(i);
+        }
         // A source that slowed down within the unit goes on at the speed it
         // has now, not at the unit's average.
         let now = self.settled_rate(i).unwrap_or(u64::MAX);
@@ -1279,6 +1297,43 @@ impl Work {
             (pace.time, pace.bytes) = (time, bytes);
             pace.trail.sample(time, bytes);
         }
+    }
+
+    /// Record that every lane but worker `i`'s had another source beside it
+    /// until now ([`LanePace::shared_until`]).
+    fn end_company(&mut self, i: usize) {
+        let own = self.lane_of.get(i).copied();
+        for lane in 0..self.paces.len() {
+            let (time, _) = self.lane_reading(lane, &self.lane_units(lane));
+            if Some(lane) != own
+                && let Some(pace) = self.paces.get_mut(lane)
+            {
+                pace.shared_until = time;
+            }
+        }
+    }
+
+    /// Record whether the last range of worker `i`'s source ended in a fault
+    /// of its own ([`Work::is_broken`]).
+    fn set_broke(&mut self, i: usize, broke: bool) {
+        let lane = self.lane_of.get(i).copied();
+        if let Some(pace) = lane.and_then(|lane| self.paces.get_mut(lane)) {
+            pace.broke_at = broke.then_some(pace.bytes);
+        }
+    }
+
+    /// Whether worker `i`'s source had a fault of its own and has not served
+    /// since: it completed no range and delivered less than [`MIN_STOLEN`]. Its
+    /// speed counts only the time it streams, so a source that breaks again and
+    /// again keeps a high one. The bytes count for a lane that waits for the
+    /// consumer in the middle of its range.
+    fn is_broken(&self, i: usize) -> bool {
+        let lane = self.lane_of.get(i).copied();
+        lane.is_some_and(|lane| {
+            let (_, bytes) = self.lane_reading(lane, &self.lane_units(lane));
+            let broke_at = self.paces.get(lane).and_then(|pace| pace.broke_at);
+            broke_at.is_some_and(|at| bytes < at.saturating_add(MIN_STOLEN))
+        })
     }
 
     /// The speed of lane `lane`'s source over the trailing window
@@ -1542,7 +1597,7 @@ impl Work {
         total_bytes: u64,
         coverage: &Coverage,
     ) -> anyhow::Result<Option<PlannedSteal>> {
-        let Some(faster) = self.source_rate(i) else {
+        let Some(faster) = self.source_rate(i).filter(|_| !self.is_broken(i)) else {
             return Ok(None);
         };
         let best = (0..self.in_flight.len())
@@ -1634,7 +1689,14 @@ impl Work {
                 Some((i, align_range(from, len, total_bytes).ok()?))
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(SoleRunner { lane, rate, left })
+        let (time, _) = self.lane_reading(lane, &self.lane_units(lane));
+        let alone = time.saturating_sub(self.paces.get(lane)?.shared_until);
+        Some(SoleRunner {
+            lane,
+            rate,
+            long_alone: alone >= PACE_WINDOW,
+            left,
+        })
     }
 
     /// Whether a lane that waits would take over from `slow`: it has nothing
@@ -2918,7 +2980,9 @@ where
                 // A retired lane keeps its range for the loop top, which
                 // re-queues what it did not receive.
                 if !is_retired {
-                    work.lock().await.clear(i)?;
+                    let mut w = work.lock().await;
+                    w.set_broke(i, false);
+                    w.clear(i)?;
                 }
             }
             // Cancelled: re-queue the missing bytes and stay live. The payer
@@ -3332,6 +3396,12 @@ fn log_takes_back(hash: [u8; 32], provider: &Address) {
 /// to be no faster is no gain, and one whose last start failed
 /// ([`SourceSet::retries_start`]) may fail again. One that is barred from
 /// pull-through and covers no part of one of the ranges cannot take it.
+///
+/// A standby or an origin is the last choice, so it takes over only from a
+/// source that ran alone for a whole window ([`SoleRunner::long_alone`]): the
+/// sources that just left it may return in seconds. An ordinary node that the
+/// lane cap or a small remainder keeps out needs no such wait, as a lane that
+/// waits needs none: the fetch uses it beside the others anyway.
 fn has_taker<P: SourceProvider>(
     sources: &SourceSet<'_, P>,
     work: &Work,
@@ -3362,7 +3432,7 @@ fn has_taker<P: SourceProvider>(
         return free(SourceRole::Node).any(gains);
     }
     // A standby or an origin starts only beside no other source.
-    if busy.iter().any(|provider| !held.contains(provider)) {
+    if !slow.long_alone || busy.iter().any(|provider| !held.contains(provider)) {
         return false;
     }
     match sources.next_standby(now, deposit, held, held, may_take) {
@@ -4170,23 +4240,6 @@ where
                         w.set_coverage(slot, coverage);
                     }
                 }
-                // A source that rests is let go once the only one that runs is
-                // as slow beside it as a slow source is: it then relieves it.
-                if !resting.is_empty()
-                    && let Some(slow) = w.sole_runner(total_bytes)
-                {
-                    let enough = slow.rate.saturating_mul(SLOW_SOURCE_FACTOR);
-                    resting.retain(|&other| {
-                        let rests = w.known_rate(other) < Some(enough);
-                        if !rests {
-                            log_takes_back(hash, &other);
-                        }
-                        rests
-                    });
-                    for (provider, &slot) in &slots {
-                        w.set_held(slot, resting.contains(provider));
-                    }
-                }
                 // The only source that runs stays below the target, and so does
                 // the whole run: its work goes to another source that can take
                 // it now. The source rests while another has the work. A source
@@ -4205,6 +4258,26 @@ where
                         one_stream,
                     )
                 };
+                // A source that rests is let go once the only one that runs is
+                // as slow beside it as a slow source is, and it starts now: it
+                // then relieves it.
+                if !resting.is_empty()
+                    && let Some(slow) = w.sole_runner(total_bytes)
+                {
+                    let enough = slow.rate.saturating_mul(SLOW_SOURCE_FACTOR);
+                    for other in resting.clone() {
+                        let mut rests = resting.clone();
+                        rests.remove(&other);
+                        let starts = || joined(&w, &rests).iter().any(|h| h.provider == other);
+                        if w.known_rate(other) >= Some(enough) && starts() {
+                            log_takes_back(hash, &other);
+                            resting = rests;
+                        }
+                    }
+                    for (provider, &slot) in &slots {
+                        w.set_held(slot, resting.contains(provider));
+                    }
+                }
                 let starting = !connecting_set.is_empty() || !ready.is_empty();
                 if let Some(target) = env.min_throughput_bps.map(NonZeroU64::get)
                     && env.run.is_none_or(|run| run.speed.sample() < target)
@@ -4635,10 +4708,11 @@ where
                         LaneEnd::Faulted { err: Some(err), .. } if err.is::<SourceTooSlow>()
                     );
                     if delivered > 0 {
-                        // The bytes of a source that was too slow end neither
-                        // its cooldown nor its charge, so a handover of several
-                        // streams is recorded once.
-                        if too_slow {
+                        // A source that was too slow is charged as its own
+                        // worker ends. The bytes of its extra streams end
+                        // neither its cooldown nor its charge, so a handover of
+                        // several streams is recorded once.
+                        if too_slow && extra {
                             sources.record_holds(provider);
                         } else {
                             sources.record_progress(provider);
@@ -4736,6 +4810,11 @@ where
                         {
                             let deposit = pool_deposit(&deposit_rx, &started.0);
                             charged.insert(provider);
+                            if let Some(lane) = lane_slot
+                                && !too_slow
+                            {
+                                work.lock().await.set_broke(lane, true);
+                            }
                             if let Fault::Fatal(_) =
                                 sources.record_fault(provider, &err, Some(range), at, deposit)
                             {

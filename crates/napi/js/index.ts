@@ -52,11 +52,12 @@ export interface ClientConfig {
   maxRatePerMb?: number;
   /**
    * The slowest node to stay with, in bytes of content per second, at least 1.
-   * When the only node that delivers stays below this for 30 seconds and
-   * another one can take over, the rest of the content moves to that one. Each
-   * node gives way at most once per attempt at a blob. In a bundle this
-   * applies only while the whole download is below the value. Left out, a slow
-   * node that is alone keeps the download.
+   * When only one node still delivers, its last 30 seconds were below this,
+   * and another one can take over, the rest of the content moves to that one. A
+   * standby node or an origin takes over only once the slow node was alone for
+   * 30 seconds. Each node gives way at most once per attempt at a blob. In a
+   * bundle this applies only while the whole download is below the value. Left
+   * out, a slow node that is alone keeps the download.
    */
   minThroughputBps?: number;
   /**

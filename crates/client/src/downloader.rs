@@ -208,11 +208,12 @@ impl<P, F> Downloader<P, F> {
         self
     }
 
-    /// The slowest source to stay with, in content bytes per second. When the
-    /// only source that delivers stays below `target` for 30 s, the rest of its
-    /// work moves to a source that can take it at once. Each source gives way
-    /// at most once per attempt at a blob, and one with nobody to take over
-    /// goes on. With a shared run ([`Self::run_demand`]), this applies only
+    /// The slowest source to stay with, in content bytes per second. When only
+    /// one source still delivers, and its last 30 s were below `target`, the
+    /// rest of its work moves to a source that can take it at once. A standby or
+    /// an origin takes it only once the slow source was alone for 30 s. Each
+    /// source gives way at most once per attempt at a blob, and one with nobody
+    /// to take over goes on. With a shared run ([`Self::run_demand`]), this applies only
     /// while the whole run is below `target`. `None`, the default, keeps a slow
     /// source that is alone.
     #[must_use]

@@ -92,11 +92,12 @@ pub struct ClientConfig {
     #[uniffi(default = None)]
     pub max_rate_per_mb: Option<u64>,
     /// The slowest node to stay with, in bytes of content per second. 0 is an
-    /// error. When the only node that delivers stays below this for 30 seconds
-    /// and another one can take over, the rest of the content moves to that
-    /// one. Each node gives way at most once per attempt at a blob. In a bundle
-    /// this applies only while the whole download is below the value. `None`
-    /// stays with a slow node that is alone.
+    /// error. When only one node still delivers, its last 30 seconds were below
+    /// this, and another one can take over, the rest of the content moves to
+    /// that one. A standby node or an origin takes over only once the slow node
+    /// was alone for 30 seconds. Each node gives way at most once per attempt at
+    /// a blob. In a bundle this applies only while the whole download is below
+    /// the value. `None` stays with a slow node that is alone.
     #[uniffi(default = None)]
     pub min_throughput_bps: Option<u64>,
     /// What a download that pays with [`Funds::Own`] deposits into its key's

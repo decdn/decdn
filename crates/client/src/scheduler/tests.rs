@@ -1531,6 +1531,33 @@ async fn a_lane_starts_again_to_relieve_a_slow_source_of_a_short_remainder() {
     }
 }
 
+/// A source takes nothing over after a fault of its own until it completes a
+/// range. One that holds a range under pacing, and waits for the consumer, may
+/// not complete it for long: it may take over once it delivered
+/// [`super::MIN_STOLEN`] since the fault.
+#[tokio::test(start_paused = true)]
+async fn a_source_takes_nothing_over_until_it_served_since_its_fault() -> anyhow::Result<()> {
+    let total = 3 * DISCOVERY_BLOCK_BYTES;
+    let (mut work, stealer, _) = slow_victim_work(1, Duration::from_secs(40), Some(8)).await;
+    let takes = |work: &super::Work| -> anyhow::Result<bool> {
+        let plan = work.plan_takeover(1, total, &stealer)?;
+        Ok(plan.is_some())
+    };
+    assert!(takes(&work)?);
+    work.set_broke(1, true);
+    assert!(!takes(&work)?);
+    work.set_broke(1, false);
+    assert!(takes(&work)?);
+    work.set_broke(1, true);
+    for (more, may) in [(super::MIN_STOLEN - 1, false), (1, true)] {
+        if let Some(pace) = work.paces.get_mut(1) {
+            pace.bytes += more;
+        }
+        assert_eq!(takes(&work)?, may, "{more}");
+    }
+    Ok(())
+}
+
 /// A lane whose streams ran less than a second has no speed to speak of: a
 /// range it ends then keeps its own rate for the next split. After that the
 /// rate is never more than the speed the source has now.

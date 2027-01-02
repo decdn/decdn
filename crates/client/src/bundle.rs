@@ -1139,9 +1139,10 @@ impl BundlePullerBuilder {
     }
 
     /// The slowest source to stay with, in content bytes per second. A source
-    /// that runs alone and delivers less for 30 s gives its work to another
-    /// source that can take it, at most once per attempt at a blob. It keeps
-    /// the work when there is none. While the pull as a whole reaches the
+    /// that runs alone, with less than that over its last 30 s, gives its work
+    /// to another source that can take it, at most once per attempt at a blob.
+    /// A standby or an origin takes it only once the slow source was alone for
+    /// 30 s. It keeps the work when there is none. While the pull as a whole reaches the
     /// target, this rule is off: the entries of a bundle share one link. A
     /// stream of one blob is judged alone. None by default.
     pub const fn min_throughput_bps(mut self, target: Option<NonZeroU64>) -> Self {

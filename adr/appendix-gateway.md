@@ -529,8 +529,8 @@ does not read for that time. A public gateway sees its proxy, not the
 client, so a limit per client belongs on the proxy.
 
 `--min-throughput-bps` sets the speed target of each pull, in bytes of
-content per second. When the only node that delivers stays below it and
-another one can take over, the rest of the blob moves to that one
+content per second. When only one node still delivers, its last 30 s were below
+it, and another one can take over, the rest of the blob moves to that one
 ([ADR 039 § Slow sources](039-multi-source-parallel-fetch.md#slow-sources)).
 The gateway judges each pull alone, although its pulls share one link. It has
 no default.

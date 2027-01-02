@@ -970,6 +970,9 @@ mod doubles {
         /// When set, `fault` fires on the readers that reach it while this
         /// count is above zero, and never again. Shared by clones.
         faults_left: Option<Arc<AtomicU32>>,
+        /// The 0-based index (in call order) of the first open that `fault`
+        /// fires on.
+        fault_from: usize,
         /// When set, the size every header signs in place of the blob's own.
         signed_size: Option<u64>,
         /// Refuse every open whose 0-based index (in call order) lies in the
@@ -1082,6 +1085,7 @@ mod doubles {
                 outboard: ob.data.into(),
                 fault: None,
                 faults_left: None,
+                fault_from: 0,
                 signed_size: None,
                 refuse_open: None,
                 refuse_blocks: None,
@@ -1268,6 +1272,16 @@ mod doubles {
             make: impl Fn() -> anyhow::Error + Send + Sync + 'static,
         ) -> Self {
             self.refuse_open = Some((nth..nth.saturating_add(1), Arc::new(make)));
+            self
+        }
+
+        #[cfg(test)]
+        /// Keep [`Self::with_fault_after`]'s fault off the opens before 0-based
+        /// index `first`, in call order: a source that serves well and then
+        /// breaks.
+        #[must_use]
+        pub(crate) const fn faulting_from(mut self, first: usize) -> Self {
+            self.fault_from = first;
             self
         }
 
@@ -1476,6 +1490,7 @@ mod doubles {
                 let mut wire = self.wire_for(&served)?;
                 let mut fault = None;
                 if let Some((after, make)) = &self.fault
+                    && index >= self.fault_from
                     && *after < wire.len()
                     && self.faults_left.as_ref().is_none_or(|left| {
                         left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
