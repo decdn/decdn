@@ -402,7 +402,7 @@ A node rejects a payment proof (a `Voucher` or a `ChunkPreimage`) off-chain, bef
 - Revocation is future-only: a short-TTL `expiry`, not an on-chain switch that voids earned vouchers.
 - Close and reclaim finalize per `(signer, provider)` lane over the grace window.
 - A released preimage is a bearer proof. A payer that reuses one `chain_root` across lanes pays twice for one tick, and only the payer's own seed discipline prevents it ([Cross-lane preimage spend](#cross-lane-preimage-spend)).
-- The chain and the vouchers hold money and no byte count. A payer that loses its records restores the amount of a lane from the chain, and loses its own count of the bytes that it bought.
+- The chain and the vouchers hold money and no byte count. A payer that loses its records restores the amount of a lane from the node's rejection ([A lane with no record](#a-lane-with-no-record)), and loses its own count of the bytes that it bought.
 - A returning lane costs less gas for the first provider that redeemed for its signer than for each later one.
 - The meter cannot go finer than 1 MiB, because USDC's 6 decimals cannot price a smaller tick.
 - Clients must hold the payment token and the chain's native gas currency.
@@ -490,7 +490,7 @@ EIP-712 typed data over `{poolId, provider, amount, chainRoot, chunkPrice}` bind
 
 The on-chain protections bound only what the contract accepts. A node that held voucher state only in memory would, after a restart, re-accept an earlier voucher and serve the bytes again.
 
-A node holds each lane's watermark `(last_amount, chain_root, verified_index, tip)` per `(poolId, signer, provider)`. Storing `tip`, the preimage bytes, makes the chain frontier redeemable after a restart. Per-stream anchors are in memory only. The node MUST advance a lane's watermark as soon as it accepts a voucher or a preimage, before it delivers further bytes. A lane loaded from disk starts with all its money claimed. An absent entry equals a never-seen lane. A record exists once the node registers the lane from a verified capability.
+A node holds each lane's watermark `(last_amount, chain_root, verified_index, tip)` per `(poolId, signer, provider)`. Storing `tip`, the preimage bytes, makes the chain frontier redeemable after a restart. Per-stream anchors are in memory only. The node MUST advance a lane's watermark as soon as it accepts a voucher or a preimage, before it delivers further bytes. A lane loaded from disk starts with all its money claimed. An absent entry equals a [lane with no record](#a-lane-with-no-record). A record exists once the node registers the lane from a verified capability.
 
 The node drops a lane's entry in these cases:
 
@@ -498,7 +498,7 @@ The node drops a lane's entry in these cases:
 - The lane is dead: the pool will not register its capability. After a `redeemMany` that carried the lane's capability lands, the node reads the signer's authorization. If the pool did not reject the claim and holds no registration for the signer, the lane's capability cannot pay any voucher. The usual cause is an issuer past its revocation deadline. A capability that expires before the redemption lands is the other cause. This drop gives up a claim of any size.
 - The lane has paid nothing and passes a fixed age. Such a lane holds no voucher, or only vouchers that open a chain at zero. Its age counts from registration, and a lane loaded from disk has already passed it. Without this drop, one signer per request grows the store without bound. The node keeps such a lane while a stream uses it.
 
-The node keeps a fully redeemed lane until its pool is `Closed`. The entry is the node's guard against a replay. Without it, a client could present its capability again and get bytes for old vouchers that pay the node nothing.
+The node keeps a fully redeemed lane until its pool is `Closed`. The entry is the node's guard against a replay, and it holds the voucher that lets the node prove the lane's watermark to the payer.
 
 The node drops a lane of a `Closed` pool and a dead lane even while a stream uses it. The node then takes no voucher and no preimage from that stream. The stream stops at its next proof or at its next mid-stream re-check, whichever comes first ([Pool solvency and the refundable floor `M`](#pool-solvency-and-the-refundable-floor-m)).
 
@@ -521,6 +521,16 @@ A fault while advancing the in-memory watermark itself MUST NOT deliver further 
 No positive voucher acknowledgement travels the wire. The node's continued delivery is the acknowledgement.
 
 The voucher state binds to one `PaymentPool` deployment, the `(chainId, verifyingContract)` pair of the voucher domain. A pool id repeats across deployments, so every key in the store starts with the deployment. A lane of one deployment never takes over a lane on another, and the node never redeems one deployment's signatures against another contract. When the node stops accepting a pool, its rows stay and come back into use if the pool is accepted again.
+
+#### A lane with no record
+
+Either side can lose its record of a lane. On-chain redemption pays only what a voucher adds to the paid amount, so a voucher at or below that amount pays nothing. The node is the one that loses by it, so the node makes the check.
+
+**The payer starts the lane at zero.** It reads nothing from the chain before its first payment. Its first voucher is correct on a lane that was never paid, which is the usual case. In all other cases, the node rejects that voucher, and the payer recovers from the rejection ([ADR 005 § `VoucherRejected` semantics](005-protocol.md#voucherrejected-semantics)).
+
+**The node starts the lane at what the chain paid on it.** Before it registers a lane that it has no record of, it reads the lane's paid amount, when the signer's authorization shows spend. A signer with no spend has no paid lane, so its lane needs no read. The read is an admission read with the same rounds and the same bounded wait ([Pool solvency and the refundable floor `M`](#pool-solvency-and-the-refundable-floor-m)). If it fails, the node registers no lane and refuses `NotFound`.
+
+All of the paid amount is claimed, so it is no credit for a stream. The node holds no voucher for it, so it never redeems the amount and does not count it as unredeemed. Until the lane accepts a voucher, the node rejects `AmountRegression`, with no watermark bundle, each voucher that is below the paid amount, and each voucher that does not pay for its bytes on top of it. It accepts a voucher at exactly the paid amount as the anchor of a stream.
 
 #### Quantum-capable attacker
 
@@ -573,7 +583,7 @@ The `PaymentPool` contract holds payment-token pools on a payment chain. The USD
 
 `PaymentPool` has no governance, no roles and no setter. Every state-mutating function that makes an external call is `nonReentrant` and follows checks-effects-interactions. `pause()` by the immutable `pauser` blocks `openPool` and `topUp` only, and expires after 365 days ([ADR 016 § Access Control Matrix](016-contract-interactions.md#access-control-matrix)).
 
-A node tracks the paid side of each lane from the `PoolRedeemed` events in the receipts of its own `redeemMany` transactions, and reads `getWatermarks` before it submits a batch to catch a receipt it missed. It reads no event log. An owner recovers its pools after a restart from its own `ownerPoolNonce`. A node reconstructs its lanes from its own persisted store, because a pool names no provider.
+A node tracks the paid side of each lane from the `PoolRedeemed` events in the receipts of its own `redeemMany` transactions, and reads `getWatermarks` before it submits a batch to catch a receipt it missed. It also reads `getWatermarks` before it registers a [lane with no record](#a-lane-with-no-record). It reads no event log. An owner recovers its pools after a restart from its own `ownerPoolNonce`. A node reconstructs its lanes from its own persisted store, because a pool names no provider.
 
 #### Initial deployment values
 
@@ -609,7 +619,7 @@ The pool enforces no price floor and reads no byte count. It settles each vouche
 
 **The payer and the node agree on money only.** No voucher, bundle or lane record holds a cumulative byte count. A voucher states only the bytes that it assigns to its own stream (`stream_bytes`). A payer that states too many gets `Underpaid`, and one that states too few pays more than the quoted rate, so a false count costs only the payer. Each side can keep its own byte statistics, and no payment decision reads them.
 
-**A voucher can raise `amount` and assign no bytes.** The node accepts the money as unclaimed, and a later proof can claim it. A payer that restores a lane from the chain opens it this way: its first voucher states the paid amount and assigns no bytes, and a node that has no record of the lane takes it as the anchor.
+**A voucher can raise `amount` and assign no bytes.** The node accepts the money as unclaimed, and a later proof can claim it. A payer that resumes a lane at what the chain paid opens it this way: its first voucher states the paid amount and assigns no bytes, and a node that holds no voucher of the lane takes it as the anchor.
 
 ### FeeRouter Integration
 

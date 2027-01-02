@@ -942,6 +942,7 @@ async fn a_delegated_slot_counts_its_keys_earlier_spend_from_the_delegate_lanes(
             prior_amount: U256::from(1u64),
             client_binding: None,
             capability: None,
+            paid_reader: None,
         })),
     });
     let entry = super::LaneSources::new(

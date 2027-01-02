@@ -855,6 +855,7 @@ async fn run_e2e() -> anyhow::Result<()> {
         prior_amount: U256::ZERO,
         client_binding: Some(binding),
         capability: Some(capability),
+        paid_reader: None,
     };
     let got = stream_fetch(
         &client_ep,

@@ -1094,6 +1094,39 @@ fn expired_registration_covers_no_floor() {
     assert!(!auth.covers(U256::from(1u64), AUTH_EXPIRY));
 }
 
+/// The admit view reads what the chain paid on a lane with one `getWatermarks`,
+/// and keeps nothing: the lane the node registers holds the answer. A failed
+/// read answers `None`.
+#[tokio::test]
+async fn a_lanes_paid_amount_is_read_and_a_failed_read_answers_none() {
+    use crate::pool_view::PoolView;
+    use alloy::providers::ProviderBuilder;
+    use alloy::sol_types::SolCall;
+
+    let asserter = alloy::providers::mock::Asserter::new();
+    for paid in [400u64, 0] {
+        asserter.push_success(&Bytes::from(
+            PaymentPool::getWatermarksCall::abi_encode_returns(&vec![paid]),
+        ));
+    }
+    asserter.push_failure_msg("down");
+    let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+    let view = ResolvingPoolView::new(
+        PaymentPool::new(Address::ZERO, provider),
+        PoolProjection::new(),
+        Arc::new(Metrics::new()),
+    );
+    let lane = LaneKey {
+        pool_id: B256::repeat_byte(0x11),
+        signer: Address::repeat_byte(0x22),
+        provider: Address::repeat_byte(0x33),
+    };
+    for expected in [Some(400), Some(0), None] {
+        assert_eq!(view.lane_paid(lane, ReadPriority::Other).await, expected);
+    }
+    assert!(asserter.read_q().is_empty(), "one read each");
+}
+
 /// An unregistered signer (`cap == 0 && expiry == 0`) is unconstrained — it
 /// has spent nothing on-chain and admits on its presented capability — and a
 /// second call within [`POOL_REFRESH_INTERVAL`] is served from cache with no
@@ -1382,7 +1415,7 @@ async fn admit_getpool_hang_refuses_within_the_bound() -> Result<()> {
         "the WARN keeps the failure class: {line}"
     );
     assert!(
-        line.contains("pools=1 signers=0 issuers=0 pools_suppressed_for=5s"),
+        line.contains("pools=1 signers=0 issuers=0 lanes=0 pools_suppressed_for=5s"),
         "the WARN names the fault window: {line}"
     );
     Ok(())

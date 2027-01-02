@@ -481,6 +481,20 @@ fn only_a_delivery_failure_blames_the_source() {
     }
 }
 
+/// A chain read that fails says nothing about the node's rejection: the source
+/// cools, and nothing is held against it.
+#[test]
+fn a_failed_chain_read_cools_the_source_without_blame() {
+    let judged = super::verdict(
+        &rejected(VoucherRejectReason::AmountRegression).context(super::ChainReadFailed),
+    );
+    assert_eq!(
+        (judged.fault, judged.cause),
+        (Fault::Source, super::Cause::ChainRead)
+    );
+    assert!(!judged.cause.blames_source());
+}
+
 /// A source that is far slower than another one is at fault. One below this
 /// side's speed target is not: this side's link may be the slow part. Both
 /// cool.

@@ -222,6 +222,7 @@ impl LaneHandle {
             prior_amount: U256::ZERO,
             client_binding: None,
             capability: None,
+            paid_reader: None,
         };
         Self {
             ledger: Arc::new(PoolLedger::new(seed)),

@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use alloy::dyn_abi::Eip712Domain;
 use alloy::primitives::{Address, U256};
-use alloy::providers::Provider;
 use anyhow::{Context, Result};
 use decdn_client::buyer_pool::{
     OwnedPayer, ProgressWrite, WatermarkRow, ensure_allowance, open_pool, self_owned_lane_ctx,
@@ -20,7 +19,7 @@ use decdn_client::discovery::{self, NodeCandidate};
 use decdn_client::lanes::LanePayer;
 use decdn_client::session::GovernanceChain;
 use decdn_client::{
-    Connections, Funder, PeerSource, PoolContext, PoolLedger, PullDeadlines, Recovery,
+    Connections, Funder, PaidReader, PeerSource, PoolContext, PoolLedger, PullDeadlines, Recovery,
     SourceFuture, StreamCandidate, VoucherProgress, discovery_open, endpoint, provider,
 };
 use decdn_incentive::buyer_pool_redb::RedbBuyerPoolStore;
@@ -257,7 +256,7 @@ impl Buyer {
     /// One paid lane per holder: a [`PoolContext`] pinned to that provider, a
     /// voucher ledger resumed from what the lane has already paid, and the
     /// [`PeerSource`] that pulls from it.
-    pub(crate) async fn lanes(
+    pub(crate) fn lanes(
         &self,
         holders: Vec<Holder>,
     ) -> Result<(Vec<StreamCandidate<PeerSource<'_>>>, Vec<Lane>)> {
@@ -279,7 +278,13 @@ impl Buyer {
                 signer: self.payer.lane().address(),
                 provider,
             };
-            let (prior_bytes, prior_amount) = prior_payment(&self.pool, &contract, lane).await?;
+            // A lane the store has never seen starts at zero. A node that knows of
+            // more rejects its first voucher, and the fetch resumes the lane from
+            // the node's proof, or from the chain through the context's reader.
+            let (prior_bytes, prior_amount) = self
+                .pool
+                .lane_progress(lane)
+                .map_or((U256::ZERO, U256::ZERO), |p| (p.last_bytes, p.last_amount));
             // The binding, signed by the lane key, ties this endpoint to the
             // lane, so a node that misses the blob in its cache may pull it
             // from its origin for us. Without it, such a node refuses the open.
@@ -291,6 +296,7 @@ impl Buyer {
                 prior_bytes,
                 prior_amount,
             )?
+            .with_paid_reader(PaidReader::new(&contract))
             .bind_endpoint(&self.endpoint, &self.bind_domain)?;
             let ledger = Arc::new(ctx.new_ledger());
             let ctx: Arc<Mutex<PoolContext>> = Arc::new(Mutex::new(ctx));
@@ -362,27 +368,6 @@ impl Funder for NoFunding {
     fn recover(&self, _remaining: U256) -> SourceFuture<'_, Recovery> {
         Box::pin(async { Ok(Recovery::Unavailable) })
     }
-}
-
-/// The lane's cumulative `(bytes, amount)` already paid: the store's record, or
-/// the chain's paid amount, over zero bytes, for a lane the store has never seen.
-///
-/// Never resume a lane below the chain watermark. A voucher at or below it
-/// redeems nothing, so the provider streams bytes it can never cash.
-async fn prior_payment<P: Provider + Clone>(
-    pool: &BuyerPoolState,
-    contract: &PaymentPool::PaymentPoolInstance<P>,
-    lane: LaneKey,
-) -> Result<(U256, U256)> {
-    if let Some(progress) = pool.lane_progress(lane) {
-        return Ok((progress.last_bytes, progress.last_amount));
-    }
-    let paid = contract
-        .getWatermark(lane.pool_id, lane.signer, lane.provider)
-        .call()
-        .await
-        .context("read the lane's on-chain watermark")?;
-    Ok((U256::ZERO, U256::from(paid)))
 }
 
 /// The node's iroh address, with its registry-published direct addresses as

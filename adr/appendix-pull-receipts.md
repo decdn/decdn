@@ -38,7 +38,7 @@ rejects any other format when it parses the document. It has these parts:
 | `lanes[].proof.voucher` | The voucher that signs the lane's anchor at the end of the pull. | The lane signer, under the `PaymentPool` domain. |
 | `lanes[].proof.reveal` | The deepest preimage released under that voucher's chain. | Nobody. The preimage proves itself against the voucher's `chain_root` ([ADR 003](003-payments.md#hash-chain-metering-payword)). |
 | `lanes[].proof.claim` | The amount `amount + index × chunk_price`, and the bytes that the client counts as paid on the lane. | Nobody. A reader computes the amount again from the voucher and the reveal, which prove it. The client states the bytes. |
-| `lanes[].prior` | The lane's cumulative before the pull. A jump to a node's watermark during the pull moves it, so the jump does not count as the pull's payment. | Nobody. The client states it. |
+| `lanes[].prior` | The lane's cumulative before the pull. A jump to a node's watermark, or to what the chain paid on the lane, moves it during the pull, so the jump does not count as the pull's payment. | Nobody. The client states it. |
 | `lanes[].settlement` | The `PoolRedeemed` event that covers the claim, or the highest one that does not. | Nobody. `decdn receipt settle` reads it from the chain. |
 
 A lane that paid but has no voucher for its anchor has no `proof`. For

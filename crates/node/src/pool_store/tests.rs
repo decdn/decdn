@@ -88,6 +88,33 @@ fn owner_sig_rides_the_lane_record_through_flush_and_reopen() -> anyhow::Result<
     Ok(())
 }
 
+/// A lane that starts at an amount the chain paid reads back whole: the amount,
+/// its paid mark, and no signature.
+#[test]
+fn a_lane_at_a_paid_amount_survives_a_reopen() -> anyhow::Result<()> {
+    let dir = data_dir()?;
+    let mut lane = LaneState::hydrate(
+        B256::repeat_byte(0x5b),
+        Address::repeat_byte(1),
+        Address::repeat_byte(2),
+        U256::from(1_000_000u64),
+        1_900_000_000,
+        U256::ZERO,
+        None,
+        LaneChain::NONE,
+    );
+    lane.start_at_paid(U256::from(70u64));
+    anyhow::ensure!(lane.starts_at_paid(), "the sample holds no voucher");
+    {
+        let store = PersistentPoolStateStore::open(dir.path(), DEPLOYMENT)?;
+        PoolStateStore::record(&store, &lane)?;
+        store.flush()?;
+    }
+    let store = PersistentPoolStateStore::open(dir.path(), DEPLOYMENT)?;
+    anyhow::ensure!(PoolStateStore::get(&store, lane.key())? == Some(lane));
+    Ok(())
+}
+
 #[test]
 fn open_empty_store_returns_no_entries() -> anyhow::Result<()> {
     let dir = data_dir()?;

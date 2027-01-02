@@ -128,13 +128,13 @@
 //!   stream's quote as its ceiling, whatever rate the node signs there.
 //!   [`decdn_common::config::DEFAULT_MAX_RATE_PER_MB`] is the default of every
 //!   deCDN client.
-//! - **Never resume a lane below its on-chain watermark.** A voucher at or below
-//!   the watermark redeems nothing, so the provider streams bytes it can never
-//!   cash. A self-owned lane the buyer store has not seen resumes from the
-//!   chain's `getWatermark`. A delegated lane has no watermark on chain until a
-//!   redemption records it, so one the store has not seen starts at zero and
-//!   heals from the watermark bundle the node returns (ADR 003 § Capability
-//!   delegation).
+//! - **Give a context on a used pool a [`PaidReader`].** A lane the buyer store has
+//!   not seen starts at zero, with no chain read. A node that holds the lane's
+//!   last voucher answers with a watermark bundle, and the lane resumes from it.
+//!   A node that knows only what the chain paid rejects with no bundle, and the
+//!   pull then reads the lane's `getWatermark` once through the context's reader
+//!   ([`PoolContext::with_paid_reader`]). The faces attach one. A context you
+//!   build without one fails on that node (ADR 005 § Watermark bundle).
 //! - **Keep the stream drive running.** [`Streamer::open`] returns a reader and
 //!   a [`StreamDrive`]. Run your read inside [`StreamDrive::alongside`]: the
 //!   drive pays and drains open legs, and it must not wait behind a blocked
@@ -242,6 +242,7 @@ mod pace;
 /// draw / wait / done / refuse for the gap-driven driver, with no I/O.
 #[doc(hidden)]
 pub mod pacer;
+mod paid_reader;
 mod path_rtt;
 pub mod payer_window;
 /// Persisted per-peer knowledge base: registry-fed identity plus interaction-fed
@@ -369,6 +370,7 @@ pub use pacer::{
     BudgetPacer, CreditPacer, DownstreamFrontier, PULL_AHEAD_BYTES, PULL_WINDOW_FLOOR,
     PaceDecision, PaceState, Pacer, VERIFY_LAG_BYTES, WindowPacer,
 };
+pub use paid_reader::{PAID_READ_TIMEOUT, PaidReader};
 #[doc(hidden)]
 pub use peer_store::{PeerRecord, PeerStore, StoreConfig};
 #[doc(hidden)]
@@ -487,6 +489,10 @@ pub struct PoolContext {
     /// registered on-chain, or this stream reuses a lane a prior stream this
     /// session already delivered the capability for).
     pub capability: Option<SignedCapability>,
+    /// How this context reads what the chain paid on its lane, when a node
+    /// rejects a proof below a watermark it does not prove. `None` ⇒ the
+    /// requester has no chain access, and such a rejection ends the source.
+    pub paid_reader: Option<PaidReader>,
 }
 
 impl PoolContext {
@@ -515,6 +521,7 @@ impl PoolContext {
             prior_amount: U256::ZERO,
             client_binding: None,
             capability: None,
+            paid_reader: None,
         }
     }
 
@@ -617,6 +624,14 @@ impl PoolContext {
         self.capability = Some(capability);
         self
     }
+
+    /// Attach the chain read that checks a node's unproven claim about this
+    /// context's lane ([`PaidReader`]).
+    #[must_use]
+    pub fn with_paid_reader(mut self, reader: PaidReader) -> Self {
+        self.paid_reader = Some(reader);
+        self
+    }
 }
 
 /// Sign an ADR 005 ephemeral client identity binding: an EIP-712
@@ -706,6 +721,8 @@ pub struct VoucherProgress {
     bytes_delivered: U256,
     /// Cumulative lane amount paid as of the last committed voucher.
     amount: U256,
+    /// The part of `amount` that the ledger took over and did not pay.
+    held: U256,
     /// Whether the watermark moved past the lane's seed on this stream.
     advanced: bool,
 }
@@ -725,6 +742,7 @@ impl VoucherProgress {
         Self {
             bytes_delivered: cum.bytes,
             amount: cum.amount,
+            held: prior_amount,
             advanced: cum.amount > prior_amount,
         }
     }
@@ -733,10 +751,27 @@ impl VoucherProgress {
     ///
     /// Prefer this wherever a ledger is in hand: it reads
     /// [`PoolLedger::settlement`] rather than a copied-back cumulative, so a
-    /// voucher left armed by an ambiguous send is still reported as owed.
+    /// voucher left armed by an ambiguous send is still reported as owed, and it
+    /// carries what the ledger took over in a heal ([`Self::held`]).
     #[must_use]
     pub fn from_ledger(ledger: &PoolLedger, prior_amount: U256) -> Self {
-        Self::from_cumulative(ledger.settlement(), prior_amount)
+        let (settlement, held) = ledger.settlement_and_held();
+        Self::from_cumulative(settlement, prior_amount).with_held(held)
+    }
+
+    /// The same watermark, of which `held` is not this payer's own payment.
+    const fn with_held(mut self, held: U256) -> Self {
+        self.held = held;
+        self
+    }
+
+    /// The part of the amount that the lane's ledger did not pay: what the lane
+    /// held when the ledger started, plus what each heal moved it by. The buyer
+    /// row takes the part it has not recorded out of its redeemed spend
+    /// ([`decdn_incentive::BuyerPoolState::advance_held`]).
+    #[must_use]
+    pub const fn held(&self) -> U256 {
+        self.held
     }
 
     /// The cumulative `(bytes_delivered, amount)` to persist via the lane record,
@@ -2070,7 +2105,8 @@ pub const MAX_RESUME_ATTEMPTS: u32 = 3;
 /// The production callers do not use this wrapper: the gap-driven
 /// [`driver::drive`] reaches the same reseed loop around [`open_dialled_pull`].
 ///
-/// A bundle-less rejection, a non-gated reason, or a bundle that fails
+/// A bundle-less rejection the chain does not back ([`rejection_proof`]), a
+/// non-gated reason, or a bundle that fails
 /// [`WatermarkBundle::validate`] (malformed `last_signature` length) is
 /// never treated as resumable and is returned to the caller unchanged on
 /// the first attempt.
@@ -2092,6 +2128,7 @@ async fn fetch_inner(
     on_progress: Option<&ProgressCallback>,
 ) -> anyhow::Result<Bytes> {
     for attempt in 0..=MAX_RESUME_ATTEMPTS {
+        let mark = ledger.leg_mark();
         let result = fetch_in_memory_once(
             endpoint,
             target.clone(),
@@ -2116,8 +2153,11 @@ async fn fetch_inner(
         }
         // A bundle that proves no desync (see `heal_watermark_desync`) is not worth
         // the resume budget: surface the real error instead.
-        let healed = match rejection_watermark(&e, ctx) {
-            Some(watermark) => heal_watermark_desync(&e, watermark, ledger).await,
+        let healed = match rejection_proof(&e, ctx) {
+            Some(proof) => match heal_rejection(&e, proof, mark, ledger).await {
+                Ok(healed) => healed,
+                Err(unread) => return Err(e.context(unread)),
+            },
             None => None,
         };
         let Some(healed) = healed else {
@@ -2127,8 +2167,7 @@ async fn fetch_inner(
             attempt,
             byte_offset,
             ?healed,
-            "voucher rejection carried an authenticated watermark bundle; retrying at the same \
-             byte_offset"
+            "voucher rejection proved a watermark; retrying at the same byte_offset"
         );
     }
     // Unreachable: the loop above always returns on both the `Ok` and every `Err`
@@ -2454,9 +2493,79 @@ pub(crate) fn rejection_watermark(err: &anyhow::Error, ctx: &PoolContext) -> Opt
     resumable_watermark(err, ctx).map(ledger::bundle_claim)
 }
 
+/// What a voucher rejection gives a payer to check the node's watermark with.
+#[derive(Debug)]
+pub(crate) enum RejectionProof {
+    /// The claim of a bundle that carries the payer's own signature
+    /// ([`rejection_watermark`]).
+    Signed(U256),
+    /// An `AmountRegression` with no bundle: the node states a watermark it
+    /// holds no voucher for. The chain proves it or not.
+    Chain(PaidReader, decdn_incentive::LaneKey),
+}
+
+/// The [`RejectionProof`] `err` allows `ctx`, or `None` when nothing can heal it.
+#[must_use]
+pub(crate) fn rejection_proof(err: &anyhow::Error, ctx: &PoolContext) -> Option<RejectionProof> {
+    if let Some(watermark) = rejection_watermark(err, ctx) {
+        return Some(RejectionProof::Signed(watermark));
+    }
+    let rejected = err.downcast_ref::<UpstreamVoucherRejected>()?;
+    if rejected.reason != VoucherRejectReason::AmountRegression || rejected.bundle.is_some() {
+        return None;
+    }
+    let reader = ctx.paid_reader.clone()?;
+    Some(RejectionProof::Chain(reader, ctx.lane()))
+}
+
+/// Heal `ledger` from the watermark `proof` leads to
+/// ([`heal_watermark_desync`]). `mark` is where the lane stood when the rejected
+/// leg opened. `None` when the chain does not back the node's claim: the ledger
+/// does not move, and the caller surfaces the rejection.
+///
+/// # Errors
+///
+/// The chain read failed. The ledger does not move, and the caller marks the
+/// rejection with the [`fault::ChainReadFailed`], since nothing is known about
+/// the claim.
+pub(crate) async fn heal_rejection(
+    err: &anyhow::Error,
+    proof: RejectionProof,
+    mark: ledger::LegMark,
+    ledger: &PoolLedger,
+) -> Result<Option<Healed>, fault::ChainReadFailed> {
+    let watermark = match proof {
+        RejectionProof::Signed(watermark) => watermark,
+        RejectionProof::Chain(reader, lane) => {
+            let read = async {
+                reader
+                    .read(lane)
+                    .await
+                    .inspect_err(|err| {
+                        tracing::warn!(
+                            pool_id = %lane.pool_id,
+                            provider = %lane.provider,
+                            error = %decdn_common::redact::sanitize_err_chain(err),
+                            "could not read what the chain paid on this lane, to check the \
+                             node's claim; the lane is unchanged, and its next pull asks again"
+                        );
+                    })
+                    .ok()
+            };
+            match ledger.chain_paid(mark, read).await {
+                ledger::ChainPaid::Ahead(paid) => paid,
+                ledger::ChainPaid::NotAhead => return Ok(None),
+                ledger::ChainPaid::Unread => return Err(fault::ChainReadFailed),
+            }
+        }
+    };
+    Ok(heal_watermark_desync(err, watermark, ledger).await)
+}
+
 /// Heal the watermark desync a voucher rejection reports, from `watermark` — the
-/// authenticated bundle [`rejection_watermark`] extracted — and say how, or
-/// `None` when it proves no desync and the caller must surface the real error.
+/// authenticated bundle [`rejection_watermark`] extracted, or what the chain paid
+/// on the lane — and say how, or `None` when it proves no desync and the caller
+/// must surface the real error.
 ///
 /// A bundle ahead of our committed watermark reseeds, whatever the reason. A
 /// bundle that does not advance ours on [`VoucherRejectReason::UnderFold`],
@@ -2474,7 +2583,7 @@ pub(crate) async fn heal_watermark_desync(
     if ledger.reseed(watermark) {
         tracing::info!(
             amount = %watermark,
-            "voucher rejection carried a watermark ahead of ours; reseeded"
+            "voucher rejection: the lane's watermark is ahead of ours; reseeded"
         );
         return Some(Healed::Reseeded);
     }

@@ -234,6 +234,7 @@ impl PoolOpener for StubOpener {
             prior_amount,
             client_binding: None,
             capability: None,
+            paid_reader: None,
         })
     }
 
@@ -340,6 +341,7 @@ impl PoolOpener for WedgedOpener {
             prior_amount: U256::ZERO,
             client_binding: None,
             capability: None,
+            paid_reader: None,
         })
     }
 
@@ -370,6 +372,7 @@ impl PoolOpener for FailingRecordOpener {
             prior_amount: U256::ZERO,
             client_binding: None,
             capability: None,
+            paid_reader: None,
         })
     }
 
@@ -1303,6 +1306,161 @@ async fn node_origin_pull_chains_reactive_origin_via_client_binding() -> Result<
         cache_a_metrics.pull_through_bytes.get() == support::own_origin_egress(&payload)?,
         "upstream A must read the blob and its outboard from its origin once, got {} bytes",
         cache_a_metrics.pull_through_bytes.get()
+    );
+    shutdown([task_a], [&ep_b, &ep_a]).await?;
+    Ok(())
+}
+
+/// A [`StubOpener`] whose contexts read what the chain paid through `reader`.
+#[derive(Debug)]
+struct ReadingOpener {
+    inner: StubOpener,
+    reader: decdn_client::PaidReader,
+}
+
+#[async_trait]
+impl PoolOpener for ReadingOpener {
+    async fn open_or_reuse_pool(
+        &self,
+        provider_addr: Address,
+        budget: Duration,
+    ) -> Result<PoolContext> {
+        let ctx = self.inner.open_or_reuse_pool(provider_addr, budget).await?;
+        Ok(ctx.with_paid_reader(self.reader.clone()))
+    }
+
+    fn record_progress(
+        &self,
+        provider_addr: Address,
+        pool_id: B256,
+        write: decdn_client::buyer_pool::ProgressWrite,
+    ) -> Result<()> {
+        self.inner.record_progress(provider_addr, pool_id, write)
+    }
+}
+
+/// An upstream that lost its record of a lane starts it at what the chain paid,
+/// and rejects this node's first voucher with no proof. The chain read that
+/// checks it fails once. That pull ends, and nothing is held against the
+/// upstream: no score, no wedged lane, no suppressed blob. So the next pull asks
+/// the same upstream again, reads the chain, and fills.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines)] // two-node fixture setup, like its siblings
+async fn a_failed_read_of_the_paid_amount_is_held_against_no_upstream() -> Result<()> {
+    const PAID: u64 = 250_000;
+    let payload = vec![0xC4u8; PAYLOAD_LEN];
+    let hash = support::register_payload(&payload);
+    let (cache_a, hash_a, _tmp_a) = cache_with_blob(&payload).await?;
+    anyhow::ensure!(hash_a == hash, "fixture hash mismatch");
+
+    let a_sk = fresh_key();
+    let a_id = a_sk.public();
+    let a_eth = Arc::new(PrivateKeySigner::random());
+    let b_buyer = Arc::new(PrivateKeySigner::random());
+    let pool_id = B256::repeat_byte(0xC4);
+    let store_a = Arc::new(MemoryPoolStateStore::new());
+    let mut lane = LaneState::hydrate(
+        pool_id,
+        b_buyer.address(),
+        a_eth.address(),
+        U256::from(DEPOSIT_MICRO_USDC),
+        u64::MAX,
+        U256::ZERO,
+        None,
+        decdn_incentive::LaneChain::NONE,
+    );
+    lane.start_at_paid(U256::from(PAID));
+    store_a.record(&lane)?;
+    let a_metrics = Arc::new(Metrics::new());
+    let domains = HandlerDomains {
+        stream_dom: stream_domain(),
+        voucher: voucher_dom(),
+        binding: binding_dom(),
+    };
+    let handler_a = build_handler_full(
+        a_id,
+        &a_eth,
+        &a_metrics,
+        permissive_limiter(&a_metrics),
+        cache_a,
+        store_a as Arc<dyn PoolStateStore>,
+        RATE,
+        &domains,
+        16,
+    )?;
+    let (ep_a, addr_a) = local_endpoint(a_sk, vec![ALPN_CLIENT.to_vec()]).await?;
+    let task_a = spawn_a_server(ep_a.clone(), handler_a);
+
+    let (ep_b, _) = local_endpoint(fresh_key(), vec![]).await?;
+    learn_addr(&ep_b, EndpointAddr::new(a_id).with_ip_addr(addr_a)).await?;
+    let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
+    let b_metrics = Arc::new(Metrics::new());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let buyer = Arc::new(ReadingOpener {
+        inner: StubOpener {
+            pool_id,
+            deposit: U256::from(DEPOSIT_MICRO_USDC),
+            signer: Arc::clone(&b_buyer),
+            voucher_domain: voucher_dom(),
+            recorded: Arc::clone(&recorded),
+        },
+        reader: decdn_client::PaidReader::from_fn(move |_lane| {
+            let nth = counted.fetch_add(1, Ordering::SeqCst);
+            async move {
+                anyhow::ensure!(nth > 0, "the payment chain's RPC is down");
+                Ok(U256::from(PAID))
+            }
+        }),
+    }) as Arc<dyn PoolOpener>;
+    let (origin, engine, _engine_tmp) = build_origin_with_timeout(
+        &ep_b,
+        DhtNodeId::from_bytes(*fresh_key().public().as_bytes()),
+        hash,
+        buyer,
+        &local_rep,
+        &b_metrics,
+        vec![DhtNodeId::from_bytes(*a_id.as_bytes())],
+        Duration::from_secs(20),
+        Duration::from_secs(20),
+        0,
+    )
+    .await;
+
+    let first = pull(&origin, hash)
+        .await
+        .map_err(|e| anyhow::anyhow!("the first pull: {e}"))?;
+    anyhow::ensure!(
+        matches!(first, Pulled::Missed),
+        "nothing settles the upstream's claim, so the pull ends"
+    );
+    anyhow::ensure!(reads.load(Ordering::SeqCst) == 1, "one failed read");
+    assert_counter(&b_metrics, "node_pull_pool_wedged_total", 0)?;
+    assert_counter(&b_metrics, "node_pull_voucher_rejected_total", 0)?;
+    anyhow::ensure!(
+        (local_rep.score(a_eth.address()) - 0.5).abs() < f64::EPSILON,
+        "the upstream is not scored, got {}",
+        local_rep.score(a_eth.address())
+    );
+
+    let second = pull(&origin, hash)
+        .await
+        .map_err(|e| anyhow::anyhow!("the second pull: {e}"))?;
+    anyhow::ensure!(
+        matches!(second, Pulled::Filled)
+            && support::fetch_blob(&engine, hash).await?.as_ref() == payload.as_slice(),
+        "the next pull asks the same upstream again and fills"
+    );
+    anyhow::ensure!(
+        reads.load(Ordering::SeqCst) == 2,
+        "it reads the chain again"
+    );
+    anyhow::ensure!(
+        progress_log(&recorded)?
+            .last()
+            .is_some_and(|(_, _, amount)| *amount > U256::from(PAID)),
+        "the lane resumes at what the chain paid"
     );
     shutdown([task_a], [&ep_b, &ep_a]).await?;
     Ok(())
@@ -12482,6 +12640,7 @@ impl PoolOpener for FundingOpener {
             prior_amount,
             client_binding: None,
             capability: None,
+            paid_reader: None,
         })
     }
 
@@ -14054,6 +14213,7 @@ async fn a_client_reads_not_found_when_every_source_is_above_the_ceiling() -> Re
                 &binding_dom(),
             )?),
             capability: None,
+            paid_reader: None,
         };
         let refused = decdn_client::stream_fetch(
             &client_ep,

@@ -35,9 +35,9 @@
 //!   hole, so the next leg opens there and re-delivers the present bytes after
 //!   it (`ingest_stream` re-writes them idempotently), paying for them again —
 //!   a bounded over-pay, never an under-pay.
-//! - **Reseed** (wallet-less resync, #1481): an authenticated
-//!   [`WatermarkBundle`] that ADVANCES our committed watermark is a healable
-//!   desync — the driver reseeds the ledger
+//! - **Reseed** (#1481): an authenticated [`WatermarkBundle`] that ADVANCES our
+//!   committed watermark, or a payment the chain shows behind an unproven
+//!   `AmountRegression`, is a healable desync — the driver reseeds the ledger
 //!   ([`PoolLedger::reseed`]) and retries. This is driver-owned, NOT a
 //!   [`PaceDecision`] — the reseed check runs ahead of pacing, the same ordering
 //!   the node's own miss-pull policy uses.
@@ -79,8 +79,7 @@ use crate::pacer::{DownstreamFrontier, PaceDecision, PaceState};
 use crate::source::{BlobSource, IngestEnd, IngestStore};
 use crate::{
     MAX_RESUME_ATTEMPTS, Pacer, PoolContext, PoolLedger, UpstreamPullHeader,
-    UpstreamVoucherRejected, heal_watermark_desync, reject_empty_claim_for_nonempty_root,
-    rejection_watermark,
+    UpstreamVoucherRejected, heal_rejection, reject_empty_claim_for_nonempty_root, rejection_proof,
 };
 
 /// The shared pool cannot fund the next voucher: its remaining deposit is below
@@ -1122,6 +1121,9 @@ where
                     cb(position, total_bytes);
                 };
 
+                // Where the lane stands before the leg's first proof, for the
+                // heal of a rejection the node does not prove.
+                let mark = ledger.leg_mark();
                 // One paid leg: open -> stream into the store -> drain the pull.
                 let leg: anyhow::Result<()> = match source.open(hash, aligned.clone()).await {
                     Ok((header, mut reader)) => {
@@ -1187,18 +1189,23 @@ where
                 if let Err(err) = leg {
                     // The heal reads the shared context. The guard is held only
                     // across the synchronous read, never across the heal's `.await`.
-                    let watermark = {
+                    let proof = {
                         let guard = ctx
                             .lock()
                             .map_err(|_| anyhow::anyhow!("pool context lock poisoned"))?;
-                        rejection_watermark(&err, &guard)
+                        rejection_proof(&err, &guard)
                     };
 
                     // 1. Desync heal (driver-owned, NOT a PaceDecision): an
                     //    authenticated bundle that ADVANCES our committed
                     //    watermark means the node holds a voucher we lost — heal
                     //    the ledger and retry. A trailing-proof bundle our
-                    //    ledger already covers retries as it is. A heal past the resume budget still leaves the
+                    //    ledger already covers retries as it is. An
+                    //    `AmountRegression` with no bundle heals the same way
+                    //    when the chain shows a payment past what this leg's
+                    //    first proof can have stated. If that read fails, the
+                    //    rejection says nothing about the source: it is marked
+                    //    `ChainReadFailed`. A heal past the resume budget still leaves the
                     //    ledger where the node holds it, but this source kept
                     //    rejecting after each heal: mark the rejection
                     //    `HealExhausted`, so the source cools rather than the
@@ -1206,8 +1213,11 @@ where
                     //    bare and falls through to step 2. Only a lane-watermark
                     //    reason is marked (`scopes_to_source`): a spending-cap
                     //    rejection stays a funding rejection.
-                    let healed = match watermark {
-                        Some(watermark) => heal_watermark_desync(&err, watermark, ledger).await,
+                    let healed = match proof {
+                        Some(proof) => match heal_rejection(&err, proof, mark, ledger).await {
+                            Ok(healed) => healed,
+                            Err(unread) => return Err(err.context(unread)),
+                        },
                         None => None,
                     };
                     let past_budget = counters.resume_attempts >= MAX_RESUME_ATTEMPTS;

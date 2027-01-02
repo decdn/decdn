@@ -226,9 +226,10 @@ impl ClientHandler {
     /// `lane_key` on the accepted pool `deployment` (ADR 003 § Pool solvency,
     /// § Capability delegation): the pool status, capability verification,
     /// the signer's authorization for a requester that holds a lane or a
-    /// verified grant, a closing pool, then the grant's lane registration, the lane, and the expiry margin of the lane
-    /// or, with no lane, of the grant. A refused request registers no lane and
-    /// raises no lane's terms.
+    /// verified grant, a closing pool, then the grant's lane registration, at
+    /// what the chain paid on a lane this node holds no record of, the lane, and
+    /// the expiry margin of the lane or, with no lane, of the grant. A refused
+    /// request registers no lane and raises no lane's terms.
     /// Returns what they read, or the refusal.
     ///
     /// With no pool view wired for `deployment` (dev/test) the pool gates pass
@@ -326,6 +327,7 @@ impl ClientHandler {
         // below. A read fault with no earlier registered read refuses as
         // unconfirmed, never as an exhausted cap.
         let mut unregistered = false;
+        let mut signer_has_spent = false;
         if let (Some(view), Some(signer)) = (pool_view, verified_client)
             && proven
         {
@@ -339,6 +341,8 @@ impl ClientHandler {
                 return Err(reason);
             }
             unregistered = matches!(auth, Some(SignerAuthorization::Unregistered));
+            signer_has_spent =
+                matches!(auth, Some(SignerAuthorization::Registered { spent, .. }) if spent > 0);
         }
         // The lane keeps its own capability, so this node lands that one, and
         // its issuer can be revoked since the lane took it.
@@ -367,7 +371,23 @@ impl ClientHandler {
         // still register, so the request must present one, also on a lane this
         // node holds: the issuer of the lane's own capability can be revoked
         // since the lane took it.
-        if let Some(grant) = grant {
+        if let Some(mut grant) = grant {
+            // A lane this node holds no record of starts at what the chain paid
+            // on it, so that amount is no credit here. The pool has paid no
+            // lane of a signer that has spent nothing. The
+            // signer read can be one refresh interval old, and it cannot hide a
+            // payment: only this node redeems its lanes, and while the pool is
+            // open it drops no lane whose voucher it redeemed.
+            if held_lane.is_none()
+                && signer_has_spent
+                && let Some(view) = pool_view
+            {
+                let paid = view
+                    .lane_paid(grant.key(), priority)
+                    .await
+                    .ok_or(ServeRejectReason::PoolUnconfirmed)?;
+                grant.start_at_paid(alloy::primitives::U256::from(paid));
+            }
             self.register_grant(deployment, grant).await;
         }
 

@@ -73,8 +73,10 @@ fn a_swap_renews_the_lanes_on_its_key_and_pool() {
         (&other_pool, true, 1_000),
     ] {
         assert_eq!(slot.is_stale(ctx), stale);
+        let lane = ctx.lock().unwrap().lane();
         slot.renew(ctx);
         let ctx = ctx.lock().unwrap();
+        assert_eq!(ctx.lane(), lane, "the lane its ledger pays on stays");
         let presented = ctx.capability.as_ref().unwrap();
         assert_eq!(presented.capability.spending_cap, cap);
     }

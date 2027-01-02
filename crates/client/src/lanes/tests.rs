@@ -35,6 +35,7 @@ fn ctx_with_deposit(
         prior_amount: U256::ZERO,
         client_binding: binding,
         capability: None,
+        paid_reader: None,
     }
 }
 
@@ -281,6 +282,7 @@ async fn two_entries_on_one_provider_share_one_connection() -> anyhow::Result<()
         prior_amount: U256::ZERO,
         client_binding: None,
         capability: None,
+        paid_reader: None,
     };
     let ledger = Arc::new(ctx.new_ledger());
     let ctx = Arc::new(Mutex::new(ctx));
@@ -470,6 +472,7 @@ fn lane_wm(pool: u8, provider: u8, prior: u64, bytes: u64, amount: u64) -> LaneW
             bytes: U256::from(bytes),
             amount: U256::from(amount),
         },
+        held: U256::ZERO,
     }
 }
 
@@ -484,6 +487,7 @@ fn multi_lane_watermarks_pair_each_lane_with_its_own_key() {
     let swapped = Address::repeat_byte(0x6F);
     let mut lanes = [lane_wm(1, 0xA1, 0, 100, 200), lane_wm(1, 0xB2, 0, 300, 400)];
     lanes[1].signer = swapped;
+    lanes[1].held = U256::from(150u64);
     let out = super::multi_lane_watermarks(&lanes);
     assert_eq!(out.len(), 2);
 
@@ -506,6 +510,8 @@ fn multi_lane_watermarks_pair_each_lane_with_its_own_key() {
         Some((U256::from(300u64), U256::from(400u64))),
         "lane B carries lane B's cumulative"
     );
+    assert_eq!(out[0].1.held(), U256::ZERO);
+    assert_eq!(out[1].1.held(), U256::from(150u64));
 }
 
 /// A multi-source lane settles at its ARMED cumulative, never at `committed`.

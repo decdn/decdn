@@ -253,24 +253,11 @@ impl BuyerPoolStore for RedbBuyerPoolStore {
         owner: Address,
         pool_id: PoolId,
         lane: LaneKey,
-        bytes: U256,
-        amount: U256,
+        totals: BuyerLaneProgress,
+        held: U256,
     ) -> Result<AdvanceOutcome, StoreError> {
         self.table()
-            .advance_progress(deployment, owner, pool_id, lane, bytes, amount)
-    }
-
-    fn seed_progress(
-        &self,
-        deployment: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: LaneKey,
-        bytes: U256,
-        amount: U256,
-    ) -> Result<AdvanceOutcome, StoreError> {
-        self.table()
-            .seed_progress(deployment, owner, pool_id, lane, bytes, amount)
+            .advance_progress(deployment, owner, pool_id, lane, totals, held)
     }
 
     fn add_deposit(

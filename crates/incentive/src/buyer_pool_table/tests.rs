@@ -214,11 +214,11 @@ fn open_empty_store_returns_no_entries() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A lane seeded from chain on an adopted row takes its watermark out of
-/// the redeemed spend no lane accounts for, once: a second seed of the same
-/// lane only advances it.
+/// The part of a lane's amount that its payer did not pay itself leaves the
+/// adopted row's redeemed spend once. A repeated write moves nothing, and a
+/// later takeover moves only what it adds over the recorded amount.
 #[test]
-fn seed_progress_moves_a_new_lanes_watermark_out_of_the_redeemed_spend() -> anyhow::Result<()> {
+fn a_taken_over_amount_leaves_the_redeemed_spend_once() -> anyhow::Result<()> {
     let (_d, db) = db()?;
     let base = state(1);
     let s = BuyerPoolState::hydrate(
@@ -236,29 +236,36 @@ fn seed_progress_moves_a_new_lanes_watermark_out_of_the_redeemed_spend() -> anyh
         signer: Address::repeat_byte(0x61),
         provider: Address::repeat_byte(0x71),
     };
-    let seed = |amount: u64| {
-        tbl(&db).seed_progress(
+    let tracked = s.committed_amount();
+    // (amount, held, redeemed elsewhere after the write)
+    for (amount, held, elsewhere) in [
+        (70u64, 60u64, 40u64), // resumes at 60 and pays 10
+        (70, 60, 40),          // the same write again
+        (80, 60, 40),          // pays 10 more
+        (95, 90, 30),          // resumes at 90, 10 above the record
+    ] {
+        let outcome = tbl(&db).advance_progress(
             DEPLOYMENT,
             s.owner,
             s.pool_id,
             lane,
-            U256::from(amount * 1000),
-            U256::from(amount),
-        )
-    };
-    anyhow::ensure!(matches!(seed(60)?, AdvanceOutcome::Advanced));
-    let row = tbl(&db)
-        .get_by_pool_id(DEPLOYMENT, s.pool_id)?
-        .ok_or_else(|| anyhow::anyhow!("row"))?;
-    anyhow::ensure!(row.redeemed_elsewhere() == U256::from(40u64));
-    let base = s.committed_amount();
-    anyhow::ensure!(row.pool_spend() == base + U256::from(100u64));
-    anyhow::ensure!(matches!(seed(70)?, AdvanceOutcome::Advanced));
-    let row = tbl(&db)
-        .get_by_pool_id(DEPLOYMENT, s.pool_id)?
-        .ok_or_else(|| anyhow::anyhow!("row"))?;
-    anyhow::ensure!(row.redeemed_elsewhere() == U256::from(40u64));
-    anyhow::ensure!(row.pool_spend() == base + U256::from(110u64));
+            BuyerLaneProgress {
+                last_bytes: U256::from(amount * 1000),
+                last_amount: U256::from(amount),
+            },
+            U256::from(held),
+        )?;
+        anyhow::ensure!(matches!(outcome, AdvanceOutcome::Advanced));
+        let row = tbl(&db)
+            .get_by_pool_id(DEPLOYMENT, s.pool_id)?
+            .ok_or_else(|| anyhow::anyhow!("row"))?;
+        anyhow::ensure!(
+            row.redeemed_elsewhere() == U256::from(elsewhere),
+            "{amount} of which {held}: {}",
+            row.redeemed_elsewhere()
+        );
+        anyhow::ensure!(row.pool_spend() == tracked + U256::from(amount + elsewhere));
+    }
     Ok(())
 }
 
@@ -549,8 +556,11 @@ fn advance_progress_cannot_regress_committed_watermark() -> anyhow::Result<()> {
         s.owner,
         s.pool_id,
         lane,
-        progress.last_bytes,
-        progress.last_amount - U256::from(1u64),
+        BuyerLaneProgress {
+            last_bytes: progress.last_bytes,
+            last_amount: progress.last_amount - U256::from(1u64),
+        },
+        U256::ZERO,
     )?;
     anyhow::ensure!(
         matches!(outcome, AdvanceOutcome::Regressed(_)),
@@ -584,8 +594,11 @@ fn advance_and_deposit_guard_on_pool_and_owner() -> anyhow::Result<()> {
             ghost.owner,
             ghost.pool_id,
             ghost_lane,
-            U256::from(1u64),
-            U256::from(1u64),
+            BuyerLaneProgress {
+                last_bytes: U256::from(1u64),
+                last_amount: U256::from(1u64)
+            },
+            U256::ZERO
         )? == AdvanceOutcome::UnknownPool
     );
     anyhow::ensure!(
@@ -616,8 +629,11 @@ fn advance_and_deposit_guard_on_pool_and_owner() -> anyhow::Result<()> {
             absent.owner,
             absent.pool_id,
             absent_lane,
-            U256::from(1u64),
-            U256::from(1u64),
+            BuyerLaneProgress {
+                last_bytes: U256::from(1u64),
+                last_amount: U256::from(1u64)
+            },
+            U256::ZERO
         )? == AdvanceOutcome::UnknownPool,
         "advance_progress on an absent row of an existing table"
     );
@@ -633,8 +649,11 @@ fn advance_and_deposit_guard_on_pool_and_owner() -> anyhow::Result<()> {
             s.owner,
             OTHER_POOL,
             lane,
-            U256::from(99u64),
-            U256::from(99u64),
+            BuyerLaneProgress {
+                last_bytes: U256::from(99u64),
+                last_amount: U256::from(99u64)
+            },
+            U256::ZERO
         )? == AdvanceOutcome::PoolMismatch
     );
     anyhow::ensure!(
@@ -675,8 +694,11 @@ fn no_row_ops_do_not_create_the_table() -> anyhow::Result<()> {
             s.owner,
             s.pool_id,
             lane,
-            U256::from(1u64),
-            U256::from(1u64),
+            BuyerLaneProgress {
+                last_bytes: U256::from(1u64),
+                last_amount: U256::from(1u64)
+            },
+            U256::ZERO
         )? == AdvanceOutcome::UnknownPool
     );
     anyhow::ensure!(table_absent(&db)?, "advance_progress created the table");
@@ -761,8 +783,11 @@ fn advance_and_deposit_survive_reopen() -> anyhow::Result<()> {
                 s.owner,
                 s.pool_id,
                 lane,
-                progress.last_bytes + U256::from(3_000u64),
-                progress.last_amount + U256::from(30u64),
+                BuyerLaneProgress {
+                    last_bytes: progress.last_bytes + U256::from(3_000u64),
+                    last_amount: progress.last_amount + U256::from(30u64)
+                },
+                U256::ZERO
             )? == AdvanceOutcome::Advanced
         );
         anyhow::ensure!(
@@ -838,8 +863,11 @@ fn concurrent_top_up_and_progress_preserve_both() -> anyhow::Result<()> {
                 owner,
                 pool_id,
                 lane,
-                U256::from(i) * U256::from(1_024u64),
-                U256::from(i) * U256::from(10u64),
+                BuyerLaneProgress {
+                    last_bytes: U256::from(i) * U256::from(1_024u64),
+                    last_amount: U256::from(i) * U256::from(10u64),
+                },
+                U256::ZERO,
             )?;
             anyhow::ensure!(
                 outcome == AdvanceOutcome::Advanced,
@@ -1033,8 +1061,11 @@ fn same_pool_id_on_two_deployments_does_not_collide() -> anyhow::Result<()> {
             here.owner,
             here.pool_id,
             lane,
-            U256::from(9u64),
-            U256::from(9u64)
+            BuyerLaneProgress {
+                last_bytes: U256::from(9u64),
+                last_amount: U256::from(9u64)
+            },
+            U256::ZERO
         )? == AdvanceOutcome::Advanced
     );
     anyhow::ensure!(

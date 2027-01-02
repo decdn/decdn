@@ -393,13 +393,16 @@ pub(crate) fn self_owned_open_ctx(
 pub struct ProgressWrite {
     /// The lane's new cumulative totals.
     totals: BuyerLaneProgress,
+    /// The part of the amount that the lane's ledger did not pay.
+    held: U256,
 }
 
 impl ProgressWrite {
-    /// The write that advances a lane to `totals`.
+    /// The write that advances a lane to `totals`, of which the lane's ledger
+    /// did not pay `held` ([`VoucherProgress::held`]).
     #[must_use]
-    pub const fn new(totals: BuyerLaneProgress) -> Self {
-        Self { totals }
+    pub const fn new(totals: BuyerLaneProgress, held: U256) -> Self {
+        Self { totals, held }
     }
 
     /// The write `progress` calls for, or `None` when it did not advance past
@@ -407,10 +410,11 @@ impl ProgressWrite {
     #[must_use]
     pub fn of(progress: &VoucherProgress) -> Option<Self> {
         progress.advanced().map(|(last_bytes, last_amount)| {
-            Self::new(BuyerLaneProgress {
+            let totals = BuyerLaneProgress {
                 last_amount,
                 last_bytes,
-            })
+            };
+            Self::new(totals, progress.held())
         })
     }
 
@@ -442,8 +446,8 @@ impl ProgressWrite {
                 owner,
                 lane.pool_id,
                 lane,
-                self.totals.last_bytes,
-                self.totals.last_amount,
+                self.totals,
+                self.held,
             ),
             WatermarkRow::Delegated(deployment) => {
                 store.advance_delegate_progress(deployment, lane, self.totals)

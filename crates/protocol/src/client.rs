@@ -1350,8 +1350,9 @@ pub enum VoucherRejectReason {
     /// a capability voucher scoped to one node redeemed against another.
     WrongProvider,
     /// Cumulative amount regressed, and the lane holds too little unclaimed
-    /// money for the bytes the proof assigns to its stream.
-    /// `PoolError::AmountRegression`.
+    /// money for the bytes the proof assigns to its stream. With no bundle, the
+    /// node knows only what the chain paid on the lane, and the payer checks that
+    /// on the chain itself. `PoolError::AmountRegression`.
     AmountRegression,
     /// The signer's remaining spending cap is exhausted — the voucher amount
     /// exceeds what the capability has left to spend (`cap − spent`).

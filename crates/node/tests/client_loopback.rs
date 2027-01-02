@@ -285,6 +285,7 @@ fn pool_context(
         prior_amount: U256::ZERO,
         client_binding: Some(binding),
         capability: None,
+        paid_reader: None,
     }
 }
 
@@ -303,6 +304,7 @@ fn unbound_context(client_signer: Arc<PrivateKeySigner>, deposit: U256) -> PoolC
         prior_amount: U256::ZERO,
         client_binding: None,
         capability: None,
+        paid_reader: None,
     }
 }
 
@@ -4216,6 +4218,156 @@ async fn a_process_that_exits_before_its_last_persist_heals_in_one_rejection() -
     );
 
     shutdown([server_task], [&client_ep, &server_ep]).await?;
+    Ok(())
+}
+
+/// A lane neither side holds a voucher for: the node starts it at what the chain
+/// paid, and the payer at zero. The node rejects the first voucher and proves
+/// nothing, the payer reads the chain once, and the fetch completes. The node's
+/// claim is then the paid amount plus what the fetch costs, as an undisturbed
+/// fetch of the same blob prices it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lane_neither_side_recorded_resumes_at_what_the_chain_paid() -> anyhow::Result<()> {
+    const PAID: u64 = 250_000;
+    let payload: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+
+    let mut owed = Vec::new();
+    for paid in [0, PAID] {
+        let (store, signer, deposit) = seeded_store()?;
+        let mut lane = store
+            .get(lane_key(signer.address()))?
+            .ok_or_else(|| anyhow::anyhow!("the seeded lane"))?;
+        lane.start_at_paid(U256::from(paid));
+        store.record(&lane)?;
+        let (target, _server_eth, server_ep, server_task, metrics) =
+            spawn_handler_server_with_metrics(cache.clone(), Arc::clone(&store), RATE_PER_MB, 16)
+                .await?;
+        let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
+        let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = Arc::clone(&reads);
+        let ctx = pool_context(&client_ep, signer, deposit).with_paid_reader(
+            decdn_client::PaidReader::from_fn(move |_lane| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move { Ok(U256::from(paid)) }
+            }),
+        );
+        let got = stream_fetch(
+            &client_ep,
+            target,
+            &ctx,
+            &stream_domain(),
+            *hash.as_bytes(),
+            0,
+            now_us(),
+            Duration::from_secs(15),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("paid {paid}: {e:#}"))?;
+        anyhow::ensure!(got.as_ref() == payload.as_slice(), "paid {paid}: the blob");
+        let rejections = u64::from(paid > 0);
+        anyhow::ensure!(
+            counter(&metrics, "decdn_serve_stream_voucher_rejected_total")? == rejections
+                && reads.load(std::sync::atomic::Ordering::SeqCst) == rejections,
+            "paid {paid}: one rejection and one read, and neither on a lane never paid"
+        );
+        shutdown([server_task], [&client_ep, &server_ep]).await?;
+        owed.extend(store.load_all()?.first().map(LaneState::owed));
+    }
+    let [undisturbed, resumed] = owed.as_slice() else {
+        anyhow::bail!("both fetches leave their lane: {owed:?}");
+    };
+    anyhow::ensure!(
+        *resumed == *undisturbed + U256::from(PAID),
+        "the resumed lane pays the fetch on top of {PAID}: {resumed} vs {undisturbed}"
+    );
+    Ok(())
+}
+
+/// A payer process that runs on while the node loses its record. Its lane meters a
+/// live chain, whose reveals the node redeemed in part before it lost them. The
+/// payer's next stream states the signed anchor again, which is less than the
+/// chain paid, though the lane claims more. One rejection and one chain read
+/// bring it to a new root over its whole claim, and the node then holds that
+/// claim and the price of the fetch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_chain_outlives_the_nodes_record_of_it() -> anyhow::Result<()> {
+    use decdn_client::{EpochAction, Metered};
+    const ANCHOR: u64 = 250_000;
+
+    let payload: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    let (store, signer, deposit) = seeded_store()?;
+    let ledger = Arc::new(PoolLedger::new(Cumulative {
+        bytes: U256::ZERO,
+        amount: U256::from(ANCHOR),
+    }));
+    ledger
+        .issue(0, RATE_PER_MB, EpochAction::Open, |_n, _c| async { Ok(()) })
+        .await?;
+    let lost_root = ledger.chain_root();
+    for _ in 0..4 {
+        let metered = ledger.meter(lost_root, |_r| async { Ok(()) }).await?;
+        anyhow::ensure!(matches!(metered, Metered::Released(_)), "a reveal is out");
+    }
+    let claim = ledger.settlement().amount;
+    let paid = U256::from(ANCHOR + 1);
+    anyhow::ensure!(paid < claim, "the chain paid a part of the live chain");
+
+    let mut lane = store
+        .get(lane_key(signer.address()))?
+        .ok_or_else(|| anyhow::anyhow!("the seeded lane"))?;
+    lane.start_at_paid(paid);
+    store.record(&lane)?;
+    let (target, _server_eth, server_ep, server_task, metrics) =
+        spawn_handler_server_with_metrics(cache, Arc::clone(&store), RATE_PER_MB, 16).await?;
+    let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
+    let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counted = Arc::clone(&reads);
+    let ctx = pool_context(&client_ep, signer, deposit).with_paid_reader(
+        decdn_client::PaidReader::from_fn(move |_lane| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move { Ok(paid) }
+        }),
+    );
+    let domain = stream_domain();
+    for fetch in ["first", "second"] {
+        let got = stream_fetch_shared(
+            &client_ep,
+            target.clone(),
+            &ctx,
+            &ledger,
+            &domain,
+            *hash.as_bytes(),
+            0,
+            now_us(),
+            PullDeadlines::whole_transfer(Duration::from_secs(15)),
+            0,
+            decdn_protocol::MAX_RATE_PER_MB,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("the {fetch} fetch: {e:#}"))?;
+        anyhow::ensure!(got.as_ref() == payload.as_slice(), "the {fetch} fetch");
+    }
+    anyhow::ensure!(
+        counter(&metrics, "decdn_serve_stream_voucher_rejected_total")? == 1
+            && reads.load(std::sync::atomic::Ordering::SeqCst) == 1,
+        "one rejection and one read heal the lane for good"
+    );
+    anyhow::ensure!(
+        ledger.chain_root() != lost_root,
+        "the lane is on a new root"
+    );
+    shutdown([server_task], [&client_ep, &server_ep]).await?;
+    let owed = store
+        .load_all()?
+        .first()
+        .map(LaneState::owed)
+        .ok_or_else(|| anyhow::anyhow!("no persisted lane"))?;
+    anyhow::ensure!(
+        owed == ledger.settlement().amount && owed > claim,
+        "the node holds the payer's whole claim again: {owed}, from {claim}"
+    );
     Ok(())
 }
 

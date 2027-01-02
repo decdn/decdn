@@ -17,7 +17,7 @@ use alloy::dyn_abi::Eip712Domain;
 use alloy::primitives::{Address, U256};
 use alloy::signers::local::PrivateKeySigner;
 use anyhow::Context as _;
-use decdn_incentive::buyer_pool::{AdvanceOutcome, BuyerPoolState, BuyerPoolStore};
+use decdn_incentive::buyer_pool::{BuyerPoolState, BuyerPoolStore};
 use decdn_incentive::payment_pool::{PaymentPool, newest_solvent_owned_pool};
 use decdn_incentive::tx::RECEIPT_TIMEOUT;
 use decdn_incentive::{CapabilityGrant, Deployment, LaneKey, PoolId, operator_registry_domain};
@@ -34,7 +34,7 @@ use crate::fault::PoolOpenRefused;
 use crate::lanes::LaneDeps;
 use crate::session::{ChainAdoption, DepositPolicy, GovernanceChain, PoolOpen};
 use crate::source::{Funder, Settled, SourceFuture};
-use crate::{NoAffordableSource, PoolContext, PoolLedger, PoolReplaced, Recovery};
+use crate::{NoAffordableSource, PaidReader, PoolContext, PoolLedger, PoolReplaced, Recovery};
 
 /// A pool status as the operator reads it.
 const fn status_label(status: PaymentPool::Status) -> &'static str {
@@ -186,16 +186,13 @@ pub(crate) async fn lock_unless_ended<'a>(
 pub(crate) struct LaneSpend {
     /// The pool's spend on every other lane, as the build saw it.
     pub(crate) outside: U256,
-    /// The amount the lane resumes from.
+    /// The amount the lane resumes from: what the pool row records for it, zero
+    /// when the row holds no record.
     pub(crate) prior: U256,
-    /// Whether the pool row recorded the lane before this build seeded it from
-    /// chain, so that an earlier lane's `outside` counts its prior.
-    pub(crate) recorded: bool,
-    /// Whether `outside` includes redeemed spend no tracked lane accounts for
-    /// ([`BuyerPoolState::redeemed_elsewhere`], from an adopted row's
-    /// `totalRedeemed`), which counts the watermark of every lane the row has
-    /// not seeded.
-    pub(crate) from_chain: bool,
+    /// The part of `outside` that is redeemed spend no tracked lane accounts for
+    /// ([`BuyerPoolState::redeemed_elsewhere`]). It holds what the chain paid on
+    /// every lane the row does not record.
+    pub(crate) elsewhere: U256,
 }
 
 /// The pool's spend as a run's lanes join it.
@@ -204,8 +201,9 @@ struct RunSpend {
     /// The spend on lanes the run does not drive. `None` until the first lane
     /// joins.
     baseline: Option<U256>,
-    /// Whether the first lane's `outside` came from the chain.
-    from_chain: bool,
+    /// The part of `baseline` that no tracked lane accounts for
+    /// ([`LaneSpend::elsewhere`]).
+    elsewhere: U256,
     /// Every ledger each joined lane has paid through. A lane rebuilt with a
     /// fresh ledger keeps its earlier ones: vouchers on a lane are cumulative,
     /// so the lane's spend is the largest of them.
@@ -264,8 +262,7 @@ impl RunFunding {
     /// Record that `lane` joins the run, paying through `ledger`.
     ///
     /// The first lane sets the baseline to its `outside`. Each later lane
-    /// moves its prior out of the baseline when the baseline counts it: when
-    /// the row recorded the lane, or when the baseline came from the chain. Its
+    /// moves its prior, which the baseline counts, out of the baseline: its
     /// ledger counts that amount from now on. A lane that has joined before
     /// only adds `ledger`, if it is a new one.
     pub(crate) fn join_lane(&self, lane: LaneKey, spend: LaneSpend, ledger: &Arc<PoolLedger>) {
@@ -279,29 +276,40 @@ impl RunFunding {
         run.lanes.insert(lane, vec![Arc::clone(ledger)]);
         run.baseline = Some(match run.baseline {
             None => {
-                run.from_chain = spend.from_chain;
+                run.elsewhere = spend.elsewhere;
                 spend.outside
             }
-            Some(baseline) if spend.recorded || run.from_chain => {
-                baseline.saturating_sub(spend.prior)
-            }
-            Some(baseline) => baseline,
+            Some(baseline) => baseline.saturating_sub(spend.prior),
         });
     }
 
     /// The pool's spend across every lane: the baseline plus each joined
     /// lane's committed amount. `None` before any lane joins.
+    ///
+    /// A lane that healed counts an amount it did not pay, which the baseline
+    /// counts too while it holds redeemed spend no lane accounts for. That
+    /// amount leaves the baseline, so it counts once.
+    ///
+    /// A lower bound. An amount healed from the payer's own voucher can hold
+    /// value the node has not redeemed, which the baseline never counted. It
+    /// leaves the baseline all the same, so the figure can be low by that value
+    /// until the node redeems it. The recovery step counts at least the chain's
+    /// `totalRedeemed` as spent ([`PoolFunder::owned_view`]).
     pub(crate) fn pool_spent(&self) -> Option<U256> {
         let run = self.spend.lock().unwrap_or_else(PoisonError::into_inner);
         let baseline = run.baseline?;
-        Some(run.lanes.values().fold(baseline, |total, ledgers| {
-            let lane = ledgers
-                .iter()
-                .map(|ledger| ledger.committed().amount)
-                .max()
-                .unwrap_or(U256::ZERO);
-            total.saturating_add(lane)
-        }))
+        let (lanes, healed) =
+            run.lanes
+                .values()
+                .fold((U256::ZERO, U256::ZERO), |(lanes, healed), ledgers| {
+                    let (lane, jump) = ledgers.iter().map(|l| l.committed_and_healed()).fold(
+                        (U256::ZERO, U256::ZERO),
+                        |(lane, jump), (committed, healed)| (lane.max(committed), jump.max(healed)),
+                    );
+                    (lanes.saturating_add(lane), healed.saturating_add(jump))
+                });
+        let moved = healed.min(run.elsewhere);
+        Some(baseline.saturating_sub(moved).saturating_add(lanes))
     }
 
     /// Refuse an `openPool` or `topUp` once the run's handle holds an
@@ -1043,7 +1051,7 @@ pub(crate) async fn build_ctx_for_fetch<P>(
     ended: &CancellationToken,
 ) -> anyhow::Result<(PoolContext, Option<LaneSpend>)>
 where
-    P: alloy::providers::Provider + Clone,
+    P: alloy::providers::Provider + Clone + 'static,
 {
     match keys {
         LaneKeys::Delegated { signer, grant } => build_delegated_pool_ctx(
@@ -1078,7 +1086,7 @@ async fn build_pool_ctx<P>(
     ended: &CancellationToken,
 ) -> anyhow::Result<(PoolContext, LaneSpend)>
 where
-    P: alloy::providers::Provider + Clone,
+    P: alloy::providers::Provider + Clone + 'static,
 {
     let (ctx, spend) = open_or_reuse_pool(
         deps.store.as_ref(),
@@ -1122,9 +1130,10 @@ where
 /// contract). The lane resumes from the store's delegate lane for
 /// `(pool, this signer, provider)` on this deployment
 /// ([`BuyerPoolStore::delegate_lanes`]); a delegate that has never streamed this
-/// lane starts at zero. The ADR 005 client binding is attached the same as the
-/// self-owned path: the delegate signs it, so the serving node can tie the
-/// request to the delegate's lane.
+/// lane starts at zero, and heals as a self-owned one does ([`PaidReader`]).
+/// The ADR 005 client binding is attached the same as the self-owned path: the
+/// delegate signs it, so the serving node can tie the request to the delegate's
+/// lane.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn build_delegated_pool_ctx<P>(
     store: &dyn BuyerPoolStore,
@@ -1137,7 +1146,7 @@ pub(crate) async fn build_delegated_pool_ctx<P>(
     grant: &CapabilityGrant,
 ) -> anyhow::Result<PoolContext>
 where
-    P: alloy::providers::Provider + Clone,
+    P: alloy::providers::Provider + Clone + 'static,
 {
     let self_address = signer.address();
     let signed_capability = grant.to_signed_capability();
@@ -1189,7 +1198,8 @@ where
     );
     let ctx = PoolContext::for_pool(&state, Arc::clone(signer), voucher_dom.clone())
         .with_provider(provider, prior_bytes, prior_amount)
-        .with_capability(signed_capability);
+        .with_capability(signed_capability)
+        .with_paid_reader(PaidReader::new(contract));
     attach_client_binding(ctx, governance, endpoint)
 }
 
@@ -1250,7 +1260,7 @@ where
             format!("read PaymentPool.usdc() while adopting live pool {pool_id}")
         })?;
     // The row has no lanes to account for what the pool already paid out, so it
-    // keeps `totalRedeemed`, less what each lane it seeds takes over.
+    // keeps `totalRedeemed`, less what each lane takes over as it heals.
     let state = BuyerPoolState::adopt(
         pool_id,
         deployment,
@@ -1273,35 +1283,6 @@ where
          second one"
     );
     Ok(Some(state))
-}
-
-/// The `(bytes, amount)` watermark a lane with no local record resumes from: the
-/// chain's paid amount for `lane`, over zero bytes, for which the chain keeps no
-/// count.
-///
-/// It reflects redeemed vouchers only, so a provider that holds a voucher is
-/// ahead of it. That gap repairs itself inside the fetch: the
-/// provider answers the first stale proof that its lane headroom cannot pay
-/// with that watermark (the wallet-less resume, #1946), and the driver reseeds
-/// from it — unless the resume budget is spent, where the fetch fails. Resuming below the chain
-/// watermark has no such repair: every voucher at or below it redeems nothing
-/// on chain, whatever the provider does.
-async fn lane_watermark<P>(
-    contract: &PaymentPool::PaymentPoolInstance<P>,
-    lane: LaneKey,
-) -> anyhow::Result<(U256, U256)>
-where
-    P: alloy::providers::Provider + Clone,
-{
-    let paid = contract
-        .getWatermark(lane.pool_id, lane.signer, lane.provider)
-        .call()
-        .await
-        .context(
-            "could not read this lane's on-chain watermark, so refusing to resume it from zero, \
-             where it would stream bytes the provider cannot cash",
-        )?;
-    Ok((U256::ZERO, U256::from(paid)))
 }
 
 /// The pool this buy reuses, if any, and what that pool has already paid out
@@ -1328,7 +1309,7 @@ where
 /// remaining USDC cannot cover it.
 ///
 /// An adopted row carries the pool's `totalRedeemed` as
-/// [`BuyerPoolState::redeemed_elsewhere`], and keeps the part no seeded lane
+/// [`BuyerPoolState::redeemed_elsewhere`], and keeps the part no lane
 /// has taken over on every later run.
 /// The row has no lanes to account for what the pool paid out before
 /// adoption, and without it the refill decision reads a pool other lanes
@@ -1521,71 +1502,6 @@ fn forget_unknown_pool(store: &dyn BuyerPoolStore, state: &BuyerPoolState) {
             "the chain holds no record of the stored buyer pool, and dropping its row failed; \
              a new pool replaces it"
         ),
-    }
-}
-
-/// Record `lane`'s on-chain watermark `(bytes, amount)` in the row before the
-/// lane resumes from it ([`BuyerPoolState::seed_lane`]), and return the row
-/// with it and the progress the lane resumes from.
-///
-/// The pool spend the refill and the run's funding read
-/// ([`BuyerPoolState::pool_spend`]) then counts the watermark once. On an
-/// adopted row it moves out of the redeemed spend no lane accounts for, so the
-/// spend keeps counting the other lanes' redemptions as this lane advances. A
-/// zero watermark has nothing to record. A row another run already moved past
-/// the watermark wins: the lane resumes from the row's progress.
-///
-/// # Errors
-///
-/// The buyer store could not commit the seed, or the row is gone or names
-/// another pool now (another run forgot or replaced it). Either way the build
-/// fails and retries from a fresh read: going on would price the lane, or
-/// escrow a refill, against a row the store no longer holds.
-fn seed_lane(
-    store: &dyn BuyerPoolStore,
-    mut state: BuyerPoolState,
-    lane: LaneKey,
-    bytes: U256,
-    amount: U256,
-) -> anyhow::Result<(BuyerPoolState, U256, U256)> {
-    if bytes.is_zero() && amount.is_zero() {
-        return Ok((state, bytes, amount));
-    }
-    let pool_id = state.pool_id;
-    let deployment = state.deployment;
-    let outcome = store
-        .seed_progress(deployment, state.owner, pool_id, lane, bytes, amount)
-        .with_context(|| {
-            format!(
-                "record the on-chain watermark of lane {} in pool {pool_id}",
-                lane.provider
-            )
-        })?;
-    match outcome {
-        AdvanceOutcome::Advanced => {
-            // The in-memory row has no record of the lane, so the seed takes.
-            if let Err(err) = state.seed_lane(lane, bytes, amount) {
-                tracing::debug!(error = %err, "lane seed did not advance the in-memory row");
-            }
-            Ok((state, bytes, amount))
-        }
-        AdvanceOutcome::Regressed(_) => {
-            let row = store.get_by_pool_id(deployment, pool_id)?.ok_or_else(|| {
-                anyhow::anyhow!("buyer row for pool {pool_id} vanished during a lane seed")
-            })?;
-            let progress = row.lane_progress(lane).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "buyer row for pool {pool_id} lost lane {} during a seed",
-                    lane.provider
-                )
-            })?;
-            Ok((row, progress.last_bytes, progress.last_amount))
-        }
-        AdvanceOutcome::UnknownPool | AdvanceOutcome::PoolMismatch => Err(anyhow::anyhow!(
-            "the buyer row for pool {pool_id} was forgotten or replaced while lane {} was built; \
-             the build retries from the store",
-            lane.provider
-        )),
     }
 }
 
@@ -1892,8 +1808,10 @@ where
     Ok(state)
 }
 
-/// Reuse the caller's live pool (resuming `provider`'s lane watermark), or open
-/// and persist a new one. A reused pool whose pool-wide remaining deposit has
+/// Reuse the caller's live pool, or open and persist a new one. `provider`'s lane
+/// resumes from the pool row's record, or from zero with no chain read when the
+/// row holds none: a node that knows of more says so, and the lane heals then
+/// ([`PaidReader`]). A reused pool whose pool-wide remaining deposit has
 /// run low gets an on-chain `topUp` before it is returned; a wallet too short
 /// of USDC for it still returns the pool while it can pay — see
 /// [`refill_if_low`]. The lane then joins `funding`, the run's view of the
@@ -1932,7 +1850,7 @@ pub(crate) async fn open_or_reuse_pool<P>(
     ended: &CancellationToken,
 ) -> anyhow::Result<(PoolContext, LaneSpend)>
 where
-    P: alloy::providers::Provider + Clone,
+    P: alloy::providers::Provider + Clone + 'static,
 {
     let self_address = payer.owner().address();
     let DepositPolicy {
@@ -1950,19 +1868,10 @@ where
             signer: payer.lane().address(),
             provider,
         };
-        let recorded = state.lane_progress(lane).is_some();
-        let from_chain = !state.redeemed_elsewhere().is_zero();
-        let (state, prior_bytes, prior_amount) = if let Some(p) = state.lane_progress(lane) {
-            (state, p.last_bytes, p.last_amount)
-        } else {
-            // No local record of this lane — always so for a pool just adopted, and
-            // for a tracked pool's first contact with a provider. The chain may
-            // still hold a watermark for it, and a voucher at or below that
-            // watermark redeems nothing — so resuming from zero would stream bytes
-            // the provider can never cash. Resume from the chain.
-            let (bytes, amount) = lane_watermark(contract, lane).await?;
-            seed_lane(store, state, lane, bytes, amount)?
-        };
+        let (prior_bytes, prior_amount) = state
+            .lane_progress(lane)
+            .map_or((U256::ZERO, U256::ZERO), |p| (p.last_bytes, p.last_amount));
+        let elsewhere = state.redeemed_elsewhere();
 
         // Auto-refill a live pool whose remaining deposit has run low, so a
         // sustained series of fetches isn't stranded by a spent-down deposit.
@@ -1983,8 +1892,7 @@ where
         let lane_spend = LaneSpend {
             outside: spent.saturating_sub(prior_amount),
             prior: prior_amount,
-            recorded,
-            from_chain,
+            elsewhere,
         };
         return self_owned_lane_ctx(
             &state,
@@ -1994,7 +1902,7 @@ where
             prior_bytes,
             prior_amount,
         )
-        .map(|ctx| (ctx, lane_spend));
+        .map(|ctx| (ctx.with_paid_reader(PaidReader::new(contract)), lane_spend));
     }
 
     funding.refuse_after_untracked()?;
@@ -2033,12 +1941,12 @@ where
     let (opened, unrecorded) =
         explain_failed_open(rpc, token, self_address, deposit, opening.await).await?;
     record_opened(store, &opened, unrecorded)?;
-    // A fresh pool has spent nothing on any lane.
+    // A fresh pool has spent nothing on any lane, so its context needs no chain
+    // read either.
     let spend = LaneSpend {
         outside: U256::ZERO,
         prior: U256::ZERO,
-        recorded: false,
-        from_chain: false,
+        elsewhere: U256::ZERO,
     };
     let ctx = self_owned_lane_ctx(
         &opened.state,

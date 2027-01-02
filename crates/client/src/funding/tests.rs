@@ -181,20 +181,9 @@ impl BuyerPoolStore for UnreadableSalt {
         _: Address,
         _: PoolId,
         _: LaneKey,
+        _: decdn_incentive::BuyerLaneProgress,
         _: U256,
-        _: U256,
-    ) -> Result<AdvanceOutcome, StoreError> {
-        Err(StoreError::Backend("unused".into()))
-    }
-    fn seed_progress(
-        &self,
-        _: Deployment,
-        _: Address,
-        _: PoolId,
-        _: LaneKey,
-        _: U256,
-        _: U256,
-    ) -> Result<AdvanceOutcome, StoreError> {
+    ) -> Result<decdn_incentive::AdvanceOutcome, StoreError> {
         Err(StoreError::Backend("unused".into()))
     }
     fn add_deposit(
@@ -222,7 +211,7 @@ impl BuyerPoolStore for UnreadableSalt {
         _: Deployment,
         _: LaneKey,
         _: decdn_incentive::BuyerLaneProgress,
-    ) -> Result<AdvanceOutcome, StoreError> {
+    ) -> Result<decdn_incentive::AdvanceOutcome, StoreError> {
         Err(StoreError::Backend("unused".into()))
     }
     fn lane_salt(&self) -> Result<decdn_incentive::lane_signer::LaneSalt, StoreError> {

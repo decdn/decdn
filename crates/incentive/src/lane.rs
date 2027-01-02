@@ -297,6 +297,30 @@ impl LaneState {
         }
     }
 
+    /// Start this lane at `paid`, the cumulative the chain shows the pool has
+    /// paid on it, for a node that holds no voucher of it.
+    ///
+    /// The amount carries no signature, so the lane holds no claim:
+    /// [`Self::owed`] and [`Self::unredeemed`] stay zero, and the redeemer
+    /// submits nothing until a voucher above `paid` arrives. A voucher at or
+    /// below `paid` is an [`PoolError::AmountRegression`], because the contract
+    /// pays nothing for it.
+    ///
+    /// A lane that holds a voucher keeps it and takes nothing here.
+    pub const fn start_at_paid(&mut self, paid: U256) {
+        if self.last_signature.is_none() {
+            self.last_amount = paid;
+            self.paid_cumulative = paid;
+        }
+    }
+
+    /// Whether the lane stands at an amount the chain paid and holds no voucher
+    /// for it ([`Self::start_at_paid`]).
+    #[must_use]
+    pub fn starts_at_paid(&self) -> bool {
+        self.last_signature.is_none() && !self.last_amount.is_zero()
+    }
+
     /// This lane's persistence key.
     #[must_use]
     pub const fn key(&self) -> LaneKey {

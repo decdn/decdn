@@ -43,6 +43,7 @@ use std::time::Duration;
 
 use alloy::primitives::{Address, B256, U256};
 use arc_swap::ArcSwap;
+use decdn_incentive::LaneKey;
 use decdn_incentive::payment_pool::SignerAuthorization;
 use tokio::time::Instant;
 
@@ -166,6 +167,25 @@ pub trait PoolView: Send + Sync + std::fmt::Debug {
             expiry: u64::MAX,
             spent: 0,
         })
+    }
+
+    /// The admit-path read of what the chain has paid on `lane`
+    /// (`getWatermark`), for a lane this node is about to register and holds no
+    /// record of (ADR 003 § A lane with no record). Admission calls it only
+    /// for a signer whose authorization shows on-chain spend: with none, the
+    /// pool has paid no lane of that signer.
+    ///
+    /// `None` means the read faulted or found no round in time. The caller
+    /// refuses the request as unconfirmed and registers no lane.
+    ///
+    /// The default answers `Some(0)`: the bare [`PoolProjection`] and test
+    /// doubles hold no chain. The production wrapper
+    /// ([`crate::payment_settlement::ResolvingPoolView`]) reads it in a batched
+    /// admit read and keeps nothing, because the lane it registers holds the
+    /// answer.
+    async fn lane_paid(&self, lane: LaneKey, priority: ReadPriority) -> Option<u64> {
+        let _ = (lane, priority);
+        Some(0)
     }
 
     /// The mid-stream signer-drain read: a `signer`'s total on-chain `spent` across

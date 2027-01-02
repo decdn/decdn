@@ -1470,7 +1470,7 @@ pub(super) enum RunPayer {
 /// pool routing), and what the run's lanes on it share. A pool id is unique
 /// only inside one `PaymentPool` contract, so lanes, funding facts and the
 /// recovery gate never cross pools.
-pub(super) struct PassPool<P: Provider + Clone> {
+pub(super) struct PassPool<P: Provider + Clone + 'static> {
     /// The pool's contract and its payment chain's RPC endpoint.
     pub(super) pool: PaymentPoolChain,
     pub(super) contract: PaymentPool::PaymentPoolInstance<P>,
@@ -1492,7 +1492,7 @@ pub(super) struct PassPool<P: Provider + Clone> {
     pub(super) recovery: Arc<RecoveryGate>,
 }
 
-impl<P: Provider + Clone> PassPool<P> {
+impl<P: Provider + Clone + 'static> PassPool<P> {
     /// The pool `pool`, reached through `rpc`, whose token is `token`, with
     /// fresh lanes and recovery gate, reporting its escrows to `escrows`.
     pub(super) fn new(
@@ -1545,7 +1545,7 @@ fn leaves_work(run: &PullRun) -> bool {
 /// `buffer_unordered` does: each entry reads its lanes' ledgers and queues
 /// their watermark writes with no await between ([`crate::lanes`]), and only
 /// one task keeps another entry's read from falling between them.
-pub(super) struct PullCtx<P: Provider + Clone> {
+pub(super) struct PullCtx<P: Provider + Clone + 'static> {
     pub(super) endpoint: Endpoint,
     pub(super) store: Arc<dyn BuyerPoolStore>,
     /// The keys every entry's lanes sign under.
@@ -1641,7 +1641,7 @@ pub(super) struct PullCtx<P: Provider + Clone> {
     pub(super) run_store: RunStore,
 }
 
-impl<P: Provider + Clone> PullCtx<P> {
+impl<P: Provider + Clone + 'static> PullCtx<P> {
     /// The run's store for `out_root` ([`RunStore::open`]). A store that
     /// cannot open logs at `debug` and reads as none: the fetch that follows
     /// surfaces the fault.
