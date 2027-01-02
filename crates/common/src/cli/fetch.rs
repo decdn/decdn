@@ -17,6 +17,7 @@
 //! merges the config.
 
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -147,6 +148,17 @@ pub struct ClientFetchArgs {
     /// downlinks without paying for marginal lanes.
     #[arg(long, value_name = "N", default_value_t = 4)]
     pub max_sources: usize,
+
+    /// The slowest node to stay with, in bytes of content per second. When the
+    /// only node that delivers stays below this for 30 seconds and another one
+    /// can take over, the rest of the blob moves to that one. Each node gives
+    /// way at most once per attempt at a blob, and with no other node the fetch
+    /// goes on. In a bundle this applies only while the whole pull is below the
+    /// value. A gateway judges each pull alone. By default a slow node that is alone
+    /// keeps the fetch. A node far slower than another one in the same fetch
+    /// gives way without this.
+    #[arg(long, value_name = "BYTES_PER_SEC")]
+    pub min_throughput_bps: Option<NonZeroU64>,
 
     /// Stop after this many seconds with no verified progress. Without it, a
     /// terminal waits until Ctrl-C and a script stops after 10 minutes. The

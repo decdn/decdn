@@ -28,7 +28,8 @@
 //! preference (#2225): a lane takes what it covers first, and a block no
 //! running lane covers goes to any lane, whose node serves it by pull-through,
 //! while discovery keeps looking for a node that covers it. A lane with nothing
-//! queued *steals* from a range in flight ([`steal_split`]). It steals first
+//! queued first relieves a slow source ([below](#slow-sources)), and else
+//! *steals* from a range in flight ([`steal_split`]). It steals
 //! inside the range's covered suffix: the blocks it covers, from the range's
 //! end back to, but not including, the nearest block it does not cover. Of
 //! the ranges in flight, it picks the one whose covered suffix misses the
@@ -43,14 +44,35 @@
 //! open stream: the steal lowers the victim's end to the split
 //! ([`Work::pick`]), and the victim stops there.
 //!
-//! One steal reaches outside the stealer's coverage (#2348). When no range has
-//! a covered suffix worth a stream, a lane not barred from pull-through steals
-//! from a range whose lane runs at no more than a quarter of its own rate
-//! ([`SLOW_VICTIM_FACTOR`]), measured over at least [`SLOW_VICTIM_EVIDENCE`].
-//! It splits that whole range by the two rates, and its node serves the part
-//! of the tail it does not cover by pull-through. So one lane behind a slow
-//! path does not set the blob's finish time alone. A lane's own worker parked
-//! with nothing to take looks for such a steal every [`STEAL_RECHECK`].
+//! # Slow sources
+//!
+//! A source's speed is that of its streams together, ended ones included, over
+//! the trailing [`PACE_WINDOW`](crate::pace::PACE_WINDOW) in which one of them
+//! streamed. The time before the first byte of a range and a wait for the
+//! consumer do not count. The speed stays with the source for the whole
+//! acquire, so a slow one that starts again is known to be slow. Only a speed
+//! measured over a whole window counts against a source, and only while the
+//! source needs longer than [`RELIEF_GRACE`] for what it has left.
+//!
+//! - **Beside a faster one.** A source that runs at no more than a
+//!   quarter of the speed of a lane with nothing to take
+//!   ([`SLOW_SOURCE_FACTOR`]) loses its whole remainder to that lane, past its
+//!   verified frontier and with no size floor, before any healthy steal. Where
+//!   the faster node does not cover the remainder, it serves it by
+//!   pull-through, unless the lane is barred from that. Under consumption
+//!   pacing, a lane parked on the consumer takes over a slow lane ahead of it
+//!   too. A lane's own worker parked with nothing to take looks for such a lane
+//!   every [`STEAL_RECHECK`]. The slow source cools as a stalled one does.
+//! - **Alone below the target.** With [`AcquireEnv::min_throughput_bps`], the
+//!   only source that runs gives its work back while it is below the target, no
+//!   other source starts beside it, and another one can take over at once: a
+//!   lane that waits, or a source that the loop would start then, such as a
+//!   standby, an origin or a node over the lane cap, unless it is known to be no
+//!   faster or its last start failed. The source is held for the base cooldown,
+//!   without blame, and rests until no other source takes the work, the one that
+//!   has it gives way at a lower speed, or that one is so slow that this source
+//!   relieves it by the first rule. Each source gives way like this at most
+//!   once, so a slow link of this side moves the work at most once per source.
 //!
 //! # Lane correctness: one unit per worker, one worker per lane by default
 //!
@@ -92,9 +114,9 @@
 //! then reports only the un-checkpointed remainder. A cancel re-fetches at most
 //! the batch being written and the batch filling (two `INGEST_CHECKPOINT_BYTES`
 //! intervals), never a byte an earlier checkpoint made present. A cancel
-//! re-queues the remainder, and a later pick opens a new stream for it. Three
-//! events end a lane's leg before its range ends, and only a steal keeps the
-//! open stream:
+//! re-queues the remainder, and a later pick opens a new stream for it. Four
+//! events end a lane's leg before its range ends, and only a steal and a slow
+//! source's handover keep the open stream:
 //!
 //! - **Steal.** When a freed worker steals a busy victim's tail `[split, end)`,
 //!   `Work::pick` trims the victim's assignment to `[start, split)` and lowers
@@ -108,9 +130,15 @@
 //!   fetched (and paid for) by ONE source, apart from the credit the victim
 //!   paid before the steal and those two chunk groups, and the victim opens
 //!   no new stream for the part it keeps.
-//! - **Yield.** Under consumption pacing, a lane parked on the consumer
-//!   while an earlier range waits gives its range back ([`yield_to_front`]):
-//!   it re-queues the remainder and picks the earlier range.
+//! - **Handover of a slow source.** As a steal, with the split at the
+//!   victim's verified frontier. The lane then ends as faulted. Its stream is
+//!   dropped when it does not stop within [`RELIEF_GRACE`], with or without a
+//!   watchdog, so the bytes it verified and did not checkpoint are fetched
+//!   again, as after a stall.
+//! - **Yield.** Under consumption pacing, a lane parked on the consumer gives
+//!   its range back when an earlier range is queued, or when a slow lane holds
+//!   one ([`yield_to_front`]). It re-queues the remainder and picks the earlier
+//!   range.
 //! - **Stall / fault.** A lane with no verified progress for the lane watchdog
 //!   ([`LANE_WATCHDOG`]), or whose `fill_gap` returns an `Err`, re-queues the
 //!   UN-fetched remainder of its range to `pending` and ends. The loop
@@ -119,6 +147,7 @@
 //!   Verified bytes already stored are never refetched.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -130,7 +159,7 @@ use decdn_protocol::{Coverage, num_blocks};
 use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, Notify, SetOnce};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -144,9 +173,10 @@ use crate::driver::{
     ACQUIRE_WAKE_INTERVAL, DriveCounters, PacingWait, SharedPool, UnitProgress, WaitReason,
     contiguous_byte_ranges, fill_gap, ranges_content_len,
 };
-use crate::fault::{Fault, LaneBuildFault, escrow_untracked};
+use crate::fault::{Fault, LaneBuildFault, SourceTooSlow, escrow_untracked};
 use crate::health::PeerHealth;
 use crate::ledgers::LaneLedgers;
+use crate::pace::{PACE_SAMPLE, Pace, PaceTrail};
 use crate::pacer::DownstreamFrontier;
 use crate::recovery::{RecoveryGate, SwapStep, after_step};
 use crate::segment::{split_evenly, steal_split, without_runs};
@@ -187,30 +217,25 @@ pub const GROWTH_RETRY: Duration = Duration::from_secs(1);
 /// extra stream of the lane ends it.
 const EXTRA_RETRY_CAP: Duration = Duration::from_secs(30);
 
-/// How many times faster than a range's lane a freed lane must run to steal
-/// that range's tail outside its own coverage, by pull-through (#2348). A
-/// pull-through adds an upstream hop and its own payment ramp, so the
-/// stealer's rate on its last unit can overstate what it fetches by
-/// pull-through: at a gap of four, even at half that rate, the two lanes
-/// finish the remainder more than twice as soon as the victim would alone.
-/// The split by rate leaves the victim about a fifth of the remainder, and
-/// at least [`crate::segment::MIN_VICTIM_KEEP`]. The gap is set well above
-/// the spread of healthy lanes in #2348 (5–11 MiB/s) and well below the slow
-/// lane's (10–24 times slower).
-const SLOW_VICTIM_FACTOR: u64 = 4;
+/// How many times slower than another source a lane must run before that
+/// source takes its whole remainder. A pull-through adds an upstream
+/// hop and its own payment ramp, so the faster source's measured speed can
+/// overstate what it fetches by pull-through: at a gap of four, even at half
+/// that speed it finishes the remainder in half the time. The gap is
+/// set well above the spread of healthy lanes (5–11 MiB/s) and well below that
+/// of a lane behind a slow path (10–24 times slower).
+const SLOW_SOURCE_FACTOR: u64 = 4;
 
-/// The least active time a range's rate must be measured over before a
-/// slow-victim steal trusts it ([`Unit::rate_sample`]). A leg's credit window
-/// starts at one payment interval and grows with what it pays, and its path
-/// starts in slow start, so a few seconds of rate read as slow on any cold
-/// leg. It equals [`FIRST_BYTE_GRACE`].
-const SLOW_VICTIM_EVIDENCE: Duration = FIRST_BYTE_GRACE;
+/// How long a lane that lost its remainder for its speed may take to stop on
+/// its open stream. A lane that verifies one more chunk group stops at once; a
+/// silent one reads nothing, so its stream is dropped after this wait.
+const RELIEF_GRACE: Duration = LANE_WATCHDOG;
 
 /// How often a lane's own worker, parked with nothing to take, plans a steal
-/// again while a range is in flight. A slow-victim steal turns due as the
-/// victim's rate gathers evidence, and a victim's progress wakes no parked
-/// worker, so the parked worker looks again on this clock. A check that
-/// finds no steal due takes no stream.
+/// again while a range is in flight, and how often a worker parked on the
+/// consumer looks for a slow lane ahead of it. A takeover turns due as the slow
+/// lane's rate gathers evidence, and its progress wakes no parked worker. A
+/// check that finds nothing due takes no stream.
 const STEAL_RECHECK: Duration = Duration::from_secs(5);
 
 /// The refusals in a row of a lane's extra streams at which the loop logs
@@ -344,6 +369,14 @@ pub struct AcquireEnv<'a, Pc, F> {
     /// highest quote any lane of the run got, so every entry of a bundle pull
     /// reports one bundle-wide need. Its lanes' quotes fold into the run's.
     pub run: Option<&'a RunDemand>,
+    /// The speed, in content bytes per second, below which the only source
+    /// that runs gives its work to another one, or `None` to keep it however
+    /// slow it is. It counts over 30 s, without the time the fetch waits for
+    /// its consumer, and only while the caller's run ([`Self::run`]) is below
+    /// it too: the entries of a bundle share one link. Each source gives way at
+    /// most once per acquire, only to a source that can take over at once, and
+    /// only while no other source starts beside it.
+    pub min_throughput_bps: Option<NonZeroU64>,
 }
 
 impl<Pc, F> std::fmt::Debug for AcquireEnv<'_, Pc, F> {
@@ -570,20 +603,28 @@ struct Unit {
     /// The unit's verified bytes, verified frontier and first-byte time,
     /// which [`fill_gap`] writes.
     progress: UnitProgress,
-    /// The unit's end: `u64::MAX` until a steal lowers it to its split, or a
+    /// The unit's end: `u64::MAX` until a steal or a handover lowers it, or a
     /// credential swap retires the unit ([`WorkerCredential`]). The unit's leg
     /// then pays ahead no further than it, apart from up to two chunk groups
     /// past the bytes it received, and stops there on its open stream
     /// ([`fill_gap`]). Shared with the leg's pull, which reads it as it pays.
     stop_at: Arc<AtomicU64>,
-    /// Nanoseconds the unit spent parked on the consumer after its first
-    /// verified byte, over the parks that have ended ([`ParkedWait`]).
-    parked: AtomicU64,
-    /// When the park in progress began, in nanoseconds after the unit's
-    /// first verified byte; `u64::MAX` while the unit is not parked. The
-    /// unit's rate leaves out this park too, so a lane parked on the consumer
-    /// now does not read as slow.
-    park_open_at: AtomicU64,
+    /// The unit's rate clock.
+    clock: Mutex<UnitClock>,
+    /// Why the unit's remainder moved to another source, once it did.
+    relief: SetOnce<SourceTooSlow>,
+}
+
+/// A unit's rate clock. It counts from the unit's first verified byte and
+/// stops while the unit waits for the consumer and once the unit ends, so a
+/// unit's first open, a cold first byte and the consumer's pace stay out of
+/// the unit's rate. A later open of the unit counts.
+#[derive(Debug, Default)]
+struct UnitClock {
+    /// The stops that ended since the unit's first byte.
+    paused: Duration,
+    /// When the stop in progress began.
+    stopped: Option<Instant>,
 }
 
 impl Unit {
@@ -591,46 +632,98 @@ impl Unit {
         Self {
             progress: UnitProgress::default(),
             stop_at: Arc::new(AtomicU64::new(u64::MAX)),
-            parked: AtomicU64::new(0),
-            park_open_at: AtomicU64::new(u64::MAX),
+            clock: Mutex::default(),
+            relief: SetOnce::new(),
         }
     }
 
-    /// The unit's rate so far, in bytes per second; `None` before its first
-    /// verified byte. It counts from that byte and leaves out the time the
-    /// unit spent parked on the consumer, so a leg's open, a cold first
-    /// byte, and the consumer's pace stay out of it.
-    fn rate(&self) -> Option<u64> {
-        self.rate_sample().map(|(rate, _)| rate)
+    fn clock(&self) -> std::sync::MutexGuard<'_, UnitClock> {
+        self.clock.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The unit's rate so far ([`Unit::rate`]) and the active time it is
-    /// measured over: the time since its first verified byte, less the time
-    /// it spent parked on the consumer, the park in progress included. A
-    /// slow-victim steal trusts a rate only over [`SLOW_VICTIM_EVIDENCE`] of
-    /// that time.
-    fn rate_sample(&self) -> Option<(u64, Duration)> {
-        let first = self.progress.first_byte.get()?;
-        let verified = self.progress.verified.load(Ordering::Relaxed);
-        let since_first = first.elapsed();
-        // The open park first, then the ended ones: the reverse of the order
-        // `ClosePark` writes them in. A cleared marker (`Acquire`, paired with
-        // its `Release`) shows the ended park in `parked` too, so a park that
-        // closes between the two reads is left out once or twice, never not
-        // at all.
-        let open = match self.park_open_at.load(Ordering::Acquire) {
-            u64::MAX => Duration::ZERO,
-            at => since_first.saturating_sub(Duration::from_nanos(at)),
-        };
-        let parked = Duration::from_nanos(self.parked.load(Ordering::Relaxed));
-        let active = since_first.saturating_sub(parked).saturating_sub(open);
+    /// The time on the unit's rate clock and the bytes it verified by now.
+    fn reading(&self) -> (Duration, u64) {
+        let active = self
+            .progress
+            .first_byte
+            .get()
+            .map_or(Duration::ZERO, |&first| {
+                let clock = self.clock();
+                clock
+                    .stopped
+                    .unwrap_or_else(Instant::now)
+                    .saturating_duration_since(first)
+                    .saturating_sub(clock.paused)
+            });
+        (active, self.progress.verified.load(Ordering::Relaxed))
+    }
+
+    /// The unit's rate so far, in bytes per second: what a steal splits a
+    /// range by. `None` before its first verified byte.
+    fn rate(&self) -> Option<u64> {
+        let (active, verified) = self.reading();
         let millis = active.as_millis();
         if verified == 0 || millis == 0 {
             return None;
         }
-        let rate = u64::try_from(u128::from(verified).saturating_mul(1000) / millis).ok()?;
-        Some((rate, active))
+        u64::try_from(u128::from(verified).saturating_mul(1000) / millis).ok()
     }
+
+    /// Stop the unit's clock, if it runs.
+    fn stop_clock(&self) {
+        self.clock().stopped.get_or_insert_with(Instant::now);
+    }
+
+    /// Stop the unit's clock until the guard drops: the unit waits for the
+    /// consumer.
+    fn pause(&self) -> Paused<'_> {
+        self.stop_clock();
+        Paused(self)
+    }
+
+    /// Whether the unit streams now: it neither waits for the consumer nor
+    /// has ended.
+    fn is_running(&self) -> bool {
+        self.clock().stopped.is_none()
+    }
+
+    /// Why a worker whose unit lost its remainder drops its stream: it did not
+    /// stop within [`RELIEF_GRACE`], so its source stalled.
+    async fn relief_expired(&self) -> crate::PullStalled {
+        self.relief.wait().await;
+        tokio::time::sleep(RELIEF_GRACE).await;
+        crate::PullStalled {
+            after: RELIEF_GRACE,
+            floor_bps: 0,
+        }
+    }
+}
+
+/// Runs a unit's clock again when its wait for the consumer ends or is
+/// dropped.
+struct Paused<'a>(&'a Unit);
+
+impl Drop for Paused<'_> {
+    fn drop(&mut self) {
+        let mut clock = self.0.clock();
+        // A wait before the unit's first byte is no part of its rate clock.
+        if let Some(since) = clock.stopped.take()
+            && self.0.progress.first_byte.get().is_some()
+        {
+            clock.paused = clock.paused.saturating_add(since.elapsed());
+        }
+    }
+}
+
+/// How fast a lane's source delivers: the bytes of all its streams, ended ones
+/// included, on a clock that runs while one of them streams
+/// ([`Work::count_lane`]). It outlives the lane's workers, so a source that
+/// starts again in the same acquire goes on with the speed it had.
+#[derive(Debug, Default)]
+struct LanePace {
+    time: Duration,
+    bytes: u64,
+    trail: PaceTrail,
 }
 
 /// Which rule a steal took its tail by ([`Work::plan_steal`]).
@@ -639,10 +732,12 @@ enum StealKind {
     /// The tail lies in the victim range's covered suffix
     /// ([`covered_suffix_start`], #2303).
     CoveredSuffix,
-    /// The victim runs at a small fraction of the stealer's rate
-    /// ([`SLOW_VICTIM_FACTOR`]), and the stealer's node serves the part of
-    /// the tail outside its coverage by pull-through (#2348).
-    SlowVictim,
+    /// The victim's source runs at a small fraction of the speed of the
+    /// stealer's ([`SLOW_SOURCE_FACTOR`]), as the two speeds here show. The
+    /// tail is the victim's whole remainder, the stealer's node serves the
+    /// part of it outside its coverage by pull-through, and the victim's
+    /// source cools.
+    SlowVictim(SourceTooSlow),
 }
 
 impl StealKind {
@@ -650,7 +745,7 @@ impl StealKind {
     const fn as_str(self) -> &'static str {
         match self {
             Self::CoveredSuffix => "covered_suffix",
-            Self::SlowVictim => "slow_victim",
+            Self::SlowVictim(_) => "slow_victim",
         }
     }
 }
@@ -661,10 +756,21 @@ impl StealKind {
 struct PlannedSteal {
     /// The victim's worker slot.
     victim: usize,
-    /// The aligned tail of the victim's range ([`steal_split`]).
+    /// The aligned tail of the victim's range.
     tail: AlignedRange,
     /// The rule the steal takes the tail by.
     kind: StealKind,
+}
+
+/// The one source that runs, and its work ([`Work::sole_runner`]).
+struct SoleRunner {
+    /// Its lane's slot.
+    lane: usize,
+    /// Its speed, in bytes per second.
+    rate: u64,
+    /// Each of its streams' worker slot and what that has left past its
+    /// verified frontier.
+    left: Vec<(usize, AlignedRange)>,
 }
 
 /// One planned run staged for seeding into `pending`, with the piece count it
@@ -844,6 +950,12 @@ struct Work {
     /// Per-slot rate over the worker's last unit that verified a byte, in
     /// bytes per second: the stealer's side of a steal's split.
     rates: Vec<Option<u64>>,
+    /// `paces[lane]` is how fast the lane's source delivers over all its
+    /// streams: what a slow source is judged on ([`Work::lane_pace`]).
+    paces: Vec<LanePace>,
+    /// Per-slot reading of the unit in `live` ([`Unit::reading`]) that its
+    /// lane's `paces` entry already counts.
+    counted: Vec<(Duration, u64)>,
     /// `alive[i]` is `true` while lane `i`'s worker runs. [`Work::park`]
     /// clears it when the worker ends; [`Work::revive`] sets it when the loop
     /// starts the lane again.
@@ -875,6 +987,10 @@ struct Work {
     /// take nothing while a node's lane can ([`Work::stands_aside`]). The loop
     /// sets it ([`Work::set_last_resort`]).
     last_resort: Vec<bool>,
+    /// `held[lane]` is `true` while the lane's source gave its work away for
+    /// its speed and another source has it: its workers take nothing
+    /// ([`Work::stands_aside`]). The loop sets it ([`Work::set_held`]).
+    held: Vec<bool>,
     /// Pick the lowest-offset pending segment first, not the oldest. Set for a
     /// consumption-paced fetch ([`ConsumptionPacing`]): the consumer reads in
     /// offset order, so the earliest missing range is always the one it waits
@@ -892,6 +1008,8 @@ impl Work {
             in_flight: Vec::new(),
             live: Vec::new(),
             rates: Vec::new(),
+            paces: Vec::new(),
+            counted: Vec::new(),
             alive: Vec::new(),
             coverage: Vec::new(),
             measured: Vec::new(),
@@ -900,6 +1018,7 @@ impl Work {
             providers: Vec::new(),
             no_uncovered: Vec::new(),
             last_resort: Vec::new(),
+            held: Vec::new(),
             front_first,
             hash,
         }
@@ -927,6 +1046,26 @@ impl Work {
         }
     }
 
+    /// Hold lane `lane`'s workers off all work, or let them take it again.
+    fn set_held(&mut self, lane: usize, held: bool) {
+        if let Some(flag) = self.held.get_mut(lane) {
+            *flag = held;
+        }
+    }
+
+    /// Whether worker slot `i` takes nothing more because its source was too
+    /// slow: its remainder moved away and it stops and then ends
+    /// ([`Unit::relief`]), or its lane is held ([`Work::set_held`]).
+    fn gave_way(&self, i: usize) -> bool {
+        let held = self.lane_of.get(i).and_then(|&lane| self.held.get(lane));
+        held == Some(&true)
+            || (self.in_flight.get(i).is_some_and(Option::is_some)
+                && self
+                    .live
+                    .get(i)
+                    .is_some_and(|unit| unit.relief.initialized()))
+    }
+
     /// Whether worker slot `i`'s lane is an origin of last resort.
     fn is_last_resort(&self, i: usize) -> bool {
         self.lane_of
@@ -936,16 +1075,25 @@ impl Work {
             .unwrap_or(false)
     }
 
-    /// Whether worker slot `i` takes nothing now: its lane is an origin of
-    /// last resort, and a node's lane runs that may take any range (it is not
-    /// barred from pull-through). The origin finishes the range it holds, and
-    /// the rest goes to the node.
+    /// Whether worker slot `i` takes nothing now: its source gave way for its
+    /// speed ([`Work::gave_way`]), or its lane is an origin of last resort, and
+    /// a node's lane runs that may take any range (it did not give way and is
+    /// not barred from pull-through). The origin finishes the range it holds,
+    /// and the rest goes to the node.
     fn stands_aside(&self, i: usize) -> bool {
+        self.gave_way(i) || self.node_first(i, None)
+    }
+
+    /// Whether worker slot `i`'s lane is an origin of last resort that leaves
+    /// the work to a node's lane other than `except`.
+    fn node_first(&self, i: usize, except: Option<usize>) -> bool {
         self.is_last_resort(i)
             && (0..self.alive.len()).any(|lane| {
-                self.extra.get(lane) == Some(&false)
+                Some(lane) != except
+                    && self.extra.get(lane) == Some(&false)
                     && self.alive.get(lane) == Some(&true)
                     && !self.is_last_resort(lane)
+                    && !self.gave_way(lane)
                     && !self.barred(lane)
             })
     }
@@ -990,6 +1138,7 @@ impl Work {
         self.providers.push(None);
         self.no_uncovered.push(false);
         self.last_resort.push(false);
+        self.held.push(false);
         slot
     }
 
@@ -1051,6 +1200,7 @@ impl Work {
         // An extra worker reads its lane's flags through `lane_of`.
         self.no_uncovered.push(false);
         self.last_resort.push(false);
+        self.held.push(false);
         slot
     }
 
@@ -1058,6 +1208,8 @@ impl Work {
     fn push_unit_state(&mut self) {
         self.live.push(Arc::new(Unit::new()));
         self.rates.push(None);
+        self.paces.push(LanePace::default());
+        self.counted.push((Duration::ZERO, 0));
     }
 
     /// Record `rate`, worker `i`'s rate over the unit it just ended.
@@ -1065,6 +1217,105 @@ impl Work {
         if let (Some(slot), Some(rate)) = (self.rates.get_mut(i), rate) {
             *slot = Some(rate);
         }
+    }
+
+    /// Worker `i`'s unit ended: stop its clock, and keep what it delivered in
+    /// its rate and in its lane's speed.
+    fn end_unit(&mut self, i: usize) {
+        let Some(unit) = self.live.get(i).map(Arc::clone) else {
+            return;
+        };
+        unit.stop_clock();
+        self.count_lane(i);
+        // A source that slowed down within the unit goes on at the speed it
+        // has now, not at the unit's average.
+        let now = self.settled_rate(i).unwrap_or(u64::MAX);
+        self.record_rate(i, unit.rate().map(|rate| rate.min(now)));
+    }
+
+    /// The reading now ([`Unit::reading`]) of the unit in each of lane `lane`'s
+    /// worker slots.
+    fn lane_units(&self, lane: usize) -> Vec<(usize, (Duration, u64))> {
+        let slots = self.live.iter().zip(&self.lane_of).enumerate();
+        slots
+            .filter(|&(_, (_, &of))| of == lane)
+            .map(|(i, (unit, _))| (i, unit.reading()))
+            .collect()
+    }
+
+    /// The reading of lane `lane`'s speed clock at `units` ([`LanePace`]).
+    /// Streams that run side by side share the time: since the last count, the
+    /// longest that one of them ran.
+    fn lane_reading(&self, lane: usize, units: &[(usize, (Duration, u64))]) -> (Duration, u64) {
+        let (mut time, mut bytes) = (Duration::ZERO, 0_u64);
+        for &(i, (unit_time, unit_bytes)) in units {
+            let (counted_time, counted_bytes) = self.counted.get(i).copied().unwrap_or_default();
+            time = time.max(unit_time.saturating_sub(counted_time));
+            bytes = bytes.saturating_add(unit_bytes.saturating_sub(counted_bytes));
+        }
+        let pace = self.paces.get(lane);
+        pace.map_or((time, bytes), |pace| {
+            (
+                pace.time.saturating_add(time),
+                pace.bytes.saturating_add(bytes),
+            )
+        })
+    }
+
+    /// Count what worker `i`'s lane delivered until now into its speed, and
+    /// sample it. Each running worker asks for it every [`PACE_SAMPLE`].
+    fn count_lane(&mut self, i: usize) {
+        let Some(&lane) = self.lane_of.get(i) else {
+            return;
+        };
+        let units = self.lane_units(lane);
+        let (time, bytes) = self.lane_reading(lane, &units);
+        for (slot, reading) in units {
+            if let Some(counted) = self.counted.get_mut(slot) {
+                *counted = reading;
+            }
+        }
+        if let Some(pace) = self.paces.get_mut(lane) {
+            (pace.time, pace.bytes) = (time, bytes);
+            pace.trail.sample(time, bytes);
+        }
+    }
+
+    /// The speed of lane `lane`'s source over the trailing window
+    /// ([`PaceTrail::pace`]), its streams together, since they share the node
+    /// and the path. `None` before its first verified byte in this acquire.
+    fn lane_pace(&self, lane: usize) -> Option<Pace> {
+        let (time, bytes) = self.lane_reading(lane, &self.lane_units(lane));
+        self.paces.get(lane)?.trail.pace(time, bytes)
+    }
+
+    /// The speed of worker `i`'s source ([`Work::lane_pace`]), in bytes per
+    /// second.
+    fn source_rate(&self, i: usize) -> Option<u64> {
+        let lane = *self.lane_of.get(i)?;
+        self.lane_pace(lane).map(|pace| pace.bytes_per_sec)
+    }
+
+    /// [`Work::source_rate`] once it covers a second. A shorter time counts as
+    /// a whole second ([`PaceTrail::pace`]), which reads too low for a split.
+    fn settled_rate(&self, i: usize) -> Option<u64> {
+        let lane = *self.lane_of.get(i)?;
+        let pace = self.lane_pace(lane);
+        pace.filter(|pace| pace.over >= Duration::from_secs(1))
+            .map(|pace| pace.bytes_per_sec)
+    }
+
+    /// The slot of `provider`'s lane, once it started.
+    fn slot_of(&self, provider: Address) -> Option<usize> {
+        let of = self.providers.iter().zip(&self.extra);
+        of.into_iter()
+            .position(|(&payee, &extra)| payee == Some(provider) && !extra)
+    }
+
+    /// The speed of `provider` while it delivered in this acquire, or `None`
+    /// when it delivered nothing ([`Work::source_rate`]).
+    fn known_rate(&self, provider: Address) -> Option<u64> {
+        self.source_rate(self.slot_of(provider)?)
     }
 
     /// End extra worker slot `i`: it is gone for good, and
@@ -1156,13 +1407,22 @@ impl Work {
     /// Whether a lane over `coverage` has anything to take: a pending entry it
     /// covers at least in part, a pending chunk no running lane covers (any
     /// lane may take that one, #2225, when `take_uncovered` allows it), or a
-    /// range in flight it would steal from now ([`Work::plan_steal`], #2303).
+    /// range in flight it would steal from now ([`Work::plan_split`], #2303).
     /// That check counts every byte in flight past its victim's received
-    /// frontier as missing, and gives the lane no rate, so it declines only a
-    /// steal that the size floors or the lane's coverage rule out. With no
-    /// rate, it never counts a slow-victim steal (#2348): only a running
-    /// lane's parked worker makes one, so the loop starts no lane for it.
-    fn has_work_for(&self, coverage: &Coverage, total_bytes: u64, take_uncovered: bool) -> bool {
+    /// frontier as missing. `slot` is the lane's slot when it ran before in
+    /// this acquire: it steals at the speed it had, so it has no work when its
+    /// share is too small, and it has some when it would relieve a slow source
+    /// of a range it covers (#2348). Only a running lane's own worker takes
+    /// over bytes outside its coverage, so the loop starts no lane for those.
+    /// Without a slot, the lane has no rate, and the check declines only a
+    /// steal that the size floors or the lane's coverage rule out.
+    fn has_work_for(
+        &self,
+        slot: Option<usize>,
+        coverage: &Coverage,
+        total_bytes: u64,
+        take_uncovered: bool,
+    ) -> bool {
         if self
             .pending
             .iter()
@@ -1173,18 +1433,27 @@ impl Work {
         }
         let mut in_flight: Vec<(u64, u64)> = self.in_flight.iter().flatten().copied().collect();
         in_flight.sort_unstable();
-        // The ranges in flight are valid ranges of the blob, so the plan
-        // raises no alignment error; an error reads as no work.
-        matches!(
-            self.plan_steal(total_bytes, coverage, &in_flight, None, None),
-            Ok(Some(_))
-        )
+        // The ranges in flight are valid ranges of the blob, so the plans
+        // raise no alignment error; an error reads as no work.
+        let takeover = slot.map(|i| self.plan_takeover(i, total_bytes, coverage));
+        let relieves = takeover.is_some_and(|plan| {
+            matches!(plan, Ok(Some(plan)) if covers_byte_range(
+                coverage,
+                plan.tail.fetch_start(),
+                plan.tail.fetch_len(),
+                total_bytes,
+            ))
+        });
+        relieves
+            || matches!(
+                self.plan_split(total_bytes, coverage, &in_flight, slot),
+                Ok(Some(_))
+            )
     }
 
     /// Whether worker `i`, parked with nothing to take, has a steal due now
-    /// ([`Work::plan_steal`]) at its rate over its last unit, with the
-    /// slow-victim rule open unless its lane is barred from pull-through.
-    /// `missing` is the store's missing byte runs. Changes nothing.
+    /// ([`Work::plan_steal`]) at its rate over its last units. `missing` is
+    /// the store's missing byte runs. Changes nothing.
     ///
     /// # Errors
     ///
@@ -1200,38 +1469,243 @@ impl Work {
         if self.stands_aside(i) {
             return Ok(false);
         }
-        let (stealer_rate, slow_from) = self.stealer(i);
         Ok(self
-            .plan_steal(total_bytes, coverage, missing, stealer_rate, slow_from)?
+            .plan_steal(total_bytes, coverage, missing, i)?
             .is_some())
     }
 
-    /// What worker `i` steals with: its rate over its last unit, and its slot
-    /// as `slow_from` unless its lane is barred from pull-through
-    /// ([`Work::plan_steal`]).
-    fn stealer(&self, i: usize) -> (Option<u64>, Option<usize>) {
-        let stealer_rate = self.rates.get(i).copied().flatten();
-        (stealer_rate, (!self.barred(i)).then_some(i))
+    /// What lane `lane` has left to verify on its streams, those that gave way
+    /// aside.
+    fn lane_left(&self, lane: usize, total_bytes: u64) -> u64 {
+        (0..self.in_flight.len())
+            .filter(|&i| self.lane_of.get(i) == Some(&lane) && !self.gave_way(i))
+            .filter_map(|i| {
+                let (start, len) = self.in_flight.get(i).copied().flatten()?;
+                let frontier = &self.live.get(i)?.progress.frontier;
+                let reached = frontier.load(Ordering::SeqCst).max(start);
+                let end = start.saturating_add(len).min(total_bytes);
+                Some(end.saturating_sub(reached))
+            })
+            .fold(0, u64::saturating_add)
     }
 
-    /// Whether the range worker `owner` runs is slow beside worker `i`'s
-    /// `stealer_rate` (#2348): `owner` fetches for another lane, its unit's
-    /// rate is measured over at least [`SLOW_VICTIM_EVIDENCE`], and
-    /// [`SLOW_VICTIM_FACTOR`] times that rate is at most `stealer_rate`. A
-    /// lane's extra worker shares the lane's node and path, so a lane never
-    /// counts its own as slow.
-    fn slow_victim(&self, owner: usize, i: usize, stealer_rate: u64) -> bool {
-        let (Some(lane), Some(own_lane)) = (self.lane_of.get(owner), self.lane_of.get(i)) else {
-            return false;
-        };
-        if lane == own_lane {
-            return false;
+    /// The speed of lane `lane`'s source, when it may count against the
+    /// source: it is measured over a whole window ([`Pace::is_evidence`]), and
+    /// at that speed `left` bytes take longer than [`RELIEF_GRACE`]. A handover
+    /// may take as long as that to end, and it can cost credit paid ahead.
+    fn judged_rate(&self, lane: usize, left: u64) -> Option<u64> {
+        let pace = self.lane_pace(lane).filter(|pace| pace.is_evidence())?;
+        let soon = pace.bytes_per_sec.saturating_mul(RELIEF_GRACE.as_secs());
+        (left > soon).then_some(pace.bytes_per_sec)
+    }
+
+    /// The bytes queued for no lane yet.
+    fn queued(&self) -> u64 {
+        let lens = self.pending.iter().map(AlignedRange::fetch_len);
+        lens.fold(0, u64::saturating_add)
+    }
+
+    /// Why worker `owner`'s source is too slow beside one that delivers
+    /// `faster` bytes per second and that worker `i` fetches from: `owner`
+    /// fetches for another lane, it streams now and did not give way yet, and
+    /// [`SLOW_SOURCE_FACTOR`] times its source's speed
+    /// ([`Work::judged_rate`]) is at most `faster`.
+    fn slow_beside(
+        &self,
+        owner: usize,
+        i: usize,
+        faster: u64,
+        total_bytes: u64,
+    ) -> Option<SourceTooSlow> {
+        let (lane, own_lane) = (*self.lane_of.get(owner)?, *self.lane_of.get(i)?);
+        if lane == own_lane || self.gave_way(owner) || !self.live.get(owner)?.is_running() {
+            return None;
         }
-        let Some((rate, over)) = self.live.get(owner).and_then(|unit| unit.rate_sample()) else {
+        let rate = self.judged_rate(lane, self.lane_left(lane, total_bytes))?;
+        (rate.saturating_mul(SLOW_SOURCE_FACTOR) <= faster)
+            .then_some(SourceTooSlow::BesideFaster { rate, faster })
+    }
+
+    /// The takeover worker `i` over `coverage` would make now: everything a
+    /// slow lane ([`Work::slow_beside`]) has left past its verified frontier,
+    /// from the next chunk group on. No size floor applies, so a slow source
+    /// keeps nothing. Of several slow lanes, the one with the most left, or
+    /// the earliest one under `front_first`. A lane barred from pull-through
+    /// takes a remainder only when it covers all of it.
+    ///
+    /// # Errors
+    ///
+    /// An alignment error (never on the ranges this scheduler holds).
+    fn plan_takeover(
+        &self,
+        i: usize,
+        total_bytes: u64,
+        coverage: &Coverage,
+    ) -> anyhow::Result<Option<PlannedSteal>> {
+        let Some(faster) = self.source_rate(i) else {
+            return Ok(None);
+        };
+        let best = (0..self.in_flight.len())
+            .filter_map(|owner| {
+                let (from, len) = self.past_frontier(owner, total_bytes)?;
+                let why = self.slow_beside(owner, i, faster, total_bytes)?;
+                (!self.barred(i) || covers_byte_range(coverage, from, len, total_bytes))
+                    .then_some((owner, from, len, why))
+            })
+            .min_by_key(|&(_, from, len, _)| {
+                if self.front_first {
+                    from
+                } else {
+                    u64::MAX - len
+                }
+            });
+        let Some((victim, from, len, why)) = best else {
+            return Ok(None);
+        };
+        Ok(Some(PlannedSteal {
+            victim,
+            tail: align_range(from, len, total_bytes)?,
+            kind: StealKind::SlowVictim(why),
+        }))
+    }
+
+    /// What worker `owner` holds past its verified frontier, from the next
+    /// chunk group on, as `(start, len)`. `None` when it holds nothing there,
+    /// or has verified nothing of its range: a takeover leaves its victim the
+    /// bytes it verified.
+    fn past_frontier(&self, owner: usize, total_bytes: u64) -> Option<(u64, u64)> {
+        let (start, len) = self.in_flight.get(owner).copied().flatten()?;
+        let end = start.saturating_add(len).min(total_bytes);
+        let progress = &self.live.get(owner)?.progress;
+        let group = decdn_bao_range::CHUNK_GROUP_BYTES;
+        let from = progress
+            .frontier
+            .load(Ordering::SeqCst)
+            .div_ceil(group)
+            .saturating_mul(group);
+        (start < from && from < end).then(|| (from, end - from))
+    }
+
+    /// Whether worker `i`, parked on the consumer, would take over a slow lane
+    /// ahead of the range it holds ([`Work::plan_takeover`]). The consumer
+    /// waits for that lane, so the worker gives its own range back for it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Work::plan_takeover`].
+    fn takeover_ahead(
+        &self,
+        i: usize,
+        coverage: &Coverage,
+        total_bytes: u64,
+    ) -> anyhow::Result<bool> {
+        let Some((start, _)) = self.in_flight.get(i).copied().flatten() else {
+            return Ok(false);
+        };
+        Ok(self
+            .plan_takeover(i, total_bytes, coverage)?
+            .is_some_and(|plan| plan.tail.fetch_start() < start))
+    }
+
+    /// The one lane whose source runs now, its speed, and what it has left
+    /// past its frontier, per stream. `None` while another source runs, while
+    /// its speed does not count against it ([`Work::judged_rate`]), and while
+    /// one of its streams has verified nothing of its range. A worker that
+    /// waits for the consumer does not run.
+    fn sole_runner(&self, total_bytes: u64) -> Option<SoleRunner> {
+        let running: Vec<usize> = (0..self.in_flight.len())
+            .filter(|&i| self.in_flight.get(i).is_some_and(Option::is_some))
+            .filter(|&i| !self.gave_way(i))
+            .filter(|&i| self.live.get(i).is_some_and(|unit| unit.is_running()))
+            .collect();
+        let lane = *self.lane_of.get(*running.first()?)?;
+        if running.iter().any(|&i| self.lane_of.get(i) != Some(&lane)) {
+            return None;
+        }
+        // The queue is this lane's too, while it runs alone.
+        let work = self
+            .lane_left(lane, total_bytes)
+            .saturating_add(self.queued());
+        let rate = self.judged_rate(lane, work)?;
+        let left = running
+            .iter()
+            .map(|&i| {
+                let (from, len) = self.past_frontier(i, total_bytes)?;
+                Some((i, align_range(from, len, total_bytes).ok()?))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(SoleRunner { lane, rate, left })
+    }
+
+    /// Whether a lane that waits would take over from `slow`: it has nothing
+    /// to do and may take a part of every range `slow` has left, or it is
+    /// parked on the consumer and would give its range back for each of them
+    /// ([`Work::earlier_pending`]). A lane known to be no faster does not, nor
+    /// does an origin that leaves the work to another node's lane.
+    fn has_waiting_taker(&self, slow: &SoleRunner, total_bytes: u64) -> bool {
+        (0..self.in_flight.len()).any(|i| {
+            self.extra.get(i) == Some(&false)
+                && self.alive.get(i) == Some(&true)
+                && self.lane_of.get(i) != Some(&slow.lane)
+                && !self.gave_way(i)
+                && !self.node_first(i, Some(slow.lane))
+                && self.source_rate(i).is_none_or(|rate| rate > slow.rate)
+                && slow.left.iter().all(|(_, left)| {
+                    let held = self.in_flight.get(i).copied().flatten();
+                    held.is_none_or(|(start, _)| left.fetch_start() < start)
+                        && self.may_take(i, left, total_bytes)
+                })
+        })
+    }
+
+    /// Whether worker `i` would take `seg`, or a part of it, from `pending`. A
+    /// worker that holds a range under `front_first` gives it back only for a
+    /// range it covers whole ([`Work::earlier_pending`]).
+    fn may_take(&self, i: usize, seg: &AlignedRange, total_bytes: u64) -> bool {
+        let Some(coverage) = self.coverage.get(i) else {
             return false;
         };
-        over >= SLOW_VICTIM_EVIDENCE
-            && rate.max(1).saturating_mul(SLOW_VICTIM_FACTOR) <= stealer_rate
+        if self.front_first && self.in_flight.get(i).is_some_and(Option::is_some) {
+            return covers_byte_range(coverage, seg.fetch_start(), seg.fetch_len(), total_bytes);
+        }
+        !self.barred(i) || !covered_part(coverage, seg.chunk_ranges(), total_bytes).is_empty()
+    }
+
+    /// Whether a pending entry waits that no running lane would take.
+    fn stranded(&self, total_bytes: u64) -> bool {
+        self.pending.iter().any(|seg| {
+            !(0..self.in_flight.len()).any(|i| {
+                self.extra.get(i) == Some(&false)
+                    && self.alive.get(i) == Some(&true)
+                    && !self.stands_aside(i)
+                    && self.may_take(i, seg, total_bytes)
+            })
+        })
+    }
+
+    /// Put everything `slow` has left back in `pending` for another source,
+    /// and end its workers ([`Unit::relief`]) for `why`. Returns the bytes
+    /// that moved.
+    ///
+    /// # Errors
+    ///
+    /// As [`Work::trim`].
+    fn give_way(
+        &mut self,
+        slow: SoleRunner,
+        why: SourceTooSlow,
+        total_bytes: u64,
+    ) -> anyhow::Result<u64> {
+        let mut moved = 0_u64;
+        for (i, tail) in slow.left {
+            if let Some((tail, unit, _)) = self.trim(i, tail, total_bytes)? {
+                moved = moved.saturating_add(tail.fetch_len());
+                self.pending.push_back(tail);
+                // A unit gives way once; a later reason adds nothing.
+                let _ = unit.relief.set(why);
+            }
+        }
+        Ok(moved)
     }
 
     /// The chunks of `seg` no running lane covers. A lane that stands aside
@@ -1312,15 +1786,16 @@ impl Work {
     /// pending segment `coverage` includes (a worker prefers what it covers,
     /// #1506), else the first covered run of a pending entry, else the first
     /// run of pending chunks no running lane covers (#2225), unless the
-    /// worker's lane is barred from those ([`Work::barred`]); when none remain,
-    /// steal the aligned tail of the missing remainder of the range in flight
-    /// whose covered suffix ([`covered_suffix_start`]) misses the most, split
-    /// by the two lanes' rates ([`steal_split`]), or, with none, of a range
-    /// whose lane is slow beside this worker's ([`Work::slow_victim`]), whose
-    /// tail its node serves by pull-through where it does not cover it. The
-    /// split lies past the victim's received frontier.
-    /// The steal trims the victim to end at that split, so no other freed
-    /// worker can re-steal the same tail, and lowers the victim's end
+    /// worker's lane is barred from those ([`Work::barred`]). When none remain,
+    /// take everything a slow lane has left ([`Work::plan_takeover`]), or,
+    /// with no slow lane, steal the aligned tail of the missing remainder of
+    /// the range in flight whose covered suffix ([`covered_suffix_start`])
+    /// misses the most, split by the two lanes' rates ([`steal_split`]). Under
+    /// `front_first`, a slow lane's remainder comes before a pending entry
+    /// that starts past it, and after one that starts before it. The split
+    /// lies past the victim's received frontier. The steal trims the victim to
+    /// end at that split, so no other freed worker can re-steal the same tail,
+    /// and lowers the victim's end
     /// (`Unit::stop_at`, [`Work::live`]) to the split, so the victim stops its
     /// open stream there. `missing` is the store's missing byte runs, read
     /// just before the pick; it only overstates what is missing, since bytes
@@ -1349,16 +1824,29 @@ impl Work {
         // A fresh live state for the unit, so a steal can only lower the end
         // of the unit it trims.
         let unit = Arc::new(Unit::new());
-        match self.live.get_mut(i) {
-            Some(live) => *live = Arc::clone(&unit),
-            None => anyhow::bail!("worker index {i} out of range for unit state"),
+        match (self.live.get_mut(i), self.counted.get_mut(i)) {
+            (Some(live), Some(counted)) => {
+                *live = Arc::clone(&unit);
+                *counted = (Duration::ZERO, 0);
+            }
+            _ => anyhow::bail!("worker index {i} out of range for unit state"),
         }
         if self.stands_aside(i) {
             *self.slot_mut(i)? = None;
             return Ok(None);
         }
+        // Under consumption pacing, a slow lane's remainder comes before the
+        // entries behind it: with none in front of it that this worker may
+        // take, the steal below takes it over.
+        let takeover = if steal && self.front_first {
+            self.plan_takeover(i, total_bytes, coverage)?
+        } else {
+            None
+        };
+        let before = takeover.map_or(u64::MAX, |plan| plan.tail.fetch_start());
         let covered = |seg: &AlignedRange| {
-            covers_byte_range(coverage, seg.fetch_start(), seg.fetch_len(), total_bytes)
+            seg.fetch_start() < before
+                && covers_byte_range(coverage, seg.fetch_start(), seg.fetch_len(), total_bytes)
         };
         let coverable = if self.front_first {
             self.pending
@@ -1390,13 +1878,15 @@ impl Work {
         // rather than waiting for a covering node to join. No pending entry
         // holds a chunk this worker covers by then, so such a part lies wholly
         // outside its coverage. A lane barred from pull-through takes none.
-        let taken = match self.take_part(total_bytes, |_, seg| {
+        let taken = match self.take_part(total_bytes, before, |_, seg| {
             covered_part(coverage, seg.chunk_ranges(), total_bytes)
         })? {
             Some(part) => Some((part, false)),
             None if self.barred(i) => None,
             None => self
-                .take_part(total_bytes, |w, seg| w.uncovered_part(seg, total_bytes))?
+                .take_part(total_bytes, before, |w, seg| {
+                    w.uncovered_part(seg, total_bytes)
+                })?
                 .map(|part| (part, true)),
         };
         if let Some((picked, uncovered)) = taken {
@@ -1411,14 +1901,22 @@ impl Work {
             *self.slot_mut(i)? = None;
             return Ok(None);
         }
-        self.steal(i, total_bytes, coverage, missing, unit)
+        let Some(plan) = self.plan_steal(total_bytes, coverage, missing, i)? else {
+            *self.slot_mut(i)? = None;
+            return Ok(None);
+        };
+        self.take_tail(i, total_bytes, coverage, plan, unit)
     }
 
-    /// The steal a worker over `coverage` that runs at `stealer_rate` would
-    /// make now ([`PlannedSteal`]): its victim's slot in `in_flight`, the
-    /// aligned tail it takes ([`steal_split`]), and the rule it takes it by.
-    /// `None` when no range in flight has a tail worth a fresh stream.
-    /// Changes nothing.
+    /// The steal worker `stealer` over `coverage` would make now
+    /// ([`PlannedSteal`]): its victim's slot in `in_flight`, the aligned tail
+    /// it takes, and the rule it takes it by. `None` when no range in flight
+    /// has a tail worth a fresh stream. Changes nothing.
+    ///
+    /// A slow lane comes first ([`Work::plan_takeover`]): a healthy
+    /// steal would leave it a share by rate, and the size floors could leave
+    /// it everything. With no slow lane, the stealer steals inside a range's
+    /// covered suffix ([`steal_split`]).
     ///
     /// Each candidate victim's received prefix reads as delivered, not
     /// missing: its checkpoints may not be durable yet, but its open stream
@@ -1429,13 +1927,6 @@ impl Work {
     /// byte: that steal takes the victim's whole remaining work, and the
     /// victim, with nothing left, would steal it straight back.
     ///
-    /// The stealer steals inside a range's covered suffix first (#2303).
-    /// When no range has one worth a stream, and `slow_from` names the
-    /// stealer's slot (its lane is not barred from pull-through), it steals
-    /// from a range whose lane is slow beside its own rate
-    /// ([`Work::slow_victim`], #2348): the tail may then lie outside its
-    /// coverage, and its node serves that part by pull-through.
-    ///
     /// # Errors
     ///
     /// As [`steal_split`].
@@ -1444,8 +1935,28 @@ impl Work {
         total_bytes: u64,
         coverage: &Coverage,
         missing: &[(u64, u64)],
-        stealer_rate: Option<u64>,
-        slow_from: Option<usize>,
+        stealer: usize,
+    ) -> anyhow::Result<Option<PlannedSteal>> {
+        if let Some(plan) = self.plan_takeover(stealer, total_bytes, coverage)? {
+            return Ok(Some(plan));
+        }
+        self.plan_split(total_bytes, coverage, missing, Some(stealer))
+    }
+
+    /// The healthy steal of [`Work::plan_steal`]: a share by rate of a range's
+    /// covered suffix. Each side counts at the rate of its own range, and a
+    /// victim with no verified byte in its range yet at the speed its source
+    /// has shown.
+    ///
+    /// # Errors
+    ///
+    /// As [`steal_split`].
+    fn plan_split(
+        &self,
+        total_bytes: u64,
+        coverage: &Coverage,
+        missing: &[(u64, u64)],
+        stealer: Option<usize>,
     ) -> anyhow::Result<Option<PlannedSteal>> {
         let (owners, remaining): (Vec<usize>, Vec<(u64, u64)>) = self
             .in_flight
@@ -1470,148 +1981,48 @@ impl Work {
         let victim_rate = |k: usize| {
             owners
                 .get(k)
-                .and_then(|&owner| self.live.get(owner))
-                .and_then(|unit| unit.rate())
+                .and_then(|&owner| self.live.get(owner)?.rate().or(self.settled_rate(owner)))
         };
         let covered = steal_split(
             &remaining,
             &missing,
             total_bytes,
             |s, l| covered_suffix_start(coverage, s, l, total_bytes),
-            stealer_rate,
+            stealer.and_then(|i| self.rates.get(i).copied().flatten()),
             victim_rate,
         )?;
-        if let Some((k, tail)) = covered {
-            return Ok(owners.get(k).map(|&victim| PlannedSteal {
-                victim,
+        Ok(covered.and_then(|(k, tail)| {
+            Some(PlannedSteal {
+                victim: *owners.get(k)?,
                 tail,
                 kind: StealKind::CoveredSuffix,
-            }));
-        }
-        let (Some(i), Some(rate)) = (slow_from, stealer_rate) else {
-            return Ok(None);
-        };
-        // Only the slow ranges, whole: the stealer's node serves what it does
-        // not cover by pull-through. Each keeps its index into `owners`, in
-        // one list, so the split's index maps back to its own victim.
-        let slow: Vec<(usize, (u64, u64))> = owners
-            .iter()
-            .zip(&remaining)
-            .enumerate()
-            .filter(|&(_, (&owner, _))| self.slow_victim(owner, i, rate))
-            .map(|(k, (_, &range))| (k, range))
-            .collect();
-        let slow_remaining: Vec<(u64, u64)> = slow.iter().map(|&(_, range)| range).collect();
-        let planned = steal_split(
-            &slow_remaining,
-            &missing,
-            total_bytes,
-            |s, _| Some(s),
-            stealer_rate,
-            |j| slow.get(j).and_then(|&(k, _)| victim_rate(k)),
-        )?;
-        Ok(planned.and_then(|(j, tail)| {
-            let victim = *owners.get(slow.get(j)?.0)?;
-            Some(PlannedSteal {
-                victim,
-                tail,
-                kind: StealKind::SlowVictim,
             })
         }))
     }
 
-    /// The steal arm of [`Work::pick`]: nothing pending worker `i` can serve.
-    /// Hands `unit`, the unit's own live state, to the stolen range.
+    /// Carry out `plan` for worker `i`, which holds nothing: move the tail
+    /// from its victim to `i`, with `unit`, the unit's own live state. A
+    /// takeover ends its victim ([`Unit::relief`]).
     ///
     /// # Errors
     ///
     /// As [`Work::pick`].
-    fn steal(
+    fn take_tail(
         &mut self,
         i: usize,
         total_bytes: u64,
         coverage: &Coverage,
-        missing: &[(u64, u64)],
+        plan: PlannedSteal,
         unit: Arc<Unit>,
     ) -> anyhow::Result<Option<Picked>> {
-        // Nothing pending this worker can serve: every remaining byte is
-        // either in flight on a busy worker or outside this worker's own
-        // coverage. Steal the aligned tail of the missing remainder of the
-        // range in flight whose covered suffix misses the most (#2303), or,
-        // with none and the lane free to pull through, of a range whose lane
-        // is slow beside this one (#2348). `in_flight[i]` is `None` here
-        // (cleared before this pick), so this worker is excluded from the
-        // remaining set and never steals from itself. The split weighs the
-        // remainder by the two lanes' rates: this worker's over its last
-        // unit, and the victim's on its unit so far.
-        let (stealer_rate, slow_from) = self.stealer(i);
-        let Some(PlannedSteal { victim, tail, kind }) =
-            self.plan_steal(total_bytes, coverage, missing, stealer_rate, slow_from)?
-        else {
+        let PlannedSteal { victim, tail, kind } = plan;
+        let Some((tail, victim_unit, frontier)) = self.trim(victim, tail, total_bytes)? else {
             *self.slot_mut(i)? = None;
             return Ok(None);
-        };
-
-        // Trim the victim to end at the split point, so a later freed worker sees
-        // the shortened tail and cannot re-steal the part this worker just took:
-        // at most one lane owns any range, by construction, in the work-state.
-        // Under the same lock, lower the victim's end to the split: its leg
-        // stops there on its open stream, and the victim opens no new stream
-        // for the part it keeps.
-        //
-        // Every branch that cannot complete that trim DECLINES the steal instead
-        // of proceeding. Handing out `tail` with the victim untrimmed would leave
-        // two workers owning overlapping ranges, and both would pay for the
-        // overlap: the exact double-pay the trim exists to prevent.
-        let Some(victim_unit) = self.live.get(victim).map(Arc::clone) else {
-            *self.slot_mut(i)? = None;
-            return Ok(None);
-        };
-        let trimmed = match self.in_flight.get_mut(victim) {
-            Some(Some((start, len))) if victim != i && tail.fetch_start() > *start => {
-                let end = start.saturating_add(*len);
-                *len = tail.fetch_start() - *start;
-                Some((*start, end))
-            }
-            _ => None,
-        };
-        let Some((victim_start, victim_end)) = trimmed else {
-            *self.slot_mut(i)? = None;
-            return Ok(None);
-        };
-        // Lower the end, then read the victim's frontier again. Both sides
-        // order their two accesses `SeqCst`: the victim publishes each
-        // verified group's end, then reads its own end (`fill_gap`). So
-        // either the victim sees the lowered end before it verifies past the
-        // split, or this read sees a frontier at or past the split.
-        victim_unit
-            .stop_at
-            .fetch_min(tail.fetch_start(), Ordering::SeqCst);
-        let frontier = victim_unit.progress.frontier.load(Ordering::SeqCst);
-        let tail = if frontier < tail.fetch_start() {
-            tail
-        } else if frontier >= tail.fetch_end() {
-            // The victim received its whole range before it saw the lowered
-            // end, and its leg drains to the end: nothing is left to steal.
-            if let Some(Some((_, len))) = self.in_flight.get_mut(victim) {
-                *len = victim_end - victim_start;
-            }
-            *self.slot_mut(i)? = None;
-            return Ok(None);
-        } else {
-            // The victim verified past the split before it saw the lowered
-            // end. It stops at the frontier read here, or one chunk group
-            // past it: start the tail at that frontier, so the two overlap by
-            // at most one group and leave no byte unowned.
-            if let Some(Some((_, len))) = self.in_flight.get_mut(victim) {
-                *len = frontier - victim_start;
-            }
-            align_range(frontier, tail.fetch_end() - frontier, total_bytes)?
         };
         let stealer = self.providers.get(i).copied().flatten();
         let victim_provider = self.providers.get(victim).copied().flatten();
         let victim_range = self.in_flight.get(victim).copied().flatten();
-        let victim_rate = victim_unit.rate();
         let hash = blake3::Hash::from_bytes(self.hash).to_hex();
         match kind {
             StealKind::CoveredSuffix => tracing::debug!(
@@ -1623,25 +2034,28 @@ impl Work {
                 stolen = tail.fetch_len(),
                 victim_range = ?victim_range,
                 victim_frontier = frontier,
-                stealer_rate,
-                victim_rate,
+                stealer_rate = self.rates.get(i).copied().flatten(),
+                victim_rate = victim_unit.rate(),
                 "stole the tail of a lane's missing remainder"
             ),
             // Rare, and the cure for a tail one slow lane would set alone:
             // visible without debug logs.
-            StealKind::SlowVictim => tracing::info!(
-                stealer = ?stealer,
-                victim = ?victim_provider,
-                %hash,
-                kind = kind.as_str(),
-                split = tail.fetch_start(),
-                stolen = tail.fetch_len(),
-                victim_range = ?victim_range,
-                victim_frontier = frontier,
-                stealer_rate,
-                victim_rate,
-                "stole the tail of a lane's missing remainder"
-            ),
+            StealKind::SlowVictim(why) => {
+                // A unit gives way once; a later reason adds nothing.
+                let _ = victim_unit.relief.set(why);
+                tracing::info!(
+                    stealer = ?stealer,
+                    victim = ?victim_provider,
+                    %hash,
+                    kind = kind.as_str(),
+                    split = tail.fetch_start(),
+                    stolen = tail.fetch_len(),
+                    victim_range = ?victim_range,
+                    victim_frontier = frontier,
+                    reason = %why,
+                    "a faster source took over what a slow one had left"
+                );
+            }
         }
 
         // A covered-suffix tail lies inside the stealer's coverage; a
@@ -1657,9 +2071,65 @@ impl Work {
         }))
     }
 
-    /// Take the first run of `part_of` of the first pending entry where it is
-    /// not empty (the lowest-offset one under `front_first`), and queue the
-    /// entry's other pieces where it stood.
+    /// Move `tail` off worker `victim`'s range: trim the range to end at the
+    /// split, and lower the victim's end to it. Returns the tail to hand on,
+    /// the victim's live state and its verified frontier, or `None` when the
+    /// tail cannot move. At most one lane owns any range, by construction, in
+    /// the work-state.
+    ///
+    /// Both changes are made under the caller's one lock: the victim's leg
+    /// stops at the split on its open stream, and the victim opens no new
+    /// stream for the part it keeps. A caller that gets `None` must hand out
+    /// nothing: two workers would own overlapping ranges, and both would pay
+    /// for the overlap.
+    ///
+    /// # Errors
+    ///
+    /// An alignment error (never on the ranges this scheduler holds).
+    fn trim(
+        &mut self,
+        victim: usize,
+        tail: AlignedRange,
+        total_bytes: u64,
+    ) -> anyhow::Result<Option<(AlignedRange, Arc<Unit>, u64)>> {
+        let Some(unit) = self.live.get(victim).map(Arc::clone) else {
+            return Ok(None);
+        };
+        let Some(Some((start, len))) = self.in_flight.get_mut(victim) else {
+            return Ok(None);
+        };
+        if tail.fetch_start() <= *start {
+            return Ok(None);
+        }
+        // Lower the end, then read the victim's frontier again. Both sides
+        // order their two accesses `SeqCst`: the victim publishes each
+        // verified group's end, then reads its own end (`fill_gap`). So
+        // either the victim sees the lowered end before it verifies past the
+        // split, or this read sees a frontier at or past the split.
+        unit.stop_at.fetch_min(tail.fetch_start(), Ordering::SeqCst);
+        let frontier = unit.progress.frontier.load(Ordering::SeqCst);
+        if frontier >= tail.fetch_end() {
+            // The victim received its whole range before it saw the lowered
+            // end, and its leg drains to the end: nothing is left to take.
+            return Ok(None);
+        }
+        // A victim that verified up to or past the split before it saw the
+        // lowered end stops at the frontier read here, or one chunk group past
+        // it. The tail starts at that frontier, so the two overlap by at most
+        // one group and leave no byte unowned.
+        let split = frontier.max(tail.fetch_start());
+        *len = split - *start;
+        let tail = if split == tail.fetch_start() {
+            tail
+        } else {
+            align_range(split, tail.fetch_end() - split, total_bytes)?
+        };
+        Ok(Some((tail, unit, frontier)))
+    }
+
+    /// Take the first run of `part_of` of the first pending entry that starts
+    /// under `before` and where it is not empty (the lowest-offset one under
+    /// `front_first`), and queue the entry's other pieces where it stood.
     ///
     /// # Errors
     ///
@@ -1668,9 +2138,13 @@ impl Work {
     fn take_part(
         &mut self,
         total_bytes: u64,
+        before: u64,
         part_of: impl Fn(&Self, &AlignedRange) -> ChunkRanges,
     ) -> anyhow::Result<Option<AlignedRange>> {
         let mut parts = self.pending.iter().enumerate().filter_map(|(pos, seg)| {
+            if seg.fetch_start() >= before {
+                return None;
+            }
             let part = part_of(self, seg);
             let &(start, len) = contiguous_byte_ranges(&part, total_bytes).first()?;
             Some((pos, start, len))
@@ -1914,24 +2388,6 @@ struct ParkedWait<'a> {
     unit: &'a Unit,
 }
 
-/// Ends a unit's park when its wait ends or is dropped: adds the park to the
-/// unit's parked time when the unit's rate clock ran at its start, then
-/// clears the park in progress with `Release`. [`Unit::rate_sample`] reads
-/// the two in the reverse order, so a read between the two steps leaves the
-/// park out twice and reads the unit as faster, never as slower.
-struct ClosePark<'a>(&'a Unit, Instant, bool);
-
-impl Drop for ClosePark<'_> {
-    fn drop(&mut self) {
-        let Self(unit, parked_at, counted) = *self;
-        if counted {
-            let nanos = u64::try_from(parked_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            unit.parked.fetch_add(nanos, Ordering::Relaxed);
-        }
-        unit.park_open_at.store(u64::MAX, Ordering::Release);
-    }
-}
-
 /// Clears a worker's parked flag when its wait ends or is dropped.
 struct Unpark<'a>(&'a AtomicBool);
 
@@ -1951,27 +2407,27 @@ impl PacingWait for ParkedWait<'_> {
             self.parked.store(true, Ordering::Release);
             let _unpark = Unpark(self.parked);
             self.parked_wake.notify_waiters();
-            let parked_at = Instant::now();
             // A parked worker holds no open leg, so it verifies nothing while
-            // parked: the whole wait stays out of the unit's rate, once its
-            // rate clock runs, both while it lasts and after it ends.
-            let first_byte = self.unit.progress.first_byte.get().copied();
-            if let Some(first) = first_byte {
-                let open_at = u64::try_from(parked_at.saturating_duration_since(first).as_nanos())
-                    .unwrap_or(u64::MAX - 1);
-                self.unit.park_open_at.store(open_at, Ordering::Relaxed);
-            }
-            let _closed = ClosePark(self.unit, parked_at, first_byte.is_some());
+            // parked: the whole wait stays out of the unit's rate, both while
+            // it lasts and after it ends.
+            let _paused = self.unit.pause();
             self.inner.wait(observed, reason).await;
         })
     }
 }
 
 /// Resolve once worker `i` is parked on the consumer AND a range it can serve
-/// waits in `pending` ahead of its own. That happens when a lane nearer the
+/// waits ahead of its own: one in `pending`, or the remainder of a slow lane
+/// ([`Work::takeover_ahead`]). The first happens when a lane nearer the
 /// consumer faults and its remainder is re-queued: the consumer cannot read
 /// past that gap, so this worker's own wait never ends, and unless it gives its
-/// range back to take the earlier one, the fetch hangs.
+/// range back to take the earlier one, the fetch hangs. A slow lane's rate
+/// gathers evidence without a wake, so a parked worker looks for one every
+/// [`STEAL_RECHECK`].
+///
+/// # Errors
+///
+/// As [`Work::plan_takeover`].
 async fn yield_to_front(
     work: &AsyncMutex<Work>,
     i: usize,
@@ -1980,7 +2436,7 @@ async fn yield_to_front(
     parked: &AtomicBool,
     parked_wake: &Notify,
     progress_wake: &Notify,
-) {
+) -> anyhow::Result<()> {
     loop {
         // Register for both wakeups BEFORE the check, so a park or a re-queue
         // between the check and the await is not lost.
@@ -1990,15 +2446,42 @@ async fn yield_to_front(
         tokio::pin!(on_work);
         on_park.as_mut().enable();
         on_work.as_mut().enable();
-        if parked.load(Ordering::Acquire)
-            && work.lock().await.earlier_pending(i, coverage, total_bytes)
-        {
-            return;
+        let is_parked = parked.load(Ordering::Acquire);
+        if is_parked {
+            let w = work.lock().await;
+            if w.earlier_pending(i, coverage, total_bytes)
+                || w.takeover_ahead(i, coverage, total_bytes)?
+            {
+                return Ok(());
+            }
         }
         tokio::select! {
             () = on_park => {}
             () = on_work => {}
+            () = tokio::time::sleep(STEAL_RECHECK), if is_parked => {}
         }
+    }
+}
+
+/// How a unit that ended as `end` ends its lane, when `relief` says that its
+/// remainder moved to another source: as too slow, however its leg ended. A
+/// fault of its own stays. The caller passes no `relief` for a lane that a
+/// credential swap retires.
+fn ended_too_slow(end: Option<UnitOutcome>, relief: Option<SourceTooSlow>) -> Option<UnitOutcome> {
+    match (end, relief) {
+        (None | Some(UnitOutcome::Completed | UnitOutcome::Cancelled), Some(why)) => {
+            Some(UnitOutcome::Faulted(Some(anyhow::Error::new(why))))
+        }
+        (end, _) => end,
+    }
+}
+
+/// Sample the speed of worker `i`'s source every [`PACE_SAMPLE`], for as long
+/// as its unit runs ([`Work::count_lane`]).
+async fn sample_pace(work: &AsyncMutex<Work>, i: usize) -> std::convert::Infallible {
+    loop {
+        tokio::time::sleep(PACE_SAMPLE).await;
+        work.lock().await.count_lane(i);
     }
 }
 
@@ -2213,7 +2696,8 @@ where
                     wake();
                     return Ok(idle());
                 }
-                if !w.busy() {
+                // A source that gave way waits in the loop, not here.
+                if !w.busy() || w.gave_way(i) {
                     w.park(i);
                     drop(w);
                     wake();
@@ -2331,7 +2815,7 @@ where
                     // Parked on the consumer with an earlier range waiting: give
                     // this range back (it re-queues like a cancel) and take that
                     // one. Only under consumption pacing.
-                    () = yield_to_front(
+                    yielded = yield_to_front(
                         work,
                         i,
                         &my_coverage,
@@ -2339,7 +2823,16 @@ where
                         &lane_parked,
                         &lane_parked_wake,
                         progress_wake,
-                    ), if engine.pacing.is_some() => UnitOutcome::Cancelled,
+                    ), if engine.pacing.is_some() => {
+                        yielded?;
+                        UnitOutcome::Cancelled
+                    }
+                    // The source was too slow and then silent: its leg did not
+                    // stop at the lowered end in time.
+                    stalled = unit.relief_expired() => {
+                        UnitOutcome::Faulted(Some(anyhow::Error::new(stalled)))
+                    }
+                    never = sample_pace(work, i) => match never {},
                     // A watchdog trip carries no error by construction: the
                     // source simply stopped making verified progress. A store
                     // error while it checks is ours (#2213).
@@ -2364,7 +2857,11 @@ where
                         .unwrap_or_else(PoisonError::into_inner)
                         .push((g_start, gap_landed));
                 }
-                health.record_progress(provider);
+                // A source that gave way for its speed rests: these bytes do
+                // not make it usable again.
+                if !unit.relief.initialized() {
+                    health.record_progress(provider);
+                }
             }
             match outcome {
                 UnitOutcome::Completed => {}
@@ -2378,9 +2875,11 @@ where
         // The unit's verified bytes across its gaps, a byte delivered again
         // counted each time.
         let landed = unit.progress.verified.load(Ordering::Relaxed);
-        if landed > 0 {
-            work.lock().await.record_rate(i, unit.rate());
-        }
+        // The work lock orders this with a handover, which lowers the unit's
+        // end and then names the reason under it.
+        work.lock().await.end_unit(i);
+        let relief = unit.relief.get().filter(|_| !credential.retired(&lane));
+        let terminal = ended_too_slow(terminal, relief.copied());
         match terminal {
             // Every gap filled, up to a peer's split if one stole the tail:
             // free the lane and pick again.
@@ -2749,9 +3248,9 @@ fn join_pool<S>(lane: &StreamCandidate<S>, deposit: U256, pool_lanes: &Mutex<Poo
         .push((Arc::clone(&lane.ctx), Arc::clone(&lane.ledger)));
 }
 
-/// The holders to start now, nearest first, beside the `busy` ones: usable at
-/// `now` and `deposit`, and with work still to do that each may take
-/// ([`has_work`]).
+/// The holders to start now, nearest first, beside the `busy` ones and without
+/// the `held` ones: usable at `now` and `deposit`, and with work still to do
+/// that each may take ([`has_work`]).
 ///
 /// At most `lane_cap` lanes of nodes run, beside those of origins. An origin
 /// ([`SourceRole::Origin`]) starts only while no node can take the work
@@ -2765,12 +3264,14 @@ fn lanes_to_start<P: SourceProvider>(
     total_bytes: u64,
     now: Instant,
     deposit: U256,
-    mut busy: HashSet<Address>,
+    busy: &HashSet<Address>,
+    held: &HashSet<Address>,
     lane_cap: usize,
     one_stream: bool,
 ) -> Vec<Holder> {
     let mut out = Vec::new();
     let mut active = busy.clone();
+    let mut busy: HashSet<Address> = busy.union(held).copied().collect();
     while let Some(holder) = sources.next_to_start(now, deposit, &busy) {
         let lanes = if (holder.role == SourceRole::Origin) || one_stream {
             active.len()
@@ -2783,7 +3284,7 @@ fn lanes_to_start<P: SourceProvider>(
         let node_first = || {
             sources.nodes_in_play(now, deposit, &active)
                 || (active.is_empty()
-                    && standby_to_start(sources, work, total_bytes, now, deposit).is_some())
+                    && standby_to_start(sources, work, total_bytes, now, deposit, held).is_some())
         };
         // Nodes come before origins, so nothing after this one fits either.
         if lanes >= lane_cap || ((holder.role == SourceRole::Origin) && node_first()) {
@@ -2799,17 +3300,78 @@ fn lanes_to_start<P: SourceProvider>(
 }
 
 /// The standby to start now ([`SourceSet::next_standby`]), in a pass in which
-/// no source runs, builds or starts.
+/// no source runs, builds or starts. A source `held` off neither starts nor
+/// comes first.
 fn standby_to_start<P: SourceProvider>(
     sources: &SourceSet<'_, P>,
     work: &Work,
     total_bytes: u64,
     now: Instant,
     deposit: U256,
+    held: &HashSet<Address>,
 ) -> Option<Holder> {
-    sources.next_standby(now, deposit, &HashSet::new(), |holder| {
+    sources.next_standby(now, deposit, held, held, |holder| {
         has_work(sources, work, holder, total_bytes)
     })
+}
+
+/// Log that `provider`, which gave its work away below the speed target, may
+/// take it again.
+fn log_takes_back(hash: [u8; 32], provider: &Address) {
+    tracing::info!(
+        %provider,
+        hash = %blake3::Hash::from_bytes(hash).to_hex(),
+        "a source that gave its work away may take it again"
+    );
+}
+
+/// Whether another source takes over from `slow` once its lane stops: one that
+/// waits ([`Work::has_waiting_taker`]), or one that the loop starts then, by
+/// the order of [`lanes_to_start`]. `busy` names the sources that run or build,
+/// the slow one included, and `held` the ones that rest then. A source known
+/// to be no faster is no gain, and one whose last start failed
+/// ([`SourceSet::retries_start`]) may fail again. One that is barred from
+/// pull-through and covers no part of one of the ranges cannot take it.
+fn has_taker<P: SourceProvider>(
+    sources: &SourceSet<'_, P>,
+    work: &Work,
+    slow: &SoleRunner,
+    (busy, held): (&HashSet<Address>, &HashSet<Address>),
+    (now, deposit, total_bytes): (Instant, U256, u64),
+) -> bool {
+    if work.has_waiting_taker(slow, total_bytes) {
+        return true;
+    }
+    let may_take = |holder: &Holder| {
+        let coverage = holder_coverage(holder, total_bytes);
+        !sources.no_pull_through(holder.provider)
+            || slow.left.iter().all(|(_, left)| {
+                !covered_part(&coverage, left.chunk_ranges(), total_bytes).is_empty()
+            })
+    };
+    let gains = |holder: &Holder| {
+        let known = work.known_rate(holder.provider);
+        known.is_none_or(|rate| rate > slow.rate) && !sources.retries_start(holder.provider)
+    };
+    let free = |role: SourceRole| {
+        sources
+            .startable(now, deposit, busy)
+            .filter(move |h| h.role == role && !held.contains(&h.provider) && may_take(h))
+    };
+    if free(SourceRole::Node).next().is_some() {
+        return free(SourceRole::Node).any(gains);
+    }
+    // A standby or an origin starts only beside no other source.
+    if busy.iter().any(|provider| !held.contains(provider)) {
+        return false;
+    }
+    match sources.next_standby(now, deposit, held, held, may_take) {
+        Some(standby) => may_take(&standby) && gains(&standby),
+        None => {
+            !sources.nodes_in_play(now, deposit, &HashSet::new())
+                && free(SourceRole::Origin).any(gains)
+        }
+    }
 }
 
 /// Whether work is left that `holder` may take. A holder barred from
@@ -2821,6 +3383,7 @@ fn has_work<P: SourceProvider>(
     total_bytes: u64,
 ) -> bool {
     work.has_work_for(
+        work.slot_of(holder.provider),
         &holder_coverage(holder, total_bytes),
         total_bytes,
         !sources.no_pull_through(holder.provider),
@@ -2851,7 +3414,7 @@ fn only_uncovered_left<P: SourceProvider>(
         .holders()
         .iter()
         .filter(|h| sources.no_pull_through(h.provider) && !sources.left_fetch(h.provider))
-        .all(|h| !work.has_work_for(&holder_coverage(h, total_bytes), total_bytes, false))
+        .all(|h| !work.has_work_for(None, &holder_coverage(h, total_bytes), total_bytes, false))
 }
 
 /// Whether every byte of `ranges` is present. With no lane running nothing is
@@ -3450,6 +4013,9 @@ where
         let before = verified_seen.fetch_max(position, Ordering::AcqRel);
         if position > before {
             env.recovery.record_verified(position - before);
+            if let Some(run) = env.run {
+                run.speed.record(position - before);
+            }
         }
         env.stop.clock.tick();
         if let Some(cb) = env.on_progress {
@@ -3495,6 +4061,10 @@ where
     // outage is charged once, however many of its workers fault in it.
     let mut charged: HashSet<Address> = HashSet::new();
     let mut ready: Vec<(Address, Arc<StreamCandidate<P::Source>>)> = Vec::new();
+    // The sources that gave way below the speed target, each at most once, and
+    // the ones of them that rest while another source has the work.
+    let mut moved_once: HashSet<Address> = HashSet::new();
+    let mut resting: HashSet<Address> = HashSet::new();
     let mut seeded = false;
     let mut acquire_wake = tokio::time::interval_at(
         Instant::now() + ACQUIRE_WAKE_INTERVAL,
@@ -3593,27 +4163,125 @@ where
                 for (&provider, &slot) in &slots {
                     w.set_no_uncovered(slot, sources.no_pull_through(provider));
                     w.set_last_resort(slot, sources.is_last_resort(provider));
+                    w.set_held(slot, resting.contains(&provider));
                     if let Some(coverage) =
                         sources.holder(provider).and_then(|h| h.coverage.as_ref())
                     {
                         w.set_coverage(slot, coverage);
                     }
                 }
-                let mut starts = lanes_to_start(
-                    sources,
-                    &w,
-                    total_bytes,
-                    now,
-                    deposit,
-                    busy,
-                    lane_cap,
-                    one_stream,
-                );
-                if idle && starts.is_empty() {
-                    starts.extend(standby_to_start(sources, &w, total_bytes, now, deposit));
-                    for standby in &starts {
-                        sources.log_standby(standby);
+                // A source that rests is let go once the only one that runs is
+                // as slow beside it as a slow source is: it then relieves it.
+                if !resting.is_empty()
+                    && let Some(slow) = w.sole_runner(total_bytes)
+                {
+                    let enough = slow.rate.saturating_mul(SLOW_SOURCE_FACTOR);
+                    resting.retain(|&other| {
+                        let rests = w.known_rate(other) < Some(enough);
+                        if !rests {
+                            log_takes_back(hash, &other);
+                        }
+                        rests
+                    });
+                    for (provider, &slot) in &slots {
+                        w.set_held(slot, resting.contains(provider));
                     }
+                }
+                // The only source that runs stays below the target, and so does
+                // the whole run: its work goes to another source that can take
+                // it now. The source rests while another has the work. A source
+                // that starts beside it, now or once its lane is built, takes a
+                // share instead.
+                let joined = |w: &Work, resting: &HashSet<Address>| {
+                    lanes_to_start(
+                        sources,
+                        w,
+                        total_bytes,
+                        now,
+                        deposit,
+                        &busy,
+                        resting,
+                        lane_cap,
+                        one_stream,
+                    )
+                };
+                let starting = !connecting_set.is_empty() || !ready.is_empty();
+                if let Some(target) = env.min_throughput_bps.map(NonZeroU64::get)
+                    && env.run.is_none_or(|run| run.speed.sample() < target)
+                    && let Some(slow) = w.sole_runner(total_bytes)
+                    && slow.rate < target
+                    && let Some(&(provider, _)) = lane_at.get(&slow.lane)
+                    && !moved_once.contains(&provider)
+                    && !starting
+                    && joined(&w, &resting).is_empty()
+                {
+                    let rate = slow.rate;
+                    // A source that gave way at a higher speed than this one
+                    // has may take the work back.
+                    let mut rests = resting.clone();
+                    rests.retain(|&other| w.known_rate(other) <= Some(rate));
+                    rests.insert(provider);
+                    let at = (now, deposit, total_bytes);
+                    if has_taker(sources, &w, &slow, (&busy, &rests), at) {
+                        let why = SourceTooSlow::BelowTarget { rate, target };
+                        let moved = w.give_way(slow, why, total_bytes)?;
+                        tracing::info!(
+                            %provider,
+                            hash = %blake3::Hash::from_bytes(hash).to_hex(),
+                            rate,
+                            target,
+                            moved,
+                            "a source below the speed target gives its work to another source"
+                        );
+                        for other in resting.difference(&rests) {
+                            log_takes_back(hash, other);
+                        }
+                        moved_once.insert(provider);
+                        resting = rests;
+                        for (provider, &slot) in &slots {
+                            w.set_held(slot, resting.contains(provider));
+                        }
+                        growth.wanted = true;
+                        progress_wake.notify_waiters();
+                    }
+                }
+                let to_start = |resting: &HashSet<Address>| {
+                    let mut starts = joined(&w, resting);
+                    if idle && starts.is_empty() {
+                        starts.extend(standby_to_start(
+                            sources,
+                            &w,
+                            total_bytes,
+                            now,
+                            deposit,
+                            resting,
+                        ));
+                        for standby in &starts {
+                            sources.log_standby(standby);
+                        }
+                    }
+                    starts
+                };
+                let mut starts = to_start(&resting);
+                // No other source takes the work after all: a source that gave
+                // way may take it again. While the last streams of a source
+                // stop, a standby cannot start yet, so that is not known.
+                if starts.is_empty()
+                    && !resting.is_empty()
+                    && resting.is_disjoint(&running)
+                    && (idle || !running.is_empty())
+                    && connecting_set.is_empty()
+                    && ready.is_empty()
+                    && w.stranded(total_bytes)
+                {
+                    for provider in resting.drain() {
+                        log_takes_back(hash, &provider);
+                    }
+                    starts = to_start(&resting);
+                    for &slot in slots.values() {
+                        w.set_held(slot, false);
+                    }
+                    progress_wake.notify_waiters();
                 }
                 starts
             };
@@ -3676,6 +4344,7 @@ where
                         hash = %blake3::Hash::from_bytes(hash).to_hex(),
                         total_bytes,
                         lanes = batch.len(),
+                        min_throughput_bps = env.min_throughput_bps.map(NonZeroU64::get),
                         pending = %byte_runs(w.pending.iter().map(|s| (s.fetch_start(), s.fetch_len()))),
                         "planned the missing ranges across the first lanes"
                     );
@@ -3961,10 +4630,21 @@ where
                     if delivered > 0 && !matches!(end, LaneEnd::Faulted { .. }) {
                         sources.record_delivered(provider, delivered, worker_started.elapsed());
                     }
+                    let too_slow = matches!(
+                        &end,
+                        LaneEnd::Faulted { err: Some(err), .. } if err.is::<SourceTooSlow>()
+                    );
                     if delivered > 0 {
-                        sources.record_progress(provider);
+                        // The bytes of a source that was too slow end neither
+                        // its cooldown nor its charge, so a handover of several
+                        // streams is recorded once.
+                        if too_slow {
+                            sources.record_holds(provider);
+                        } else {
+                            sources.record_progress(provider);
+                            charged.remove(&provider);
+                        }
                         sources.record_covered_served(provider, &covered_served);
-                        charged.remove(&provider);
                     }
                     if let Some(at) = pulled_through {
                         sources.record_pull_through(provider, at);
@@ -4011,6 +4691,18 @@ where
                         if extra
                             && (running.contains(&provider) || charged.contains(&provider))
                         {
+                            if too_slow {
+                                // No refusal of the stream: the lane may be
+                                // asked for another one.
+                                tracing::debug!(
+                                    %provider,
+                                    hash = %blake3::Hash::from_bytes(hash).to_hex(),
+                                    error = %decdn_common::redact::sanitize_err_chain(&err),
+                                    "an extra stream stopped after its work moved to another source"
+                                );
+                                progress_wake.notify_waiters();
+                                continue;
+                            }
                             if let Fault::Fatal(_) = crate::fault::classify(&err) {
                                 return Err(err);
                             }

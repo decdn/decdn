@@ -199,3 +199,18 @@ fn a_price_limit_is_set_by_default_and_has_no_off_value() {
     );
     assert!(said.contains("1000 accepts any price"), "{said}");
 }
+
+/// No speed target is set by default, and 0 is not one.
+#[test]
+fn a_speed_target_is_optional_and_at_least_1() {
+    assert_eq!(parse(&[]).min_throughput_bps, None);
+    let set = parse(&["--min-throughput-bps", "1"]).min_throughput_bps;
+    assert_eq!(set, std::num::NonZeroU64::new(1));
+    for refused in ["0", "-1", "1.5", "fast"] {
+        let flag = format!("--min-throughput-bps={refused}");
+        assert!(
+            TestCli::try_parse_from(["test", &flag]).is_err(),
+            "{refused}"
+        );
+    }
+}

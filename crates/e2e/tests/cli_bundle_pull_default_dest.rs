@@ -46,7 +46,7 @@ use anyhow::Context;
 use decdn_cache::Hash;
 use decdn_common::config::DEFAULT_MAX_RATE_PER_MB;
 use decdn_e2e::chain::ChainFixture;
-use decdn_e2e::cli::{decdn_command, ensure_decdn_cli_built};
+use decdn_e2e::cli::{CLIENT_DEBUG_LOG, check_speed_target, decdn_command, ensure_decdn_cli_built};
 use decdn_e2e::node::NodeFixture;
 use decdn_incentive::eth_identity;
 
@@ -202,16 +202,19 @@ async fn run() -> anyhow::Result<()> {
     anyhow::ensure!(landed_model == model, "x/model.bin mismatch");
 
     // 4. `--max-rate-per-mb` reaches a bundle pull: the bundle lands from a
-    // node above the default limit.
+    // node above the default limit. So does a speed target, which changes
+    // nothing with no other node to take over.
     node.set_rate_per_mb(DEFAULT_MAX_RATE_PER_MB + 1).await?;
     let raised_dir = cwd.path().join("y");
     let mut raised = args.clone();
     raised.extend(["-o".to_owned(), raised_dir.display().to_string()]);
     raised.extend(["--max-rate-per-mb".to_owned(), "21".to_owned()]);
-    run_until(client_dir.path(), cwd.path(), &raised, |out| {
+    raised.extend(["--min-throughput-bps".to_owned(), u64::MAX.to_string()]);
+    let pulled = run_until(client_dir.path(), cwd.path(), &raised, |out| {
         out.status.success()
     })
     .await?;
+    check_speed_target(&String::from_utf8_lossy(&pulled.stderr), u64::MAX)?;
     let landed = std::fs::read(raised_dir.join("model.bin")).context("read y/model.bin")?;
     anyhow::ensure!(landed == model, "y/model.bin mismatch");
 
@@ -271,7 +274,8 @@ fn assert_nothing_landed(cwd: &Path, bundle_dir: &Path, hex: &str) -> anyhow::Re
 /// Run `decdn get <args>` from `cwd`.
 async fn get(data_dir: &Path, cwd: &Path, args: &[String]) -> anyhow::Result<Output> {
     let mut cmd = decdn_command(data_dir, KEYSTORE_PASSWORD)?;
-    cmd.current_dir(cwd).arg("get").args(args);
+    cmd.current_dir(cwd).env("RUST_LOG", CLIENT_DEBUG_LOG);
+    cmd.arg("get").args(args);
     tokio::process::Command::from(cmd)
         .output()
         .await

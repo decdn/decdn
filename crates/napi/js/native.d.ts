@@ -82,6 +82,12 @@ export interface ClientConfig {
    * default.
    */
   maxRatePerMb?: number
+  /**
+   * The slowest node to stay with when it is the only one that delivers and
+   * another can take over, in bytes of content per second, at least 1; none
+   * by default.
+   */
+  minThroughputBps?: number
   /** What a download out of the key's own USDC deposits, in micro-USDC. */
   deposit?: number
   /**

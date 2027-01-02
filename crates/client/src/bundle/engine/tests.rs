@@ -3592,3 +3592,24 @@ fn a_standby_is_no_payable_holder() {
         assert_eq!(in_pass(true, known, true), None);
     }
 }
+
+/// A blob's stream takes the read-ahead and the speed target it is given, and
+/// no more lanes than the pull's sources.
+#[test]
+fn a_stream_takes_its_settings() {
+    let target = std::num::NonZeroU64::new(7);
+    let defaults = PullConfig::new();
+    let set = super::stream_config(Some(5), 1, target);
+    assert_eq!(
+        (
+            set.read_ahead_bytes,
+            set.streamer_lane_cap,
+            set.min_throughput_bps
+        ),
+        (5, 1, target)
+    );
+    let unset = super::stream_config(None, usize::MAX, None);
+    assert_eq!(unset.read_ahead_bytes, defaults.read_ahead_bytes);
+    assert_eq!(unset.streamer_lane_cap, defaults.streamer_lane_cap);
+    assert_eq!(unset.min_throughput_bps, None);
+}

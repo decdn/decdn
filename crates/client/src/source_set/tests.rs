@@ -2936,7 +2936,7 @@ fn a_standby_comes_before_every_origin() {
     let now = Instant::now();
     let none = HashSet::new();
     let next_standby = |set: &SourceSet<'_, WithOrigins>, at| {
-        set.next_standby(at, U256::ZERO, &HashSet::new(), |_| true)
+        set.next_standby(at, U256::ZERO, &HashSet::new(), &HashSet::new(), |_| true)
             .map(|h| h.provider)
     };
     let declined = refused(decdn_protocol::client::StreamError::Declined);
@@ -2978,7 +2978,7 @@ fn a_priced_out_holder_lets_a_standby_start_before_the_origins_are_asked() {
     );
     let now = Instant::now();
     let next_standby = |set: &SourceSet<'_, WithOrigins>| {
-        set.next_standby(now, U256::ZERO, &HashSet::new(), |_| true)
+        set.next_standby(now, U256::ZERO, &HashSet::new(), &HashSet::new(), |_| true)
             .map(|h| h.provider)
     };
     set.record_fault(A, &unfunded(), None, now, U256::ZERO);
@@ -3059,7 +3059,7 @@ const C: Address = Address::repeat_byte(0xC3);
 /// The provider of the standby `set` starts at `now`, when every source has
 /// work left.
 fn next_standby(set: &SourceSet<'_, FakeProvider>, now: Instant, deposit: U256) -> Option<Address> {
-    set.next_standby(now, deposit, &HashSet::new(), |_| true)
+    set.next_standby(now, deposit, &HashSet::new(), &HashSet::new(), |_| true)
         .map(|h| h.provider)
 }
 
@@ -3161,9 +3161,13 @@ fn a_holder_with_no_work_left_lets_a_standby_start() {
         Arc::default(),
         vec![holder(A, 90.0), standby(B, 1.0)],
     );
-    let next = set.next_standby(Instant::now(), U256::ZERO, &HashSet::new(), |h| {
-        h.provider != A
-    });
+    let next = set.next_standby(
+        Instant::now(),
+        U256::ZERO,
+        &HashSet::new(),
+        &HashSet::new(),
+        |h| h.provider != A,
+    );
     assert_eq!(next.map(|h| h.provider), Some(B));
 }
 
@@ -3300,7 +3304,9 @@ fn a_priced_out_holder_beside_a_cooling_one_lets_a_standby_start() {
     assert_eq!(next_standby(&set, now, U256::ZERO), None, "A can start");
     set.record_fault(A, &anyhow::anyhow!("reset"), None, now, U256::ZERO);
     assert_eq!(next_standby(&set, now, U256::ZERO), Some(C));
-    let idle = set.next_standby(now, U256::ZERO, &HashSet::new(), |h| h.provider != A);
+    let idle = set.next_standby(now, U256::ZERO, &HashSet::new(), &HashSet::new(), |h| {
+        h.provider != A
+    });
     assert!(idle.is_none(), "A has no work left, so the top-up is next");
 
     let bad = rejected(decdn_protocol::client::VoucherRejectReason::BadSignature);
@@ -3373,4 +3379,29 @@ fn sources_declined_names_every_reason() {
          the blob; one asks for 21 micro-USDC per MB, above max_rate_per_mb of 20; one raised \
          its price from 10 to 12 micro-USDC per MB during the fetch"
     );
+}
+
+/// A source that gave its work away below the speed target holds no standby
+/// back while it rests, and is held rather than cooled. It can serve, so a
+/// priced-out holder still waits for no funding step: the standby starts.
+#[test]
+fn a_resting_source_holds_no_standby_back() {
+    let p = provider(vec![]);
+    let holders = vec![holder(A, 1.0), holder(C, 2.0), standby(B, 90.0)];
+    let mut set = SourceSet::new(&p, [0; 32], Arc::default(), holders);
+    let now = Instant::now();
+    let slow = anyhow::Error::new(crate::fault::SourceTooSlow::BelowTarget { rate: 1, target: 2 });
+    set.record_fault(A, &slow, None, now, U256::ZERO);
+    assert!(!set.health.cools(A, now), "the source is not at fault");
+    assert!(!set.health.usable(A, now, U256::ZERO));
+    assert!(set.health.usable(A, now + COOL_BASE, U256::ZERO));
+
+    set.record_fault(C, &unfunded(), None, now, U256::ZERO);
+    let next = |resting: &[Address]| {
+        let resting = resting.iter().copied().collect();
+        set.next_standby(now, U256::ZERO, &HashSet::new(), &resting, |_| true)
+            .map(|h| h.provider)
+    };
+    assert_eq!(next(&[]), None, "A can start");
+    assert_eq!(next(&[A]), Some(B));
 }

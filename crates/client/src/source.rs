@@ -1047,6 +1047,9 @@ mod doubles {
         /// A delay before every `read_bytes` of every reader: a source with a
         /// steady delivery rate, on the runtime's clock.
         read_delay: Option<Duration>,
+        /// Once the source has delivered this many wire bytes in all, the
+        /// delay before every read, in place of `read_delay`.
+        slows: Option<(u64, Duration)>,
         /// The cap on bytes held for the blob this source reports to the
         /// driver ([`super::BlobSource::max_blob_size_bytes`]); `0` is none.
         max_blob_size: u64,
@@ -1094,6 +1097,7 @@ mod doubles {
                 ledger: None,
                 stops: Arc::new(AtomicU32::new(0)),
                 read_delay: None,
+                slows: None,
                 max_blob_size: 0,
             })
         }
@@ -1137,6 +1141,16 @@ mod doubles {
         #[must_use]
         pub(crate) const fn throttled(mut self, per_read: Duration) -> Self {
             self.read_delay = Some(per_read);
+            self
+        }
+
+        #[cfg(test)]
+        /// Sleep `per_read` before every read once the source has delivered
+        /// `after_bytes` in all: a source that starts at one speed and goes on
+        /// at another.
+        #[must_use]
+        pub(crate) const fn slowing_after(mut self, after_bytes: u64, per_read: Duration) -> Self {
+            self.slows = Some((after_bytes, per_read));
             self
         }
 
@@ -1499,6 +1513,7 @@ mod doubles {
                         stall_after: self.stall_after,
                         read_so_far: 0,
                         read_delay: self.read_delay,
+                        slows: self.slows,
                         narrowed: false,
                     },
                 ))
@@ -1592,6 +1607,8 @@ mod doubles {
         read_so_far: u64,
         /// See `ScriptedSource::throttled`.
         read_delay: Option<Duration>,
+        /// See `ScriptedSource::slowing_after`.
+        slows: Option<(u64, Duration)>,
         /// The reader serves a prefix of its range alone
         /// ([`BlobSource::narrow`](crate::BlobSource::narrow)): `finish` stops it.
         narrowed: bool,
@@ -1620,7 +1637,11 @@ mod doubles {
             if let Some(stall) = self.first_read_stall.take() {
                 tokio::time::sleep(stall).await;
             }
-            if let Some(delay) = self.read_delay {
+            let delay = match self.slows {
+                Some((after, slow)) if self.delivered.load(Ordering::SeqCst) >= after => Some(slow),
+                _ => self.read_delay,
+            };
+            if let Some(delay) = delay {
                 tokio::time::sleep(delay).await;
             }
             // A source that delivered a prefix and then wedged: it holds the

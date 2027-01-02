@@ -1090,8 +1090,8 @@ where
                             unit.first_byte.get_or_init(tokio::time::Instant::now);
                         }
                         unit.verified.fetch_add(delta, Ordering::Relaxed);
-                        // `SeqCst`, against the steal that lowers `stop_at`
-                        // and then reads this frontier (`Work::steal`).
+                        // `SeqCst`, against the trim that lowers `stop_at`
+                        // and then reads this frontier (`Work::trim`).
                         unit.frontier
                             .fetch_max(leg_start.saturating_add(received), Ordering::SeqCst);
                     }

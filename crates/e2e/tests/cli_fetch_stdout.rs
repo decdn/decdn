@@ -21,7 +21,7 @@
 //!      against the holder of at least every byte fetched (the manifest
 //!      included) — each stream was paid for and settled.
 //!   3. The run reads the keystore password once, though the entry form
-//!      fetches twice.
+//!      fetches twice. Its speed target reaches the fetch.
 //!   4. The run leaves a `done` dashboard record for `-`: every verified byte
 //!      of the blob received, and the wire bytes of each stream paid to the
 //!      holder alone.
@@ -52,7 +52,8 @@ use anyhow::Context;
 use decdn_cache::Hash;
 use decdn_e2e::chain::ChainFixture;
 use decdn_e2e::cli::{
-    check_pull_record, decdn_command, ensure_decdn_cli_built, whole_blob_wire_bytes,
+    CLIENT_DEBUG_LOG, check_pull_record, check_speed_target, decdn_command, ensure_decdn_cli_built,
+    whole_blob_wire_bytes,
 };
 use decdn_e2e::node::NodeFixture;
 use decdn_incentive::buyer_pool::BuyerPoolStore;
@@ -63,6 +64,9 @@ const DEPOSIT_MICRO_USDC: u64 = 10_000_000; // 10 USDC (ADR 003 recommended mini
 const KEYSTORE_PASSWORD: &str = "stdout-stream-e2e-password";
 /// Standard journey tier (see [`decdn_e2e::timeout`]): one daemon plus a chain.
 const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::STANDARD;
+
+/// The speed target of the run, in bytes per second.
+const SPEED_TARGET: u64 = 123_457;
 
 /// Bytes per bao chunk group (matches `decdn_bao_range::IROH_BLOCK_SIZE`).
 const CHUNK_GROUP: usize = 16 * 1024;
@@ -204,6 +208,7 @@ async fn run(target: Target) -> anyhow::Result<()> {
         reads == 1,
         "the run read the keystore password {reads} times, expected once; stderr:\n{stderr}"
     );
+    check_speed_target(&stderr, SPEED_TARGET)?;
 
     // (4) The run's dashboard record shows the streamed bytes: the stream's
     // progress callback reports every verified byte, and the record pays each
@@ -241,6 +246,7 @@ async fn run_fetch_until_streamed(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     loop {
         let output = tokio::process::Command::from(decdn_command(data_dir, KEYSTORE_PASSWORD)?)
+            .env("RUST_LOG", CLIENT_DEBUG_LOG)
             .arg("get")
             .args(args)
             .output()
@@ -308,6 +314,8 @@ fn fetch_argv(
         uri.to_owned(),
         "-o".into(),
         "-".into(),
+        "--min-throughput-bps".into(),
+        SPEED_TARGET.to_string(),
         "--operator-registry-address".into(),
         format!("{}", chain.addrs().operator_registry),
         "--governance-rpc-url".into(),

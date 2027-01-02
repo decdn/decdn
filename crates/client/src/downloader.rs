@@ -20,6 +20,7 @@
 //! is the convenience over it that names each file by its content-address hex
 //! under a directory. A single blob is a bundle of one.
 
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -103,6 +104,9 @@ pub struct Downloader<P, F> {
     /// wait as reserves, and a holder discovery adds later can use a free
     /// lane.
     max_lanes: usize,
+    /// The speed target of every target's fetch
+    /// ([`Self::min_throughput_bps`]).
+    min_throughput_bps: Option<NonZeroU64>,
     /// What the caller's run still needs ([`Self::run_demand`]).
     run: Option<Arc<RunDemand>>,
     /// The store every target fetches into, which the caller owns
@@ -172,6 +176,7 @@ impl<P, F> Downloader<P, F> {
         Self {
             parts: PullParts::new(provider, funder),
             max_lanes: usize::MAX,
+            min_throughput_bps: None,
             run: None,
             shared: None,
         }
@@ -200,6 +205,19 @@ impl<P, F> Downloader<P, F> {
     #[must_use]
     pub const fn max_lanes(mut self, max_lanes: usize) -> Self {
         self.max_lanes = max_lanes;
+        self
+    }
+
+    /// The slowest source to stay with, in content bytes per second. When the
+    /// only source that delivers stays below `target` for 30 s, the rest of its
+    /// work moves to a source that can take it at once. Each source gives way
+    /// at most once per attempt at a blob, and one with nobody to take over
+    /// goes on. With a shared run ([`Self::run_demand`]), this applies only
+    /// while the whole run is below `target`. `None`, the default, keeps a slow
+    /// source that is alone.
+    #[must_use]
+    pub const fn min_throughput_bps(mut self, target: Option<NonZeroU64>) -> Self {
+        self.min_throughput_bps = target;
         self
     }
 
@@ -552,6 +570,7 @@ where
             pacing: None,
             max_blob_bytes: self.parts.max_blob_bytes,
             run: self.run.as_deref(),
+            min_throughput_bps: self.min_throughput_bps,
         };
         // A store whose entry holds every range but is not recorded complete
         // gives back its last chunk group at finalize: one more pass fetches

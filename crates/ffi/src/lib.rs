@@ -23,6 +23,7 @@
 //! ```
 
 use std::fmt::Display;
+use std::num::NonZeroU64;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -90,6 +91,14 @@ pub struct ClientConfig {
     /// for more is one of [`GetError::Files`], with the price in its reason.
     #[uniffi(default = None)]
     pub max_rate_per_mb: Option<u64>,
+    /// The slowest node to stay with, in bytes of content per second. 0 is an
+    /// error. When the only node that delivers stays below this for 30 seconds
+    /// and another one can take over, the rest of the content moves to that
+    /// one. Each node gives way at most once per attempt at a blob. In a bundle
+    /// this applies only while the whole download is below the value. `None`
+    /// stays with a slow node that is alone.
+    #[uniffi(default = None)]
+    pub min_throughput_bps: Option<u64>,
     /// What a download that pays with [`Funds::Own`] deposits into its key's
     /// pool, in micro-USDC. `None` is 10 USDC. It tops the pool up to this as
     /// it spends, so this limits no download's cost. Keep it at least 1.25
@@ -148,6 +157,17 @@ impl TryFrom<ClientConfig> for Settings {
                 .map_or(Ok(DEFAULT_MAX_RATE_PER_MB), |rate| {
                     check_max_rate_per_mb(rate).map_err(|why| invalid("max_rate_per_mb", why))
                 })?,
+            min_throughput_bps: config
+                .min_throughput_bps
+                .map(|target| {
+                    NonZeroU64::new(target).ok_or_else(|| {
+                        invalid(
+                            "min_throughput_bps",
+                            "0 is not a speed; leave it out to keep a slow node",
+                        )
+                    })
+                })
+                .transpose()?,
             deposit: U256::from(
                 config
                     .deposit

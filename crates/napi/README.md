@@ -39,6 +39,9 @@ const client = await Client.open({
   paymentPool: "0x…", // PaymentPool
   // Optional: lets a download fall back to its namespace's origins.
   originAssignment: "0x…", // OriginAssignment
+  // Optional: when only one node delivers, and slower than this in bytes per
+  // second, moves the download to another node that can take it.
+  minThroughputBps: 1_000_000,
 });
 
 /** Asks your backend for a `dcap1:` token for `address`. */

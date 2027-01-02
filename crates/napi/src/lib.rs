@@ -99,6 +99,10 @@ pub struct ClientConfig {
     /// The most to pay a node for a MiB, in micro-USDC, from 1 to 1000; 20 by
     /// default.
     pub max_rate_per_mb: Option<f64>,
+    /// The slowest node to stay with when it is the only one that delivers and
+    /// another can take over, in bytes of content per second, at least 1; none
+    /// by default.
+    pub min_throughput_bps: Option<f64>,
     /// What a download out of the key's own USDC deposits, in micro-USDC.
     pub deposit: Option<f64>,
     /// The address of the `OriginAssignment` contract, on the chain the nodes
@@ -123,6 +127,10 @@ impl TryFrom<ClientConfig> for decdn_ffi::ClientConfig {
             max_rate_per_mb: config
                 .max_rate_per_mb
                 .map(|rate| whole("maxRatePerMb", rate))
+                .transpose()?,
+            min_throughput_bps: config
+                .min_throughput_bps
+                .map(|target| whole("minThroughputBps", target))
                 .transpose()?,
             deposit: config
                 .deposit

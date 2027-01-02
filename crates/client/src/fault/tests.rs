@@ -481,6 +481,28 @@ fn only_a_delivery_failure_blames_the_source() {
     }
 }
 
+/// A source that is far slower than another one is at fault. One below this
+/// side's speed target is not: this side's link may be the slow part. Both
+/// cool.
+#[test]
+fn only_a_source_slower_than_another_is_blamed_for_its_speed() {
+    use super::SourceTooSlow::{BelowTarget, BesideFaster};
+    use super::{Cause, Fault, verdict};
+
+    for (why, cause, blames) in [
+        (BesideFaster { rate: 1, faster: 4 }, Cause::Stalled, true),
+        (
+            BelowTarget { rate: 1, target: 2 },
+            Cause::BelowTarget,
+            false,
+        ),
+    ] {
+        let judged = verdict(&anyhow::Error::new(why));
+        assert_eq!((judged.fault, judged.cause), (Fault::Source, cause));
+        assert_eq!(cause.blames_source(), blames);
+    }
+}
+
 /// A local fault outranks every arm that blames the source: a broken signer
 /// or a failing store meets every source alike.
 #[test]

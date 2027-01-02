@@ -237,6 +237,7 @@ mod opened;
 #[doc(hidden)]
 pub mod ordered_writes;
 mod origins;
+mod pace;
 /// The pure pacing axis (#1608): [`pacer::Pacer`] / [`pacer::BudgetPacer`] decide
 /// draw / wait / done / refuse for the gap-driven driver, with no I/O.
 #[doc(hidden)]

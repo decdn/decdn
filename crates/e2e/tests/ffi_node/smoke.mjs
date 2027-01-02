@@ -416,7 +416,10 @@ const PARTS = {
     assert(!message.includes("max_rate_per_mb"), message);
     assert.equal(unpaid.progress().received, 0);
     await dear.shutdown();
-    const client = await open("limit", { maxRatePerMb: RATE });
+    const client = await open("limit", {
+      maxRatePerMb: RATE,
+      minThroughputBps: 1,
+    });
     const out = join(SCRATCH, "cheap.bin");
     await client.get(SMALL.uri, out, pays).wait();
     checkFile(out, SMALL);

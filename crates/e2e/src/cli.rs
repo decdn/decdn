@@ -19,6 +19,19 @@ use serde_json::Value;
 /// overrides the [`decdn_command`] default for that child alone.
 pub const CLIENT_DEBUG_LOG: &str = "info,decdn_client=debug";
 
+/// Assert that a run of `decdn get` handed its `--min-throughput-bps` to the
+/// fetch: the line that logs the plan of a fetch names the target. `stderr`
+/// comes from a run at [`CLIENT_DEBUG_LOG`].
+pub fn check_speed_target(stderr: &str, target: u64) -> anyhow::Result<()> {
+    let stderr = crate::node::strip_ansi(stderr.as_bytes());
+    let field = format!("min_throughput_bps={target} ");
+    anyhow::ensure!(
+        stderr.contains(&field),
+        "no fetch ran with {field:?}; stderr:\n{stderr}"
+    );
+    Ok(())
+}
+
 /// Assert the `decdn` CLI binary has been built, so a journey fails with an
 /// actionable message before it spends a minute launching anvil.
 ///

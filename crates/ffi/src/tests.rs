@@ -35,6 +35,7 @@ fn config(dir: &tempfile::TempDir) -> ClientConfig {
         payment_pool: "0x2222222222222222222222222222222222222222".to_owned(),
         relay_urls: vec!["https://relay.example".to_owned()],
         max_rate_per_mb: Some(25),
+        min_throughput_bps: None,
         deposit: None,
         origin_assignment: None,
     }
@@ -109,6 +110,28 @@ fn the_price_limit_defaults_to_20_and_refuses_0() {
         );
         assert!(reason.contains("1000 accepts any price"), "{reason}");
     }
+}
+
+/// No speed target is set unless the application names one, and 0 is an error.
+#[test]
+fn a_speed_target_is_optional_and_at_least_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = |min_throughput_bps| {
+        Settings::try_from(ClientConfig {
+            min_throughput_bps,
+            ..config(&dir)
+        })
+        .map(|settings| settings.min_throughput_bps.map(std::num::NonZeroU64::get))
+    };
+    assert_eq!(target(None).unwrap(), None);
+    assert_eq!(target(Some(1)).unwrap(), Some(1));
+    let Err(GetError::InvalidArgument { reason }) = target(Some(0)) else {
+        panic!("0 is no speed");
+    };
+    assert_eq!(
+        reason,
+        "min_throughput_bps: 0 is not a speed; leave it out to keep a slow node"
+    );
 }
 
 /// The two chains are alike, so a swap would show only as a failed payment.

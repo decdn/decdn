@@ -34,6 +34,9 @@ CONFIG = decdn.ClientConfig(
     payment_pool="0x…",  # PaymentPool
     # Optional: lets a download fall back to its namespace's origins.
     origin_assignment="0x…",  # OriginAssignment
+    # Optional: when only one node delivers, and slower than this in bytes per
+    # second, moves the download to another node that can take it.
+    min_throughput_bps=1_000_000,
 )
 
 

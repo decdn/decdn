@@ -67,7 +67,10 @@ use crate::selection::{Candidate, POOL_OPEN_CALLER_BUDGET, outer_pull_deadline};
 
 /// How many lanes one miss pull runs at once. The pull draws only what the
 /// downstream stream has paid for, so a second lane adds no byte the credit
-/// window allows, and one lane keeps one voucher stream per miss.
+/// window allows, and one lane keeps one voucher stream per miss. With more
+/// lanes, a faster source could take over from a slow one (ADR 039 § Slow
+/// sources), and the outcome handler of [`NodeSources`] would drop the slow one
+/// for the pull, as it drops a stalled one.
 const MAX_LANES: usize = 1;
 
 /// Bytes per [`bao_tree::ChunkNum`]: a 1 KiB bao chunk.
@@ -741,6 +744,7 @@ pub(crate) async fn run_pull_leg(
         // cap's worth and the serve leg delivers what landed (#1895).
         max_blob_bytes: 0,
         run: None,
+        min_throughput_bps: None,
     };
 
     let mut ended = None;

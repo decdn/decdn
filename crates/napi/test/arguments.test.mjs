@@ -52,6 +52,7 @@ test("a count is a whole number", async (t) => {
     "governanceChainId",
     "paymentChainId",
     "maxRatePerMb",
+    "minThroughputBps",
     "deposit",
   ]) {
     for (const value of [NaN, -1, 1.5, Infinity, 2 ** 53]) {
@@ -78,6 +79,16 @@ test("a price limit is a price a node can ask for", async (t) => {
       invalid(new RegExp(`^maxRatePerMb: ${limit} is not a price limit`)),
     );
   }
+});
+
+test("a speed target of 0 is refused", async (t) => {
+  const settings = nowhere(join(scratch(t), "client"));
+  await assert.rejects(
+    Client.open({ ...settings, minThroughputBps: 0 }),
+    invalid(
+      /^minThroughputBps: 0 is not a speed; leave it out to keep a slow node$/,
+    ),
+  );
 });
 
 test("a setting that is missing or misspelt is named", async (t) => {
@@ -179,7 +190,12 @@ test("an option that does nothing is refused", async (t) => {
   };
   for (const [name, start] of Object.entries(starts)) {
     // A `maxRatePerMb` here would limit nothing.
-    for (const option of ["maxRatePerMb", "deposit", "readahead"]) {
+    for (const option of [
+      "maxRatePerMb",
+      "minThroughputBps",
+      "deposit",
+      "readahead",
+    ]) {
       const message = new RegExp(`^${option}: no such option$`);
       assert.throws(() => start({ ...pays, [option]: 1 }), invalid(message));
       const defaults = Object.create({ [option]: 1 });
