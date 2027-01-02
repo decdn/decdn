@@ -65,7 +65,7 @@ interface ILocalDomain {
 ///             script reads from `CCTP_TOKEN_MESSENGER`: CCTP refuses a burn
 ///             to its own chain. A messenger that names no domain is refused,
 ///             except on a local anvil chain, where the script does not check
-///             this. `LoopbackCctp` plays both sides of one chain there.
+///             this: one test contract plays both sides of CCTP there.
 ///           - `MIN_SWEEP` is at most 1,000 USDC. A value in the wrong unit
 ///             could put the minimum out of reach of every fee total.
 ///           - On a production payment chain, `PAUSER` is a contract and
