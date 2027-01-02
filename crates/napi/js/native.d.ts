@@ -77,7 +77,10 @@ export interface ClientConfig {
   paymentPool: string
   /** The iroh relays to dial nodes through. */
   relayUrls?: Array<string>
-  /** The most to pay a node for a MiB, in micro-USDC. */
+  /**
+   * The most to pay a node for a MiB, in micro-USDC, from 1 to 1000; 20 by
+   * default.
+   */
   maxRatePerMb?: number
   /** What a download out of the key's own USDC deposits, in micro-USDC. */
   deposit?: number

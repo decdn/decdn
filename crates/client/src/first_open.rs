@@ -86,7 +86,8 @@ use crate::streamer::StreamCandidate;
 ///   have escrowed USDC no record credits, which a retry would escrow again.
 ///   A build that ends so after the stop overrides the stop, which survives
 ///   on it only as text;
-/// - [`crate::NoAffordableSource`] or [`crate::NoSourceHasBlob`] on a
+/// - [`crate::NoAffordableSource`], [`crate::NoSourceHasBlob`] or
+///   [`crate::PriceAboveLimit`] on a
 ///   unanimous verdict of the sources, or [`crate::PoolReplaced`] when the
 ///   recovery step opened a new pool;
 /// - [`crate::GaveUp`] once the stop policy's limit passes without an answer;
@@ -297,10 +298,14 @@ where
                 }
                 arrivals = sources.provider().arrivals();
             }
-            arrived = next_opt(&mut arrivals), if arrivals.is_some() => match arrived {
-                Some(holder) => sources.holders_arrived(vec![holder]),
-                None => arrivals = None,
-            },
+            arrived = next_opt(&mut arrivals), if arrivals.is_some() => {
+                if let Some(holder) = arrived {
+                    sources.holders_arrived(vec![holder]);
+                } else {
+                    arrivals = None;
+                    sources.arrivals_ended();
+                }
+            }
             () = sleep_until_opt(wake) => {}
             gave_up = stop.expired() => return Err(sources.gave_up(gave_up)),
             halted = stop.halted() => return Err(anyhow::Error::new(halted)),

@@ -6210,6 +6210,68 @@ async fn a_declined_fetch_ends_once_the_answers_are_in() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The only holder raises its price above the limit: the running fetch looks
+/// for another source, finds none, and ends with the price.
+#[tokio::test(start_paused = true)]
+async fn a_price_raised_above_the_limit_ends_the_fetch() -> anyhow::Result<()> {
+    let data = blob(8 * MIB as usize);
+    let la = Arc::new(PoolLedger::new(Cumulative::default()));
+    let a = ScriptedSource::new(data)?
+        .refusing_opens_from(0, || {
+            anyhow::Error::new(crate::RateAboveCeiling::above_limit(21, 20))
+        })
+        .paying(Arc::clone(&la));
+    let (root, total) = (a.root(), a.total_bytes());
+    let lanes = StaticSources::new(vec![candidate(a, Arc::clone(&la), 0xA1, None)])?;
+    let sole = holder_of(&lanes, 0xA1)?;
+    let provider = Arriving::new(&lanes, Vec::new(), Vec::new());
+    let (store, _dir) = fresh_store(root, total);
+    let fetch = acquire_over(&store, &provider, vec![sole], root, 1);
+    let err = tokio::time::timeout(Duration::from_mins(1), fetch)
+        .await?
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("no node serves"))?;
+    let price = err.downcast_ref::<crate::PriceAboveLimit>();
+    assert_eq!(price.map(|p| (p.lowest_quote, p.limit)), Some((21, 20)));
+    assert_eq!(provider.discovers(), 1, "one fresh look");
+    assert_eq!(la.committed().bytes, U256::ZERO, "nothing was paid");
+    Ok(())
+}
+
+/// The only holder serves a part of the blob, then asks for more than the limit
+/// on its next stream. The fetch ends with the price, and the store keeps the
+/// verified part for a fetch under a higher limit.
+#[tokio::test(start_paused = true)]
+async fn a_price_raised_mid_fetch_keeps_the_verified_bytes() -> anyhow::Result<()> {
+    let data = blob(8 * MIB as usize);
+    let la = Arc::new(PoolLedger::new(Cumulative::default()));
+    let a = ScriptedSource::new(data)?
+        .with_fault_after(MIB as usize, || anyhow::anyhow!("scripted reset"))
+        .refusing_opens_from(1, || {
+            anyhow::Error::new(crate::RateAboveCeiling::above_limit(21, 20))
+        })
+        .paying(Arc::clone(&la));
+    let (root, total) = (a.root(), a.total_bytes());
+    let lanes = StaticSources::new(vec![candidate(a, Arc::clone(&la), 0xA1, None)])?;
+    let sole = holder_of(&lanes, 0xA1)?;
+    let provider = Arriving::new(&lanes, Vec::new(), Vec::new());
+    let (store, _dir) = fresh_store(root, total);
+    let fetch = acquire_over(&store, &provider, vec![sole], root, 1);
+    let err = tokio::time::timeout(Duration::from_mins(5), fetch)
+        .await?
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("no node serves"))?;
+    let price = err.downcast_ref::<crate::PriceAboveLimit>();
+    assert_eq!(price.map(|p| (p.lowest_quote, p.limit)), Some((21, 20)));
+    let gaps = crate::driver::contiguous_byte_ranges(&store.missing_ranges(0, total).await?, total);
+    let missing: u64 = gaps.iter().map(|&(_, len)| len).sum();
+    assert!(
+        (1..=total - MIB / 2).contains(&missing),
+        "{missing} bytes of {total} are missing"
+    );
+    Ok(())
+}
+
 /// [`holder_of`], as the nearest source, standing by.
 fn standby_of(provider: &StaticSources<ScriptedSource>, byte: u8) -> anyhow::Result<crate::Holder> {
     Ok(crate::Holder {
@@ -7798,6 +7860,7 @@ impl SlotSources {
             rank: 0.0,
             discovered_holder: true,
             role: crate::SourceRole::Node,
+            over_limit: None,
         }
     }
 
@@ -8764,6 +8827,7 @@ async fn a_size_opens_lane_adopts_its_primed_pull_beside_a_lane_that_builds_at_o
         rank: 0.0,
         discovered_holder: true,
         role: crate::SourceRole::Node,
+        over_limit: None,
     }];
     holders.extend(inner.holders().into_iter().map(|holder| crate::Holder {
         rank: 1.0,
@@ -9050,5 +9114,87 @@ async fn a_give_up_names_why_the_holder_declined() -> anyhow::Result<()> {
     };
     assert!(err.downcast_ref::<crate::GaveUp>().is_some(), "{err:#}");
     assert!(format!("{err:#}").contains("BadSignature"), "{err:#}");
+    Ok(())
+}
+
+/// Each discovery finds one node, at 21 under a limit of 20, and returns before
+/// the other node it asked: that one stays silent for a second more.
+#[derive(Default)]
+struct SilentTail {
+    discoveries: std::sync::atomic::AtomicU32,
+    tail: std::sync::atomic::AtomicBool,
+    unheard: std::sync::atomic::AtomicBool,
+}
+
+impl crate::SourceProvider for SilentTail {
+    type Source = ScriptedSource;
+
+    fn discover(&self, _hash: [u8; 32]) -> crate::SourceFuture<'_, Vec<crate::Holder>> {
+        use std::sync::atomic::Ordering;
+        self.discoveries.fetch_add(1, Ordering::SeqCst);
+        self.tail.store(true, Ordering::SeqCst);
+        self.unheard.store(false, Ordering::SeqCst);
+        let found = crate::Holder {
+            provider: Address::repeat_byte(0xA1),
+            coverage: None,
+            rank: 1.0,
+            discovered_holder: true,
+            role: crate::SourceRole::Node,
+            over_limit: Some(crate::PriceAboveLimit {
+                lowest_quote: 21,
+                limit: 20,
+            }),
+        };
+        Box::pin(async move { Ok(vec![found]) })
+    }
+
+    fn unheard(&self) -> bool {
+        self.unheard.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn arrivals(&self) -> Option<crate::SourceStream<'_, crate::Holder>> {
+        use std::sync::atomic::Ordering;
+        self.tail
+            .swap(false, Ordering::SeqCst)
+            .then(|| {
+                Box::pin(futures_util::stream::once(async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    self.unheard.store(true, Ordering::SeqCst);
+                }))
+            })
+            .map(|ended| -> crate::SourceStream<'_, crate::Holder> {
+                use futures_util::StreamExt as _;
+                Box::pin(ended.filter_map(|()| std::future::ready(None)))
+            })
+    }
+
+    fn connect<'a>(
+        &'a self,
+        _holder: &'a crate::Holder,
+        _ended: &'a tokio_util::sync::CancellationToken,
+    ) -> crate::SourceFuture<'a, StreamCandidate<ScriptedSource>> {
+        Box::pin(async { anyhow::bail!("a source above the limit gets no lane") })
+    }
+}
+
+/// A node that is silent after its round returned may sell within the limit: the
+/// fetch looks once more before the price ends it.
+#[tokio::test(start_paused = true)]
+async fn a_silent_late_node_gets_the_fetch_one_more_look() -> anyhow::Result<()> {
+    let provider = SilentTail::default();
+    let source = ScriptedSource::new(blob(8 * MIB as usize))?;
+    let (root, total) = (source.root(), source.total_bytes());
+    let (store, _dir) = fresh_store(root, total);
+    let fetch = acquire_over(&store, &provider, Vec::new(), root, 1);
+    let err = tokio::time::timeout(Duration::from_mins(5), fetch)
+        .await?
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("nothing serves"))?;
+    let price = err.downcast_ref::<crate::PriceAboveLimit>();
+    assert!(price.is_some(), "{err:#}");
+    let looks = provider
+        .discoveries
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(looks, 2);
     Ok(())
 }

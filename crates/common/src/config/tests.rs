@@ -982,6 +982,17 @@ fn resolve_cache_rejects_zero_pull_timeout() {
     );
 }
 
+/// A payer's default limit leaves room above the default node rate, and is one
+/// a payer can set.
+#[test]
+fn the_default_price_limit_is_twice_the_default_rate() {
+    assert_eq!(DEFAULT_MAX_RATE_PER_MB, 2 * DEFAULT_RATE_PER_MB);
+    assert_eq!(
+        check_max_rate_per_mb(DEFAULT_MAX_RATE_PER_MB),
+        Ok(DEFAULT_MAX_RATE_PER_MB)
+    );
+}
+
 /// ADR 041: with no `cache.max_rate_per_mb`, the buy ceiling is the resolved
 /// `payment.rate_per_mb`, whether that is the default, the file's or the flag's.
 #[test]

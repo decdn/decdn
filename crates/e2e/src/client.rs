@@ -259,7 +259,7 @@ impl ClientFixture {
                 // the `ZeroBudget` arm is unreachable here — propagate rather than unwrap.
                 PullDeadlines::new(Duration::from_secs(30), Duration::from_secs(30), 4096)?,
                 0,
-                0,
+                decdn_protocol::MAX_RATE_PER_MB,
                 &mut progress,
             )
             .await
@@ -405,7 +405,7 @@ impl ClientFixture {
             timestamp_now_us(),
             PullDeadlines::new(Duration::from_secs(30), Duration::from_secs(30), 4096)?,
             0,
-            0,
+            decdn_protocol::MAX_RATE_PER_MB,
             &mut progress,
         )
         .await;

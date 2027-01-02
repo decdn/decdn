@@ -34,7 +34,7 @@ fn config(dir: &tempfile::TempDir) -> ClientConfig {
         payment_chain_id: 2,
         payment_pool: "0x2222222222222222222222222222222222222222".to_owned(),
         relay_urls: vec!["https://relay.example".to_owned()],
-        max_rate_per_mb: 25,
+        max_rate_per_mb: Some(25),
         deposit: None,
         origin_assignment: None,
     }
@@ -83,6 +83,32 @@ fn capability(token: String) -> Funds {
 
 async fn soon<T>(step: impl Future<Output = T>) -> T {
     tokio::time::timeout(SOON, step).await.expect("in time")
+}
+
+/// The price limit is 20 unless the application sets one, and no value turns
+/// it off by accident: 0 is an error that names the one that accepts any price.
+#[test]
+fn the_price_limit_defaults_to_20_and_refuses_0() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = |max_rate_per_mb| {
+        Settings::try_from(ClientConfig {
+            max_rate_per_mb,
+            ..config(&dir)
+        })
+        .map(|settings| settings.max_rate_per_mb)
+    };
+    assert_eq!(limit(None).unwrap(), 20);
+    assert_eq!(limit(Some(1000)).unwrap(), 1000);
+    for refused in [0, 1001] {
+        let Err(GetError::InvalidArgument { reason }) = limit(Some(refused)) else {
+            panic!("{refused} is no limit");
+        };
+        assert!(
+            reason.starts_with(&format!("max_rate_per_mb: {refused} is not a price limit")),
+            "{reason}"
+        );
+        assert!(reason.contains("1000 accepts any price"), "{reason}");
+    }
 }
 
 /// The two chains are alike, so a swap would show only as a failed payment.
@@ -697,6 +723,24 @@ fn an_application_can_tell_the_errors_apart() {
     let idle = Duration::from_mins(10);
     let err = GetError::of(&anyhow::Error::new(GaveUp { idle }).context("the pull stopped"));
     assert!(matches!(err, GetError::NoProgress { .. }), "{err:?}");
+    let price = decdn_client::PriceAboveLimit {
+        lowest_quote: 21,
+        limit: 20,
+    };
+    let err = GetError::of(
+        &anyhow::anyhow!("no source")
+            .context(price)
+            .context("origins"),
+    );
+    let GetError::PriceLimit {
+        reason,
+        lowest_quote: 21,
+        limit: 20,
+    } = &err
+    else {
+        panic!("{err:?}");
+    };
+    assert!(reason.contains("21 micro-USDC per MB"), "{reason}");
     let err = GetError::of(&anyhow::anyhow!("http://user:secret@rpc.example failed"));
     assert!(matches!(err, GetError::Other { .. }), "{err:?}");
     assert!(!err.to_string().contains("secret"), "{err}");

@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use decdn_client::buyer_pool::{
     EscrowUnconfirmed, OpenUnconfirmed, TopUpUnconfirmed, UnconfirmedEscrows, UntrackedEscrow,
 };
+use decdn_client::source_set::DeclineReason;
 use decdn_client::{GaveUp, OriginsNote, SourcesDeclined};
 
 use super::fetch::ORIGINS_HINT;
@@ -206,7 +207,8 @@ fn in_flight(err: &anyhow::Error) -> Option<String> {
 /// `openPool` or `topUp` in flight or untracked replaces that advice, because a
 /// re-run before it is reconciled escrows again. A give-up also names, each on
 /// a line of its own, why nodes left the fetch ([`SourcesDeclined`]), which can
-/// be what the user has to fix, and what the namespace's origins did
+/// be what the user has to fix, the flag that accepts the lowest price above the
+/// limit, and what the namespace's origins did
 /// ([`OriginsNote`]).
 #[must_use]
 pub fn stop_message(err: &anyhow::Error) -> Option<String> {
@@ -227,18 +229,31 @@ pub fn stop_message(err: &anyhow::Error) -> Option<String> {
         (None, Some(ResumeFrom(dir))) => resume_from(gave_up, dir),
         (None, None) => gave_up.to_string(),
     };
-    let declined = err
-        .downcast_ref::<SourcesDeclined>()
-        .map(ToString::to_string);
+    let declined = err.downcast_ref::<SourcesDeclined>();
+    let price = declined.and_then(price_hint);
     let origins = err.downcast_ref::<OriginsNote>().map(|note| match note {
         OriginsNote::NotConfigured => format!("{note}; {ORIGINS_HINT}"),
         OriginsNote::Round(_) => note.to_string(),
     });
     let lines: Vec<String> = std::iter::once(line)
-        .chain(declined)
+        .chain(declined.map(ToString::to_string))
+        .chain(price)
         .chain(origins)
         .collect();
     Some(lines.join("\n"))
+}
+
+/// The flag that accepts the lowest price of the nodes that left the fetch above
+/// the price limit. `None` when none did.
+fn price_hint(declined: &SourcesDeclined) -> Option<String> {
+    let above = declined.reasons.iter().filter_map(|reason| match reason {
+        DeclineReason::AboveLimit { quoted, .. } => Some(*quoted),
+        _ => None,
+    });
+    let lowest = above.min()?;
+    Some(format!(
+        "--max-rate-per-mb {lowest} accepts the lowest price, {lowest} micro-USDC per MB"
+    ))
 }
 
 /// The give-up line with its re-run advice naming `dir`: `no progress for 10m;

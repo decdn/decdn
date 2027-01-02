@@ -327,7 +327,7 @@ async fn a_leg_that_times_out_unpins_its_connection() {
         &stream_dom,
         [0u8; 32],
         0,
-        crate::RateCeiling::new(0),
+        crate::RateCeiling::new(decdn_protocol::MAX_RATE_PER_MB),
         crate::PullDeadlines::new(Duration::from_millis(500), Duration::from_secs(5), 0)
             .expect("deadlines"),
         Some(connections.clone()),
@@ -531,7 +531,7 @@ fn pooled_source<'a>(
         stream_dom,
         [0u8; 32],
         0,
-        crate::RateCeiling::new(0),
+        crate::RateCeiling::new(decdn_protocol::MAX_RATE_PER_MB),
         crate::PullDeadlines::new(Duration::from_millis(500), Duration::from_secs(5), 0)
             .expect("deadlines"),
         Some(connections.clone()),

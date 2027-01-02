@@ -543,3 +543,26 @@ fn a_give_up_names_why_nodes_declined() {
     );
     assert_eq!(stop_exit(&err), Some(GAVE_UP_EXIT));
 }
+
+/// A give-up that nodes above the price limit left names the flag that accepts
+/// the lowest of their prices. No other reason brings it.
+#[test]
+fn a_give_up_names_the_flag_that_accepts_the_lowest_price() {
+    use decdn_client::source_set::DeclineReason;
+    let above = |quoted| DeclineReason::AboveLimit { quoted, limit: 20 };
+    let said = |reasons| {
+        let declined = decdn_client::SourcesDeclined { reasons };
+        stop_message(&gave_up().context(declined)).unwrap()
+    };
+    let lines = said(vec![DeclineReason::ClockSkew, above(50), above(21)]);
+    assert_eq!(
+        lines.lines().last(),
+        Some("--max-rate-per-mb 21 accepts the lowest price, 21 micro-USDC per MB")
+    );
+    let raised = DeclineReason::AboveFirstQuote {
+        quoted: 15,
+        first_quote: 10,
+    };
+    let lines = said(vec![raised]);
+    assert!(!lines.contains("--max-rate-per-mb"), "{lines}");
+}

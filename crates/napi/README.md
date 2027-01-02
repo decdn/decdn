@@ -66,7 +66,7 @@ The process stays up until each download ends. An open client or reader does not
 Each download names its funds. There is no default, so a missing token is an error and never a payment.
 
 - `{ capability: token }`: a publisher pays. Its backend signs a token for your key's address, with a spending cap and an expiry ([how to sign one](https://github.com/decdn/decdn/blob/main/docs/sponsor.md)).
-- `"own"`: your key pays with its own USDC, and with ETH for gas. The download deposits `deposit` micro-USDC, 10 USDC by default, and tops that up as it spends. What it does not spend stays in the key's pool for later downloads. The deposit is no limit on the cost: `maxRatePerMb` caps what a node may charge for a MiB, and without it any price is paid. Both are settings of `Client.open`.
+- `"own"`: your key pays with its own USDC, and with ETH for gas. The download deposits `deposit` micro-USDC, 10 USDC by default, and tops that up as it spends. What it does not spend stays in the key's pool for later downloads. The deposit is no limit on the cost: `maxRatePerMb` caps what a node may charge for a MiB, 20 micro-USDC by default (about 0.019 USDC for a GB). 1000 accepts any price. Both are settings of `Client.open`.
 
 Keep a key for as long as its capability or pool is in use, and keep `dataDir` with it: it records what each key has spent.
 
@@ -151,11 +151,12 @@ try {
 | `NEW_CAPABILITY` | The capability is spent, expired or refused. Get a new one. |
 | `PUBLISHER_POOL` | The publisher's pool cannot pay. The publisher tops it up. |
 | `OWN_FUNDS` | The key lacks USDC or ETH, or the nodes refuse its pool. The message says which. If the pool holds most of its deposit and the nodes still refuse it, set a larger `deposit`: more USDC in the wallet does not help. |
+| `PRICE_LIMIT` | Every node that has the content asks for more than `maxRatePerMb`. The message names the lowest price. A client with a higher limit resumes the download. A bundle fails with it only for its list of files: a file is under `FILES`. |
 | `NO_PROGRESS` | No byte arrived for 10 minutes, as when no node has the content. |
 | `DEPOSIT_UNCONFIRMED` | A deposit of the key's own USDC was sent and is not known to have arrived. The content can be in place. Start the download again with the same client: it waits up to a minute for that deposit. It deposits again only once that deposit has arrived or is lost, and otherwise fails the same way. A client opened anew does not know of the deposit. |
 | `KEY_IN_USE` | Another download or reader pays with the key of a swap. |
 | `BUSY` | Another client uses the data directory. |
-| `FILES` | Some files of a bundle failed: `error.files` names them. |
+| `FILES` | Some files of a bundle failed: `error.files` names them. The reason of a file that every node sells for more than `maxRatePerMb` names the lowest price. |
 | `CANCELLED` | The download was cancelled, or its client shut down. |
 | `INVALID_ARGUMENT` | A setting or an argument is wrong. The message names it. |
 | `OTHER` | Anything else, such as an RPC endpoint that does not answer. The message says what. |

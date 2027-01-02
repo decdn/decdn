@@ -17,8 +17,9 @@ use decdn_client::stop::GaveUp;
 use decdn_client::targets::ResolveConfigFault;
 use decdn_client::uri::UriError;
 use decdn_client::{
-    BlobTooLarge, DeadlineError, LocalPullFault, PullStalled, PullTimeout, RateAboveCeiling,
-    ResumeOffsetPastEnd, UnprovenSize, UnverifiedAnswer, UpstreamRefused, UpstreamVoucherRejected,
+    BlobTooLarge, DeadlineError, LocalPullFault, PriceAboveLimit, PullStalled, PullTimeout,
+    RateAboveCeiling, ResumeOffsetPastEnd, UnprovenSize, UnverifiedAnswer, UpstreamRefused,
+    UpstreamVoucherRejected,
 };
 
 /// Compiles only when `T` is an error `anyhow` can carry.
@@ -47,6 +48,7 @@ fn every_public_error_type_is_an_error() {
     is_error::<PullStalled>();
     is_error::<PullTimeout>();
     is_error::<RateAboveCeiling>();
+    is_error::<PriceAboveLimit>();
     is_error::<ResumeOffsetPastEnd>();
     is_error::<UnprovenSize>();
     is_error::<UpstreamRefused>();

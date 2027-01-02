@@ -376,7 +376,7 @@ A short-TTL `expiry` retires a compromised key on its own. Only a capability fro
 
 There is no per-key stop-serving signal. Vouchers under a refused key stay redeemable, so a node that ignores such a signal still gets paid, and the owner cannot depend on it.
 
-**Rate setting is up to each node.** Nodes advertise their `rate_per_mb` in every signed `StreamResponse`, so the requester sees the rate before it commits a voucher. There is no governance ceiling. A requester refuses a rate above its own ceiling as local policy ([ADR 005 § Rate self-enforcement](005-protocol.md#rate-self-enforcement)), and the wire constant `MAX_RATE_PER_MB` bounds the field. Origin-backed nodes bear backend costs and set the effective price ceiling for any blob they hold. Cache-only nodes compete below it.
+**Rate setting is up to each node.** Nodes advertise their `rate_per_mb` in every signed `StreamResponse`, so the requester sees the rate before it commits a voucher. There is no governance ceiling. A requester refuses a rate above its own price limit as local policy ([ADR 005 § Rate self-enforcement](005-protocol.md#rate-self-enforcement)). A client has a limit of 20 micro-USDC per MB by default. This is twice the default node rate, and about $0.019 per GB. Its user can set another limit, and the wire constant `MAX_RATE_PER_MB` bounds the field. Origin-backed nodes bear backend costs and set the effective price ceiling for any blob they hold. Cache-only nodes compete below it.
 
 ### Off-chain Voucher Rejections (Wire Encoding)
 
@@ -472,11 +472,11 @@ An attacker surrounds a client with malicious nodes. BLAKE3 verification catches
 
 #### Sybil nodes
 
-An attacker funds many participating nodes to dominate discovery answers. Each identity pays the burn for at least its floor capacity every epoch it participates ([ADR 042 § The floor](042-participation-and-capacity-burn.md#the-floor)), so a fleet's cost grows with its size and with time. Governance steps `k` to hold the seat cost near its target and can raise `minDeclaredMbps` within its bounds ([ADR 042 § k](042-participation-and-capacity-burn.md#k)). Client selection by `rate_per_mb × rtt_ms × (1 / max(reputation, 0.1)²)` ([ADR 001](001-network.md#node-selection-algorithm)) also requires real, well-placed, competitively priced hardware that builds reputation over time.
+An attacker funds many participating nodes to dominate discovery answers. Each identity pays the burn for at least its floor capacity every epoch it participates ([ADR 042 § The floor](042-participation-and-capacity-burn.md#the-floor)), so a fleet's cost grows with its size and with time. Governance steps `k` to hold the seat cost near its target and can raise `minDeclaredMbps` within its bounds ([ADR 042 § k](042-participation-and-capacity-burn.md#k)). A node that pulls from another node selects it by `rate_per_mb × rtt_ms × (1 / max(reputation, 0.1)²)` ([ADR 001](001-network.md#node-selection-algorithm)). A client takes the nearest holders within its price limit ([ADR 039 § Source set and selection](039-multi-source-parallel-fetch.md#source-set-and-selection)). So a fleet also requires real, well-placed, competitively priced hardware that builds reputation over time.
 
 #### Rate-fixing cartel
 
-Colluding nodes hold rates high. Origin-backed nodes set the price ceiling and are always a fallback. Any node outside the cartel that undercuts wins local traffic. The cache-only role is permissionless, and cache delivery is interchangeable with origin delivery for the requester ([ADR 011 § Origin Assignment Authority](011-content-takedown.md#origin-assignment-authority)).
+Colluding nodes hold rates high. Origin-backed nodes set the price ceiling and are always a fallback. A client never pays more than its price limit, so a cartel that asks for more gets no traffic from a client with the default limit. A node outside the cartel that asks for less wins the pulls of other nodes, which rank by rate. A client ranks the nodes within its limit by path RTT. The cache-only role is permissionless, and cache delivery is interchangeable with origin delivery for the requester ([ADR 011 § Origin Assignment Authority](011-content-takedown.md#origin-assignment-authority)).
 
 #### Content withholding
 

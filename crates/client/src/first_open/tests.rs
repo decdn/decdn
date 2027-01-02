@@ -1153,6 +1153,7 @@ async fn a_swap_inside_the_wait_resumes_the_first_open() -> anyhow::Result<()> {
             rank: 0.0,
             discovered_holder: true,
             role: crate::SourceRole::Node,
+            over_limit: None,
         };
         let mut set = SourceSet::new(&sources, [0; 32], Arc::default(), vec![holder]);
         let (funder, gate) = (FakeFunder::new(Recovery::Unavailable), RecoveryGate::new());
@@ -1265,6 +1266,7 @@ async fn a_refusal_of_the_old_credential_after_a_swap_is_not_charged() -> anyhow
             rank,
             discovered_holder: true,
             role: crate::SourceRole::Node,
+            over_limit: None,
         });
         let mut set = SourceSet::new(&sources, [0; 32], Arc::default(), holders.to_vec());
         let (funder, gate) = (FakeFunder::new(Recovery::Unavailable), RecoveryGate::new());
@@ -1897,5 +1899,303 @@ async fn a_failed_build_is_tried_again() -> anyhow::Result<()> {
     let (answered, ()) = open_first(&mut set, &limit, |_| async { Ok(()) }).await?;
     assert_eq!(answered, A);
     assert_eq!(started.elapsed(), crate::source_set::BUILD_RETRY_BASE);
+    Ok(())
+}
+
+/// Each discovery finds one node, at 21 under a limit of 20, and `silent`
+/// other asked nodes that give no answer.
+struct OverLimit {
+    silent: usize,
+    discoveries: AtomicU32,
+}
+
+impl crate::SourceProvider for OverLimit {
+    type Source = ScriptedSource;
+
+    fn discover(&self, _hash: [u8; 32]) -> crate::SourceFuture<'_, Vec<crate::Holder>> {
+        use crate::targets::{Dropouts, NoServeTarget, no_serve_target_error};
+        self.discoveries.fetch_add(1, Ordering::SeqCst);
+        let round = no_serve_target_error(Dropouts {
+            asked: 1 + self.silent,
+            over_ceiling: 1,
+            unreachable: self.silent,
+            ..Dropouts::default()
+        });
+        let found = crate::targets::OverLimit {
+            node_id: iroh::SecretKey::from_bytes(&[7; 32]).public(),
+            operator: A,
+            rtt_ms: 1.0,
+            price: crate::PriceAboveLimit {
+                lowest_quote: 21,
+                limit: 20,
+            },
+            lacks: false,
+        };
+        Box::pin(async move { Err(NoServeTarget::with_over_limit(round, vec![found])) })
+    }
+
+    fn connect<'a>(
+        &'a self,
+        _holder: &'a crate::Holder,
+        _ended: &'a tokio_util::sync::CancellationToken,
+    ) -> crate::SourceFuture<'a, StreamCandidate<ScriptedSource>> {
+        Box::pin(async { anyhow::bail!("a source above the limit gets no lane") })
+    }
+}
+
+/// Each discovery meets a configuration fault, and the one origin asks for 21
+/// under a limit of 20.
+struct FaultyNodesDearOrigin;
+
+impl crate::SourceProvider for FaultyNodesDearOrigin {
+    type Source = ScriptedSource;
+
+    fn discover(&self, _hash: [u8; 32]) -> crate::SourceFuture<'_, Vec<crate::Holder>> {
+        let fault = crate::targets::ResolveConfigFault("no answer verified".into());
+        Box::pin(async move { Err(anyhow::Error::new(fault)) })
+    }
+
+    fn has_origins(&self) -> bool {
+        true
+    }
+
+    fn discover_origins(&self, _hash: [u8; 32]) -> crate::SourceFuture<'_, Vec<crate::Holder>> {
+        let origin = crate::Holder {
+            provider: B,
+            coverage: None,
+            rank: 1.0,
+            discovered_holder: true,
+            role: crate::SourceRole::Origin,
+            over_limit: Some(crate::PriceAboveLimit {
+                lowest_quote: 21,
+                limit: 20,
+            }),
+        };
+        Box::pin(async move { Ok(vec![origin]) })
+    }
+
+    fn connect<'a>(
+        &'a self,
+        _holder: &'a crate::Holder,
+        _ended: &'a tokio_util::sync::CancellationToken,
+    ) -> crate::SourceFuture<'a, StreamCandidate<ScriptedSource>> {
+        Box::pin(async { anyhow::bail!("a source above the limit gets no lane") })
+    }
+}
+
+/// A fetch in a terminal whose only source is an origin above the limit ends,
+/// though no discovery ever completes, and says both.
+#[tokio::test(start_paused = true)]
+async fn a_config_fault_does_not_hold_a_fetch_over_the_limit() -> anyhow::Result<()> {
+    let mut set = SourceSet::new(&FaultyNodesDearOrigin, [0; 32], Arc::default(), Vec::new());
+    let stop = StopPolicy::new(true, None, Arc::new(ProgressClock::new()));
+    let started = tokio::time::Instant::now();
+    let err = tokio::time::timeout(
+        Duration::from_hours(1),
+        open_first(&mut set, &stop, |_| async { Ok(()) }),
+    )
+    .await?
+    .err()
+    .ok_or_else(|| anyhow::anyhow!("nothing serves"))?;
+    assert!(err.downcast_ref::<crate::PriceAboveLimit>().is_some());
+    let fault = err.downcast_ref::<crate::targets::ResolveConfigFault>();
+    assert!(fault.is_some(), "{err:#}");
+    assert_eq!(started.elapsed(), crate::source_set::DISCOVERY_BASE);
+    Ok(())
+}
+
+/// A provider that builds a lane for [`A`] and discovers no other node.
+struct OneLane;
+
+impl crate::SourceProvider for OneLane {
+    type Source = ScriptedSource;
+
+    fn discover(&self, _hash: [u8; 32]) -> crate::SourceFuture<'_, Vec<crate::Holder>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn connect<'a>(
+        &'a self,
+        _holder: &'a crate::Holder,
+        _ended: &'a tokio_util::sync::CancellationToken,
+    ) -> crate::SourceFuture<'a, StreamCandidate<ScriptedSource>> {
+        Box::pin(async { Ok(lane(0xA1)) })
+    }
+}
+
+/// The only node asks for funds on its lane, at 30. Under a limit of 20 the
+/// fetch ends with the price and runs no funding step. Under 30 it runs one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_funding_refusal_above_the_limit_tops_nothing_up() -> anyhow::Result<()> {
+    use crate::opened::fake_node::{Answer, FakeNode};
+    let domain = decdn_incentive::operator_registry_domain(1, Address::repeat_byte(0x11));
+    let answer = Answer::Refuse {
+        error: StreamError::Unfunded,
+        rate: 30,
+    };
+    let node = FakeNode::spawn(answer, domain.clone()).await?;
+    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .relay_mode(iroh::RelayMode::Disabled)
+        .bind()
+        .await?;
+    let conns = crate::Connections::new(endpoint.clone());
+    // Each end below comes from the node's answer, so no clock decides it: the
+    // stop policy of a terminal ends nothing, and an open waits long enough for
+    // a busy machine.
+    let wait = Duration::from_mins(10);
+    let deadlines = crate::PullDeadlines::new(wait, wait, 0)?;
+    for (limit, steps) in [(20, 0), (30, 1)] {
+        let usable = crate::Holder {
+            provider: A,
+            coverage: None,
+            rank: 1.0,
+            discovered_holder: true,
+            role: crate::SourceRole::Node,
+            over_limit: None,
+        };
+        let mut set = SourceSet::new(&OneLane, [0; 32], Arc::default(), vec![usable]);
+        let funder = FakeFunder::new(Recovery::Unavailable);
+        let stop = StopPolicy::new(true, None, Arc::new(ProgressClock::new()));
+        let gate = RecoveryGate::new();
+        let fetch = first_open(&mut set, &stop, &funder, &gate, None, None, |lane| {
+            let (conns, node, domain) = (&conns, &node, &domain);
+            async move {
+                let ctx = lane.ctx.lock().unwrap().clone();
+                let ctx = ctx.with_provider(node.operator_address(), U256::ZERO, U256::ZERO);
+                let namespace = decdn_protocol::client::NO_NAMESPACE;
+                let span = (0, 0);
+                let opened = crate::opened::discovery_open(
+                    conns, &node.addr, &ctx, domain, [7; 32], namespace, span, wait,
+                )
+                .await?;
+                let ledger = Arc::new(ctx.new_ledger());
+                opened
+                    .into_pull(&ctx, ledger, 0, limit, deadlines)
+                    .map(|_| ())
+            }
+        });
+        let err = fetch
+            .await
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("nothing serves"))?;
+        assert_eq!(funder.calls().len(), steps, "under {limit}: {err:#}");
+        let price = err.downcast_ref::<crate::PriceAboveLimit>();
+        assert_eq!(price.is_some(), steps == 0, "{err:#}");
+        let funding = err.downcast_ref::<crate::NoAffordableSource>();
+        assert_eq!(funding.is_some(), steps == 1, "{err:#}");
+    }
+    endpoint.close().await;
+    Ok(())
+}
+
+/// With every source above the price limit, a fetch in a terminal, which no
+/// give-up ends, still ends with the price: at once when every asked node
+/// answered, and after a second look when one did not.
+#[tokio::test(start_paused = true)]
+async fn a_fetch_whose_every_source_is_over_the_limit_ends() -> anyhow::Result<()> {
+    for (silent, looks, within) in [
+        (0, 1, Duration::ZERO),
+        (1, 2, crate::source_set::DISCOVERY_BASE),
+    ] {
+        let provider = OverLimit {
+            silent,
+            discoveries: AtomicU32::new(0),
+        };
+        let mut set = SourceSet::new(&provider, [0; 32], Arc::default(), Vec::new());
+        let stop = StopPolicy::new(true, None, Arc::new(ProgressClock::new()));
+        let started = tokio::time::Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_hours(1),
+            open_first(&mut set, &stop, |_| async { Ok(()) }),
+        )
+        .await?
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("nothing serves"))?;
+        let price = err.downcast_ref::<crate::PriceAboveLimit>();
+        assert_eq!(price.map(|p| (p.lowest_quote, p.limit)), Some((21, 20)));
+        assert_eq!(provider.discoveries.load(Ordering::SeqCst), looks);
+        assert!(started.elapsed() <= within, "{:?}", started.elapsed());
+    }
+    Ok(())
+}
+
+/// Each discovery finds one node, at 21 under a limit of 20, and returns before
+/// the other node it asked: that one stays silent for a second more.
+#[derive(Default)]
+struct SilentTail {
+    discoveries: AtomicU32,
+    tail: std::sync::atomic::AtomicBool,
+    unheard: std::sync::atomic::AtomicBool,
+}
+
+impl crate::SourceProvider for SilentTail {
+    type Source = ScriptedSource;
+
+    fn discover(&self, _hash: [u8; 32]) -> crate::SourceFuture<'_, Vec<crate::Holder>> {
+        use std::sync::atomic::Ordering;
+        self.discoveries.fetch_add(1, Ordering::SeqCst);
+        self.tail.store(true, Ordering::SeqCst);
+        self.unheard.store(false, Ordering::SeqCst);
+        let found = crate::Holder {
+            provider: Address::repeat_byte(0xA1),
+            coverage: None,
+            rank: 1.0,
+            discovered_holder: true,
+            role: crate::SourceRole::Node,
+            over_limit: Some(crate::PriceAboveLimit {
+                lowest_quote: 21,
+                limit: 20,
+            }),
+        };
+        Box::pin(async move { Ok(vec![found]) })
+    }
+
+    fn unheard(&self) -> bool {
+        self.unheard.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn arrivals(&self) -> Option<crate::SourceStream<'_, crate::Holder>> {
+        use std::sync::atomic::Ordering;
+        self.tail
+            .swap(false, Ordering::SeqCst)
+            .then(|| {
+                Box::pin(futures_util::stream::once(async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    self.unheard.store(true, Ordering::SeqCst);
+                }))
+            })
+            .map(|ended| -> crate::SourceStream<'_, crate::Holder> {
+                use futures_util::StreamExt as _;
+                Box::pin(ended.filter_map(|()| std::future::ready(None)))
+            })
+    }
+
+    fn connect<'a>(
+        &'a self,
+        _holder: &'a crate::Holder,
+        _ended: &'a tokio_util::sync::CancellationToken,
+    ) -> crate::SourceFuture<'a, StreamCandidate<ScriptedSource>> {
+        Box::pin(async { anyhow::bail!("a source above the limit gets no lane") })
+    }
+}
+
+/// A node that is silent after its round returned may sell within the limit: the
+/// open looks once more before the price ends it.
+#[tokio::test(start_paused = true)]
+async fn a_silent_late_node_gets_one_more_look() -> anyhow::Result<()> {
+    let provider = SilentTail::default();
+    let mut set = SourceSet::new(&provider, [0; 32], Arc::default(), Vec::new());
+    let stop = StopPolicy::new(true, None, Arc::new(ProgressClock::new()));
+    let opened = open_first(&mut set, &stop, |_| async { Ok(()) });
+    let err = tokio::time::timeout(Duration::from_hours(1), opened)
+        .await?
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("nothing serves"))?;
+    let price = err.downcast_ref::<crate::PriceAboveLimit>();
+    assert!(price.is_some(), "{err:#}");
+    let looks = provider
+        .discoveries
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(looks, 2);
     Ok(())
 }

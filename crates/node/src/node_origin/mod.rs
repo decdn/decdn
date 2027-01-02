@@ -1881,8 +1881,7 @@ impl PullMiss {
 /// The rate ceiling of a lane to `candidate`: its discovery quote, which
 /// [`open_candidate`] admits only at or below the node's buy ceiling
 /// (ADR 041). A later stream of the lane that quotes above it is refused
-/// before paying. The quote binds even at a buy ceiling of `0`, which
-/// [`decdn_client::RateCeiling`] alone reads as "none".
+/// before paying.
 fn lane_rate_ceiling(deps: &NodeOriginDeps, candidate: &Candidate) -> decdn_client::RateCeiling {
     decdn_client::RateCeiling::quoted(deps.config.max_rate_per_mb, candidate.rate_per_mb)
 }

@@ -295,7 +295,9 @@ that the cache answers spends no capability, so no limit applies to it.
 
 With the default threshold, each request with no clearance costs at most
 1 MiB. Thus 100,000 requests for different hashes cost about 100 GB of
-transfer.
+transfer. At the default node rate this is about 1 USDC. At the default price
+limit of the gateway ([ADR 005 § Rate self-enforcement](005-protocol.md#rate-self-enforcement))
+it is at most about 2 USDC.
 
 A capability's cap bounds its spend. When the cap is spent, every request
 that the capability pays for fails until the publisher registers a new one.
@@ -530,15 +532,25 @@ A blob that no node holds ends its pull in the first discovery round. The
 pull ends when every node that answers refuses with a signed `NotFound`. A
 node sends `NotFound` only when it does not hold the blob and its own
 upstream lookup finds no provider
-([ADR 005](005-protocol.md#adr-005-wire-protocol)). The answer
-is 404, and the pull frees its slot at once. A discovery that fails ends the
-pull with its failure. A request that names a namespace asks the namespace's
-origins once before either end
-([ADR 012 § Origin fallback](012-client.md#origin-fallback)). A round with an `Unfunded`, `Declined` or other
-refusal does not end the pull, because a node in that round can hold the
-blob. The gateway keeps the hash and the namespace of a missing blob for 30
-seconds, up to 1024 entries, oldest first out. A repeat request in that time
-answers 404 and starts no pull. A cache hit is served before this check.
+([ADR 005](005-protocol.md#adr-005-wire-protocol)). The answer is 404, and
+the pull frees its slot at once. A discovery that fails ends the pull with
+its failure, and so does a round in which no node within the price limit is
+a source: each one declined, gave no answer or gave one that did not verify.
+When a node above the limit can have the blob, that failure is the price
+error. The answer is 502, and the log has the lowest price and the limit.
+The gateway does not look a second time, as a client does
+([ADR 039 § Failure handling](039-multi-source-parallel-fetch.md#failure-handling-reassign-only-tail)).
+A request that names a namespace asks the namespace's origins once before
+each of these ends
+([ADR 012 § Origin fallback](012-client.md#origin-fallback)). An origin
+above the limit that can have the blob also makes the failure the price
+error. A round does not end the pull when a node within the limit holds the
+blob or answers `Unfunded`. A `NotFound` within the limit also keeps the
+pull when another node declined, or is above the limit and can have the
+blob, because a node in that round can hold the blob. The gateway keeps the
+hash and the namespace of a missing blob for 30 seconds, up to 1024 entries,
+oldest first out. A repeat request in that time answers 404 and starts no
+pull. A cache hit is served before this check.
 
 The answers:
 

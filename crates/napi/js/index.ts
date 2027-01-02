@@ -43,8 +43,11 @@ export interface ClientConfig {
   /** The iroh relays to dial nodes through. Empty uses iroh's own. */
   relayUrls?: string[];
   /**
-   * The most to pay a node for a MiB, in micro-USDC. Leave it out for no limit:
-   * `0` is an error, so that a price that rounds down to it does not lift one.
+   * The most to pay a node for a MiB, in micro-USDC, from 1 to 1000: 20 by
+   * default, about 0.019 USDC for a GB and twice the default price of a node.
+   * 1000 accepts any price. Content that every node sells for more fails with
+   * the code `PRICE_LIMIT`. A file of a bundle that every node sells for more
+   * is one of the `FILES`, with the price in its reason.
    */
   maxRatePerMb?: number;
   /**
@@ -141,6 +144,10 @@ export interface FileFailure {
  * - `PUBLISHER_POOL`: the publisher's pool cannot pay. The publisher tops it up.
  * - `OWN_FUNDS`: the key lacks USDC or ETH, or the nodes refuse its pool, as
  *   when `deposit` is too small for them. The message says which.
+ * - `PRICE_LIMIT`: every node that has the content asks for more than
+ *   `maxRatePerMb`. The message names the lowest price. A client with a higher
+ *   limit resumes the download. A bundle fails with it only for its list of
+ *   files: a file is one of the `FILES`.
  * - `NO_PROGRESS`: no byte arrived for 10 minutes, as when no node has the content.
  * - `DEPOSIT_UNCONFIRMED`: a deposit of the key's own USDC was sent and is not
  *   known to have arrived. The content can be in place. Start the download again
@@ -159,6 +166,7 @@ export type ErrorCode =
   | "NEW_CAPABILITY"
   | "PUBLISHER_POOL"
   | "OWN_FUNDS"
+  | "PRICE_LIMIT"
   | "NO_PROGRESS"
   | "DEPOSIT_UNCONFIRMED"
   | "FILES"
@@ -189,18 +197,23 @@ const CODED = /^([A-Z_]+) ([^]*)$/;
 /** The codes Node-API gives an argument of the wrong type. */
 const WRONG_TYPE = /^InvalidArg$|Expected$/;
 
+/** `message`, with the price limit as {@link ClientConfig} spells it. */
+function named(message: string): string {
+  return message.replaceAll("max_rate_per_mb", "maxRatePerMb");
+}
+
 /** `error` of the addon as the application sees it. */
 function translate(error: unknown): unknown {
   if (!(error instanceof Error) || error instanceof DecdnError) return error;
   const [, code, message] = CODED.exec(error.message) ?? [];
   if (code !== undefined) {
     // The client names a setting as it spells it, such as `relay_urls`.
-    const named = (message ?? "").replace(/^[a-z_]+(?=: )/, (name) =>
+    const setting = (message ?? "").replace(/^[a-z_]+(?=: )/, (name) =>
       name.replace(/_[a-z]/g, (part) => part.slice(1).toUpperCase()),
     );
     return new DecdnError(
       code as ErrorCode,
-      code === "INVALID_ARGUMENT" ? named : (message ?? ""),
+      code === "INVALID_ARGUMENT" ? setting : named(message ?? ""),
     );
   }
   const status = "code" in error ? String(error.code) : "";
@@ -462,7 +475,7 @@ class Download {
         throw new DecdnError(
           "FILES",
           `${files.length} of the files failed`,
-          files,
+          files.map((file) => ({ ...file, reason: named(file.reason) })),
         );
       }
     });

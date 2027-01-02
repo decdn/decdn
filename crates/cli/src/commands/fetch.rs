@@ -61,8 +61,9 @@ use decdn_client::unseal::{KeySet, UnsealReader};
 use decdn_client::{
     Connections, CredentialSlot, DownloadTarget, Downloader, Holder, LaneLedgers,
     NoAffordableSource, NoCache, OriginsNote, PeerHealth, PeerStore, PoolContext, PoolReplaced,
-    ProgressCallback, ProgressClock, PullConfig, PullDeadlines, RecoveryGate, ScratchStores,
-    SourceRole, StopPolicy, StreamStores, Streamer, UpstreamRefused, UpstreamVoucherRejected,
+    PriceAboveLimit, ProgressCallback, ProgressClock, PullConfig, PullDeadlines, RecoveryGate,
+    ScratchStores, SourceRole, StopPolicy, StreamStores, Streamer, UpstreamRefused,
+    UpstreamVoucherRejected,
 };
 use decdn_common::cli::{self, common::expand_tilde};
 use decdn_common::config::{FileConfig, load_file_config};
@@ -1878,7 +1879,9 @@ pub(crate) async fn fetch_on(
         passes.start(pass_pool);
         let holders = sources.holders_from(&resolved);
         if first {
-            let active = holders.iter().filter(|h| h.role != SourceRole::Standby);
+            let active = holders
+                .iter()
+                .filter(|h| h.role != SourceRole::Standby && h.over_limit.is_none());
             timings.set_holders_start(active.count());
         }
         // A fetch dropped by Ctrl-C queues every lane's vouchers for recording too.
@@ -2144,7 +2147,8 @@ pub(crate) const ORIGINS_HINT: &str = "to let a fetch ask the namespace's origin
      blockchain.origin_assignment_address in the client config";
 
 /// Reconnect `err` to what the user can do about it: origins that no setting
-/// lets the fetch ask ([`ORIGINS_HINT`]), an underfunded cache
+/// lets the fetch ask ([`ORIGINS_HINT`]), sources that all ask for more than
+/// the price limit ([`PriceAboveLimit`]), an underfunded cache
 /// miss ([`annotate_cache_miss`]), and a pool no
 /// provider's voucher fits — the owner-side remedy on a delegated pool
 /// ([`annotate_delegated_exhaustion`]), else the top-up command.
@@ -2152,6 +2156,14 @@ pub(crate) fn annotate(err: anyhow::Error, at: &FaultContext) -> anyhow::Error {
     let err = match err.downcast_ref::<OriginsNote>() {
         Some(OriginsNote::NotConfigured) => err.context(ORIGINS_HINT),
         _ => err,
+    };
+    let price = err.downcast_ref::<PriceAboveLimit>().copied();
+    let err = match price {
+        Some(price) => err.context(format!(
+            "to accept this price, run again with --max-rate-per-mb {}",
+            price.lowest_quote
+        )),
+        None => err,
     };
     let err = match &at.first_lane {
         Some(ctx) => annotate_with(err, ctx),

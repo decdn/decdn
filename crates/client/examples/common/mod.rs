@@ -305,7 +305,10 @@ impl Buyer {
                 0,
                 // Refuse a stream quote above the rate the node signed in its
                 // discovery answer.
-                decdn_client::RateCeiling::quoted(0, holder.rate_per_mb),
+                decdn_client::RateCeiling::quoted(
+                    decdn_common::config::DEFAULT_MAX_RATE_PER_MB,
+                    holder.rate_per_mb,
+                ),
                 deadlines,
                 None,
             );

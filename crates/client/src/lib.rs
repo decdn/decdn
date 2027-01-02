@@ -123,9 +123,11 @@
 //!   `operator_sig` recovers to ([`OpenedStream::operator`]), so a lane is
 //!   bound only after its node has answered, and a stream is adopted only on
 //!   the lane of the operator that signed it.
-//! - **Always set a rate ceiling.** A [`RateCeiling`] with no first quote and
-//!   a `max_rate_per_mb` of `0` takes the first stream's quote as its ceiling,
-//!   whatever rate the node signs there.
+//! - **Set a price limit you would pay.** A [`RateCeiling`] under
+//!   [`decdn_protocol::MAX_RATE_PER_MB`] and with no first quote takes the first
+//!   stream's quote as its ceiling, whatever rate the node signs there.
+//!   [`decdn_common::config::DEFAULT_MAX_RATE_PER_MB`] is the default of every
+//!   deCDN client.
 //! - **Never resume a lane below its on-chain watermark.** A voucher at or below
 //!   the watermark redeems nothing, so the provider streams bytes it can never
 //!   cash. A self-owned lane the buyer store has not seen resumes from the
@@ -323,7 +325,7 @@ pub use fault::PoolOpenRefused;
 pub use ledger::{Cumulative, PoolLedger};
 pub use opened::{OpenedStream, OperatorMismatch, UnverifiedAnswer, discovery_open};
 pub use origins::OriginsNote;
-pub use rate_ceiling::RateCeiling;
+pub use rate_ceiling::{PriceAboveLimit, RateCeiling};
 pub use recovery::RecoveryGate;
 pub use sink::{BlobCache, NoCache, SinkFuture};
 pub use source::{Funder, PeerSource, PoolReplaced, Recovery, Settled, SourceFuture};
@@ -915,30 +917,41 @@ pub fn check_size_proof(
 }
 
 /// Typed sentinel for a node that signed an open-stage `StreamResponse`
-/// (`ok == true`) quoting a per-MB `rate_per_mb` above the payer's ceiling: the
-/// absolute `max_rate_per_mb` (#1375), or the node's first verified quote in the
-/// fetch ([`RateCeiling`]). The payer refuses the stream **before paying**: the
-/// quote rides the signed answer, so the payer sees it before any byte, and
-/// every voucher signs the rate it pays.
+/// (`ok == true`) quoting a per-MB `rate_per_mb` above what the payer takes from
+/// it ([`RateCeiling`]): the payer's price limit `max_rate_per_mb` (#1375), or
+/// the node's first verified quote in the fetch. The payer refuses the stream
+/// **before paying**: the quote rides the signed answer, so the payer sees it
+/// before any byte, and every voucher signs the rate it pays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "node quoted {quoted_rate_per_mb} per MB, above this lane's ceiling of \
-     {ceiling_rate_per_mb} per MB: its first quote in this fetch, or --max-rate-per-mb \
-     (RateAboveCeiling)"
+    "node quoted {quoted_rate_per_mb} per MB, above {} of {ceiling_rate_per_mb} per MB \
+     (RateAboveCeiling)",
+    if *.above_limit { "max_rate_per_mb" } else { "its first quote in this fetch" }
 )]
 pub struct RateAboveCeiling {
     quoted_rate_per_mb: u64,
     ceiling_rate_per_mb: u64,
+    above_limit: bool,
 }
 
 impl RateAboveCeiling {
-    /// The refusal of a quote of `quoted_rate_per_mb` above
-    /// `ceiling_rate_per_mb`.
-    fn over_ceiling(quoted_rate_per_mb: u64, ceiling_rate_per_mb: u64) -> anyhow::Error {
-        anyhow::Error::new(Self {
-            quoted_rate_per_mb,
-            ceiling_rate_per_mb,
-        })
+    /// The refusal of a quote of `quoted` above the payer's price `limit`.
+    pub(crate) const fn above_limit(quoted: u64, limit: u64) -> Self {
+        Self {
+            quoted_rate_per_mb: quoted,
+            ceiling_rate_per_mb: limit,
+            above_limit: true,
+        }
+    }
+
+    /// The refusal of a quote of `quoted` above `first`, the node's first quote
+    /// in the fetch, and within the payer's price limit.
+    pub(crate) const fn above_first_quote(quoted: u64, first: u64) -> Self {
+        Self {
+            quoted_rate_per_mb: quoted,
+            ceiling_rate_per_mb: first,
+            above_limit: false,
+        }
     }
 
     /// The per-MB rate the node quoted in its signed `StreamResponse`.
@@ -951,6 +964,14 @@ impl RateAboveCeiling {
     #[must_use]
     pub const fn ceiling_rate_per_mb(&self) -> u64 {
         self.ceiling_rate_per_mb
+    }
+
+    /// Whether the quote is above the payer's price limit, so a higher
+    /// `max_rate_per_mb` admits it. `false` is a quote within the limit that is
+    /// above the node's first quote in the fetch: a new fetch admits it.
+    #[must_use]
+    pub const fn is_above_limit(&self) -> bool {
+        self.above_limit
     }
 }
 
@@ -1632,7 +1653,7 @@ pub async fn stream_fetch(
         // No buyer-side blob-size or rate ceiling on this loopback helper; a suite
         // that exercises either passes it through `stream_fetch_tracked`.
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         &mut VoucherProgress::default(),
     )
     .await
@@ -1673,7 +1694,7 @@ pub async fn stream_fetch_on(
         byte_offset,
         timestamp_us,
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         PullDeadlines::whole_transfer(timeout),
         None,
     )

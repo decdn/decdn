@@ -23,7 +23,7 @@ use tokio::time::Instant;
 use crate::discovery::{NodeCandidate, candidate_from};
 use crate::provider::{build_read_provider, is_permanent_contract_error};
 use crate::session::{ChainConfig, GovernanceChain, ProxyWarmingParams};
-use crate::targets::{OpenSpec, ResolvedTargets, open_round};
+use crate::targets::{NoServeTarget, OpenSpec, OverLimit, ResolvedTargets, open_round};
 
 /// How long a namespace's origins are kept: the interval a node reads the
 /// registry on.
@@ -299,6 +299,18 @@ async fn origins_of(
 /// One round of opens on a namespace's origins.
 pub(crate) struct OriginRound {
     pub(crate) outcome: OriginOutcome,
+    /// The origins above the price limit, when no origin answered as a source
+    /// ([`OriginOutcome::NoneCan`]).
+    pub(crate) over_limit: Vec<OverLimit>,
+    /// Those origins are all that answered, and each says that it lacks the
+    /// blob ([`NoServeTarget::is_miss`]).
+    pub(crate) holds_none: bool,
+    /// The round leaves open whether an origin sells within the limit
+    /// ([`crate::SourceProvider::unheard`]): one gave no answer or shed the
+    /// request, or the round ended with a configuration fault, as it does when an
+    /// answer does not verify and no origin is above the limit. Beside an origin
+    /// above the limit, an answer that does not verify leaves nothing open.
+    pub(crate) unheard: bool,
     /// What the fetch's final error says of the round.
     pub(crate) note: String,
 }
@@ -340,6 +352,9 @@ pub(crate) async fn ask_origins(
             tracing::warn!(%namespace, error = %cause, "could not read the namespace's origins");
             return OriginRound {
                 outcome: OriginOutcome::Unread { permanent },
+                over_limit: Vec::new(),
+                holds_none: false,
+                unheard: false,
                 note: format!("the origins of namespace {namespace} could not be read: {cause}"),
             };
         }
@@ -347,6 +362,9 @@ pub(crate) async fn ask_origins(
     if origins.is_empty() {
         return OriginRound {
             outcome: OriginOutcome::NoneWill,
+            over_limit: Vec::new(),
+            holds_none: false,
+            unheard: false,
             note: format!("namespace {namespace} seats no registered origin to ask"),
         };
     }
@@ -371,7 +389,10 @@ pub(crate) async fn ask_origins(
         open_round(&origins, relay_hint, hash, spec, warming, &stream_dom).await;
     match opened {
         Ok(targets) => OriginRound {
+            holds_none: targets.holds_none,
+            unheard: targets.dropouts.unheard(),
             outcome: OriginOutcome::Targets(Box::new(targets.into_last_resort())),
+            over_limit: Vec::new(),
             note: format!("{asked} ({answers})"),
         },
         Err(err) => OriginRound {
@@ -380,6 +401,11 @@ pub(crate) async fn ask_origins(
             } else {
                 OriginOutcome::NoneCan
             },
+            over_limit: NoServeTarget::over_limit_of(&err),
+            holds_none: NoServeTarget::is_miss(&err),
+            unheard: err
+                .downcast_ref::<NoServeTarget>()
+                .is_none_or(|round| round.dropouts.unheard()),
             note: format!("{asked}: {}", sanitize_err_chain(&err)),
         },
     }

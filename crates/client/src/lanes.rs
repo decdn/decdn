@@ -172,7 +172,8 @@ pub struct LaneDeps<'a, P> {
     pub deposit: DepositPolicy,
     /// The ADR 005 namespace routing hint every request carries.
     pub namespace_id: [u8; 32],
-    /// The most a lane pays per MiB; `0` sets no ceiling. A node that quotes
+    /// The most a lane pays per MiB, the payer's price limit: `0` takes only a
+    /// zero quote. A node that quotes
     /// above it is left out of discovery, and a lane refuses its stream. Each
     /// lane's ceiling is also its node's first quote in the fetch
     /// ([`crate::RateCeiling`]).
