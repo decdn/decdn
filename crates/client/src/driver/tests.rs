@@ -114,6 +114,7 @@ fn healthy_ctx() -> PoolContext {
         prior_amount: U256::ZERO,
         client_binding: None,
         capability: None,
+        paid_reader: None,
     }
 }
 
@@ -1017,7 +1018,7 @@ impl BlobSource for FailFirstOpen {
 struct FaultingOpens {
     inner: ScriptedSource,
     faults: std::sync::Mutex<std::collections::VecDeque<anyhow::Error>>,
-    opens: std::sync::atomic::AtomicUsize,
+    opens: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl FaultingOpens {
@@ -1025,7 +1026,7 @@ impl FaultingOpens {
         Self {
             inner,
             faults: std::sync::Mutex::new(faults.into()),
-            opens: std::sync::atomic::AtomicUsize::new(0),
+            opens: Arc::default(),
         }
     }
 }
@@ -1200,6 +1201,307 @@ async fn an_underpaid_ahead_of_the_ledger_reseeds_and_the_fetch_completes() {
     assert!(ledger.committed().amount > U256::from(120u64));
 }
 
+/// An `AmountRegression` with no bundle: the node states a watermark and holds
+/// no voucher to prove it.
+fn unproven() -> anyhow::Error {
+    anyhow::Error::new(UpstreamVoucherRejected {
+        reason: VoucherRejectReason::AmountRegression,
+        bundle: None,
+    })
+}
+
+/// A buyer context whose chain read answers `paid` (`None` fails it), and the
+/// count of its reads.
+fn ctx_over_chain(paid: Option<u64>) -> (PoolContext, Arc<std::sync::atomic::AtomicUsize>) {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let reader = crate::PaidReader::from_fn(move |_lane| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async move {
+            paid.map(U256::from)
+                .ok_or_else(|| anyhow::anyhow!("transient rpc fault"))
+        }
+    });
+    (healthy_ctx().with_paid_reader(reader), reads)
+}
+
+/// What one fetch of [`drive_through_faults`] pays, on a fresh ledger with no
+/// rejection.
+async fn undisturbed_cost() -> U256 {
+    let ledger = Arc::new(PoolLedger::new(Cumulative::default()));
+    let (ctx, reads) = ctx_over_chain(Some(1_000));
+    let (result, ..) = drive_through_faults(ctx, &ledger, |_| Vec::new()).await;
+    result.expect("an undisturbed fetch completes");
+    assert_eq!(
+        reads.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a first payment reads nothing from the chain"
+    );
+    ledger.committed().amount
+}
+
+/// A node that holds no voucher of the lane rejects a payer that starts at zero,
+/// and proves nothing. The payer reads the chain once, resumes at what the chain
+/// paid, and pays what the fetch costs on top of it.
+#[tokio::test]
+async fn an_unproven_rejection_the_chain_backs_resumes_at_the_paid_amount() {
+    let cost = undisturbed_cost().await;
+    let ledger = Arc::new(PoolLedger::new(Cumulative::default()));
+    let (ctx, reads) = ctx_over_chain(Some(1_000));
+    let (result, store, opens) = drive_through_faults(ctx, &ledger, |_| vec![unproven()]).await;
+    result.expect("the lane resumes and completes the fetch");
+
+    assert!(store.is_complete().await.expect("is_complete"));
+    assert_eq!(opens, 2, "the rejected open plus the healthy one");
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(ledger.committed().amount, U256::from(1_000u64) + cost);
+}
+
+/// A rejection that carries the payer's own signature heals from it. The chain,
+/// which would state another amount, is not asked.
+#[tokio::test]
+async fn a_signed_rejection_heals_with_no_chain_read() {
+    let cost = undisturbed_cost().await;
+    let ledger = Arc::new(PoolLedger::new(Cumulative::default()));
+    let (ctx, reads) = ctx_over_chain(Some(1_000));
+    let (result, ..) = drive_through_faults(ctx, &ledger, |ctx| {
+        vec![rejected_with_bundle(
+            VoucherRejectReason::AmountRegression,
+            ctx,
+            1_200,
+        )]
+    })
+    .await;
+    result.expect("the lane heals from its own signature");
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(ledger.committed().amount, U256::from(1_200u64) + cost);
+}
+
+/// A claim the chain does not back moves no ledger and ends the drive at this
+/// source, as a rejection no heal takes does. So does one from a payer that
+/// cannot ask the chain.
+#[tokio::test]
+async fn an_unproven_rejection_the_chain_does_not_back_fails_its_source() {
+    let (below, below_reads) = ctx_over_chain(Some(0));
+    let (equal, equal_reads) = ctx_over_chain(Some(90));
+    let none = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    for (name, ctx, reads) in [
+        ("the chain paid nothing", below, below_reads),
+        ("the chain paid what the ledger holds", equal, equal_reads),
+        ("no chain access", healthy_ctx(), none),
+    ] {
+        let ledger = ledger_ahead_of_the_node();
+        let before = ledger.committed();
+        let (result, _store, opens) =
+            drive_through_faults(ctx, &ledger, |_| vec![unproven()]).await;
+        let err = result.expect_err(name);
+        assert!(
+            crate::fault::declining_rejection(&err).is_some(),
+            "{name}: acts as Declined: {err:#}"
+        );
+        assert_eq!(crate::classify(&err), crate::Fault::Source, "{name}");
+        assert_eq!(opens, 1, "{name}: no retry");
+        assert_eq!(ledger.committed(), before, "{name}: the ledger is unmoved");
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{name}: one read"
+        );
+    }
+}
+
+/// A read that fails says nothing about the node. The ledger does not move, and
+/// the fault is this side's: the source cools and is not blamed, its lane is not
+/// dead, and it does not act as `Declined`, so the fetch can ask it again. A
+/// later drive reads the chain again and resumes.
+#[tokio::test]
+async fn a_failed_chain_read_is_held_against_no_source() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let ledger = ledger_ahead_of_the_node();
+    let before = ledger.committed();
+    let (ctx, reads) = ctx_over_chain(None);
+    let (result, _store, opens) = drive_through_faults(ctx, &ledger, |_| vec![unproven()]).await;
+    let err = result.expect_err("nothing settles the claim");
+    assert_eq!((opens, reads.load(SeqCst)), (1, 1), "no retry on one read");
+    assert_eq!(ledger.committed(), before, "the ledger is unmoved");
+    let verdict = crate::verdict(&err);
+    assert_eq!(verdict.fault, crate::Fault::Source, "{err:#}");
+    assert_eq!(verdict.cause, crate::Cause::ChainRead, "{err:#}");
+    assert!(crate::fault::declining_rejection(&err).is_none(), "{err:#}");
+
+    let (ctx, reads) = ctx_over_chain(Some(1_000));
+    let (result, ..) = drive_through_faults(ctx, &ledger, |_| vec![unproven()]).await;
+    result.expect("the next drive resumes the lane");
+    assert_eq!(reads.load(SeqCst), 1);
+    assert!(ledger.committed().amount > U256::from(1_000u64));
+}
+
+/// The chain answers for one claim only, an `AmountRegression` with no bundle.
+/// Any other rejection with no bundle, and a bundle another key signed, end the
+/// drive with no read, though the chain would show a payment.
+#[tokio::test]
+async fn only_an_unproven_amount_regression_reads_the_chain() {
+    type Fault = fn(&PoolContext) -> anyhow::Error;
+    let cases: [(&str, Fault); 2] = [
+        ("underpaid without a bundle", |_| {
+            anyhow::Error::new(UpstreamVoucherRejected {
+                reason: VoucherRejectReason::Underpaid,
+                bundle: None,
+            })
+        }),
+        ("a bundle another key signed", |_| {
+            rejected_with_bundle(VoucherRejectReason::AmountRegression, &healthy_ctx(), 1_200)
+        }),
+    ];
+    for (name, fault) in cases {
+        let ledger = ledger_ahead_of_the_node();
+        let before = ledger.committed();
+        let (ctx, reads) = ctx_over_chain(Some(1_000));
+        let (result, _store, opens) =
+            drive_through_faults(ctx, &ledger, |ctx| vec![fault(ctx)]).await;
+        let err = result.expect_err(name);
+        assert!(
+            crate::fault::declining_rejection(&err).is_some(),
+            "{name}: acts as Declined: {err:#}"
+        );
+        assert_eq!(opens, 1, "{name}: no retry");
+        assert_eq!(ledger.committed(), before, "{name}: the ledger is unmoved");
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{name}: no read"
+        );
+    }
+}
+
+/// A leg that joins a live chain states the signed anchor again, and not the
+/// reveals on top of it. So a node that lost its record rejects it at any paid
+/// amount above the anchor, though the lane claims more. One heal folds the lane
+/// and retires the chain, and the retry pays on a new root. An unconfirmed
+/// voucher changes none of it.
+#[tokio::test]
+async fn a_live_chain_resumes_on_a_new_root_when_the_node_starts_at_the_paid_amount() {
+    const RATE: u64 = 100;
+    for armed in [false, true] {
+        for past_anchor in [1, 200, 400, 450, 500, 501, 10_000] {
+            let case = format!("armed {armed}, {past_anchor} past the anchor");
+            let ledger = ledger_ahead_of_the_node();
+            ledger
+                .issue(0, RATE, crate::EpochAction::Open, |_n, _c| async { Ok(()) })
+                .await
+                .expect("open a chain");
+            let root = ledger.chain_root();
+            for _ in 0..4 {
+                ledger
+                    .meter(root, |_r| async { Ok(()) })
+                    .await
+                    .expect("release a reveal");
+            }
+            if armed {
+                ledger
+                    .issue(
+                        decdn_protocol::client::CHUNK_BYTES,
+                        RATE,
+                        crate::EpochAction::Keep,
+                        |_n, _c| async { anyhow::bail!("send lost") },
+                    )
+                    .await
+                    .expect_err("the send does not confirm");
+            }
+            let before = ledger.committed().amount;
+            let paid = 90 + past_anchor;
+            let (ctx, reads) = ctx_over_chain(Some(paid));
+            let (result, store, opens) =
+                drive_through_faults(ctx, &ledger, |_| vec![unproven()]).await;
+            result.expect(&case);
+
+            assert!(store.is_complete().await.expect("is_complete"), "{case}");
+            assert_eq!(opens, 2, "{case}: one heal is enough");
+            assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1, "{case}");
+            assert_ne!(ledger.chain_root(), root, "{case}: the chain is retired");
+            assert!(
+                ledger.committed().amount > before.max(U256::from(paid)),
+                "{case}: the lane pays on top of both amounts"
+            );
+        }
+    }
+}
+
+/// A node that still rejects the lane at the paid amount claims more than the
+/// chain shows. The payer asks once more, and stops at the amount it knows.
+#[tokio::test]
+async fn a_repeated_unproven_rejection_never_raises_the_lane_past_the_chain() {
+    let ledger = Arc::new(PoolLedger::new(Cumulative::default()));
+    let (ctx, reads) = ctx_over_chain(Some(1_000));
+    let (result, _store, opens) =
+        drive_through_faults(ctx, &ledger, |_| (0..8).map(|_| unproven()).collect()).await;
+    let err = result.expect_err("the node never takes the lane");
+    assert!(crate::fault::declining_rejection(&err).is_some(), "{err:#}");
+    assert_eq!(opens, 2);
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(ledger.committed().amount, U256::from(1_000u64));
+}
+
+/// Two legs on one lane that take the same unproven rejection share one chain
+/// read, and both resume.
+#[tokio::test]
+async fn legs_that_share_a_lane_share_the_chain_read() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let cost = undisturbed_cost().await;
+    let ledger = Arc::new(PoolLedger::new(Cumulative::default()));
+    let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (both, counted) = (Arc::clone(&opens), Arc::clone(&reads));
+    // The read ends once both legs are open, so neither opens after the heal.
+    let reader = crate::PaidReader::from_fn(move |_lane| {
+        counted.fetch_add(1, SeqCst);
+        let both = Arc::clone(&both);
+        async move {
+            while both.load(SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+            Ok(U256::from(1_000u64))
+        }
+    });
+    let leg = || async {
+        let ctx = healthy_ctx().with_paid_reader(reader.clone());
+        let total = 2 * GROUP;
+        let (root, plaintext, _outboard) = synth_blob(total as usize);
+        let store = fresh_store(root, total);
+        let inner = ScriptedSource::new(plaintext)
+            .expect("source")
+            .paying(Arc::clone(&ledger));
+        let root = inner.root();
+        let mut source = FaultingOpens::new(inner, vec![unproven()]);
+        source.opens = Arc::clone(&opens);
+        drive(
+            &store,
+            &source,
+            &BudgetPacer::new(),
+            &Arc::new(Mutex::new(ctx)),
+            &ledger,
+            root,
+            0,
+            0,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+    };
+    let (a, b) = tokio::join!(leg(), leg());
+    a.expect("the first leg resumes");
+    b.expect("the second leg resumes");
+    assert_eq!(reads.load(SeqCst), 1, "the legs share the read");
+    assert_eq!(
+        ledger.committed().amount,
+        U256::from(1_000u64) + cost + cost
+    );
+}
+
 /// Retrying stale `Underpaid` rejections is bounded by `MAX_RESUME_ATTEMPTS`:
 /// the driver gives up with the rejection itself rather than spinning. Each
 /// rejection healed the ledger, so the last one carries [`crate::HealExhausted`]
@@ -1312,7 +1614,8 @@ async fn a_non_lane_rejection_past_the_budget_is_never_scoped_to_the_source() {
 
 /// A voucher rejection that no heal takes ends the drive on the first open
 /// and acts as `Declined` from its source (ADR 005): an `Underpaid` with no
-/// bundle has no watermark to heal from, and nor has an `AmountRegression`.
+/// bundle has no watermark to heal from, and nor has an `AmountRegression` with
+/// no chain to ask.
 #[tokio::test]
 async fn a_rejection_no_heal_takes_declines_its_source() {
     fn bare(reason: VoucherRejectReason) -> anyhow::Error {

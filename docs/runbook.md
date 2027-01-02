@@ -602,10 +602,14 @@ diagnostic.
    the pool the daemon is paying from right now. Name the stranded pools
    individually — `pool list --config /etc/decdn/node.toml --all` is how you find their ids, and it is allowed
    there because it sends no transaction and writes no pool record.
-5. Lanes on an adopted pool resume from their on-chain watermark, so a provider
-   still holding an unredeemed voucher is ahead of the node and rejects its next
-   voucher. The rejection carries the last voucher the provider holds, and the
-   node checks its own signature on it and resumes from there; no action.
+5. Lanes on an adopted pool start at zero, so a provider that this node paid
+   before rejects its first voucher. The rejection carries the last voucher the
+   provider holds, and the node checks its own signature on it and resumes from
+   there; no action. A provider that lost its own record has no voucher to send.
+   The node then reads what the chain paid on the lane, and resumes from that.
+   If the read fails, `decdn_buyer_lane_seed_failures_total` rises, that pull
+   ends at the provider, and the next pull reads again: check the payment
+   chain's RPC.
 
 **`decdn_buyer_pool_open_unresolved` at 1 means the node holds its pool open for
 an `openPool` it could not confirm.** The submit returned no tx hash (the send
@@ -704,9 +708,9 @@ way out is to move the buyer store aside:
 `buyer.redb` holds only the pools this node pays from, on every payment pool it
 has used, with what it signed away on each lane. The deposits and the redeemed
 amounts come back from the chain with the pool. What is lost is the record of
-vouchers that the providers have not redeemed yet: a lane resumes from its
-on-chain watermark, so such a provider rejects the next voucher. The rejection
-carries the last voucher it holds, and the node resumes from that. A node that
+each lane: a lane starts at zero, so a provider that this node paid before
+rejects the first voucher. The rejection carries the last voucher it holds, and
+the node resumes from that. A node that
 accepts several payment pools also forgets which one it bought through, and can use another one. Its pool on the old one then stays
 unused, with its deposit.
 

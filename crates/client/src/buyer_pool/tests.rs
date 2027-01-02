@@ -1685,7 +1685,10 @@ fn progress_write_advances_past_the_seed() {
     let progress = crate::VoucherProgress::from_cumulative(cum(600, 65), U256::from(50u64));
     assert_eq!(
         super::ProgressWrite::of(&progress),
-        Some(super::ProgressWrite::new(lane_progress(600, 65)))
+        Some(super::ProgressWrite::new(
+            lane_progress(600, 65),
+            U256::from(50u64)
+        ))
     );
 }
 

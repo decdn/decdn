@@ -2276,7 +2276,7 @@ fn streamer_over<'a, 'b, P, O>(
     stores: O,
 ) -> Streamer<'a, &'a LaneSources<'b, P>, PoolFunder<'a, P>, O>
 where
-    P: alloy::providers::Provider + Clone,
+    P: alloy::providers::Provider + Clone + 'static,
 {
     let mut streamer = Streamer::with_stores(sources, sources.funder(), stores)
         .holders(holders)
@@ -2330,7 +2330,7 @@ async fn stream_out<P>(
     unseal: Option<&KeySet>,
 ) -> anyhow::Result<u64>
 where
-    P: alloy::providers::Provider + Clone,
+    P: alloy::providers::Provider + Clone + 'static,
 {
     let pull_config = PullConfig::new()
         .with_streamer_lane_cap(common.max_sources.max(1))
@@ -2489,7 +2489,7 @@ async fn download_to_file<P>(
     ),
 ) -> anyhow::Result<u64>
 where
-    P: alloy::providers::Provider + Clone,
+    P: alloy::providers::Provider + Clone + 'static,
 {
     let (bar, on_bar, meter) = delivery_progress();
     let on_progress = |received: u64, expected: u64| {

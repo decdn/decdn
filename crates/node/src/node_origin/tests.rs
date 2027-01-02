@@ -469,6 +469,7 @@ fn only_our_own_fault_may_withhold_a_not_found() {
     for cause in [
         Cause::Stopped,
         Cause::LaneBuild,
+        Cause::ChainRead,
         Cause::Oversize,
         Cause::RateCeiling,
         Cause::OfferRefused,

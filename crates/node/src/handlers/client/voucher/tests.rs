@@ -192,6 +192,69 @@ fn an_empty_lane_takes_the_chain_restored_anchor() {
     assert_eq!(next.last_amount(), anchor + chunk);
 }
 
+/// A lane that starts at an amount the chain paid, and its signer's key.
+fn lane_started_at(paid: U256) -> (PrivateKeySigner, LaneDeliveryState) {
+    let key = PrivateKeySigner::random();
+    let mut state = lane_at(key.address(), U256::ZERO);
+    state.start_at_paid(paid);
+    (key, LaneDeliveryState::hydrated(state, 0))
+}
+
+/// A lane that starts at an amount the chain paid gives no credit for it. A
+/// payer that starts at zero is rejected `AmountRegression` at every amount
+/// short of the paid one plus its cost, and hears no amount: the node holds no
+/// voucher to prove one.
+#[test]
+fn a_lane_that_starts_at_a_paid_amount_gives_no_credit_for_it() {
+    let chunk = min_payment(CHUNK_BYTES, RATE_PER_MB);
+    let paid = chunk * U256::from(5u64);
+    let one = U256::from(1u64);
+    let (key, lane) = lane_started_at(paid);
+
+    for amount in [one, chunk, paid - one, paid, paid + one, paid + chunk - one] {
+        assert_matches!(
+            verify_sealed(&lane, &key, amount, CHUNK_BYTES),
+            Err((VoucherRejectReason::AmountRegression, None)),
+            "{amount}"
+        );
+    }
+    let next = verify_sealed(&lane, &key, paid + chunk, CHUNK_BYTES)
+        .expect("a payer that resumes at the paid amount pays above it");
+    assert_eq!(next.last_amount(), paid + chunk);
+    assert_eq!(next.unredeemed(), chunk, "only the new chunk is owed");
+}
+
+/// A root voucher costs nothing, so its amount alone decides. Below the paid
+/// amount it is rejected, and the lane keeps its amount and learns no chain. At
+/// the paid amount it opens the chain that a resumed payer meters under.
+#[test]
+fn a_root_voucher_below_the_paid_amount_is_not_adopted() {
+    let chunk = min_payment(CHUNK_BYTES, RATE_PER_MB);
+    let paid = chunk * U256::from(5u64);
+    let root = B256::repeat_byte(0x6E);
+    let (key, lane) = lane_started_at(paid);
+    let open_at = |amount| {
+        super::ClientHandler::verify_voucher(
+            &lane,
+            &voucher(&lane.state, &key, amount, root, chunk),
+            U256::ZERO,
+        )
+    };
+
+    for amount in [U256::ZERO, chunk, paid - U256::from(1u64)] {
+        assert_matches!(
+            open_at(amount),
+            Err((VoucherRejectReason::AmountRegression, None)),
+            "{amount}"
+        );
+    }
+    let next = open_at(paid).expect("the paid amount is where the payer resumes");
+    assert_eq!(next.last_amount(), paid);
+    assert_eq!(next.chain().chain_root, root);
+    assert!(next.last_signature().is_some());
+    assert_eq!(next.unredeemed(), U256::ZERO, "the chain paid all of it");
+}
+
 /// A lane holding a live chain: a signed anchor at 5 chunks plus 9 chunks
 /// proved on top of it, and the key that signs its vouchers (#2167).
 struct LiveChainLane {

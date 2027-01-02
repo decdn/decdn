@@ -31,7 +31,7 @@ async fn main() -> Result<()> {
 
     let buyer = Buyer::connect(Env::from_env()?).await?;
     let (holders, total_bytes) = buyer.holders(*hash.as_bytes()).await?;
-    let (candidates, lanes) = buyer.lanes(holders).await?;
+    let (candidates, lanes) = buyer.lanes(holders)?;
 
     // The streamer keeps its verified range store in a scratch directory. It is
     // not a resumable download: the directory goes when the stream ends.

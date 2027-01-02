@@ -581,6 +581,13 @@ impl ClientHandler {
     /// advances the lane, and [`VoucherRejectReason::AmountRegression`] when it
     /// does not. A voucher that assigns no bytes, as a root voucher does, costs
     /// nothing and passes.
+    ///
+    /// A lane that starts at an amount the chain paid
+    /// ([`LaneState::starts_at_paid`]) rejects every voucher below that amount,
+    /// also one that costs nothing, and every one above it that falls short of
+    /// its cost. The reason is always [`VoucherRejectReason::AmountRegression`],
+    /// with no bundle, because the node holds no voucher of the payer's to prove
+    /// the amount with (ADR 003 § A lane with no record).
     fn verify_voucher(
         lane: &LaneDeliveryState,
         signed: &SignedVoucher,
@@ -591,7 +598,13 @@ impl ClientHandler {
         // voucher this node ACCEPTED. The pinned-signer gate is already enforced
         // by the caller's lock-free `verify_signer` (#1735).
         let reject = |reason| (reason, Self::watermark_bundle_for_reject(reason, state));
+        // A lane that starts at an amount the chain paid holds no voucher to
+        // prove it. Every proof that falls short of it is the same desync, a
+        // payer that does not know the amount, so every such proof gets the
+        // reason that makes the payer read it from the chain.
+        let unproven = state.starts_at_paid();
         let (next, short) = match state.advance_presigned(signed) {
+            Ok(next) if unproven => (next, VoucherRejectReason::AmountRegression),
             Ok(next) => (next, VoucherRejectReason::Underpaid),
             // A voucher at-or-below the lane's SIGNED watermark: a concurrent
             // same-lane sibling already settled this cumulative, so it advances
@@ -604,10 +617,15 @@ impl ClientHandler {
             // arm, even at exactly the signed watermark: the lane returns
             // `UnderFold`, and the last arm rejects it with the bundle stating
             // the fold owed.
-            Err(PoolError::AmountRegression { .. }) => (
-                state.adopt_chain(signed).unwrap_or_else(|| state.clone()),
-                VoucherRejectReason::AmountRegression,
-            ),
+            Err(PoolError::AmountRegression { .. }) => {
+                let reason = VoucherRejectReason::AmountRegression;
+                match state.adopt_chain(signed) {
+                    Some(next) => (next, reason),
+                    // No sibling settled this voucher: the lane has taken none.
+                    None if unproven => return Err(reject(reason)),
+                    None => (state.clone(), reason),
+                }
+            }
             Err(e) => {
                 let reason = voucher_reject_reason(&e);
                 // The wire reason drops the lane's detail (for an `UnderFold`,

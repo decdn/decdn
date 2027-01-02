@@ -116,6 +116,7 @@ fn fresh_context(pool_id: B256, provider: Address, signer: Arc<PrivateKeySigner>
         prior_amount: U256::ZERO,
         client_binding: None,
         capability: None,
+        paid_reader: None,
     }
 }
 

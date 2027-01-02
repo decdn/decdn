@@ -3,9 +3,10 @@
 //! fetch ends (`queue_face_watermarks`).
 //!
 //! A lane is one `(pool, signer, provider)` voucher sequence. It resumes from
-//! the buyer store's watermark, so its first voucher continues the lane. A
-//! self-owned lane the store has none for resumes from the chain's; a
-//! delegated one starts at zero and heals from the node's watermark bundle. Every lane settles at its armed
+//! the buyer store's watermark, so its first voucher continues the lane. A lane
+//! the store has none for starts at zero. A node that knows of more rejects it,
+//! and the lane heals from the node's watermark bundle, or from the chain when
+//! the node sends none. Every lane settles at its armed
 //! cumulative, which equals its committed one on the clean path.
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -337,7 +338,7 @@ pub(crate) async fn build_multi_lane<'a, P>(
     ended: &CancellationToken,
 ) -> anyhow::Result<MultiLane<'a>>
 where
-    P: alloy::providers::Provider + Clone,
+    P: alloy::providers::Provider + Clone + 'static,
 {
     // A delegated lane signs under the slot's credential as it is now: a lane
     // built after a swap signs under the new key and capability.
@@ -480,12 +481,16 @@ fn stream_lane_watermarks(lanes: &[FaceLaneHandle]) -> Vec<LaneWatermark> {
     }
     per_ledger
         .into_iter()
-        .map(|(l, prior_amount)| LaneWatermark {
-            pool_id: l.pool_id,
-            signer: l.signer,
-            provider: l.provider,
-            prior_amount,
-            settlement: l.ledger.settlement(),
+        .map(|(l, prior_amount)| {
+            let (settlement, held) = l.ledger.settlement_and_held();
+            LaneWatermark {
+                pool_id: l.pool_id,
+                signer: l.signer,
+                provider: l.provider,
+                prior_amount,
+                settlement,
+                held,
+            }
         })
         .collect()
 }
@@ -562,6 +567,9 @@ struct LaneWatermark {
     /// The lane's ARMED cumulative: what the lane owes if every voucher it put
     /// on the wire was received.
     settlement: Cumulative,
+    /// The part of `settlement` that the lane's ledger did not pay
+    /// ([`VoucherProgress::held`]).
+    held: U256,
 }
 
 /// Pair each lane's own `LaneKey` with the watermark to persist for it.
@@ -590,7 +598,7 @@ fn multi_lane_watermarks(lanes: &[LaneWatermark]) -> Vec<(LaneKey, VoucherProgre
                     signer: l.signer,
                     provider: l.provider,
                 },
-                VoucherProgress::from_cumulative(l.settlement, l.prior_amount),
+                VoucherProgress::from_cumulative(l.settlement, l.prior_amount).with_held(l.held),
             )
         })
         .collect()

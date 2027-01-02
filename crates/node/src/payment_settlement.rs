@@ -1011,7 +1011,8 @@ impl ClosedPools {
 /// admission — a read the admission path tolerates (it may block) — holds a
 /// servable pool's read in the projection, and refuses an absent, closed, or
 /// faulted pool. Every admit-path chain read (`getPoolsByIds`, the signer's
-/// `getAuthorizations` and the issuer's `getIssuers`) runs under
+/// `getAuthorizations`, the issuer's `getIssuers` and an unrecorded lane's
+/// `getWatermarks`) runs under
 /// `chain_events::timed`'s default bound, so a hung read times out and takes the
 /// fault path instead of stalling admission.
 /// The settlement service re-reads every pool and signer with a live lane each
@@ -1338,6 +1339,15 @@ impl<P: Provider + Clone + 'static> crate::pool_view::PoolView for ResolvingPool
             AdmitAnswer::Fault | AdmitAnswer::Busy => None,
         }
     }
+
+    async fn lane_paid(&self, lane: LaneKey, priority: ReadPriority) -> Option<u64> {
+        // A fault or a busy refusal answers `None`, which refuses the lane as
+        // unconfirmed.
+        match self.admit_read(lane, priority, AdmitRead::Paid).await {
+            AdmitAnswer::Read(paid) => Some(paid),
+            AdmitAnswer::Fault | AdmitAnswer::Busy => None,
+        }
+    }
 }
 
 /// Why `pool_id` is suppressed, when its negative-cache entry is still inside its
@@ -1373,7 +1383,7 @@ fn remember_negative(
 
 /// One admission miss queued for the [`admit_read_worker`].
 struct AdmitRequest<K, V> {
-    /// The pool id, `(pool, signer)` or `(pool, issuer)` to read.
+    /// The pool id, `(pool, signer)`, `(pool, issuer)` or lane to read.
     key: K,
     /// Which of the two queues the request waits in.
     priority: ReadPriority,
@@ -1392,6 +1402,8 @@ enum AdmitRead {
     Signer(AdmitRequest<(B256, Address), SignerAuthorization>),
     /// A capability issuer, read with `getIssuers`.
     Issuer(AdmitRequest<(B256, Address), u64>),
+    /// What the chain paid on a lane, read with `getWatermarks`.
+    Paid(AdmitRequest<LaneKey, u64>),
 }
 
 /// What an admit read answers its waiter.
@@ -1518,8 +1530,9 @@ fn warn_round_faults(
     pools: &[Result<(), AdmitFault>],
     signers: &[Result<(), AdmitFault>],
     issuers: &[Result<(), AdmitFault>],
+    lanes: &[Result<(), AdmitFault>],
 ) {
-    let kinds = [pools, signers, issuers];
+    let kinds = [pools, signers, issuers, lanes];
     let mut faults = kinds
         .iter()
         .flat_map(|calls| calls.iter())
@@ -1545,10 +1558,11 @@ fn warn_round_faults(
         pools = refused(pools),
         signers = refused(signers),
         issuers = refused(issuers),
+        lanes = refused(lanes),
         pools_suppressed_for = ?RESOLVE_FAULT_TTL,
         suppressed_rounds,
         interval = ?warn.interval(),
-        "admit reads failed; refusing the pools, signers and issuers of the failed calls"
+        "admit reads failed; refusing the pools, signers, issuers and lanes of the failed calls"
     );
 }
 
@@ -1556,12 +1570,12 @@ fn warn_round_faults(
 /// A round takes up to [`ADMIT_ROUND_KEYS`] queued keys of each kind, those of
 /// paying clients first ([`AdmitQueue::take_round`]); the rest, and the requests
 /// that arrive while it runs, wait for the next round. Pools go out in
-/// `getPoolsByIds` calls, signers in `getAuthorizations` calls and issuers in
-/// `getIssuers` calls, at most [`WATERMARK_READ_BATCH_MAX`] keys per call, all
-/// at once. Each call answers its own waiters as it lands, and a fault sends
-/// only its own waiters down the fault path. A round with a fault logs one
-/// throttled line. An RPC outage costs one round of timeouts at a time. Ends
-/// when the view drops its queue.
+/// `getPoolsByIds` calls, signers in `getAuthorizations` calls, issuers in
+/// `getIssuers` calls and lanes in `getWatermarks` calls, at most
+/// [`WATERMARK_READ_BATCH_MAX`] keys per call, all at once. Each call answers
+/// its own waiters as it lands, and a fault sends only its own waiters down the
+/// fault path. A round with a fault logs one throttled line. An RPC outage costs
+/// one round of timeouts at a time. Ends when the view drops its queue.
 async fn admit_read_worker<P: Provider + Clone>(
     contract: PaymentPool::PaymentPoolInstance<P>,
     mut queue: mpsc::UnboundedReceiver<AdmitRead>,
@@ -1573,8 +1587,10 @@ async fn admit_read_worker<P: Provider + Clone>(
     let mut pools: AdmitQueue<B256, PaymentPool::Pool> = AdmitQueue::new();
     let mut signers: AdmitQueue<(B256, Address), SignerAuthorization> = AdmitQueue::new();
     let mut issuers: AdmitQueue<(B256, Address), u64> = AdmitQueue::new();
+    let mut lanes: AdmitQueue<LaneKey, u64> = AdmitQueue::new();
     loop {
-        let mut next = if pools.is_empty() && signers.is_empty() && issuers.is_empty() {
+        let idle = pools.is_empty() && signers.is_empty() && issuers.is_empty() && lanes.is_empty();
+        let mut next = if idle {
             let Some(first) = queue.recv().await else {
                 return;
             };
@@ -1587,10 +1603,11 @@ async fn admit_read_worker<P: Provider + Clone>(
                 AdmitRead::Pool(request) => pools.push(request),
                 AdmitRead::Signer(request) => signers.push(request),
                 AdmitRead::Issuer(request) => issuers.push(request),
+                AdmitRead::Paid(request) => lanes.push(request),
             }
             next = queue.try_recv().ok();
         }
-        let (pool_calls, signer_calls, issuer_calls) = tokio::join!(
+        let (pool_calls, signer_calls, issuer_calls, lane_calls) = tokio::join!(
             join_all(
                 pools
                     .take_round()
@@ -1609,8 +1626,20 @@ async fn admit_read_worker<P: Provider + Clone>(
                     .into_iter()
                     .map(|chunk| read_admit_issuers(&contract, chunk))
             ),
+            join_all(
+                lanes
+                    .take_round()
+                    .into_iter()
+                    .map(|chunk| read_admit_paid(&contract, chunk))
+            ),
         );
-        warn_round_faults(&fault_warn, &pool_calls, &signer_calls, &issuer_calls);
+        warn_round_faults(
+            &fault_warn,
+            &pool_calls,
+            &signer_calls,
+            &issuer_calls,
+            &lane_calls,
+        );
     }
 }
 
@@ -1622,6 +1651,21 @@ async fn read_admit_issuers<P: Provider + Clone>(
     let what = "admit getIssuers";
     let (pool_ids, addrs) = chunk.iter().map(|(pair, _)| *pair).unzip();
     let call = contract.getIssuers(pool_ids, addrs);
+    settle_chunk(what, chunk, timed(None, what, call.call()).await)
+}
+
+/// Read what the chain paid on one chunk of lanes and answer its waiters.
+async fn read_admit_paid<P: Provider + Clone>(
+    contract: &PaymentPool::PaymentPoolInstance<P>,
+    chunk: AdmitChunk<LaneKey, u64>,
+) -> Result<(), AdmitFault> {
+    let what = "admit getWatermarks";
+    let lanes = || chunk.iter().map(|(lane, _)| lane);
+    let call = contract.getWatermarks(
+        lanes().map(|lane| lane.pool_id).collect(),
+        lanes().map(|lane| lane.signer).collect(),
+        lanes().map(|lane| lane.provider).collect(),
+    );
     settle_chunk(what, chunk, timed(None, what, call.call()).await)
 }
 

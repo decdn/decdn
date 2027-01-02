@@ -1,5 +1,6 @@
 use super::*;
 use alloy::primitives::{B256, Bytes};
+use decdn_incentive::AdvanceOutcome;
 use decdn_incentive::buyer_pool_redb::RedbBuyerPoolStore;
 
 use crate::Cumulative;
@@ -36,10 +37,6 @@ fn pool(owner: Address, deposit: u64, redeemed: u64) -> PaymentPool::Pool {
 /// first lane build of a run makes before it reuses the row.
 fn still_open(owner: Address) -> Bytes {
     pool(owner, WORKING, 0).abi_encode().into()
-}
-
-fn lane(amount: u64) -> Bytes {
-    amount.abi_encode().into()
 }
 
 /// Run `open_or_reuse_pool` with its `eth_call`s answered in order from
@@ -125,10 +122,10 @@ fn client_store(dir: &tempfile::TempDir) -> RedbBuyerPoolStore {
 ///
 /// Also pins the three things adoption has to get right together: it takes
 /// the newest pool that can still pay (a drained newer one is passed over),
-/// it resumes the lane from the chain watermark rather than zero, and it
+/// it starts the lane at zero with no read of what the chain paid on it, and it
 /// records the row so the next run reuses it without asking the chain again.
 #[tokio::test]
-async fn a_lost_row_adopts_the_live_pool_and_resumes_from_the_chain_watermark() {
+async fn a_lost_row_adopts_the_live_pool_and_reads_no_lane() {
     let dir = tempfile::tempdir().unwrap();
     let store = client_store(&dir);
     let signer = Arc::new(PrivateKeySigner::random());
@@ -147,7 +144,6 @@ async fn a_lost_row_adopts_the_live_pool_and_resumes_from_the_chain_watermark() 
             Some(pool(owner, 10_000_000, 10_000_000).abi_encode().into()),
             Some(pool(owner, 10_000_000, 1_106_908).abi_encode().into()),
             Some(TOKEN.abi_encode().into()),
-            Some(lane(1_106_908)),
         ],
         &funding,
     )
@@ -163,9 +159,12 @@ async fn a_lost_row_adopts_the_live_pool_and_resumes_from_the_chain_watermark() 
     );
     assert_eq!(
         (ctx.prior_bytes_delivered, ctx.prior_amount),
-        (U256::ZERO, U256::from(1_106_908u64)),
-        "the lane resumes from the chain watermark; from zero, every voucher at or \
-         below it would redeem nothing"
+        (U256::ZERO, U256::ZERO),
+        "nothing recorded the lane, and no queued answer stood for a read of it"
+    );
+    assert!(
+        ctx.paid_reader.is_some(),
+        "a rejected lane can ask the chain"
     );
     let row = store
         .get_by_owner(DEPLOYMENT, owner)
@@ -262,7 +261,7 @@ async fn a_refused_open_still_reuses_a_tracked_pool() {
         &store,
         &signer,
         (ChainAdoption::Allowed, PoolOpen::Refused),
-        vec![Some(still_open(signer.address())), Some(lane(0))],
+        vec![Some(still_open(signer.address()))],
         &RunFunding::default(),
     )
     .await;
@@ -289,7 +288,6 @@ async fn a_refused_open_still_adopts_a_live_pool() {
             Some(vec![id].abi_encode().into()),
             Some(pool(owner, WORKING, 0).abi_encode().into()),
             Some(TOKEN.abi_encode().into()),
-            Some(lane(0)),
         ],
         &RunFunding::default(),
     )
@@ -307,10 +305,10 @@ async fn a_refused_open_still_adopts_a_live_pool() {
     );
 }
 
-/// A stored pool meeting a new provider resumes that lane from the chain,
-/// not from zero. This reaches every tracked pool, not only adopted ones.
+/// A stored pool meeting a new provider starts that lane at zero. The pool's own
+/// read is the only queued answer, so a read of the lane fails the build.
 #[tokio::test]
-async fn a_tracked_pool_resumes_a_new_lane_from_the_chain_watermark() {
+async fn a_tracked_pool_starts_a_new_lane_at_zero_and_reads_no_lane() {
     let dir = tempfile::tempdir().unwrap();
     let store = client_store(&dir);
     let signer = Arc::new(PrivateKeySigner::random());
@@ -329,15 +327,19 @@ async fn a_tracked_pool_resumes_a_new_lane_from_the_chain_watermark() {
         &store,
         &signer,
         ChainAdoption::Allowed,
-        vec![Some(still_open(signer.address())), Some(lane(500))],
+        vec![Some(still_open(signer.address()))],
     )
     .await
-    .expect("a tracked pool reuses without touching getPools");
+    .expect("a new lane on a tracked pool needs no read of its own");
 
     assert_eq!(ctx.pool_id, id);
     assert_eq!(
         (ctx.prior_bytes_delivered, ctx.prior_amount),
-        (U256::ZERO, U256::from(500u64))
+        (U256::ZERO, U256::ZERO)
+    );
+    assert!(
+        ctx.paid_reader.is_some(),
+        "a rejected lane can ask the chain"
     );
 }
 
@@ -738,30 +740,9 @@ fn pool_spend_sums_every_tracked_lane() {
     }
 }
 
-/// A lane the row has no record of resumes from the chain watermark, and
-/// that watermark is spend the row's sum does not hold yet: the seed
-/// records it. A tracked lane's seed is not counted twice.
-#[test]
-fn a_seeded_lanes_chain_prior_counts_toward_the_pool_spend() {
-    let owner = Address::repeat_byte(0x01);
-    let id = B256::repeat_byte(0xEE);
-    let mut row = tracked_row(id, owner, owner, WORKING, &[1_000]);
-    let new_lane = lane_key(id, owner, Address::repeat_byte(0x55));
-    row.seed_lane(new_lane, U256::from(250_000u64), U256::from(250u64))
-        .unwrap();
-    assert_eq!(row.pool_spend(), U256::from(1_250u64));
-    row.seed_lane(
-        lane_key(id, owner, PROVIDER),
-        U256::from(1_000_000u64),
-        U256::from(1_000u64),
-    )
-    .unwrap();
-    assert_eq!(row.pool_spend(), U256::from(1_250u64));
-}
-
 /// An adopted row has no lanes, so `totalRedeemed` is its only record of
 /// what other lanes drained. Ignored, a pool with 0.5 USDC left reads as a
-/// full 10 and no refill fires. A lane seeded from chain takes its share
+/// full 10 and no refill fires. A lane that heals takes its share
 /// over, so the other lanes' share still counts as that lane advances
 /// (#2292 review): 100 redeemed, 60 of it on A, A advancing to 80 spends
 /// 120.
@@ -783,12 +764,14 @@ fn pool_spend_keeps_an_adopted_pools_redeemed_spend_as_its_lanes_advance() {
 
     let a = lane_key(id, owner, PROVIDER);
     let mut row = adopted(100);
-    row.seed_lane(a, U256::from(60_000u64), U256::from(60u64))
-        .unwrap();
+    let at = |amount: u64| decdn_incentive::BuyerLaneProgress {
+        last_bytes: U256::from(amount * 1_000),
+        last_amount: U256::from(amount),
+    };
+    row.advance_held(a, at(60), U256::from(60u64)).unwrap();
     assert_eq!(row.redeemed_elsewhere(), U256::from(40u64));
     assert_eq!(row.pool_spend(), U256::from(100u64));
-    row.advance_lane(a, U256::from(80_000u64), U256::from(80u64))
-        .unwrap();
+    row.advance_held(a, at(80), U256::from(60u64)).unwrap();
     assert_eq!(row.pool_spend(), U256::from(120u64));
 }
 
@@ -876,51 +859,6 @@ async fn a_refused_open_still_refills_a_low_pool() {
         drained,
         "the refill read the allowance and the wallet balance"
     );
-}
-
-/// A lane the row has no record of joins its chain watermark to the
-/// pool-wide spend. Here the tracked lane has spent 9 USDC and the new
-/// lane's watermark the last 1, so nothing is left. Without the watermark
-/// the pool reads 1 USDC remaining and the lane builds.
-#[tokio::test]
-async fn an_untracked_lanes_chain_watermark_counts_toward_the_pool_spend() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = client_store(&dir);
-    let signer = Arc::new(PrivateKeySigner::random());
-    let id = B256::repeat_byte(0xEE);
-    let other = lane_key(id, lane_of(&store, &signer), Address::repeat_byte(0x55));
-    let progress = decdn_incentive::BuyerLaneProgress {
-        last_amount: U256::from(9_000_000u64),
-        last_bytes: U256::from(9_000_000_000u64),
-    };
-    store
-        .record(&BuyerPoolState::hydrate(
-            id,
-            DEPLOYMENT,
-            signer.address(),
-            TOKEN,
-            U256::from(WORKING),
-            vec![(other, progress)],
-            U256::ZERO,
-        ))
-        .unwrap();
-
-    let mut calls = vec![Some(still_open(signer.address())), Some(lane(1_000_000))];
-    calls.extend(refill_fails_with_wallet(0));
-    let (result, drained) = run_in(
-        &store,
-        &signer,
-        ChainAdoption::Allowed,
-        calls,
-        &RunFunding::default(),
-    )
-    .await;
-    let err = result.expect_err("the untracked lane's watermark spends the rest");
-    assert!(
-        format!("{err:#}").contains("has no unspent deposit"),
-        "{err:#}"
-    );
-    assert!(drained);
 }
 
 /// #2289: a wallet too short of USDC for the refill keeps the lane while the
@@ -1081,8 +1019,6 @@ async fn an_adopted_pool_drained_by_other_lanes_refills_and_buys_on_its_remainde
         Some(vec![id].abi_encode().into()),
         Some(pool(owner, 10_000_000, 9_500_000).abi_encode().into()),
         Some(TOKEN.abi_encode().into()),
-        // This lane itself has spent nothing — the drain is elsewhere.
-        Some(lane(0)),
     ];
     calls.extend(refill_fails_with_wallet(0));
     let funding = RunFunding::default();
@@ -1100,8 +1036,7 @@ async fn an_adopted_pool_drained_by_other_lanes_refills_and_buys_on_its_remainde
         LaneSpend {
             outside: U256::from(9_500_000u64),
             prior: U256::ZERO,
-            recorded: false,
-            from_chain: true,
+            elsewhere: U256::from(9_500_000u64),
         }
     );
 }
@@ -1109,24 +1044,20 @@ async fn an_adopted_pool_drained_by_other_lanes_refills_and_buys_on_its_remainde
 /// #2292: the run after adoption reuses the row without asking the chain.
 /// The pool's `totalRedeemed` stays in its spend: read only by the
 /// adopting run, every later run would count just the lanes this machine
-/// recorded since, and read the pool as fuller than it is. The lane the
-/// adopting run seeds from chain takes over its own share of it, so the
-/// other lanes' share still counts once that lane advances.
+/// recorded since, and read the pool as fuller than it is. A lane that heals
+/// takes its own share over, in the run's view and in the row, so the other
+/// lanes' share still counts once as that lane advances.
 #[tokio::test]
-async fn a_reused_adopted_row_keeps_the_pools_redeemed_spend() {
+async fn a_healed_lane_on_an_adopted_pool_counts_its_paid_amount_once() {
     let dir = tempfile::tempdir().unwrap();
     let store = client_store(&dir);
     let signer = Arc::new(PrivateKeySigner::random());
     let owner = signer.address();
     let id = B256::repeat_byte(0xDE);
-    let lane_spend = |outside: u64, recorded: bool| LaneSpend {
-        outside: U256::from(outside),
-        prior: U256::from(1_000_000u64),
-        recorded,
-        from_chain: true,
-    };
+    let usdc = |micro: u64| U256::from(micro);
 
-    // 3 USDC redeemed, 1 USDC of it on this lane.
+    // 3 USDC redeemed, 1 USDC of it on this lane, which the run cannot know.
+    let funding = RunFunding::default();
     let (adopting, drained) = run_in(
         &store,
         &signer,
@@ -1135,22 +1066,54 @@ async fn a_reused_adopted_row_keeps_the_pools_redeemed_spend() {
             Some(vec![id].abi_encode().into()),
             Some(pool(owner, 10_000_000, 3_000_000).abi_encode().into()),
             Some(TOKEN.abi_encode().into()),
-            Some(lane(1_000_000)),
         ],
-        &RunFunding::default(),
+        &funding,
     )
     .await;
     assert!(drained);
+    let (ctx, adopted) = adopting.expect("the live pool is adopted");
     assert_eq!(
-        adopting.expect("the live pool is adopted").1,
-        lane_spend(2_000_000, false)
+        adopted,
+        LaneSpend {
+            outside: usdc(3_000_000),
+            prior: U256::ZERO,
+            elsewhere: usdc(3_000_000),
+        }
     );
-    let row = store
-        .get_by_owner(DEPLOYMENT, owner)
-        .unwrap()
-        .expect("adopted row is recorded");
-    assert_eq!(row.redeemed_elsewhere(), U256::from(2_000_000u64));
-    assert_eq!(row.pool_spend(), U256::from(3_000_000u64));
+
+    // The node rejects the lane below 1 USDC, and it heals to that and pays on
+    // to 1.5 USDC: the pool has spent 3.5 USDC.
+    let ledger = Arc::new(ctx.new_ledger());
+    funding.join_lane(ctx.lane(), adopted, &ledger);
+    assert!(ledger.reseed(usdc(1_000_000)));
+    assert_eq!(funding.pool_spent(), Some(usdc(3_000_000)));
+    ledger
+        .issue(
+            decdn_protocol::MB_BYTES,
+            500_000,
+            crate::EpochAction::Keep,
+            |_, _| async { Ok(()) },
+        )
+        .await
+        .unwrap();
+    assert_eq!(funding.pool_spent(), Some(usdc(3_500_000)));
+
+    let progress = crate::VoucherProgress::from_ledger(&ledger, ctx.prior_amount);
+    let outcome = crate::buyer_pool::ProgressWrite::of(&progress)
+        .expect("the lane advanced")
+        .apply(
+            &store,
+            crate::buyer_pool::WatermarkRow::Owned {
+                deployment: DEPLOYMENT,
+                owner,
+            },
+            ctx.lane(),
+        )
+        .unwrap();
+    assert_matches!(outcome, AdvanceOutcome::Advanced);
+    let row = store.get_by_owner(DEPLOYMENT, owner).unwrap().unwrap();
+    assert_eq!(row.redeemed_elsewhere(), usdc(2_000_000));
+    assert_eq!(row.pool_spend(), usdc(3_500_000));
 
     // No chain answers queued: the row and its lane are tracked now.
     let (reusing, drained) = run_in(
@@ -1166,30 +1129,12 @@ async fn a_reused_adopted_row_keeps_the_pools_redeemed_spend() {
     assert_eq!(ctx.pool_id, id);
     assert_eq!(
         spend,
-        lane_spend(2_000_000, true),
-        "a later run sees the redeemed spend the adopting run saw"
-    );
-
-    // The lane pays on to 1.5 USDC: the pool has spent 3.5 USDC.
-    let a = lane_key(id, lane_of(&store, &signer), PROVIDER);
-    let outcome = store
-        .advance_progress(
-            DEPLOYMENT,
-            owner,
-            id,
-            a,
-            U256::from(1_500_000_000u64),
-            U256::from(1_500_000u64),
-        )
-        .unwrap();
-    assert_matches!(outcome, AdvanceOutcome::Advanced);
-    assert_eq!(
-        store
-            .get_by_owner(DEPLOYMENT, owner)
-            .unwrap()
-            .unwrap()
-            .pool_spend(),
-        U256::from(3_500_000u64)
+        LaneSpend {
+            outside: usdc(2_000_000),
+            prior: usdc(1_500_000),
+            elsewhere: usdc(2_000_000),
+        },
+        "a later run sees the spend the adopting run left"
     );
 }
 
@@ -1207,7 +1152,6 @@ async fn two_data_dirs_adopt_one_pool_on_disjoint_lanes() {
             Some(vec![id].abi_encode().into()),
             Some(pool(owner, WORKING, 0).abi_encode().into()),
             Some(TOKEN.abi_encode().into()),
-            Some(lane(0)),
         ]
     };
     let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1257,10 +1201,7 @@ async fn a_tracked_row_counts_what_another_data_dir_redeemed() {
         ))
         .unwrap();
 
-    let mut calls = vec![
-        Some(pool(owner, WORKING, 9_000_000).abi_encode().into()),
-        Some(lane(0)),
-    ];
+    let mut calls = vec![Some(pool(owner, WORKING, 9_000_000).abi_encode().into())];
     calls.extend(refill_fails_with_wallet(0));
     let (result, drained) = run_in(
         &store,
@@ -1287,20 +1228,21 @@ fn ledger_at(amount: u64) -> Arc<PoolLedger> {
     }))
 }
 
-fn spend(outside: u64, prior: u64, recorded: bool, from_chain: bool) -> LaneSpend {
+/// A lane build's spend: `outside` on other lanes, `elsewhere` of it on no
+/// tracked lane, and `prior` on the lane itself.
+fn spend(outside: u64, prior: u64, elsewhere: u64) -> LaneSpend {
     LaneSpend {
         outside: U256::from(outside),
         prior: U256::from(prior),
-        recorded,
-        from_chain,
+        elsewhere: U256::from(elsewhere),
     }
 }
 
 /// The pool's spend is the run's baseline plus every joined lane's
 /// ledger. The first lane sets the baseline; a later lane the row recorded
-/// moves its prior out of it, because its ledger counts it now; a lane the
-/// row did not hold moves nothing, because the baseline never counted its
-/// chain prior; a lane that joins again changes nothing.
+/// moves its prior out of it, because its ledger counts it now; a lane that
+/// heals moves nothing, because this baseline never counted what it takes over;
+/// a lane that joins again changes nothing.
 #[test]
 fn run_funding_counts_every_lane_once_on_a_tracked_pool() {
     let id = B256::repeat_byte(0xEE);
@@ -1311,50 +1253,49 @@ fn run_funding_counts_every_lane_once_on_a_tracked_pool() {
     // The live pool: PROVIDER's lane is the first to join.
     let first = lane_key(id, owner, PROVIDER);
     let first_ledger = ledger_at(2_374_000);
-    funding.join_lane(
-        first,
-        spend(6_281_000, 2_374_000, true, false),
-        &first_ledger,
-    );
+    funding.join_lane(first, spend(6_281_000, 2_374_000, 0), &first_ledger);
     assert_eq!(funding.pool_spent(), Some(U256::from(8_655_000u64)));
 
     let second = lane_key(id, owner, Address::repeat_byte(0x41));
-    funding.join_lane(
-        second,
-        spend(0, 2_360_000, true, false),
-        &ledger_at(2_360_000),
-    );
+    funding.join_lane(second, spend(0, 2_360_000, 0), &ledger_at(2_360_000));
     assert_eq!(funding.pool_spent(), Some(U256::from(8_655_000u64)));
 
-    // A new provider whose chain watermark the row never held.
+    // A new provider whose lane heals to an amount the row never held.
     let fresh = lane_key(id, owner, Address::repeat_byte(0x55));
-    funding.join_lane(fresh, spend(0, 100, false, false), &ledger_at(100));
+    let healed = ledger_at(0);
+    funding.join_lane(fresh, spend(0, 0, 0), &healed);
+    assert!(healed.reseed(U256::from(100u64)));
     assert_eq!(funding.pool_spent(), Some(U256::from(8_655_100u64)));
 
-    funding.join_lane(first, spend(0, 6_281_000, true, false), &first_ledger);
+    funding.join_lane(first, spend(0, 6_281_000, 0), &first_ledger);
     assert_eq!(funding.pool_spent(), Some(U256::from(8_655_100u64)));
 }
 
-/// An adopted pool's baseline holds its redeemed spend no seeded lane
-/// accounts for, which counts every unseeded lane's redeemed watermark. A later lane's chain prior moves out of
-/// it, recorded or not, so it is counted once, by the lane's ledger.
+/// An adopted pool's baseline holds its redeemed spend no tracked lane accounts
+/// for. What each lane takes over as it heals moves out of it, and never more
+/// than it holds: 0.5 USDC redeemed since the adoption read was in no count.
 #[test]
 fn run_funding_counts_every_lane_once_on_an_adopted_pool() {
     let id = B256::repeat_byte(0xEE);
     let owner = Address::repeat_byte(0x01);
     let funding = RunFunding::default();
+    let (first, second) = (ledger_at(0), ledger_at(0));
+    // 8 USDC on recorded lanes, 1.5 USDC that no lane accounts for.
     funding.join_lane(
         lane_key(id, owner, PROVIDER),
-        spend(9_000_000, 500_000, false, true),
-        &ledger_at(500_000),
+        spend(9_500_000, 0, 1_500_000),
+        &first,
     );
-    assert_eq!(funding.pool_spent(), Some(U256::from(9_500_000u64)));
     funding.join_lane(
         lane_key(id, owner, Address::repeat_byte(0x41)),
-        spend(0, 1_000_000, false, false),
-        &ledger_at(1_000_000),
+        spend(9_500_000, 0, 1_500_000),
+        &second,
     );
     assert_eq!(funding.pool_spent(), Some(U256::from(9_500_000u64)));
+    assert!(first.reseed(U256::from(500_000u64)));
+    assert_eq!(funding.pool_spent(), Some(U256::from(9_500_000u64)));
+    assert!(second.reseed(U256::from(1_500_000u64)));
+    assert_eq!(funding.pool_spent(), Some(U256::from(10_000_000u64)));
 }
 
 /// A lane's spend is what its ledgers committed, so it grows as the lane
@@ -1367,11 +1308,11 @@ fn run_funding_follows_each_lanes_largest_ledger() {
     let funding = RunFunding::default();
     let lane = lane_key(id, owner, PROVIDER);
     let paid = ledger_at(0);
-    funding.join_lane(lane, spend(1_000, 0, false, false), &paid);
+    funding.join_lane(lane, spend(1_000, 0, 0), &paid);
     assert!(paid.reseed(U256::from(300u64)));
     assert_eq!(funding.pool_spent(), Some(U256::from(1_300u64)));
 
-    funding.join_lane(lane, spend(1_000, 0, false, false), &ledger_at(0));
+    funding.join_lane(lane, spend(1_000, 0, 0), &ledger_at(0));
     assert_eq!(funding.pool_spent(), Some(U256::from(1_300u64)));
 }
 
@@ -1408,8 +1349,7 @@ async fn a_lane_build_reports_the_pools_other_spend() {
         LaneSpend {
             outside: U256::from(8_655_000u64 - LIVE_LANES[0]),
             prior: U256::from(LIVE_LANES[0]),
-            recorded: true,
-            from_chain: false,
+            elsewhere: U256::ZERO,
         }
     );
 }
@@ -1434,7 +1374,7 @@ async fn the_cli_funder_reads_the_run_funding() {
             Address::repeat_byte(0x01),
             PROVIDER,
         ),
-        spend(700, 0, false, false),
+        spend(700, 0, 0),
         &ledger_at(0),
     );
     funding.note_pool(B256::repeat_byte(0xEE));
@@ -1764,7 +1704,7 @@ async fn successive_steps_top_up_once_a_fifth_of_the_deposit_is_spent() {
     let mut deposit = WORKING;
     for leg in 1..=60u64 {
         let spent = leg * (WORKING / 20);
-        funding.join_lane(lane, spend(0, 0, false, false), &ledger_at(spent));
+        funding.join_lane(lane, spend(0, 0, 0), &ledger_at(spent));
         let on_chain: Bytes = pool(signer.address(), deposit, 0).abi_encode().into();
         let remaining = deposit - spent;
         if leg % 4 == 0 {
@@ -1857,7 +1797,7 @@ async fn shortfall_on_an_overdrawn_pool(
     let funding = RunFunding::default();
     funding.join_lane(
         lane_key(id, signer.address(), PROVIDER),
-        spend(WORKING + OVER, 0, false, false),
+        spend(WORKING + OVER, 0, 0),
         &ledger_at(0),
     );
     funding.note_pool(id);
@@ -2198,7 +2138,7 @@ async fn a_mined_refill_shows_its_pool_live_after_an_inconclusive_read() {
 /// then the allowance read finds enough, and the pending-nonce read answers
 /// 3, so the open goes on to submit. Returns the submit's error.
 async fn lane_build_open_on(
-    rpc: impl alloy::providers::Provider + Clone,
+    rpc: impl alloy::providers::Provider + Clone + 'static,
     asserter: &Asserter,
     opens: &UnconfirmedEscrows,
 ) -> anyhow::Error {
@@ -2372,6 +2312,10 @@ async fn a_delegated_lane_resumes_from_its_delegate_record() -> anyhow::Result<(
         ctx.prior_bytes_delivered,
         ctx.prior_amount
     );
+    anyhow::ensure!(
+        ctx.paid_reader.is_some(),
+        "a rejected lane can ask the chain"
+    );
     Ok(())
 }
 
@@ -2458,22 +2402,11 @@ impl BuyerPoolStore for UnreadableDelegateLanes {
         owner: Address,
         pool_id: PoolId,
         lane: LaneKey,
-        bytes: U256,
-        amount: U256,
+        totals: decdn_incentive::BuyerLaneProgress,
+        held: U256,
     ) -> Result<AdvanceOutcome, decdn_incentive::StoreError> {
         self.0
-            .advance_progress(d, owner, pool_id, lane, bytes, amount)
-    }
-    fn seed_progress(
-        &self,
-        d: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: LaneKey,
-        bytes: U256,
-        amount: U256,
-    ) -> Result<AdvanceOutcome, decdn_incentive::StoreError> {
-        self.0.seed_progress(d, owner, pool_id, lane, bytes, amount)
+            .advance_progress(d, owner, pool_id, lane, totals, held)
     }
     fn add_deposit(
         &self,
@@ -3145,23 +3078,11 @@ impl BuyerPoolStore for StoreFaults {
         owner: Address,
         pool_id: PoolId,
         lane: LaneKey,
-        bytes: U256,
-        amount: U256,
+        totals: decdn_incentive::BuyerLaneProgress,
+        held: U256,
     ) -> Result<AdvanceOutcome, decdn_incentive::StoreError> {
         self.inner
-            .advance_progress(d, owner, pool_id, lane, bytes, amount)
-    }
-    fn seed_progress(
-        &self,
-        d: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: LaneKey,
-        bytes: U256,
-        amount: U256,
-    ) -> Result<AdvanceOutcome, decdn_incentive::StoreError> {
-        self.inner
-            .seed_progress(d, owner, pool_id, lane, bytes, amount)
+            .advance_progress(d, owner, pool_id, lane, totals, held)
     }
     fn add_deposit(
         &self,

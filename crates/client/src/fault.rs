@@ -85,6 +85,16 @@ pub struct LaneBuildFault(pub anyhow::Error);
 #[error("the lane ledger healed, but this source spent its resume budget")]
 pub struct HealExhausted;
 
+/// A voucher rejection that the node gave no proof for, when this side could not
+/// read from the chain what settles it ([`crate::PaidReader`]). The source may be
+/// right, so nothing is held against it ([`Cause::ChainRead`]): it cools, its
+/// range moves to another source, and its next leg reads the chain again.
+///
+/// It is a marker on the rejection, as [`HealExhausted`] is.
+#[derive(Debug, thiserror::Error)]
+#[error("could not read from the chain what this lane was paid, to check the node's claim")]
+pub(crate) struct ChainReadFailed;
+
 /// The refusal of an `openPool` under [`PoolOpen::Refused`]: the buy has no
 /// open pool to reuse or adopt, and may not open one. Nothing is sent: no
 /// allowance and no `openPool`. It is fatal to the command
@@ -167,9 +177,12 @@ const fn is_funding_reason(reason: VoucherRejectReason) -> bool {
 }
 
 /// The reason of the mid-stream voucher rejection `err` carries, when no
-/// watermark heal took it ([`HealExhausted`] marks one that did).
+/// watermark heal took it ([`HealExhausted`] marks one that did) and the source
+/// has to answer for it ([`ChainReadFailed`] marks one it does not).
 fn unhealed_rejection(err: &anyhow::Error) -> Option<VoucherRejectReason> {
-    if err.downcast_ref::<HealExhausted>().is_some() {
+    if err.downcast_ref::<HealExhausted>().is_some()
+        || err.downcast_ref::<ChainReadFailed>().is_some()
+    {
         return None;
     }
     if let Some(rejected) = err.downcast_ref::<UpstreamVoucherRejected>() {
@@ -269,6 +282,9 @@ pub enum Cause {
     Stopped,
     /// Building the lane failed on the chain side: no source was talked to.
     LaneBuild,
+    /// The source rejected a voucher with no proof, and this side's chain read
+    /// that checks the claim failed. The lane can pay again once a read answers.
+    ChainRead,
     /// The blob needs more bytes than this side's cap on bytes held.
     Oversize,
     /// The source quoted a rate above this side's ceiling.
@@ -334,6 +350,7 @@ impl Cause {
         match self {
             Self::Stopped => "stopped",
             Self::LaneBuild => "lane_build",
+            Self::ChainRead => "chain_read",
             Self::Oversize => "oversize",
             Self::RateCeiling => "rate_ceiling",
             Self::OfferRefused => "offer_refused",
@@ -468,6 +485,12 @@ pub fn verdict(err: &anyhow::Error) -> Verdict {
     if err.downcast_ref::<BlobTooLarge>().is_some() {
         return Verdict::new(Fatal(FatalScope::Item), Cause::Oversize);
     }
+    // Nothing says whether the source's rejection is right. It cools like a
+    // failed delivery, so a fetch uses its other sources meanwhile, and a chain
+    // that stays unreadable is asked at the cooldown's pace.
+    if err.downcast_ref::<ChainReadFailed>().is_some() {
+        return Verdict::new(Source, Cause::ChainRead);
+    }
     // An unhealed voucher rejection acts as `Unfunded` from its source when it
     // names a funding reason, and as `Declined` otherwise.
     if let Some((reason, bundle)) = rejection(err) {
@@ -515,7 +538,12 @@ pub fn verdict(err: &anyhow::Error) -> Verdict {
     // wrong one. `SourceSet::record_fault` counts it as a decline when it
     // arrives before any verified byte of the range, and a fetch that every
     // node refuses this way ends naming the clock (`NoNodeWillServe`).
-    let cause = if err.downcast_ref::<crate::RateAboveCeiling>().is_some() {
+    Verdict::new(Source, source_cause(err))
+}
+
+/// The [`Cause`] of an error that no earlier arm of [`verdict`] took.
+fn source_cause(err: &anyhow::Error) -> Cause {
+    if err.downcast_ref::<crate::RateAboveCeiling>().is_some() {
         Cause::RateCeiling
     } else if err.downcast_ref::<OfferRefused>().is_some() {
         Cause::OfferRefused
@@ -541,8 +569,7 @@ pub fn verdict(err: &anyhow::Error) -> Verdict {
         Cause::Corruption
     } else {
         Cause::Unreachable
-    };
-    Verdict::new(Source, cause)
+    }
 }
 
 /// Classify `err` for the acquire loop: [`verdict`]'s [`Verdict::fault`].

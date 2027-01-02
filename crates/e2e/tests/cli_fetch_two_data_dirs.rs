@@ -9,8 +9,8 @@
 //! store's salt, so the two share one pool but never a `(pool, signer,
 //! provider)` lane. The proof is in each store's lane watermark: it is exactly
 //! the wire bytes of that data dir's own fetches. On a shared lane, B starts
-//! from the chain watermark (zero, nothing is redeemed yet) while the node holds
-//! A's bytes on the lane, so B heals to A's watermark and records A's bytes as
+//! from zero, since its store has no record, while the node holds A's bytes on
+//! the lane, so B heals to A's watermark and records A's bytes as
 //! well as its own.
 //!
 //! Gated behind the `anvil-e2e` feature (off by default). Requires `anvil` +

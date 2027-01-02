@@ -182,7 +182,7 @@ pub struct decdn_client::buyer_pool::PoolNotOpen
 pub struct decdn_client::buyer_pool::ProgressWrite
 impl decdn_client::buyer_pool::ProgressWrite
 pub fn decdn_client::buyer_pool::ProgressWrite::apply<S: decdn_incentive::buyer_pool::BuyerPoolStore + ?core::marker::Sized>(&self, &S, decdn_client::buyer_pool::WatermarkRow, decdn_incentive::lane::LaneKey) -> anyhow::Result<decdn_incentive::buyer_pool::AdvanceOutcome, decdn_incentive::store::StoreError>
-pub const fn decdn_client::buyer_pool::ProgressWrite::new(decdn_incentive::buyer_pool::BuyerLaneProgress) -> Self
+pub const fn decdn_client::buyer_pool::ProgressWrite::new(decdn_incentive::buyer_pool::BuyerLaneProgress, alloy_primitives::aliases::U256) -> Self
 pub fn decdn_client::buyer_pool::ProgressWrite::of(&decdn_client::VoucherProgress) -> core::option::Option<Self>
 pub const fn decdn_client::buyer_pool::ProgressWrite::totals(&self) -> decdn_incentive::buyer_pool::BuyerLaneProgress
 pub struct decdn_client::buyer_pool::TopUpUnconfirmed
@@ -961,6 +961,13 @@ pub decdn_client::OverDelivered::sent: core::option::Option<u64>
 impl core::error::Error for decdn_client::OverDelivered
 impl core::fmt::Display for decdn_client::OverDelivered
 pub fn decdn_client::OverDelivered::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct decdn_client::PaidReader(_)
+impl decdn_client::PaidReader
+pub fn decdn_client::PaidReader::from_fn<F, Fut>(F) -> Self where F: core::ops::function::Fn(decdn_incentive::lane::LaneKey) -> Fut + core::marker::Send + core::marker::Sync + 'static, Fut: core::future::future::Future<Output = anyhow::Result<alloy_primitives::aliases::U256>> + core::marker::Send + 'static
+pub fn decdn_client::PaidReader::new<P>(&decdn_incentive::payment_pool::sol_types::PaymentPool::PaymentPoolInstance<P>) -> Self where P: alloy_provider::provider::trait::Provider + core::clone::Clone + 'static
+pub async fn decdn_client::PaidReader::read(&self, decdn_incentive::lane::LaneKey) -> anyhow::Result<alloy_primitives::aliases::U256>
+impl core::fmt::Debug for decdn_client::PaidReader
+pub fn decdn_client::PaidReader::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::PeerSource<'a>
 impl<'a> decdn_client::source::PeerSource<'a>
 pub const fn decdn_client::source::PeerSource<'a>::new(&'a iroh::endpoint::Endpoint, iroh_base::endpoint_addr::EndpointAddr, alloc::sync::Arc<std::sync::poison::mutex::Mutex<decdn_client::PoolContext>>, alloc::sync::Arc<decdn_client::PoolLedger>, &'a alloy_sol_types::eip712::Eip712Domain, [u8; 32], u64, decdn_client::RateCeiling, decdn_client::PullDeadlines, core::option::Option<decdn_client::connection::Connections>) -> Self
@@ -971,6 +978,7 @@ pub decdn_client::PoolContext::capability: core::option::Option<decdn_incentive:
 pub decdn_client::PoolContext::client_binding: core::option::Option<decdn_protocol::client::ClientBinding>
 pub decdn_client::PoolContext::client_signer: alloc::sync::Arc<alloy_signer_local::PrivateKeySigner>
 pub decdn_client::PoolContext::deposit: alloy_primitives::aliases::U256
+pub decdn_client::PoolContext::paid_reader: core::option::Option<decdn_client::PaidReader>
 pub decdn_client::PoolContext::pool_id: alloy_primitives::aliases::B256
 pub decdn_client::PoolContext::prior_amount: alloy_primitives::aliases::U256
 pub decdn_client::PoolContext::prior_bytes_delivered: alloy_primitives::aliases::U256
@@ -984,6 +992,7 @@ pub const fn decdn_client::PoolContext::new(alloy_primitives::aliases::B256, all
 pub fn decdn_client::PoolContext::new_ledger(&self) -> decdn_client::PoolLedger
 pub const fn decdn_client::PoolContext::with_capability(self, decdn_incentive::capability::SignedCapability) -> Self
 pub fn decdn_client::PoolContext::with_client_binding(self, decdn_protocol::client::ClientBinding) -> Self
+pub fn decdn_client::PoolContext::with_paid_reader(self, decdn_client::PaidReader) -> Self
 pub const fn decdn_client::PoolContext::with_provider(self, alloy_primitives::bits::address::Address, alloy_primitives::aliases::U256, alloy_primitives::aliases::U256) -> Self
 impl core::fmt::Debug for decdn_client::PoolContext
 pub fn decdn_client::PoolContext::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -1146,8 +1155,10 @@ impl decdn_client::VoucherProgress
 pub fn decdn_client::VoucherProgress::advanced(&self) -> core::option::Option<(alloy_primitives::aliases::U256, alloy_primitives::aliases::U256)>
 pub fn decdn_client::VoucherProgress::from_cumulative(decdn_client::Cumulative, alloy_primitives::aliases::U256) -> Self
 pub fn decdn_client::VoucherProgress::from_ledger(&decdn_client::PoolLedger, alloy_primitives::aliases::U256) -> Self
+pub const fn decdn_client::VoucherProgress::held(&self) -> alloy_primitives::aliases::U256
 pub const fn decdn_client::VoucherProgress::totals(&self) -> (alloy_primitives::aliases::U256, alloy_primitives::aliases::U256)
 pub const decdn_client::CREDENTIAL_SWAP_WAIT: core::time::Duration
+pub const decdn_client::PAID_READ_TIMEOUT: core::time::Duration
 pub trait decdn_client::BlobCache: core::marker::Send + core::marker::Sync
 pub fn decdn_client::BlobCache::caches(&self) -> bool
 pub fn decdn_client::BlobCache::get(&self, [u8; 32], u64, u64) -> decdn_client::sink::SinkFuture<'_, core::option::Option<bytes::bytes::Bytes>>

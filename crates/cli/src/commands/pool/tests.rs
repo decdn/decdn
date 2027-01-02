@@ -1861,22 +1861,11 @@ impl BuyerPoolStore for ForgetFaults {
         owner: Address,
         pool_id: PoolId,
         lane: decdn_incentive::LaneKey,
-        bytes: U256,
-        amount: U256,
+        totals: decdn_incentive::BuyerLaneProgress,
+        held: U256,
     ) -> Result<decdn_incentive::AdvanceOutcome, decdn_incentive::StoreError> {
         self.0
-            .advance_progress(d, owner, pool_id, lane, bytes, amount)
-    }
-    fn seed_progress(
-        &self,
-        d: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: decdn_incentive::LaneKey,
-        bytes: U256,
-        amount: U256,
-    ) -> Result<decdn_incentive::AdvanceOutcome, decdn_incentive::StoreError> {
-        self.0.seed_progress(d, owner, pool_id, lane, bytes, amount)
+            .advance_progress(d, owner, pool_id, lane, totals, held)
     }
     fn add_deposit(
         &self,
@@ -2105,23 +2094,11 @@ impl BuyerPoolStore for WatchingStore {
         owner: Address,
         pool_id: PoolId,
         lane: decdn_incentive::LaneKey,
-        bytes: U256,
-        amount: U256,
+        totals: decdn_incentive::BuyerLaneProgress,
+        held: U256,
     ) -> Result<decdn_incentive::AdvanceOutcome, decdn_incentive::StoreError> {
         self.inner
-            .advance_progress(d, owner, pool_id, lane, bytes, amount)
-    }
-    fn seed_progress(
-        &self,
-        d: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: decdn_incentive::LaneKey,
-        bytes: U256,
-        amount: U256,
-    ) -> Result<decdn_incentive::AdvanceOutcome, decdn_incentive::StoreError> {
-        self.inner
-            .seed_progress(d, owner, pool_id, lane, bytes, amount)
+            .advance_progress(d, owner, pool_id, lane, totals, held)
     }
     fn add_deposit(
         &self,

@@ -41,6 +41,7 @@ async fn a_stream_reads_back_what_it_fills_into_the_cache() -> anyhow::Result<()
         prior_amount: U256::ZERO,
         client_binding: None,
         capability: None,
+        paid_reader: None,
     };
     let candidate = StreamCandidate::new(source, Arc::new(Mutex::new(ctx)), ledger);
     let sources = StaticSources::new(vec![candidate])?;

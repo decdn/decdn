@@ -28,6 +28,7 @@ fn ctx_for(provider: u8) -> PoolContext {
         prior_amount: U256::ZERO,
         client_binding: None,
         capability: None,
+        paid_reader: None,
     }
 }
 

@@ -1,5 +1,5 @@
-//! Live anvil-backed e2e for the daemon's recovery of a buyer pool its local
-//! store has lost (#2072).
+//! Live anvil-backed e2e for the recovery of a paid pool whose records one side,
+//! or both, have lost (#2072).
 //!
 //! The buyer store (`buyer.redb`, under `identity.data_dir`) is the node's only
 //! local record that it owns a funded `PaymentPool` deposit. A reset data dir —
@@ -15,17 +15,18 @@
 //! chain adopts nothing) against a mocked transport. Three things only exist
 //! against a real chain and a real upstream daemon, and this is what pins them:
 //!
-//!   1. **The `getPools` / `getPool` / `watermark` bindings decode.** They are
+//!   1. **The `getPools` / `getPool` / `getWatermark` bindings decode.** They are
 //!      hand-written `sol!` declarations; a wrong type or field order
 //!      mis-decodes silently everywhere except here.
 //!   2. **No second `openPool` lands.** The owner's on-chain pool count is read
 //!      back after the restart, which is the only place the "escrow a second
 //!      deposit" bug was ever observable.
-//!   3. **A reseeded lane can still buy bytes.** `PoolLedger` signs
-//!      `prior + accrued`, so a lane resumed from zero signs cumulatives at or
-//!      below the contract's watermark, which `redeemMany` treats as
-//!      transient-empty. The node would stream real bytes and buy none of them;
-//!      only a real provider redeeming real vouchers shows that.
+//!   3. **The lane still buys bytes at their price.** A buyer with no record of
+//!      a lane starts it at zero, and a voucher at or below the contract's
+//!      watermark redeems nothing. The provider rejects it: with the buyer's own
+//!      voucher when it holds the lane, and with no proof when it lost its store
+//!      too, where the buyer reads the contract. Only a real provider redeeming
+//!      real vouchers shows that the lane then pays the exact price.
 //!   4. **An operator can read any of it.** `redb` holds an exclusive lock on
 //!      `buyer.redb` for the daemon's lifetime, so the read has to cross the
 //!      admin RPC — a mocked store proves nothing about that. An operator who
@@ -94,15 +95,71 @@ fn make_blob(len: usize) -> Vec<u8> {
     v
 }
 
+/// Which side of the SERVER's lane to the PROVIDER loses its record of it, after
+/// the PROVIDER redeemed the first pull.
+#[derive(Clone, Copy)]
+struct Lost {
+    buyer: bool,
+    seller: bool,
+    /// The SERVER restarts after the loss. One that runs on keeps its lane in
+    /// memory, with the chain it metered on.
+    server_restarts: bool,
+}
+
 /// A node that has lost its buyer store adopts the pool it already owns on
-/// chain, resumes its lanes from the contract's watermark, and keeps buying —
-/// without escrowing a second deposit.
+/// chain, resumes its lane from the voucher the provider still holds, and keeps
+/// buying, without escrowing a second deposit.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_that_lost_its_buyer_store_adopts_its_pool_instead_of_opening_a_second()
 -> anyhow::Result<()> {
+    journey(Lost {
+        buyer: true,
+        seller: false,
+        server_restarts: true,
+    })
+    .await
+}
+
+/// A provider that has lost its store after a redemption starts the lane at what
+/// the chain paid. The buyer, which still holds its record, pays on from there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_that_lost_its_store_resumes_the_lane_the_buyer_holds() -> anyhow::Result<()> {
+    journey(Lost {
+        buyer: false,
+        seller: true,
+        server_restarts: true,
+    })
+    .await
+}
+
+/// The same loss while the buyer runs on: it joins the live chain of its lane,
+/// and the provider, which starts at what the chain paid, takes it from there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_buyer_pays_on_after_its_provider_lost_its_store() -> anyhow::Result<()> {
+    journey(Lost {
+        buyer: false,
+        seller: true,
+        server_restarts: false,
+    })
+    .await
+}
+
+/// With both records lost, the provider rejects the buyer's first voucher and has
+/// no signature to prove it. The buyer reads what the chain paid, and resumes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lane_that_both_sides_lost_resumes_at_what_the_chain_paid() -> anyhow::Result<()> {
+    journey(Lost {
+        buyer: true,
+        seller: true,
+        server_restarts: true,
+    })
+    .await
+}
+
+async fn journey(lost: Lost) -> anyhow::Result<()> {
     // Fail before the chain and two daemons come up, not five minutes in.
     ensure_decdn_cli_built()?;
-    tokio::time::timeout(OVERALL_TIMEOUT, Box::pin(run()))
+    tokio::time::timeout(OVERALL_TIMEOUT, Box::pin(run(lost)))
         .await
         .context("buyer-pool adoption e2e exceeded the overall timeout")??;
     Ok(())
@@ -114,7 +171,7 @@ async fn a_node_that_lost_its_buyer_store_adopts_its_pool_instead_of_opening_a_s
               on-chain/daemon state, so decomposing it would thread state through helpers \
               without reducing the journey's length or making it easier to follow"
 )]
-async fn run() -> anyhow::Result<()> {
+async fn run(lost: Lost) -> anyhow::Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .try_init();
@@ -124,12 +181,11 @@ async fn run() -> anyhow::Result<()> {
     // Two blobs, both only on the PROVIDER. The first drives the pull that opens
     // the SERVER's pool and advances a lane; the second is fetched after the
     // store loss, so it can only be served if the adopted pool still buys.
-    // `second` is deliberately SMALLER than `first`. The reseed is what makes the
-    // second pull resume ABOVE the watermark the first one left; without it the
-    // lane restarts at zero and signs a cumulative priced on `second` alone,
-    // which is below that watermark — a stale cumulative `redeemMany` pays
-    // nothing for. Sizing `second` larger would let a from-zero cumulative clear
-    // the watermark by accident and the journey would pass with the reseed gone.
+    // `second` is deliberately SMALLER than `first`. A lane that restarts at zero
+    // signs a cumulative priced on `second` alone, which is below the watermark
+    // the first pull left — a stale cumulative `redeemMany` pays nothing for.
+    // Sizing `second` larger would let a from-zero cumulative clear the watermark
+    // by accident.
     let first = make_blob(6 * CHUNK_GROUP + 37);
     let second = make_blob(2 * CHUNK_GROUP + 11);
 
@@ -205,35 +261,24 @@ async fn run() -> anyhow::Result<()> {
     );
     let original_pool = *before.first().context("pool id")?;
 
-    // The lane the SERVER paid on must have a non-zero on-chain watermark before
-    // the store is destroyed — otherwise the reseed below proves nothing, and a
-    // zero here would mean the provider never redeemed and the journey is not
-    // actually exercising a paid lane.
+    // The provider must have redeemed the whole first pull before a store is
+    // destroyed: with less, what the lost record held would be unpaid value, and
+    // the lane would not be one the chain shows paid in full.
+    let first_price = price_micro_usdc(first.len());
     let watermark = decdn_e2e::poll(Duration::from_mins(1), || async {
         let w = pool_contract
             .getWatermark(original_pool, owner, provider.operator_addr())
             .call()
             .await
             .context("read the SERVER's lane watermark")?;
-        Ok((w > 0).then_some(w))
+        Ok((w >= first_price).then_some(w))
     })
     .await?
-    .context("the provider never redeemed the SERVER's first voucher")?;
+    .context("the provider never redeemed the SERVER's first pull")?;
 
-    // Destroy the buyer store, exactly as a reset data dir would, and restart.
-    // Everything else — keystore, on-chain registration, cache — survives, which
-    // is what makes the pool recoverable at all.
-    let buyer_store = server.data_dir().join("buyer.redb");
-    anyhow::ensure!(
-        buyer_store.exists(),
-        "expected a buyer store at {}",
-        buyer_store.display()
-    );
-    // Unlinked while the daemon still holds its descriptor: the old process
-    // writes on into an inode with no name until `restart` kills it, and the new
-    // one finds no store at all — the same view a moved data dir gives it.
-    std::fs::remove_file(&buyer_store).context("remove the SERVER's buyer pool store")?;
-    server.restart().await?;
+    lose_records(lost, &provider, &server).await?;
+    let rejected = "decdn_serve_stream_voucher_rejected_total";
+    let rejected_before = provider.scrape_metric(rejected).await?;
 
     // (1) Nothing was opened at bootstrap. The node opens lazily on a miss, so
     // this alone cannot catch a reverted adoption — assertion (4) is where a
@@ -244,20 +289,24 @@ async fn run() -> anyhow::Result<()> {
         "bootstrap must not open a pool (before {before:?}, at_boot {at_boot:?})"
     );
 
-    // (2) The second fetch completes. It can only do so if the adopted pool pays
-    // the provider, which requires the lane to have resumed above the contract's
-    // watermark: a lane resumed from zero signs cumulatives `redeemMany`
-    // treats as transient-empty, so the provider would be served nothing it could
-    // cash and would stop serving.
-    let got_second = client
-        .fetch_once(&mut session, second_hash, 0, namespace)
+    // (2) The second fetch completes. It can only do so if the SERVER pays the
+    // provider above the contract's watermark: the provider rejects a voucher at or
+    // below it, whether it holds the lane or read that amount from the chain.
+    let got_second = fetch_when_ready(&client, &mut session, second_hash, namespace)
         .await
-        .context("node-to-node fetch after the buyer store was lost")?;
+        .context("node-to-node fetch after a store was lost")?;
     anyhow::ensure!(
         got_second == second,
-        "the fetch after adoption must complete byte-exact: got {} bytes, expected {}",
+        "the fetch after the loss must complete byte-exact: got {} bytes, expected {}",
         got_second.len(),
         second.len()
+    );
+    // Only a buyer that lost its record starts below what the provider knows.
+    let rejections = provider.scrape_metric(rejected).await? - rejected_before;
+    anyhow::ensure!(
+        rejections == u64::from(lost.buyer),
+        "the provider rejects the SERVER's first voucher exactly when the SERVER lost the \
+         record of its lane, got {rejections} rejection(s)"
     );
 
     // (3) The lane's on-chain watermark advanced past where it stood before the
@@ -274,7 +323,7 @@ async fn run() -> anyhow::Result<()> {
     .await?
     .with_context(|| {
         format!(
-            "the lane watermark never advanced past {watermark} after adoption — the resumed \
+            "the lane watermark never advanced past {watermark} after the loss — the resumed \
              lane signed cumulatives the contract pays nothing for"
         )
     })?;
@@ -285,7 +334,7 @@ async fn run() -> anyhow::Result<()> {
     let expected = price_micro_usdc(second.len());
     anyhow::ensure!(
         paid == expected,
-        "the adopted lane must pay the second blob's full price: expected {expected}, \
+        "the resumed lane must pay the second blob's full price: expected {expected}, \
          paid {paid} (watermark {watermark} -> {advanced})"
     );
 
@@ -305,6 +354,58 @@ async fn run() -> anyhow::Result<()> {
     assert_operator_can_read_the_adopted_pool(&server, original_pool).await?;
 
     Ok(())
+}
+
+/// Fetch `hash` from a node when it or its provider has just restarted. Until it
+/// has an open path to its provider, its miss is a refusal that reached no voucher, so the fetch asks
+/// again.
+async fn fetch_when_ready(
+    client: &ClientFixture,
+    session: &mut decdn_e2e::client::PoolSession,
+    hash: decdn_cache::Hash,
+    namespace: U256,
+) -> anyhow::Result<Vec<u8>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match client.fetch_once(session, hash, 0, namespace).await {
+            Err(err)
+                if err.is::<decdn_client::UpstreamRefused>()
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            end => return end,
+        }
+    }
+}
+
+/// Destroy the records `lost` names, and restart their nodes.
+async fn lose_records(
+    lost: Lost,
+    provider: &NodeFixture,
+    server: &NodeFixture,
+) -> anyhow::Result<()> {
+    if lost.seller {
+        lose_stores(provider, &["lanes.redb", "settle.redb"]).await?;
+    }
+    if !lost.server_restarts {
+        return Ok(());
+    }
+    // A SERVER that restarts holds no connection to the process that the PROVIDER
+    // replaced.
+    let buyer: &[&str] = if lost.buyer { &["buyer.redb"] } else { &[] };
+    lose_stores(server, buyer).await
+}
+
+/// Destroy `files` in `node`'s data dir, as a reset data dir would, and restart
+/// it. Everything else — keystore, on-chain registration, cache — survives.
+async fn lose_stores(node: &NodeFixture, files: &[&str]) -> anyhow::Result<()> {
+    node.stop()?;
+    for file in files {
+        let path = node.data_dir().join(file);
+        std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+    }
+    node.restart().await
 }
 
 /// Drive the real `decdn` binary against the live daemon and pin the operator's

@@ -180,8 +180,11 @@ async fn run() -> anyhow::Result<()> {
             buyer_addr,
             pool_id,
             lane,
-            U256::from(1u64),
-            prior_amount,
+            decdn_incentive::BuyerLaneProgress {
+                last_bytes: U256::from(1u64),
+                last_amount: prior_amount,
+            },
+            U256::ZERO,
         )
         .context("advance watermark")?;
     anyhow::ensure!(

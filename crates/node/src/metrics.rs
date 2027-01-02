@@ -423,20 +423,15 @@ pub struct DecdnMetrics {
     /// key's gas balance, one per payment chain and five-minute round. While it
     /// rises, `decdn_operator_gas_gwei` can be old. A `warn!` names the chain.
     pub operator_gas_read_failures: Counter,
-    /// `decdn_buyer_lane_seed_failures_total`: this node could not establish a
-    /// lane's already-paid watermark, so it refused the pull rather than
-    /// resuming the lane from zero.
+    /// `decdn_buyer_lane_seed_failures_total`: failed chain reads of what this
+    /// node's pool paid on one lane.
     ///
-    /// A lane resumed from zero is stranded permanently, not for one pull: the
-    /// pull persists its own progress on every exit path, which gives the lane a
-    /// local row and stops the reseed ever running for that provider again. The
-    /// node refuses instead, and this counts how often. A sustained rate means
-    /// the chain lane or the buyer store is unhealthy and this node is buying
-    /// nothing from the affected providers.
-    ///
-    /// Each refusal also moves `decdn_node_pull_pool_open_failures_total` once:
-    /// this counter is the lane-seed share of that total. A buyer-store read
-    /// fault under the seed lock counts here too.
+    /// A lane with no local record starts at zero. An upstream that knows of a
+    /// higher paid amount, and holds no voucher to prove it, rejects the first
+    /// proof, and the pull then reads the amount from the chain. When that read
+    /// fails, the pull ends at that upstream and no ledger moves, so the next
+    /// pull asks again. A sustained rate means the payment chain's RPC is
+    /// unhealthy and this node buys nothing from those upstreams.
     pub buyer_lane_seed_failures: Counter,
     /// `decdn_buyer_pool_adoption_failures_total`: bootstrap could not tell
     /// whether this node already owns a payment pool on chain, so it left the
@@ -1121,10 +1116,9 @@ pub struct DecdnMetrics {
     /// `pool_open_failures_*_total` family below (#966) breaks the
     /// `openPool`-tx failures out by cause so an operator can tell a
     /// misconfiguration (`insufficient_deposit`) from infrastructure
-    /// (`rpc_error`). It also covers store, open-task, capability-signing and
-    /// lane-seed causes the by-reason family does not, so the two are not
-    /// expected to sum equal. `decdn_buyer_lane_seed_failures_total` breaks the
-    /// lane-seed refusals out.
+    /// (`rpc_error`). It also covers store, open-task and capability-signing
+    /// causes the by-reason family does not, so the two are not expected to sum
+    /// equal.
     ///
     /// **One failure moves this counter once.** A site increments it if and only
     /// if it marks the error `OpenReported`, which is what stops the classifier
@@ -2614,7 +2608,7 @@ impl Metrics {
         self.decdn.operator_gas_read_failures.inc();
     }
 
-    /// Count a refused pull whose lane watermark could not be established.
+    /// Count a failed chain read of a lane's paid amount.
     pub(crate) fn buyer_lane_seed_failure(&self) {
         self.decdn.buyer_lane_seed_failures.inc();
     }
@@ -2673,8 +2667,8 @@ impl Metrics {
     /// `reason`. Pairs with the structured `reason` field on the `warn!`/`debug!`
     /// in [`crate::node_origin`]. Distinct from
     /// [`Self::node_pull_pool_open_failure`], the unlabeled total (which also
-    /// counts store, open-task, capability-signing and lane-seed causes that never
-    /// reach the `openPool` tx).
+    /// counts store, open-task and capability-signing causes that never reach the
+    /// `openPool` tx).
     pub fn pool_open_failure_by_reason(&self, reason: PoolOpenFailureReason) {
         match reason {
             PoolOpenFailureReason::InsufficientDeposit => {

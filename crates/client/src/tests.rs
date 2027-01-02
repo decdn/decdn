@@ -230,6 +230,7 @@ fn request_ext_reflects_the_context() -> anyhow::Result<()> {
         prior_amount: U256::ZERO,
         client_binding: None,
         capability: None,
+        paid_reader: None,
     };
     // Unbound ⇒ no binding and no capability.
     let ext = request_ext(&ctx);
@@ -300,6 +301,7 @@ fn resume_test_ctx(
         prior_amount: U256::ZERO,
         client_binding: None,
         capability: None,
+        paid_reader: None,
     }
 }
 

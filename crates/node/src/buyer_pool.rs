@@ -25,7 +25,7 @@
 //! Structurally this mirrors [`crate::payment_settlement::PoolSettlementService`]:
 //! a generic-over-`Provider` struct that owns a background task and aborts it on drop.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -53,18 +53,13 @@ use decdn_client::buyer_pool::{
     opened_from_receipt, recovery_amount, refill_amount, self_owned_lane_ctx, send_open_pool,
     send_top_up_at, top_up as pool_top_up, topped_up_effect, topped_up_from_receipt,
 };
-use decdn_client::{LocalPullFault, PoolContext, PoolReplaced, Recovery};
+use decdn_client::{LocalPullFault, PaidReader, PoolContext, PoolReplaced, Recovery};
 use decdn_common::redact::{sanitize_err_chain, sanitize_error_sources};
 
 /// How often the reclaim sweep scans the node's pool for a completed close.
 /// Pool lifetimes are long, so an hourly scan is ample — it matches the seller
 /// expiry-sweep cadence.
 const RECLAIM_SWEEP_INTERVAL: Duration = Duration::from_hours(1);
-
-/// Bound on one lane's `getWatermark` read when the lane seeds from chain. The
-/// read runs under that lane's seed lock and ahead of the pull's own budget,
-/// so a hung RPC must not hold the lane's first pull open indefinitely.
-const WATERMARK_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often the open task re-reads the chain for an `openPool` whose outcome
 /// it did not see ([`settle_unconfirmed_open`]). A tick reads each known
@@ -126,40 +121,6 @@ const TOPUP_POOL_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// holds no record of a second time. A lagging RPC catches up on a pool opened
 /// moments ago within this wait.
 const UNKNOWN_POOL_REREAD: Duration = Duration::from_secs(3);
-
-/// A lane's seed queue: the lock the streams seeding one lane take in turn, and
-/// the watermark read the first of them made, for the lane it read. The rest
-/// reuse that read, so the chain is asked once per queue.
-type SeedSlot = Arc<tokio::sync::Mutex<Option<(LaneKey, u64)>>>;
-
-/// One stream's hold on a lane's [`SeedSlot`]. Dropping it removes the slot
-/// from the map when no other stream holds the slot, so a lane that has
-/// finished seeding, or whose pull was cancelled while it waited, leaves
-/// nothing behind.
-struct SeedTurn<'a> {
-    slots: &'a Mutex<HashMap<LaneKey, SeedSlot>>,
-    lane: LaneKey,
-    slot: SeedSlot,
-}
-
-impl Drop for SeedTurn<'_> {
-    fn drop(&mut self) {
-        let mut slots = self
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Every holder clones the slot under this map lock, so the count read
-        // here is exact: the map's handle plus this one means nobody waits.
-        let last = Arc::strong_count(&self.slot) <= 2;
-        if last
-            && slots
-                .get(&self.lane)
-                .is_some_and(|held| Arc::ptr_eq(held, &self.slot))
-        {
-            slots.remove(&self.lane);
-        }
-    }
-}
 
 /// Typed sentinel: the caller's `open_or_reuse_pool` budget elapsed while the
 /// pool open is still in flight. The open **keeps going** in a detached task; the
@@ -1618,14 +1579,6 @@ pub struct BuyerPoolService<P: Provider + Clone + 'static> {
     /// ([`settle_unconfirmed_top_up`]), so a funding recovery step fails fast
     /// instead of joining it or waiting for it.
     topup_hold: SlotHold,
-    /// One [`SeedSlot`] per lane that a stream is seeding from chain
-    /// ([`Self::reseed_lane_from_chain`]), so the streams that find one lane
-    /// missing at the same time read its watermark once. A lane's slot never
-    /// blocks another lane's seed, which matters after a buyer-table schema
-    /// bump, when every lane seeds at once. A slot leaves the map with the last
-    /// stream queued on it ([`SeedTurn`]), so the map holds only lanes being
-    /// seeded now.
-    seed_slots: Mutex<HashMap<LaneKey, SeedSlot>>,
     /// The pools this process knows as its own. A funding recovery step
     /// replaces none of them for a missing chain record.
     live_pools: LivePools,
@@ -1730,7 +1683,6 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
             open_hold: SlotHold::open(),
             topup_in_flight: Arc::new(Mutex::new(None)),
             topup_hold: SlotHold::top_up(),
-            seed_slots: Mutex::new(HashMap::new()),
             live_pools,
             metrics,
             _reclaimer: AbortOnDropHandle::new(reclaimer),
@@ -1766,6 +1718,12 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
     /// provider and carrying the node's self-issued capability: reuse the single
     /// pool the node owns, or lazily open one.
     ///
+    /// The lane resumes from the row's record, or from zero with no chain read
+    /// when the row holds none: after a store reset, or on the first pull from
+    /// this provider. A provider that knows of more rejects the first proof, and
+    /// the pull heals the lane from the provider's watermark bundle, or from the
+    /// chain when it sends none (ADR 005 § Watermark bundle).
+    ///
     /// A freshly-opened pool escrows the service's `working_deposit`; on reuse
     /// that deposit is ignored (a low-water refill tops a live pool up instead).
     ///
@@ -1799,42 +1757,53 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
         provider_addr: Address,
         budget: Duration,
     ) -> Result<PoolContext> {
-        let (state, reused) = self.live_pool(budget).await?;
-        // A fresh pool has no lane to seed; a reused one may hold this lane's
-        // watermark only on chain.
-        let state = if reused {
-            self.reseed_lane_from_chain(state, provider_addr).await?
-        } else {
-            state
-        };
-        pin_ctx(&state, &self.signer, &self.voucher_domain, provider_addr)
+        let state = self.live_pool(budget).await?;
+        let ctx = pin_ctx(&state, &self.signer, &self.voucher_domain, provider_addr)?;
+        Ok(ctx.with_paid_reader(self.paid_reader()))
+    }
+
+    /// The chain read behind a rejection that an upstream does not prove
+    /// ([`PaidReader`]). A failed one is metered: the pull then ends at that
+    /// upstream, with nothing held against it, and the next pull reads again.
+    fn paid_reader(&self) -> PaidReader {
+        let chain = PaidReader::new(&self.contract);
+        let metrics = Arc::clone(&self.metrics);
+        PaidReader::from_fn(move |lane| {
+            let (chain, metrics) = (chain.clone(), Arc::clone(&metrics));
+            async move {
+                chain
+                    .read(lane)
+                    .await
+                    .inspect_err(|_| metrics.buyer_lane_seed_failure())
+            }
+        })
     }
 
     /// Return the [`PoolContext`] a discovery open sends: the node's pool, its
     /// lane key and its self-issued capability, pinned to no provider. Opens or
-    /// reuses the pool exactly as [`Self::open_or_reuse_pool`] does, and seeds
+    /// reuses the pool exactly as [`Self::open_or_reuse_pool`] does, and resumes
     /// no lane: a discovery open pays nothing, and the pull that adopts its
-    /// stream pays through the lane the provider's own context seeds.
+    /// stream pays through the lane of the provider's own context.
     ///
     /// # Errors
     ///
     /// The pool-open errors of [`Self::open_or_reuse_pool`], or a
     /// capability-signing fault.
     pub async fn discovery_ctx(&self, budget: Duration) -> Result<PoolContext> {
-        let (state, _) = self.live_pool(budget).await?;
+        let state = self.live_pool(budget).await?;
         pin_ctx(&state, &self.signer, &self.voucher_domain, Address::ZERO)
     }
 
-    /// The live pool row: reused (`true`), or opened under `budget` (`false`).
-    /// The bounds and errors are [`Self::open_or_reuse_pool`]'s.
-    async fn live_pool(&self, budget: Duration) -> Result<(BuyerPoolState, bool)> {
+    /// The live pool row: reused, or opened under `budget`. The bounds and errors
+    /// are [`Self::open_or_reuse_pool`]'s.
+    async fn live_pool(&self, budget: Duration) -> Result<BuyerPoolState> {
         // Fast path: reuse the live pool. A below-low-water pool kicks off a
         // detached refill (#1146) and hands THIS pull the current deposit
         // immediately — the refill must not sit in the hot path behind an on-chain
         // `topUp`.
         if let Some(state) = self.reuse_or_report()? {
             self.spawn_refill_if_low(&state);
-            return Ok((state, true));
+            return Ok(state);
         }
 
         let open = self.unless_held(self.join_or_spawn_open(None));
@@ -1847,319 +1816,18 @@ impl<P: Provider + Clone + 'static> BuyerPoolService<P> {
             Ok(Some(Err(err))) => Err(rehydrate_open_error(&err)),
             // The task persisted the pool before it signalled, so re-reading the
             // store is how we collect the result — the same read a later reuse does.
-            Ok(Some(Ok(()))) => {
-                let state = self.reuse_or_report()?.ok_or_else(|| {
-                    self.metrics.node_pull_pool_open_failure();
-                    error!(
-                        "buyer pool opened on-chain but is not present in the store; its deposit \
-                         is ESCROWED AND UNTRACKED"
-                    );
-                    anyhow::anyhow!(
-                        "buyer pool opened but is not present in the store (store/chain disagree?)"
-                    )
-                    .context(OpenReported)
-                    .context(LocalPullFault)
-                })?;
-                Ok((state, false))
-            }
-        }
-    }
-
-    /// Seed a lane's committed progress from the chain when this node has no
-    /// local record of it, returning the state `pin_ctx` should pin.
-    ///
-    /// `PoolLedger` treats the pinned priors as an *offset*: it signs
-    /// `prior + accrued`. A lane the node has paid on before therefore has to
-    /// resume from what that lane was already paid, and the buyer store is the
-    /// only thing that remembers it. Resuming a known lane from zero signs
-    /// cumulatives at or below the contract's watermark, which `redeemMany`
-    /// treats as transient-empty and pays nothing for — the node would stream
-    /// real bytes and buy none of them.
-    ///
-    /// Reached whenever the local record is missing and the chain's is not: a
-    /// buyer-table schema bump, which renames the table, so bootstrap adopts the
-    /// on-chain pool with no lanes, or a deleted or partially-restored store. A
-    /// lane seeds on its first use, which can come long after the restart.
-    /// `seed_progress` is monotone, so a lane the node is already ahead of keeps
-    /// its local watermark, and a lane new to an adopted row takes its watermark
-    /// out of the row's redeemed spend ([`BuyerPoolState::seed_lane`]).
-    /// Concurrent streams that find one lane missing seed it once
-    /// ([`Self::seed_slots`]). They share one watermark read, a zero read
-    /// included, so a burst of first pulls costs one `getWatermark`.
-    ///
-    /// The chain's watermark counts *redeemed* vouchers only. A provider that
-    /// holds a later voucher is ahead of the seed by at most its own redemption
-    /// threshold. Its rejections of this node's vouchers below that anchor carry
-    /// the anchor. The pull moves the lane's ledger to that anchor and resumes
-    /// (ADR 005, `AmountRegression`). The anchor is a voucher this node signed,
-    /// so the move never pays more than the node signed for. The chain holds no
-    /// byte count, so the lane's own byte statistic starts at zero.
-    ///
-    /// **A failed read refuses the pull.** Resuming the lane from zero is not a
-    /// recoverable degradation: the first pull persists its own progress on every
-    /// exit path (`SettleOnDrop`), so a zero-resumed lane gains a local row, the
-    /// `lane_progress` guard above then matches, and this reseed never runs for
-    /// that provider again. One transient RPC blip would strand the lane below
-    /// the chain watermark until it climbed back organically — one rejected
-    /// voucher at a time. A node that cannot read a lane's watermark cannot price
-    /// that lane, so it refuses rather than delivering bytes it cannot buy. A
-    /// read that runs past [`WATERMARK_READ_TIMEOUT`] fails the same way.
-    ///
-    /// The refusal is [`LocalPullFault`]: the failure is this node's chain lane,
-    /// not the upstream's, so the classifier exonerates the peer and refuses
-    /// instead of reporting the blob absent.
-    ///
-    /// # Errors
-    ///
-    /// The buyer row could not be re-read or has gone, the `getWatermark` read
-    /// failed or timed out, or the seed could not be persisted.
-    async fn reseed_lane_from_chain(
-        &self,
-        state: BuyerPoolState,
-        provider_addr: Address,
-    ) -> Result<BuyerPoolState> {
-        let lane = LaneKey {
-            pool_id: state.pool_id,
-            signer: self.signer.address(),
-            provider: provider_addr,
-        };
-        if state.lane_progress(lane).is_some() {
-            return Ok(state);
-        }
-        let turn = self.seed_turn(lane);
-        let mut shared_read = turn.slot.lock().await;
-        // A sibling stream may have seeded the lane while this one waited for
-        // the slot, so re-read the row before going to the chain.
-        let state = self.reread_before_seed(lane.pool_id)?;
-        let lane = LaneKey {
-            pool_id: state.pool_id,
-            ..lane
-        };
-        if state.lane_progress(lane).is_some() {
-            return Ok(state);
-        }
-        // A zero read persists nothing, so the row cannot tell the next stream
-        // in the queue that the chain was already asked; the slot does.
-        let paid = if let Some((_, paid)) = shared_read
-            .as_ref()
-            .filter(|(read_for, _)| *read_for == lane)
-        {
-            *paid
-        } else {
-            let paid = self.read_watermark(lane).await?;
-            *shared_read = Some((lane, paid));
-            paid
-        };
-        if paid == 0 {
-            // The chain has never paid this lane, so zero is the right resume
-            // point. A provider holding vouchers below its own redemption
-            // threshold also reads zero here; its rejections carry its anchor,
-            // and the pull moves the ledger to it (see the doc above).
-            debug!(
-                pool_id = %state.pool_id, %provider_addr,
-                "lane has no on-chain watermark; resuming it from zero"
-            );
-            return Ok(state);
-        }
-        self.persist_lane_seed(lane, paid)?;
-        Ok(self.pin_seeded_state(state, lane, paid))
-    }
-
-    /// This stream's place in `lane`'s seed queue: the lane's [`SeedSlot`],
-    /// created on first use.
-    fn seed_turn(&self, lane: LaneKey) -> SeedTurn<'_> {
-        let mut slots = self
-            .seed_slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        SeedTurn {
-            slots: &self.seed_slots,
-            lane,
-            slot: Arc::clone(slots.entry(lane).or_default()),
-        }
-    }
-
-    /// Read `lane`'s on-chain watermark, bounded by [`WATERMARK_READ_TIMEOUT`].
-    ///
-    /// # Errors
-    ///
-    /// The read failed or timed out; see [`Self::unread_watermark`].
-    async fn read_watermark(&self, lane: LaneKey) -> Result<u64> {
-        let call = self
-            .contract
-            .getWatermark(lane.pool_id, lane.signer, lane.provider);
-        match tokio::time::timeout(WATERMARK_READ_TIMEOUT, call.call()).await {
-            Ok(Ok(paid)) => Ok(paid),
-            Ok(Err(err)) => {
-                let shown = sanitize_error_sources(&err);
-                Err(self.unread_watermark(lane, &shown, anyhow::Error::new(err)))
-            }
-            Err(elapsed) => {
-                let shown = format!("no answer within {WATERMARK_READ_TIMEOUT:?}");
-                Err(self.unread_watermark(lane, &shown, anyhow::Error::new(elapsed)))
-            }
-        }
-    }
-
-    /// The node's buyer row, read again under a lane's seed lock. A row that a
-    /// newer pool replaced is the one to seed, because it is the one the pull
-    /// pays from now. A row that has gone refuses the pull: seeding or pinning
-    /// a pool the store no longer tracks pays against a pool nothing records.
-    fn reread_before_seed(&self, pool_id: PoolId) -> Result<BuyerPoolState> {
-        // `reuse_or_report` meters the open-failure total for a store fault; the
-        // refused seed is this counter's share of it.
-        let row = self
-            .reuse_or_report()
-            .inspect_err(|_| self.metrics.buyer_lane_seed_failure())
-            .context("re-read the buyer pool before seeding a lane")?;
-        row.ok_or_else(|| {
-            warn!(
-                %pool_id,
-                "the buyer pool row vanished while a lane waited to seed; refusing the pull"
-            );
-            self.refuse_seed(anyhow::anyhow!(
-                "buyer pool {pool_id} vanished before its lane could be seeded"
-            ))
-        })
-    }
-
-    /// Meter a lane-seed refusal and mark it as this node's own, already-reported
-    /// fault. Every seed leg that refuses a pull ends here, so each refusal moves
-    /// the lane-seed counter and the open-failure total exactly once.
-    fn refuse_seed(&self, err: anyhow::Error) -> anyhow::Error {
-        self.metrics.buyer_lane_seed_failure();
-        self.metrics.node_pull_pool_open_failure();
-        err.context(OpenReported).context(LocalPullFault)
-    }
-
-    /// Meter and log a `getWatermark` read that failed or timed out, and build
-    /// the refusal [`Self::reseed_lane_from_chain`] returns for it.
-    fn unread_watermark(&self, lane: LaneKey, shown: &str, err: anyhow::Error) -> anyhow::Error {
-        error!(
-            pool_id = %lane.pool_id, provider_addr = %lane.provider, error = %shown,
-            "could not read this lane's on-chain watermark; refusing the pull rather than \
-             resuming the lane from zero, which would strand it below the watermark \
-             permanently"
-        );
-        self.refuse_seed(err.context("read the lane's on-chain watermark"))
-    }
-
-    /// The state to pin once a lane seed is committed: the freshly-read row when
-    /// the store can be read, and the snapshot with the seed applied when it
-    /// cannot.
-    ///
-    /// Never the unseeded snapshot. The store has just committed the seed, so
-    /// pinning zero priors against a committed watermark would sign cumulatives
-    /// the contract pays nothing for — and then persist that regression on the
-    /// way out, where it reads as ordinary shared-ledger race noise.
-    fn pin_seeded_state(&self, state: BuyerPoolState, lane: LaneKey, paid: u64) -> BuyerPoolState {
-        match self.store.get_by_owner(self.deployment, self.owner) {
-            Ok(Some(seeded)) => seeded,
-            Ok(None) => {
-                warn!(
-                    pool_id = %lane.pool_id,
-                    "the buyer pool row vanished between persisting a lane seed and \
-                     re-reading it; pinning the seed from memory"
-                );
-                Self::apply_seed_in_memory(state, lane, paid)
-            }
-            Err(err) => {
-                warn!(
-                    pool_id = %lane.pool_id,
-                    error = %format_args!("{err:#}"),
-                    "could not re-read the buyer pool after seeding a lane; pinning the \
-                     seed from memory"
-                );
-                Self::apply_seed_in_memory(state, lane, paid)
-            }
-        }
-    }
-
-    /// Apply a committed lane seed to an in-memory snapshot, so a pinned context
-    /// carries it even when the store cannot be re-read. Monotone via
-    /// [`BuyerPoolState::seed_lane`]; a snapshot already ahead keeps its own
-    /// watermark.
-    fn apply_seed_in_memory(mut state: BuyerPoolState, lane: LaneKey, paid: u64) -> BuyerPoolState {
-        if let Err(err) = state.seed_lane(lane, U256::ZERO, U256::from(paid)) {
-            debug!(error = %err, "in-memory lane seed did not advance the snapshot");
-        }
-        state
-    }
-
-    /// Commit one lane seed read from the chain. Split from
-    /// [`Self::reseed_lane_from_chain`] so the read, the decision and the write
-    /// each stay legible on their own.
-    ///
-    /// `Regressed` is not an error: `seed_progress` is monotone, so a committed
-    /// row already at or beyond the seed is the answer the caller wanted.
-    /// `PoolMismatch` is not an error either: a newer pool replaced the row, and
-    /// the caller pins the replacement. A store fault fails, because it leaves
-    /// the lane unpriced. `UnknownPool` fails too, for the reason
-    /// [`Self::reread_before_seed`] refuses a vanished row: the pull would pay
-    /// against a pool the store no longer records.
-    ///
-    /// # Errors
-    ///
-    /// The buyer store could not commit the seed, or the row is gone.
-    // One flat arm per store outcome, each with its own log line; splitting the
-    // match would scatter one decision.
-    #[allow(clippy::cognitive_complexity)]
-    fn persist_lane_seed(&self, lane: LaneKey, paid: u64) -> Result<()> {
-        match self.store.seed_progress(
-            self.deployment,
-            self.owner,
-            lane.pool_id,
-            lane,
-            U256::ZERO,
-            U256::from(paid),
-        ) {
-            Ok(AdvanceOutcome::Advanced) => {
-                info!(
-                    pool_id = %lane.pool_id,
-                    provider_addr = %lane.provider,
-                    amount = paid,
-                    "seeded a lane from its on-chain watermark; this node had no local record \
-                     of having paid on it"
-                );
-                Ok(())
-            }
-            Ok(AdvanceOutcome::Regressed(err)) => {
-                debug!(
-                    pool_id = %lane.pool_id, provider_addr = %lane.provider, error = %err,
-                    "the committed lane is already at or beyond the chain watermark"
-                );
-                Ok(())
-            }
-            Ok(AdvanceOutcome::PoolMismatch) => {
-                info!(
-                    pool_id = %lane.pool_id, provider_addr = %lane.provider,
-                    "a newer pool replaced the buyer row while a lane seeded; pinning the \
-                     replacement"
-                );
-                Ok(())
-            }
-            Ok(AdvanceOutcome::UnknownPool) => {
-                warn!(
-                    pool_id = %lane.pool_id, provider_addr = %lane.provider,
-                    "the buyer pool row vanished while a lane seed was persisted; refusing \
-                     the pull"
-                );
-                Err(self.refuse_seed(anyhow::anyhow!(
-                    "buyer pool {} vanished before its lane seed could be persisted",
-                    lane.pool_id
-                )))
-            }
-            Err(err) => {
+            Ok(Some(Ok(()))) => self.reuse_or_report()?.ok_or_else(|| {
+                self.metrics.node_pull_pool_open_failure();
                 error!(
-                    pool_id = %lane.pool_id, provider_addr = %lane.provider,
-                    error = %format_args!("{err:#}"),
-                    "could not persist a lane seed; refusing the pull rather than resuming \
-                     the lane from zero"
+                    "buyer pool opened on-chain but is not present in the store; its deposit \
+                         is ESCROWED AND UNTRACKED"
                 );
-                Err(self.refuse_seed(
-                    anyhow::Error::new(err).context("persist the lane's on-chain watermark"),
-                ))
-            }
+                anyhow::anyhow!(
+                    "buyer pool opened but is not present in the store (store/chain disagree?)"
+                )
+                .context(OpenReported)
+                .context(LocalPullFault)
+            }),
         }
     }
 
@@ -2996,7 +2664,7 @@ async fn reconcile_with_chain<P: Provider + Clone>(
         };
     };
     // The row has no lanes to account for what the pool already paid out, so it
-    // keeps `totalRedeemed` until the lanes it seeds from chain take it over.
+    // keeps `totalRedeemed`, less what each lane takes over as it heals.
     let state = BuyerPoolState::adopt(
         pool_id,
         deployment,

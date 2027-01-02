@@ -839,7 +839,8 @@ impl<'a> BuyerPoolTable<'a> {
 
     /// Atomically advance the committed progress for `lane` inside
     /// `owner`'s pool, inside a single write transaction (owner-index CAS →
-    /// advance against the committed lane watermark → write).
+    /// [`BuyerPoolState::advance_held`] against the committed lane watermark →
+    /// write).
     ///
     /// Closes the lost-update / watermark-regression race that a separate
     /// `get_by_owner` → mutate → [`Self::record`] sequence exposes when a
@@ -856,33 +857,11 @@ impl<'a> BuyerPoolTable<'a> {
         owner: Address,
         pool_id: PoolId,
         lane: LaneKey,
-        bytes: U256,
-        amount: U256,
+        totals: BuyerLaneProgress,
+        held: U256,
     ) -> Result<AdvanceOutcome, StoreError> {
         self.write_lane(deployment, owner, pool_id, |state| {
-            state.advance_lane(lane, bytes, amount)
-        })
-    }
-
-    /// Atomically record `lane`'s on-chain watermark in `owner`'s pool
-    /// ([`BuyerPoolState::seed_lane`]), inside the same single write
-    /// transaction and owner-index CAS as [`Self::advance_progress`].
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::Backend`] / [`StoreError::Codec`] on I/O or codec
-    /// failure.
-    pub fn seed_progress(
-        &self,
-        deployment: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: LaneKey,
-        bytes: U256,
-        amount: U256,
-    ) -> Result<AdvanceOutcome, StoreError> {
-        self.write_lane(deployment, owner, pool_id, |state| {
-            state.seed_lane(lane, bytes, amount)
+            state.advance_held(lane, totals, held)
         })
     }
 
@@ -908,9 +887,9 @@ impl<'a> BuyerPoolTable<'a> {
         Ok((mapped != pool_id.0).then_some(false))
     }
 
-    /// The shared body of [`Self::advance_progress`] and
-    /// [`Self::seed_progress`]: owner-index CAS, then `apply` to the
-    /// committed row and write it back, all in one durable write transaction.
+    /// The body of [`Self::advance_progress`]: owner-index CAS, then `apply` to
+    /// the committed row and write it back, all in one durable write
+    /// transaction.
     fn write_lane(
         &self,
         deployment: Deployment,

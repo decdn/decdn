@@ -1907,6 +1907,184 @@ impl crate::pool_view::PoolView for RegisteredSignerView {
     }
 }
 
+/// A [`RegisteredSignerView`] that answers each lane read with `paid` and
+/// records it.
+#[derive(Debug)]
+struct PaidLaneView {
+    signer: RegisteredSignerView,
+    paid: Option<u64>,
+    reads: std::sync::Mutex<Vec<(LaneKey, crate::pool_view::ReadPriority)>>,
+}
+
+#[async_trait::async_trait]
+impl crate::pool_view::PoolView for PaidLaneView {
+    async fn status(
+        &self,
+        pool_id: B256,
+        priority: crate::pool_view::ReadPriority,
+    ) -> Option<crate::pool_view::PoolStatus> {
+        self.signer.status(pool_id, priority).await
+    }
+
+    async fn signer_authorization(
+        &self,
+        pool_id: B256,
+        signer: Address,
+        priority: crate::pool_view::ReadPriority,
+    ) -> Option<decdn_incentive::payment_pool::SignerAuthorization> {
+        self.signer
+            .signer_authorization(pool_id, signer, priority)
+            .await
+    }
+
+    async fn lane_paid(
+        &self,
+        lane: LaneKey,
+        priority: crate::pool_view::ReadPriority,
+    ) -> Option<u64> {
+        self.reads.lock().expect("reads").push((lane, priority));
+        self.paid
+    }
+}
+
+/// A lane this node holds no record of starts at what the chain paid on it,
+/// with nothing left to claim and nothing owed. The node reads that amount once,
+/// and only for a signer that has spent. A read that fails registers no lane.
+#[tokio::test]
+async fn an_unrecorded_lane_starts_at_what_the_chain_paid() {
+    const CAP: u64 = 1_000_000;
+    struct Case {
+        name: &'static str,
+        spent: u64,
+        paid: Option<u64>,
+        reads: usize,
+        /// The amount the registered lane starts at, or `None` for a refusal.
+        starts_at: Option<u64>,
+    }
+    let case = |name, spent, paid, reads, starts_at| Case {
+        name,
+        spent,
+        paid,
+        reads,
+        starts_at,
+    };
+    for Case {
+        name,
+        spent,
+        paid,
+        reads,
+        starts_at,
+    } in [
+        case("no spend, no read", 0, None, 0, Some(0)),
+        case("paid here", 700, Some(400), 1, Some(400)),
+        case("paid at other nodes", 700, Some(0), 1, Some(0)),
+        case("a failed read", 700, None, 1, None),
+    ] {
+        let metrics = Arc::new(Metrics::new());
+        let owner = PrivateKeySigner::random();
+        let expiry = crate::payment_settlement::unix_now() + 24 * 3_600;
+        let view = Arc::new(PaidLaneView {
+            signer: RegisteredSignerView {
+                owner: owner.address(),
+                cap: CAP,
+                expiry,
+                spent,
+            },
+            paid,
+            reads: std::sync::Mutex::default(),
+        });
+        let (handler, _dir) = handler_with_pool_view(&metrics, Arc::clone(&view) as _).await;
+        let pool_id = B256::repeat_byte(0x7c);
+        let signer = Address::repeat_byte(0x17);
+        let grant = Capability {
+            signer,
+            spending_cap: CAP,
+            pool_id,
+            expiry,
+        }
+        .sign(&owner, &TEST_DEPLOYMENT.voucher_domain())
+        .expect("sign capability");
+        let capability = decdn_protocol::client::WireCapability {
+            spending_cap: CAP,
+            expiry,
+            owner_signature: grant.signature.as_bytes().to_vec(),
+        };
+        let lane_key = LaneKey {
+            pool_id,
+            signer,
+            provider: handler.eth_signer.address(),
+        };
+
+        // The second request finds the lane of the first, or no lane again.
+        let outcome =
+            funding_gates_with_capability(&handler, pool_id, signer, capability.clone()).await;
+        assert_eq!(
+            *view.reads.lock().expect("reads"),
+            vec![(lane_key, crate::pool_view::ReadPriority::Other); reads],
+            "{name}"
+        );
+        let Some(starts_at) = starts_at else {
+            assert_eq!(
+                outcome.err(),
+                Some(ServeRejectReason::PoolUnconfirmed),
+                "{name}"
+            );
+            assert!(!handler.lanes.contains_key(&tid(lane_key)), "{name}");
+            continue;
+        };
+        let lane = outcome
+            .expect("admitted")
+            .known_lane
+            .expect("the capability registers its lane");
+        {
+            let lane = lane.lock().await;
+            let starts_at = U256::from(starts_at);
+            assert_eq!(lane.state.last_amount(), starts_at, "{name}");
+            assert_eq!(lane.state.paid_cumulative, starts_at, "{name}");
+            assert_eq!(lane.claimed, starts_at, "{name}: no stream can claim it");
+            assert_eq!(lane.state.owed(), U256::ZERO, "{name}");
+            assert_eq!(lane.state.last_signature(), None, "{name}");
+        }
+        funding_gates_with_capability(&handler, pool_id, signer, capability)
+            .await
+            .expect("admitted on the held lane");
+        assert_eq!(
+            view.reads.lock().expect("reads").len(),
+            reads,
+            "{name}: a held lane reads nothing"
+        );
+    }
+}
+
+/// A lane that starts at a paid amount keeps it, and its claimed mark, across a
+/// restart: the store holds the amount with no signature.
+#[tokio::test]
+async fn a_lane_at_a_paid_amount_loads_with_nothing_to_claim() {
+    let mut lane = LaneState::hydrate(
+        B256::repeat_byte(0x21),
+        Address::repeat_byte(0x33),
+        Address::repeat_byte(0x55),
+        U256::MAX,
+        u64::MAX,
+        U256::ZERO,
+        None,
+        decdn_incentive::LaneChain::NONE,
+    );
+    lane.start_at_paid(U256::from(3_000u64));
+    let store = Arc::new(decdn_incentive::store::MemoryPoolStateStore::new());
+    store.record(&lane).expect("record the lane");
+    let (handler, _dir) = handler_over_store(&Arc::new(Metrics::new()), store).await;
+
+    let loaded = handler
+        .lanes
+        .get(&tid(lane.key()))
+        .map(|e| Arc::clone(e.value()))
+        .expect("the handler loads the stored lane");
+    let loaded = loaded.lock().await;
+    assert_eq!(loaded.state.last_amount(), U256::from(3_000u64));
+    assert_eq!(loaded.claimed, U256::from(3_000u64));
+}
+
 /// A signer whose registration is spent or expired is served on a capability
 /// the node can land: one its lane takes whole. The lane then holds that
 /// capability, in memory and in the store. A refused request changes no lane.

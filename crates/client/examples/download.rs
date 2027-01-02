@@ -30,7 +30,7 @@ async fn main() -> Result<()> {
 
     let buyer = Buyer::connect(Env::from_env()?).await?;
     let (holders, total_bytes) = buyer.holders(*hash.as_bytes()).await?;
-    let (candidates, lanes) = buyer.lanes(holders).await?;
+    let (candidates, lanes) = buyer.lanes(holders)?;
 
     // The `NoFunding` funder never adds funds: a fetch no holder serves at
     // the pool's deposit ends "funding needed".

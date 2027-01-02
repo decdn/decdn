@@ -235,6 +235,12 @@ struct Pipeline {
     /// and this lets the rest see that it did, so they leave alone the chain
     /// the healed lane opened next.
     healed_from: Option<U256>,
+    /// The sum of every [`PoolLedger::reseed`] jump: the part of the claim that
+    /// this ledger took over after it started and did not pay.
+    healed: U256,
+    /// The latest chain read of the lane's paid amount
+    /// ([`PoolLedger::chain_paid`]).
+    chain_read: ChainRead,
     /// The lane claim that this ledger's own proofs grow from: the seed, moved
     /// by every reseed ([`PoolLedger::reseed`]). [`PoolLedger::paid_bytes`]
     /// is the committed claim above it in bytes, and a pull receipt's prior
@@ -264,6 +270,39 @@ impl Pipeline {
             _ => owed,
         }
     }
+}
+
+/// The chain reads a lane has made for its paid amount.
+#[derive(Debug, Clone, Copy, Default)]
+struct ChainRead {
+    /// How many reads have ended, failed ones too.
+    count: u64,
+    /// What the latest one read, or `None` when it failed.
+    paid: Option<U256>,
+}
+
+/// Where a lane stood when a leg opened on it ([`PoolLedger::leg_mark`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LegMark {
+    /// The chain reads that had ended.
+    reads: u64,
+    /// The lowest amount that a proof of the leg can state: the signed anchor,
+    /// which a leg that joins a live chain states again under its root with none
+    /// of the accrual on top. Where the anchor's voucher can still be refused,
+    /// that is the anchor before it.
+    floor: U256,
+}
+
+/// What the chain says of a node's claim to hold more than a leg stated
+/// ([`PoolLedger::chain_paid`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChainPaid {
+    /// The chain paid this amount, and the leg can have stated less.
+    Ahead(U256),
+    /// The chain paid no more than the leg stated.
+    NotAhead,
+    /// The read failed, so nothing is known.
+    Unread,
 }
 
 /// A voucher whose send did not confirm, together with the accrual it folded.
@@ -469,6 +508,9 @@ pub struct PoolLedger {
     /// to another provider. A timed-out send is treated exactly like any other
     /// ambiguous send: the voucher stays armed and `settlement` settles high.
     send_deadline: Duration,
+    /// Held across a chain read of the lane's paid amount, so the streams that
+    /// share the lane share the read ([`Self::chain_paid`]).
+    chain_turn: Mutex<()>,
     /// The signed messages a pull receipt keeps for this lane, once a
     /// [`crate::receipt::ReceiptEvidence`] collector attaches it. Empty on a
     /// lane nothing collects for, which keeps a long-lived ledger (a node's
@@ -546,11 +588,14 @@ impl PoolLedger {
                 prev_accrued: Cumulative::default(),
                 last_proof: None,
                 healed_from: None,
+                healed: U256::ZERO,
+                chain_read: ChainRead::default(),
                 baseline: seed,
             }),
             epoch: std::sync::Mutex::new(None),
             retired: std::sync::Mutex::new(Displaced::Nothing),
             send_deadline: VOUCHER_SEND_DEADLINE,
+            chain_turn: Mutex::new(()),
             evidence: OnceLock::new(),
             wire: AtomicU64::new(0),
             trust: OnceLock::new(),
@@ -723,6 +768,70 @@ impl PoolLedger {
     #[must_use]
     pub fn settlement(&self) -> Cumulative {
         self.pipeline().settlement()
+    }
+
+    /// [`Self::settlement`], and the part of its amount that this ledger did not
+    /// pay: what the lane held when the ledger started, plus every
+    /// [`Self::reseed`] jump. Both are read under one lock, so a heal between
+    /// them cannot state more taken over than the claim holds.
+    #[must_use]
+    pub(crate) fn settlement_and_held(&self) -> (Cumulative, U256) {
+        let pipeline = self.pipeline();
+        (pipeline.settlement(), pipeline.baseline.amount)
+    }
+
+    /// [`Self::committed`]'s amount, and the part of it that [`Self::reseed`]
+    /// took over since the ledger started, read under one lock.
+    pub(crate) fn committed_and_healed(&self) -> (U256, U256) {
+        let pipeline = self.pipeline();
+        let committed = pipeline.committed.plus(pipeline.accrued).amount;
+        (committed, pipeline.healed)
+    }
+
+    /// Where the lane stands now, for [`Self::chain_paid`]. Taken before a leg
+    /// opens.
+    pub(crate) fn leg_mark(&self) -> LegMark {
+        let pipeline = self.pipeline();
+        LegMark {
+            reads: pipeline.chain_read.count,
+            floor: pipeline.prev.unwrap_or(pipeline.committed).amount,
+        }
+    }
+
+    /// What the chain paid on this lane, against the lowest amount that a proof of
+    /// the leg opened at `mark` can state. More is the proof that a node which
+    /// rejected the leg had a reason to.
+    ///
+    /// `read` runs only when no read has ended since `mark`, and one runs at a
+    /// time. So the legs that share the lane, and take the same rejection, share
+    /// one read and its answer.
+    ///
+    /// The comparison is not with the claim, at `mark` or now. The reveals on a
+    /// live chain are in the claim and not in the leg's first proof, and a leg
+    /// pays ahead of the rejection it has not read yet. Either can carry the
+    /// claim past a paid amount that the node had to reject the leg at.
+    pub(crate) async fn chain_paid(
+        &self,
+        mark: LegMark,
+        read: impl Future<Output = Option<U256>>,
+    ) -> ChainPaid {
+        let _turn = self.chain_turn.lock().await;
+        let latest = self.pipeline().chain_read;
+        let paid = if latest.count > mark.reads {
+            latest.paid
+        } else {
+            let paid = read.await;
+            self.pipeline().chain_read = ChainRead {
+                count: latest.count.saturating_add(1),
+                paid,
+            };
+            paid
+        };
+        match paid {
+            Some(paid) if paid > mark.floor => ChainPaid::Ahead(paid),
+            Some(_) => ChainPaid::NotAhead,
+            None => ChainPaid::Unread,
+        }
     }
 
     /// Issue one voucher for `delta_bytes` newly delivered since the last voucher
@@ -1040,18 +1149,17 @@ impl PoolLedger {
         Ok(Metered::Released(released))
     }
 
-    /// Wallet-less self-heal (issue #1481): overwrite the committed amount with `amount` — the
-    /// claim of a [`WatermarkBundle`] the node attached to a watermark-gated rejection
-    /// (`bundle_claim`) — and clear the rewind + armed state, since the node has just told us its
-    /// authoritative watermark. The next [`Self::issue`] builds on `amount`, matching what the
-    /// node will accept next. The byte count keeps what this client paid for.
+    /// Self-heal (issue #1481): overwrite the committed amount with `amount` — the claim of a
+    /// [`WatermarkBundle`] the node attached to a watermark-gated rejection (`bundle_claim`), or
+    /// what the chain paid on the lane ([`Self::chain_paid`]) — and clear the rewind + armed
+    /// state, since it is the lane's authoritative watermark. The next [`Self::issue`] builds on
+    /// `amount`, matching what the node will accept next. The byte count keeps what this client paid for.
     ///
     /// This is a hard overwrite, not a monotonic bump: the caller's prior local
-    /// state was wrong (a wallet-less client has no reliable on-chain source for
-    /// its watermark until settlement), so the bundle — signer-verified by the
-    /// node before it was sent, and re-verified against the client's own key by
-    /// `resumable_watermark` before it reaches here — is authoritative. Callers
-    /// MUST only pass an amount sourced from such a bundle.
+    /// state was wrong, and `amount` is evidence: a bundle re-verified against the
+    /// client's own key by `resumable_watermark`, or an amount the contract
+    /// paid. Callers MUST pass no other amount. A number that only the node
+    /// states is neither.
     ///
     /// Returns `false` — leaving the ledger untouched — if `amount` does not ADVANCE past
     /// [`Self::committed`]'s (the anchor plus the accrual). Reseeding heals a watermark
@@ -1072,6 +1180,7 @@ impl PoolLedger {
             // rises with it.
             let jump = amount.saturating_sub(from.amount);
             pipeline.baseline.amount = pipeline.baseline.amount.saturating_add(jump);
+            pipeline.healed = pipeline.healed.saturating_add(jump);
             pipeline.overwrite(Cumulative { amount, ..from });
             pipeline.healed_from = Some(amount);
         }
@@ -1128,8 +1237,8 @@ impl PoolLedger {
     /// Drop the live chain after an overwrite of the committed watermark.
     fn retire_chain(&self) {
         // Retire the live chain, for the same reason a folding voucher must roll:
-        // the amount came from a bundle and therefore already folds that bundle's
-        // `verified_index` into its amount. Keeping the epoch would leave the next
+        // the amount already folds whatever the chain proved (a bundle's
+        // `verified_index`, or what the contract paid). Keeping the epoch would leave the next
         // voucher re-committing a root whose frontier the new anchor has absorbed,
         // and the node would count those chunks twice — once in the amount, once
         // again under the root it never retired. The next `EpochAction::Open`

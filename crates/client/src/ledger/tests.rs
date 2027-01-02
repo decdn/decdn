@@ -1121,3 +1121,321 @@ fn verified_bytes_feed_the_operator_record() {
     assert_eq!(trust.verified(), 5 * MIB);
     assert_eq!(trust.lost(), 0);
 }
+
+/// A leg pays ahead of a rejection it has not read yet, which can carry the
+/// ledger past a small paid amount. The chain still backs the node: it paid more
+/// than the leg's first proof stated. So the leg retries from the ledger, which
+/// does not move. A leg that opens once the lane stands past the amount was not
+/// rejected for it.
+#[tokio::test]
+async fn a_paid_amount_is_checked_against_where_the_leg_opened() -> anyhow::Result<()> {
+    let ledger = PoolLedger::new(Cumulative::default());
+    let opened_at_zero = ledger.leg_mark();
+    ledger
+        .issue(MB_BYTES, 500, EpochAction::Keep, |_, _| async { Ok(()) })
+        .await?;
+    let paid = U256::from(300u64);
+
+    assert_eq!(
+        ledger
+            .chain_paid(opened_at_zero, async { Some(paid) })
+            .await,
+        ChainPaid::Ahead(paid)
+    );
+    assert!(!ledger.reseed(paid), "the ledger already covers it");
+    assert_eq!(ledger.committed().amount, U256::from(500u64));
+
+    ledger
+        .issue(MB_BYTES, 500, EpochAction::Keep, |_, _| async { Ok(()) })
+        .await?;
+    assert_eq!(
+        ledger
+            .chain_paid(ledger.leg_mark(), async { Some(paid) })
+            .await,
+        ChainPaid::NotAhead
+    );
+    Ok(())
+}
+
+/// A failed read is shared like an answer, and a leg that opens after it asks
+/// again: no failure outlives the legs that were waiting on it.
+#[tokio::test]
+async fn a_failed_chain_read_is_asked_again_by_a_later_leg() {
+    let ledger = PoolLedger::new(Cumulative::default());
+    let (first, sibling) = (ledger.leg_mark(), ledger.leg_mark());
+    assert_eq!(
+        ledger.chain_paid(first, async { None }).await,
+        ChainPaid::Unread
+    );
+    assert_eq!(
+        ledger.chain_paid(sibling, async { Some(U256::MAX) }).await,
+        ChainPaid::Unread,
+        "the sibling takes the failure of the read it waited on"
+    );
+    let paid = U256::from(300u64);
+    assert_eq!(
+        ledger
+            .chain_paid(ledger.leg_mark(), async { Some(paid) })
+            .await,
+        ChainPaid::Ahead(paid)
+    );
+}
+
+/// Two legs share a live chain. The first pays ahead, rolls the chain, and heals.
+/// The second opened when the lane already claimed more than the chain paid, and
+/// its first proof still stated less. It is not failed, and its heal leaves the
+/// chain that the lane opened since alone.
+#[tokio::test]
+async fn a_second_leg_on_a_healed_lane_resumes() -> anyhow::Result<()> {
+    let (ledger, _) = lane_in(LaneStand::Live).await?;
+    let first = ledger.leg_mark();
+    let (stated, _) = first_proof(&ledger).await?;
+    for _ in 0..3 {
+        ledger
+            .meter(ledger.chain_root(), |_r| async { Ok(()) })
+            .await?;
+    }
+    let second = ledger.leg_mark();
+    assert_eq!(first_proof(&ledger).await?.0, stated);
+    let paid = stated + U256::ONE;
+    assert!(ledger.settlement().amount > paid);
+
+    assert_eq!(
+        ledger.chain_paid(first, async { Some(paid) }).await,
+        ChainPaid::Ahead(paid)
+    );
+    let err = amount_regression();
+    assert_eq!(
+        crate::heal_watermark_desync(&err, paid, &ledger).await,
+        Some(crate::Healed::Stale)
+    );
+    open_and_reveal(&ledger, 1).await?;
+    let (root, claim) = (ledger.chain_root(), ledger.settlement());
+
+    assert_eq!(
+        ledger.chain_paid(second, async { None }).await,
+        ChainPaid::Ahead(paid),
+        "the legs share the read"
+    );
+    assert_eq!(
+        crate::heal_watermark_desync(&err, paid, &ledger).await,
+        Some(crate::Healed::Stale)
+    );
+    assert_eq!((ledger.chain_root(), ledger.settlement()), (root, claim));
+    Ok(())
+}
+
+/// What the legs of [`a_payer_recovers_from_a_node_that_starts_at_the_paid_amount`]
+/// pay per MB, so that one chunk costs more than one micro-USDC.
+const LEG_RATE: u64 = 100;
+
+/// A state a lane can be in when a leg opens on it. A swapped credential adds
+/// none: on the same key the lane keeps its ledger as it is, and on another key
+/// it is a new lane, which is [`Self::Fresh`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaneStand {
+    /// No payment yet.
+    Fresh,
+    /// A claim and no chain, as after a sealing voucher or a restart.
+    Sealed,
+    /// A live chain with no reveal on it.
+    Opened,
+    /// A live chain with reveals on top of the signed anchor.
+    Live,
+    /// A live chain, and a rollover whose send did not confirm.
+    Armed,
+    /// A live chain whose latest reveal and rollover were both refused.
+    Rewound,
+    /// A rollover that is refused only after the leg opened.
+    RefusedLater,
+    /// A claim a heal just took over.
+    Healed,
+    /// A chain opened on a healed claim.
+    HealedLive,
+}
+
+/// Open a chain on `ledger`, as the first proof of a leg does, and release
+/// `reveals` on it.
+async fn open_and_reveal(ledger: &PoolLedger, reveals: u8) -> anyhow::Result<()> {
+    ledger
+        .issue(0, LEG_RATE, EpochAction::Open, |_n, _c| async { Ok(()) })
+        .await?;
+    for _ in 0..reveals {
+        ledger
+            .meter(ledger.chain_root(), |_r| async { Ok(()) })
+            .await?;
+    }
+    Ok(())
+}
+
+/// A ledger in `stand`. `Some` holds the sibling's voucher the node refuses once
+/// the leg is open.
+async fn lane_in(stand: LaneStand) -> anyhow::Result<(PoolLedger, Option<StreamProof>)> {
+    let seed = match stand {
+        LaneStand::Fresh => U256::ZERO,
+        _ => U256::from(1_000u64),
+    };
+    let ledger = metered_ledger(Cumulative {
+        bytes: U256::ZERO,
+        amount: seed,
+    });
+    let mut refused_later = None;
+    match stand {
+        LaneStand::Fresh | LaneStand::Sealed => {}
+        LaneStand::Opened => open_and_reveal(&ledger, 0).await?,
+        LaneStand::Live => open_and_reveal(&ledger, 4).await?,
+        LaneStand::Armed => {
+            open_and_reveal(&ledger, 4).await?;
+            let lost = ledger
+                .issue(CHUNK_BYTES, LEG_RATE, EpochAction::Keep, |_n, _c| async {
+                    anyhow::bail!("send lost")
+                })
+                .await;
+            assert!(lost.is_err());
+        }
+        LaneStand::Rewound | LaneStand::RefusedLater => {
+            open_and_reveal(&ledger, 4).await?;
+            let rolled = ledger
+                .issue(0, LEG_RATE, EpochAction::Roll, |_n, _c| async { Ok(()) })
+                .await?;
+            if stand == LaneStand::Rewound {
+                assert!(ledger.resolve_reject(voucher_proof(rolled)));
+            } else {
+                refused_later = Some(voucher_proof(rolled));
+            }
+        }
+        LaneStand::Healed => assert!(ledger.reseed(U256::from(2_000u64))),
+        LaneStand::HealedLive => {
+            assert!(ledger.reseed(U256::from(2_000u64)));
+            open_and_reveal(&ledger, 4).await?;
+        }
+    }
+    Ok((ledger, refused_later))
+}
+
+/// The amount the first proof of a leg states, and the proof when a rejection
+/// can rewind it: the opening voucher of a new chain, or the signed anchor again
+/// under the live root.
+async fn first_proof(ledger: &PoolLedger) -> anyhow::Result<(U256, Option<StreamProof>)> {
+    if ledger.chain_root().is_none() {
+        let opened = ledger
+            .issue(0, LEG_RATE, EpochAction::Open, |_n, _c| async { Ok(()) })
+            .await?;
+        return Ok((opened.amount, Some(voucher_proof(opened))));
+    }
+    let mut stated = None;
+    ledger
+        .reanchor(|anchor, _chain| {
+            stated = Some(anchor.amount);
+            async { Ok(()) }
+        })
+        .await?;
+    let stated = stated.ok_or_else(|| anyhow::anyhow!("nothing was re-anchored"))?;
+    Ok((stated, None))
+}
+
+/// A node that holds no voucher of a lane starts it at the amount the chain paid
+/// and refuses each proof that states less. Whatever state the lane is in, and
+/// however far the leg pays ahead of the refusal, one heal brings the payer to a
+/// first proof that the node takes, and the payer never claims more than it did
+/// or than the chain paid.
+#[tokio::test]
+async fn a_payer_recovers_from_a_node_that_starts_at_the_paid_amount() -> anyhow::Result<()> {
+    use LaneStand::{
+        Armed, Fresh, Healed, HealedLive, Live, Opened, RefusedLater, Rewound, Sealed,
+    };
+    let one = U256::ONE;
+    for stand in [
+        Fresh,
+        Sealed,
+        Opened,
+        Live,
+        Armed,
+        Rewound,
+        RefusedLater,
+        Healed,
+        HealedLive,
+    ] {
+        // The amounts the lane stands at: the signed anchor, the anchor with its
+        // accrual, and the settlement, which an unconfirmed voucher raises.
+        let (ledger, _) = lane_in(stand).await?;
+        let anchor = ledger.pipeline().committed.amount;
+        let mut paids = Vec::new();
+        for at in [
+            U256::ZERO,
+            U256::from(1_000u64),
+            anchor,
+            ledger.committed().amount,
+            ledger.settlement().amount,
+        ] {
+            paids.extend([at.saturating_sub(one), at, at + one]);
+        }
+        paids.sort_unstable();
+        paids.dedup();
+        for paid in paids {
+            for ahead in [0u8, 3] {
+                let case = format!("{stand:?}, paid {paid}, {ahead} reveals ahead");
+                recovers(stand, paid, ahead)
+                    .await
+                    .map_err(|err| err.context(case))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One case of [`a_payer_recovers_from_a_node_that_starts_at_the_paid_amount`].
+async fn recovers(stand: LaneStand, paid: U256, ahead: u8) -> anyhow::Result<()> {
+    let (ledger, refused_later) = lane_in(stand).await?;
+    let mark = ledger.leg_mark();
+    if let Some(refused) = refused_later {
+        anyhow::ensure!(ledger.resolve_reject(refused), "the rollover is rewound");
+    }
+    let (stated, mut last) = first_proof(&ledger).await?;
+    let claimed = ledger.settlement().amount;
+    for _ in 0..ahead {
+        let metered = ledger
+            .meter(ledger.chain_root(), |_r| async { Ok(()) })
+            .await?;
+        last = Some(reveal_proof(metered)?);
+    }
+    let read = ledger.chain_paid(mark, async { Some(paid) }).await;
+    if stated >= paid {
+        // The node took the proof, so it has nothing to reject.
+        return Ok(());
+    }
+    anyhow::ensure!(
+        read == ChainPaid::Ahead(paid),
+        "the chain backs the node: {read:?}"
+    );
+    if let Some(last) = last {
+        ledger.resolve_reject(last);
+    }
+    let before = ledger.settlement().amount;
+    let healed = crate::heal_watermark_desync(&amount_regression(), paid, &ledger).await;
+    anyhow::ensure!(healed.is_some(), "the rejection heals");
+    let (resumed, _) = first_proof(&ledger).await?;
+    anyhow::ensure!(
+        resumed >= paid,
+        "the node takes the next leg: {resumed} against {paid}"
+    );
+    anyhow::ensure!(
+        resumed <= paid.max(before).max(claimed),
+        "the payer claims no more than it did or than the chain paid: {resumed}"
+    );
+    // The chain backs the node once. A node that rejects the healed lane again
+    // has no reason the chain shows.
+    let again = ledger
+        .chain_paid(ledger.leg_mark(), async { Some(paid) })
+        .await;
+    anyhow::ensure!(again == ChainPaid::NotAhead, "one heal ends it: {again:?}");
+    Ok(())
+}
+
+/// An `AmountRegression` with no bundle.
+fn amount_regression() -> anyhow::Error {
+    anyhow::Error::new(UpstreamVoucherRejected {
+        reason: VoucherRejectReason::AmountRegression,
+        bundle: None,
+    })
+}

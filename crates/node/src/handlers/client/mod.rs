@@ -286,9 +286,9 @@ pub type PoolKey = (Deployment, B256);
 #[derive(Debug)]
 struct LaneDeliveryState {
     state: LaneState,
-    /// The part of [`LaneState::owed`] that streams have claimed, in token base
-    /// units. In memory only: a lane this process loads starts with all of it
-    /// claimed, so no stream draws a payment made before the load.
+    /// The part of the lane's cumulative that streams have claimed, in token
+    /// base units. In memory only: a lane this process loads or registers starts
+    /// with all of it claimed, so no stream draws a payment made before that.
     claimed: U256,
     /// Wall-clock (Unix milliseconds) of the last accepted voucher on this lane,
     /// or `0` when this process has accepted none since it hydrated the lane
@@ -310,9 +310,11 @@ impl LaneDeliveryState {
     /// The delivery state for a lane this process loads or registers at
     /// `registered_at`. All the money the lane has paid so far counts as
     /// claimed: credit lives with the streams that claimed it, and those streams
-    /// did not survive the load.
+    /// did not survive the load. That includes an amount the chain paid and the
+    /// lane holds no voucher for ([`LaneState::start_at_paid`]), which
+    /// [`LaneState::owed`] leaves out.
     fn hydrated(state: LaneState, registered_at: u64) -> Self {
-        let claimed = state.owed();
+        let claimed = state.owed().max(state.last_amount());
         Self {
             state,
             claimed,
@@ -1877,8 +1879,11 @@ impl ClientHandler {
                     }
                     recorded
                 } else {
-                    // The lane was dropped after the lookup: the capability
-                    // registers a fresh lane.
+                    // The lane was dropped after the lookup, because its pool
+                    // closed or the pool registers no capability for its
+                    // signer. The pool pays nothing more on the one and has
+                    // paid nothing on the other, so the capability registers a
+                    // fresh lane.
                     drop(lane);
                     self.register_lane(deployment, grant)
                 }
@@ -2094,10 +2099,12 @@ impl ClientHandler {
     /// voucher can open a chain at zero, so neither costs the payer anything. A
     /// pool owner can sign a new signer for every request, so without this pass
     /// such lanes grow without bound. A claim worth zero collects nothing, so
-    /// dropping the lane loses nothing. A lane that a stream holds or locks is
-    /// kept: the map entry goes only while no other handle to it exists, so
-    /// no stream can pay into a dropped lane. A later request that presents
-    /// its capability again registers the lane again. A stream names its chain in
+    /// dropping the lane loses nothing. That covers a lane that starts at an
+    /// amount the chain paid ([`LaneState::start_at_paid`]) and took no voucher
+    /// since: its next registration reads the amount again. A lane that a stream
+    /// holds or locks is kept: the map entry goes only while no other handle to
+    /// it exists, so no stream can pay into a dropped lane. A later request that
+    /// presents its capability again registers the lane again. A stream names its chain in
     /// a root voucher before its first reveal, so a payer whose chain is still
     /// live continues it on the new lane.
     pub async fn forget_unpaid_lanes(

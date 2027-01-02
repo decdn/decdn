@@ -264,8 +264,11 @@ fn advance_progress_advances_committed_watermark() -> anyhow::Result<()> {
         s.owner,
         s.pool_id,
         lane,
-        U256::from(3_000u64),
-        U256::from(30u64),
+        BuyerLaneProgress {
+            last_bytes: U256::from(3_000u64),
+            last_amount: U256::from(30u64),
+        },
+        U256::ZERO,
     )?;
     anyhow::ensure!(outcome == AdvanceOutcome::Advanced, "got {outcome:?}");
     let stored = store
@@ -296,8 +299,11 @@ fn advance_progress_rejects_regression_without_writing() -> anyhow::Result<()> {
         s.owner,
         s.pool_id,
         lane,
-        U256::from(9_001u64),
-        U256::from(8_999u64),
+        BuyerLaneProgress {
+            last_bytes: U256::from(9_001u64),
+            last_amount: U256::from(8_999u64),
+        },
+        U256::ZERO,
     )?;
     anyhow::ensure!(
         matches!(outcome, AdvanceOutcome::Regressed(_)),
@@ -332,8 +338,11 @@ fn advance_and_deposit_guard_on_pool_and_owner() -> anyhow::Result<()> {
             s.owner,
             other_pool,
             lane,
-            U256::from(99u64),
-            U256::from(99u64),
+            BuyerLaneProgress {
+                last_bytes: U256::from(99u64),
+                last_amount: U256::from(99u64)
+            },
+            U256::ZERO
         )? == AdvanceOutcome::PoolMismatch
     );
     anyhow::ensure!(
@@ -352,8 +361,11 @@ fn advance_and_deposit_guard_on_pool_and_owner() -> anyhow::Result<()> {
             unknown,
             s.pool_id,
             lane,
-            U256::from(1u64),
-            U256::from(1u64),
+            BuyerLaneProgress {
+                last_bytes: U256::from(1u64),
+                last_amount: U256::from(1u64)
+            },
+            U256::ZERO
         )? == AdvanceOutcome::UnknownPool
     );
     anyhow::ensure!(
@@ -479,10 +491,10 @@ fn reconcile_with_chain_never_moves_down() {
     assert_eq!(state.pool_spend(), U256::from(5_000u64));
 }
 
-/// A lane seeded from its chain watermark after a reconcile takes its share
+/// A lane that takes its paid amount over after a reconcile takes that share
 /// out of the redeemed spend, so the pool spend still counts it once.
 #[test]
-fn a_lane_seeded_after_a_reconcile_counts_once() -> Result<(), BuyerProgressError> {
+fn a_lane_healed_after_a_reconcile_counts_once() -> Result<(), BuyerProgressError> {
     let mut state = BuyerPoolState::new(
         PoolId::repeat_byte(7),
         DEPLOYMENT,
@@ -496,7 +508,12 @@ fn a_lane_seeded_after_a_reconcile_counts_once() -> Result<(), BuyerProgressErro
         signer: Address::repeat_byte(9),
         provider: Address::repeat_byte(0xb2),
     };
-    state.seed_lane(lane, U256::from(1_000_000u64), U256::from(1_000u64))?;
+    let paid = U256::from(1_000u64);
+    let totals = BuyerLaneProgress {
+        last_bytes: U256::ZERO,
+        last_amount: paid,
+    };
+    state.advance_held(lane, totals, paid)?;
     assert_eq!(state.redeemed_elsewhere(), U256::from(2_000u64));
     assert_eq!(state.pool_spend(), U256::from(3_000u64));
     Ok(())

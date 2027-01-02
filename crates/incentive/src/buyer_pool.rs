@@ -111,11 +111,9 @@ impl BuyerLaneProgress {
 /// instead of opening a new one — not the identity key: two pools can
 /// (transiently) exist for the same owner, e.g. across a rotate. Per-lane
 /// progress MUST only advance — through [`BuyerPoolState::advance_lane`] (the
-/// validated mutator), [`BuyerPoolState::seed_lane`] (a lane's on-chain
-/// watermark), or hydration from a [`BuyerPoolStore`]. On an
-/// adopted row, a lane with a nonzero on-chain watermark enters through
-/// `seed_lane`, so its share of the adopted `totalRedeemed` moves out of
-/// [`BuyerPoolState::redeemed_elsewhere`] and counts once. `lanes` is
+/// validated mutator), [`BuyerPoolState::advance_held`] (the same advance, for
+/// a ledger that took part of the amount over from a claim it did not pay), or
+/// hydration from a [`BuyerPoolStore`]. `lanes` is
 /// private so nothing outside this module can insert a lane's progress
 /// without going through the monotonicity guard; the cross-crate hydration
 /// path (`decdn-node` decoding the redb record) uses
@@ -145,11 +143,11 @@ pub struct BuyerPoolState {
     /// top-ups).
     pub deposit: U256,
     /// Per-`(signer, provider)` lane progress. Private — mutate only through
-    /// [`Self::advance_lane`], [`Self::seed_lane`] or [`Self::hydrate`].
+    /// [`Self::advance_lane`], [`Self::advance_held`] or [`Self::hydrate`].
     lanes: HashMap<LaneKey, BuyerLaneProgress>,
     /// Redeemed spend no tracked lane accounts for: the pool's on-chain
     /// `totalRedeemed` when this row adopted the pool from chain, less the
-    /// watermark of each lane seeded since ([`Self::seed_lane`]). Zero for a
+    /// amounts this row's lanes took over since ([`Self::advance_held`]). Zero for a
     /// pool this row opened. [`Self::reconcile_with_chain`] raises it to what
     /// other signers sharing the pool have redeemed since.
     redeemed_elsewhere: U256,
@@ -180,7 +178,8 @@ impl BuyerPoolState {
     /// Construct the row for a live pool adopted from chain, with no lanes
     /// tracked yet. `total_redeemed` is the pool's on-chain `totalRedeemed`:
     /// what lanes outside the row already paid out, which the row counts as
-    /// [`Self::redeemed_elsewhere`] until seeded lanes take their shares.
+    /// [`Self::redeemed_elsewhere`] until this row's lanes take their shares
+    /// over.
     #[must_use]
     pub fn adopt(
         pool_id: PoolId,
@@ -205,7 +204,8 @@ impl BuyerPoolState {
     /// What the pool has spent as far as this row knows: every tracked lane's
     /// cumulative amount plus the redeemed spend no tracked lane accounts for.
     /// A lower bound: a voucher another row signed and no provider redeemed
-    /// yet is in neither.
+    /// yet is in neither, and a lane that took over such a voucher can hide as
+    /// much of the other lanes' spend ([`Self::advance_held`]).
     #[must_use]
     pub fn pool_spend(&self) -> U256 {
         self.committed_amount()
@@ -235,31 +235,36 @@ impl BuyerPoolState {
         self.redeemed_elsewhere = self.redeemed_elsewhere.max(elsewhere);
     }
 
-    /// Record `lane`'s on-chain watermark `(bytes, amount)` as its progress.
+    /// Advance `lane` to `totals`, of which the payer's ledger took `held` over
+    /// from a claim it did not pay: the watermark a rejection made it resume
+    /// from, or the progress it started at.
     ///
-    /// A lane new to the row moves `amount` out of
-    /// [`Self::redeemed_elsewhere`]: the adopted `totalRedeemed` holds at most
-    /// it (less, if the lane redeemed more after adoption), and the lane
-    /// accounts for it from then on. So the pool spend counts it once,
-    /// and keeps counting the other lanes' redeemed spend as this lane
-    /// advances. A lane the row already tracks advances monotonically, as
-    /// through [`Self::advance_lane`].
+    /// The part of `held` above the lane's recorded amount leaves
+    /// [`Self::redeemed_elsewhere`]: the adopted `totalRedeemed` holds it, and
+    /// the lane accounts for it from then on. So the pool spend counts it once,
+    /// and keeps counting the other lanes' redeemed spend as this lane advances.
+    /// A repeated write finds the lane at or above `held` and moves nothing.
+    ///
+    /// A watermark that the payer's own voucher proves can hold value the
+    /// provider has not redeemed, and `totalRedeemed` does not hold that value.
+    /// It leaves too, in place of other lanes' redeemed spend, so
+    /// [`Self::pool_spend`] can be low by the unredeemed part of such watermarks.
+    /// [`Self::reconcile_with_chain`] raises it again as they are redeemed.
     ///
     /// # Errors
     ///
-    /// Returns [`BuyerProgressError`] if a tracked lane's `bytes` or `amount`
-    /// is below its recorded value.
-    pub fn seed_lane(
+    /// Returns [`BuyerProgressError`] if the amount is below the lane's recorded
+    /// value. The row does not change.
+    pub fn advance_held(
         &mut self,
         lane: LaneKey,
-        bytes: U256,
-        amount: U256,
+        totals: BuyerLaneProgress,
+        held: U256,
     ) -> Result<(), BuyerProgressError> {
-        let new = !self.lanes.contains_key(&lane);
-        self.advance_lane(lane, bytes, amount)?;
-        if new {
-            self.redeemed_elsewhere = self.redeemed_elsewhere.saturating_sub(amount);
-        }
+        let recorded = self.lanes.get(&lane).map_or(U256::ZERO, |l| l.last_amount);
+        self.advance_lane(lane, totals.last_bytes, totals.last_amount)?;
+        let taken_over = held.saturating_sub(recorded);
+        self.redeemed_elsewhere = self.redeemed_elsewhere.saturating_sub(taken_over);
         Ok(())
     }
 
@@ -445,8 +450,7 @@ fn narrow(value: U256) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
-/// Outcome of an atomic lane write: [`BuyerPoolStore::advance_progress`],
-/// [`BuyerPoolStore::seed_progress`], or a
+/// Outcome of an atomic lane write: [`BuyerPoolStore::advance_progress`] or a
 /// delegate-lane write. A delegate-lane write returns only `Advanced` or
 /// `Regressed`: it has no pool row and no owner index to miss.
 ///
@@ -599,10 +603,11 @@ pub trait BuyerPoolStore: Send + Sync {
     ) -> Result<Option<BuyerPoolState>, StoreError>;
 
     /// Atomically advance the committed progress for `lane` inside `owner`'s
-    /// pool.
+    /// pool to `totals`. `held` is the part of the amount that the payer's
+    /// ledger did not pay itself ([`BuyerPoolState::advance_held`]).
     ///
     /// Reads the row, verifies its `pool_id` still equals `pool_id` (the pool
-    /// the caller actually paid on), runs [`BuyerPoolState::advance_lane`]
+    /// the caller actually paid on), runs [`BuyerPoolState::advance_held`]
     /// against the **committed** lane watermark, and writes the advanced row
     /// back — all inside one serialized write transaction. This closes the
     /// lost-update / watermark-regression race that a separate
@@ -621,27 +626,8 @@ pub trait BuyerPoolStore: Send + Sync {
         owner: Address,
         pool_id: PoolId,
         lane: LaneKey,
-        bytes: U256,
-        amount: U256,
-    ) -> Result<AdvanceOutcome, StoreError>;
-
-    /// Atomically record `lane`'s on-chain watermark in `owner`'s pool
-    /// ([`BuyerPoolState::seed_lane`]): the same owner-index and `pool_id`
-    /// checks and the same single durable write transaction as
-    /// [`Self::advance_progress`]. A lane new to the row moves its amount out
-    /// of [`BuyerPoolState::redeemed_elsewhere`].
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`StoreError`] only on a backend/codec fault.
-    fn seed_progress(
-        &self,
-        deployment: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: LaneKey,
-        bytes: U256,
-        amount: U256,
+        totals: BuyerLaneProgress,
+        held: U256,
     ) -> Result<AdvanceOutcome, StoreError>;
 
     /// Atomically add `additional` to the committed deposit for `owner`'s
@@ -881,8 +867,8 @@ impl BuyerPoolStore for MemoryBuyerPoolStore {
         owner: Address,
         pool_id: PoolId,
         lane: LaneKey,
-        bytes: U256,
-        amount: U256,
+        totals: BuyerLaneProgress,
+        held: U256,
     ) -> Result<AdvanceOutcome, StoreError> {
         let mut guard = self
             .inner
@@ -892,30 +878,7 @@ impl BuyerPoolStore for MemoryBuyerPoolStore {
             Ok(state) => state,
             Err(outcome) => return Ok(outcome),
         };
-        match state.advance_lane(lane, bytes, amount) {
-            Ok(()) => Ok(AdvanceOutcome::Advanced),
-            Err(err) => Ok(AdvanceOutcome::Regressed(err)),
-        }
-    }
-
-    fn seed_progress(
-        &self,
-        deployment: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: LaneKey,
-        bytes: U256,
-        amount: U256,
-    ) -> Result<AdvanceOutcome, StoreError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|err| StoreError::Backend(format!("memory store mutex poisoned: {err}")))?;
-        let state = match guard.owned_row(deployment, owner, pool_id) {
-            Ok(state) => state,
-            Err(outcome) => return Ok(outcome),
-        };
-        match state.seed_lane(lane, bytes, amount) {
+        match state.advance_held(lane, totals, held) {
             Ok(()) => Ok(AdvanceOutcome::Advanced),
             Err(err) => Ok(AdvanceOutcome::Regressed(err)),
         }

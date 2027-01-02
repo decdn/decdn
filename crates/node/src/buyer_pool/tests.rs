@@ -1002,7 +1002,6 @@ fn mocked_service_on<P: Provider + Clone + 'static>(
         open_hold: SlotHold::open(),
         topup_in_flight: Arc::new(Mutex::new(None)),
         topup_hold: SlotHold::top_up(),
-        seed_slots: Mutex::new(HashMap::new()),
         live_pools: LivePools::default(),
         metrics: Arc::new(Metrics::new()),
         _reclaimer: AbortOnDropHandle::new(tokio::spawn(std::future::pending())),
@@ -1047,12 +1046,20 @@ async fn record_progress_only_moves_the_lane_up() {
         last_amount: U256::from(amount),
         last_bytes: U256::from(bytes),
     };
-    svc.record_progress(provider, pool_id, ProgressWrite::new(totals(65, 600)))
-        .expect("a superseded write is not an error");
+    svc.record_progress(
+        provider,
+        pool_id,
+        ProgressWrite::new(totals(65, 600), U256::ZERO),
+    )
+    .expect("a superseded write is not an error");
     assert_eq!(lane_record(), totals(90, 900), "the write is monotone");
 
-    svc.record_progress(provider, pool_id, ProgressWrite::new(totals(95, 1_000)))
-        .expect("the advance lands");
+    svc.record_progress(
+        provider,
+        pool_id,
+        ProgressWrite::new(totals(95, 1_000), U256::ZERO),
+    )
+    .expect("the advance lands");
     assert_eq!(lane_record(), totals(95, 1_000));
 }
 
@@ -1185,441 +1192,132 @@ async fn a_replacement_open_runs_past_the_closed_pool_it_replaces() {
     );
 }
 
-/// A lane this node has been paid on, but has no local record of, resumes
-/// from the chain's watermark.
-///
-/// `PoolLedger` signs `prior + accrued`, so resuming from zero would put
-/// every cumulative at or below the contract's watermark, where
-/// `redeemMany` pays nothing — the node would stream real bytes and buy
-/// none of them (#2072).
+/// A lane this node holds no record of starts at zero with no chain read, on a
+/// pool it tracks and on one it adopted. The mock holds no answer, so any read
+/// fails the build. A lane with a record resumes from it.
 #[tokio::test]
-async fn a_lane_with_no_local_record_resumes_from_the_chain_watermark() {
-    use alloy::sol_types::SolValue;
-
+async fn a_lane_with_no_local_record_starts_at_zero_and_reads_nothing() {
     let owner = Address::repeat_byte(1);
     let provider_addr = Address::repeat_byte(3);
-    let pool_id = PoolId::from([7u8; 32]);
     let signer = signer();
-
-    let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
-    let adopted = BuyerPoolState::new(
-        pool_id,
-        DEPLOYMENT,
-        owner,
-        Address::repeat_byte(2),
-        U256::from(10_000_000u64),
-    );
-    store.record(&adopted).unwrap();
-
-    let service = mocked_service(
-        vec![191_205u64.abi_encode().into()],
-        Arc::clone(&store),
-        Arc::clone(&signer),
-        owner,
-    );
-
-    let seeded = service
-        .reseed_lane_from_chain(adopted, provider_addr)
-        .await
-        .expect("seed succeeds");
-    let lane = LaneKey {
-        pool_id,
-        signer: signer.address(),
-        provider: provider_addr,
-    };
-    let progress = seeded.lane_progress(lane).expect("lane seeded");
-    assert_eq!(progress.last_amount, U256::from(191_205u64));
-    assert_eq!(
-        progress.last_bytes,
-        U256::ZERO,
-        "the chain holds no byte count"
-    );
-    // And it is durable, so the next pull does not re-read the chain.
-    assert!(
-        store
-            .get_by_owner(DEPLOYMENT, owner)
-            .unwrap()
-            .unwrap()
-            .lane_progress(lane)
-            .is_some()
-    );
-}
-
-/// Two streams that both find the lane missing seed it once. Both pass the
-/// lock-free check and wait on the lane's seed slot; the second then takes
-/// the first one's seed from the store and reads no watermark, so a mock
-/// with one queued `getWatermark` answers both. The slot leaves the map
-/// with the last of them.
-#[tokio::test]
-async fn concurrent_reseeds_of_one_lane_read_the_chain_once() {
-    concurrent_reseeds_read_the_chain_once(191_205).await;
-}
-
-/// A zero watermark persists nothing, so the row cannot stop the next
-/// stream in the queue from asking the chain again. The slot's shared read
-/// does: a mock with one queued zero `getWatermark` answers both streams,
-/// and both resume the lane from zero.
-#[tokio::test]
-async fn concurrent_reseeds_of_a_zero_watermark_read_the_chain_once() {
-    concurrent_reseeds_read_the_chain_once(0).await;
-}
-
-async fn concurrent_reseeds_read_the_chain_once(amount: u64) {
-    use alloy::sol_types::SolValue;
-
-    let owner = Address::repeat_byte(1);
-    let provider_addr = Address::repeat_byte(3);
-    let pool_id = PoolId::from([7u8; 32]);
-    let signer = signer();
-
-    let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
-    let adopted = BuyerPoolState::new(
-        pool_id,
-        DEPLOYMENT,
-        owner,
-        Address::repeat_byte(2),
-        U256::from(10_000_000u64),
-    );
-    store.record(&adopted).unwrap();
-    let service = mocked_service(
-        vec![amount.abi_encode().into()],
-        Arc::clone(&store),
-        Arc::clone(&signer),
-        owner,
-    );
-    let lane = LaneKey {
-        pool_id,
-        signer: signer.address(),
-        provider: provider_addr,
-    };
-
-    // Hold the lane's slot until both seeds are parked on it, so the second
-    // passes the lock-free check against the same empty snapshot.
-    let turn = service.seed_turn(lane);
-    let held = turn.slot.lock().await;
-    let (first, second, ()) = tokio::join!(
-        service.reseed_lane_from_chain(adopted.clone(), provider_addr),
-        service.reseed_lane_from_chain(adopted, provider_addr),
-        async move {
-            tokio::task::yield_now().await;
-            drop(held);
-        },
-    );
-    for seeded in [first, second] {
-        let seeded = seeded.expect("both seeds succeed on one chain read");
-        if amount == 0 {
-            assert_eq!(
-                seeded.lane_progress(lane),
-                None,
-                "a zero lane resumes from zero"
-            );
-        } else {
-            let progress = seeded.lane_progress(lane).expect("lane seeded");
-            assert_eq!(progress.last_amount, U256::from(amount));
-            assert_eq!(progress.last_bytes, U256::ZERO);
-        }
-    }
-    drop(turn);
-    assert!(
-        service
-            .seed_slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty(),
-        "the slot leaves the map with the last stream that held it"
-    );
-}
-
-/// #2292: a lane seeded from chain on an adopted row takes its watermark
-/// out of the row's redeemed spend, so the pool spend counts it once.
-#[tokio::test]
-async fn a_lane_seeded_on_an_adopted_row_counts_its_watermark_once() {
-    use alloy::sol_types::SolValue;
-
-    let owner = Address::repeat_byte(1);
-    let provider_addr = Address::repeat_byte(3);
-    let pool_id = PoolId::from([7u8; 32]);
-    let signer = signer();
-    let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
     let adopted = BuyerPoolState::adopt(
-        pool_id,
+        PoolId::from([7u8; 32]),
         DEPLOYMENT,
         owner,
         Address::repeat_byte(2),
         U256::from(10_000_000u64),
-        U256::from(9_500_000u64),
+        U256::from(1_000_000u64),
     );
-    store.record(&adopted).unwrap();
-    let service = mocked_service(
-        vec![1_000_000u64.abi_encode().into()],
-        Arc::clone(&store),
-        Arc::clone(&signer),
-        owner,
-    );
-
-    let seeded = service
-        .reseed_lane_from_chain(adopted, provider_addr)
-        .await
-        .expect("seed succeeds");
-    assert_eq!(seeded.redeemed_elsewhere(), U256::from(8_500_000u64));
-    assert_eq!(seeded.pool_spend(), U256::from(9_500_000u64));
-    let row = store.get_by_owner(DEPLOYMENT, owner).unwrap().unwrap();
-    assert_eq!(row.redeemed_elsewhere(), U256::from(8_500_000u64));
-    assert_eq!(row.pool_spend(), U256::from(9_500_000u64));
-}
-
-/// A lane the node already tracks locally is never re-read from the chain.
-///
-/// The chain is stocked with a watermark ABOVE the local one, so a build
-/// that dropped the `lane_progress` guard would read it, advance the lane and
-/// fail the equality. An empty queue would not distinguish the two: the
-/// mocked transport errors an unexpected call, and the error path is now a
-/// refusal, which this test would then see as a different failure.
-#[tokio::test]
-async fn a_lane_with_local_progress_is_not_re_read_from_the_chain() {
-    use alloy::sol_types::SolValue;
-
-    let owner = Address::repeat_byte(1);
-    let provider_addr = Address::repeat_byte(3);
-    let signer = signer();
-    let state = pool_with_lane(
+    let tracked = pool_with_lane(
         signer.address(),
         provider_addr,
         U256::from(8_192u64),
         U256::from(400_000u64),
     );
-
-    let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
-    store.record(&state).unwrap();
-    let service = mocked_service(
-        vec![999_999u64.abi_encode().into()],
-        Arc::clone(&store),
-        Arc::clone(&signer),
-        owner,
-    );
-
-    let out = service
-        .reseed_lane_from_chain(state.clone(), provider_addr)
-        .await
-        .expect("a tracked lane needs no chain read");
-    assert_eq!(out, state);
-}
-
-/// A lane nobody has ever redeemed on reads `(0, 0)`, which is already the
-/// right resume point — so nothing is written and the state is unchanged.
-#[tokio::test]
-async fn a_never_paid_lane_is_left_at_zero() {
-    use alloy::sol_types::SolValue;
-
-    let owner = Address::repeat_byte(1);
-    let signer = signer();
-    let state = BuyerPoolState::new(
-        PoolId::from([7u8; 32]),
-        DEPLOYMENT,
-        owner,
-        Address::repeat_byte(2),
-        U256::from(10_000_000u64),
-    );
-    // Recorded, so a build that dropped the `(0, 0)` guard would commit a
-    // zero lane and raise `lane_count`, failing the assertion below. Against
-    // an unrecorded state the write would be a no-op and pass vacuously.
-    let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
-    store.record(&state).unwrap();
-    let service = mocked_service(
-        vec![0u64.abi_encode().into()],
-        Arc::clone(&store),
-        Arc::clone(&signer),
-        owner,
-    );
-
-    let out = service
-        .reseed_lane_from_chain(state.clone(), Address::repeat_byte(3))
-        .await
-        .expect("a never-paid lane resumes at zero, it does not refuse");
-    assert_eq!(out, state);
-    assert_eq!(out.lane_count(), 0);
-    assert_eq!(
-        store
-            .get_by_owner(DEPLOYMENT, owner)
-            .unwrap()
-            .unwrap()
-            .lane_count(),
-        0,
-        "a zero watermark must not be committed as a lane"
-    );
-}
-
-/// An unreadable watermark REFUSES the pull, marked as this node's own fault.
-///
-/// Resuming from zero is not a recoverable degradation: the pull would
-/// persist its own progress, give the lane a local row, and the
-/// `lane_progress` guard would then stop the reseed ever running for that
-/// provider again — stranding the lane below the chain watermark
-/// permanently. `LocalPullFault` is what makes the classifier exonerate the
-/// peer and refuse rather than report the blob absent.
-#[tokio::test]
-async fn an_unreadable_watermark_refuses_the_pull_as_a_local_fault() {
-    let owner = Address::repeat_byte(1);
-    let state = seedable_row(owner);
-    let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
-    store.record(&state).unwrap();
-    // No queued response: the mocked transport errors the `getWatermark`.
-    let service = mocked_service(Vec::new(), store, signer(), owner);
-
-    let err = service
-        .reseed_lane_from_chain(state, Address::repeat_byte(3))
-        .await
-        .expect_err("an unreadable watermark must refuse, not resume from zero");
-    assert_seed_refusal(&err, &service.metrics, "read the lane's on-chain watermark");
-}
-
-/// A row that vanishes while its lane waits to seed refuses the pull: seeding
-/// it would pay against a pool the store no longer records.
-#[tokio::test]
-async fn a_vanished_row_refuses_the_pull_as_a_local_fault() {
-    let owner = Address::repeat_byte(1);
-    let state = seedable_row(owner);
-    let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
-    let service = mocked_service(Vec::new(), store, signer(), owner);
-
-    let err = service
-        .reseed_lane_from_chain(state, Address::repeat_byte(3))
-        .await
-        .expect_err("a vanished row must refuse, not seed an untracked pool");
-    assert_seed_refusal(
-        &err,
-        &service.metrics,
-        "vanished before its lane could be seeded",
-    );
-}
-
-/// A store that cannot be read under the seed lock refuses the pull: the node
-/// cannot tell whether a sibling already seeded the lane.
-#[tokio::test]
-async fn an_unreadable_store_under_the_seed_lock_refuses_the_pull() {
-    let owner = Address::repeat_byte(1);
-    let state = seedable_row(owner);
-    let store: Arc<dyn BuyerPoolStore> = Arc::new(FailingStore);
-    let service = mocked_service(Vec::new(), store, signer(), owner);
-
-    let err = service
-        .reseed_lane_from_chain(state, Address::repeat_byte(3))
-        .await
-        .expect_err("an unreadable store must refuse, not seed blind");
-    assert_seed_refusal(
-        &err,
-        &service.metrics,
-        "re-read the buyer pool before seeding a lane",
-    );
-}
-
-/// A seed the store cannot persist refuses the pull: an unpersisted seed
-/// leaves the lane to resume from zero on the next pull.
-#[tokio::test]
-async fn a_failed_seed_persist_refuses_the_pull_as_a_local_fault() {
-    let (service, result) = seed_against(SeedAnswer::Fault).await;
-    let err = result.expect_err("an unpersisted seed must refuse, not resume from zero");
-    assert_seed_refusal(
-        &err,
-        &service.metrics,
-        "persist the lane's on-chain watermark",
-    );
-}
-
-/// A row that vanishes between the re-read and the seed write refuses the
-/// pull, exactly as one that vanished before the re-read does: paying on would
-/// pay against a pool the store no longer records.
-#[tokio::test]
-async fn a_row_vanishing_under_the_seed_write_refuses_the_pull() {
-    let (service, result) = seed_against(SeedAnswer::UnknownPool).await;
-    let err = result.expect_err("a seed persisted against no row must refuse");
-    assert_seed_refusal(
-        &err,
-        &service.metrics,
-        "vanished before its lane seed could be persisted",
-    );
-}
-
-/// A row a newer pool replaced under the seed write is not a refusal: the pull
-/// pins the row the store holds now, and nothing is metered as a failure.
-#[tokio::test]
-async fn a_pool_replaced_under_the_seed_write_is_not_a_refusal() {
-    let (service, result) = seed_against(SeedAnswer::PoolMismatch).await;
-    result.expect("a replaced pool pins the replacement");
-    let text = service.metrics.encode().expect("encode metrics");
-    for name in [
-        "decdn_node_pull_pool_open_failures_total",
-        "decdn_buyer_lane_seed_failures_total",
-    ] {
-        assert!(
-            text.lines().any(|l| l == format!("{name} 0")),
-            "{name} must not move on a replaced pool"
+    for (row, prior) in [(adopted, (0u64, 0u64)), (tracked, (8_192, 400_000))] {
+        let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
+        store.record(&row).unwrap();
+        let service = mocked_service(Vec::new(), Arc::clone(&store), Arc::clone(&signer), owner);
+        let ctx = service
+            .open_or_reuse_pool(provider_addr, Duration::from_secs(5))
+            .await
+            .expect("no chain read stands before the first payment");
+        assert_eq!(
+            (ctx.prior_bytes_delivered, ctx.prior_amount),
+            (U256::from(prior.0), U256::from(prior.1))
         );
+        assert!(
+            ctx.paid_reader.is_some(),
+            "a rejected lane can ask the chain"
+        );
+        assert_eq!(store.get_by_owner(DEPLOYMENT, owner).unwrap(), Some(row));
     }
 }
 
-/// Reseed a recorded row against a non-zero chain watermark, with the store's
-/// `seed_progress` answering `answer`.
-async fn seed_against(
-    answer: SeedAnswer,
-) -> (
-    BuyerPoolService<impl Provider + Clone + 'static>,
-    Result<BuyerPoolState>,
-) {
+/// The context's chain read returns what the contract paid on the lane, and a
+/// failed one is counted.
+#[tokio::test]
+async fn the_contexts_chain_read_counts_its_failures() {
     use alloy::sol_types::SolValue;
 
     let owner = Address::repeat_byte(1);
-    let state = seedable_row(owner);
-    let inner = MemoryBuyerPoolStore::new();
-    inner.record(&state).unwrap();
-    let store: Arc<dyn BuyerPoolStore> = Arc::new(WriteOnlyFault(inner, answer, Arc::default()));
-    let watermark = 191_205u64;
-    let service = mocked_service(vec![watermark.abi_encode().into()], store, signer(), owner);
-    let result = service
-        .reseed_lane_from_chain(state, Address::repeat_byte(3))
-        .await;
-    (service, result)
-}
-
-/// A pool row with no lane progress, so a reseed reaches the chain.
-fn seedable_row(owner: Address) -> BuyerPoolState {
-    BuyerPoolState::new(
-        PoolId::from([7u8; 32]),
-        DEPLOYMENT,
-        owner,
-        Address::repeat_byte(2),
-        U256::from(10_000_000u64),
-    )
-}
-
-/// Assert `err` is the seed leg named by `leg`, refused as this node's own
-/// fault and reported at the raising site.
-///
-/// `OpenReported` tells the classifier the failure is already metered, so the
-/// site must have moved the open-failure total once, beside the by-cause
-/// lane-seed counter.
-fn assert_seed_refusal(err: &anyhow::Error, metrics: &Metrics, leg: &str) {
-    assert!(
-        format!("{err:#}").contains(leg),
-        "expected the `{leg}` leg, got: {err:#}"
-    );
-    assert!(
-        err.downcast_ref::<LocalPullFault>().is_some(),
-        "the refusal is this node's fault, not the upstream's"
-    );
-    assert!(
-        err.downcast_ref::<OpenReported>().is_some(),
-        "the raising site reports it, so the classifier must not restate it"
-    );
-    let text = metrics.encode().expect("encode metrics");
-    for name in [
-        "decdn_node_pull_pool_open_failures_total",
-        "decdn_buyer_lane_seed_failures_total",
-    ] {
+    let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
+    store
+        .record(&BuyerPoolState::new(
+            PoolId::from([7u8; 32]),
+            DEPLOYMENT,
+            owner,
+            Address::repeat_byte(2),
+            U256::from(10_000_000u64),
+        ))
+        .unwrap();
+    let service = mocked_service(vec![191_205u64.abi_encode().into()], store, signer(), owner);
+    let ctx = service
+        .open_or_reuse_pool(Address::repeat_byte(3), Duration::from_secs(5))
+        .await
+        .expect("reuse the pool");
+    let reader = ctx.paid_reader.clone().expect("a chain reader");
+    let failures = |count: u32| {
+        let text = service.metrics.encode().expect("encode metrics");
         assert!(
-            text.lines().any(|l| l == format!("{name} 1")),
-            "{name} must read 1 after one seed refusal"
+            text.lines()
+                .any(|l| l == format!("decdn_buyer_lane_seed_failures_total {count}")),
+            "expected {count} failed reads"
         );
+    };
+
+    assert_eq!(
+        reader.read(ctx.lane()).await.expect("the queued answer"),
+        U256::from(191_205u64)
+    );
+    failures(0);
+    reader
+        .read(ctx.lane())
+        .await
+        .expect_err("the mock has no second answer");
+    failures(1);
+}
+
+/// What a healed lane took over leaves the adopted row's redeemed spend, so the
+/// pool spend, which the refill reads, counts it once.
+#[tokio::test]
+async fn a_healed_lane_on_an_adopted_row_counts_its_paid_amount_once() {
+    let owner = Address::repeat_byte(1);
+    let provider_addr = Address::repeat_byte(3);
+    let pool_id = PoolId::from([7u8; 32]);
+    let store: Arc<dyn BuyerPoolStore> = Arc::new(MemoryBuyerPoolStore::new());
+    store
+        .record(&BuyerPoolState::adopt(
+            pool_id,
+            DEPLOYMENT,
+            owner,
+            Address::repeat_byte(2),
+            U256::from(10_000_000u64),
+            U256::from(9_500_000u64),
+        ))
+        .unwrap();
+    let service = mocked_service(Vec::new(), Arc::clone(&store), signer(), owner);
+
+    let ledger = decdn_client::PoolLedger::new(decdn_client::Cumulative::default());
+    assert!(ledger.reseed(U256::from(1_000_000u64)));
+    ledger
+        .issue(
+            decdn_protocol::MB_BYTES,
+            500,
+            decdn_client::EpochAction::Keep,
+            |_, _| async { Ok(()) },
+        )
+        .await
+        .unwrap();
+    let progress = decdn_client::VoucherProgress::from_ledger(&ledger, U256::ZERO);
+    let write = ProgressWrite::of(&progress).expect("the lane advanced");
+    for _ in 0..2 {
+        service
+            .record_progress(provider_addr, pool_id, write)
+            .expect("the write lands");
+        let row = store.get_by_owner(DEPLOYMENT, owner).unwrap().unwrap();
+        assert_eq!(row.redeemed_elsewhere(), U256::from(8_500_000u64));
+        assert_eq!(row.pool_spend(), U256::from(9_500_500u64));
     }
 }
 
@@ -1666,21 +1364,10 @@ impl BuyerPoolStore for FailingStore {
         _owner: Address,
         _pool_id: PoolId,
         _lane: LaneKey,
-        _bytes: U256,
-        _amount: U256,
+        _totals: BuyerLaneProgress,
+        _held: U256,
     ) -> std::result::Result<AdvanceOutcome, StoreError> {
         Err(StoreError::Backend("advance_progress faulted".into()))
-    }
-    fn seed_progress(
-        &self,
-        _d: Deployment,
-        _owner: Address,
-        _pool_id: PoolId,
-        _lane: LaneKey,
-        _bytes: U256,
-        _amount: U256,
-    ) -> std::result::Result<AdvanceOutcome, StoreError> {
-        Err(StoreError::Backend("seed_progress faulted".into()))
     }
     fn add_deposit(
         &self,
@@ -1798,28 +1485,12 @@ async fn reconcile_counts_an_unreadable_store_and_adopts_nothing() {
     );
 }
 
-/// A store whose reads answer normally, whose `record`, `add_deposit` and
-/// `confirm_writable` fault, and whose `seed_progress` answers with the
-/// scripted [`SeedAnswer`]: a store that stopped taking writes, which
+/// A store whose reads answer normally, and whose `record`, `add_deposit` and
+/// `confirm_writable` fault: a store that stopped taking writes, which
 /// `MemoryBuyerPoolStore` cannot express. The counter is how many more
 /// `add_deposit` calls it takes before it faults.
 #[derive(Debug)]
-struct WriteOnlyFault(
-    MemoryBuyerPoolStore,
-    SeedAnswer,
-    Arc<std::sync::atomic::AtomicU32>,
-);
-
-/// What [`WriteOnlyFault`]'s `seed_progress` answers.
-#[derive(Debug, Clone, Copy)]
-enum SeedAnswer {
-    /// A store fault.
-    Fault,
-    /// The owner's row is gone.
-    UnknownPool,
-    /// The owner's row names a newer pool.
-    PoolMismatch,
-}
+struct WriteOnlyFault(MemoryBuyerPoolStore, Arc<std::sync::atomic::AtomicU32>);
 
 impl BuyerPoolStore for WriteOnlyFault {
     fn load_all(&self) -> std::result::Result<decdn_incentive::BuyerLoad, StoreError> {
@@ -1859,26 +1530,11 @@ impl BuyerPoolStore for WriteOnlyFault {
         owner: Address,
         pool_id: PoolId,
         lane: LaneKey,
-        bytes: U256,
-        amount: U256,
+        totals: decdn_incentive::BuyerLaneProgress,
+        held: U256,
     ) -> std::result::Result<AdvanceOutcome, StoreError> {
         self.0
-            .advance_progress(d, owner, pool_id, lane, bytes, amount)
-    }
-    fn seed_progress(
-        &self,
-        _d: Deployment,
-        _owner: Address,
-        _pool_id: PoolId,
-        _lane: LaneKey,
-        _bytes: U256,
-        _amount: U256,
-    ) -> std::result::Result<AdvanceOutcome, StoreError> {
-        match self.1 {
-            SeedAnswer::Fault => Err(StoreError::Backend("disk full".into())),
-            SeedAnswer::UnknownPool => Ok(AdvanceOutcome::UnknownPool),
-            SeedAnswer::PoolMismatch => Ok(AdvanceOutcome::PoolMismatch),
-        }
+            .advance_progress(d, owner, pool_id, lane, totals, held)
     }
     fn add_deposit(
         &self,
@@ -1890,7 +1546,7 @@ impl BuyerPoolStore for WriteOnlyFault {
         use std::sync::atomic::Ordering;
 
         let taken = self
-            .2
+            .1
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             });
@@ -1966,22 +1622,11 @@ impl BuyerPoolStore for ForgetFault {
         owner: Address,
         pool_id: PoolId,
         lane: LaneKey,
-        bytes: U256,
-        amount: U256,
+        totals: decdn_incentive::BuyerLaneProgress,
+        held: U256,
     ) -> std::result::Result<AdvanceOutcome, StoreError> {
         self.0
-            .advance_progress(d, owner, pool_id, lane, bytes, amount)
-    }
-    fn seed_progress(
-        &self,
-        d: Deployment,
-        owner: Address,
-        pool_id: PoolId,
-        lane: LaneKey,
-        bytes: U256,
-        amount: U256,
-    ) -> std::result::Result<AdvanceOutcome, StoreError> {
-        self.0.seed_progress(d, owner, pool_id, lane, bytes, amount)
+            .advance_progress(d, owner, pool_id, lane, totals, held)
     }
     fn add_deposit(
         &self,
@@ -2025,11 +1670,8 @@ async fn reconcile_counts_a_failed_persist() {
     use alloy::sol_types::SolValue;
 
     let owner = Address::repeat_byte(1);
-    let store: Arc<dyn BuyerPoolStore> = Arc::new(WriteOnlyFault(
-        MemoryBuyerPoolStore::new(),
-        SeedAnswer::Fault,
-        Arc::default(),
-    ));
+    let store: Arc<dyn BuyerPoolStore> =
+        Arc::new(WriteOnlyFault(MemoryBuyerPoolStore::new(), Arc::default()));
     let metrics = metrics();
     let contract = mocked_pool_contract(vec![
         vec![PoolId::from([0xAA; 32])].abi_encode().into(),
@@ -2466,7 +2108,6 @@ fn recovery_service(
         open_hold: SlotHold::open(),
         topup_in_flight: Arc::new(Mutex::new(None)),
         topup_hold: SlotHold::top_up(),
-        seed_slots: Mutex::new(HashMap::new()),
         live_pools: LivePools::default(),
         metrics: Arc::new(Metrics::new()),
         _reclaimer: AbortOnDropHandle::new(tokio::spawn(std::future::pending())),
@@ -3688,11 +3329,8 @@ async fn a_reverted_unconfirmed_open_fails_as_a_contract_revert() {
 #[tokio::test(start_paused = true)]
 async fn an_unrecordable_adopted_pool_fails_as_escrowed_but_untracked() {
     let owner = Address::repeat_byte(1);
-    let store: Arc<dyn BuyerPoolStore> = Arc::new(WriteOnlyFault(
-        MemoryBuyerPoolStore::new(),
-        SeedAnswer::Fault,
-        Arc::default(),
-    ));
+    let store: Arc<dyn BuyerPoolStore> =
+        Arc::new(WriteOnlyFault(MemoryBuyerPoolStore::new(), Arc::default()));
     let err = settle(
         vec![
             Reply::NoReceipt,
@@ -5094,7 +4732,7 @@ fn refusing_writes(row: Option<&BuyerPoolState>) -> Arc<dyn BuyerPoolStore> {
     if let Some(row) = row {
         inner.record(row).unwrap();
     }
-    Arc::new(WriteOnlyFault(inner, SeedAnswer::Fault, Arc::default()))
+    Arc::new(WriteOnlyFault(inner, Arc::default()))
 }
 
 /// Run `svc`'s funding task to its end, if one is in flight.
@@ -5191,11 +4829,7 @@ async fn a_store_that_refuses_the_credit_costs_one_top_up() {
     inner
         .record(&row_with_spend(owner, TOPPED, ROW_SPEND))
         .unwrap();
-    let store: Arc<dyn BuyerPoolStore> = Arc::new(WriteOnlyFault(
-        inner,
-        SeedAnswer::Fault,
-        Arc::clone(&writes),
-    ));
+    let store: Arc<dyn BuyerPoolStore> = Arc::new(WriteOnlyFault(inner, Arc::clone(&writes)));
     let after = pool_holding(owner, ROW_DEPOSIT + ROW_SPEND, 0);
     let rpc = ScriptedRpc::mined(scripted_top_up(owner, ROW_SPEND)).answering_calls([
         pool_holding(owner, ROW_DEPOSIT, 0),

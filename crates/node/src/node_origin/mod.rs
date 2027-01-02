@@ -313,8 +313,8 @@ fn classify_pool_open_arm(err: &anyhow::Error) -> PoolOpenArm {
 /// buyer path has already reported ([`OpenReported`]). That covers every one of
 /// `run_open`'s legs (the under-slot store re-read, the `openPool` tx, and the
 /// `store.record` that persists it, plus a join fault if the task itself does not run
-/// to completion) and every reuse-path leg (the store read, the lane seed, and a pool
-/// opened on-chain but missing from the store). So the unlabeled arm below is
+/// to completion) and every reuse-path leg (the store read, and a pool opened on-chain
+/// but missing from the store). So the unlabeled arm below is
 /// genuinely a *residual*: an open/reuse failure no leg reported.
 ///
 /// Returns the [`PullMiss`] this failure is (#1560), so a pool open that failed because
@@ -323,8 +323,7 @@ fn classify_pool_open_arm(err: &anyhow::Error) -> PoolOpenArm {
 /// land here, each of which would otherwise sign every client a clean `NotFound` — an
 /// unreadable buyer pool store (the node can neither open nor reuse a pool until the
 /// store recovers), a store WRITE that leaves a deposit untracked, an open task that does
-/// not run to completion, a lane whose already-paid watermark cannot be established, and a
-/// wallet that cannot fund a deposit.
+/// not run to completion, and a wallet that cannot fund a deposit.
 ///
 /// **Attribution is decided at the raising site, not here.** Every one of those legs is
 /// typed [`LocalPullFault`] where it is raised, and this function only reads the marker.
@@ -1824,7 +1823,7 @@ impl PullMiss {
             // `RateLimited`, `Corruption`, `Unreachable`), about OUR configuration of
             // what we will accept from it (`Oversize`, `RateCeiling`, `OfferRefused`,
             // `OurDeadline`, `BelowTarget`), about one lane to one provider (the two
-            // voucher arms), or names no source (`Stopped`, `LaneBuild`).
+            // voucher arms), or names no source (`Stopped`, `LaneBuild`, `ChainRead`).
             // `TimestampRejected` is usually this node's clock, but a wrong clock does
             // not make a `NotFound` false: it says nothing about the content. None of
             // them is evidence that THIS node is broken for every client and every blob,
@@ -1832,6 +1831,7 @@ impl PullMiss {
             // healthy node that simply cannot serve this blob right now.
             Cause::Stopped
             | Cause::LaneBuild
+            | Cause::ChainRead
             | Cause::Oversize
             | Cause::RateCeiling
             | Cause::OfferRefused
@@ -2272,9 +2272,11 @@ fn classify_pull_failure(
     };
 
     match cause {
-        // The whole pull stopped, or a lane build failed before any source was
-        // talked to: nothing about this source.
-        Cause::Stopped | Cause::LaneBuild => {
+        // The whole pull stopped, a lane build failed before any source was
+        // talked to, or this node could not read the chain to check a rejection:
+        // nothing about this source. The failed read is metered where it is made,
+        // and the lane stays in use, so the next pull asks again.
+        Cause::Stopped | Cause::LaneBuild | Cause::ChainRead => {
             debug!(%provider_addr, cause = cause.as_str(), error = %err, "node-origin: pull failure names no source");
         }
         // OUR ceiling, not the provider's fault — it may legitimately serve larger blobs to

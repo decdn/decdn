@@ -313,6 +313,49 @@ async fn a_source_fault_cools_the_source_and_reports_it() {
     assert_eq!(p.faults.lock().map_or_default(|f| f.clone()), vec![A]);
 }
 
+/// A source whose rejection this side could not check on the chain leaves no
+/// fetch: it cools, another source takes the work, and it is asked again after
+/// the cooldown. The same rejection with a chain that answered ends its part in
+/// the fetch.
+#[test]
+fn a_source_the_chain_could_not_settle_is_asked_again() {
+    let rejected = || {
+        anyhow::Error::new(crate::UpstreamVoucherRejected {
+            reason: decdn_protocol::client::VoucherRejectReason::AmountRegression,
+            bundle: None,
+        })
+    };
+    for (err, asked_again) in [
+        (rejected().context(crate::fault::ChainReadFailed), true),
+        (rejected(), false),
+    ] {
+        let p = provider(vec![]);
+        let mut set = SourceSet::new(
+            &p,
+            [0; 32],
+            Arc::default(),
+            vec![holder(A, 10.0), holder(B, 20.0)],
+        );
+        let now = Instant::now();
+        assert_eq!(
+            set.record_fault(A, &err, None, now, U256::ZERO),
+            Fault::Source
+        );
+        assert!(
+            set.next_to_start(now, U256::ZERO, &HashSet::new())
+                .is_some_and(|h| h.provider == B),
+            "{err:#}: another source takes the work"
+        );
+        let without_b = HashSet::from([B]);
+        assert_eq!(
+            set.next_to_start(now + COOL_BASE, U256::ZERO, &without_b)
+                .is_some_and(|h| h.provider == A),
+            asked_again,
+            "{err:#}"
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_lane_build_error_retries_later_without_cooling_the_source() -> anyhow::Result<()> {
     let p = provider(vec![]);

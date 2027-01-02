@@ -298,7 +298,7 @@ impl<P> std::fmt::Debug for LaneSources<'_, P> {
 
 impl<'a, P> LaneSources<'a, P>
 where
-    P: alloy::providers::Provider + Clone,
+    P: alloy::providers::Provider + Clone + 'static,
 {
     /// A provider over the fetch's shared `deps`.
     #[allow(clippy::too_many_arguments)]
@@ -1221,7 +1221,7 @@ fn keep_answering<L>(
 
 impl<'a, P> SourceProvider for LaneSources<'a, P>
 where
-    P: alloy::providers::Provider + Clone,
+    P: alloy::providers::Provider + Clone + 'static,
 {
     type Source = PrimedSource<PeerSource<'a>>;
 

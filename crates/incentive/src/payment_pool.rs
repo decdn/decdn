@@ -226,13 +226,12 @@ mod sol_types {
 
             /// A `(signer, provider)` lane's cumulative-paid amount.
             ///
-            /// Read by the seller's pre-redeem reconciliation, and by the buyer
-            /// to reseed a lane whose local progress it has lost: a voucher at
-            /// or below the watermark is a transient-empty redemption that pays
-            /// nothing, so a buyer resuming from zero would stream bytes nobody
-            /// can cash. It reflects *redeemed* vouchers only — a provider still
-            /// holding an unredeemed voucher is ahead of it, by at most its own
-            /// redemption threshold.
+            /// A voucher at or below it pays nothing. So the seller reads it
+            /// before it redeems and before it registers a lane it has no record
+            /// of, and the buyer reads it to check a seller that rejects a
+            /// voucher with no proof. It reflects *redeemed* vouchers only — a
+            /// provider still holding an unredeemed voucher is ahead of it, by at
+            /// most its own redemption threshold.
             function getWatermark(bytes32 poolId, address signer, address provider)
                 external
                 view

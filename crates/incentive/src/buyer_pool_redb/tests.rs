@@ -201,8 +201,11 @@ fn store_delegates_every_op() -> anyhow::Result<()> {
             s.owner,
             s.pool_id,
             lane,
-            U256::from(2_000u64),
-            U256::from(20u64),
+            BuyerLaneProgress {
+                last_bytes: U256::from(2_000u64),
+                last_amount: U256::from(20u64)
+            },
+            U256::ZERO
         )? == AdvanceOutcome::Advanced,
         "advance_progress"
     );

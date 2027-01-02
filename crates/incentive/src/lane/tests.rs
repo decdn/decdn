@@ -19,6 +19,41 @@ fn hydrate_seeds_registered_until_zero() {
     assert_eq!(st.registered_until, 0, "hydrate seeds unknown");
 }
 
+/// A lane that starts at an amount the chain paid stands there with no claim:
+/// it owes nothing and the redeemer has nothing to submit. Its first voucher
+/// must pass that amount, and only the part past it is unredeemed. A lane that
+/// holds a voucher keeps it.
+#[test]
+fn a_lane_that_starts_at_a_paid_amount_holds_no_claim() {
+    let lane = |amount: u64, signature| {
+        LaneState::hydrate(
+            POOL_ID,
+            Address::repeat_byte(1),
+            PROVIDER,
+            U256::MAX,
+            u64::MAX,
+            U256::from(amount),
+            signature,
+            LaneChain::NONE,
+        )
+    };
+    let mut st = lane(0, None);
+    assert!(!st.starts_at_paid());
+    st.start_at_paid(U256::from(70u64));
+    assert!(st.starts_at_paid());
+    assert_eq!(st.last_amount(), U256::from(70u64));
+    assert_eq!(st.paid_cumulative, U256::from(70u64));
+    assert_eq!(st.live_claim(), None);
+    assert_eq!(st.owed(), U256::ZERO);
+    assert_eq!(st.unredeemed(), U256::ZERO);
+
+    let mut signed = lane(90, Some([7u8; 65]));
+    let before = signed.clone();
+    signed.start_at_paid(U256::from(70u64));
+    assert_eq!(signed, before);
+    assert!(!signed.starts_at_paid());
+}
+
 /// Terms wider than the contract stores are registered once the chain holds
 /// the largest it stores. Otherwise a self-funded lane, whose capability signs
 /// `u64::MAX` for both, would attach it to every redemption.
