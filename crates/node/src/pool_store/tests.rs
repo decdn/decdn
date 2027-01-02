@@ -575,6 +575,29 @@ fn a_corrupt_lane_row_of_another_deployment_does_not_abort_the_open() -> anyhow:
     Ok(())
 }
 
+/// The node's buyer store proves that it takes writes by a commit to its own
+/// `buyer.redb`, which a reopen of the file finds.
+#[test]
+fn the_buyer_store_confirms_writes_on_its_own_file() -> anyhow::Result<()> {
+    const PROBES: redb::TableDefinition<'_, &str, u64> =
+        redb::TableDefinition::new("buyer_write_probe_v1");
+
+    let dir = data_dir()?;
+    for probes in 1..=2 {
+        let buyer = BuyerPoolStoreHandle::new(PoolStoreFiles::open(dir.path())?);
+        buyer.confirm_writable()?;
+        drop(buyer);
+        let db = Database::create(dir.path().join(BUYER_DB_FILE))?;
+        let committed = db
+            .begin_read()?
+            .open_table(PROBES)?
+            .get("probes")?
+            .map(|count| count.value());
+        anyhow::ensure!(committed == Some(probes), "committed {committed:?}");
+    }
+    Ok(())
+}
+
 /// Opening the store for another deployment never touches `buyer.redb`: a
 /// buyer pool row keyed by its own deployment stays reachable.
 #[test]

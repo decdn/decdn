@@ -264,9 +264,10 @@ pub trait Funder: Send + Sync {
     /// opens a new pool at its normal deposit and makes it current instead
     /// ([`Recovery::Replaced`]). A pool that already holds its sized deposit and
     /// still accepts funds needs no top-up: the step settles at its deposit
-    /// ([`Recovery::Settled`]), so the caller asks the nodes again. A client's
-    /// funder settles the same way when the pool lacks less than a fifth of its
-    /// sized deposit. A buyer with no way to add funds returns
+    /// ([`Recovery::Settled`]), so the caller asks the nodes again. Both funders
+    /// also send nothing when the pool lacks less than a fifth of its sized
+    /// deposit. The node's funder answers either case with
+    /// [`Recovery::ToppedUp`] at the pool's deposit. A buyer with no way to add funds returns
     /// [`Recovery::Unavailable`].
     ///
     /// # Errors

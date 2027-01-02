@@ -1572,7 +1572,7 @@ async fn seed_against(
     let state = seedable_row(owner);
     let inner = MemoryBuyerPoolStore::new();
     inner.record(&state).unwrap();
-    let store: Arc<dyn BuyerPoolStore> = Arc::new(WriteOnlyFault(inner, answer));
+    let store: Arc<dyn BuyerPoolStore> = Arc::new(WriteOnlyFault(inner, answer, Arc::default()));
     let watermark = 191_205u64;
     let service = mocked_service(vec![watermark.abi_encode().into()], store, signer(), owner);
     let result = service
@@ -1801,9 +1801,14 @@ async fn reconcile_counts_an_unreadable_store_and_adopts_nothing() {
 /// A store whose reads answer normally, whose `record`, `add_deposit` and
 /// `confirm_writable` fault, and whose `seed_progress` answers with the
 /// scripted [`SeedAnswer`]: a store that stopped taking writes, which
-/// `MemoryBuyerPoolStore` cannot express.
+/// `MemoryBuyerPoolStore` cannot express. The counter is how many more
+/// `add_deposit` calls it takes before it faults.
 #[derive(Debug)]
-struct WriteOnlyFault(MemoryBuyerPoolStore, SeedAnswer);
+struct WriteOnlyFault(
+    MemoryBuyerPoolStore,
+    SeedAnswer,
+    Arc<std::sync::atomic::AtomicU32>,
+);
 
 /// What [`WriteOnlyFault`]'s `seed_progress` answers.
 #[derive(Debug, Clone, Copy)]
@@ -1877,12 +1882,22 @@ impl BuyerPoolStore for WriteOnlyFault {
     }
     fn add_deposit(
         &self,
-        _d: Deployment,
-        _owner: Address,
-        _pool_id: PoolId,
-        _additional: U256,
+        d: Deployment,
+        owner: Address,
+        pool_id: PoolId,
+        additional: U256,
     ) -> std::result::Result<decdn_incentive::DepositOutcome, StoreError> {
-        Err(StoreError::Backend("disk full".into()))
+        use std::sync::atomic::Ordering;
+
+        let taken = self
+            .2
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            });
+        if taken.is_err() {
+            return Err(StoreError::Backend("disk full".into()));
+        }
+        self.0.add_deposit(d, owner, pool_id, additional)
     }
     fn confirm_writable(&self) -> std::result::Result<(), StoreError> {
         Err(StoreError::Backend("disk full".into()))
@@ -2013,6 +2028,7 @@ async fn reconcile_counts_a_failed_persist() {
     let store: Arc<dyn BuyerPoolStore> = Arc::new(WriteOnlyFault(
         MemoryBuyerPoolStore::new(),
         SeedAnswer::Fault,
+        Arc::default(),
     ));
     let metrics = metrics();
     let contract = mocked_pool_contract(vec![
@@ -3675,6 +3691,7 @@ async fn an_unrecordable_adopted_pool_fails_as_escrowed_but_untracked() {
     let store: Arc<dyn BuyerPoolStore> = Arc::new(WriteOnlyFault(
         MemoryBuyerPoolStore::new(),
         SeedAnswer::Fault,
+        Arc::default(),
     ));
     let err = settle(
         vec![
@@ -4131,7 +4148,8 @@ fn scripted_handles(
     }
 }
 
-/// Settle `unconfirmed`, a [`TOP_UP`] on [`TOPPED`], against `replies`,
+/// Settle `unconfirmed`, a [`TOP_UP`] on [`TOPPED`] whose row held
+/// [`ROW_DEPOSIT`], against `replies`,
 /// asserting every reply was read and the hold is released.
 async fn settle_top_up(
     replies: Vec<Reply>,
@@ -4144,7 +4162,14 @@ async fn settle_top_up(
     let err = anyhow::anyhow!("await topUp receipt").context(unconfirmed);
     let settled = tokio::time::timeout(
         SETTLE_TEST_BOUND,
-        settle_unconfirmed_top_up(&handles, TOPPED, U256::from(TOP_UP), unconfirmed, &err),
+        settle_unconfirmed_top_up(
+            &handles,
+            TOPPED,
+            U256::from(TOP_UP),
+            U256::from(ROW_DEPOSIT),
+            unconfirmed,
+            &err,
+        ),
     )
     .await
     .expect("the topUp settles within the scripted replies");
@@ -4305,21 +4330,25 @@ async fn a_hashless_top_up_waits_out_the_colliding_tx_then_escrowed_nothing() {
     assert_eq!((lost.nonce, lost.block), (5, 101));
 }
 
-/// A spent nonce whose pool the row no longer tracks cannot be compared, so
-/// the settle ends escrowed-but-untracked and no caller funds on top of it.
+/// A settle measures the escrow against the deposit the `topUp` was sized at,
+/// not against the store, so a row that tracks another pool by then hides no
+/// escrow.
 #[tokio::test(start_paused = true)]
-async fn a_spent_nonce_on_a_replaced_row_is_untracked() {
+async fn a_spent_nonce_on_a_replaced_row_still_shows_the_escrow() {
     let owner = Address::repeat_byte(1);
-    let err = settle_top_up(
-        vec![Reply::Block(100), Reply::Nonce(6)],
+    let settled = settle_top_up(
+        vec![
+            Reply::Block(100),
+            Reply::Nonce(6),
+            deposit_reply(owner, ROW_DEPOSIT + TOP_UP),
+        ],
         TopUpUnconfirmed { tx: None, nonce: 5 },
         store_tracking(owner, PoolId::repeat_byte(0xBB)),
         owner,
     )
     .await
-    .err()
-    .expect("the row no longer tracks the pool");
-    assert!(err.downcast_ref::<EscrowedUntracked>().is_some(), "{err:#}");
+    .expect("the deposit growth is read");
+    assert_eq!(settled.credited, U256::from(TOP_UP));
 }
 
 /// A mined `topUp` that reverted escrowed nothing, and says so.
@@ -4973,7 +5002,15 @@ async fn an_aborted_top_up_settle_clears_the_gauge() {
     let task = tokio::spawn(async move {
         let unconfirmed = unread_top_up();
         let err = anyhow::anyhow!("await topUp receipt").context(unconfirmed);
-        settle_unconfirmed_top_up(&handles, TOPPED, U256::from(TOP_UP), unconfirmed, &err).await
+        settle_unconfirmed_top_up(
+            &handles,
+            TOPPED,
+            U256::from(TOP_UP),
+            U256::from(ROW_DEPOSIT),
+            unconfirmed,
+            &err,
+        )
+        .await
     });
 
     tokio::time::sleep(TOPUP_RESOLVE_INTERVAL * 3).await;
@@ -4986,45 +5023,67 @@ async fn an_aborted_top_up_settle_clears_the_gauge() {
     assert_eq!(topup_unresolved(&metrics), 0, "the gauge is cleared");
 }
 
-/// A row replaced while the `topUp` settles does not hide the escrow: the
-/// deposit growth is read against the row as it stood when the settle began,
-/// and the credit that then fails is escrowed-and-untracked, naming the nonce
-/// and block it was read at.
+/// A row replaced or dropped while the `topUp` settles does not hide the
+/// escrow: the deposit growth is read against the deposit the `topUp` was sized
+/// at, and the credit that then fails is escrowed-and-untracked. Its error names
+/// the nonce and block it was read at, and the commands that recover the pool.
+/// When the `topUp` escrowed nothing, no fresh one is sent for a pool the store
+/// no longer tracks, and nothing is reported as escrowed.
 #[tokio::test(start_paused = true)]
-async fn a_row_replaced_mid_settle_leaves_the_escrow_untracked() {
+async fn a_row_gone_mid_settle_leaves_only_an_escrow_untracked() {
     let owner = Address::repeat_byte(1);
-    let store = store_tracking(owner, TOPPED);
-    let (svc, asserter, shared) = spawn_hashless_top_up(&store, owner, TopUpFunder::Refill).await;
+    for (replaced, escrowed) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("replaced={replaced} escrowed={escrowed}");
+        let store = store_tracking(owner, TOPPED);
+        let (svc, asserter, shared) =
+            spawn_hashless_top_up(&store, owner, TopUpFunder::Refill).await;
 
-    store
-        .record(&BuyerPoolState::new(
-            PoolId::repeat_byte(0xBB),
-            DEPLOYMENT,
-            owner,
-            Address::repeat_byte(2),
-            U256::from(ROW_DEPOSIT),
-        ))
-        .unwrap();
-    push(
-        &asserter,
-        vec![
-            Reply::Block(100),
-            Reply::Nonce(6),
-            deposit_reply(owner, ROW_DEPOSIT + TOP_UP),
-        ],
-    );
-    let err = tokio::time::timeout(SETTLE_TEST_BOUND, shared)
-        .await
-        .expect("the topUp settles")
-        .unwrap_err();
+        if replaced {
+            store
+                .record(&row_with_spend(owner, PoolId::repeat_byte(0xBB), 0))
+                .unwrap();
+        } else {
+            store.forget(DEPLOYMENT, owner).unwrap();
+        }
+        let row = store.get_by_owner(DEPLOYMENT, owner).unwrap();
+        let mut replies = vec![Reply::Block(100), Reply::Nonce(6)];
+        if escrowed {
+            replies.push(deposit_reply(owner, ROW_DEPOSIT + TOP_UP));
+        } else {
+            // The settle's read, and the one before a fresh `topUp`.
+            replies.push(deposit_reply(owner, ROW_DEPOSIT));
+            replies.push(deposit_reply(owner, ROW_DEPOSIT));
+        }
+        push(&asserter, replies);
+        let err = tokio::time::timeout(SETTLE_TEST_BOUND, shared)
+            .await
+            .expect("the topUp settles")
+            .unwrap_err();
 
-    assert!(err.downcast_ref::<EscrowedUntracked>().is_some(), "{err:#}");
-    assert!(
-        format!("{err:#}").contains("nonce 5 spent at block 100"),
-        "{err:#}"
-    );
-    assert_eq!(counter(&svc.metrics, "decdn_buyer_topup_ok_total"), 0);
-    assert_eq!(counter(&svc.metrics, "decdn_buyer_topup_failure_total"), 1);
+        assert!(asserter.read_q().is_empty(), "{case}: every read was made");
+        assert_eq!(
+            err.downcast_ref::<EscrowedUntracked>().is_some(),
+            escrowed,
+            "{case}: {err:#}"
+        );
+        let text = format!("{err:#}");
+        assert!(text.contains("no longer tracks"), "{case}: {text}");
+        if escrowed {
+            let close = format!("decdn pool close --pool-id {TOPPED}");
+            assert!(
+                text.contains("nonce 5 spent at block 100"),
+                "{case}: {text}"
+            );
+            assert!(text.contains(&close), "{case}: {text}");
+        }
+        assert_eq!(
+            store.get_by_owner(DEPLOYMENT, owner).unwrap(),
+            row,
+            "{case}"
+        );
+        assert_eq!(counter(&svc.metrics, "decdn_buyer_topup_ok_total"), 0);
+        assert_eq!(counter(&svc.metrics, "decdn_buyer_topup_failure_total"), 1);
+    }
 }
 
 // ---- a transaction is sent only after the store took a write -----------
@@ -5035,7 +5094,7 @@ fn refusing_writes(row: Option<&BuyerPoolState>) -> Arc<dyn BuyerPoolStore> {
     if let Some(row) = row {
         inner.record(row).unwrap();
     }
-    Arc::new(WriteOnlyFault(inner, SeedAnswer::Fault))
+    Arc::new(WriteOnlyFault(inner, SeedAnswer::Fault, Arc::default()))
 }
 
 /// Run `svc`'s funding task to its end, if one is in flight.
@@ -5112,6 +5171,107 @@ async fn a_store_that_refuses_writes_sends_no_recovery_top_up() {
         .expect_err("the store refuses the write");
     assert!(format!("{err:#}").contains("disk full"), "{err:#}");
     assert!(err.downcast_ref::<EscrowedUntracked>().is_none(), "{err:#}");
+}
+
+/// What an error says to do about a store that refused a write.
+const FIX_THE_STORE: &str = "fix the store's disk and restart the node";
+
+/// A store that takes the write before a `topUp` and refuses the credit after it
+/// costs that one `topUp`. The next step writes first, so it sends nothing while
+/// the store refuses. Once the store takes writes, a step credits the deposit
+/// once and sends nothing. Each error says how to repair the store.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_refuses_the_credit_costs_one_top_up() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+    use std::sync::atomic::Ordering;
+
+    let owner = Address::repeat_byte(1);
+    let writes = Arc::new(std::sync::atomic::AtomicU32::new(1));
+    let inner = MemoryBuyerPoolStore::new();
+    inner
+        .record(&row_with_spend(owner, TOPPED, ROW_SPEND))
+        .unwrap();
+    let store: Arc<dyn BuyerPoolStore> = Arc::new(WriteOnlyFault(
+        inner,
+        SeedAnswer::Fault,
+        Arc::clone(&writes),
+    ));
+    let after = pool_holding(owner, ROW_DEPOSIT + ROW_SPEND, 0);
+    let rpc = ScriptedRpc::mined(scripted_top_up(owner, ROW_SPEND)).answering_calls([
+        pool_holding(owner, ROW_DEPOSIT, 0),
+        after.clone(),
+        after,
+    ]);
+    let svc = scripted_service(&rpc, Arc::clone(&store), owner);
+
+    let err = format!("{:#}", step(&svc).await.expect_err("the credit is refused"));
+    assert!(err.contains("not credited"), "{err}");
+    assert!(err.contains(FIX_THE_STORE), "{err}");
+    let err = format!("{:#}", step(&svc).await.expect_err("the store refuses"));
+    assert!(err.contains("no topUp is sent"), "{err}");
+    assert!(err.contains(FIX_THE_STORE), "{err}");
+    assert_eq!(sent_top_ups(&rpc), vec![ROW_SPEND]);
+    assert_eq!(row_deposit(&store, owner), Some(U256::from(ROW_DEPOSIT)));
+
+    writes.store(u32::MAX, Ordering::SeqCst);
+    let deposit = U256::from(ROW_DEPOSIT + ROW_SPEND);
+    assert_eq!(
+        step(&svc).await.expect("the store takes writes"),
+        Recovery::ToppedUp(deposit)
+    );
+    assert_eq!(sent_top_ups(&rpc), vec![ROW_SPEND], "no second topUp");
+    assert_eq!(row_deposit(&store, owner), Some(deposit), "credited once");
+    assert!(rpc.calls_drained(), "each step read the pool");
+}
+
+/// A deposit on chain that the store does not record is logged under the words
+/// the runbook tells an operator to search for: an adopted pool whose row the
+/// store refuses, and an open that lands with no row in the store.
+#[tokio::test(start_paused = true)]
+async fn an_untracked_pool_is_logged_as_escrowed_and_untracked() {
+    use alloy::sol_types::SolValue;
+
+    let owner = Address::repeat_byte(1);
+    let log = CapturedLog::default();
+    let take =
+        |log: &CapturedLog| String::from_utf8(std::mem::take(&mut *log.0.lock().unwrap())).unwrap();
+    let sink = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || sink.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let contract = mocked_pool_contract(vec![
+        vec![TOPPED].abi_encode().into(),
+        pool_holding(owner, ROW_DEPOSIT, 0),
+    ]);
+    let reconciled = bootstrap_reconcile(
+        &contract,
+        DEPLOYMENT,
+        &refusing_writes(None),
+        owner,
+        Address::repeat_byte(2),
+        &metrics(),
+    )
+    .await;
+    assert_eq!(reconciled, Reconciled::Unrecorded(TOPPED));
+    let text = take(&log);
+    assert!(text.contains("ESCROWED AND UNTRACKED"), "{text}");
+
+    let svc = mocked_service_on(
+        bare_pool_contract(script(vec![])),
+        Arc::new(MemoryBuyerPoolStore::new()),
+        signer(),
+        owner,
+    );
+    let landed: BoxFuture<'static, OpenOutcome> = Box::pin(std::future::ready(Ok(())));
+    *svc.open_in_flight.lock().unwrap() = Some(landed.shared());
+    svc.discovery_ctx(Duration::from_secs(1))
+        .await
+        .expect_err("no row to pay from");
+    let text = take(&log);
+    assert!(text.contains("ESCROWED AND UNTRACKED"), "{text}");
 }
 
 /// An open proves that the store takes a write before it sends, so misses on a
@@ -5550,6 +5710,52 @@ async fn a_pool_that_reads_twice_in_vain_settles_only_without_a_shortfall() {
     }
 }
 
+/// A read that shows less than the row holds lags. The row sizes the step: it
+/// sends no more than the row lacks, and nothing when the row lacks nothing. The
+/// row's deposit never goes down.
+#[tokio::test(start_paused = true)]
+async fn a_read_below_the_row_leaves_the_row_and_the_top_up() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    let owner = Address::repeat_byte(1);
+    for (spent, sent) in [(ROW_SPEND, vec![ROW_SPEND]), (1, vec![])] {
+        let store = store_with(&row_with_spend(owner, TOPPED, spent));
+        let rpc = ScriptedRpc::mined(scripted_top_up(owner, ROW_SPEND))
+            .answering_calls([pool_holding(owner, ROW_DEPOSIT - 4_000_000, 0)]);
+        let svc = scripted_service(&rpc, Arc::clone(&store), owner);
+        let deposit = U256::from(ROW_DEPOSIT + sent.iter().sum::<u64>());
+        assert_eq!(
+            step(&svc).await.expect("the pool is open"),
+            Recovery::ToppedUp(deposit),
+            "spent {spent}"
+        );
+        assert_eq!(sent_top_ups(&rpc), sent, "spent {spent}");
+        assert_eq!(row_deposit(&store, owner), Some(deposit), "spent {spent}");
+    }
+}
+
+/// A zero working deposit turns the node's funding off: a step on an overdrawn
+/// pool sends nothing and says that it cannot fund.
+#[tokio::test(start_paused = true)]
+async fn a_zero_working_deposit_funds_nothing() {
+    use decdn_incentive::test_rpc::ScriptedRpc;
+
+    const OVERDRAFT: u64 = 500_000;
+
+    let owner = Address::repeat_byte(1);
+    let rpc = ScriptedRpc::mined(scripted_top_up(owner, OVERDRAFT))
+        .answering_calls([pool_holding(owner, ROW_DEPOSIT, 0)]);
+    let store = store_with(&row_with_spend(owner, TOPPED, ROW_DEPOSIT + OVERDRAFT));
+    let mut svc = scripted_service(&rpc, store, owner);
+    svc.working_deposit = U256::ZERO;
+    let stepped = step(&svc).await;
+    assert_eq!(sent_top_ups(&rpc), Vec::<u64>::new());
+    assert_eq!(
+        stepped.expect("the step sends nothing"),
+        Recovery::Unavailable
+    );
+}
+
 /// A `getPool` that never answers counts as a failed read once its bound
 /// passes: the step reads again, and the answer decides.
 #[tokio::test(start_paused = true)]
@@ -5780,6 +5986,26 @@ async fn a_pool_with_no_record_is_replaced_after_a_second_read() {
         assert!(rpc.calls_drained(), "the pool was read twice");
         assert_eq!(sent_top_ups(&rpc), Vec::<u64>::new());
     }
+}
+
+/// One read that shows no record proves nothing when the second read fails: the
+/// step fails, and no pool is opened in place of one that may be live.
+#[tokio::test(start_paused = true)]
+async fn a_missing_record_with_no_second_read_replaces_nothing() {
+    let owner = Address::repeat_byte(1);
+    let replies = vec![
+        Reply::Call(pool_holding(Address::ZERO, 0, 0)),
+        // The second read, and its one retry.
+        Reply::Fault,
+        Reply::Fault,
+    ];
+    let (svc, asserter) = step_service(owner, ROW_SPEND, replies);
+    script_replacement(&svc, owner, PoolId::repeat_byte(0x6B));
+    let err = step(&svc).await.expect_err("nothing is known of the pool");
+    assert!(err.downcast_ref::<PoolNotOpen>().is_none(), "{err:#}");
+    assert!(asserter.read_q().is_empty(), "every read was made");
+    let row = svc.store.get_by_owner(DEPLOYMENT, owner).unwrap();
+    assert_eq!(row, Some(row_with_spend(owner, TOPPED, ROW_SPEND)));
 }
 
 /// Assert that a recovery step on `svc` fails when the chain twice shows no

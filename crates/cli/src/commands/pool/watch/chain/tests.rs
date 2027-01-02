@@ -262,6 +262,7 @@ fn a_top_up_error_keeps_its_markers_but_not_the_url() {
 
     let closed = anyhow::Error::new(chain(&[REQWEST]))
         .context("re-send topUp at nonce 7")
+        .context("topUp reverted PoolNotOpen")
         .context(PoolNotOpen);
     let err = redacted_top_up("top up 0x11".to_owned(), &closed);
     assert!(err.downcast_ref::<PoolNotOpen>().is_some());
@@ -270,7 +271,8 @@ fn a_top_up_error_keeps_its_markers_but_not_the_url() {
     assert!(!shown.contains("rpc.example"), "{shown}");
     assert_eq!(
         shown,
-        format!("top up 0x11: {PoolNotOpen}: re-send topUp at nonce 7: error sending request")
+        "top up 0x11: the pool accepts no funds: topUp reverted PoolNotOpen: re-send topUp at \
+         nonce 7: error sending request"
     );
 
     let plain = redacted_top_up("top up 0x11".to_owned(), &anyhow::anyhow!("{REQWEST}"));

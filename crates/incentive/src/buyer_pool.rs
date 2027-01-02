@@ -669,9 +669,10 @@ pub trait BuyerPoolStore: Send + Sync {
     /// Commit one durable write that changes no pool row, lane or salt, and
     /// report whether the store accepted it.
     ///
-    /// A caller runs this before it sends an `openPool`. The open has no row
-    /// to write until it mines, so this is how the caller learns beforehand
-    /// whether the store can record the pool. The write MUST change stored
+    /// The node's open task runs this before it sends an `openPool`. The open has
+    /// no row to write until it mines, so this is how the task learns beforehand
+    /// whether the store can record the pool. The opens of the client and the CLI
+    /// do not run it. The write MUST change stored
     /// bytes, so that the commit reaches the disk, and MUST be durable before
     /// returning `Ok`. No other method of this trait sees it.
     ///

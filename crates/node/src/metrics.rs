@@ -961,18 +961,20 @@ pub struct DecdnMetrics {
     /// healthy signal of the auto-refill path. Operator-visible name:
     /// `decdn_buyer_topup_ok_total`.
     pub buyer_topup_ok: Counter,
-    /// Background low-water top-ups (#1146) that did NOT cleanly land: the pool read
-    /// or the buyer-store write that precedes every `topUp` failed (nothing was
-    /// sent), the standing allowance re-approval failed, the `topUp` submission/receipt errored or
-    /// reverted, OR the `topUp` landed on-chain but the local pool row vanished
-    /// or rotated during the RPC, or the credit itself faulted (escrowed-but-untracked
-    /// — `fund_pool` logs the tx at error!, and a later funding task credits it). Folding the untracked case in here — rather than
-    /// counting it as `buyer_topup_ok` — means an operator alerting on this metric
-    /// sees stranded deposits. The refill is best-effort (the pool is simply left
-    /// un-topped), but a sustained rate means the node's pool is not being refilled
-    /// and pull-through to every provider degrades as its deposit drains (check the
-    /// gas wallet / RPC / USDC balance). Operator-
-    /// visible name: `decdn_buyer_topup_failure_total`.
+    /// Funding tasks that failed, of the low-water refill and of the funding
+    /// recovery step alike. Most sent nothing or escrowed nothing: the pool did not
+    /// read while its row shows a shortfall, it is not open or reads as another
+    /// owner's, the chain shows no record of it, the buyer store refused the write
+    /// that precedes every `topUp` or no longer tracks the pool, the `approve`
+    /// failed, or the `topUp` failed or reverted. Also counted: a `topUp` that
+    /// escrowed and could not be credited to the local pool row, and a task that
+    /// died, whose `topUp` may have escrowed. Both log `ESCROWED AND UNTRACKED`
+    /// at error, so an operator alerting on this metric sees stranded deposits.
+    /// A sustained rate means the node's pool is not being funded, and
+    /// pull-through to every provider degrades as its deposit drains. Check the
+    /// RPC, the wallet's gas and USDC, and the buyer store: after a refused write,
+    /// free its disk and restart the node. Operator-visible name:
+    /// `decdn_buyer_topup_failure_total`.
     pub buyer_topup_failure: Counter,
     /// Funding `topUp`s whose nonce was spent with nothing escrowed, which the
     /// funding task answers with a fresh `topUp` (#2721). The node's seller
@@ -1412,15 +1414,21 @@ pub struct DecdnMetrics {
     /// routine traffic cannot hide it.
     pub node_pull_recovery_step: Counter,
     /// `decdn_node_pull_recovery_step_refused_total` (#1530): a fill's funding
-    /// recovery step had no way to fund the next pass: the working deposit is
-    /// zero (funding off), the top-up landed nothing, the funding
-    /// transaction failed (allowance, revert, RPC, or a mined `topUp` the local
-    /// pool row could not credit), or the top-up slot is held for an
-    /// unconfirmed `topUp` (`decdn_buyer_topup_unresolved` reads 1, and no
-    /// transaction is sent), or the top-up slot holds a `topUp` for another
-    /// pool (no transaction is sent).
+    /// recovery step failed, or had no way to fund the next pass. A step that finds
+    /// the pool needs nothing counts on `decdn_node_pull_recovery_step_total`
+    /// instead. The causes:
     ///
-    /// A failed funding transaction also ticks `decdn_buyer_topup_failure_total`.
+    /// - The working deposit is zero (funding off), or no pool is tracked.
+    /// - The step's funding task failed, or a sibling's that it waited for did. The
+    ///   task also ticks `decdn_buyer_topup_failure_total`, which lists its causes.
+    /// - The replacement of a closed pool failed, which also ticks
+    ///   `decdn_node_pull_pool_open_failures_total`.
+    /// - The top-up slot is held for an unconfirmed `topUp`
+    ///   (`decdn_buyer_topup_unresolved` reads 1) or holds a `topUp` for another
+    ///   pool. No transaction is sent.
+    ///
+    /// Check the RPC, the wallet's gas and USDC, and the buyer store: after a
+    /// refused write, free its disk and restart the node.
     pub node_pull_recovery_step_refused: Counter,
     /// `decdn_node_pull_through_timeouts_total` (#831): cache-miss pull-through
     /// attempts the delivery handler abandoned at its deadline. Distinguishes a
@@ -3006,14 +3014,10 @@ recorders! {
     /// `info!` in `spawn_refill_if_low`.
     buyer_topup_ok => buyer_topup_ok.inc();
 
-    /// A background low-water top-up (#1146) did not cleanly land — the pool read or
-    /// the store write before the `topUp` failed, the allowance re-approval or the `topUp` submit/receipt errored or reverted, OR the `topUp`
-    /// landed on-chain but the local row vanished/rotated during the RPC
-    /// (`DepositOutcome::UnknownPool` / `PoolMismatch`, i.e. escrowed-but-
-    /// untracked). Folding the untracked case in here keeps stranded deposits
-    /// visible on this counter. Best-effort, so the pool is left un-topped; pairs
-    /// with the `warn!` (or `top_up`'s own error!/warn!) around the call in
-    /// `spawn_refill_if_low`.
+    /// A funding task of the low-water refill or the recovery step failed: it sent
+    /// nothing, its `topUp` escrowed nothing, or its `topUp` escrowed, or may have
+    /// escrowed, and the local row was not credited. Pairs with the `warn!` or
+    /// `error!` of the site that calls it.
     buyer_topup_failure => buyer_topup_failure.inc();
 
     /// A funding `topUp`'s nonce was spent with nothing escrowed, and the

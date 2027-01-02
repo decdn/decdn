@@ -584,6 +584,11 @@ diagnostic.
    normally from a node host but leave the daemon's row alone — they cannot
    write a store the daemon holds — and say so.
 
+   The daemon's own reclaim sweep reads only the pool its store tracks. Once a
+   funding recovery step or a restart replaces a closing pool, run `reclaim` for
+   it yourself. The startup warning does not name it, because it is no longer
+   open: `pool list --all` does.
+
    If you closed the pool the daemon was using, restart `decdn-node`. Its
    bootstrap checks the tracked pool against the chain's open set, drops a row
    whose pool is no longer open, and adopts or opens a replacement
@@ -598,8 +603,9 @@ diagnostic.
    individually — `pool list --config /etc/decdn/node.toml --all` is how you find their ids, and it is allowed
    there because it sends no transaction and writes no pool record.
 5. Lanes on an adopted pool resume from their on-chain watermark, so a provider
-   still holding an unredeemed voucher is briefly ahead of the node and rejects
-   its first vouchers. That clears on the provider's next redemption; no action.
+   still holding an unredeemed voucher is ahead of the node and rejects its next
+   voucher. The rejection carries the last voucher the provider holds, and the
+   node checks its own signature on it and resumes from there; no action.
 
 **`decdn_buyer_pool_open_unresolved` at 1 means the node holds its pool open for
 an `openPool` it could not confirm.** The submit returned no tx hash (the send
@@ -634,9 +640,10 @@ all refuse it `Unfunded` fails fast instead of waiting out its deadline. A step
 that joined the `topUp` before the settle began, during its receipt wait, still
 waits for the outcome. The node re-reads the chain every 5 s. A receipt, or the
 account's nonce passing the `topUp`'s, ends the wait and credits what escrowed.
-A re-send that shows the pool closed also ends it, and the recovery step then
-opens a new pool. A nonce that no transaction holds gets a fresh `topUp` at that
-same nonce, so at most one of them escrows. `still holding the top-up slot for an
+A re-send that the pool refuses also ends it, once one block shows the nonce
+unspent and the pool closing or closed. A recovery step then opens a new pool if
+another read still shows that. A nonce that no transaction holds gets a fresh
+`topUp` at that same nonce, so at most one of them escrows. `still holding the top-up slot for an
 unconfirmed topUp` repeats every minute with the elapsed time and the last thing
 the chain said. A gauge that stays at 1 means the RPC cannot answer, a pending
 transaction from this key holds the `topUp`'s nonce or an earlier one, or every
@@ -666,8 +673,10 @@ meanwhile: a refill or a recovery step fails with `the buyer store refused a
 write, so no topUp is sent`, and a miss that needs a pool fails with `the buyer
 pool store refuses writes, so this node opens no pool`. Free the disk under
 `identity.data_dir`, then restart `decdn-node`. The next refill or recovery step
-credits an untracked `topUp`. The startup reconciliation adopts an untracked pool
-if the store tracks none, or one that the chain shows closed. If the store tracks
+credits an untracked `topUp` while the store still tracks its pool. If the store
+tracks another pool by then, close and reclaim the pool of that `topUp` by its id.
+The startup reconciliation adopts an untracked pool if the store tracks none, or
+one that the chain shows closing or closed. If the store tracks
 a pool that the chain does not list, nothing is adopted or named as stranded:
 find the untracked pool with
 `decdn pool list --config /etc/decdn/node.toml --all`, and move the buyer store
@@ -696,9 +705,9 @@ way out is to move the buyer store aside:
 has used, with what it signed away on each lane. The deposits and the redeemed
 amounts come back from the chain with the pool. What is lost is the record of
 vouchers that the providers have not redeemed yet: a lane resumes from its
-on-chain watermark, so such a provider rejects the first vouchers until it
-redeems. A node that accepts several payment pools also forgets which one it
-bought through, and can use another one. Its pool on the old one then stays
+on-chain watermark, so such a provider rejects the next voucher. The rejection
+carries the last voucher it holds, and the node resumes from that. A node that
+accepts several payment pools also forgets which one it bought through, and can use another one. Its pool on the old one then stays
 unused, with its deposit.
 
 ## Refusing paying clients (insufficient deposit)

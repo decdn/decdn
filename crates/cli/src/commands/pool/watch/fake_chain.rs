@@ -215,6 +215,7 @@ impl PoolChain for FakePool {
             return Err(
                 anyhow::anyhow!("server returned an error response: execution reverted")
                     .context("submit topUp")
+                    .context("topUp reverted PoolNotOpen")
                     .context(PoolNotOpen),
             );
         }
@@ -264,7 +265,10 @@ impl PoolChain for FakePool {
         let at = format!("re-send topUp at nonce {nonce}");
         let reverted = || anyhow::anyhow!("server returned an error response: execution reverted");
         match *self.resend_failure.lock().unwrap() {
-            Some(ResendFailure::PoolNotOpen) => Err(reverted().context(at).context(PoolNotOpen)),
+            Some(ResendFailure::PoolNotOpen) => Err(reverted()
+                .context(at)
+                .context("topUp reverted PoolNotOpen")
+                .context(PoolNotOpen)),
             Some(ResendFailure::AllowanceShort) => {
                 Err(reverted().context(at).context(AllowanceShortfall))
             }

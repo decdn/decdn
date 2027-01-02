@@ -1424,12 +1424,14 @@ impl std::fmt::Display for TopUpUnconfirmed {
 #[error("the wallet holds too little USDC to top up the pool")]
 pub struct WalletShortfall;
 
-/// Typed marker on a [`top_up`] error whose gas estimate reverted
-/// `PoolNotOpen`: the pool is `Closing` or `Closed`, so it accepts no funds and
-/// is never reopened. The funding recovery step opens a new pool instead (ADR
-/// 003 § Funding recovery).
+/// Typed marker on an error that says the pool accepts no funds. [`top_up`] and
+/// [`send_top_up_at`] give it when the gas estimate of a `topUp` reverts
+/// `PoolNotOpen`. The node also gives it, with nothing sent, when it reads the
+/// pool as `Closing` or `Closed`, or finds no on-chain record of it. The error
+/// under the marker says which. The funding recovery step opens a new pool
+/// instead (ADR 003 § Funding recovery).
 #[derive(Debug, Clone, Copy, thiserror::Error)]
-#[error("topUp reverted PoolNotOpen: the pool is closing or closed")]
+#[error("the pool accepts no funds")]
 pub struct PoolNotOpen;
 
 /// Whether `pool_id` still accepts funds: the gas estimate of a one-unit
@@ -1440,7 +1442,7 @@ pub struct PoolNotOpen;
 /// When that read fails too, the pool reads as open, and the warning names
 /// both failures.
 ///
-/// The funding recovery step checks this when it adds nothing to the pool: a
+/// A client's funding recovery step checks this when it adds nothing to the pool: a
 /// pool that needs no top-up but is `Closing` or `Closed` still needs a
 /// replacement.
 pub async fn pool_accepts_funds<P: Provider + Clone>(
@@ -1543,7 +1545,9 @@ fn top_up_submit_error(err: alloy::contract::Error, context: impl Into<String>) 
     if allowance_short {
         submit_err.context(AllowanceShortfall)
     } else if not_open {
-        submit_err.context(PoolNotOpen)
+        submit_err
+            .context("topUp reverted PoolNotOpen")
+            .context(PoolNotOpen)
     } else {
         submit_err
     }

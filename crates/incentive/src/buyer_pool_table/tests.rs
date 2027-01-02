@@ -1334,6 +1334,60 @@ impl redb::StorageBackend for FillingBackend {
     }
 }
 
+/// A `redb` database on a [`FillingBackend`], and the switch that fills it.
+fn filling_db() -> anyhow::Result<(Database, std::sync::Arc<std::sync::atomic::AtomicBool>)> {
+    let full = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let db = Database::builder().create_with_backend(FillingBackend {
+        inner: redb::backends::InMemoryBackend::new(),
+        full: std::sync::Arc::clone(&full),
+    })?;
+    Ok((db, full))
+}
+
+/// An `add_deposit` of zero is the first write on a disk that is full, and it
+/// fails: it reaches the disk although the row does not change.
+#[test]
+fn a_zero_credit_alone_fails_on_a_full_disk() -> anyhow::Result<()> {
+    let (db, full) = filling_db()?;
+    let table = tbl(&db);
+    let row = sample_state();
+    table.record(&row)?;
+    full.store(true, std::sync::atomic::Ordering::SeqCst);
+    anyhow::ensure!(matches!(
+        table.add_deposit(DEPLOYMENT, row.owner, row.pool_id, U256::ZERO),
+        Err(StoreError::Backend(_))
+    ));
+    Ok(())
+}
+
+/// A file whose pool table or owner index does not open could not record an
+/// opened pool, so `confirm_writable` fails on it and commits no probe.
+#[test]
+fn confirm_writable_fails_when_a_pool_table_does_not_open() -> anyhow::Result<()> {
+    use redb::TableHandle;
+
+    for name in [BUYER_POOL_TABLE.name(), BUYER_OWNER_INDEX_TABLE.name()] {
+        let (_dir, db) = db()?;
+        // The same name with other types: `redb` refuses to open it as ours.
+        let other: TableDefinition<'_, u64, u64> = TableDefinition::new(name);
+        let write_txn = db.begin_write()?;
+        write_txn.open_table(other)?.insert(1, 1)?;
+        write_txn.commit()?;
+        anyhow::ensure!(
+            matches!(tbl(&db).confirm_writable(), Err(StoreError::Backend(_))),
+            "{name}: the probe must fail"
+        );
+        anyhow::ensure!(
+            matches!(
+                db.begin_read()?.open_table(WRITE_PROBE_TABLE),
+                Err(redb::TableError::TableDoesNotExist(_))
+            ),
+            "{name}: nothing was committed"
+        );
+    }
+    Ok(())
+}
+
 /// On a disk that fills up, reads keep answering with the last committed row
 /// while both writes a caller checks before it sends a transaction fail:
 /// `confirm_writable`, and an `add_deposit` of zero. They keep failing after
@@ -1343,11 +1397,7 @@ impl redb::StorageBackend for FillingBackend {
 fn a_full_disk_fails_the_writes_that_precede_a_send() -> anyhow::Result<()> {
     use std::sync::atomic::Ordering;
 
-    let full = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let db = Database::builder().create_with_backend(FillingBackend {
-        inner: redb::backends::InMemoryBackend::new(),
-        full: std::sync::Arc::clone(&full),
-    })?;
+    let (db, full) = filling_db()?;
     let table = tbl(&db);
     let row = sample_state();
     table.record(&row)?;
