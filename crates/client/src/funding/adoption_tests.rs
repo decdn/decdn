@@ -2484,6 +2484,9 @@ impl BuyerPoolStore for UnreadableDelegateLanes {
     ) -> Result<decdn_incentive::DepositOutcome, decdn_incentive::StoreError> {
         self.0.add_deposit(d, owner, pool_id, additional)
     }
+    fn confirm_writable(&self) -> Result<(), decdn_incentive::StoreError> {
+        self.0.confirm_writable()
+    }
     fn delegate_lanes(
         &self,
         _deployment: Deployment,
@@ -3180,6 +3183,10 @@ impl BuyerPoolStore for StoreFaults {
                 credited
             }
         }
+    }
+    fn confirm_writable(&self) -> Result<(), decdn_incentive::StoreError> {
+        self.note_write();
+        self.inner.confirm_writable()
     }
     fn delegate_lanes(
         &self,

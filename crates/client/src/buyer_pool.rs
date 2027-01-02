@@ -878,7 +878,7 @@ pub fn opened_from_receipt(
             %owner,
             %deposit,
             "openPool mined but its PoolOpened event is missing from the receipt logs; \
-             the deposit is escrowed on-chain but UNTRACKED — reconcile manually against the tx"
+             the deposit is ESCROWED AND UNTRACKED — reconcile manually against the tx"
         );
         return Err(escrowed_but_untracked(
             "buyer pool opened",
@@ -1424,12 +1424,14 @@ impl std::fmt::Display for TopUpUnconfirmed {
 #[error("the wallet holds too little USDC to top up the pool")]
 pub struct WalletShortfall;
 
-/// Typed marker on a [`top_up`] error whose gas estimate reverted
-/// `PoolNotOpen`: the pool is `Closing` or `Closed`, so it accepts no funds and
-/// is never reopened. The funding recovery step opens a new pool instead (ADR
-/// 003 § Funding recovery).
+/// Typed marker on an error that says the pool accepts no funds. [`top_up`] and
+/// [`send_top_up_at`] give it when the gas estimate of a `topUp` reverts
+/// `PoolNotOpen`. The node also gives it, with nothing sent, when it reads the
+/// pool as `Closing` or `Closed`, or finds no on-chain record of it. The error
+/// under the marker says which. The funding recovery step opens a new pool
+/// instead (ADR 003 § Funding recovery).
 #[derive(Debug, Clone, Copy, thiserror::Error)]
-#[error("topUp reverted PoolNotOpen: the pool is closing or closed")]
+#[error("the pool accepts no funds")]
 pub struct PoolNotOpen;
 
 /// Whether `pool_id` still accepts funds: the gas estimate of a one-unit
@@ -1440,7 +1442,7 @@ pub struct PoolNotOpen;
 /// When that read fails too, the pool reads as open, and the warning names
 /// both failures.
 ///
-/// The funding recovery step checks this when it adds nothing to the pool: a
+/// A client's funding recovery step checks this when it adds nothing to the pool: a
 /// pool that needs no top-up but is `Closing` or `Closed` still needs a
 /// replacement.
 pub async fn pool_accepts_funds<P: Provider + Clone>(
@@ -1543,7 +1545,9 @@ fn top_up_submit_error(err: alloy::contract::Error, context: impl Into<String>) 
     if allowance_short {
         submit_err.context(AllowanceShortfall)
     } else if not_open {
-        submit_err.context(PoolNotOpen)
+        submit_err
+            .context("topUp reverted PoolNotOpen")
+            .context(PoolNotOpen)
     } else {
         submit_err
     }
@@ -1803,7 +1807,7 @@ pub fn topped_up_from_receipt(
 ///
 /// Shared by the CLI fetch auto-refill (#1103) and the node's node-to-node reuse
 /// path (#1146), so the refill policy has a single source of truth. The same
-/// fraction is the smallest top-up a client's funding recovery step sends
+/// fraction is the smallest top-up a funding recovery step sends
 /// (`recovery_amount`).
 #[doc(hidden)]
 pub const LOW_WATER_DIVISOR: u64 = 5;
@@ -1839,9 +1843,9 @@ pub fn refill_amount(
     target_deposit.saturating_sub(remaining)
 }
 
-/// Decide how much USDC a client's funding recovery step adds to a pool that has
+/// Decide how much USDC a funding recovery step adds to a pool that has
 /// `remaining` of its deposit left and is overdrawn by `overdraft` (ADR 003 §
-/// Funding recovery).
+/// Funding recovery). A client's step and a node's step both size with it.
 ///
 /// Pure decision (no I/O), like [`refill_amount`]. The shortfall is what the
 /// pool lacks of `working_deposit`, plus the overdraft. A shortfall of at least
@@ -1857,7 +1861,9 @@ pub fn refill_amount(
 /// `M` and the price of one chunk, when `working_deposit` is at least 1.25
 /// times that need
 /// ([`DepositPolicy::working_deposit`](crate::session::DepositPolicy::working_deposit)).
-pub(crate) fn recovery_amount(remaining: U256, overdraft: U256, working_deposit: U256) -> U256 {
+#[must_use]
+#[doc(hidden)]
+pub fn recovery_amount(remaining: U256, overdraft: U256, working_deposit: U256) -> U256 {
     let shortfall = working_deposit
         .saturating_sub(remaining)
         .saturating_add(overdraft);

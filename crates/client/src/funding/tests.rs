@@ -206,6 +206,9 @@ impl BuyerPoolStore for UnreadableSalt {
     ) -> Result<decdn_incentive::DepositOutcome, StoreError> {
         Err(StoreError::Backend("unused".into()))
     }
+    fn confirm_writable(&self) -> Result<(), StoreError> {
+        Err(StoreError::Backend("unused".into()))
+    }
     fn delegate_lanes(
         &self,
         _: Deployment,

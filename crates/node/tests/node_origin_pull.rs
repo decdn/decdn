@@ -12615,7 +12615,7 @@ async fn serve_with_deposit_ceiling(
     // (#1602). Zero for every test but the delivery-speed regression.
     //
     // The completing leg is the one served once a top-up has raised the shared escrow
-    // above its initial ceiling (`top_up_pool_by` raises `deposit` here). The gate keys
+    // above its initial ceiling (`recover_pool` raises `deposit` here). The gate keys
     // on the raised ceiling, not on `req.byte_offset`, so it throttles the post-top-up
     // leg itself, wherever in the blob that leg resumes.
     // `resume_delay.is_zero()` first so the common (un-throttled) case short-circuits

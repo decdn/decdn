@@ -666,6 +666,21 @@ pub trait BuyerPoolStore: Send + Sync {
         additional: U256,
     ) -> Result<DepositOutcome, StoreError>;
 
+    /// Commit one durable write that changes no pool row, lane or salt, and
+    /// report whether the store accepted it.
+    ///
+    /// The node's open task runs this before it sends an `openPool`. The open has
+    /// no row to write until it mines, so this is how the task learns beforehand
+    /// whether the store can record the pool. The opens of the client and the CLI
+    /// do not run it. The write MUST change stored
+    /// bytes, so that the commit reaches the disk, and MUST be durable before
+    /// returning `Ok`. No other method of this trait sees it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`] if the write or fsync fails.
+    fn confirm_writable(&self) -> Result<(), StoreError>;
+
     /// The recorded progress of every lane `signer` holds in `pool_id` on
     /// `deployment`, as `(provider, progress)` pairs ordered by provider.
     ///
@@ -928,6 +943,14 @@ impl BuyerPoolStore for MemoryBuyerPoolStore {
         };
         state.deposit = state.deposit.saturating_add(additional);
         Ok(DepositOutcome::Added(state.deposit))
+    }
+
+    fn confirm_writable(&self) -> Result<(), StoreError> {
+        // A process-local map takes every write its lock admits.
+        self.inner
+            .lock()
+            .map(|_| ())
+            .map_err(|err| StoreError::Backend(format!("memory store mutex poisoned: {err}")))
     }
 
     fn delegate_lanes(

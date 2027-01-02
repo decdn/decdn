@@ -234,6 +234,15 @@ impl ScriptedRpc {
         }
     }
 
+    /// Answer the `eth_call`s received from now on with `calls`, in order. One
+    /// that came before, and found no scripted answer, stays unanswered.
+    pub fn answer_calls(&self, calls: impl IntoIterator<Item = Bytes>) {
+        self.calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(calls);
+    }
+
     /// Fail the next sends in transport with `failures`, in order: each is an
     /// HTTP error with its status and body, as a gateway or a proxy in front
     /// of the RPC answers. A send past the queue answers as it would without
