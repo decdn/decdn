@@ -4,6 +4,7 @@
 //! It owns the client's runtime, payment store and endpoint. A pull's future
 //! is not `Send`, so every one runs on this thread, under `block_on`.
 
+use std::num::NonZeroU64;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -76,6 +77,7 @@ pub(crate) struct Settings {
     pub(crate) data_dir: PathBuf,
     pub(crate) relays: Vec<RelayUrl>,
     pub(crate) max_rate_per_mb: u64,
+    pub(crate) min_throughput_bps: Option<NonZeroU64>,
     pub(crate) deposit: U256,
 }
 
@@ -371,6 +373,7 @@ impl Worker {
         .relays(settings.relays.clone())
         .namespace(job.uri.namespace)
         .max_rate_per_mb(settings.max_rate_per_mb)
+        .min_throughput_bps(settings.min_throughput_bps)
         .observer(Arc::new(Observer::of(job)))
         .build()
         .await

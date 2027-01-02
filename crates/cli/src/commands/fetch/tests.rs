@@ -24,6 +24,7 @@ fn common() -> cli::ClientFetchArgs {
         proxy_warming_rtt_threshold_ms: 150,
         proxy_warming_margin_ms: 30,
         max_sources: 4,
+        min_throughput_bps: None,
         give_up_after_secs: None,
         keystore: None,
         keystore_password_file: None,

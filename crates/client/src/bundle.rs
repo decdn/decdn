@@ -28,6 +28,7 @@
 //! awaits it. Await it in place, or on a `tokio::task::LocalSet`.
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -878,6 +879,7 @@ pub struct BundlePullerBuilder {
     jobs: usize,
     max_lane_streams: usize,
     max_rate_per_mb: u64,
+    min_throughput_bps: Option<NonZeroU64>,
     max_blob_bytes: u64,
     interactive: bool,
     give_up_after: Option<Duration>,
@@ -925,6 +927,7 @@ impl BundlePuller {
             jobs: 4,
             max_lane_streams: 4,
             max_rate_per_mb: decdn_common::config::DEFAULT_MAX_RATE_PER_MB,
+            min_throughput_bps: None,
             max_blob_bytes: 1 << 40,
             interactive: false,
             give_up_after: None,
@@ -1135,6 +1138,18 @@ impl BundlePullerBuilder {
         self
     }
 
+    /// The slowest source to stay with, in content bytes per second. A source
+    /// that runs alone, with less than that over its last 30 s, gives its work
+    /// to another source that can take it, at most once per attempt at a blob.
+    /// A standby or an origin takes it only once the slow source was alone for
+    /// 30 s. It keeps the work when there is none. While the pull as a whole reaches the
+    /// target, this rule is off: the entries of a bundle share one link. A
+    /// stream of one blob is judged alone. None by default.
+    pub const fn min_throughput_bps(mut self, target: Option<NonZeroU64>) -> Self {
+        self.min_throughput_bps = target;
+        self
+    }
+
     /// The largest blob one entry fetches (1 TiB by default).
     pub const fn max_blob_bytes(mut self, bytes: u64) -> Self {
         self.max_blob_bytes = bytes;
@@ -1281,6 +1296,7 @@ impl BundlePullerBuilder {
             nodes: self.nodes,
             discovery,
             max_rate_per_mb: self.max_rate_per_mb,
+            min_throughput_bps: self.min_throughput_bps,
             max_blob_bytes: self.max_blob_bytes,
             deposit,
             namespace_id: namespace_id(self.namespace),

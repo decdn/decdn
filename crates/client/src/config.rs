@@ -10,6 +10,8 @@
 //! The payment interval is deliberately NOT a tunable: it is the fixed protocol
 //! constant [`decdn_protocol::client::CHUNK_BYTES`] (1 MiB, #1676).
 
+use std::num::NonZeroU64;
+
 /// Default [`PullConfig::read_ahead_bytes`]: 16 MiB — sixteen 1 MiB payment
 /// intervals of buffering. Enough to keep a consumer's buffer full without
 /// fetching (and paying for) far past where it might stop reading.
@@ -51,6 +53,11 @@ pub struct PullConfig {
     /// the wide striping a full download does. The `Downloader` runs one lane
     /// per holder instead.
     pub streamer_lane_cap: usize,
+    /// The `Streamer`'s speed target, in content bytes per second, as
+    /// [`crate::Downloader::min_throughput_bps`] describes it. The time the
+    /// stream waits for its reader does not count. `None` by default. The
+    /// `Downloader` ignores it and takes its own.
+    pub min_throughput_bps: Option<NonZeroU64>,
     /// The most USDC (base units) the payer holds as credit at one node across
     /// every signer. The node sends only what a stream has paid for, so this is
     /// the most a node that keeps the credit can take. Converted to bytes at the
@@ -72,6 +79,7 @@ impl PullConfig {
         Self {
             read_ahead_bytes: DEFAULT_READ_AHEAD_BYTES,
             streamer_lane_cap: DEFAULT_STREAMER_LANE_CAP,
+            min_throughput_bps: None,
             pay_ahead_cap: crate::payer_window::DEFAULT_PAY_AHEAD_CAP_MICRO_USDC,
             pay_ahead_divisor: crate::payer_window::DEFAULT_PAY_AHEAD_DIVISOR,
             loss_weight: crate::payer_window::DEFAULT_LOSS_WEIGHT,
@@ -89,6 +97,13 @@ impl PullConfig {
     #[must_use]
     pub const fn with_streamer_lane_cap(mut self, streamer_lane_cap: usize) -> Self {
         self.streamer_lane_cap = streamer_lane_cap;
+        self
+    }
+
+    /// These tunables with `min_throughput_bps` replaced.
+    #[must_use]
+    pub const fn with_min_throughput_bps(mut self, target: Option<NonZeroU64>) -> Self {
+        self.min_throughput_bps = target;
         self
     }
 

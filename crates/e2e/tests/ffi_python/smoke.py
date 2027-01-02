@@ -543,7 +543,7 @@ async def a_client_pays_no_more_than_its_limit(_client):
     assert (error.lowest_quote, error.limit) == (RATE, RATE - 1), error
     assert unpaid.progress().received == 0
     await client.shutdown()
-    client = await open_client(out / "client", max_rate_per_mb=RATE)
+    client = await open_client(out / "client", max_rate_per_mb=RATE, min_throughput_bps=1)
     await client.get(SMALL["uri"], str(out / "cheap.bin"), key.bytes, key.ample).wait()
     await client.shutdown()
 

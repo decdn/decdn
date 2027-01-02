@@ -1047,6 +1047,7 @@ async fn open_puller(
         .jobs(jobs)
         .max_lane_streams(max_lane_streams)
         .max_rate_per_mb(common.max_rate_per_mb)
+        .min_throughput_bps(common.min_throughput_bps)
         .max_blob_bytes(common.max_blob_mb().saturating_mul(1024 * 1024))
         .stop(std::io::stderr().is_terminal(), common.give_up_after())
         .observer(observer)

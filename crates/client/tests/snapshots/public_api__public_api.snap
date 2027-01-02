@@ -66,6 +66,7 @@ pub const fn decdn_client::bundle::BundlePullerBuilder::jobs(self, usize) -> Sel
 pub const fn decdn_client::bundle::BundlePullerBuilder::max_blob_bytes(self, u64) -> Self
 pub const fn decdn_client::bundle::BundlePullerBuilder::max_lane_streams(self, usize) -> Self
 pub const fn decdn_client::bundle::BundlePullerBuilder::max_rate_per_mb(self, u64) -> Self
+pub const fn decdn_client::bundle::BundlePullerBuilder::min_throughput_bps(self, core::option::Option<core::num::nonzero::NonZeroU64>) -> Self
 pub const fn decdn_client::bundle::BundlePullerBuilder::namespace(self, core::option::Option<u64>) -> Self
 pub fn decdn_client::bundle::BundlePullerBuilder::observer(self, alloc::sync::Arc<dyn decdn_client::bundle::BundleObserver>) -> Self
 pub fn decdn_client::bundle::BundlePullerBuilder::receipt_evidence(self, alloc::sync::Arc<decdn_client::receipt::ReceiptEvidence>) -> Self
@@ -224,6 +225,7 @@ pub fn decdn_client::buyer_pool::topped_up_from_receipt(&alloy_rpc_types_eth::tr
 pub mod decdn_client::config
 #[non_exhaustive] pub struct decdn_client::config::PullConfig
 pub decdn_client::config::PullConfig::loss_weight: u64
+pub decdn_client::config::PullConfig::min_throughput_bps: core::option::Option<core::num::nonzero::NonZeroU64>
 pub decdn_client::config::PullConfig::pay_ahead_cap: u64
 pub decdn_client::config::PullConfig::pay_ahead_divisor: u64
 pub decdn_client::config::PullConfig::read_ahead_bytes: u64
@@ -232,6 +234,7 @@ impl decdn_client::config::PullConfig
 pub fn decdn_client::config::PullConfig::apply_pay_ahead(&self)
 pub const fn decdn_client::config::PullConfig::new() -> Self
 pub const fn decdn_client::config::PullConfig::pay_ahead_policy(&self) -> decdn_client::payer_window::PayAheadPolicy
+pub const fn decdn_client::config::PullConfig::with_min_throughput_bps(self, core::option::Option<core::num::nonzero::NonZeroU64>) -> Self
 pub const fn decdn_client::config::PullConfig::with_pay_ahead(self, decdn_client::payer_window::PayAheadPolicy) -> Self
 pub const fn decdn_client::config::PullConfig::with_read_ahead_bytes(self, u64) -> Self
 pub const fn decdn_client::config::PullConfig::with_streamer_lane_cap(self, usize) -> Self
@@ -324,6 +327,7 @@ pub fn decdn_client::downloader::Downloader<P, F>::credentials(self, decdn_clien
 pub fn decdn_client::downloader::Downloader<P, F>::holders(self, alloc::vec::Vec<decdn_client::source_set::Holder>) -> Self
 pub const fn decdn_client::downloader::Downloader<P, F>::max_blob_bytes(self, u64) -> Self
 pub const fn decdn_client::downloader::Downloader<P, F>::max_lanes(self, usize) -> Self
+pub const fn decdn_client::downloader::Downloader<P, F>::min_throughput_bps(self, core::option::Option<core::num::nonzero::NonZeroU64>) -> Self
 pub fn decdn_client::downloader::Downloader<P, F>::new(P, F) -> Self
 pub fn decdn_client::downloader::Downloader<P, F>::recovery(self, alloc::sync::Arc<decdn_client::recovery::RecoveryGate>) -> Self
 impl<P, F> core::fmt::Debug for decdn_client::downloader::Downloader<P, F>
@@ -899,6 +903,7 @@ pub fn decdn_client::downloader::Downloader<P, F>::credentials(self, decdn_clien
 pub fn decdn_client::downloader::Downloader<P, F>::holders(self, alloc::vec::Vec<decdn_client::source_set::Holder>) -> Self
 pub const fn decdn_client::downloader::Downloader<P, F>::max_blob_bytes(self, u64) -> Self
 pub const fn decdn_client::downloader::Downloader<P, F>::max_lanes(self, usize) -> Self
+pub const fn decdn_client::downloader::Downloader<P, F>::min_throughput_bps(self, core::option::Option<core::num::nonzero::NonZeroU64>) -> Self
 pub fn decdn_client::downloader::Downloader<P, F>::new(P, F) -> Self
 pub fn decdn_client::downloader::Downloader<P, F>::recovery(self, alloc::sync::Arc<decdn_client::recovery::RecoveryGate>) -> Self
 impl<P, F> core::fmt::Debug for decdn_client::downloader::Downloader<P, F>
@@ -1010,6 +1015,7 @@ impl core::default::Default for decdn_client::stop::ProgressClock
 pub fn decdn_client::stop::ProgressClock::default() -> Self
 #[non_exhaustive] pub struct decdn_client::PullConfig
 pub decdn_client::PullConfig::loss_weight: u64
+pub decdn_client::PullConfig::min_throughput_bps: core::option::Option<core::num::nonzero::NonZeroU64>
 pub decdn_client::PullConfig::pay_ahead_cap: u64
 pub decdn_client::PullConfig::pay_ahead_divisor: u64
 pub decdn_client::PullConfig::read_ahead_bytes: u64
@@ -1018,6 +1024,7 @@ impl decdn_client::config::PullConfig
 pub fn decdn_client::config::PullConfig::apply_pay_ahead(&self)
 pub const fn decdn_client::config::PullConfig::new() -> Self
 pub const fn decdn_client::config::PullConfig::pay_ahead_policy(&self) -> decdn_client::payer_window::PayAheadPolicy
+pub const fn decdn_client::config::PullConfig::with_min_throughput_bps(self, core::option::Option<core::num::nonzero::NonZeroU64>) -> Self
 pub const fn decdn_client::config::PullConfig::with_pay_ahead(self, decdn_client::payer_window::PayAheadPolicy) -> Self
 pub const fn decdn_client::config::PullConfig::with_read_ahead_bytes(self, u64) -> Self
 pub const fn decdn_client::config::PullConfig::with_streamer_lane_cap(self, usize) -> Self

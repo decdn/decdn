@@ -7691,6 +7691,73 @@ async fn a_stolen_leg_pays_to_the_split_and_the_stealer_pays_for_the_tail() -> a
     Ok(())
 }
 
+/// A slow source's handover lowers its leg's end to what the leg verified,
+/// which can lie behind what it received. The leg pays for at most two chunk
+/// groups past its received bytes from then on, and for nothing when it paid
+/// further ahead before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leg_whose_end_falls_behind_its_received_bytes_stops_paying_ahead() -> anyhow::Result<()>
+{
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use decdn_client::PeerSource;
+    use decdn_client::source::BlobSource as _;
+
+    let group = decdn_bao_range::CHUNK_GROUP_BYTES;
+    let mib: u64 = 1024 * 1024;
+    let payload = vec![0x4Bu8; 8 * 1024 * 1024];
+    let total = u64::try_from(payload.len())?;
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    let (store, signer, deposit) = seeded_store()?;
+    let (target, _server_eth, server_ep, server_task) =
+        spawn_handler_server(cache, store, RATE_PER_MB, 16).await?;
+
+    let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
+    let ctx = pool_context(&client_ep, signer, deposit);
+    let ledger = Arc::new(ctx.new_ledger());
+    let stream_dom = stream_domain();
+    let source = PeerSource::new(
+        &client_ep,
+        target,
+        Arc::new(std::sync::Mutex::new(ctx)),
+        Arc::clone(&ledger),
+        &stream_dom,
+        decdn_protocol::client::NO_NAMESPACE,
+        0,
+        decdn_client::RateCeiling::new(u64::MAX),
+        PullDeadlines::new(Duration::from_secs(10), Duration::from_secs(10), 0)?,
+        None,
+    );
+
+    let range = decdn_bao_range::align_range(0, 4 * mib, total)?;
+    let wire_len = support::bao_wire_len(total, 0, 4 * mib);
+    let end = Arc::new(AtomicU64::new(u64::MAX));
+    let (header, mut reader) = source.open(*hash.as_bytes(), range.clone()).await?;
+    source.stop_at(&mut reader, Arc::clone(&end), &range, header.total_bytes);
+    let read = read_groups(&mut reader, wire_len, mib).await?;
+    let paid_before = ledger.paid_bytes();
+    end.store(read - 128 * 1024, Ordering::SeqCst);
+    // The leg reads on for a while, as one that has not seen its end yet.
+    let more = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_groups(&mut reader, wire_len - read, 4 * group),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("the leg stalled past its lowered end"))??;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    source.stop(reader).await?;
+    let paid = ledger.paid_bytes();
+    anyhow::ensure!(
+        paid <= paid_before.max(U256::from(read + more + 2 * group)),
+        "the leg pays for at most two groups past the {read} + {more} bytes it received: \
+         {paid} after {paid_before}"
+    );
+
+    drop(source);
+    shutdown([server_task], [&client_ep, &server_ep]).await?;
+    Ok(())
+}
+
 /// The per-stream bound on a GAP-scoped leg (`byte_len > 0`), the shape the
 /// gap-driven driver opens through `PeerSource`. One stream carries at most the
 /// cap's worth of content from its own offset, so (a) a leg that starts past the
@@ -17623,6 +17690,7 @@ async fn a_node_that_missed_serves_as_a_standby() -> anyhow::Result<()> {
             pacing: None,
             max_blob_bytes: 0,
             run: None,
+            min_throughput_bps: None,
         },
     )
     .await?;

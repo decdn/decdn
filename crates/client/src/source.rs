@@ -970,6 +970,9 @@ mod doubles {
         /// When set, `fault` fires on the readers that reach it while this
         /// count is above zero, and never again. Shared by clones.
         faults_left: Option<Arc<AtomicU32>>,
+        /// The 0-based index (in call order) of the first open that `fault`
+        /// fires on.
+        fault_from: usize,
         /// When set, the size every header signs in place of the blob's own.
         signed_size: Option<u64>,
         /// Refuse every open whose 0-based index (in call order) lies in the
@@ -1047,6 +1050,9 @@ mod doubles {
         /// A delay before every `read_bytes` of every reader: a source with a
         /// steady delivery rate, on the runtime's clock.
         read_delay: Option<Duration>,
+        /// Once the source has delivered this many wire bytes in all, the
+        /// delay before every read, in place of `read_delay`.
+        slows: Option<(u64, Duration)>,
         /// The cap on bytes held for the blob this source reports to the
         /// driver ([`super::BlobSource::max_blob_size_bytes`]); `0` is none.
         max_blob_size: u64,
@@ -1079,6 +1085,7 @@ mod doubles {
                 outboard: ob.data.into(),
                 fault: None,
                 faults_left: None,
+                fault_from: 0,
                 signed_size: None,
                 refuse_open: None,
                 refuse_blocks: None,
@@ -1094,6 +1101,7 @@ mod doubles {
                 ledger: None,
                 stops: Arc::new(AtomicU32::new(0)),
                 read_delay: None,
+                slows: None,
                 max_blob_size: 0,
             })
         }
@@ -1137,6 +1145,16 @@ mod doubles {
         #[must_use]
         pub(crate) const fn throttled(mut self, per_read: Duration) -> Self {
             self.read_delay = Some(per_read);
+            self
+        }
+
+        #[cfg(test)]
+        /// Sleep `per_read` before every read once the source has delivered
+        /// `after_bytes` in all: a source that starts at one speed and goes on
+        /// at another.
+        #[must_use]
+        pub(crate) const fn slowing_after(mut self, after_bytes: u64, per_read: Duration) -> Self {
+            self.slows = Some((after_bytes, per_read));
             self
         }
 
@@ -1254,6 +1272,16 @@ mod doubles {
             make: impl Fn() -> anyhow::Error + Send + Sync + 'static,
         ) -> Self {
             self.refuse_open = Some((nth..nth.saturating_add(1), Arc::new(make)));
+            self
+        }
+
+        #[cfg(test)]
+        /// Keep [`Self::with_fault_after`]'s fault off the opens before 0-based
+        /// index `first`, in call order: a source that serves well and then
+        /// breaks.
+        #[must_use]
+        pub(crate) const fn faulting_from(mut self, first: usize) -> Self {
+            self.fault_from = first;
             self
         }
 
@@ -1462,6 +1490,7 @@ mod doubles {
                 let mut wire = self.wire_for(&served)?;
                 let mut fault = None;
                 if let Some((after, make)) = &self.fault
+                    && index >= self.fault_from
                     && *after < wire.len()
                     && self.faults_left.as_ref().is_none_or(|left| {
                         left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -1499,6 +1528,7 @@ mod doubles {
                         stall_after: self.stall_after,
                         read_so_far: 0,
                         read_delay: self.read_delay,
+                        slows: self.slows,
                         narrowed: false,
                     },
                 ))
@@ -1592,6 +1622,8 @@ mod doubles {
         read_so_far: u64,
         /// See `ScriptedSource::throttled`.
         read_delay: Option<Duration>,
+        /// See `ScriptedSource::slowing_after`.
+        slows: Option<(u64, Duration)>,
         /// The reader serves a prefix of its range alone
         /// ([`BlobSource::narrow`](crate::BlobSource::narrow)): `finish` stops it.
         narrowed: bool,
@@ -1620,7 +1652,11 @@ mod doubles {
             if let Some(stall) = self.first_read_stall.take() {
                 tokio::time::sleep(stall).await;
             }
-            if let Some(delay) = self.read_delay {
+            let delay = match self.slows {
+                Some((after, slow)) if self.delivered.load(Ordering::SeqCst) >= after => Some(slow),
+                _ => self.read_delay,
+            };
+            if let Some(delay) = delay {
                 tokio::time::sleep(delay).await;
             }
             // A source that delivered a prefix and then wedged: it holds the

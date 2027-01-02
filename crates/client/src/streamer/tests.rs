@@ -1533,3 +1533,42 @@ async fn a_poisoned_outcome_lock_still_carries_the_drives_error() -> anyhow::Res
     );
     Ok(())
 }
+
+/// [`PullConfig::min_throughput_bps`] reaches the fetch under a stream: the
+/// stream moves off a source below the target, and stays without one.
+#[tokio::test(start_paused = true)]
+async fn a_stream_moves_off_a_source_below_its_target() -> anyhow::Result<()> {
+    let blob = payload(12 * 1024 * 1024);
+    for target in [std::num::NonZeroU64::new(1 << 20), None] {
+        let paced = |millis| -> anyhow::Result<_> {
+            let (source, ledger) = paying_source(blob.clone())?;
+            Ok((source.throttled(Duration::from_millis(millis)), ledger))
+        };
+        // 200 KiB/s and 16 MiB/s.
+        let ((slow, slow_ledger), (fast, fast_ledger)) = (paced(80)?, paced(1)?);
+        let sources = StaticSources::new(vec![
+            candidate(slow.clone(), slow_ledger, 1),
+            candidate(fast.clone(), fast_ledger, 2),
+        ])?;
+        let mut holders = sources.holders();
+        if let Some(standby) = holders.last_mut() {
+            standby.role = crate::SourceRole::Standby;
+        }
+        let streamer = Streamer::with_stores(sources, funder(), MemStores::new()).holders(holders);
+        let config = PullConfig::new()
+            .with_read_ahead_bytes(u64::MAX)
+            .with_min_throughput_bps(target);
+        let size = ProvenSize::assume_for_tests(blob.len() as u64);
+        let (mut reader, mut drive) = streamer
+            .open(slow.root(), size, &config, Arc::new(NoCache), stop())
+            .await?;
+        let mut out = Vec::new();
+        drive
+            .alongside(tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut out))
+            .await?;
+        drive.finish().await?;
+        assert!(out == blob, "the stream is the blob");
+        assert_eq!(fast.opened_ranges().is_empty(), target.is_none());
+    }
+    Ok(())
+}

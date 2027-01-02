@@ -342,7 +342,7 @@ fn next_source<P: SourceProvider>(
     if !in_flight.is_empty() {
         return node;
     }
-    node.or_else(|| sources.next_standby(now, deposit, &busy, |_| true))
+    node.or_else(|| sources.next_standby(now, deposit, &busy, &HashSet::new(), |_| true))
         .or_else(|| origin.filter(|_| !sources.nodes_in_play(now, deposit, &busy)))
 }
 

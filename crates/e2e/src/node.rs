@@ -1417,7 +1417,7 @@ impl DaemonLog {
 /// `bytes` as text with every ANSI CSI sequence (`ESC [` … final byte in
 /// `0x40..=0x7E`) removed. Any other ESC is removed on its own, and a CSI left
 /// unterminated at a newline ends there, keeping the newline.
-fn strip_ansi(bytes: &[u8]) -> String {
+pub(crate) fn strip_ansi(bytes: &[u8]) -> String {
     let mut plain = Vec::with_capacity(bytes.len());
     let mut rest = bytes.iter().copied().peekable();
     while let Some(byte) = rest.next() {

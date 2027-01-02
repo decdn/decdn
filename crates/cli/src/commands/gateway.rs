@@ -300,8 +300,9 @@ const PUBLIC_MAX_BLOB_MB: u64 = 10;
 /// [`MAX_QUEUED_PULLS`]. Each pull stripes across up to `--max-sources`
 /// holders, so this also bounds the streams the gateway opens on one node's
 /// connection. A public gateway sees its proxy, not the client, so a
-/// per-client limit belongs on the proxy. A pull has no overall deadline and
-/// no byte-rate floor: a large blob from slow holders is a legitimate pull.
+/// per-client limit belongs on the proxy. A pull has no overall deadline, and
+/// no speed ends it: a large blob from slow holders is a legitimate pull.
+/// `--min-throughput-bps` only moves it to another holder.
 const MAX_PULLS: usize = 16;
 
 /// The most pulls that wait for a slot while every slot runs one. A request

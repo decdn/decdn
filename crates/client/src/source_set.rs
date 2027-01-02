@@ -156,9 +156,9 @@ pub struct LaneRange {
     pub past_end: bool,
     /// The range as the lane picked it holds a chunk outside the coverage of
     /// the lane: the lane took it for its node to serve that part by
-    /// pull-through, as a pending chunk no running lane covers or as a slow-victim steal's
-    /// tail. A `NotFound` for such a range from a discovered partial holder
-    /// counts toward barring that holder from pull-through
+    /// pull-through, as a pending chunk no running lane covers or as what a
+    /// slow source had left. A `NotFound` for such a range from a discovered
+    /// partial holder counts toward barring that holder from pull-through
     /// ([`SourceSet::no_pull_through`]).
     ///
     /// Only a lane built with measured coverage can hold an uncovered range.
@@ -907,13 +907,16 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     /// unless no funding recovery step can come: the step comes only once
     /// every such source is priced out ([`Self::top_up_first`]) and the
     /// origins were asked, so the standby would wait for nothing. An origin
-    /// of last resort never comes before a standby. The caller asks only while
-    /// no source runs or builds.
+    /// of last resort never comes before a standby, nor does a source in
+    /// `resting`, which gave its work away below the speed target. That one can
+    /// serve, so no funding recovery step comes while it rests. The caller
+    /// asks only while no source runs or builds.
     pub(crate) fn next_standby(
         &self,
         now: Instant,
         deposit: U256,
         held_off: &HashSet<Address>,
+        resting: &HashSet<Address>,
         has_work: impl Fn(&Holder) -> bool,
     ) -> Option<Holder> {
         let ordinary = || {
@@ -923,13 +926,15 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
         };
         let cools = |h: &Holder| self.health.cools(h.provider, now);
         let priced_out = |h: &Holder| self.is_unaffordable(h.provider, deposit);
+        let rests = |h: &Holder| resting.contains(&h.provider);
         let no_step = (self.provider.has_origins() && !self.origins_asked)
             || ordinary().any(|h| match h.role {
                 SourceRole::Origin => !cools(h) && !priced_out(h),
-                SourceRole::Node | SourceRole::Standby => cools(h),
+                SourceRole::Node | SourceRole::Standby => cools(h) || rests(h),
             });
-        let comes_first =
-            |h: &Holder| !(h.role == SourceRole::Origin || cools(h) || no_step && priced_out(h));
+        let comes_first = |h: &Holder| {
+            !(h.role == SourceRole::Origin || rests(h) || cools(h) || no_step && priced_out(h))
+        };
         if ordinary().any(comes_first) {
             return None;
         }
@@ -945,24 +950,8 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
         deposit: U256,
         busy: &HashSet<Address>,
     ) -> Option<Holder> {
-        self.holders
-            .iter()
+        self.startable(now, deposit, busy)
             .filter(|h| (h.role == SourceRole::Standby) == standby)
-            .filter(|h| !busy.contains(&h.provider))
-            .filter(|h| h.over_limit.is_none())
-            .filter(|h| !self.declined.contains(&h.provider))
-            .filter(|h| !self.dropped.contains(&h.provider))
-            .filter(|h| {
-                self.build_retry
-                    .get(&h.provider)
-                    .is_none_or(|b| now >= b.next_at)
-            })
-            .filter(|h| {
-                self.start_retry
-                    .get(&h.provider)
-                    .is_none_or(|at| now >= *at)
-            })
-            .filter(|h| self.health.usable(h.provider, now, deposit))
             .min_by(|a, b| {
                 let is_origin = |h: &Holder| h.role == SourceRole::Origin;
                 is_origin(a)
@@ -970,6 +959,32 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
                     .then(a.rank.total_cmp(&b.rank))
             })
             .cloned()
+    }
+
+    /// Every source that may start now and is not `busy`.
+    pub(crate) fn startable(
+        &self,
+        now: Instant,
+        deposit: U256,
+        busy: &HashSet<Address>,
+    ) -> impl Iterator<Item = &Holder> {
+        self.holders
+            .iter()
+            .filter(|h| !busy.contains(&h.provider))
+            .filter(|h| h.over_limit.is_none())
+            .filter(|h| !self.declined.contains(&h.provider))
+            .filter(|h| !self.dropped.contains(&h.provider))
+            .filter(move |h| {
+                self.build_retry
+                    .get(&h.provider)
+                    .is_none_or(|b| now >= b.next_at)
+            })
+            .filter(move |h| {
+                self.start_retry
+                    .get(&h.provider)
+                    .is_none_or(|at| now >= *at)
+            })
+            .filter(move |h| self.health.usable(h.provider, now, deposit))
     }
 
     /// Whether `provider` is an origin of last resort.
@@ -990,8 +1005,7 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             h.role != SourceRole::Origin
                 && !self.no_pull_through(h.provider)
                 && (active.contains(&h.provider)
-                    || ((self.build_retry.contains_key(&h.provider)
-                        || self.start_retry.contains_key(&h.provider))
+                    || (self.retries_start(h.provider)
                         && self.can_serve_now(h.provider, now, deposit)))
         })
     }
@@ -1198,6 +1212,12 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
         self.start_retry.remove(&provider);
     }
 
+    /// Whether `provider`'s last lane build or start failed, so nothing says
+    /// that its next one works.
+    pub(crate) fn retries_start(&self, provider: Address) -> bool {
+        self.build_retry.contains_key(&provider) || self.start_retry.contains_key(&provider)
+    }
+
     /// Record a refusal on an extra stream of `provider`'s lane
     /// ([`crate::LaneWiden`]) for `range`, given at `at`, while the lane's own
     /// worker runs or the node is already charged for this outage. The node
@@ -1233,8 +1253,11 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     ///
     /// Each fault is logged where it is recorded, at warn for a fault an
     /// operator watches for ([`Fault::Source`], [`Fault::Fatal`]) and at info
-    /// for a deposit wait or a chain-side retry (see `Fault::warns`). The line
-    /// carries the provider, the blob, the lane's `range` when it held one
+    /// for a deposit wait or a chain-side retry (see `Fault::warns`). A source
+    /// that gave its work away below the speed target
+    /// ([`crate::Cause::BelowTarget`]) is not at fault: its end is logged at
+    /// debug without the range, and it is held for the base cooldown. The line
+    /// of a fault carries the provider, the blob, the lane's `range` when it held one
     /// (the held range after any steal, the bytes of it that landed and the
     /// bytes it re-queued, and the range as the lane picked it), the error,
     /// and the provider's record in the set when the fault is logged: `discovered_holder` and its
@@ -1242,7 +1265,6 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     /// for a provider the set has no record of). A rediscovery can change the record after the lane
     /// started. A fetch that recovers reports no lane fault, so this line is
     /// the record of it.
-    #[allow(clippy::cognitive_complexity)] // Two log lines, each expanded at two levels.
     pub fn record_fault(
         &mut self,
         provider: Address,
@@ -1263,60 +1285,17 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             self.provider
                 .on_outcome(holder, LaneOutcome::Failed { err, verdict })
         });
-        let hash = blake3::Hash::from_bytes(self.hash).to_hex();
-        let (discovered_holder, coverage) = self.holder(provider).map_or_else(
-            || (false, "unknown".to_owned()),
-            |holder| {
-                (
-                    holder.discovered_holder,
-                    holder
-                        .coverage
-                        .as_ref()
-                        .map_or_else(|| "whole blob".to_owned(), crate::scheduler::block_runs),
-                )
-            },
-        );
-        if let Some(LaneRange {
-            offset,
-            len,
-            picked_offset,
-            picked_len,
-            landed,
-            verified: _,
-            requeued,
-            past_end,
-            uncovered,
-        }) = range
-        {
-            crate::fault::warn_or_info!(
-                fault.warns(),
+        let below_target = verdict.cause == crate::Cause::BelowTarget;
+        if below_target {
+            // The loop logged the handover as the work moved.
+            tracing::debug!(
                 %provider,
-                %hash,
-                offset,
-                len,
-                landed,
-                requeued,
-                picked_offset,
-                picked_len,
-                past_end,
-                uncovered,
-                discovered_holder,
-                %coverage,
-                ?fault,
+                hash = %blake3::Hash::from_bytes(self.hash).to_hex(),
                 error = %decdn_common::redact::sanitize_err_chain(err),
-                "a lane faulted; its remainder goes to the other lanes"
+                "a source stopped after it gave its work away"
             );
         } else {
-            crate::fault::warn_or_info!(
-                fault.warns(),
-                %provider,
-                %hash,
-                discovered_holder,
-                %coverage,
-                ?fault,
-                error = %decdn_common::redact::sanitize_err_chain(err),
-                "a source faulted"
-            );
+            self.log_fault(provider, err, range, fault);
         }
         let left_the_hash = match fault {
             // This client's voucher, not the node's delivery: the node declines
@@ -1372,9 +1351,81 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
         // this hash does not cool for the others. A held source keeps the
         // hold its provider set.
         if !left_the_hash {
-            self.health.record(provider, fault, now, deposit);
+            if below_target {
+                // No fault of the source: it can serve, so it must not read as
+                // one that cools, and its streak stays.
+                self.health.hold(provider, now + crate::health::COOL_BASE);
+            } else {
+                self.health.record(provider, fault, now, deposit);
+            }
         }
         fault
+    }
+
+    /// Log `fault`, which ended `provider`'s lane or its build
+    /// ([`Self::record_fault`]).
+    fn log_fault(
+        &self,
+        provider: Address,
+        err: &anyhow::Error,
+        range: Option<LaneRange>,
+        fault: Fault,
+    ) {
+        let hash = blake3::Hash::from_bytes(self.hash).to_hex();
+        let (discovered_holder, coverage) = self.holder(provider).map_or_else(
+            || (false, "unknown".to_owned()),
+            |holder| {
+                (
+                    holder.discovered_holder,
+                    holder
+                        .coverage
+                        .as_ref()
+                        .map_or_else(|| "whole blob".to_owned(), crate::scheduler::block_runs),
+                )
+            },
+        );
+        if let Some(LaneRange {
+            offset,
+            len,
+            picked_offset,
+            picked_len,
+            landed,
+            verified: _,
+            requeued,
+            past_end,
+            uncovered,
+        }) = range
+        {
+            crate::fault::warn_or_info!(
+                fault.warns(),
+                %provider,
+                %hash,
+                offset,
+                len,
+                landed,
+                requeued,
+                picked_offset,
+                picked_len,
+                past_end,
+                uncovered,
+                discovered_holder,
+                %coverage,
+                ?fault,
+                error = %decdn_common::redact::sanitize_err_chain(err),
+                "a lane faulted; its remainder goes to the other lanes"
+            );
+        } else {
+            crate::fault::warn_or_info!(
+                fault.warns(),
+                %provider,
+                %hash,
+                discovered_holder,
+                %coverage,
+                ?fault,
+                error = %decdn_common::redact::sanitize_err_chain(err),
+                "a source faulted"
+            );
+        }
     }
 
     /// Hold `provider` off briefly instead of pricing it out, when `err` is a
@@ -1726,9 +1777,15 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     /// A bar from pull-through stays: a partial holder serves the blocks it
     /// covers whether or not it serves the others.
     pub fn record_progress(&mut self, provider: Address) {
+        self.record_holds(provider);
+        self.health.record_progress(provider);
+    }
+
+    /// As [`Self::record_progress`], for a source that gave its work away for
+    /// its speed: its health stays, so the byte ends no cooldown.
+    pub(crate) fn record_holds(&mut self, provider: Address) {
         self.absent.remove(&provider);
         self.not_found.remove(&provider);
-        self.health.record_progress(provider);
         self.served_since_look = true;
     }
 
@@ -1803,7 +1860,9 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
         let none = HashSet::new();
         let starved = running == 0
             && self.next_to_start(now, deposit, &none).is_none()
-            && self.next_standby(now, deposit, &none, |_| true).is_none();
+            && self
+                .next_standby(now, deposit, &none, &none, |_| true)
+                .is_none();
         if !(starved || uncovered) {
             return false;
         }
@@ -2146,7 +2205,7 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             provider = %standby.provider,
             hash = %blake3::Hash::from_bytes(self.hash).to_hex(),
             rtt_ms = standby.rank,
-            "no holder can serve now; a standby starts"
+            "no holder takes the work now; a standby starts"
         );
     }
 

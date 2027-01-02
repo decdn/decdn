@@ -428,6 +428,7 @@ where
         pacing: Some(&pacing),
         max_blob_bytes,
         run: None,
+        min_throughput_bps: config.min_throughput_bps,
     };
     let result = acquire(
         AcquireTarget {

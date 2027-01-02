@@ -528,6 +528,13 @@ after `--give-up-after-secs` with no verified byte, or when its response
 does not read for that time. A public gateway sees its proxy, not the
 client, so a limit per client belongs on the proxy.
 
+`--min-throughput-bps` sets the speed target of each pull, in bytes of
+content per second. When only one node still delivers, its last 30 s were below
+it, and another one can take over, the rest of the blob moves to that one
+([ADR 039 § Slow sources](039-multi-source-parallel-fetch.md#slow-sources)).
+The gateway judges each pull alone, although its pulls share one link. It has
+no default.
+
 A blob that no node holds ends its pull in the first discovery round. The
 pull ends when every node that answers refuses with a signed `NotFound`. A
 node sends `NotFound` only when it does not hold the blob and its own

@@ -1933,7 +1933,8 @@ pub(crate) async fn fetch_on(
                     hash,
                     total_bytes,
                     stop.clone(),
-                    (common.max_sources, args.read_ahead, args.range, timings),
+                    common,
+                    (args.read_ahead, args.range, timings),
                     args.progress.as_deref(),
                     &mut *sink,
                     stream_cache.as_ref(),
@@ -1952,7 +1953,7 @@ pub(crate) async fn fetch_on(
                         dest: &args.output,
                     },
                     &stop,
-                    (common.max_sources, timings, args.progress.as_deref()),
+                    (common, timings, args.progress.as_deref()),
                 )
                 .await
             };
@@ -2301,9 +2302,9 @@ fn stream_read_ahead(read_ahead: Option<u64>) -> u64 {
 /// spend within one read-ahead window), and a source that faults mid-stream
 /// cools while another carries on, with no re-pull or re-pay.
 ///
-/// `max_sources` is the front lane cap. For stdout, progress draws on stderr,
-/// only when stderr is a terminal; stdout carries nothing but the verified
-/// bytes. The caller persists each lane's voucher watermark after the stream.
+/// `common` names the front lane cap and the speed target. For stdout, progress
+/// draws on stderr, only when stderr is a terminal; stdout carries nothing but
+/// the verified bytes. The caller persists each lane's voucher watermark after the stream.
 /// Returns the verified bytes streamed.
 ///
 /// The stream fills `stream_cache` when the host has one, so the bytes it
@@ -2321,12 +2322,8 @@ async fn stream_out<P>(
     hash: [u8; 32],
     total_bytes: ProvenSize,
     stop: StopPolicy,
-    (max_sources, read_ahead, range, timings): (
-        usize,
-        Option<u64>,
-        Option<(u64, u64)>,
-        &FetchTimings,
-    ),
+    common: &cli::ClientFetchArgs,
+    (read_ahead, range, timings): (Option<u64>, Option<(u64, u64)>, &FetchTimings),
     also: Option<&ProgressCallback>,
     sink: &mut Sink,
     stream_cache: Option<&CacheStores>,
@@ -2336,7 +2333,8 @@ where
     P: alloy::providers::Provider + Clone,
 {
     let pull_config = PullConfig::new()
-        .with_streamer_lane_cap(max_sources.max(1))
+        .with_streamer_lane_cap(common.max_sources.max(1))
+        .with_min_throughput_bps(common.min_throughput_bps)
         .with_read_ahead_bytes(stream_read_ahead(read_ahead));
     let what = (hash, total_bytes, range, stop);
     if let Some(stores) = stream_cache {
@@ -2470,7 +2468,7 @@ fn stream_error(read_err: anyhow::Error, fetch_err: Option<anyhow::Error>) -> an
 }
 
 /// Fetch `hash` to `output` via the [`Downloader`] consumption face (#1848 4c),
-/// striping across `holders` with at most `max_sources` lanes at once (a
+/// striping across `holders` with at most `--max-sources` lanes at once (a
 /// holder discovery adds later can take a free lane), and print the summary
 /// line. The store beside `output` (`<output>.decdn`) stays in place on a
 /// failure for a later resume. A store that holds a lost export of the blob
@@ -2484,7 +2482,11 @@ async fn download_to_file<P>(
     health: Arc<PeerHealth>,
     target: DownloadTarget<'_>,
     stop: &StopPolicy,
-    (max_sources, timings, also): (usize, &FetchTimings, Option<&ProgressCallback>),
+    (common, timings, also): (
+        &cli::ClientFetchArgs,
+        &FetchTimings,
+        Option<&ProgressCallback>,
+    ),
 ) -> anyhow::Result<u64>
 where
     P: alloy::providers::Provider + Clone,
@@ -2503,7 +2505,8 @@ where
         .holders(holders)
         .health(health)
         .recovery(Arc::clone(sources.recovery()))
-        .max_lanes(max_sources)
+        .max_lanes(common.max_sources)
+        .min_throughput_bps(common.min_throughput_bps)
         .max_blob_bytes(deps.max_blob_bytes);
     if let Some(slot) = sources.credentials() {
         downloader = downloader.credentials(slot);

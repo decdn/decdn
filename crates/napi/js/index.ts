@@ -51,6 +51,16 @@ export interface ClientConfig {
    */
   maxRatePerMb?: number;
   /**
+   * The slowest node to stay with, in bytes of content per second, at least 1.
+   * When only one node still delivers, its last 30 seconds were below this,
+   * and another one can take over, the rest of the content moves to that one. A
+   * standby node or an origin takes over only once the slow node was alone for
+   * 30 seconds. Each node gives way at most once per attempt at a blob. In a
+   * bundle this applies only while the whole download is below the value. Left
+   * out, a slow node that is alone keeps the download.
+   */
+  minThroughputBps?: number;
+  /**
    * What a download that pays with `"own"` funds deposits into its key's pool,
    * in micro-USDC: 10 USDC by default. It tops the pool up to this as it
    * spends, so this limits no download's cost. Keep it at least 1.25 times the
@@ -328,6 +338,7 @@ const SETTINGS: Record<keyof ClientConfig, true> = {
   paymentPool: true,
   relayUrls: true,
   maxRatePerMb: true,
+  minThroughputBps: true,
   deposit: true,
   originAssignment: true,
 };
