@@ -34,8 +34,8 @@ use decdn_incentive::node_register;
 use decdn_node::chain_events::snapshot::SNAPSHOT_LAG_MARGIN_BLOCKS;
 
 use crate::bindings::{
-    ContentBlacklist, Erc20, FeeRouter, ManualVettingPolicy, OperatorRegistry, OriginAssignment,
-    PaymentPoolParams, PublisherRegistry, Vetting,
+    ContentBlacklist, Erc20, FeeRouter, ManualVettingPolicy, MessageTransmitterV2,
+    OperatorRegistry, OriginAssignment, PaymentPoolParams, PublisherRegistry, Vetting,
 };
 
 /// The single chain id every anvil-e2e chain runs on: the one-time protocol
@@ -71,9 +71,14 @@ const ADMIN_KEY: &str = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f46
 const LAUNCH_K: &str = "1000000000";
 
 /// The fee recipient the deploy names (`FEE_RECIPIENT`): an address with no
-/// key and no code, so its USDC balance moves only by `FeeRouter` deposits.
+/// key and no code, so its USDC balance moves only by `FeeRouter.forward`.
 /// The deploy refuses the Timelock here (ADR 009 § Other protocol parameters).
 pub const FEE_RECIPIENT: Address = address!("0x000000000000000000000000000000000000fee0");
+
+/// The `MIN_SWEEP` the fixture pool deploys with, in USDC base units. A journey
+/// redeems a few dozen units, far less than the 25 USDC a production pool waits
+/// for.
+pub const MIN_SWEEP: u64 = 5;
 
 /// Epochs of burn [`ChainFixture::onboard_operator`] deposits: a year, far
 /// more than any journey's warps add up to, so an onboarded operator never
@@ -174,9 +179,9 @@ pub struct ContractAddrs {
     pub manual_vetting_policy: Address,
     /// `ContentBlacklist` — the on-chain takedown set the deny gate reads.
     pub content_blacklist: Address,
-    /// `CctpSweepReceiver` — receives each `PaymentPool` sweep and deposits it
-    /// into `FeeRouter` (see [`ChainFixture::sweep`]).
-    pub cctp_sweep_receiver: Address,
+    /// The `LoopbackCctp` that plays both CCTP V2 sides: each `PaymentPool`
+    /// sweep burns through it, and [`ChainFixture::receive_sweep`] mints from it.
+    pub cctp: Address,
 }
 
 /// Kills the spawned `anvil` on drop — a panicking assertion never leaks the
@@ -458,7 +463,7 @@ impl ChainFixture {
     ///
     /// The new pool copies every constructor parameter of the snapshot pool:
     /// its USDC, its CCTP messenger and sweep recipient, its dispute window,
-    /// operator share, minimum deposit and pauser. A node that accepts it
+    /// operator share, minimum deposit, minimum sweep and pauser. A node that accepts it
     /// serves and redeems against it as against the snapshot pool.
     ///
     /// `ownerPoolNonce` starts at zero on the new pool, so every owner's Nth pool
@@ -468,7 +473,7 @@ impl ChainFixture {
         let snapshot = PaymentPoolParams::new(self.addrs.payment_pool, &self.admin);
         let read = |what: &str| format!("snapshot PaymentPool.{what}");
         // PaymentPool(usdc, tokenMessenger, sweepRecipient, sweepDomain,
-        //             disputeWindow, operatorBps, minDeposit, pauser)
+        //             disputeWindow, operatorBps, minDeposit, minSweep, pauser)
         let pool_args = (
             snapshot.usdc().call().await.context(read("usdc"))?,
             snapshot
@@ -501,6 +506,11 @@ impl ChainFixture {
                 .call()
                 .await
                 .context(read("minDeposit"))?,
+            snapshot
+                .MIN_SWEEP()
+                .call()
+                .await
+                .context(read("MIN_SWEEP"))?,
             snapshot.pauser().call().await.context(read("pauser"))?,
         );
         anyhow::ensure!(
@@ -936,24 +946,24 @@ impl ChainFixture {
         Ok(Bytes::from(sig.as_bytes()))
     }
 
-    /// The micro-USDC the fixture `PaymentPool` holds for `operator`'s next
-    /// sweep (`pending(operator)`). A redemption raises it at once.
-    pub async fn pending_usdc(&self, operator: Address) -> anyhow::Result<U256> {
+    /// The micro-USDC protocol share the fixture `PaymentPool` holds for the
+    /// next sweep (`unsweptFees()`). A redemption raises it at once.
+    pub async fn unswept_fees(&self) -> anyhow::Result<U256> {
         crate::bindings::PaymentPool::new(self.addrs.payment_pool, &self.admin)
-            .pending(operator)
+            .unsweptFees()
             .call()
             .await
-            .context("read PaymentPool.pending")
+            .context("read PaymentPool.unsweptFees")
     }
 
-    /// Carry the listed operators' pending protocol shares to `FeeRouter` in
-    /// one batch, as `decdn node sweep` and `decdn node receive-sweeps` do:
-    /// `PaymentPool.sweep(operators)` burns through the loopback CCTP, and
-    /// [`Self::receive_sweep`] delivers its message. Returns the `FeeRouter`
-    /// deposits the delivery made.
-    pub async fn sweep(&self, operators: &[Address]) -> anyhow::Result<Vec<FeeRouter::Deposited>> {
+    /// Send the pool's whole fee total: `PaymentPool.sweep()` burns it through
+    /// the loopback CCTP. Returns the sweep's transaction hash, which
+    /// [`Self::receive_sweep`] takes, and the total it sent. The error is the
+    /// `anyhow`-wrapped `alloy::contract::Error`, so
+    /// [`crate::assert::expect_revert_anyhow`] can match a revert.
+    pub async fn sweep(&self) -> anyhow::Result<(B256, U256)> {
         let receipt = crate::bindings::PaymentPool::new(self.addrs.payment_pool, &self.admin)
-            .sweep(operators.to_vec())
+            .sweep()
             .send()
             .await
             .context("PaymentPool.sweep send")?
@@ -961,15 +971,21 @@ impl ChainFixture {
             .await
             .context("PaymentPool.sweep receipt")?;
         crate::ensure_mined(&receipt, "PaymentPool.sweep")?;
-        self.receive_sweep(receipt.transaction_hash).await
+        let sent = receipt
+            .logs()
+            .iter()
+            .find_map(|log| {
+                log.log_decode::<crate::bindings::PaymentPool::SweepSent>()
+                    .ok()
+            })
+            .context("PaymentPool.sweep emitted no SweepSent")?;
+        Ok((receipt.transaction_hash, sent.inner.data.amount))
     }
 
     /// Deliver the CCTP message of the sweep transaction `sweep_tx` with
-    /// `CctpSweepReceiver.receiveSweep` (the loopback accepts any non-empty
-    /// attestation), as `decdn node receive-sweeps` does after Circle
-    /// attests it. Returns the `FeeRouter` deposits the delivery made.
-    pub async fn receive_sweep(&self, sweep_tx: B256) -> anyhow::Result<Vec<FeeRouter::Deposited>> {
-        use decdn_incentive::payment_pool::{CctpSweepReceiver, MessageTransmitterV2};
+    /// `MessageTransmitterV2.receiveMessage`, which mints the swept USDC to
+    /// `FeeRouter`. The loopback accepts any non-empty attestation.
+    pub async fn receive_sweep(&self, sweep_tx: B256) -> anyhow::Result<()> {
         let receipt = self
             .admin
             .get_transaction_receipt(sweep_tx)
@@ -982,16 +998,36 @@ impl ChainFixture {
             .find_map(|log| log.log_decode::<MessageTransmitterV2::MessageSent>().ok())
             .map(|log| log.inner.data.message)
             .context("the sweep carries no CCTP MessageSent")?;
-        let receipt = CctpSweepReceiver::new(self.addrs.cctp_sweep_receiver, &self.admin)
-            .receiveSweep(message, Bytes::from_static(&[1]))
+        let receipt = MessageTransmitterV2::new(self.addrs.cctp, &self.admin)
+            .receiveMessage(message, Bytes::from_static(&[1]))
             .send()
             .await
-            .context("CctpSweepReceiver.receiveSweep send")?
+            .context("MessageTransmitterV2.receiveMessage send")?
             .get_receipt()
             .await
-            .context("CctpSweepReceiver.receiveSweep receipt")?;
-        crate::ensure_mined(&receipt, "CctpSweepReceiver.receiveSweep")?;
-        Ok(fee_router_deposits(&receipt, self.addrs.fee_router))
+            .context("MessageTransmitterV2.receiveMessage receipt")?;
+        crate::ensure_mined(&receipt, "MessageTransmitterV2.receiveMessage")
+    }
+
+    /// `FeeRouter.forward()`: pay the router's whole balance to the fee
+    /// recipient. Returns the event it emitted.
+    pub async fn forward_fees(&self) -> anyhow::Result<FeeRouter::Forwarded> {
+        let receipt = FeeRouter::new(self.addrs.fee_router, &self.admin)
+            .forward()
+            .send()
+            .await
+            .context("FeeRouter.forward send")?
+            .get_receipt()
+            .await
+            .context("FeeRouter.forward receipt")?;
+        crate::ensure_mined(&receipt, "FeeRouter.forward")?;
+        receipt
+            .logs()
+            .iter()
+            .filter(|log| log.address() == self.addrs.fee_router)
+            .find_map(|log| log.log_decode::<FeeRouter::Forwarded>().ok())
+            .map(|log| log.inner.data)
+            .context("FeeRouter.forward emitted no Forwarded")
     }
 
     /// `OperatorRegistry.scaleK(bps, epoch)`, sent as the Timelock (anvil
@@ -1014,7 +1050,7 @@ impl ChainFixture {
         crate::ensure_mined(&receipt, "scaleK")
     }
 
-    /// `FeeRouter.feeRecipient()`: the address every deposit pays.
+    /// `FeeRouter.feeRecipient()`: the address every forward pays.
     pub async fn fee_recipient(&self) -> anyhow::Result<Address> {
         FeeRouter::new(self.addrs.fee_router, &self.admin)
             .feeRecipient()
@@ -1400,20 +1436,6 @@ impl ChainFixture {
     }
 }
 
-/// The `Deposited` events `fee_router` emitted in `receipt`, in log order.
-fn fee_router_deposits(
-    receipt: &alloy::rpc::types::TransactionReceipt,
-    fee_router: Address,
-) -> Vec<FeeRouter::Deposited> {
-    receipt
-        .logs()
-        .iter()
-        .filter(|log| log.address() == fee_router)
-        .filter_map(|log| log.log_decode::<FeeRouter::Deposited>().ok())
-        .map(|log| log.inner.data)
-        .collect()
-}
-
 /// `crates/<package>/ → ../../contracts`, from the running test's package
 /// directory. `CARGO_MANIFEST_DIR` is read at run time, where cargo and nextest
 /// set it for every test process, not with `env!`: a compile-time read embeds
@@ -1635,7 +1657,7 @@ const LOOPBACK_DOMAIN: u32 = 0;
 /// `contracts/dev-deploy.sh` sets it up: one `LoopbackCctp` plays CCTP V2 on
 /// both sides (domain 0), `DeployProtocol` deploys the governance suite, and
 /// `DeployPaymentPool` deploys the `PaymentPool` that sweeps to the suite's
-/// `CctpSweepReceiver`.
+/// `FeeRouter`.
 async fn deploy_and_snapshot(
     contracts: &Path,
     paths: &CachePaths,
@@ -1664,8 +1686,8 @@ async fn deploy_and_snapshot(
         initial_token_holder: token_holder,
     };
     run_deploy_script(&anvil.admin, contracts, &anvil.rpc_url, &deps).await?;
-    let receiver = manifest_contract(&forge_manifest, "CctpSweepReceiver")?;
-    run_payment_pool_script(contracts, &anvil.rpc_url, &deps, receiver).await?;
+    let fee_router = manifest_contract(&forge_manifest, "FeeRouter")?;
+    run_payment_pool_script(contracts, &anvil.rpc_url, &deps, fee_router).await?;
 
     let manifest = read_manifest(&forge_manifest, &forge_payment)?;
     anyhow::ensure!(
@@ -1762,7 +1784,7 @@ fn cache_dir(contracts: &Path) -> PathBuf {
 /// environment. `SCHEMA` is bumped by hand when the snapshot encoding or this
 /// fixture's deploy wiring changes in a way the bytecode alone does not capture.
 fn artifact_cache_key(contracts: &Path) -> anyhow::Result<String> {
-    const SCHEMA: &str = "v5";
+    const SCHEMA: &str = "v6";
     let usdc_bc = artifact_bytecode(&contracts.join("out/MintableUSDC.sol/MintableUSDC.json"))?;
     let cctp_bc = artifact_bytecode(&contracts.join("out/LoopbackCctp.sol/LoopbackCctp.json"))?;
     let deploy_bc =
@@ -1809,7 +1831,7 @@ async fn run_deploy_script(
 ) -> anyhow::Result<()> {
     let DeployDeps {
         usdc,
-        cctp,
+        cctp: _,
         initial_token_holder,
     } = *deps;
     let mut snapshot = evm_snapshot(admin).await?;
@@ -1828,8 +1850,6 @@ async fn run_deploy_script(
                 DEPLOYER_ADDR,
             ])
             .env("USDC_ADDRESS", usdc.to_string())
-            .env("CCTP_MESSAGE_TRANSMITTER", cctp.to_string())
-            .env("CCTP_TOKEN_MESSENGER", cctp.to_string())
             .env("INITIAL_TOKEN_HOLDER", initial_token_holder.to_string())
             .env("EMERGENCY_MULTISIG", DEPLOYER_ADDR)
             // DeployProtocol.s.sol requires the FOUNDATION_ROLE holder; the
@@ -1914,13 +1934,13 @@ struct DeployDeps {
 
 /// Run `forge script DeployPaymentPool.s.sol` against the anvil RPC: one
 /// `PaymentPool` on the fixture chain, sweeping through the loopback CCTP to
-/// `receiver`, the governance suite's `CctpSweepReceiver`. It writes
+/// `fee_router`, the governance suite's `FeeRouter`. It writes
 /// `deployments/<chainId>-payment.json`.
 async fn run_payment_pool_script(
     contracts: &Path,
     rpc_url: &str,
     deps: &DeployDeps,
-    receiver: Address,
+    fee_router: Address,
 ) -> anyhow::Result<()> {
     let mut cmd = tokio::process::Command::new("forge");
     cmd.current_dir(contracts)
@@ -1937,7 +1957,8 @@ async fn run_payment_pool_script(
         ])
         .env("USDC_ADDRESS", deps.usdc.to_string())
         .env("CCTP_TOKEN_MESSENGER", deps.cctp.to_string())
-        .env("SWEEP_RECIPIENT", receiver.to_string())
+        .env("SWEEP_RECIPIENT", fee_router.to_string())
+        .env("MIN_SWEEP", MIN_SWEEP.to_string())
         .env("PAUSER", DEPLOYER_ADDR)
         .env("FORCE_OVERWRITE_MANIFEST", "true");
     match forge_output(
@@ -2105,11 +2126,23 @@ fn manifest_contract(path: &Path, name: &str) -> anyhow::Result<Address> {
         .with_context(|| format!("parse manifest address contracts.{name}"))
 }
 
+/// The `externalDeps.cctpTokenMessenger` the payment-chain manifest at `payment`
+/// records: the loopback CCTP the fixture pool sweeps through.
+fn payment_cctp(payment: &Path) -> anyhow::Result<Address> {
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(payment)?)?;
+    json.pointer("/externalDeps/cctpTokenMessenger")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("manifest missing externalDeps.cctpTokenMessenger"))?
+        .parse()
+        .context("parse manifest externalDeps.cctpTokenMessenger")
+}
+
 /// Read the protocol contract addresses and the settlement USDC from the
 /// governance deploy manifest at `path`, and the `PaymentPool` from the
 /// payment-chain manifest at `payment`. The mock USDC is recorded under
 /// `externalDeps.usdc` — the same address the fixture deployed and fed to the
-/// script as `USDC_ADDRESS`. The `contracts` list holds both manifests'
+/// script as `USDC_ADDRESS` — and the loopback CCTP under the payment
+/// manifest's `externalDeps.cctpTokenMessenger`. The `contracts` list holds both manifests'
 /// entries.
 fn read_manifest(path: &Path, payment: &Path) -> anyhow::Result<Manifest> {
     let json: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
@@ -2136,7 +2169,7 @@ fn read_manifest(path: &Path, payment: &Path) -> anyhow::Result<Manifest> {
         origin_assignment: get("OriginAssignment")?,
         manual_vetting_policy: get("ManualVettingPolicy")?,
         content_blacklist: get("ContentBlacklist")?,
-        cctp_sweep_receiver: get("CctpSweepReceiver")?,
+        cctp: payment_cctp(payment)?,
     };
     let usdc: Address = json
         .get("externalDeps")

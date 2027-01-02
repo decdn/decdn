@@ -443,20 +443,20 @@ async fn run_journey() -> anyhow::Result<()> {
     assert_eq!(pool.deposit, DEPOSIT_MICRO_USDC);
 
     // ---- 9. Settlement lands on-chain: the seller redeemed, so the pool holds
-    // the protocol share of the payout as the operator's pending sweep. The
+    // the protocol share of the payout until a sweep. The
     // amount depends on how many vouchers landed by read time (the trailing
     // sub-threshold proof delta is a race, the #1381 flake), so assert it is
     // non-zero rather than an exact figure.
-    let pending = poll(Duration::from_secs(90), || async {
+    let unswept = poll(Duration::from_secs(90), || async {
         let p = chain
-            .pending_usdc(operator)
+            .unswept_fees()
             .await
-            .context("read pending protocol share")?;
+            .context("read the unswept protocol share")?;
         Ok((p > U256::ZERO).then_some(p))
     })
     .await?
-    .context("the pool never held a pending protocol share (seller redeem did not land)")?;
-    assert!(pending > U256::ZERO, "pending protocol share {pending}");
+    .context("the pool never held an unswept protocol share (seller redeem did not land)")?;
+    assert!(unswept > U256::ZERO, "unswept protocol share {unswept}");
 
     Ok(())
 }

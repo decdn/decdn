@@ -35,8 +35,7 @@ Terms used across multiple ADRs. Each entry links to the section that defines it
 | **USDC** | Native 6-decimal USDC, one immutable address per pool deployment ([ADR 003](003-payments.md#adr-003-payment-model)). |
 | **Governance chain** | Ethereum L1, which holds TOKEN, deposits, governance and the fee path ([ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers)). |
 | **Payment chain** | An admitted EVM chain that holds only `PaymentPool` and USDC ([Appendix: Governance Chain and Payment Chain Admission](appendix-l2-deployment.md#appendix-governance-chain-and-payment-chain-admission)). |
-| **Sweep** | The bridge message that carries the protocol share from a payment chain to the governance chain ([ADR 016 § Bridge adapters](016-contract-interactions.md#bridge-adapters)). |
-| **Bridge adapter** | A stateless governance-chain contract that receives sweeps and calls `FeeRouter.deposit` ([ADR 016 § Bridge adapters](016-contract-interactions.md#bridge-adapters)). |
+| **Sweep** | The bridge transfer that carries the fee total of a pool contract from a payment chain to the governance-chain `FeeRouter` ([ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers)). |
 | **Protocol share** | The part of each redemption that the operator does not receive, which leaves in a sweep ([ADR 026 § Fee split](026-tokenomics.md#fee-split)). |
 
 ## Tokenomics & incentives
@@ -54,11 +53,11 @@ Terms used across multiple ADRs. Each entry links to the section that defines it
 | **`migrate`** | The move of an EOA operator's registration to a fresh address ([ADR 042 § Migrate](042-participation-and-capacity-burn.md#migrate)). |
 | **Origin** | A registered node that a vetted publisher seats, with no deposit ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins)). |
 | **BetaToken** | The closed beta's TOKEN, with restricted transfers ([ADR 042 § Beta TOKEN](042-participation-and-capacity-burn.md#beta-token)). |
-| **Fee recipient** | The address that `FeeRouter` pays every deposit to ([ADR 026 § Fee split](026-tokenomics.md#fee-split)). |
+| **Fee recipient** | The address that `FeeRouter` pays every fee to ([ADR 026 § Fee split](026-tokenomics.md#fee-split)). |
 | **Capacity voting weight** | Vote weight from the capacity an operator burns for, capped by a share of the network, with each unit ramped over the time the operator paid for it ([ADR 036 § Formula](036-capacity-voting-weight.md#formula)). |
 | **`poke`** | The permissionless call that settles operators' charges through the current epoch ([ADR 042 § The capacity total](042-participation-and-capacity-burn.md#the-capacity-total)). |
 | **Epoch** | The 1-week unit of the capacity burn and the capacity history ([ADR 042 § Epochs](042-participation-and-capacity-burn.md#epochs)). |
-| **FeeRouter** | The governance-chain contract that pays each deposit to the fee recipient ([ADR 016 § Contract: FeeRouter](016-contract-interactions.md#contract-feerouter)). |
+| **FeeRouter** | The governance-chain contract that sweeps mint to, and that forwards its balance to the fee recipient ([ADR 016 § Contract: FeeRouter](016-contract-interactions.md#contract-feerouter)). |
 
 ## On-chain enforcement
 

@@ -140,17 +140,14 @@ fn row(pool_byte: u8, block: u64, net: u64, gross: u64) -> SettlementRecord {
     }
 }
 
-/// Each pool reports its own net and gross and its pending protocol share; the period totals span every pool; the last settlement is the
-/// latest by block time across chains.
+/// Each pool reports its own net and gross; the period totals span every pool;
+/// the last settlement is the latest by block time across chains.
 #[test]
 fn aggregate_splits_per_pool_and_sums_the_totals() {
     let mut a_last = row(0xA, 3, 60, 100);
     a_last.landed_at_unix = 1_000;
     let mut b_last = row(0xB, 9, 6, 10);
     b_last.landed_at_unix = 2_000;
-    let share = ProtocolShare {
-        pending_micro_usdc: 44,
-    };
     let scans = vec![
         PoolScan {
             pool: "eip155:1:0x0a".to_owned(),
@@ -159,7 +156,6 @@ fn aggregate_splits_per_pool_and_sums_the_totals() {
             in_day: 1,
             in_week: 2,
             in_since: 0,
-            share: Some(share.clone()),
         },
         PoolScan {
             pool: "eip155:2:0x0b".to_owned(),
@@ -168,7 +164,6 @@ fn aggregate_splits_per_pool_and_sums_the_totals() {
             in_day: 1,
             in_week: 1,
             in_since: 1,
-            share: None,
         },
     ];
     let cutoffs = Cutoffs {
@@ -187,16 +182,12 @@ fn aggregate_splits_per_pool_and_sums_the_totals() {
                 p.settled.net_micro_usdc,
                 p.settled.gross_micro_usdc,
                 p.settled.settlements,
-                p.protocol_share.clone(),
             )
         })
         .collect();
     assert_eq!(
         pools,
-        vec![
-            ("eip155:1:0x0a", 90, 150, 2, Some(share)),
-            ("eip155:2:0x0b", 6, 10, 1, None),
-        ]
+        vec![("eip155:1:0x0a", 90, 150, 2), ("eip155:2:0x0b", 6, 10, 1),]
     );
     assert_eq!(resp.covered_from_unix, 500);
     assert_eq!(

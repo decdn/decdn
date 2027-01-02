@@ -13,7 +13,6 @@ import { FeeRouter } from "../src/FeeRouter.sol";
 import { ContentBlacklist } from "../src/ContentBlacklist.sol";
 import { PublisherRegistry } from "../src/PublisherRegistry.sol";
 import { DecdnGovernor } from "../src/DecdnGovernor.sol";
-import { CctpSweepReceiver } from "../src/CctpSweepReceiver.sol";
 import { OriginAssignment } from "../src/OriginAssignment.sol";
 import { ManualVettingPolicy } from "../src/ManualVettingPolicy.sol";
 
@@ -37,8 +36,6 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
     address internal constant TEST_FOUNDATION = address(0xF0F0);
     address internal constant TEST_INITIAL_HOLDER = address(0xbEEF);
     address internal constant TEST_VETTER = address(0xDECAF);
-    address internal constant TEST_TRANSMITTER = address(0xE737);
-    address internal constant TEST_MESSENGER = address(0x8FE6);
     address internal constant TEST_FEE_RECIPIENT = address(0xFEE);
 
     // Test-only chain ids so manifest writes never collide with a real
@@ -59,8 +56,6 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
 
     function setUp() public {
         vm.setEnv("USDC_ADDRESS", vm.toString(TEST_USDC));
-        vm.setEnv("CCTP_MESSAGE_TRANSMITTER", vm.toString(TEST_TRANSMITTER));
-        vm.setEnv("CCTP_TOKEN_MESSENGER", vm.toString(TEST_MESSENGER));
         vm.setEnv("EMERGENCY_MULTISIG", vm.toString(TEST_MULTISIG));
         vm.setEnv("FOUNDATION", vm.toString(TEST_FOUNDATION));
         vm.setEnv("INITIAL_TOKEN_HOLDER", vm.toString(TEST_INITIAL_HOLDER));
@@ -104,8 +99,6 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
         assertEq(cfg.bootstrapMultisig, address(0), "bootstrapMultisig unset");
         assertEq(cfg.foundation, TEST_FOUNDATION, "foundation");
         assertEq(cfg.currentTermsHash, TEST_TERMS_HASH, "currentTermsHash");
-        assertEq(address(cfg.cctpMessageTransmitter), TEST_TRANSMITTER, "transmitter");
-        assertEq(cfg.cctpTokenMessenger, TEST_MESSENGER, "messenger");
     }
 
     /// A deploy with no genesis vetter vets no publisher and seats no origin
@@ -157,7 +150,6 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
         d.registry = PublisherRegistry(address(0x06));
         d.timelock = TimelockController(payable(address(0x07)));
         d.governor = DecdnGovernor(payable(address(0x08)));
-        d.sweepReceiver = CctpSweepReceiver(address(0x09));
         d.originAssignment = OriginAssignment(address(0x0B));
         d.vettingPolicy = ManualVettingPolicy(address(0x0C));
     }
@@ -178,7 +170,6 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
         assertEq(json.readAddress(".contracts.PublisherRegistry"), address(0x06), "PublisherRegistry");
         assertEq(json.readAddress(".contracts.TimelockController"), address(0x07), "Timelock");
         assertEq(json.readAddress(".contracts.DecdnGovernor"), address(0x08), "Governor");
-        assertEq(json.readAddress(".contracts.CctpSweepReceiver"), address(0x09), "CctpSweepReceiver");
         assertFalse(vm.keyExistsJson(json, ".contracts.PaymentPool"), "no pool on the governance chain");
         assertEq(json.readAddress(".contracts.OriginAssignment"), address(0x0B), "OriginAssignment");
         assertEq(json.readAddress(".contracts.ManualVettingPolicy"), address(0x0C), "ManualVettingPolicy");
@@ -186,8 +177,6 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
         assertEq(json.readAddress(".externalDeps.usdc"), TEST_USDC, "usdc");
         assertEq(json.readAddress(".externalDeps.emergencyMultisig"), TEST_MULTISIG, "multisig");
         assertEq(json.readAddress(".externalDeps.foundation"), TEST_FOUNDATION, "foundation");
-        assertEq(json.readAddress(".externalDeps.cctpMessageTransmitter"), TEST_TRANSMITTER, "transmitter");
-        assertEq(json.readAddress(".externalDeps.cctpTokenMessenger"), TEST_MESSENGER, "messenger");
         // The recipient as wired on the router, not as configured.
         assertEq(json.readAddress(".externalDeps.feeRecipient"), address(0xFEE), "feeRecipient");
         assertEq(json.readAddress(".externalDeps.bootstrapMultisig"), address(0), "bootstrapMultisig");

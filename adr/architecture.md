@@ -158,7 +158,7 @@ Numeric per-ADR index.
 - A node enters the DHT only in an epoch its operator participates in: the operator's deposit paid that epoch's burn ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates))
 - An operator holds vote weight only while it participates, and the weight is the capacity it pays the burn for ([ADR 036 § Formula](036-capacity-voting-weight.md#formula))
 - An origin registers with no deposit, and burns nothing while it does not participate; as an origin, it serves only the namespaces that seat it
-- The fee path is immutable: `PaymentPool.sweepRecipient` → `CctpSweepReceiver.feeRouter` → `FeeRouter`. Each pool pays `operatorBps` (9000 at launch) to the operator, and `FeeRouter` pays the whole swept fee to the fee recipient in the same call and holds no USDC
+- The fee path is immutable: `PaymentPool.sweepRecipient` names `FeeRouter`. Each pool pays `operatorBps` (9000 at launch) to the operator and sweeps the rest as one total. CCTP mints it to `FeeRouter`, and `forward`, which any account can call, pays the whole balance to the fee recipient
 - A proposal that changes the fee recipient or who may act on the protocol is sensitive ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals))
 - A signed response is attributable without a chain read: the requester pays the address that `operator_sig` recovers to ([ADR 005 § Signer binding](005-protocol.md#signer-binding))
 - A NodeId claim needs no key proof. A claimant without the NodeId key gets no traffic, no payment and no DHT record under that NodeId, because the iroh handshake authenticates the key ([ADR 003 § NodeId Claims](003-payments.md#operatorregistry-and-nodeid-claims))

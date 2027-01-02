@@ -44,7 +44,6 @@ pub mod seal;
 pub(crate) mod seat;
 pub mod self_update;
 pub mod setup;
-pub mod sweep;
 pub(crate) mod tab_progress;
 pub mod terms;
 pub mod update_multiaddrs;

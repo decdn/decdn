@@ -13,9 +13,8 @@ Deployable contracts in [`src/`](src/). `PaymentPool` runs on each payment chain
 | `Token` | ERC20 with permit and burn; 1B minted once at genesis, supply only falls | [026](../adr/026-tokenomics.md) |
 | `BetaToken` | The closed beta's TOKEN: moves only from the distributor to listed operators, between them and `OperatorRegistry`, and into burns | [042](../adr/042-participation-and-capacity-burn.md) |
 | `OperatorRegistry` | The NodeId each operator claims, and operator TOKEN deposits; burns `max(declaredMbps, floor) × k × totalSupply` per participating operator each epoch, and supplies participation, the per-epoch capacity and the network capacity total that `DecdnGovernor` reads; `poke` settles a lapse | [042](../adr/042-participation-and-capacity-burn.md), [036](../adr/036-capacity-voting-weight.md) |
-| `FeeRouter` | Fee-recipient router: `deposit` pays the whole amount to the fee recipient; `setFeeRecipient` (a sensitive proposal) and pause | [026](../adr/026-tokenomics.md), [016](../adr/016-contract-interactions.md#contract-feerouter) |
-| `CctpSweepReceiver` | Stateless CCTP V2 bridge adapter: receives a sweep, makes one `FeeRouter` deposit, and logs each operator's part with `SweepReceived` | [016](../adr/016-contract-interactions.md#bridge-adapters) |
-| `PaymentPool` | Payment-chain USDC pool with off-chain vouchers and on-chain redemption; pays `operatorBps` at redemption and sweeps the rest over CCTP, up to 32 operators per transfer. Built on the bridge-neutral `PaymentPoolBase` | [003](../adr/003-payments.md) |
+| `FeeRouter` | Fee-recipient router: sweeps mint USDC to it, and `forward` pays its whole balance to the fee recipient; `setFeeRecipient` (a sensitive proposal) and pause | [026](../adr/026-tokenomics.md), [016](../adr/016-contract-interactions.md#contract-feerouter) |
+| `PaymentPool` | Payment-chain USDC pool with off-chain vouchers and on-chain redemption; pays `operatorBps` at redemption and sweeps the rest as one total over CCTP, once it reaches `MIN_SWEEP`. Built on the bridge-neutral `PaymentPoolBase` | [003](../adr/003-payments.md) |
 | `OriginAssignment` | Namespace origin sets: a vetted publisher seats and unseats registered nodes as origins for its namespaces | [011](../adr/011-content-takedown.md) |
 | `ManualVettingPolicy` | Genesis vetting policy: a `VETTER_ROLE` holder approves which publishers may seat origins | [011](../adr/011-content-takedown.md#vetting-policies) |
 | `OpenVettingPolicy` | Vetting policy that vets every publisher; for local and test deployments only | [011](../adr/011-content-takedown.md#vetting-policies) |
@@ -35,7 +34,7 @@ contracts/
   src/            — contracts (PaymentPoolBase abstract) + 1 library
     interfaces/   — frozen external surfaces (I*.sol), including the CCTP V2 calls
   test/           — Foundry suite (*.t.sol + mocks/)
-  testnet/        — LoopbackCctp (same-chain CCTP for local deploys)
+  testnet/        — LoopbackCctp (one-chain CCTP, for local deploys only)
   script/         — DeployProtocol (governance chain), DeployPaymentPool (each
                     payment chain), BaseProtocolDeploy,
                     TransitionToGovernor, DistributeToken (one-time operator budgets)

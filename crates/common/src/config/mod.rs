@@ -1312,40 +1312,6 @@ fn resolve_blockchain_into(
 
     let payment_chains = resolve_payment_chains(file.map_or(&[], |b| &b.payment_chains), bag);
 
-    // Optional: only the CLI's sweep-receipt command reads it. Present-but-zero
-    // is rejected like every other contract address.
-    let cctp_sweep_receiver_address = file
-        .and_then(|b| b.cctp_sweep_receiver_address.clone())
-        .filter(|s| !s.is_empty())
-        .and_then(|v| {
-            bag.try_with(
-                "blockchain.cctp_sweep_receiver_address",
-                parse_contract_address("cctp_sweep_receiver_address", &v),
-            )
-        });
-    if let Some(addr) = cctp_sweep_receiver_address.as_deref() {
-        bag.check(
-            addr.trim_start_matches("0x").bytes().any(|b| b != b'0'),
-            "blockchain.cctp_sweep_receiver_address",
-            "blockchain.cctp_sweep_receiver_address must not be the zero address — \
-             set it to the deployed CctpSweepReceiver contract",
-        );
-    }
-
-    // Optional, CLI-only like the receiver address; checked here so `decdn
-    // config validate` reports a malformed value.
-    if let Some(iris) = file
-        .and_then(|b| b.cctp_iris_url.as_deref())
-        .filter(|s| !s.is_empty())
-    {
-        bag.check(
-            url::Url::parse(iris).is_ok_and(|u| matches!(u.scheme(), "http" | "https")),
-            "blockchain.cctp_iris_url",
-            "blockchain.cctp_iris_url must be an http(s) URL, such as \
-             https://iris-api.circle.com",
-        );
-    }
-
     let operator_registry_address = resolve_contract_address(
         "blockchain.operator_registry_address",
         "operator_registry_address",
@@ -1637,7 +1603,6 @@ fn resolve_blockchain_into(
         eth_keystore,
         keystore_password_file,
         payment_chains,
-        cctp_sweep_receiver_address,
         operator_registry_address,
         origin_assignment_address,
         publisher_registry_address,
@@ -3329,11 +3294,6 @@ fn expand_env(cfg: &mut FileConfig) -> anyhow::Result<()> {
                 )?;
             }
         }
-        expand_str(
-            &mut b.cctp_sweep_receiver_address,
-            "blockchain.cctp_sweep_receiver_address",
-        )?;
-        expand_str(&mut b.cctp_iris_url, "blockchain.cctp_iris_url")?;
         expand_str(
             &mut b.operator_registry_address,
             "blockchain.operator_registry_address",

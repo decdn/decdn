@@ -546,8 +546,7 @@ pub struct EarningsResponse {
     /// --address`), which sees no lane state.
     pub pending: Option<PendingRedeem>,
     /// One entry per `PaymentPool` contract, in configured order: what the
-    /// settlements through it paid and the protocol share it holds for the
-    /// operator until a sweep.
+    /// settlements through it paid.
     pub pools: Vec<PoolEarnings>,
 }
 
@@ -560,17 +559,6 @@ pub struct PoolEarnings {
     /// Every settlement through this contract that the figures cover, summed.
     /// Its `from_unix` is [`EarningsResponse::covered_from_unix`].
     pub settled: EarningsPeriod,
-    /// The operator's protocol share the contract holds until a sweep
-    /// (`PaymentPool.pending(operator)`), with the smallest share a sweep
-    /// sends. `None` when the read failed or the node has no operator.
-    pub protocol_share: Option<ProtocolShare>,
-}
-
-/// The pending protocol share of one operator in one `PaymentPool`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProtocolShare {
-    /// Micro-USDC waiting for a sweep (`pending(operator)`).
-    pub pending_micro_usdc: u64,
 }
 
 /// The settlements landed in one period, summed.

@@ -17,8 +17,6 @@ import { PublisherRegistry } from "../src/PublisherRegistry.sol";
 import { OriginAssignment } from "../src/OriginAssignment.sol";
 import { ManualVettingPolicy } from "../src/ManualVettingPolicy.sol";
 
-import { IMessageTransmitterV2 } from "../src/interfaces/ICctpV2.sol";
-import { LoopbackCctp } from "../testnet/LoopbackCctp.sol";
 import { ProposalDescription } from "./utils/ProposalDescription.sol";
 
 contract LifecycleUSDC is ERC20 {
@@ -119,7 +117,6 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
 
     function setUp() public {
         usdc = new LifecycleUSDC();
-        LoopbackCctp cctp = new LoopbackCctp(0);
 
         DeployConfig memory cfg = DeployConfig({
             usdc: usdc,
@@ -136,9 +133,7 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
             // Direct-to-Timelock handoff; the ADR 009 bootstrap phase is opt-in.
             bootstrapMultisig: address(0),
             launchK: LAUNCH_K,
-            currentTermsHash: TERMS_HASH,
-            cctpMessageTransmitter: IMessageTransmitterV2(address(cctp)),
-            cctpTokenMessenger: address(cctp)
+            currentTermsHash: TERMS_HASH
         });
 
         Deployment memory d = _runFullDeploy(cfg);

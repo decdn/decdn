@@ -100,6 +100,7 @@ contract PaymentPoolTest is Test {
     /// exercise an armed floor construct a pool with `ARMED_MIN`.
     uint64 internal constant MIN_DEPOSIT = 0;
     uint64 internal constant ARMED_MIN = 5e6;
+    uint256 internal constant MIN_SWEEP = 25e6;
     uint64 internal constant DEPOSIT = 1000e6;
     uint64 internal constant SPENDING_CAP = 500e6;
     uint64 internal expiry; // far-future capability expiry, set in setUp
@@ -189,6 +190,7 @@ contract PaymentPoolTest is Test {
             disputeWindow_: DISPUTE_WINDOW,
             operatorBps_: OPERATOR_BPS,
             minDeposit_: minDeposit_,
+            minSweep_: MIN_SWEEP,
             pauser_: pauser
         });
     }
@@ -203,11 +205,11 @@ contract PaymentPoolTest is Test {
         return paid * OPERATOR_BPS / 10_000;
     }
 
-    /// @dev Everything `payee` has been credited by redemptions: the operator
-    ///      share it holds plus the protocol share pending for it. The fixture
-    ///      payees start with no USDC, so this is the total the pool paid out.
+    /// @dev Everything redemptions to `payee` drew: the operator share it holds
+    ///      plus the fee total. The fixture payees start with no USDC, so with
+    ///      one payee this is the total the pool paid out.
     function _settledTo(address payee) internal view returns (uint256) {
-        return usdc.balanceOf(payee) + pool.pending(payee);
+        return usdc.balanceOf(payee) + pool.unsweptFees();
     }
 
     /// @dev The number of USDC `Transfer` logs out of `from` in `logs`.
@@ -383,6 +385,7 @@ contract PaymentPoolTest is Test {
             disputeWindow_: DISPUTE_WINDOW,
             operatorBps_: OPERATOR_BPS,
             minDeposit_: MIN_DEPOSIT,
+            minSweep_: MIN_SWEEP,
             pauser_: pauser
         });
         vm.prank(owner);
@@ -441,6 +444,7 @@ contract PaymentPoolTest is Test {
         assertEq(pool.disputeWindow(), DISPUTE_WINDOW);
         assertEq(pool.operatorBps(), OPERATOR_BPS);
         assertEq(pool.minDeposit(), MIN_DEPOSIT);
+        assertEq(pool.MIN_SWEEP(), MIN_SWEEP);
         assertEq(pool.pauser(), pauser);
     }
 
@@ -1228,7 +1232,7 @@ contract PaymentPoolTest is Test {
         _redeemOne(id, amount, sig, cap);
         uint64 wAmount = pool.getWatermark(id, signer, provider);
         assertEq(wAmount, amount, "cumulative always settles");
-        assertEq(pool.pending(provider) + usdc.balanceOf(provider), amount, "the payout splits the whole payment");
+        assertEq(pool.unsweptFees() + usdc.balanceOf(provider), amount, "the payout splits the whole payment");
         assertEq(usdc.balanceOf(provider), _share(amount), "operator share rounds down");
     }
 
@@ -1526,7 +1530,7 @@ contract PaymentPoolTest is Test {
 
     /// @notice Any caller is a payee for the vouchers addressed to it: the pool
     ///         reads no bond. A capability holder that signs a voucher to its
-    ///         own address draws its share and accrues the rest as pending.
+    ///         own address draws its share and accrues the rest as a fee.
     function test_redeemMany_paysAnyCallerItsOwnVoucher() public {
         bytes32 id = _open();
         address self = address(0x5E1F);
@@ -1535,7 +1539,7 @@ contract PaymentPoolTest is Test {
         uint256 paid = _redeemOne(id, 300e6, sig, _cap(id, SPENDING_CAP, expiry));
         assertEq(paid, 300e6);
         assertEq(usdc.balanceOf(self), _share(300e6), "operator share paid to the caller");
-        assertEq(pool.pending(self), 300e6 - _share(300e6), "protocol share pending for the caller");
+        assertEq(pool.unsweptFees(), 300e6 - _share(300e6), "protocol share accrued");
     }
 
     function test_redeemMany_registersCapabilitiesThenRedeemsVouchers() public {
@@ -1897,7 +1901,7 @@ contract PaymentPoolTest is Test {
         assertEq(lane1, 800e6, "the first voucher takes its full draw");
         assertEq(lane2, 200e6, "the second is bounded by what is left, and stays retriable for the rest");
         assertEq(_settledTo(provider), DEPOSIT, "the payee is credited exactly the deposit");
-        assertEq(usdc.balanceOf(address(pool)), DEPOSIT - _share(DEPOSIT), "the pool keeps only the pending share");
+        assertEq(usdc.balanceOf(address(pool)), DEPOSIT - _share(DEPOSIT), "the pool keeps only the fee");
     }
 
     /// Several pools in one call: each group gates and advances its own pool,
@@ -1919,7 +1923,7 @@ contract PaymentPoolTest is Test {
         assertEq(pool.getPool(idB).totalRedeemed, 150e6);
         assertEq(_transfersFrom(vm.getRecordedLogs(), address(pool)), 1, "two pools still pay out in one transfer");
         assertEq(usdc.balanceOf(provider), _share(250e6), "the operator share sums across pools");
-        assertEq(pool.pending(provider), 250e6 - _share(250e6), "so does the pending share");
+        assertEq(pool.unsweptFees(), 250e6 - _share(250e6), "so does the fee");
     }
 
     /// @dev A one-signer group on `poolId`: the signer's registration plus its
@@ -2066,17 +2070,17 @@ contract PaymentPoolTest is Test {
         assertEq(totalPaid, 250e6);
         assertEq(_transfersFrom(vm.getRecordedLogs(), address(pool)), 1, "two paid vouchers pay out in one transfer");
         assertEq(usdc.balanceOf(provider), _share(250e6), "the operator share of the batch total");
-        assertEq(pool.pending(provider), 250e6 - _share(250e6), "the pending share of the batch total");
+        assertEq(pool.unsweptFees(), 250e6 - _share(250e6), "the fee of the batch total");
     }
 
     /// A batch in which every voucher is transient-empty pays nothing: it
-    /// moves no USDC and accrues nothing pending.
+    /// moves no USDC and accrues no fee.
     function test_redeemMany_allEmptyBatchMovesNoUsdc() public {
         bytes32 id = _open();
         vm.prank(provider);
         _redeemOne(id, 200e6, _voucher(id, 200e6), _cap(id, SPENDING_CAP, expiry));
         uint256 balanceBefore = usdc.balanceOf(provider);
-        uint256 pendingBefore = pool.pending(provider);
+        uint256 feesBefore = pool.unsweptFees();
 
         // Stale replay of the already-paid cumulative: the only entry, pays 0.
         PaymentPoolBase.CapabilityReg[] memory noCaps = new PaymentPoolBase.CapabilityReg[](0);
@@ -2090,7 +2094,7 @@ contract PaymentPoolTest is Test {
         assertEq(totalPaid, 0);
         assertEq(_transfersFrom(vm.getRecordedLogs(), address(pool)), 0, "an all-empty batch moves no USDC");
         assertEq(usdc.balanceOf(provider), balanceBefore);
-        assertEq(pool.pending(provider), pendingBefore, "and no pending share");
+        assertEq(pool.unsweptFees(), feesBefore, "and no fee");
     }
 
     function test_redeemMany_bothArraysEmptyReturnsZeroNoRevert() public {
@@ -2176,7 +2180,7 @@ contract PaymentPoolTest is Test {
     ///      own transaction. The figure is then what the chain charges for the
     ///      lane: every slot starts cold, whatever an earlier call touched, and
     ///      calldata counts. The one-lane call before the two measured ones
-    ///      makes the provider's USDC balance and `pending` non-zero, so both
+    ///      makes the provider's USDC balance and the fee total non-zero, so both
     ///      measured calls pay the same for them. Every lane redeems a SEALED
     ///      voucher (zero preimage, price and index), the claim a finalized
     ///      delivery leaves.
@@ -2342,8 +2346,8 @@ contract PaymentPoolTest is Test {
         assertEq(usdc.balanceOf(owner), ownerBalBefore + expectedRefund);
         assertEq(
             usdc.balanceOf(address(pool)),
-            pool.pending(provider),
-            "the operator share left at redeem time; only the pending share stays"
+            pool.unsweptFees(),
+            "the operator share left at redeem time; only the fee stays"
         );
     }
 
@@ -2371,22 +2375,20 @@ contract PaymentPoolTest is Test {
         assertEq(uint256(pool.getPool(id).status), uint256(PaymentPoolBase.Status.Closed));
     }
 
-    function test_reclaim_leavesPendingUntouched() public {
+    function test_reclaim_leavesFeesUntouched() public {
         bytes32 id = _open();
         vm.prank(provider);
         _redeemOne(id, 300e6, _voucher(id, 300e6), _cap(id, SPENDING_CAP, expiry));
-        uint256 pendingBefore = pool.pending(provider);
+        uint256 feesBefore = pool.unsweptFees();
 
         vm.prank(owner);
         pool.closePool(id);
         vm.warp(block.timestamp + DISPUTE_WINDOW);
         pool.reclaim(id);
 
-        assertEq(pool.pending(provider), pendingBefore, "reclaim leaves the operator's pending share");
-        address[] memory operators = new address[](1);
-        operators[0] = provider;
-        pool.sweep(operators);
-        assertEq(usdc.balanceOf(address(pool)), 0, "the pending share still sweeps after reclaim");
+        assertEq(pool.unsweptFees(), feesBefore, "reclaim leaves the fee total");
+        pool.sweep();
+        assertEq(usdc.balanceOf(address(pool)), 0, "the fee still sweeps after reclaim");
     }
 
     function test_reclaim_emitsPoolReclaimed() public {
@@ -2657,10 +2659,19 @@ contract PaymentPoolHarness is PaymentPool {
         uint32 disputeWindow_,
         uint256 operatorBps_,
         uint64 minDeposit_,
+        uint256 minSweep_,
         address pauser_
     )
         PaymentPool(
-            usdc_, tokenMessenger_, sweepRecipient_, sweepDomain_, disputeWindow_, operatorBps_, minDeposit_, pauser_
+            usdc_,
+            tokenMessenger_,
+            sweepRecipient_,
+            sweepDomain_,
+            disputeWindow_,
+            operatorBps_,
+            minDeposit_,
+            minSweep_,
+            pauser_
         )
     { }
 

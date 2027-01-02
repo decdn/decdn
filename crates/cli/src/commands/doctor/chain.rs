@@ -6,9 +6,7 @@
 //! protocol contracts: each configured address must carry code. Each
 //! `[[blockchain.payment_chains]]` entry has its own RPC, which must serve the
 //! entry's chain id; each pool on it must answer `operatorBps()` and
-//! `sweepDomain()` (a `PaymentPool`), its `usdc()` must carry code, and its
-//! `sweepRecipient()` must be the configured `cctp_sweep_receiver_address`
-//! when one is set.
+//! `sweepDomain()` (a `PaymentPool`), and its `usdc()` must carry code.
 
 use std::future::IntoFuture;
 use std::time::Duration;
@@ -117,47 +115,13 @@ pub(crate) fn classify_pool_identity(pool: &str, read: Result<(u64, u32), String
     }
 }
 
-/// Compare a pool's `sweepRecipient()` with the configured
-/// `cctp_sweep_receiver_address`. With none configured, report the recipient.
-pub(crate) fn classify_sweep_recipient(
-    pool: &str,
-    configured: Option<Address>,
-    onchain: Address,
-) -> Finding {
-    let ok = configured.is_none_or(|c| c == onchain);
-    Finding {
-        group: "Chain",
-        id: "chain.sweep_recipient",
-        severity: if ok { Severity::Pass } else { Severity::Fail },
-        title: if ok {
-            format!("{pool} sweeps to {onchain}")
-        } else {
-            format!("{pool} sweeps to another receiver")
-        },
-        detail: Some(match configured {
-            Some(c) => format!("configured={c} onchain={onchain}"),
-            None => format!("onchain={onchain} (blockchain.cctp_sweep_receiver_address unset)"),
-        }),
-        remediation: (!ok).then(|| {
-            "the pool belongs to another deployment: remove it from payment_pools, or fix \
-             blockchain.cctp_sweep_receiver_address"
-                .into()
-        }),
-    }
-}
-
 /// Dial each RPC and push chain-group findings. All calls are wrapped in
 /// `timeout_ms`; an unreachable RPC is a single `Fail` and the checks on that
 /// chain are skipped.
 pub(crate) async fn check_chain(report: &mut Report, cfg: &ResolvedConfig, timeout_ms: u64) {
     check_governance(report, cfg, timeout_ms).await;
-    let receiver = cfg
-        .blockchain
-        .cctp_sweep_receiver_address
-        .as_deref()
-        .and_then(|a| a.parse::<Address>().ok());
     for chain in &cfg.blockchain.payment_chains {
-        check_payment_chain(report, chain, receiver, timeout_ms).await;
+        check_payment_chain(report, chain, timeout_ms).await;
     }
 }
 
@@ -193,21 +157,13 @@ async fn check_governance(report: &mut Report, cfg: &ResolvedConfig, timeout_ms:
     if let Some(addr) = cfg.blockchain.publisher_registry_address.as_deref() {
         targets.push(("publisher_registry", addr));
     }
-    if let Some(addr) = cfg.blockchain.cctp_sweep_receiver_address.as_deref() {
-        targets.push(("cctp_sweep_receiver", addr));
-    }
     for (name, addr_str) in targets {
         check_code(report, &provider, name, addr_str, timeout_ms).await;
     }
 }
 
 /// One payment chain: reachable on its own RPC, its id, and each pool.
-async fn check_payment_chain(
-    report: &mut Report,
-    chain: &ResolvedPaymentChain,
-    receiver: Option<Address>,
-    timeout_ms: u64,
-) {
+async fn check_payment_chain(report: &mut Report, chain: &ResolvedPaymentChain, timeout_ms: u64) {
     let what = format!("the rpc_url of payment chain {}", chain.chain_id);
     let Some(provider) = connect(report, &chain.rpc_url, &what) else {
         return;
@@ -246,10 +202,6 @@ async fn check_payment_chain(
                 check_code(report, &provider, &name, &usdc.to_string(), timeout_ms).await;
             }
             Err(err) => report.push(warn_read(&format!("{account} usdc()"), &err)),
-        }
-        match timed(dur, contract.sweepRecipient().call()).await {
-            Ok(onchain) => report.push(classify_sweep_recipient(&account, receiver, onchain)),
-            Err(err) => report.push(warn_read(&format!("{account} sweepRecipient()"), &err)),
         }
     }
 }

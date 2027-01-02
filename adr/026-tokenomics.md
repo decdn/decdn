@@ -68,13 +68,13 @@ The deposit and its burn are TOKEN's one protocol use. [ADR 042](042-participati
 Each redemption splits in two steps. The split runs on two chains ([ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers)).
 
 1. **Operator share, payment chain.** `PaymentPool.redeemMany` pays `operatorBps` of the paid amount to the operator in the same transaction. The reference deployment sets `operatorBps` to 9000 (90%). `operatorBps` is an immutable of each pool, so governance cannot lower it.
-2. **Service fee, governance chain.** The rest of the redemption (10%) accrues in the pool. A permissionless `sweep` sends it over CCTP to `CctpSweepReceiver`. The receiver makes one `FeeRouter.deposit` for the sweep, which pays the whole amount to the fee recipient in the same call, and logs each operator's part with `SweepReceived`. `FeeRouter` holds no USDC.
+2. **Service fee, governance chain.** The rest of the redemption (10%) accrues in the pool. A permissionless `sweep` sends the whole fee total over CCTP once it reaches `MIN_SWEEP` (25 USDC in the reference deployment). CCTP mints it to `FeeRouter`, and a permissionless `forward` pays the whole balance to the fee recipient.
 
-**The payment path is immutable.** `PaymentPool.sweepRecipient → CctpSweepReceiver.feeRouter → FeeRouter`. Each pointer is an immutable ([ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers)).
+**The payment path is immutable.** `PaymentPool.sweepRecipient` names `FeeRouter`, and it is an immutable ([ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers)).
 
-**The fee recipient.** `FeeRouter.feeRecipient` receives every deposit. It is never zero and never the Timelock ([ADR 009 § Other protocol parameters](009-governance.md#other-protocol-parameters)). Governance changes it with `setFeeRecipient`, which is a sensitive proposal ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)). The fee recipient is paid as the network's service provider. It pays nothing to TOKEN holders.
+**The fee recipient.** `FeeRouter.feeRecipient` receives every fee. It is never zero and never the Timelock ([ADR 009 § Other protocol parameters](009-governance.md#other-protocol-parameters)). Governance changes it with `setFeeRecipient`, which is a sensitive proposal ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)). The fee recipient is paid as the network's service provider. It pays nothing to TOKEN holders.
 
-**A sweep earns no weight.** A deposit adds nothing to any operator's vote weight, so the receiver needs no check of the burn's sender. `DecdnGovernor` reads the capacity history in `OperatorRegistry` as the voting-weight source ([ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight)).
+**A sweep earns no weight.** A fee adds nothing to any operator's vote weight, so `FeeRouter` needs no check of where its USDC came from. `DecdnGovernor` reads the capacity history in `OperatorRegistry` as the voting-weight source ([ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight)).
 
 **No standing safety/insurance bucket.** There is no dedicated safety/insurance reserve and no `SafetyReserve` contract. User-facing incident recourse for downtime or bad-data delivery is not a protocol contract surface. See [§ Incident recourse](#incident-recourse-no-standing-reserve).
 
@@ -136,7 +136,7 @@ Every economic parameter is governable through the Timelock within bounds that t
 
 ### Positive
 
-- **Smaller contract surface.** The economic contract set is `OperatorRegistry` (node registry, deposit and burn), `FeeRouter` (governance-chain fee-recipient router), `DecdnGovernor`, `TimelockController`, `PaymentPool` and `TOKEN`. The content and origin contracts (`ContentBlacklist`, `OriginAssignment`, `PublisherRegistry`) and the bridge receiver `CctpSweepReceiver` sit outside it ([ADR 016 § Contract Inventory](016-contract-interactions.md#contract-inventory)). No protocol contract owns TOKEN or USDC: `OperatorRegistry` holds deposits for their operators, and `FeeRouter` pays the fee out in the call it arrives.
+- **Smaller contract surface.** The economic contract set is `OperatorRegistry` (node registry, deposit and burn), `FeeRouter` (governance-chain fee-recipient router), `DecdnGovernor`, `TimelockController`, `PaymentPool` and `TOKEN`. The content and origin contracts (`ContentBlacklist`, `OriginAssignment`, `PublisherRegistry`) sit outside it ([ADR 016 § Contract Inventory](016-contract-interactions.md#contract-inventory)). No protocol contract owns TOKEN or USDC: `OperatorRegistry` holds deposits for their operators, and `FeeRouter` holds the fee only for the fee recipient, until the next `forward`.
 - **TOKEN is a consumed input.** Operators burn TOKEN to hold a seat and declared capacity. Passive holding earns nothing. There is no delegator pool, no lock yield and no per-holder claim on revenue.
 - **Operator cash flow.** `operatorBps` (90% in the reference deployment) is liquid USDC per redemption.
 - **USDC pre-seed removes TOKEN-price reflexivity in bootstrap.** Subsidy purchasing power does not fall with TOKEN's price.

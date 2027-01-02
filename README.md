@@ -418,9 +418,9 @@ The global `--config <path>` selects the config file, and every `decdn-node run`
 reads a `DECDN_*` environment variable (`decdn-node run --help`). Every chain endpoint and
 contract address comes from the config file, and each command also accepts it as a flag
 (`--rpc-url`, `--*-address`). The payment commands (`get`, `gateway`, `pool`, `node
-earnings`, `node sweep`, `node receive-sweeps`) name the governance chain with
-`--governance-rpc-url` / `--governance-chain-id` and one `PaymentPool` with
-`--pool eip155:<chainId>:<address>` and `--pool-rpc-url`. Operator terms accepted at registration live in
+earnings`) name the governance chain with `--governance-rpc-url` / `--governance-chain-id` and
+one `PaymentPool` with `--pool eip155:<chainId>:<address>` and `--pool-rpc-url`. Operator terms
+accepted at registration live in
 [`crates/cli/TERMS.md`](crates/cli/TERMS.md), embedded verbatim in the CLI.
 
 </details>

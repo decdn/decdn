@@ -14,30 +14,39 @@ The deCDN deploys multiple interacting smart contracts with cross-contract calls
 The contracts run on two kinds of chain.
 
 - **Governance chain.** Ethereum L1. It holds TOKEN, the operator deposits, governance and the fee recipient.
-- **Payment chain.** Any EVM chain with native 6-decimal USDC and Circle CCTP V2 with hooks. It holds only `PaymentPool` and USDC. Many payment chains run at the same time.
+- **Payment chain.** Any EVM chain with native 6-decimal USDC and Circle CCTP V2, other than the governance chain. Ethereum is not a payment chain, because CCTP refuses a burn to its own chain. A payment chain holds only `PaymentPool` and USDC. Many payment chains run at the same time.
 
 | Chain | Contracts |
 | --- | --- |
-| Governance chain | `Token` (or `BetaToken` on the closed beta), `OperatorRegistry`, `ContentBlacklist`, `OriginAssignment`, `PublisherRegistry`, vetting policies, `DecdnGovernor`, `TimelockController`, `FeeRouter`, `CctpSweepReceiver` |
+| Governance chain | `Token` (or `BetaToken` on the closed beta), `OperatorRegistry`, `ContentBlacklist`, `OriginAssignment`, `PublisherRegistry`, vetting policies, `DecdnGovernor`, `TimelockController`, `FeeRouter` |
 | Payment chain | `PaymentPool` |
 
 One interface crosses between the tiers.
 
-- **The sweep.** A bridge message from a payment chain to the governance chain. It carries the protocol share (USDC), which is the service fee. Its payload holds one `(operator, amount)` record per operator in the batch. The records tell an indexer each operator's part. No contract reads them for a vote.
+- **The sweep.** A bridge transfer from a payment chain to the governance chain. It carries the protocol share (USDC), which is the service fee, and no other data.
 
-`PaymentPool.sweep(operators[])` sends one sweep for up to `MAX_SWEEP_BATCH` (32) operators. A bridge adapter on the governance chain receives it and calls `FeeRouter.deposit(amount)` once, with the USDC that arrived ([§ Bridge adapters](#bridge-adapters)).
+`PaymentPool` keeps one fee total, `unsweptFees`, over all operators. `PaymentPool.sweep()` sends the whole total in one bridge transfer. The bridge mints the USDC to `FeeRouter`. `FeeRouter.forward()` then pays it to the fee recipient ([§ Contract: FeeRouter](#contract-feerouter)). Any account can make each of the three calls: the sweep, the bridge receive and the forward.
 
-**The payment path is immutable.** Each link is a constructor immutable: `PaymentPool.sweepRecipient` → `CctpSweepReceiver.feeRouter` → `FeeRouter`. No setter re-points any link, so governance cannot divert the sweep. A changed link is a redeploy. The deploy checks the governance-chain links and the fee recipient after the handoff.
+**A sweep has a minimum.** `sweep()` reverts while the fee total is below `MIN_SWEEP`, an immutable of each pool that is never zero (25 USDC in the reference deployment). Each sweep needs its own receive on the governance chain, and two bridge messages cannot merge there. Without a minimum, any account could split the fee into transfers that cost more gas to receive than they carry.
 
-#### Bridge adapters
+**The payment path is immutable.** `PaymentPool.sweepRecipient` is the governance-chain `FeeRouter`, and it is a constructor immutable. No setter re-points it, so governance cannot divert the sweep. A changed link is a redeploy. The pool deploy checks `sweepRecipient` against the `FeeRouter` in the governance-chain manifest, because USDC that a sweep mints to a wrong address is lost. The governance-chain deploy checks the router's USDC address and the fee recipient after the handoff.
 
-`FeeRouter` knows no bridge protocol. It has one entry point, `deposit(amount)`, which pulls USDC from the caller and pays it to the fee recipient ([§ Contract: FeeRouter](#contract-feerouter)). A deposit earns no vote weight, so `FeeRouter` keeps no list of pools and no per-caller state. Any party that deposits only pays the fee recipient.
+**The two tiers are two chains.** Circle CCTP refuses a burn to its own chain. A testnet deployment with real CCTP puts the governance contracts on Ethereum Sepolia and the pool on Arbitrum Sepolia. A local deployment on one chain uses `LoopbackCctp`, which plays both sides of CCTP and checks no attestation. It is for local use only.
 
-A bridge adapter is a stateless governance-chain contract with no roles. It speaks one bridge's receive interface, measures the USDC that arrived, and calls `FeeRouter.deposit` once for the whole sweep. It logs each operator's part with `SweepReceived(sourceDomain, pool, operator, amount)`. The adapter makes no check of the sender, because a forged burn only pays the fee recipient. The reference deployment has one adapter, `CctpSweepReceiver`, for CCTP V2. Each `PaymentPool` deployment names its adapter and bridge as immutables.
+#### Bridge variants
 
-**Batch payload.** The sweep payload is `abi.encode(SweepShare[])`. Each `SweepShare` is `(address operator, uint256 amount)`, in `sweep` input order. The adapter splits the USDC that arrived, `U`, pro rata to the entry amounts for the log, rounding down, and gives the last entry the remainder, so a bridge fee comes out of every share alike. It logs no entry whose part is 0. It rejects an empty payload, a payload longer than `MAX_SWEEP_BATCH`, and a payload whose amounts sum to 0. `MAX_SWEEP_BATCH` is 32 so that a full batch's CCTP burn body (3364 bytes) stays under the 8192-byte `maxMessageBodySize` of the deployed `MessageTransmitterV2`.
+`FeeRouter` knows no bridge protocol. A bridge mints or transfers USDC to it, and the router needs no call when the USDC arrives. USDC from any other source also only pays the fee recipient, so `FeeRouter` keeps no list of pools and no per-caller state.
 
-To add a bridge, deploy a new adapter on the governance chain and a `PaymentPool` variant for that bridge on the payment chain. `FeeRouter` does not change, and no proposal is needed. Every `PaymentPool` variant shares one base and one external interface. Only the bridge call inside `sweep` differs.
+The reference pool burns over CCTP V2 with `depositForBurn`. It sets `mintRecipient` to `sweepRecipient`, a zero `destinationCaller` and no hook data. Any account passes the attested message to `MessageTransmitterV2.receiveMessage`, which mints the USDC to `FeeRouter`. CCTP nonce tracking makes each sweep land once.
+
+To add a bridge, deploy a `PaymentPool` variant for that bridge on the payment chain. `FeeRouter` does not change, and no proposal is needed. Every `PaymentPool` variant shares one base and one external interface. Only the bridge call inside `sweep` differs.
+
+**Accepted limits.**
+
+- **A remainder can wait in a pool contract.** A pool contract that nodes no longer use can hold a fee total below `MIN_SWEEP`. Any account can recover it. The account opens a pool in that contract and redeems its own voucher, which raises the fee total to `MIN_SWEEP`. Then `sweep` sends the whole total. The account gets the operator share back, so its cost is gas and the missing part of the service fee. This needs a new deposit, so it does not work while `openPool` and `topUp` are paused. It also does not work after CCTP leaves the payment chain. Then the remainder stays in the contract. It is less than `MIN_SWEEP` for each pool contract.
+- **The bridge can cap one burn.** Circle caps one CCTP burn. The cap on Arbitrum One is 10,000,000 USDC. A sweep sends the whole total, so a fee total above the cap does not sweep until Circle raises the cap. The sweep reverts and the total stays in the pool. Any account can sweep long before that point.
+- **A paused router still receives.** A receive mints USDC to `FeeRouter` while the router is paused. The USDC waits there until the pause ends.
+- **A new fee recipient gets the waiting balance.** `forward()` pays the recipient of that moment. After `setFeeRecipient`, the balance that is not forwarded goes to the new recipient. Any account can call `forward()` before the change executes.
 
 A chain becomes a payment chain when it meets the rule in [the admission appendix](appendix-l2-deployment.md#appendix-governance-chain-and-payment-chain-admission). The payment side has no governance. Every `PaymentPool` parameter is an immutable constructor argument, and a `PaymentPool` reads no `OperatorRegistry` state. Governance reaches payment chains only through the fee recipient on the governance-chain `FeeRouter`.
 
@@ -51,8 +60,7 @@ deCDN contracts use audited [OpenZeppelin Contracts](https://docs.openzeppelin.c
 | BetaToken | Governance chain (closed beta only) | [042](042-participation-and-capacity-burn.md#beta-token) | No | — | `ERC20`, `ERC20Burnable`. The closed-beta TOKEN, with no value and restricted transfers |
 | OperatorRegistry | Governance chain | [042](042-participation-and-capacity-burn.md#adr-042-participation-and-the-capacity-burn) | Yes | TOKEN | `AccessControl` (via `GovernedAccessControl`), `ReentrancyGuard`, `SunsettingPausable`, `Checkpoints` (via `DeclaredMbpsHistoryLib`), `SignatureChecker` (the `migrate` acceptance). Node registry, NodeId claims, TOKEN deposits and the capacity burn ([§ Contract: OperatorRegistry](#contract-operatorregistry)). Takes its token in the constructor, so `Token` and `BetaToken` share its bytecode |
 | PaymentPool | Payment chain | [003](003-payments.md#paymentpool) | Yes | USDC | `ReentrancyGuard`, `EIP712`, `SunsettingPausable` with an immutable `pauser`. No registry read, no governance, no roles |
-| FeeRouter | Governance chain | [026](026-tokenomics.md#fee-split) | No (USDC moves from the caller straight to the fee recipient) | USDC | `AccessControl` (via `GovernedAccessControl`), `ReentrancyGuard`, `SunsettingPausable`. Keeps no weight state and reads no other contract |
-| CctpSweepReceiver | Governance chain | [016](#bridge-adapters) | Within the receive transaction only | USDC | `ReentrancyGuard`. Stateless CCTP V2 adapter; no roles, no setters |
+| FeeRouter | Governance chain | [026](026-tokenomics.md#fee-split) | Yes, between a receive and the next `forward` | USDC | `AccessControl` (via `GovernedAccessControl`), `ReentrancyGuard`, `SunsettingPausable`. Keeps no weight state and reads no other contract |
 | ContentBlacklist | Governance chain | [011](011-content-takedown.md#adr-011-content-takedown-and-origin-assignment) | No | — | `AccessControl`. No external calls, no funds, not pausable ([ADR 011 § Regional notice lists](011-content-takedown.md#regional-notice-lists)) |
 | PublisherRegistry | Governance chain | [002](002-content-addressing.md#adr-002-content-addressing) | No | — | `AccessControl`. Pure storage bookkeeping with no external calls |
 | OriginAssignment | Governance chain | [011](011-content-takedown.md#adr-011-content-takedown-and-origin-assignment) | No | — | `AccessControl`, `ReentrancyGuard`. Delegates vetting to a swappable `IVettingPolicy`. `addOrigin` reads `isRegistered`, so an origin with no deposit can be seated ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins)). Not pausable |
@@ -72,16 +80,13 @@ classDiagram
         +setIssuer(poolId, issuer)
         +revokeIssuer(poolId, issuer)
         +redeemMany(batches) : voucher + optional chain preimage
-        +sweep(operators)
+        +sweep()
         +closePool(poolId)
         +reclaim(poolId)
-        immutables : usdc, tokenMessenger, sweepRecipient, sweepDomain, disputeWindow, operatorBps, minDeposit, pauser
-    }
-    class CctpSweepReceiver {
-        +receiveSweep(message, attestation)
+        immutables : usdc, tokenMessenger, sweepRecipient, sweepDomain, disputeWindow, operatorBps, minDeposit, MIN_SWEEP, pauser
     }
     class FeeRouter {
-        +deposit(amount)
+        +forward() : any caller
         +setFeeRecipient(addr)
         immutables : usdc
     }
@@ -109,9 +114,8 @@ classDiagram
     }
     class FeeRecipient
 
-    PaymentPool ..> CctpSweepReceiver : CCTP sweep (cross-chain: USDC + ledger records)
-    CctpSweepReceiver ..> FeeRouter : deposit(amount)
-    FeeRouter ..> FeeRecipient : whole deposit USDC (same call)
+    PaymentPool ..> FeeRouter : CCTP sweep (cross-chain USDC mint)
+    FeeRouter ..> FeeRecipient : forward() whole USDC balance
     OperatorRegistry ..> Token : transferFrom / transfer / burn
     Governor ..> OperatorRegistry : declaredMbpsAtEpoch / totalDeclaredMbpsAtEpoch / isParticipating / participatingSince
 ```
@@ -150,44 +154,43 @@ This section is the canonical list of governance parameters. Every tunable param
 
 No contract limits the multiaddr update rate or the namespaces of a publisher.
 
-**Payment-chain immutables.** `operatorBps` (9000 in the reference deployment), `disputeWindow` (48 hours) and `minDeposit` (0, dormant) are immutables of each `PaymentPool` ([ADR 003 § Initial deployment values](003-payments.md#initial-deployment-values)). Governance cannot lower the operator share.
+**Payment-chain immutables.** `operatorBps` (9000 in the reference deployment), `disputeWindow` (48 hours), `minDeposit` (0, dormant) and `MIN_SWEEP` (25 USDC) are immutables of each `PaymentPool` ([ADR 003 § Initial deployment values](003-payments.md#initial-deployment-values)). Governance cannot lower the operator share.
 
-**Weight is priced by the capacity burn.** `FeeRouter` pays every deposit to the fee recipient and credits nothing. The burn of `d × k × supply` TOKEN each epoch is the price of vote weight ([ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight)).
+**Weight is priced by the capacity burn.** `FeeRouter` pays every fee to the fee recipient and credits nothing. The burn of `d × k × supply` TOKEN each epoch is the price of vote weight ([ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight)).
 
 #### Contract: FeeRouter
 
 ```solidity
 interface IFeeRouter {
-    // Moves `amount` USDC from `msg.sender` (normally a bridge adapter,
-    // but any caller may call it) to `feeRecipient` in one
-    // `safeTransferFrom`. The router holds no USDC and credits no weight.
-    // Reverts on a zero amount or while paused.
-    function deposit(uint256 amount) external;
+    // Pays the router's whole USDC balance to `feeRecipient`. Any caller
+    // may call it. Credits no weight. Reverts on a zero balance or while
+    // paused.
+    function forward() external;
 
-    // The address every deposit pays.
+    // The address `forward` pays.
     function feeRecipient() external view returns (address);
 
     // Rejects the zero address and its caller, the Timelock
     // (`RecipientIsGovernance`). A proposal that calls it is sensitive.
     function setFeeRecipient(address newAddr) external;
 
-    // `pause()` blocks `deposit`. A bridge message that cannot deposit
-    // stays unreceived and valid until unpause.
+    // `pause()` blocks `forward`. A sweep still mints to the router, and
+    // the USDC waits until unpause.
     function pause() external;
     function unpause() external;
 
-    event Deposited(address indexed depositor, uint256 amount);
+    event Forwarded(address indexed recipient, uint256 amount);
     event FeeRecipientUpdated(address indexed oldAddr, address indexed newAddr);
 }
 ```
 
-- **No weight state.** `FeeRouter` keeps no epoch, no byte counter and no list of pools, and reads no other contract. The chain cannot verify that bytes were served, and a deposit from an operator's own pool costs the same as a direct deposit, so no deposit changes any vote weight.
-- **Fee recipient from genesis.** The constructor `(usdc, feeRecipient, admin)` rejects zero addresses, so every deposit has a destination.
-- **`CctpSweepReceiver`.** `receiveSweep(message, attestation)` is permissionless and `nonReentrant`. Each sweep sets the receiver as `mintRecipient` and `destinationCaller`, so only the receiver can call `MessageTransmitterV2.receiveMessage` for it. The receiver accepts a message only if the outer `recipient` is the local `TokenMessengerV2` and the burn body's `mintRecipient` is the receiver, which rejects a generic CCTP message that only names the receiver as `destinationCaller`. It does not check the burn's sender. `U` is the rise in the receiver's USDC balance across `receiveMessage`, so a burn of any other token deposits nothing. The receiver decodes `hookData`, logs each entry's pro rata part of `U` with `SweepReceived` (where `pool` is the burn body's `messageSender`), and calls `FeeRouter.deposit(U)` once. A standard-transfer message carries no expiration, and CCTP nonce tracking makes each sweep land once. While `FeeRouter` is paused, `receiveSweep` reverts and the message stays valid.
+- **No weight state.** `FeeRouter` keeps no epoch, no byte counter and no list of pools, and reads no other contract. The chain cannot verify that bytes were served, and USDC can arrive from any source, so no fee changes any vote weight.
+- **Fee recipient from genesis.** The constructor `(usdc, feeRecipient, admin)` rejects zero addresses, so every fee has a destination.
+- **One forward for many sweeps.** `forward()` pays the whole balance, so several receives need one `forward()`. The receive and the forward are separate transactions, and each can wait for cheap gas.
 
 ##### Interface: PaymentPool (payment chain)
 
-[ADR 003 § PaymentPool](003-payments.md#paymentpool) is the canonical `PaymentPool` interface. `PaymentPool` has no `OperatorRegistry` reference, no `FeeRouter` reference, no roles, and no governance. It holds deposits plus the unswept protocol share, which `pending` tracks. `pause()` by the immutable `pauser` blocks `openPool` and `topUp`. `redeemMany`, `sweep`, `closePool` and `reclaim` never pause.
+[ADR 003 § PaymentPool](003-payments.md#paymentpool) is the canonical `PaymentPool` interface. `PaymentPool` has no `OperatorRegistry` reference, no roles, and no governance. It names the `FeeRouter` only as the address that a sweep mints to. It holds deposits plus the unswept protocol share, which `unsweptFees` tracks. `pause()` by the immutable `pauser` blocks `openPool` and `topUp`. `redeemMany`, `sweep`, `closePool` and `reclaim` never pause.
 
 ##### No proxy deployment patterns
 
@@ -278,11 +281,10 @@ Each tier deploys on its own. Each constructor takes the addresses of contracts 
 2. `TimelockController(minDelay = 48h, proposers = [], executors = [address(0)], admin)`. Anyone may execute after the delay. `PROPOSER_ROLE` and `CANCELLER_ROLE` go to the bootstrap multisig, or to `DecdnGovernor` when the deploy runs without the bootstrap phase ([ADR 009 § Bootstrap-multisig phase](009-governance.md#bootstrap-multisig-phase)).
 3. `OperatorRegistry(token, admin, k, currentTermsHash)`. It rejects a zero token, a zero admin, a zero `k` and a zero terms hash. It sets `minDeclaredMbps` to 100 and `startEpoch` to the epoch after deployment, so no charge or vote weight lands in the deployment epoch.
 4. `FeeRouter(usdc, feeRecipient, admin)`. The deploy requires a fee recipient and refuses the Timelock as one.
-5. `CctpSweepReceiver(usdc, messageTransmitter, tokenMessenger, feeRouter)`, all non-zero.
-6. `PublisherRegistry(admin)`, `ManualVettingPolicy(admin, initialVetter)` (a production deploy requires a non-zero `initialVetter`, so the network can onboard a publisher), `OriginAssignment(operatorRegistry, publisherRegistry, vettingPolicy, admin)` (a non-zero policy contract from genesis), and `ContentBlacklist(admin)`.
-7. `DecdnGovernor(operatorRegistry, timelock)`, each non-zero and immutable.
+5. `PublisherRegistry(admin)`, `ManualVettingPolicy(admin, initialVetter)` (a production deploy requires a non-zero `initialVetter`, so the network can onboard a publisher), `OriginAssignment(operatorRegistry, publisherRegistry, vettingPolicy, admin)` (a non-zero policy contract from genesis), and `ContentBlacklist(admin)`.
+6. `DecdnGovernor(operatorRegistry, timelock)`, each non-zero and immutable.
 
-**Payment chain.** `PaymentPool` is the only contract. It needs USDC, the CCTP token messenger, the governance-chain `CctpSweepReceiver` address and domain, and its immutables ([ADR 003 § Initial deployment values](003-payments.md#initial-deployment-values)). It needs no role grant, no initialization and no listing on the governance chain.
+**Payment chain.** `PaymentPool` is the only contract. It needs USDC, the CCTP token messenger, the governance-chain `FeeRouter` address and CCTP domain, and its immutables ([ADR 003 § Initial deployment values](003-payments.md#initial-deployment-values)). It needs no role grant, no initialization and no listing on the governance chain.
 
 **Post-deployment initialization.** Before the system accepts traffic, the deploy, atomically:
 
@@ -290,7 +292,7 @@ Each tier deploys on its own. Each constructor takes the addresses of contracts 
 2. Grants `FOUNDATION_ROLE` on every foundation-gated contract to the `FOUNDATION` address, and revokes it from the deployer.
 3. Hands off governance on each `AccessControl` contract: grants `GOVERNANCE_ROLE` to the Timelock, revokes it from the deployer, then **renounces `DEFAULT_ADMIN_ROLE` to no one** as the last role operation on that contract.
 
-`DEFAULT_ADMIN_ROLE` is the admin of every other role, so a holder could grant the whole governance surface with no vote and no delay. Renouncing it freezes the role table: `GOVERNANCE_ROLE` can no longer be granted or rotated, so governance migration is a redeploy. The roles that need rotation (`PAUSER_ROLE`, `EMERGENCY_ROLE`, `VETTER_ROLE`) are admined by `FOUNDATION_ROLE`, and `FOUNDATION_ROLE` is admined by `GOVERNANCE_ROLE`. The deploy asserts that no address holds `DEFAULT_ADMIN_ROLE`, that the deployer holds neither `GOVERNANCE_ROLE` nor `FOUNDATION_ROLE`, that each rotatable role's admin is `FOUNDATION_ROLE`, and that the fee recipient and the sweep links are wired. Regional bodies register later, when they are constituted ([ADR 011 § Regional bodies](011-content-takedown.md#regional-bodies)).
+`DEFAULT_ADMIN_ROLE` is the admin of every other role, so a holder could grant the whole governance surface with no vote and no delay. Renouncing it freezes the role table: `GOVERNANCE_ROLE` can no longer be granted or rotated, so governance migration is a redeploy. The roles that need rotation (`PAUSER_ROLE`, `EMERGENCY_ROLE`, `VETTER_ROLE`) are admined by `FOUNDATION_ROLE`, and `FOUNDATION_ROLE` is admined by `GOVERNANCE_ROLE`. The deploy asserts that no address holds `DEFAULT_ADMIN_ROLE`, that the deployer holds neither `GOVERNANCE_ROLE` nor `FOUNDATION_ROLE`, that each rotatable role's admin is `FOUNDATION_ROLE`, and that the router's USDC address and fee recipient are wired. Regional bodies register later, when they are constituted ([ADR 011 § Regional bodies](011-content-takedown.md#regional-bodies)).
 
 ### Cross-Contract Call Graph
 
@@ -308,7 +310,7 @@ graph LR
     ERC["ERC-20 Tokens<br/>(USDC, TOKEN)"]
 
     SPC -->|"safeTransferFrom / safeTransfer"| ERC
-    SPC -.->|"CCTP sweep (cross-chain) via CctpSweepReceiver: USDC + ledger records"| FR
+    SPC -.->|"CCTP sweep (cross-chain USDC mint)"| FR
     FR -->|"safeTransferFrom (caller to fee recipient)"| ERC
     GOV -->|"participatingSince / declaredMbpsAtEpoch / totalDeclaredMbpsAtEpoch / isParticipating (vote weight)"| OREG
     GOV -->|"setFeeRecipient"| FR
@@ -328,9 +330,9 @@ graph LR
 | Caller | Callee | Function | Authorization | Mutates Callee State |
 | --- | --- | --- | --- | --- |
 | PaymentPool | IERC20 (USDC) | `safeTransferFrom()`, `safeTransfer()` | Allowance / balance | Yes |
-| PaymentPool | CCTP `TokenMessengerV2` (payment chain) | `depositForBurnWithHook(...)` in `sweep(operators[])` | Permissionless; batch total non-zero | Yes |
-| CctpSweepReceiver | `MessageTransmitterV2`, FeeRouter | `receiveMessage(...)`, then `deposit(U)` | Permissionless | Yes |
-| FeeRouter | IERC20 (USDC) | `safeTransferFrom(caller, feeRecipient, amount)` | Caller allowance | Yes |
+| PaymentPool | CCTP `TokenMessengerV2` (payment chain) | `depositForBurn(...)` in `sweep()` | Permissionless; fee total at least `MIN_SWEEP` | Yes |
+| Any account | `MessageTransmitterV2` (governance chain) | `receiveMessage(...)`, which mints to FeeRouter | Permissionless | Yes |
+| FeeRouter | IERC20 (USDC) | `safeTransfer(feeRecipient, balance)` in `forward()` | Permissionless; not paused | Yes |
 | Governor (via Timelock) | FeeRouter | `setFeeRecipient(addr)` | `GOVERNANCE_ROLE`; sensitive proposal | Yes |
 | Governor | OperatorRegistry | `participatingSince`, `isParticipating`, `declaredMbpsAtEpoch`, `totalDeclaredMbpsAtEpoch` (vote weight, [ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight)) | Public views | No |
 | Governor (via Timelock) | OperatorRegistry | `scaleK(bps, epoch)`, `setMinDeclaredMbps` | `GOVERNANCE_ROLE` | Yes |
@@ -351,7 +353,7 @@ graph LR
 
 No contract calls governance functions on another deCDN contract. `ContentBlacklist`, `PublisherRegistry` and `ManualVettingPolicy` make no external calls.
 
-**Reentrancy.** Every state-mutating function that makes an external call is `nonReentrant` and follows checks-effects-interactions. `redeemMany` commits every entry's effects before its one operator transfer, and `sweep` resets each `pending[operator]` before its CCTP call. The payment token is USDC, a plain ERC-20 with no fee-on-transfer, rebase or transfer hook. TOKEN has no transfer hook. Contracts that make no external call and hold no funds carry no `ReentrancyGuard`.
+**Reentrancy.** Every state-mutating function that makes an external call is `nonReentrant` and follows checks-effects-interactions. `redeemMany` commits every entry's effects before its one operator transfer, and `sweep` resets `unsweptFees` before its CCTP call. The payment token is USDC, a plain ERC-20 with no fee-on-transfer, rebase or transfer hook. TOKEN has no transfer hook. Contracts that make no external call and hold no funds carry no `ReentrancyGuard`.
 
 #### Off-Chain Read API (Client / Node Bootstrap)
 
@@ -382,8 +384,7 @@ flowchart TD
         PC["PaymentPool<br/>(deposits + unswept protocol share)"]
     end
     subgraph GCH["Governance chain"]
-        CSR["CctpSweepReceiver<br/>(no persistent balance)"]
-        FR["FeeRouter<br/>(holds no USDC)"]
+        FR["FeeRouter<br/>(swept fee until the next forward)"]
         FeeRecipient["Fee recipient"]
     end
     Provider["Provider (node operator EOA)"]
@@ -391,9 +392,8 @@ flowchart TD
     Client -->|"openPool() / topUp()<br/>deposit USDC (one pool)"| PC
     PC -->|"redeemMany(): operatorBps same-tx"| Provider
     PC -->|"reclaim(): unspent remainder"| Client
-    PC -->|"sweep(operators): CCTP burn + hook<br/>(protocol share + ledger records)"| CSR
-    CSR -->|"deposit(amount)"| FR
-    FR -->|"whole deposit, same call"| FeeRecipient
+    PC -->|"sweep(): CCTP burn, then mint<br/>(whole fee total)"| FR
+    FR -->|"forward(): whole balance"| FeeRecipient
 ```
 
 The fee split is in [ADR 026 § Fee split](026-tokenomics.md#fee-split).
@@ -418,11 +418,11 @@ flowchart TD
 
 | Contract | Token | Source | Release Condition |
 | --- | --- | --- | --- |
-| PaymentPool (payment chain) | USDC | Owner pool deposits plus the unswept protocol share (`pending`) | `redeemMany()` (operator share), `sweep()` (protocol share), `reclaim()` |
-| CctpSweepReceiver | USDC (transient within the receive transaction) | CCTP mint of one sweep | One `FeeRouter.deposit` in the same transaction |
+| PaymentPool (payment chain) | USDC | Owner pool deposits plus the unswept protocol share (`unsweptFees`) | `redeemMany()` (operator share), `sweep()` (protocol share), `reclaim()` |
+| FeeRouter | USDC (received and not yet forwarded) | CCTP mints of sweeps | `forward()` to the fee recipient |
 | OperatorRegistry | TOKEN | `fund(operator, amount)` from any caller | `withdraw(amount, to)` by the operator after settlement; each settlement burns the charge |
 
-`FeeRouter`, `PublisherRegistry` and `OriginAssignment` hold no funds.
+`PublisherRegistry` and `OriginAssignment` hold no funds.
 
 ### Access Control Matrix
 
@@ -462,7 +462,7 @@ The emergency multisig cannot move funds, change parameters or grant roles ([ADR
 
 - This ADR must stay in sync with the ADRs that specify each contract.
 - It does not cover off-chain interaction patterns (voucher exchange, discovery opens, DHT discovery).
-- Two contracts custody funds: `OperatorRegistry` (TOKEN deposits) on the governance chain and `PaymentPool` (USDC deposits and the unswept protocol share) on each payment chain. The audit covers value flow across the whole surface and across the CCTP sweep.
+- Two contracts custody funds: `OperatorRegistry` (TOKEN deposits) on the governance chain and `PaymentPool` (USDC deposits and the unswept protocol share) on each payment chain. `FeeRouter` holds the service fee between a receive and the next `forward()`. The audit covers value flow across the whole surface and across the CCTP sweep.
 - Each payment chain adds one `PaymentPool` deployment with its own immutables and its own censorship-window assumption.
 
 ## References

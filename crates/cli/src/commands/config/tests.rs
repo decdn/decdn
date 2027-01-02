@@ -76,8 +76,6 @@ fn default_config_template_covers_every_wired_field() {
         rpc_url,
         eth_keystore,
         payment_chains,
-        cctp_sweep_receiver_address,
-        cctp_iris_url,
         operator_registry_address,
         origin_assignment_address,
         publisher_registry_address,
@@ -114,11 +112,6 @@ fn default_config_template_covers_every_wired_field() {
             "redeem_idle_floor_micro_usdc =",
             redeem_idle_floor_micro_usdc.is_none(),
         ),
-        (
-            "cctp_sweep_receiver_address =",
-            cctp_sweep_receiver_address.is_none(),
-        ),
-        ("cctp_iris_url =", cctp_iris_url.is_none()),
         (
             "operator_registry_address =",
             operator_registry_address.is_none(),
@@ -352,8 +345,6 @@ fn render_config_for_a_known_chain_is_runnable() {
     assert_eq!(bc.content_blacklist_address, Some(a.content_blacklist));
     assert_eq!(bc.origin_assignment_address, Some(a.origin_assignment));
     assert_eq!(bc.publisher_registry_address, Some(a.publisher_registry));
-    assert_eq!(bc.cctp_sweep_receiver_address, Some(a.cctp_sweep_receiver));
-    assert_eq!(bc.cctp_iris_url.as_deref(), Some(chain.cctp_iris_url));
     assert_payment_chains(&bc, chain);
 
     // Splicing preserved the other sections.

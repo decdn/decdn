@@ -30,8 +30,8 @@
 //!   `getWatermark`, one read per triple in input order),
 //!   `ownerPoolNonce(owner)` (next
 //!   nonce used to derive a pool id), `getPools(owner, offset, limit)` (page
-//!   of an owner's pool ids), `pending(operator)` (the operator's unswept
-//!   protocol share), and the issuer
+//!   of an owner's pool ids), `unsweptFees()` (the protocol share of every
+//!   redemption since the last sweep), `MIN_SWEEP()`, and the issuer
 //!   reads `issuerValidUntil(poolId, issuer)`, `isIssuer(poolId, issuer)` and
 //!   their batch companion `getIssuers(poolIds, issuers)`;
 //! - owner writes: `openPool` (escrow a deposit and derive a fresh
@@ -44,17 +44,15 @@
 //! - redeemer (node) writes: `redeemMany` (register a batch of
 //!   capabilities, then redeem a batch of vouchers, in one transaction — the
 //!   node's redeem sweep collapses a tick's redemptions into one tx), and
-//!   `sweep(operators)` (anyone may send the pending
-//!   protocol shares of up to `MAX_SWEEP_BATCH()` operators over CCTP to the
-//!   governance chain's `CctpSweepReceiver` in one transfer when the batch
-//!   total is non-zero);
+//!   `sweep()` (anyone may send the whole fee total over CCTP to the
+//!   governance chain's `FeeRouter` once it reaches `MIN_SWEEP()`);
 //! - events: `PoolOpened` (the buyer decodes its pool id from the open
 //!   receipt), `PoolToppedUp`, `PoolRedeemed` (one per pool group of a
 //!   `redeemMany`; the seller decodes its paid watermarks from its own
 //!   receipts), `PoolCloseInitiated` (the owner started the grace-window
 //!   close), `PoolReclaimed` (the residual was refunded and the pool is now
-//!   closed), `Swept` (one per operator whose pending share left for the
-//!   governance chain) and `SweepSent` (one per batch: its total and fee).
+//!   closed) and `SweepSent` (one per sweep: its total and the bridge fee it
+//!   allowed).
 //!
 //! The capability/voucher EIP-712 domain (name `"PaymentPool"`, version
 //! `"1"`) lives in [`crate::voucher`]. A `CapabilityReg` carries the EIP-712
@@ -189,15 +187,19 @@ mod sol_types {
             /// Immutable local CCTP `TokenMessengerV2` the sweep burns through.
             function tokenMessenger() external view returns (address);
 
-            /// Immutable governance-chain `CctpSweepReceiver` every sweep
-            /// mints to.
+            /// Immutable governance-chain `FeeRouter` every sweep mints to.
             function sweepRecipient() external view returns (address);
 
             /// Immutable CCTP domain of the governance chain.
             function sweepDomain() external view returns (uint32);
 
-            /// The operator's unswept protocol share, in USDC base units.
-            function pending(address operator) external view returns (uint256);
+            /// Immutable fee total that `sweep` needs, in USDC base units.
+            /// Never zero.
+            function MIN_SWEEP() external view returns (uint256);
+
+            /// The protocol share of every redemption since the last sweep,
+            /// over all operators, in USDC base units.
+            function unsweptFees() external view returns (uint256);
 
             /// Full on-chain pool record.
             function getPool(bytes32 poolId) external view returns (Pool memory);
@@ -328,27 +330,13 @@ mod sol_types {
             /// once per group instead of once per lane. Every voucher is
             /// redeemed for `msg.sender`: `operatorBps` of the total pays the
             /// caller in the same transaction, and the rest accrues in
-            /// `pending(msg.sender)`.
+            /// `unsweptFees()`.
             function redeemMany(PoolBatch[] calldata batches) external returns (uint256 totalPaid);
 
-            /// One swept operator's entry in a sweep's CCTP hook data,
-            /// `abi.encode(SweepShare[])`, in `sweep` input order. Field
-            /// order is part of the ABI tuple; do not rearrange.
-            struct SweepShare {
-                address operator;
-                uint256 amount;
-            }
-
-            /// Most operators one `sweep` carries.
-            function MAX_SWEEP_BATCH() external view returns (uint256);
-
-            /// Permissionless: send the pending protocol shares and served
-            /// bytes of 1 to `MAX_SWEEP_BATCH` operators over CCTP to the
-            /// governance chain's `CctpSweepReceiver` in one transfer. Skips
-            /// an operator with nothing pending. Reverts `BadSweepBatch` on
-            /// an empty or over-long list, and `NothingToSweep` when the batch
-            /// total is zero. The pool sets no floor on a non-zero total.
-            function sweep(address[] calldata operators) external;
+            /// Permissionless: send the whole fee total over CCTP to the
+            /// governance chain's `FeeRouter` in one transfer. Reverts
+            /// `BelowMinSweep` while the total is below `MIN_SWEEP()`.
+            function sweep() external;
 
             // -----------------------------------------------------------------
             // Events
@@ -412,74 +400,17 @@ mod sol_types {
             /// to `owner` and the pool is now `Closed`.
             event PoolReclaimed(bytes32 indexed poolId, address indexed owner, uint256 ownerRefund);
 
-            /// `sweep` sent `amount` for `operator` to the governance chain.
-            /// One per swept operator in the batch.
-            event Swept(address indexed operator, uint256 amount);
-
-            /// `sweep` burned the batch total `amount` over CCTP. `maxFee` is
-            /// the bridge fee the sweep allowed. One per batch.
+            /// `sweep` burned the fee total `amount` over CCTP. `maxFee` is
+            /// the bridge fee the sweep allowed.
             event SweepSent(uint256 amount, uint256 maxFee);
 
-            /// A sweep batch total is zero.
-            error NothingToSweep();
-
-            /// A sweep batch is empty or longer than `MAX_SWEEP_BATCH`.
-            error BadSweepBatch(uint256 length);
-        }
-    }
-
-    alloy::sol! {
-        /// The governance-chain fee router. Mirrors
-        /// `contracts/src/FeeRouter.sol`.
-        #[sol(rpc)]
-        contract FeeRouter {
-            /// Pulls `amount` USDC from the caller to the fee recipient.
-            function deposit(uint256 amount) external;
-
-            /// One deposit landed.
-            event Deposited(address indexed depositor, uint256 amount);
-        }
-    }
-
-    alloy::sol! {
-        #[sol(rpc)]
-        contract CctpSweepReceiver {
-            /// Receive one attested CCTP sweep batch and deposit the minted
-            /// USDC into `FeeRouter`, pro rata, for each operator in the hook
-            /// data. Permissionless.
-            /// Mirrors `contracts/src/CctpSweepReceiver.sol`.
-            function receiveSweep(bytes calldata message, bytes calldata attestation) external;
-
-            /// The `FeeRouter` every sweep is deposited into.
-            function feeRouter() external view returns (address);
-
-            /// The local CCTP `MessageTransmitterV2` that verifies each
-            /// attestation and marks its nonce used.
-            function messageTransmitter() external view returns (address);
-
-            /// One operator's entry of a sweep batch landed. `pool` is the
-            /// burn's `messageSender` and `amount` the USDC deposited into
-            /// `FeeRouter` for `operator`.
-            event SweepReceived(uint32 indexed sourceDomain, address indexed pool, address indexed operator, uint256 amount);
-        }
-    }
-
-    alloy::sol! {
-        #[sol(rpc)]
-        contract MessageTransmitterV2 {
-            /// Circle CCTP V2: nonzero once the message with this nonce was
-            /// received. The testnet `LoopbackCctp` answers a `bool`, which
-            /// decodes to the same word.
-            function usedNonces(bytes32 nonce) external view returns (uint256);
-
-            /// Circle CCTP V2: a message left this chain. A sweep's
-            /// transaction carries one, whose header names the source domain.
-            event MessageSent(bytes message);
+            /// The fee total is below the immutable minimum.
+            error BelowMinSweep(uint256 total, uint256 minSweep);
         }
     }
 }
 
-pub use sol_types::{CctpSweepReceiver, FeeRouter, MessageTransmitterV2, PaymentPool};
+pub use sol_types::PaymentPool;
 
 /// Pack a capability's signed cap and expiry into the `terms` word of a
 /// `CapabilityReg`: the expiry in the low 64 bits, the cap above it.

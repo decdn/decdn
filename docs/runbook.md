@@ -1241,125 +1241,132 @@ Then stop the node, move `settle.redb` aside and restart: the earnings history s
 `covered_from` reads that boot. `decdn node earnings --address` still has the
 chain's record.
 
-## Sweeping the protocol share
+## Sweeping the service fee
 
-Each `redeemMany` pays the operator share on the payment chain at once. The
-pool keeps the protocol share as `pending(operator)` until a sweep sends it
-over CCTP to the governance chain's `CctpSweepReceiver`, which deposits it into
-`FeeRouter`, which pays it to the fee recipient in the same call. A sweep
-earns no vote weight. `decdn node receive-sweeps` reports each received
-sweep's deposit.
+An operator has nothing to do here. Each `redeemMany` pays the operator share
+on the payment chain at once. The rest, the service fee, stays in the
+`PaymentPool` as one total over all operators, and it pays only the fee
+recipient. An operator earns nothing from a sweep, and no daemon and no `decdn`
+command sends one.
 
-The daemon does not sweep: run it by hand, about once per epoch.
+The party behind the fee recipient moves the fee. Any account can make each
+call, and it pays that call's gas. The fee waits safely in between, so choose a
+time when gas on the governance chain is cheap.
 
-One sweep is a batch of 1 to 32 operators (`MAX_SWEEP_BATCH()`): one CCTP
-transfer on the payment chain and one receive on the governance chain, whose
-cost the batch shares. The pool sets no minimum, and `decdn node sweep` sends
-any non-zero pending share. Run it when the share is worth the receive gas.
-Operators with small shares batch them to split that gas. If Circle sets a
-CCTP minimum fee, the messenger can refuse a total below it.
+Run the steps in one shell.
 
-1. Check what each pool holds: `decdn node earnings` prints one `pool …` line
-   per `PaymentPool` with the pending protocol share.
-2. Send it: `decdn node sweep` reads the operator's `pending` on every
-   configured pool and calls `sweep([operator])` where the share is non-zero.
-   To share the receive with other operators, list them with
-   `--with <address>` (repeat it for each). The command reads each listed
-   operator's `pending`, leaves out an operator with nothing pending (the
-   pool skips one too), and sends the batch when its total is non-zero:
+1. Set the addresses and endpoints. `SOURCE_DOMAIN` is the payment chain's CCTP
+   domain. `IRIS` is Circle's attestation service, and `TRANSMITTER` is Circle's
+   `MessageTransmitterV2` on the governance chain:
 
    ```bash
-   decdn node sweep --with 0xAbc… --with 0xDef…
+   POOL=0x...             # PaymentPool, on the payment chain
+   FEE_ROUTER=0x...       # FeeRouter, on the governance chain
+   PAYMENT_RPC=https://...
+   GOVERNANCE_RPC=https://...
+   KEYSTORE=/path/to/keystore
+   export ETH_PASSWORD=/path/to/password-file   # cast reads the keystore password here
+   SOURCE_DOMAIN=3        # Arbitrum
+   NETWORK=mainnet        # or testnet
+
+   if [ "$NETWORK" = mainnet ]; then
+     IRIS=https://iris-api.circle.com
+     TRANSMITTER=0x81D40F21F12A8F0E3252Bccb954D722d4c464B64
+   else
+     IRIS=https://iris-api-sandbox.circle.com
+     TRANSMITTER=0xE737e5cEBEEBa77EFE34D4aa090756590b1CE275
+   fi
    ```
 
-   The command reads and plans every pool before it sends anything, so a
-   failed read sends no transaction. For each pool with a share it prints the
-   batch total, the number of operators in the batch and any listed operator
-   it skipped. After the sweep it prints the transaction, the `SweepSent`
-   total and bridge fee, and one line per swept operator with its share.
-   `--json` gives the same data as JSON, with `pending` and
-   `batch` in place of the count and the skipped list.
-   `--pool eip155:<chainId>:<address>` sweeps one pool. The operator keystore
-   pays the gas on each payment chain.
+2. Read the fee total and the minimum. `sweep()` reverts with `BelowMinSweep`
+   while the total is below the minimum (25 USDC in the reference deployment):
 
-   `--dry-run` sends nothing. It simulates each pool's sweep. A sweep that the
-   pool or the CCTP messenger would refuse reads `would_revert` with the
-   reason, and the command exits non-zero.
+   ```bash
+   cast call "$POOL" 'unsweptFees()(uint256)' --rpc-url "$PAYMENT_RPC"
+   cast call "$POOL" 'MIN_SWEEP()(uint256)' --rpc-url "$PAYMENT_RPC"
+   ```
 
-   The command sends the pools' sweeps in turn and stops at the first sweep
-   that fails. That pool's line reads `failed` with the error. Each later pool
-   with a share reads `not_sent`. The command prints every line, then exits
-   non-zero. A line keeps the `tx` of each sweep that was broadcast: pass a
-   confirmed one to `receive-sweeps --tx`. A sweep whose receipt was not read
-   can still confirm, so check its `tx` before a re-run. A re-run reads a
-   share already swept as nothing pending.
+3. Sweep. The pool burns its whole fee total over CCTP. Keep the transaction
+   hash: the next step needs it, and it also resumes a sweep from another shell.
+   An empty hash means that the sweep failed or that `cast` got no receipt. Read
+   the fee total again before you retry:
 
-3. Complete it on the governance chain: `decdn node receive-sweeps` scans each
-   pool for the operator's `Swept` events (from the known deployment block, or
-   `--from-block`). A batch another operator sent is found too, since
-   `Swept` indexes each operator. For each sweep transaction the command reads
-   the message and attestation from Circle's attestation service once
-   (`blockchain.cctp_iris_url` or `--iris`; the sandbox
-   `https://iris-api-sandbox.circle.com` on testnets) and calls
-   `CctpSweepReceiver.receiveSweep` once for the whole batch. Each line names
-   the batch size and the operator's share. A standard transfer waits for
-   source-chain finality, so the attestation can stay pending for many
-   minutes: the command waits about half an hour, then reports `pending`, and
-   a re-run completes it. A sweep already received, by this operator or
-   another one of the batch, reports `already_received`. To complete one
-   known sweep, pass `--pool <caip10> --tx <sweep tx hash>`.
+   ```bash
+   SWEEP_TX=$(cast send "$POOL" 'sweep()' --json \
+     --rpc-url "$PAYMENT_RPC" --keystore "$KEYSTORE" \
+     | jq -r 'select(.status == "0x1") | .transactionHash')
+   echo "sweep: $SWEEP_TX"
+   ```
 
-The command needs `blockchain.cctp_sweep_receiver_address` (or
-`--cctp-sweep-receiver-address`). `decdn node doctor` checks that each pool's
-`sweepRecipient()` equals it: a mismatch means the pool belongs to another
-deployment, and its sweeps land where this governance chain never sees them.
+4. Wait for the message and its attestation. A standard transfer waits for
+   source-chain finality, so this takes about 15 to 20 minutes. Until then the
+   service answers `404` or a `status` that is not `complete`, and the loop asks
+   again. The message never expires, so you can stop and continue later:
+
+   ```bash
+   READY=
+   while [ -n "$SWEEP_TX" ] && [ -z "$READY" ]; do
+     sleep 30
+     READY=$(curl -sf "$IRIS/v2/messages/$SOURCE_DOMAIN?transactionHash=$SWEEP_TX" \
+       | jq -r '.messages[0] | select(.status == "complete") | "\(.message) \(.attestation)"')
+   done
+   MESSAGE=${READY% *}
+   ATTESTATION=${READY#* }
+   ```
+
+5. Receive it on the governance chain. The USDC is minted to `FeeRouter`.
+   `Nonce already used` means another account received the message first:
+
+   ```bash
+   cast send "$TRANSMITTER" 'receiveMessage(bytes,bytes)' "$MESSAGE" "$ATTESTATION" \
+     --rpc-url "$GOVERNANCE_RPC" --keystore "$KEYSTORE"
+   ```
+
+6. Forward. `FeeRouter` pays its whole USDC balance to the fee recipient, so
+   one forward serves every sweep received before it:
+
+   ```bash
+   cast send "$FEE_ROUTER" 'forward()' --rpc-url "$GOVERNANCE_RPC" --keystore "$KEYSTORE"
+   ```
+
+A local `dev-deploy.sh` chain has no attestation service. There, `MESSAGE` is the
+argument of the `MessageSent` event in the sweep's receipt, `TRANSMITTER` is the
+`LoopbackCctp` address, and any non-empty `ATTESTATION` works.
+
+### Limits
+
+- **A retired pool contract can hold less than the minimum.** Sweep a pool
+  contract before the nodes drop it. To recover a remainder later, any account
+  opens a pool in that contract, redeems its own voucher to raise the fee total
+  to `MIN_SWEEP`, and sweeps. It gets the operator share back, so the cost is gas
+  and the missing part of the fee. No `decdn` command does this. It does not
+  work while `openPool` and `topUp` are paused, or after CCTP leaves the chain.
+- **Circle caps one burn** (10,000,000 USDC on Arbitrum One). A sweep sends the
+  whole total, so a total above the cap reverts and stays in the pool until
+  Circle raises the cap. Sweep long before that.
+- **A paused `FeeRouter` still receives.** The receive mints the USDC, and
+  `forward()` reverts until the unpause. The USDC waits in the router.
+- **A new fee recipient gets the balance that is not forwarded.** Call
+  `forward()` before a `setFeeRecipient` proposal executes to pay the old one.
 
 ### CCTP outage
 
-The protocol share travels from each payment chain to the governance chain
-over CCTP standard transfers. An outage of CCTP delays the protocol share
-only. It does not stop serving, payment or governance.
+An outage of CCTP delays the service fee only. It does not stop serving,
+payment or governance: each redemption pays the operator on the payment chain
+with no bridge, and a sweep gives no vote weight.
 
-**What keeps working:**
-
-- Clients pay and nodes serve. Each redemption pays the operator its
-  `operatorBps` share on the payment chain, with no bridge.
-- Nothing is lost. A sweep that already burned waits for its attestation,
-  and standard CCTP messages never expire. A share not yet swept stays in the
-  pool's `pending`.
-- Governance keeps its quorum. Vote weight is declared capacity in
-  `OperatorRegistry`, and quorum is a fraction of the network capacity total.
-  A sweep gives no weight, so an outage changes neither.
-
-**Detect:**
-
-1. `decdn node receive-sweeps` reports attestations as `pending` for hours.
-2. Circle's status page confirms the outage.
-3. If Circle has paused the burn side, `decdn node sweep` reverts and the
-   share stays in `pending`. Nothing needs undoing.
-
-Governance needs no action during the outage.
-
-**Recover:**
-
-1. When attestations complete again, list the backlog with
-   `decdn node receive-sweeps --dry-run`.
-2. Receive the backlog with
-   `decdn node receive-sweeps --pool <caip10> --tx <sweep tx hash>`. Messages
-   never expire, so a later receive costs nothing.
-3. Resume normal batched sweeps (`decdn node sweep`, with `--with` for the
-   operators that share the receive).
+Nothing is lost. A sweep that already burned waits for its attestation. If
+Circle pauses the burn side, `sweep()` reverts and the total stays in the pool.
+When CCTP is back, continue at the step where the sweep stopped.
 
 **If CCTP leaves a payment chain for good:**
 
-1. Deploy a `PaymentPoolBase` variant on another bridge that authenticates
-   the source pool, and its governance-chain adapter (ADR 016 § Bridge
-   adapters). `FeeRouter` does not change.
+1. Deploy a `PaymentPoolBase` variant on another bridge (ADR 016 § Bridge
+   variants). `FeeRouter` does not change.
 2. Nodes replace the old pool with the new one in
    `[[blockchain.payment_chains]].payment_pools`. Clients open pools on the
    new contract.
-3. A share still unswept in the old pool stays there. Frequent batched sweeps
-   keep that amount small.
+3. A fee total still unswept in the old pool contract stays there.
 
 ## Rotating operator keys
 
@@ -1413,8 +1420,6 @@ reports `phase=complete` and moves any seat that is left.
 
 1. Drain, then stop the node.
 2. Redeem every lane that pays the old address, watching `decdn_lanes_open`.
-   Then run `decdn node sweep` and `decdn node receive-sweeps` so the old
-   address's protocol share is not left behind.
 3. Create the new keystore and give the new address a small ETH float. It
    needs no TOKEN: the deposit moves with the call.
 4. Run the command. Check the `Migrated` and `NodeIdBound` events. Each entry

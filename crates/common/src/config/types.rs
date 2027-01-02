@@ -186,14 +186,6 @@ pub struct BlockchainConfig {
     /// one entry, each with at least one pool; no pool appears twice.
     #[serde(default)]
     pub payment_chains: Vec<PaymentChainConfig>,
-    /// `CctpSweepReceiver` contract address on the governance chain: where a
-    /// payment pool's CCTP sweep lands. Optional; read only by the CLI command
-    /// that submits attested sweeps.
-    pub cctp_sweep_receiver_address: Option<String>,
-    /// Base URL of Circle's CCTP attestation service (Iris), such as
-    /// `https://iris-api.circle.com`. Optional; read only by the CLI command
-    /// that submits attested sweeps, which defaults to the known target's.
-    pub cctp_iris_url: Option<String>,
     /// `OperatorRegistry` contract address. Also the EIP-712 `verifyingContract`
     /// for `StreamResponse` `operator_sig` signatures and origin attestations
     /// (ADR 005 § Signer binding). Required: a wrong address silently produces

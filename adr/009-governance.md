@@ -7,7 +7,7 @@
 [ADR 026](026-tokenomics.md#adr-026-tokenomics) defines the tokenomics model. The governance-relevant primitives are:
 
 1. `OperatorRegistry` holds each operator's TOKEN deposit, burns `d × k × totalSupply` from it each epoch, and exposes `participatingSince(operator)` as the start of the run that the `age_ramp` counts ([ADR 042](042-participation-and-capacity-burn.md#adr-042-participation-and-the-capacity-burn)).
-2. The governance-chain `FeeRouter` receives sweeps from payment-chain pools and pays each swept service fee to the fee recipient. It holds no weight state. Voting weight comes from `OperatorRegistry` capacity data ([ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight)).
+2. The governance-chain `FeeRouter` receives sweeps from payment-chain pools and forwards each swept service fee to the fee recipient. It holds no weight state. Voting weight comes from `OperatorRegistry` capacity data ([ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight)).
 
 Governance is a separate concern: how protocol parameters change, who can change them, and which safety mechanisms exist. The governance contracts (`DecdnGovernor`, `TimelockController`) ship in the day-one single-audit-pass surface ([ADR 016 § Contract Inventory](016-contract-interactions.md#contract-inventory)). What differs by phase is the governance process, not the contract surface. At launch, a bootstrap multisig schedules changes while the operator set is too thin for operator-weighted DAO voting to be safe. When the bootstrap multisig judges the operator set broad enough, it executes a one-shot transition to operator-weighted DAO governance.
 
@@ -84,7 +84,7 @@ A sensitive proposal passes only when:
 - **Quorum.** Votes for reach 20% of the network capacity total at the snapshot, five times the ordinary 4% base.
 - **Delay.** The Governor schedules it with a Timelock delay of `max(minDelay, 7 days)`.
 
-The Timelock and the Governor are the levers that could bypass every other rule, so a change to either is sensitive. Until a fee-recipient change passes, every `FeeRouter` deposit pays the current recipient.
+The Timelock and the Governor are the levers that could bypass every other rule, so a change to either is sensitive. Until a fee-recipient change executes, every `FeeRouter.forward` pays the current recipient. After it executes, the balance that is not forwarded goes to the new recipient.
 
 ### Canceller
 
@@ -120,7 +120,7 @@ All economic parameters are governable within hardcoded safety bounds. The bound
 
 The multiaddr size and the per-namespace origin count are contract constants, not parameters ([ADR 016 § Tunable Economics](016-contract-interactions.md#tunable-economics)). `PaymentPool` has no governance parameters: its dispute window and operator share are immutables of each deployment. There is no settlement-time fee skim or discount-stake mechanic. The only TOKEN-side requirement on operators is the deposit ([ADR 042 § The deposit](042-participation-and-capacity-burn.md#the-deposit)).
 
-**No protocol treasury.** No protocol contract holds the service fee: `FeeRouter` pays it to the fee recipient in the call it arrives. Governance therefore has no treasury to spend. The fee recipient is never the Timelock: the deploy refuses it, and `setFeeRecipient` refuses its caller. Every proposal executes through the Timelock, so a call that moves USDC out of the Timelock targets the USDC contract and is an ordinary proposal. The emergency multisig has no fund-movement authority ([§ Emergency Multisig](#emergency-multisig)).
+**No protocol treasury.** `FeeRouter` holds the service fee only until the next `forward`, which any account can call, and it can pay only the fee recipient. Governance therefore has no treasury to spend: the one lever over that balance is a fee-recipient change, which is a sensitive proposal. The fee recipient is never the Timelock: the deploy refuses it, and `setFeeRecipient` refuses its caller. Every proposal executes through the Timelock, so a call that moves USDC out of the Timelock targets the USDC contract and is an ordinary proposal. The emergency multisig has no fund-movement authority ([§ Emergency Multisig](#emergency-multisig)).
 
 **Safety bound rationale:**
 

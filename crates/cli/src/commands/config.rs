@@ -157,15 +157,6 @@ pub fn write_validate_summary<W: std::io::Write>(
     }
     writeln!(
         w,
-        "  cctp_sweep_receiver_address: {}",
-        resolved
-            .blockchain
-            .cctp_sweep_receiver_address
-            .as_deref()
-            .unwrap_or("(unset — `decdn node receive-sweeps` needs it)")
-    )?;
-    writeln!(
-        w,
         "  operator_registry_address: {}",
         resolved.blockchain.operator_registry_address
     )?;
@@ -681,8 +672,6 @@ fn render_blockchain_section(chain: &known_chains::KnownChain) -> anyhow::Result
          content_blacklist_address   = \"{content_blacklist}\"\n\
          origin_assignment_address   = \"{origin_assignment}\"\n\
          publisher_registry_address  = \"{publisher_registry}\"\n\
-         cctp_sweep_receiver_address = \"{cctp_sweep_receiver}\"\n\
-         cctp_iris_url               = \"{iris}\"\n\
          # Optional tuning knobs (economics, poll intervals) are commented in the\n\
          # blank template — see `decdn config init --chain none`.\n\
          {payment}\n",
@@ -693,8 +682,6 @@ fn render_blockchain_section(chain: &known_chains::KnownChain) -> anyhow::Result
         content_blacklist = a.content_blacklist,
         origin_assignment = a.origin_assignment,
         publisher_registry = a.publisher_registry,
-        cctp_sweep_receiver = a.cctp_sweep_receiver,
-        iris = chain.cctp_iris_url,
         payment = render_payment_chains(chain)?,
     ))
 }
@@ -761,7 +748,6 @@ fn render_client_blockchain_section(chain: &known_chains::KnownChain) -> anyhow:
          # --- Daemon/operator addresses (ignored by the client) ---\n\
          content_blacklist_address   = \"{content_blacklist}\"\n\
          publisher_registry_address  = \"{publisher_registry}\"\n\
-         cctp_sweep_receiver_address = \"{cctp_sweep_receiver}\"\n\
          {payment}",
         label = chain.label,
         chain_id = chain.chain_id,
@@ -770,7 +756,6 @@ fn render_client_blockchain_section(chain: &known_chains::KnownChain) -> anyhow:
         content_blacklist = a.content_blacklist,
         origin_assignment = a.origin_assignment,
         publisher_registry = a.publisher_registry,
-        cctp_sweep_receiver = a.cctp_sweep_receiver,
         payment = render_payment_chains(chain)?,
     ))
 }
@@ -1025,11 +1010,6 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # buyer_max_approve = true                       # unlimited USDC approval for PaymentPool (#744); node default true, decdn client default false (exact deposit-sized approval); set true on the client to opt into unlimited
 # pool_min_remaining_deposit_micro_usdc = 1000000 # refundable floor M the node keeps in reserve on a pool it serves (ADR 003 § Pool solvency and the refundable floor `M`); default 1 USDC
 # deposit_warn_epochs = 4            # warn (and see decdn_operator_deposit_epochs_remaining) when the OperatorRegistry deposit pays fewer epochs than this; 0 turns the warning off; default 4
-# CLI-only [blockchain] keys — consumed by the CLI, NOT the daemon.
-# They live here because [blockchain] denies unknown fields and a node's node.toml is
-# shared with the CLI, so a config that drives them must still pass `config validate`.
-# cctp_sweep_receiver_address = ""   # governance-chain CctpSweepReceiver; `decdn node receive-sweeps` submits attested sweeps to it
-# cctp_iris_url = ""                 # Circle CCTP attestation service base URL for `decdn node receive-sweeps` (https://iris-api-sandbox.circle.com on testnets, https://iris-api.circle.com on mainnet)
 # Payment chains: one table per chain, after every other [blockchain] key (at
 # least one; no pool twice). Settlement token = each pool's own usdc().
 # [[blockchain.payment_chains]]

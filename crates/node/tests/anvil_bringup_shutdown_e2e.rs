@@ -235,7 +235,7 @@ async fn deploy_mock_usdc<P: Provider>(provider: &P, contracts: &Path) -> anyhow
 async fn run_deploy_script(
     contracts: &Path,
     rpc_url: &str,
-    (usdc, cctp): (Address, Address),
+    usdc: Address,
     initial_token_holder: Address,
 ) -> anyhow::Result<()> {
     for attempt in 1..=DEPLOY_ATTEMPTS {
@@ -253,8 +253,6 @@ async fn run_deploy_script(
                 DEPLOYER_ADDR,
             ])
             .env("USDC_ADDRESS", usdc.to_string())
-            .env("CCTP_MESSAGE_TRANSMITTER", cctp.to_string())
-            .env("CCTP_TOKEN_MESSENGER", cctp.to_string())
             .env("INITIAL_TOKEN_HOLDER", initial_token_holder.to_string())
             .env("EMERGENCY_MULTISIG", DEPLOYER_ADDR)
             .env("FOUNDATION", DEPLOYER_ADDR)
@@ -369,7 +367,6 @@ fn build_config(
                 payment_pools: vec![addrs.payment_pool],
                 redeem_idle_floor_micro_usdc: 1_000_000,
             }],
-            cctp_sweep_receiver_address: None,
             rpc_url,
             eth_keystore: keystore_path,
             keystore_password_file: Some(password_file),
@@ -563,13 +560,13 @@ async fn anvil_bringup_shutdown_runtime_graceful_drain() -> anyhow::Result<()> {
     // governance suite and the payment pool.
     let usdc_addr = deploy_mock_usdc(&admin, &contracts).await?;
     let cctp = anvil_deploy::deploy_loopback_cctp(&admin, &contracts).await?;
-    run_deploy_script(&contracts, &rpc_url, (usdc_addr, cctp), eth_addr).await?;
-    let receiver = anvil_deploy::manifest_contract(&manifest, "CctpSweepReceiver")?;
+    run_deploy_script(&contracts, &rpc_url, usdc_addr, eth_addr).await?;
+    let fee_router = anvil_deploy::manifest_contract(&manifest, "FeeRouter")?;
     let payment_pool = anvil_deploy::deploy_payment_pool(
         &contracts,
         &rpc_url,
         (DEPLOYER_KEY, DEPLOYER_ADDR),
-        (usdc_addr, cctp, receiver),
+        (usdc_addr, cctp, fee_router),
         &payment_manifest,
     )
     .await?;
