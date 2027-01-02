@@ -14,7 +14,7 @@ The deCDN deploys multiple interacting smart contracts with cross-contract calls
 The contracts run on two kinds of chain.
 
 - **Governance chain.** Ethereum L1. It holds TOKEN, the operator deposits, governance and the fee recipient.
-- **Payment chain.** Any EVM chain with native 6-decimal USDC and Circle CCTP V2. It holds only `PaymentPool` and USDC. Many payment chains run at the same time.
+- **Payment chain.** Any EVM chain with native 6-decimal USDC and Circle CCTP V2, other than the governance chain. Ethereum is not a payment chain, because CCTP refuses a burn to its own chain. A payment chain holds only `PaymentPool` and USDC. Many payment chains run at the same time.
 
 | Chain | Contracts |
 | --- | --- |

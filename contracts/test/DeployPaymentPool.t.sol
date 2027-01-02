@@ -6,6 +6,8 @@ import { stdJson } from "forge-std/StdJson.sol";
 
 import { DeployPaymentPool } from "../script/DeployPaymentPool.s.sol";
 import { PaymentPool } from "../src/PaymentPool.sol";
+import { ITokenMessengerV2 } from "../src/interfaces/ICctpV2.sol";
+import { MockTokenMessengerV2 } from "./mocks/MockCctp.sol";
 
 /// @notice The payment-chain deploy: env plumbing, construction, and the
 ///         `deployments/<chainId>-payment.json` manifest.
@@ -26,6 +28,15 @@ contract DeployPaymentPoolTest is Test, DeployPaymentPool {
         vm.setEnv("SWEEP_RECIPIENT", vm.toString(TEST_ROUTER));
         vm.setEnv("PAUSER", vm.toString(TEST_PAUSER));
         vm.setEnv("FORCE_OVERWRITE_MANIFEST", "false");
+        _mockLocalDomain(6); // Base: no test sweeps to it
+    }
+
+    /// @dev Makes `TEST_MESSENGER` answer as the `TokenMessengerV2` of a chain
+    ///      with CCTP domain `domain`.
+    function _mockLocalDomain(uint32 domain) internal {
+        address transmitter = address(0xE737);
+        vm.mockCall(TEST_MESSENGER, abi.encodeWithSignature("localMessageTransmitter()"), abi.encode(transmitter));
+        vm.mockCall(transmitter, abi.encodeWithSignature("localDomain()"), abi.encode(domain));
     }
 
     function externalReadConfig() external view returns (PoolConfig memory) {
@@ -247,6 +258,104 @@ contract DeployPaymentPoolTest is Test, DeployPaymentPool {
         cfg.sweepDomain = 0;
         assertEq(this.externalCheckConfig(cfg, DEPLOYER, path), "");
         vm.removeFile(path);
+    }
+
+    /// The test chains are a closed list. The anvil ids are `dev-deploy.sh`'s,
+    /// the e2e fixture's and the two node anvil suites'.
+    function test_isTestChain_isAClosedList() public pure {
+        uint256[12] memory test = [
+            uint256(31_337),
+            31_337_690,
+            31_337_691,
+            31_337_690_000,
+            11_155_111, // Ethereum Sepolia
+            421_614, // Arbitrum Sepolia
+            84_532, // Base Sepolia
+            11_155_420, // OP Sepolia
+            43_113, // Avalanche Fuji
+            59_141, // Linea Sepolia
+            80_002, // Polygon Amoy
+            1301 // Unichain Sepolia
+        ];
+        for (uint256 i = 0; i < test.length; i++) {
+            assertTrue(_isTestChain(test[i]), vm.toString(test[i]));
+        }
+        // Ethereum, OP, Unichain, Polygon, Base, Arbitrum, Avalanche, Linea and
+        // an id no chain has.
+        uint256[9] memory production = [uint256(1), 10, 130, 137, 8453, 42_161, 43_114, 59_144, 31_337_999];
+        for (uint256 i = 0; i < production.length; i++) {
+            assertFalse(_isTestChain(production[i]), vm.toString(production[i]));
+        }
+    }
+
+    /// A chain the script does not know gets every production check, and takes
+    /// the mainnet manifest.
+    function test_checkConfig_anUnlistedChainIsAProductionChain() public {
+        vm.chainId(130); // Unichain
+        address router = address(0x6008);
+        string memory path = _govManifest(router, ETHEREUM);
+        PoolConfig memory cfg = _cfgFor(router);
+
+        vm.expectRevert(GovManifestRequired.selector);
+        this.externalCheckConfig(cfg, DEPLOYER, "");
+        vm.expectRevert(abi.encodeWithSelector(PauserNotAContract.selector, TEST_PAUSER));
+        this.externalCheckConfig(cfg, DEPLOYER, path);
+
+        vm.etch(TEST_PAUSER, hex"00");
+        assertEq(this.externalCheckConfig(cfg, DEPLOYER, path), "");
+        vm.removeFile(path);
+    }
+
+    /// CCTP refuses a burn to its own chain, so a pool on Ethereum cannot sweep
+    /// to the suite on Ethereum. The same holds on Sepolia, with a manifest or
+    /// without one.
+    function test_checkConfig_rejectsASweepToItsOwnDomain() public {
+        vm.etch(TEST_PAUSER, hex"00");
+        _mockLocalDomain(0);
+        bytes memory refused = abi.encodeWithSelector(SweepToLocalDomain.selector, 0);
+
+        vm.chainId(ETHEREUM);
+        address router = address(0x6009);
+        string memory path = _govManifest(router, ETHEREUM);
+        PoolConfig memory cfg = _cfgFor(router);
+        vm.expectRevert(refused);
+        this.externalCheckConfig(cfg, DEPLOYER, path);
+        vm.removeFile(path);
+
+        vm.chainId(ETHEREUM_SEPOLIA);
+        router = address(0x600a);
+        path = _govManifest(router, ETHEREUM_SEPOLIA);
+        cfg = _cfgFor(router);
+        vm.expectRevert(refused);
+        this.externalCheckConfig(cfg, DEPLOYER, path);
+        vm.expectRevert(refused);
+        this.externalCheckConfig(cfg, DEPLOYER, "");
+
+        vm.chainId(ARBITRUM_SEPOLIA);
+        _mockLocalDomain(3);
+        assertEq(this.externalCheckConfig(cfg, DEPLOYER, path), "");
+        vm.removeFile(path);
+    }
+
+    /// Only a local anvil chain takes a messenger that names no domain. The mock
+    /// has no `localMessageTransmitter`, like `LoopbackCctp`.
+    function test_checkConfig_onlyALocalChainTakesAMessengerWithoutADomain() public {
+        vm.clearMockedCalls();
+        PoolConfig memory cfg = _cfg();
+        cfg.tokenMessenger = new MockTokenMessengerV2(0);
+        this.externalCheckConfig(cfg, DEPLOYER, "");
+
+        vm.chainId(ARBITRUM_SEPOLIA);
+        vm.expectRevert(abi.encodeWithSelector(LocalDomainUnreadable.selector, address(cfg.tokenMessenger)));
+        this.externalCheckConfig(cfg, DEPLOYER, "");
+
+        // No code at the address, and a transmitter that does not answer.
+        cfg.tokenMessenger = ITokenMessengerV2(address(0x6010));
+        vm.expectRevert(abi.encodeWithSelector(LocalDomainUnreadable.selector, address(0x6010)));
+        this.externalCheckConfig(cfg, DEPLOYER, "");
+        vm.mockCall(address(0x6010), abi.encodeWithSignature("localMessageTransmitter()"), abi.encode(address(0x6011)));
+        vm.expectRevert(abi.encodeWithSelector(LocalDomainUnreadable.selector, address(0x6010)));
+        this.externalCheckConfig(cfg, DEPLOYER, "");
     }
 
     function test_checkConfig_productionChainNeedsManifest() public {

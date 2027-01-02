@@ -1253,54 +1253,85 @@ The party behind the fee recipient moves the fee. Any account can make each
 call, and it pays that call's gas. The fee waits safely in between, so choose a
 time when gas on the governance chain is cheap.
 
-1. Read the fee total and the minimum on the payment chain. `sweep()` reverts
-   with `BelowMinSweep` while the total is below the minimum (25 USDC in the
-   reference deployment):
+Run the steps in one shell.
+
+1. Set the addresses and endpoints. `SOURCE_DOMAIN` is the payment chain's CCTP
+   domain. `IRIS` is Circle's attestation service, and `TRANSMITTER` is Circle's
+   `MessageTransmitterV2` on the governance chain:
+
+   ```bash
+   POOL=0x...             # PaymentPool, on the payment chain
+   FEE_ROUTER=0x...       # FeeRouter, on the governance chain
+   PAYMENT_RPC=https://...
+   GOVERNANCE_RPC=https://...
+   KEYSTORE=/path/to/keystore
+   export ETH_PASSWORD=/path/to/password-file   # cast reads the keystore password here
+   SOURCE_DOMAIN=3        # Arbitrum
+   NETWORK=mainnet        # or testnet
+
+   if [ "$NETWORK" = mainnet ]; then
+     IRIS=https://iris-api.circle.com
+     TRANSMITTER=0x81D40F21F12A8F0E3252Bccb954D722d4c464B64
+   else
+     IRIS=https://iris-api-sandbox.circle.com
+     TRANSMITTER=0xE737e5cEBEEBa77EFE34D4aa090756590b1CE275
+   fi
+   ```
+
+2. Read the fee total and the minimum. `sweep()` reverts with `BelowMinSweep`
+   while the total is below the minimum (25 USDC in the reference deployment):
 
    ```bash
    cast call "$POOL" 'unsweptFees()(uint256)' --rpc-url "$PAYMENT_RPC"
    cast call "$POOL" 'MIN_SWEEP()(uint256)' --rpc-url "$PAYMENT_RPC"
    ```
 
-2. Sweep. The pool burns its whole fee total over CCTP:
+3. Sweep. The pool burns its whole fee total over CCTP. Keep the transaction
+   hash: the next step needs it, and it also resumes a sweep from another shell.
+   An empty hash means that the sweep failed or that `cast` got no receipt. Read
+   the fee total again before you retry:
 
    ```bash
-   cast send "$POOL" 'sweep()' --rpc-url "$PAYMENT_RPC" --keystore "$KEYSTORE"
+   SWEEP_TX=$(cast send "$POOL" 'sweep()' --json \
+     --rpc-url "$PAYMENT_RPC" --keystore "$KEYSTORE" \
+     | jq -r 'select(.status == "0x1") | .transactionHash')
+   echo "sweep: $SWEEP_TX"
    ```
 
-3. Get the message and its attestation from Circle's attestation service.
-   `SOURCE_DOMAIN` is the payment chain's CCTP domain (Arbitrum is 3). On
-   testnets the host is `https://iris-api-sandbox.circle.com`:
+4. Wait for the message and its attestation. A standard transfer waits for
+   source-chain finality, so this takes about 15 to 20 minutes. Until then the
+   service answers `404` or a `status` that is not `complete`, and the loop asks
+   again. The message never expires, so you can stop and continue later:
 
    ```bash
-   curl -s "https://iris-api.circle.com/v2/messages/$SOURCE_DOMAIN?transactionHash=$SWEEP_TX" \
-     | jq '.messages[0] | {status, message, attestation}'
+   READY=
+   while [ -n "$SWEEP_TX" ] && [ -z "$READY" ]; do
+     sleep 30
+     READY=$(curl -sf "$IRIS/v2/messages/$SOURCE_DOMAIN?transactionHash=$SWEEP_TX" \
+       | jq -r '.messages[0] | select(.status == "complete") | "\(.message) \(.attestation)"')
+   done
+   MESSAGE=${READY% *}
+   ATTESTATION=${READY#* }
    ```
 
-   A standard transfer waits for source-chain finality, so `status` is not
-   `complete` for about 15 to 20 minutes, and the service answers `404` before
-   it indexes the transaction. The message never expires.
-
-4. Receive it on the governance chain. `TRANSMITTER` is Circle's
-   `MessageTransmitterV2` there (Circle lists the addresses in its CCTP
-   documentation). The USDC is minted to `FeeRouter`. `Nonce already used`
-   means another account received the message first:
+5. Receive it on the governance chain. The USDC is minted to `FeeRouter`.
+   `Nonce already used` means another account received the message first:
 
    ```bash
    cast send "$TRANSMITTER" 'receiveMessage(bytes,bytes)' "$MESSAGE" "$ATTESTATION" \
      --rpc-url "$GOVERNANCE_RPC" --keystore "$KEYSTORE"
    ```
 
-5. Forward. `FeeRouter` pays its whole USDC balance to the fee recipient, so
+6. Forward. `FeeRouter` pays its whole USDC balance to the fee recipient, so
    one forward serves every sweep received before it:
 
    ```bash
    cast send "$FEE_ROUTER" 'forward()' --rpc-url "$GOVERNANCE_RPC" --keystore "$KEYSTORE"
    ```
 
-A local `dev-deploy.sh` chain has no attestation service. There, `message` is
-the argument of the `MessageSent` event in the sweep's receipt, `LoopbackCctp` is
-the transmitter, and any non-empty attestation works.
+A local `dev-deploy.sh` chain has no attestation service. There, `MESSAGE` is the
+argument of the `MessageSent` event in the sweep's receipt, `TRANSMITTER` is the
+`LoopbackCctp` address, and any non-empty `ATTESTATION` works.
 
 ### Limits
 

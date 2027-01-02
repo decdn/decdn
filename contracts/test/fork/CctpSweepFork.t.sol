@@ -162,6 +162,19 @@ contract CctpSweepForkTest is Test {
             );
     }
 
+    /// CCTP refuses a burn to its own chain, so a pool on Ethereum cannot sweep
+    /// to a router on Ethereum: the messenger has no remote messenger for its
+    /// own domain.
+    function test_burnToTheLocalDomainIsRefused() public {
+        vm.selectFork(ethereum);
+        _mint(ETHEREUM_USDC, address(this), MIN_SWEEP);
+        ETHEREUM_USDC.approve(address(MESSENGER), MIN_SWEEP);
+        vm.expectRevert("No TokenMessenger for domain");
+        MESSENGER.depositForBurn(
+            MIN_SWEEP, ETHEREUM_DOMAIN, _word(address(router)), address(ETHEREUM_USDC), bytes32(0), 0, 2000
+        );
+    }
+
     /// A total at the minter's per-message limit sweeps. One unit above it
     /// reverts and keeps the fee total.
     function test_burnLimitBoundsOneSweep() public {

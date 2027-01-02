@@ -7,6 +7,18 @@ import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { PaymentPool } from "../src/PaymentPool.sol";
 import { ITokenMessengerV2 } from "../src/interfaces/ICctpV2.sol";
 
+/// @notice The getter of Circle's `TokenMessengerV2` that names its
+///         `MessageTransmitterV2`.
+interface ILocalMessageTransmitter {
+    function localMessageTransmitter() external view returns (address);
+}
+
+/// @notice The getter of Circle's `MessageTransmitterV2` that names the CCTP
+///         domain of its chain.
+interface ILocalDomain {
+    function localDomain() external view returns (uint32);
+}
+
 /// @title DeployPaymentPool — the payment-chain deploy (ADR 016 § Deployment Tiers)
 /// @notice Deploys one CCTP V2 `PaymentPool` on a payment chain and writes
 ///         `deployments/<chainId>-payment.json`. The pool has no admin and no
@@ -32,7 +44,8 @@ import { ITokenMessengerV2 } from "../src/interfaces/ICctpV2.sol";
 ///           - `GOV_MANIFEST`          — path under `./deployments` to the
 ///                                       governance chain's `DeployProtocol`
 ///                                       manifest. Required on a production
-///                                       payment chain (`_isTestChain`). On
+///                                       payment chain, which is every chain
+///                                       `_isTestChain` does not list. On
 ///                                       a test chain without it, the script
 ///                                       logs that it did not check
 ///                                       `SWEEP_RECIPIENT` and
@@ -48,6 +61,11 @@ import { ITokenMessengerV2 } from "../src/interfaces/ICctpV2.sol";
 ///             `SWEEP_DOMAIN` is 0 for a suite on Ethereum or Ethereum
 ///             Sepolia. The script knows no domain for another governance
 ///             chain and does not check it.
+///           - `SWEEP_DOMAIN` is not this chain's own CCTP domain, which the
+///             script reads from `CCTP_TOKEN_MESSENGER`: CCTP refuses a burn
+///             to its own chain. A messenger that names no domain is refused,
+///             except on a local anvil chain, where the script does not check
+///             this. `LoopbackCctp` plays both sides of one chain there.
 ///           - `MIN_SWEEP` is at most 1,000 USDC. A value in the wrong unit
 ///             could put the minimum out of reach of every fee total.
 ///           - On a production payment chain, `PAUSER` is a contract and
@@ -102,6 +120,12 @@ contract DeployPaymentPool is Script {
     error GovChainMismatch(uint256 govChainId, uint256 paymentChainId);
     /// @notice `SWEEP_DOMAIN` is not the CCTP domain of the governance chain.
     error SweepDomainMismatch(uint32 provided, uint32 expected, uint256 govChainId);
+    /// @notice `SWEEP_DOMAIN` is this chain's own CCTP domain. CCTP refuses a
+    ///         burn to it, so the pool could never sweep.
+    error SweepToLocalDomain(uint32 domain);
+    /// @notice `CCTP_TOKEN_MESSENGER` names no CCTP domain for this chain, so it
+    ///         is not Circle's `TokenMessengerV2`.
+    error LocalDomainUnreadable(address tokenMessenger);
     /// @notice `GOV_MANIFEST` is unset off the test chains.
     error GovManifestRequired();
     /// @notice Off the test chains, `PAUSER` is the deployer.
@@ -204,19 +228,47 @@ contract DeployPaymentPool is Script {
                 "USDC swept to a wrong address or a wrong chain is lost."
             );
         }
+        (bool read, uint32 localDomain) = _localDomain(address(cfg.tokenMessenger));
+        if (read) {
+            if (cfg.sweepDomain == localDomain) revert SweepToLocalDomain(localDomain);
+        } else if (!_isLocalChain(block.chainid)) {
+            revert LocalDomainUnreadable(address(cfg.tokenMessenger));
+        }
         if (!testChain) {
             if (cfg.pauser == deployer) revert PauserIsDeployer(cfg.pauser);
             if (cfg.pauser.code.length == 0) revert PauserNotAContract(cfg.pauser);
         }
     }
 
-    /// @dev Every chain but the production payment chains: Ethereum, OP
-    ///      Mainnet, Polygon PoS, Base, Arbitrum One, Avalanche C-Chain and
-    ///      Linea. On the others (anvil, testnets) a deploy may seat the
-    ///      deployer as pauser and skip the governance manifest.
+    /// @dev This chain's CCTP domain as Circle's `TokenMessengerV2` at
+    ///      `messenger` gives it. `read` is false when `messenger`, or the
+    ///      transmitter it names, does not answer.
+    function _localDomain(address messenger) internal view returns (bool read, uint32 domain) {
+        bytes memory ret;
+        (read, ret) = messenger.staticcall(abi.encodeCall(ILocalMessageTransmitter.localMessageTransmitter, ()));
+        if (!read || ret.length != 32) return (false, 0);
+        (read, ret) = abi.decode(ret, (address)).staticcall(abi.encodeCall(ILocalDomain.localDomain, ()));
+        if (!read || ret.length != 32) return (false, 0);
+        return (true, abi.decode(ret, (uint32)));
+    }
+
+    /// @dev The chains where a deploy may seat the deployer as pauser and skip
+    ///      the governance manifest. A chain that is not listed here is a
+    ///      production chain, so a new one gets every check until it is added.
     function _isTestChain(uint256 chainId) internal pure returns (bool) {
-        return !(chainId == 1 || chainId == 10 || chainId == 137 || chainId == 8453 || chainId == 42_161
-                || chainId == 43_114 || chainId == 59_144);
+        return _isLocalChain(chainId) || chainId == ETHEREUM_SEPOLIA || chainId == 421_614 // Arbitrum Sepolia
+            || chainId == 84_532 // Base Sepolia
+            || chainId == 11_155_420 // OP Sepolia
+            || chainId == 43_113 // Avalanche Fuji
+            || chainId == 59_141 // Linea Sepolia
+            || chainId == 80_002 // Polygon Amoy
+            || chainId == 1301; // Unichain Sepolia
+    }
+
+    /// @dev The ids of the local anvil chains: `dev-deploy.sh`'s, those of the
+    ///      two `crates/node` anvil suites, and the `crates/e2e` fixture's.
+    function _isLocalChain(uint256 chainId) internal pure returns (bool) {
+        return chainId == 31_337 || chainId == 31_337_690 || chainId == 31_337_691 || chainId == 31_337_690_000;
     }
 
     /// @dev `amount` base units as USDC with six decimals.
