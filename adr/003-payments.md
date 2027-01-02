@@ -463,7 +463,7 @@ An attacker funds many participating nodes to dominate discovery answers. Each i
 
 #### Rate-fixing cartel
 
-Colluding nodes hold rates high. Origin-backed nodes set the price ceiling and are always a fallback. A client never pays more than its price limit, so a cartel that asks for more gets no traffic from a client with the default limit. A node outside the cartel that asks for less wins the pulls of other nodes, which rank by rate. A client ranks by path RTT, so a lower rate wins its traffic only when the cartel asks for more than the limit. The cache-only role is permissionless, and cache delivery is interchangeable with origin delivery for the requester ([ADR 011 § Origin Assignment Authority](011-content-takedown.md#origin-assignment-authority)).
+Colluding nodes hold rates high. Origin-backed nodes set the price ceiling and are always a fallback. A client never pays more than its price limit, so a cartel that asks for more gets no traffic from a client with the default limit. A node outside the cartel that asks for less wins the pulls of other nodes, which rank by rate. A client ranks the nodes within its limit by path RTT. The cache-only role is permissionless, and cache delivery is interchangeable with origin delivery for the requester ([ADR 011 § Origin Assignment Authority](011-content-takedown.md#origin-assignment-authority)).
 
 #### Content withholding
 

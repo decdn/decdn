@@ -86,7 +86,8 @@ pub struct ClientConfig {
     /// The most to pay a node for a MiB, in micro-USDC, from 1 to 1000. `None`
     /// is 20, about 0.019 USDC for a GB and twice the default price of a node.
     /// 1000 accepts any price. Content that every node sells for more fails
-    /// with [`GetError::PriceLimit`].
+    /// with [`GetError::PriceLimit`]. A file of a bundle that every node sells
+    /// for more is one of [`GetError::Files`], with the price in its reason.
     #[uniffi(default = None)]
     pub max_rate_per_mb: Option<u64>,
     /// What a download that pays with [`Funds::Own`] deposits into its key's
@@ -255,12 +256,18 @@ pub enum GetError {
         reason: String,
     },
     /// Every node and origin that has the content asks for more than
-    /// [`ClientConfig::max_rate_per_mb`]. The reason names the lowest price. A
-    /// client with a higher limit resumes the download.
+    /// [`ClientConfig::max_rate_per_mb`]. A client with a higher limit resumes
+    /// the download. A bundle fails with it only for its list of files: a file is
+    /// one of [`Self::Files`].
     #[error("{reason}")]
     PriceLimit {
-        /// The lowest price seen, and the limit.
+        /// The lowest price seen, the limit, and why other nodes did not serve.
         reason: String,
+        /// The lowest price seen for a MiB, in micro-USDC. A limit of this much
+        /// accepts it.
+        lowest_quote: u64,
+        /// The client's limit for a MiB, in micro-USDC.
+        limit: u64,
     },
     /// No byte arrived for 10 minutes, as when no node has the content.
     /// Starting the download again resumes it, and the next read of a reader

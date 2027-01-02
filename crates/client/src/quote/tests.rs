@@ -169,6 +169,9 @@ fn serve_order_is_holders_by_rtt_within_the_ceiling() {
     ]);
     let order = census.serve_order(50, no_warming());
     assert_eq!(order_seeds(&order), vec![node_key(3), node_key(1)]);
+    // A quote at the ceiling is within it.
+    let at = census.serve_order(12, no_warming());
+    assert_eq!(order_seeds(&at), vec![node_key(3), node_key(1)]);
     let all = census.serve_order(decdn_protocol::MAX_RATE_PER_MB, no_warming());
     assert_eq!(
         order_seeds(&all),
@@ -447,6 +450,7 @@ fn hint_rates_filter_like_the_pull() {
     };
     let hints = [hint(1, 30), hint(2, 90), hint(1, 5), hint(3, 10)];
     assert_eq!(hint_rates(&hints, 50), vec![30, 10]);
+    assert_eq!(hint_rates(&hints, 30), vec![30, 10], "30 is within 30");
     assert_eq!(
         hint_rates(&hints, decdn_protocol::MAX_RATE_PER_MB),
         vec![30, 90, 10]

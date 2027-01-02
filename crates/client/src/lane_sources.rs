@@ -35,9 +35,9 @@ use crate::source::{PrimedSource, SourceFuture, SourceStream};
 use crate::stream_cap::LaneStreamCap;
 use crate::streamer::stream_pacer;
 use crate::targets::{
-    Answer, LateOpens, NoServeTarget, OpenOpts, OpenOutcome, OpenSpec, OpenedSlot, OverLimit,
-    ResolvedTargets, cancel_all, now_secs, open_pinned, pull_through_node, resolve_target_node,
-    spawn_harvest,
+    Answer, Dropouts, LateOpens, NoServeTarget, OpenOpts, OpenOutcome, OpenSpec, OpenedSlot,
+    OverLimit, ResolvedTargets, cancel_all, now_secs, open_pinned, pull_through_node,
+    resolve_target_node, spawn_harvest,
 };
 use crate::{
     CredentialSlot, Holder, LaneLease, LaneLedgers, OpenedStream, PeerHealth, PeerSource,
@@ -282,6 +282,9 @@ pub struct LaneSources<'a, P> {
     /// The last round left a node or an origin unheard
     /// ([`SourceProvider::unheard`]).
     unheard: AtomicBool,
+    /// How the nodes of the last round that asked nodes dropped out
+    /// ([`SourceProvider::round_note`]). An origin round leaves it as it is.
+    dropouts: Mutex<Dropouts>,
 }
 
 impl<P> std::fmt::Debug for LaneSources<'_, P> {
@@ -333,6 +336,7 @@ where
             origins_note: Mutex::new(None),
             routed_away: AtomicBool::new(false),
             unheard: AtomicBool::new(false),
+            dropouts: Mutex::default(),
         }
     }
 
@@ -358,7 +362,11 @@ where
     /// The nodes that stand by come next ([`SourceRole::Standby`]), and those
     /// above the price limit last ([`Holder::over_limit`]).
     pub fn holders_from(&self, targets: &ResolvedTargets) -> Vec<Holder> {
-        self.unheard.store(targets.unheard, Ordering::Relaxed);
+        self.unheard
+            .store(targets.dropouts.unheard(), Ordering::Relaxed);
+        if !targets.last_resort {
+            *self.lock_dropouts() = targets.dropouts;
+        }
         if let Some(hint) = targets.size_hint {
             *self
                 .size_hint
@@ -1009,6 +1017,9 @@ where
             if outcome.unheard() {
                 self.unheard.store(true, Ordering::Relaxed);
             }
+            if !late.last_resort {
+                self.lock_dropouts().count(&outcome);
+            }
             if let Some(operator) = outcome.refuted() {
                 self.file(PeerEvent::Failure {
                     operator,
@@ -1047,13 +1058,22 @@ where
     }
 
     /// The error `err` of a rediscovery, with only those of its nodes above the
-    /// price limit that speak for their operator ([`over_limit_holders`]).
+    /// price limit that speak for their operator ([`over_limit_holders`]). How
+    /// its nodes dropped out is kept ([`SourceProvider::round_note`]). A failure
+    /// that asked no node keeps the counts of the round before.
     fn keep_own_prices(&self, err: anyhow::Error) -> anyhow::Error {
+        if let Some(round) = err.downcast_ref::<NoServeTarget>() {
+            *self.lock_dropouts() = round.dropouts;
+        }
         let mut found = NoServeTarget::over_limit_of(&err);
         let mut nodes = self.lock_nodes();
         nodes.mark_over_limit(&found);
         found.retain(|node| nodes.speaks_for(node));
         NoServeTarget::with_over_limit(err, found)
+    }
+
+    fn lock_dropouts(&self) -> std::sync::MutexGuard<'_, Dropouts> {
+        self.dropouts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn lock_nodes(&self) -> std::sync::MutexGuard<'_, Nodes> {
@@ -1297,6 +1317,10 @@ where
 
     fn unheard(&self) -> bool {
         self.unheard.load(Ordering::Relaxed)
+    }
+
+    fn round_note(&self) -> Option<String> {
+        self.lock_dropouts().note()
     }
 
     fn routed_elsewhere(&self) -> bool {

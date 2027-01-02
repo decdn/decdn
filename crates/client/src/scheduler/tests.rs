@@ -6238,6 +6238,40 @@ async fn a_price_raised_above_the_limit_ends_the_fetch() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The only holder serves a part of the blob, then asks for more than the limit
+/// on its next stream. The fetch ends with the price, and the store keeps the
+/// verified part for a fetch under a higher limit.
+#[tokio::test(start_paused = true)]
+async fn a_price_raised_mid_fetch_keeps_the_verified_bytes() -> anyhow::Result<()> {
+    let data = blob(8 * MIB as usize);
+    let la = Arc::new(PoolLedger::new(Cumulative::default()));
+    let a = ScriptedSource::new(data)?
+        .with_fault_after(MIB as usize, || anyhow::anyhow!("scripted reset"))
+        .refusing_opens_from(1, || {
+            anyhow::Error::new(crate::RateAboveCeiling::above_limit(21, 20))
+        })
+        .paying(Arc::clone(&la));
+    let (root, total) = (a.root(), a.total_bytes());
+    let lanes = StaticSources::new(vec![candidate(a, Arc::clone(&la), 0xA1, None)])?;
+    let sole = holder_of(&lanes, 0xA1)?;
+    let provider = Arriving::new(&lanes, Vec::new(), Vec::new());
+    let (store, _dir) = fresh_store(root, total);
+    let fetch = acquire_over(&store, &provider, vec![sole], root, 1);
+    let err = tokio::time::timeout(Duration::from_mins(5), fetch)
+        .await?
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("no node serves"))?;
+    let price = err.downcast_ref::<crate::PriceAboveLimit>();
+    assert_eq!(price.map(|p| (p.lowest_quote, p.limit)), Some((21, 20)));
+    let gaps = crate::driver::contiguous_byte_ranges(&store.missing_ranges(0, total).await?, total);
+    let missing: u64 = gaps.iter().map(|&(_, len)| len).sum();
+    assert!(
+        (1..=total - MIB / 2).contains(&missing),
+        "{missing} bytes of {total} are missing"
+    );
+    Ok(())
+}
+
 /// [`holder_of`], as the nearest source, standing by.
 fn standby_of(provider: &StaticSources<ScriptedSource>, byte: u8) -> anyhow::Result<crate::Holder> {
     Ok(crate::Holder {

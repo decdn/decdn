@@ -23,7 +23,7 @@
 //! bundle ([`dry_run_quote`]), and `decdn get` prints a one-line estimate
 //! before it pulls ([`estimate_line`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 
@@ -383,6 +383,8 @@ pub(crate) struct QuoteView {
     pub(crate) ceiling: u64,
     /// Answering nodes above the ceiling, which the pull refuses.
     pub(crate) above_ceiling: usize,
+    /// The lowest of their rates, in micro-USDC per MiB.
+    pub(crate) lowest_above: Option<u64>,
     /// The cost; `None` when the size or every rate is unknown.
     pub(crate) price: Option<PriceRange>,
     /// A bundle's census sample; `None` for a blob.
@@ -416,7 +418,7 @@ pub(crate) fn view(
     let mut priced = Vec::new();
     let mut rates = None;
     let mut holders = None;
-    let mut above = HashSet::new();
+    let mut above = HashMap::new();
     let (mut unanswered, mut rate_limited, mut unrated_blobs) = (0, 0, 0);
     let mut blob_size = None;
     for asked in &census.hashes {
@@ -452,7 +454,7 @@ pub(crate) fn view(
         rate_limited = rate_limited.max(asked.rate_limited);
         for answer in &asked.answers {
             if answer.rate_per_mb > ceiling {
-                above.insert(answer.candidate.node_id);
+                above.insert(answer.candidate.node_id, answer.rate_per_mb);
             }
         }
         if let Some(wire) = wire {
@@ -514,6 +516,7 @@ pub(crate) fn view(
         rates,
         ceiling,
         above_ceiling: above.len(),
+        lowest_above: above.values().min().copied(),
         price,
         sample,
         unrated_blobs,
@@ -580,10 +583,11 @@ pub(crate) fn write_quote(w: &mut impl Write, view: &QuoteView) -> std::io::Resu
         )?,
         (None, Some(_)) => writeln!(w, "estimate none: no node answered with a rate")?,
     }
-    if view.above_ceiling > 0 {
+    if let Some(lowest) = view.lowest_above {
         writeln!(
             w,
-            "note     {} node(s) above the ceiling are left out; the pull refuses them",
+            "note     {} node(s) above the ceiling are left out; the pull refuses them. \
+             --max-rate-per-mb {lowest} accepts the lowest price, {lowest} micro-USDC per MB",
             view.above_ceiling
         )?;
     }

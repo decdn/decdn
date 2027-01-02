@@ -410,7 +410,10 @@ const PARTS = {
     const pays = { key, funds: ample };
     const dear = await open("limit", { maxRatePerMb: RATE - 1 });
     const unpaid = dear.get(SMALL.uri, join(SCRATCH, "dear.bin"), pays);
-    await fails("PRICE_LIMIT", unpaid.wait());
+    const { message } = await fails("PRICE_LIMIT", unpaid.wait());
+    assert(message.includes(`is ${RATE} micro-USDC per MB`), message);
+    assert(message.includes(`maxRatePerMb is ${RATE - 1}`), message);
+    assert(!message.includes("max_rate_per_mb"), message);
     assert.equal(unpaid.progress().received, 0);
     await dear.shutdown();
     const client = await open("limit", { maxRatePerMb: RATE });

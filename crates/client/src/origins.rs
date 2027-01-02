@@ -390,7 +390,7 @@ pub(crate) async fn ask_origins(
     match opened {
         Ok(targets) => OriginRound {
             holds_none: targets.holds_none,
-            unheard: targets.unheard,
+            unheard: targets.dropouts.unheard(),
             outcome: OriginOutcome::Targets(Box::new(targets.into_last_resort())),
             over_limit: Vec::new(),
             note: format!("{asked} ({answers})"),
@@ -405,7 +405,7 @@ pub(crate) async fn ask_origins(
             holds_none: NoServeTarget::is_miss(&err),
             unheard: err
                 .downcast_ref::<NoServeTarget>()
-                .is_none_or(|round| round.unheard),
+                .is_none_or(|round| round.dropouts.unheard()),
             note: format!("{asked}: {}", sanitize_err_chain(&err)),
         },
     }

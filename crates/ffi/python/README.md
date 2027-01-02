@@ -164,12 +164,12 @@ async def finish(download: decdn.Download) -> bool:
 | `NewCapability` | The capability is spent, expired or refused. Get a new one. |
 | `PublisherPool` | The publisher's pool cannot pay. The publisher tops it up. |
 | `OwnFunds` | The key lacks USDC or ETH, or the nodes refuse its pool. `error.reason` says which. If the pool holds most of its deposit and the nodes still refuse it, set a larger `deposit`: more USDC in the wallet does not help. |
-| `PriceLimit` | Every node that has the content asks for more than `max_rate_per_mb`. `error.reason` names the lowest price. A client with a higher limit resumes the download. |
+| `PriceLimit` | Every node that has the content asks for more than `max_rate_per_mb`. `error.lowest_quote` is the lowest price and `error.limit` the limit, both in micro-USDC for a MiB. A client with a higher limit resumes the download. A bundle fails with it only for its list of files: a file is under `Files`. |
 | `NoProgress` | No byte arrived for 10 minutes, as when no node has the content. |
 | `DepositUnconfirmed` | A deposit of the key's own USDC was sent and is not known to have arrived. The content can be in place. Start the download again with the same client: it waits up to a minute for that deposit. It deposits again only once that deposit has arrived or is lost, and otherwise fails the same way. A client opened anew does not know of the deposit. |
 | `KeyInUse` | Another download or reader pays with the key of a swap. |
 | `Busy` | Another client uses the data directory. |
-| `Files` | Some files of a bundle failed: `error.files` names them. |
+| `Files` | Some files of a bundle failed: `error.files` names them. The reason of a file that every node sells for more than `max_rate_per_mb` names the lowest price. |
 | `Cancelled` | The download was cancelled, or its client shut down. |
 | `InvalidArgument` | A setting or an argument is wrong. `error.reason` names it. |
 | `Other` | Anything else, such as an RPC endpoint that does not answer. `error.reason` says what. |

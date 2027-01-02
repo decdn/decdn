@@ -1122,6 +1122,34 @@ async fn failed_looks_do_not_end_a_fetch_that_knows_only_misses() {
     assert!(err.as_ref().is_some_and(is_missing), "{err:?}");
 }
 
+/// The only node with the blob declined, and one above the limit lacks it. No
+/// failed look ends the fetch, a configuration fault included: it takes one look
+/// that works to say that no node will serve.
+#[tokio::test(start_paused = true)]
+async fn failed_looks_do_not_end_a_fetch_whose_holder_declined_beside_a_miss() {
+    let p = provider(vec![]);
+    let declined = refused(decdn_protocol::client::StreamError::Declined);
+    for (said, fault) in failed_looks() {
+        let known = vec![holder(B, 1.0), dear_miss(A, 30)];
+        let mut set = SourceSet::new(&p, [0; 32], Arc::default(), known);
+        let mut at = Instant::now();
+        set.record_fault(B, &declined, None, at, U256::ZERO);
+        let config = crate::targets::ResolveConfigFault("no registry".to_owned());
+        for err in [fault(), fault(), anyhow::Error::new(config)] {
+            set.discovery_done(Err(err), at, U256::ZERO);
+            assert!(set.exhausted(U256::ZERO, false).is_none(), "{said}");
+            at += DISCOVERY_CAP;
+        }
+        set.discovery_done(Err(only_misses(&[(A, 30)], 0)), at, U256::ZERO);
+        let err = set.exhausted(U256::ZERO, false);
+        assert!(
+            err.as_ref()
+                .is_some_and(|e| e.downcast_ref::<super::NoNodeWillServe>().is_some()),
+            "{said}: {err:?}"
+        );
+    }
+}
+
 /// A configuration fault ends a fetch that knows only misses above the limit as
 /// it ends one that knows no source: the user can fix it, and no price helps.
 #[tokio::test(start_paused = true)]
@@ -2858,6 +2886,19 @@ fn a_set_paid_only_through_another_pool_ends_its_pass() {
             .exhausted(U256::ZERO, false)
             .is_some_and(|e| e.to_string().contains("another pool"))
     );
+
+    // Sources above the limit are none this pass pays either, and a silent node
+    // gets its second look in the next pass.
+    for found in [dear(A, 21), dear_miss(A, 21)] {
+        let mut above = set(vec![found]);
+        assert!(above.exhausted(U256::ZERO, false).is_none());
+        above.discovery_done(Err(only_dear(&[(A, 21)], 1)), now, U256::ZERO);
+        assert!(
+            above
+                .exhausted(U256::ZERO, false)
+                .is_some_and(|e| e.to_string().contains("another pool"))
+        );
+    }
 
     let mut asked = set(vec![holder(A, 1.0)]);
     asked.discovery_done(Ok(Vec::new()), now, U256::ZERO);

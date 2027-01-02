@@ -112,9 +112,12 @@ impl RateCeiling {
 }
 
 /// No source within the payer's price limit can serve the blob, and at least
-/// one source that may have it asks for more than the limit. The fetch ends with it once a fresh
-/// discovery found no other source and the namespace's origins, when it has any
-/// to ask, were asked too (ADR 039 § Failure handling).
+/// one source that may have it asks for more than the limit. The fetch ends with
+/// it once a fresh discovery found no other source and the namespace's origins,
+/// when it has any to ask, were asked too (ADR 039 § Failure handling). A public
+/// gateway's pull ends with it after its first round and the origins
+/// ([`crate::targets::resolve_or_end`]). Its causes say why the other nodes did
+/// not serve.
 ///
 /// A fetch keeps its verified bytes, so one that runs again under a higher
 /// `max_rate_per_mb` resumes.

@@ -140,7 +140,7 @@ fn a_node_with_no_answered_operator_is_no_holder() {
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
         over_limit: Vec::new(),
-        unheard: false,
+        dropouts: crate::targets::Dropouts::default(),
         holds_none: false,
         last_resort: false,
     };
@@ -174,7 +174,7 @@ fn one_operator_yields_one_holder_the_nearer_by_rank() {
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
         over_limit: Vec::new(),
-        unheard: false,
+        dropouts: crate::targets::Dropouts::default(),
         holds_none: false,
         last_resort: false,
     };
@@ -250,7 +250,7 @@ fn a_holder_with_a_stream_starts_first() {
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
         over_limit: Vec::new(),
-        unheard: false,
+        dropouts: crate::targets::Dropouts::default(),
         holds_none: false,
         last_resort: false,
     };
@@ -663,7 +663,7 @@ fn a_rediscovery_refreshes_an_operators_node() {
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
         over_limit: Vec::new(),
-        unheard: false,
+        dropouts: crate::targets::Dropouts::default(),
         holds_none: false,
         last_resort: false,
     };
@@ -1158,7 +1158,7 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
         ]),
         refuted: Vec::new(),
         over_limit: Vec::new(),
-        unheard: false,
+        dropouts: crate::targets::Dropouts::default(),
         holds_none: false,
         last_resort: false,
     };
@@ -2067,7 +2067,7 @@ async fn a_built_lane_carries_the_fetch_rate_ceiling() -> anyhow::Result<()> {
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
         over_limit: Vec::new(),
-        unheard: false,
+        dropouts: crate::targets::Dropouts::default(),
         holds_none: false,
         last_resort: false,
     };
@@ -2137,7 +2137,7 @@ async fn a_built_lane_seeds_from_the_watermark_writes_queued_before_it() -> anyh
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
         over_limit: Vec::new(),
-        unheard: false,
+        dropouts: crate::targets::Dropouts::default(),
         holds_none: false,
         last_resort: false,
     };
@@ -2320,7 +2320,7 @@ async fn a_lane_built_on_the_runs_context_presents_the_swapped_capability() -> a
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
         over_limit: Vec::new(),
-        unheard: false,
+        dropouts: crate::targets::Dropouts::default(),
         holds_none: false,
         last_resort: false,
     };
@@ -2872,7 +2872,11 @@ async fn a_round_passes_on_whether_a_node_is_unheard() -> anyhow::Result<()> {
     let sources = fx.sources(&deps);
     for unheard in [true, false] {
         let round = crate::targets::ResolvedTargets {
-            unheard,
+            dropouts: crate::targets::Dropouts {
+                asked: 1,
+                unreachable: usize::from(unheard),
+                ..crate::targets::Dropouts::default()
+            },
             ..crate::targets::ResolvedTargets::none()
         };
         sources.holders_from(&round);
@@ -2916,6 +2920,132 @@ async fn a_node_that_stays_silent_after_its_round_is_unheard() -> anyhow::Result
         anyhow::ensure!(sources.unheard() == unheard);
     }
     fx.ep.close().await;
+    Ok(())
+}
+
+/// The last round of nodes says what became of those with no price and no miss:
+/// before it returned, after it, and when it failed. An origin round and a
+/// failure that asked no node leave that as it is.
+#[tokio::test]
+async fn a_round_keeps_how_its_nodes_dropped_out() -> anyhow::Result<()> {
+    use crate::SourceProvider as _;
+    use crate::targets::{
+        Dropouts, LateOpens, NoServeTarget, OpenOutcome, ResolvedTargets, no_serve_target_error,
+    };
+    use futures_util::StreamExt as _;
+    let fx = LaneFixture::delegated(0).await?;
+    let deps = fx.deps(20)?;
+    let sources = fx.sources(&deps);
+    anyhow::ensure!(sources.round_note().is_none(), "no round ran");
+    let silent = |asked, unreachable| Dropouts {
+        asked,
+        unreachable,
+        ..Dropouts::default()
+    };
+    let round = |dropouts, last_resort| ResolvedTargets {
+        dropouts,
+        last_resort,
+        ..ResolvedTargets::none()
+    };
+    let late = |last_resort| LateOpens {
+        tail: Box::pin(futures_util::stream::iter(vec![
+            (OpenOutcome::Declined, None),
+            (late_holder(6, 90.0), None),
+        ])),
+        best_holder_rtt_ms: 200.0,
+        warming: warming(false),
+        last_resort,
+    };
+    let note = |said: &str| {
+        let kept = sources.round_note();
+        anyhow::ensure!(kept.as_deref() == Some(said), "{kept:?}");
+        Ok(())
+    };
+    sources.holders_from(&round(silent(4, 1), false));
+    note("of 4 asked node(s), 1 did not answer")?;
+    for last_resort in [false, true] {
+        *sources.lock_late() = Some(late(last_resort));
+        let arrivals = sources
+            .arrivals()
+            .ok_or_else(|| anyhow::anyhow!("a tail"))?;
+        arrivals.for_each(|_| std::future::ready(())).await;
+        note("of 4 asked node(s), 1 did not answer, 1 declined the blob")?;
+    }
+    sources.holders_from(&round(silent(1, 1), true));
+    note("of 4 asked node(s), 1 did not answer, 1 declined the blob")?;
+
+    let failed = NoServeTarget::with_over_limit(
+        no_serve_target_error(Dropouts {
+            over_ceiling: 1,
+            ..silent(8, 7)
+        }),
+        vec![above_limit(70, 7)],
+    );
+    sources.keep_own_prices(failed);
+    note("of 8 asked node(s), 7 did not answer")?;
+    sources.keep_own_prices(anyhow::anyhow!("rpc down"));
+    note("of 8 asked node(s), 7 did not answer")?;
+    sources.holders_from(&round(silent(2, 0), false));
+    anyhow::ensure!(sources.round_note().is_none());
+    drop(sources);
+    fx.ep.close().await;
+    Ok(())
+}
+
+/// One node is above the limit and another never answers: the error of the fetch
+/// names the price, and the silent node as its cause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_price_error_says_that_the_other_node_was_silent() -> anyhow::Result<()> {
+    use crate::SourceProvider as _;
+    use crate::opened::fake_node::{Answer, FakeNode};
+    let blob = served_blob();
+    let hash = *blake3::hash(&blob).as_bytes();
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let port = silent.local_addr()?.port();
+    for beside_a_silent_one in [false, true] {
+        let mut fx = LaneFixture::delegated(0).await?;
+        // The registry cannot be read, so the peer store names the nodes to ask.
+        fx.chain.governance.rpc_url = "not a url".to_owned();
+        let blob = blob.clone();
+        let node = FakeNode::spawn(Answer::Serve { blob, rate: 50 }, fx.stream_dom.clone()).await?;
+        let mut row = node.candidate()?;
+        row.operator = node.operator_address();
+        let store = crate::PeerStore::open(&fx.site.data_dir);
+        store.upsert_identity(&row, crate::targets::now_secs())?;
+        if beside_a_silent_one {
+            row.operator = Address::repeat_byte(9);
+            row.node_id = iroh::SecretKey::from_bytes(&[9; 32]).public();
+            row.multiaddrs = decdn_incentive::node_register::pack_multiaddrs(&[format!(
+                "/ip4/127.0.0.1/udp/{port}/quic-v1"
+            )])?
+            .into();
+            store.upsert_identity(&row, crate::targets::now_secs())?;
+        }
+        let deps = fx.deps(20)?;
+        let sources = fx.sources(&deps);
+        let (mut now, deposit) = (tokio::time::Instant::now(), alloy::primitives::U256::ZERO);
+        let health = std::sync::Arc::default();
+        let mut set = crate::SourceSet::new(&sources, hash, health, Vec::new());
+        // A silent node gets a second look.
+        for _ in 0..2 {
+            set.discovery_done(sources.discover(hash).await, now, deposit);
+            now += crate::source_set::DISCOVERY_CAP;
+        }
+        let err = set
+            .exhausted(deposit, false)
+            .ok_or_else(|| anyhow::anyhow!("no node is within the limit"))?;
+        anyhow::ensure!(err.downcast_ref::<crate::PriceAboveLimit>().is_some());
+        let causes: Vec<String> = err.chain().skip(1).map(ToString::to_string).collect();
+        let said: &[&str] = if beside_a_silent_one {
+            &["of 2 asked node(s), 1 did not answer"]
+        } else {
+            &[]
+        };
+        anyhow::ensure!(causes == said, "{causes:?}");
+        drop(set);
+        drop(sources);
+        fx.ep.close().await;
+    }
     Ok(())
 }
 

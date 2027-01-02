@@ -264,9 +264,55 @@ fn a_round_above_the_limit_names_the_lowest_price() {
         let price = err.downcast_ref::<crate::PriceAboveLimit>();
         assert_eq!(price.map(|p| (p.lowest_quote, p.limit)), Some((21, 20)));
         let round = err.downcast_ref::<NoServeTarget>();
-        assert_eq!(round.map(|r| r.unheard), Some(unheard), "{err:#}");
+        assert_eq!(
+            round.map(|r| r.dropouts.unheard()),
+            Some(unheard),
+            "{err:#}"
+        );
         assert!(err.downcast_ref::<ResolveConfigFault>().is_none());
     }
+}
+
+/// What a price error says of a round's other nodes: each way one gave neither a
+/// price nor a miss, and nothing when every node gave one.
+#[test]
+fn a_rounds_note_counts_the_nodes_with_no_price_and_no_miss() {
+    let round = |outcomes: Vec<OpenOutcome>| {
+        let n = outcomes.len();
+        let tally = OpenTally::of(n, outcomes.into_iter().map(|o| (o, None)).collect());
+        tally.dropouts.note()
+    };
+    let sample = (harvest_key(7), 5.0, 1, Address::repeat_byte(7));
+    let miss = discovery::WarmingCandidate {
+        node_id: harvest_key(7),
+        operator: Address::repeat_byte(7),
+        rtt_ms: 5.0,
+        multiaddrs: Bytes::new(),
+        payment_pools: None,
+    };
+    let priced = vec![
+        OpenOutcome::OverCeiling(dear(8, 21)),
+        OpenOutcome::NonHolder(miss, sample),
+    ];
+    assert_eq!(round(priced), None);
+    let each = vec![
+        OpenOutcome::OverCeiling(dear(8, 21)),
+        OpenOutcome::Unreachable,
+        OpenOutcome::Unreachable,
+        OpenOutcome::RateLimited,
+        OpenOutcome::ClockSkewed,
+        OpenOutcome::Declined,
+        OpenOutcome::Unverifiable,
+        OpenOutcome::Refuted(Address::repeat_byte(9)),
+    ];
+    assert_eq!(
+        round(each).as_deref(),
+        Some(
+            "of 8 asked node(s), 2 did not answer, 1 rate-limited this client's requests, \
+             1 refused this machine's request timestamp, 1 declined the blob, 1 gave an answer \
+             that did not verify, 1 answered for another operator than their registry row claims"
+        )
+    );
 }
 
 /// An open outcome after `ms` on the paused clock: `(id, lane)`.
@@ -1367,7 +1413,7 @@ async fn an_over_max_quote_is_excluded() -> anyhow::Result<()> {
         .downcast_ref::<NoServeTarget>()
         .ok_or_else(|| anyhow::anyhow!("no round: {err:#}"))?;
     assert_eq!(round.over_limit[0].operator, dear.operator_address());
-    assert!(!round.unheard, "every asked node answered");
+    assert!(!round.dropouts.unheard(), "every asked node answered");
     client.close().await;
     Ok(())
 }
@@ -1488,7 +1534,7 @@ async fn a_round_says_whether_a_node_went_unheard() -> anyhow::Result<()> {
         let spec = spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB);
         let round =
             open_and_order(&rows, None, [7; 32], spec, no_warming(), &open_domain()).await?;
-        assert_eq!(round.unheard, unheard);
+        assert_eq!(round.dropouts.unheard(), unheard);
     }
     for (pinned, unheard) in [
         ((node.addr.id, node.addr.ip_addrs().next().copied()), false),
@@ -1505,7 +1551,7 @@ async fn a_round_says_whether_a_node_went_unheard() -> anyhow::Result<()> {
         };
         let chain = offline_chain();
         let round = open_pinned(&chain, None, pin, Address::ZERO, [7; 32], open).await;
-        assert_eq!(round.unheard, unheard);
+        assert_eq!(round.dropouts.unheard(), unheard);
     }
     client.close().await;
     Ok(())
@@ -1816,6 +1862,80 @@ async fn a_caller_that_ends_without_a_holder_asks_the_origins_first() -> anyhow:
         Some(&crate::OriginsNote::NotConfigured)
     );
     assert!(err.downcast_ref::<crate::NoSourceHasBlob>().is_some());
+    client.close().await;
+    Ok(())
+}
+
+/// An origin above the limit does not hide why the nodes did not serve. The
+/// error names one price, the lowest of the nodes' and the origins'.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_origins_price_keeps_why_the_nodes_did_not_serve() -> anyhow::Result<()> {
+    use crate::opened::fake_node::{Answer, FakeNode};
+    let declined = Answer::Refuse {
+        error: decdn_protocol::client::StreamError::Declined,
+        rate: 1,
+    };
+    let sells_at = |rate| Answer::Serve {
+        blob: served_blob(),
+        rate,
+    };
+    let hash = *blake3::hash(&served_blob()).as_bytes();
+    let origin = FakeNode::spawn(sells_at(30), open_domain()).await?;
+    let client = client_endpoint().await;
+    let (conns, ctx) = (Connections::new(client.clone()), open_ctx());
+    for (answer, said) in [
+        (declined, "1 declined the blob"),
+        (sells_at(40), "1 quoted above max_rate_per_mb"),
+    ] {
+        let node = FakeNode::spawn(answer, open_domain()).await?;
+        let dir = tempfile::tempdir()?;
+        let store = crate::PeerStore::open(dir.path());
+        // The other rows claim the same node and are refuted.
+        let min = crate::StoreConfig::default().min_fresh_candidates;
+        for seed in 0..min {
+            let operator = match seed {
+                0 => node.operator_address(),
+                _ => Address::repeat_byte(u8::try_from(seed)?),
+            };
+            let row = NodeCandidate {
+                operator,
+                ..node.candidate()?
+            };
+            store.upsert_identity(&row, now_secs())?;
+        }
+        let mut chain = offline_chain();
+        chain.governance.origin_assignment = Some(Address::repeat_byte(0x55));
+        let namespace = alloy::primitives::U256::from(7);
+        chain
+            .origins
+            .keep(namespace, vec![origin.candidate()?])
+            .await?;
+        let site = PullSite {
+            data_dir: dir.path().to_path_buf(),
+            region: None,
+            region_allowlist: Vec::new(),
+        };
+        let open = OpenOpts {
+            marks: None,
+            known_size: None,
+            spec: OpenSpec {
+                namespace_id: namespace.to_be_bytes(),
+                ..spec(&conns, &ctx, 20)
+            },
+        };
+        let opts = DiscoveryOptions::default();
+        let err = resolve_or_end(&opts, (&chain, &site), &[], hash, open)
+            .await
+            .err()
+            .context("nobody serves within the limit")?;
+        let price = err.downcast_ref::<crate::PriceAboveLimit>();
+        assert_eq!(price.map(|p| p.lowest_quote), Some(30), "{err:#}");
+        // The note holds the origins' price too, so the causes are read below it.
+        let causes: Vec<String> = err.chain().skip(1).map(ToString::to_string).collect();
+        let causes = causes.join("; ");
+        assert!(causes.contains(said), "{err:#}");
+        assert!(!causes.contains("the lowest price seen is 40"), "{err:#}");
+    }
     client.close().await;
     Ok(())
 }

@@ -11,10 +11,13 @@
 //! the fetch ends when every known source declined it, or on a unanimous
 //! verdict after a fresh discovery found nothing new: every known source is
 //! priced out (funding needed), or every one says it does not hold the blob,
-//! declined it, or is barred from the only work left (not-found).
+//! declined it, or is barred from the only work left (not-found). When no known
+//! source can serve and one above the payer's price limit may have the blob, the
+//! fetch ends with its price ([`crate::PriceAboveLimit`]) instead, after at most
+//! two looks.
 //!
 //! A node that answered discovery with `NotFound` or `Unfunded` while another
-//! node holds the blob is a standby ([`SourceRole::Standby`]): a source that
+//! node within the price limit holds the blob is a standby ([`SourceRole::Standby`]): a source that
 //! starts only when no holder can. An origin of the blob's namespace
 //! ([`SourceRole::Origin`]) starts only when no node can, and a fetch that can
 //! ask origins does not end before it asked them.
@@ -183,7 +186,7 @@ pub(crate) const PULL_THROUGH_BAR: Duration = crate::health::COOL_CAP;
 impl Holder {
     /// Whether the provider is above the payer's price limit and lacks the blob:
     /// no price gets the blob from it.
-    const fn misses_above_limit(&self) -> bool {
+    pub(crate) const fn misses_above_limit(&self) -> bool {
         self.over_limit.is_some() && !self.discovered_holder
     }
 }
@@ -228,6 +231,13 @@ pub trait SourceProvider: Send + Sync {
     /// hears from every node it asks.
     fn unheard(&self) -> bool {
         false
+    }
+
+    /// What a price error says of the nodes that the last round of
+    /// [`Self::discover`] asked and that gave neither a price nor a miss, late
+    /// ones included. `None`, the default, adds nothing.
+    fn round_note(&self) -> Option<String> {
+        None
     }
 
     /// Whether a source this provider found is paid through another payment
@@ -349,6 +359,10 @@ impl<P: SourceProvider> SourceProvider for &P {
 
     fn unheard(&self) -> bool {
         (**self).unheard()
+    }
+
+    fn round_note(&self) -> Option<String> {
+        (**self).round_note()
     }
 
     fn routed_elsewhere(&self) -> bool {
@@ -1067,11 +1081,11 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
 
     /// Whether this pass ends for the pass of another payment pool
     /// ([`SourceProvider::routed_elsewhere`]): a discovery found no holder this
-    /// pool pays, or the origins were asked and every known source left the
-    /// fetch or cools. A priced-out source keeps the pass, whose funding
-    /// recovery step can bring it back.
+    /// pool pays, or only ones above the price limit, or the origins were asked
+    /// and every known source left the fetch or cools. A priced-out source keeps
+    /// the pass, whose funding recovery step can bring it back.
     fn moves_on(&self) -> bool {
-        let none_serves = if self.holders.is_empty() {
+        let none_serves = if self.holders.iter().all(|h| h.over_limit.is_some()) {
             self.looked_at.is_some()
         } else {
             self.origins_asked
@@ -1853,7 +1867,7 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
                             .map(crate::targets::OverLimit::holder)
                             .collect(),
                     );
-                    self.look_open = round.unheard;
+                    self.look_open = round.dropouts.unheard();
                     if self.knows_over_limit() && (!self.look_open || self.second_look) {
                         self.discovered_at = Some((deposit, self.mark_epoch));
                     }
@@ -2039,8 +2053,9 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     }
 
     /// The error of a set that `price` ends. Its causes are what else stands
-    /// between the user and the blob: why other sources declined, and the fault
-    /// that kept the last discovery from finding any.
+    /// between the user and the blob: why other sources declined, what became of
+    /// the other nodes that discovery asked ([`SourceProvider::round_note`]), and
+    /// the fault that kept the last discovery from finding any.
     fn price_error(&self, price: crate::PriceAboveLimit) -> anyhow::Error {
         let fault = match (&self.config_fault, &self.failed_look) {
             (Some(fault), _) => Some(anyhow::Error::new(crate::targets::ResolveConfigFault(
@@ -2056,9 +2071,14 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             .then(|| NoNodeWillServe {
                 reasons: self.decline_reasons.clone(),
             });
-        match (fault, declined) {
-            (Some(fault), Some(declined)) => fault.context(declined).context(price),
-            (Some(fault), None) => fault.context(price),
+        let cause = match (fault, self.provider.round_note()) {
+            (Some(fault), Some(note)) => Some(fault.context(note)),
+            (None, Some(note)) => Some(anyhow::Error::msg(note)),
+            (fault, None) => fault,
+        };
+        match (cause, declined) {
+            (Some(cause), Some(declined)) => cause.context(declined).context(price),
+            (Some(cause), None) => cause.context(price),
             (None, Some(declined)) => anyhow::Error::new(declined).context(price),
             (None, None) => anyhow::Error::new(price),
         }

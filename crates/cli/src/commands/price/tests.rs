@@ -99,7 +99,8 @@ fn a_blob_quote_prices_its_holders() {
     );
 }
 
-/// A node above the ceiling is left out of the price and named in a note.
+/// A node above the ceiling is left out of the price, and a note names the flag
+/// that accepts the lowest such rate.
 #[test]
 fn a_node_above_the_ceiling_is_left_out() {
     let hash = [9; 32];
@@ -107,15 +108,25 @@ fn a_node_above_the_ceiling_is_left_out() {
         opened: 2,
         hashes: vec![hash_census(
             hash,
-            vec![answer(1, 10.0, 50, true, GB), answer(2, 20.0, 10, true, GB)],
+            vec![
+                answer(1, 10.0, 50, true, GB),
+                answer(2, 20.0, 20, true, GB),
+                answer(3, 30.0, 21, true, GB),
+            ],
         )],
         outage_fallback: false,
     };
     let view = view(&Plan::Blob(hash), &census, 20, no_warming(), 4).unwrap();
-    assert_eq!(view.rates, Some((10, 10)));
-    assert_eq!(view.above_ceiling, 1);
+    assert_eq!(view.rates, Some((20, 20)), "a rate at the ceiling counts");
+    assert_eq!(view.above_ceiling, 2);
     let out = text(&view);
-    assert!(out.contains("1 node(s) above the ceiling"), "{out}");
+    assert!(
+        out.contains(
+            "2 node(s) above the ceiling are left out; the pull refuses them. \
+             --max-rate-per-mb 21 accepts the lowest price, 21 micro-USDC per MB\n"
+        ),
+        "{out}"
+    );
 
     let all_above = view_all_above(hash);
     let out = text(&all_above);
@@ -123,6 +134,7 @@ fn a_node_above_the_ceiling_is_left_out() {
         out.contains("estimate none: every answering node is above the ceiling"),
         "{out}"
     );
+    assert!(out.contains("--max-rate-per-mb 50 accepts"), "{out}");
 }
 
 fn view_all_above(hash: [u8; 32]) -> QuoteView {

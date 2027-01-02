@@ -151,12 +151,12 @@ try {
 | `NEW_CAPABILITY` | The capability is spent, expired or refused. Get a new one. |
 | `PUBLISHER_POOL` | The publisher's pool cannot pay. The publisher tops it up. |
 | `OWN_FUNDS` | The key lacks USDC or ETH, or the nodes refuse its pool. The message says which. If the pool holds most of its deposit and the nodes still refuse it, set a larger `deposit`: more USDC in the wallet does not help. |
-| `PRICE_LIMIT` | Every node that has the content asks for more than `maxRatePerMb`. The message names the lowest price. A client with a higher limit resumes the download. |
+| `PRICE_LIMIT` | Every node that has the content asks for more than `maxRatePerMb`. The message names the lowest price. A client with a higher limit resumes the download. A bundle fails with it only for its list of files: a file is under `FILES`. |
 | `NO_PROGRESS` | No byte arrived for 10 minutes, as when no node has the content. |
 | `DEPOSIT_UNCONFIRMED` | A deposit of the key's own USDC was sent and is not known to have arrived. The content can be in place. Start the download again with the same client: it waits up to a minute for that deposit. It deposits again only once that deposit has arrived or is lost, and otherwise fails the same way. A client opened anew does not know of the deposit. |
 | `KEY_IN_USE` | Another download or reader pays with the key of a swap. |
 | `BUSY` | Another client uses the data directory. |
-| `FILES` | Some files of a bundle failed: `error.files` names them. |
+| `FILES` | Some files of a bundle failed: `error.files` names them. The reason of a file that every node sells for more than `maxRatePerMb` names the lowest price. |
 | `CANCELLED` | The download was cancelled, or its client shut down. |
 | `INVALID_ARGUMENT` | A setting or an argument is wrong. The message names it. |
 | `OTHER` | Anything else, such as an RPC endpoint that does not answer. The message says what. |

@@ -8,6 +8,8 @@
 //!
 //! 0. A symbolic link at the bundle's download store ends the pull before it
 //!    opens a pool: the buyer's USDC does not move.
+//!    0b. A node above the default price limit ends the pull with its price,
+//!    and opens no pool either.
 //! 1. `decdn get decdn:<h>/` with no `-o` pays for the manifest, then refuses
 //!    `a/.git/config`. It exits non-zero, and the current directory holds only
 //!    `<h>/`, with neither entry in it.
@@ -15,6 +17,7 @@
 //!    lifts only the overwrite guard.
 //! 3. `-o <dir>` names the directory, so the pull lands both entries there,
 //!    the hidden one included.
+//! 4. With `--max-rate-per-mb 21` the pull lands from a node that asks for 21.
 //!
 //! Gated behind the `anvil-e2e` feature (off by default). Requires `anvil` +
 //! `forge` on `PATH`, and `cargo build -p decdn-node -p decdn-cli` first:
@@ -41,6 +44,7 @@ use std::time::Duration;
 use alloy::primitives::U256;
 use anyhow::Context;
 use decdn_cache::Hash;
+use decdn_common::config::DEFAULT_MAX_RATE_PER_MB;
 use decdn_e2e::chain::ChainFixture;
 use decdn_e2e::cli::{decdn_command, ensure_decdn_cli_built};
 use decdn_e2e::node::NodeFixture;
@@ -147,6 +151,18 @@ async fn run() -> anyhow::Result<()> {
         std::fs::remove_dir_all(&bundle_dir).context("remove the linked store")?;
     }
 
+    // 0b. The only node asks for more than the default price limit: the pull
+    // names the price and opens no pool.
+    refuse_a_dear_pull(
+        &chain,
+        &node,
+        buyer.address(),
+        client_dir.path(),
+        cwd.path(),
+        &args,
+    )
+    .await?;
+
     // 1. No `-o`: refused once the manifest names the hidden entry. The first
     // run can race the node's resolution of the pool it opens, so retry until
     // the refusal shows.
@@ -185,9 +201,49 @@ async fn run() -> anyhow::Result<()> {
     anyhow::ensure!(landed_config == git_config, "x/a/.git/config mismatch");
     anyhow::ensure!(landed_model == model, "x/model.bin mismatch");
 
+    // 4. `--max-rate-per-mb` reaches a bundle pull: the bundle lands from a
+    // node above the default limit.
+    node.set_rate_per_mb(DEFAULT_MAX_RATE_PER_MB + 1).await?;
+    let raised_dir = cwd.path().join("y");
+    let mut raised = args.clone();
+    raised.extend(["-o".to_owned(), raised_dir.display().to_string()]);
+    raised.extend(["--max-rate-per-mb".to_owned(), "21".to_owned()]);
+    run_until(client_dir.path(), cwd.path(), &raised, |out| {
+        out.status.success()
+    })
+    .await?;
+    let landed = std::fs::read(raised_dir.join("model.bin")).context("read y/model.bin")?;
+    anyhow::ensure!(landed == model, "y/model.bin mismatch");
+
     // `NodeFixture` tears the daemon down on drop; there is nothing to await.
     drop(node);
     Ok(())
+}
+
+/// A buyer with no pool, whose only node asks for one more than the default
+/// price limit, is told the price and escrows nothing. Leaves the node at the
+/// limit.
+async fn refuse_a_dear_pull(
+    chain: &ChainFixture,
+    node: &NodeFixture,
+    buyer: alloy::primitives::Address,
+    data_dir: &Path,
+    cwd: &Path,
+    args: &[String],
+) -> anyhow::Result<()> {
+    node.set_rate_per_mb(DEFAULT_MAX_RATE_PER_MB + 1).await?;
+    let balance = chain.usdc_balance(buyer).await?;
+    let out = get(data_dir, cwd, args).await?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    anyhow::ensure!(
+        !out.status.success() && stderr.contains("the lowest price seen is 21"),
+        "a bundle above the price limit must name the price; stderr:\n{stderr}"
+    );
+    anyhow::ensure!(
+        chain.usdc_balance(buyer).await? == balance,
+        "a node above the limit must not make the buyer escrow USDC; stderr:\n{stderr}"
+    );
+    node.set_rate_per_mb(DEFAULT_MAX_RATE_PER_MB).await
 }
 
 /// The refused pulls left the current directory holding only the bundle's

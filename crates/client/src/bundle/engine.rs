@@ -913,17 +913,22 @@ impl PullRun {
 /// `holders`, the ones a pass pays, unless all are standbys
 /// ([`crate::SourceRole::Standby`]) or above the price limit
 /// ([`crate::Holder::over_limit`]) and a holder is `routed_elsewhere`
-/// ([`PullCtx::routed_elsewhere`]).
+/// ([`PullCtx::routed_elsewhere`]). In the `last_pass`, no later pass asks a
+/// source above the limit that may have the blob, so its price ends the entry
+/// here.
 ///
 /// # Errors
 ///
 /// Every holder takes another pool: a standby is no holder.
 fn payable(
     holders: Vec<crate::Holder>,
+    last_pass: bool,
     routed_elsewhere: impl FnOnce() -> bool,
 ) -> anyhow::Result<Vec<crate::Holder>> {
     let unpaid = |h: &crate::Holder| h.role == crate::SourceRole::Standby || h.over_limit.is_some();
-    if holders.iter().all(unpaid) && routed_elsewhere() {
+    let priced = |h: &crate::Holder| h.over_limit.is_some() && !h.misses_above_limit();
+    let price_ends = last_pass && holders.iter().any(priced);
+    if holders.iter().all(unpaid) && !price_ends && routed_elsewhere() {
         return Err(anyhow!(
             "every holder of this entry takes payment through another pool; that pool's \
              pass fetches it"
@@ -1892,7 +1897,8 @@ impl<P: Provider + Clone> PullCtx<P> {
         sources: &LaneSources<'_, P>,
         targets: &ResolvedTargets,
     ) -> anyhow::Result<Vec<crate::Holder>> {
-        payable(sources.holders_from(targets), || {
+        let last_pass = self.passes.next().is_none();
+        payable(sources.holders_from(targets), last_pass, || {
             self.routed_elsewhere(targets)
         })
     }

@@ -840,7 +840,8 @@ pub struct BundleReport {
 pub struct EntryFailure {
     /// The entry's path.
     pub path: String,
-    /// Why, with secrets redacted.
+    /// Why, with secrets redacted. For an entry whose every source asks for more
+    /// than the price limit, it holds the text of [`crate::PriceAboveLimit`].
     pub error: String,
 }
 
@@ -1126,8 +1127,9 @@ impl BundlePullerBuilder {
     /// The most to pay a node per MiB, in micro-USDC, from 1 to 1000: a node
     /// whose signed price is above it is never paid. The default is
     /// [`decdn_common::config::DEFAULT_MAX_RATE_PER_MB`], and 1000 accepts any
-    /// price. An entry whose every source asks for more fails with
-    /// [`crate::PriceAboveLimit`].
+    /// price. A blob whose every source asks for more fails with
+    /// [`crate::PriceAboveLimit`]. An entry of a bundle is one of the report's
+    /// failures ([`EntryFailure`]) with the text of that error.
     pub const fn max_rate_per_mb(mut self, rate: u64) -> Self {
         self.max_rate_per_mb = rate;
         self

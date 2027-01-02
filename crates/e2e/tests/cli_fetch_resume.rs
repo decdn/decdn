@@ -21,6 +21,8 @@
 //!
 //! 0. **A linked store.** A symbolic link at the store's path ends the fetch
 //!    before it opens a pool: the buyer's USDC does not move.
+//!    Before the first paid fetch, the node asks for 21 per MB: the fetch names
+//!    the price, and the buyer's USDC does not move.
 //! 1. **Clean fetch.** Output matches the blob and the store is gone — a fetch
 //!    that leaves litter beside `--output` would be a regression users notice
 //!    immediately.
@@ -255,6 +257,9 @@ async fn run() -> anyhow::Result<()> {
         std::fs::remove_file(&partial).context("remove the link")?;
     }
 
+    // ---- Journey 0b: a price above the limit opens no pool ----
+    refuse_a_dear_first_fetch(&chain, &node, buyer_addr, client_dir.path(), &args).await?;
+
     // ---- Journey 1: a clean fetch ----
     //
     // The node accepts vouchers only once its chain watcher has decoded the
@@ -488,6 +493,36 @@ async fn run() -> anyhow::Result<()> {
     // `NodeFixture` tears the daemon down on drop; there is nothing to await.
     drop(node);
     Ok(())
+}
+
+/// A buyer with no pool, whose only node asks for one more than the default
+/// price limit, is told the price and escrows nothing. Leaves the node at the
+/// limit.
+async fn refuse_a_dear_first_fetch(
+    chain: &ChainFixture,
+    node: &NodeFixture,
+    buyer: alloy::primitives::Address,
+    data_dir: &std::path::Path,
+    args: &[String],
+) -> anyhow::Result<()> {
+    node.set_rate_per_mb(DEFAULT_MAX_RATE_PER_MB + 1).await?;
+    let balance = chain.usdc_balance(buyer).await?;
+    let refused = tokio::process::Command::from(decdn_command(data_dir, KEYSTORE_PASSWORD)?)
+        .arg("get")
+        .args(args)
+        .output()
+        .await
+        .context("run a first fetch above the price limit")?;
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    anyhow::ensure!(
+        !refused.status.success() && stderr.contains("the lowest price seen is 21"),
+        "a first fetch above the limit must name the price: {stderr}"
+    );
+    anyhow::ensure!(
+        chain.usdc_balance(buyer).await? == balance,
+        "a node above the limit must not make the buyer escrow USDC: {stderr}"
+    );
+    node.set_rate_per_mb(DEFAULT_MAX_RATE_PER_MB).await
 }
 
 /// Cumulative bytes the buyer has paid `provider` for, read from the persisted

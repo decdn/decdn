@@ -732,7 +732,12 @@ fn an_application_can_tell_the_errors_apart() {
             .context(price)
             .context("origins"),
     );
-    let GetError::PriceLimit { reason } = &err else {
+    let GetError::PriceLimit {
+        reason,
+        lowest_quote: 21,
+        limit: 20,
+    } = &err
+    else {
         panic!("{err:?}");
     };
     assert!(reason.contains("21 micro-USDC per MB"), "{reason}");

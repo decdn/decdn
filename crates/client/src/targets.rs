@@ -73,8 +73,60 @@ pub(crate) struct Dropouts {
 impl Dropouts {
     /// Whether a node did not answer, or shed the request: it may hold the blob
     /// within the price limit.
-    const fn unheard(&self) -> bool {
+    pub(crate) const fn unheard(&self) -> bool {
         self.unreachable > 0 || self.rate_limited > 0
+    }
+
+    /// Count one asked node's `outcome`, when it dropped out.
+    pub(crate) const fn count(&mut self, outcome: &OpenOutcome) {
+        let kind = match outcome {
+            OpenOutcome::Unreachable => &mut self.unreachable,
+            OpenOutcome::RateLimited => &mut self.rate_limited,
+            OpenOutcome::ClockSkewed => &mut self.clock_skewed,
+            OpenOutcome::Unverifiable => &mut self.unverifiable,
+            OpenOutcome::Refuted(_) => &mut self.refuted,
+            OpenOutcome::Declined => &mut self.declined,
+            OpenOutcome::OverCeiling(_) => &mut self.over_ceiling,
+            OpenOutcome::Holder(..)
+            | OpenOutcome::NonHolder(..)
+            | OpenOutcome::Unfunded(..)
+            | OpenOutcome::Unusable => return,
+        };
+        *kind += 1;
+    }
+
+    /// Each way to drop out but silence, with its count.
+    const fn named(&self) -> [(usize, &'static str); 6] {
+        [
+            (self.rate_limited, "rate-limited this client's requests"),
+            (
+                self.clock_skewed,
+                "refused this machine's request timestamp",
+            ),
+            (self.declined, "declined the blob"),
+            (self.over_ceiling, "quoted above max_rate_per_mb"),
+            (self.unverifiable, "gave an answer that did not verify"),
+            (
+                self.refuted,
+                "answered for another operator than their registry row claims",
+            ),
+        ]
+    }
+
+    /// What a price error says of the nodes that gave neither a price nor a
+    /// miss. `None` when every asked node gave one.
+    pub(crate) fn note(&self) -> Option<String> {
+        let gaps = Self {
+            over_ceiling: 0,
+            ..*self
+        };
+        let silent = (self.unreachable, "did not answer");
+        let said: Vec<String> = std::iter::once(silent)
+            .chain(gaps.named())
+            .filter(|&(n, _)| n > 0)
+            .map(|(n, what)| format!("{n} {what}"))
+            .collect();
+        (!said.is_empty()).then(|| format!("of {} asked node(s), {}", self.asked, said.join(", ")))
     }
 }
 
@@ -146,24 +198,14 @@ pub(crate) fn no_serve_target_error(d: Dropouts) -> anyhow::Error {
         .saturating_sub(over_ceiling)
         .saturating_sub(unverifiable)
         .saturating_sub(refuted);
-    let named = [
-        (rate_limited, "rate-limited this client's requests"),
-        (clock_skewed, "refused this machine's request timestamp"),
-        (declined, "declined the blob"),
-        (over_ceiling, "quoted above max_rate_per_mb"),
-        (unverifiable, "gave an answer that did not verify"),
-        (
-            refuted,
-            "answered for another operator than their registry row claims",
-        ),
-    ]
-    .into_iter()
-    .filter(|&(n, _)| n > 0)
-    .fold(String::new(), |mut named, (n, what)| {
-        use std::fmt::Write as _;
-        let _ = write!(named, ", {n} {what}");
-        named
-    });
+    let named = d.named().into_iter().filter(|&(n, _)| n > 0).fold(
+        String::new(),
+        |mut named, (n, what)| {
+            use std::fmt::Write as _;
+            let _ = write!(named, ", {n} {what}");
+            named
+        },
+    );
     let hint = if clock_skewed > 0 {
         ". If this machine's clock is more than 30 seconds off, set it from a time server \
          (NTP); if only one node refuses, that node's clock is wrong"
@@ -176,7 +218,7 @@ pub(crate) fn no_serve_target_error(d: Dropouts) -> anyhow::Error {
              ({unreachable} did not answer{named}, {unusable} answered but were unusable)\
              {hint}"
         ),
-        unheard: d.unheard(),
+        dropouts: d,
         holds_none: false,
         over_limit: Vec::new(),
     })
@@ -189,8 +231,8 @@ pub(crate) fn no_serve_target_error(d: Dropouts) -> anyhow::Error {
 pub(crate) struct NoServeTarget {
     /// How many nodes dropped out, and how.
     said: String,
-    /// A node did not answer, or shed the request ([`Dropouts::unheard`]).
-    pub(crate) unheard: bool,
+    /// The same, as counts.
+    pub(crate) dropouts: Dropouts,
     /// Every verified answer was a signed `NotFound` that names no held block
     /// ([`ResolvedTargets::holds_none`]), one above the price limit included.
     pub(crate) holds_none: bool,
@@ -676,7 +718,7 @@ impl OpenTally {
             refuted: Vec::new(),
         };
         for (outcome, conn) in outcomes {
-            let d = &mut tally.dropouts;
+            tally.dropouts.count(&outcome);
             match outcome {
                 OpenOutcome::Holder(holder, sample) => {
                     tally.answers.push((sample, conn));
@@ -691,20 +733,14 @@ impl OpenTally {
                     tally.non_holders.push(candidate);
                     tally.unfunded += 1;
                 }
-                OpenOutcome::Unreachable => d.unreachable += 1,
-                OpenOutcome::RateLimited => d.rate_limited += 1,
-                OpenOutcome::ClockSkewed => d.clock_skewed += 1,
-                OpenOutcome::Unverifiable => d.unverifiable += 1,
-                OpenOutcome::Refuted(operator) => {
-                    d.refuted += 1;
-                    tally.refuted.push(operator);
-                }
-                OpenOutcome::Declined => d.declined += 1,
-                OpenOutcome::OverCeiling(node) => {
-                    d.over_ceiling += 1;
-                    tally.over_limit.push(node);
-                }
+                OpenOutcome::Refuted(operator) => tally.refuted.push(operator),
+                OpenOutcome::OverCeiling(node) => tally.over_limit.push(node),
                 OpenOutcome::Unusable => tally.unusable += 1,
+                OpenOutcome::Unreachable
+                | OpenOutcome::RateLimited
+                | OpenOutcome::ClockSkewed
+                | OpenOutcome::Unverifiable
+                | OpenOutcome::Declined => {}
             }
         }
         tally
@@ -1119,7 +1155,6 @@ pub(crate) async fn open_round(
         .collect();
     let tally = OpenTally::of(candidates.len(), outcomes);
     let holds_none = tally.only_not_found();
-    let unheard = tally.dropouts.unheard();
     let counts = RoundAnswers::of(&tally, tail.len());
     let OpenTally {
         holders,
@@ -1185,7 +1220,7 @@ pub(crate) async fn open_round(
         pool_hints,
         refuted,
         over_limit,
-        unheard,
+        dropouts,
         holds_none,
         last_resort: false,
     };
@@ -1803,12 +1838,13 @@ pub struct ResolveConfigFault(pub String);
 /// ([`ResolveConfigFault`]) ends the command, unless the fetch
 /// `asks_origins` ([`ChainConfig::asks_origins`]): one node can cause the
 /// fault, so the fetch then starts with no holder, and ends with the fault
-/// only if its discovery meets it too and the origins do not serve either. Any other failure, such as a sole
-/// holder that is down at start, starts with no holder: the acquire loop then
-/// discovers with backoff under the stop policy. A round that found only nodes
-/// above the price limit starts with those. Once its own discovery finds no
-/// other source, the fetch ends with [`crate::PriceAboveLimit`], or with
-/// [`crate::NoSourceHasBlob`] when each of them lacks the blob.
+/// only if its discovery meets it too and the origins do not serve either. Any
+/// other failure, such as a sole holder that is down at start, starts with no
+/// holder: the acquire loop then discovers with backoff under the stop policy. A
+/// round that found only nodes above the price limit starts with those. Once its
+/// own discovery finds no other source, the fetch ends with
+/// [`crate::PriceAboveLimit`], or with [`crate::NoSourceHasBlob`] when each of
+/// them lacks the blob.
 ///
 /// # Errors
 ///
@@ -1839,9 +1875,13 @@ pub fn holders_or_none(
 /// for as long as its fetch looks. A round in which every node that answered
 /// refused with a signed `NotFound` ends with [`crate::NoSourceHasBlob`]:
 /// each such node also asked its own upstream and found no provider (ADR 005
-/// § Pull-through), whatever its price. Any failure of the resolution ends the command with that
-/// failure. A round with a holder, a partial holder or any other answer
-/// starts as [`holders_or_none`] starts it.
+/// § Pull-through), whatever its price. Any failure of the resolution ends the
+/// command with that failure: so does a round in which no node within the price
+/// limit is a source, because each one declined or gave no usable answer. It is
+/// [`crate::PriceAboveLimit`] when a node above the limit may have the blob, and
+/// no second round runs. A round with a holder, a partial holder or an
+/// `Unfunded` answer within the limit starts the fetch, and so does a `NotFound`
+/// within it beside an answer that is no miss.
 ///
 /// # Errors
 ///
@@ -1868,9 +1908,10 @@ pub fn holders_or_end(
 /// [`crate::NoSourceHasBlob`] only when no origin has the blob or will serve
 /// it: origins that could not be read, or that may hold it and cannot serve
 /// now, leave open whether the blob exists. Beside an origin that lacks the
-/// blob, an answer that never came or did not verify counts as none. It is [`crate::PriceAboveLimit`]
-/// when a node or an origin above the price limit does not say that it lacks
-/// the blob.
+/// blob, an answer that never came or did not verify counts as none. It is
+/// [`crate::PriceAboveLimit`] when a node or an origin above the price limit
+/// does not say that it lacks the blob. What else kept the nodes from serving is
+/// then its cause.
 pub async fn resolve_or_end(
     opts: &DiscoveryOptions,
     (chain, site): (&ChainConfig, &PullSite),
@@ -1908,12 +1949,15 @@ pub async fn resolve_or_end(
             Ok(*targets)
         }
         OriginOutcome::NoneCan if !round.over_limit.is_empty() && !round.holds_none => {
-            // The nodes may have quoted above the limit too.
+            // The nodes may have quoted above the limit too. Their price leaves
+            // the cause: the lowest of all is the error's.
             let nodes = NoServeTarget::over_limit_of(&err);
             let lowest = lowest_price(&[nodes, round.over_limit].concat());
+            let cause = NoServeTarget::with_over_limit(err, Vec::new());
             Err(match lowest {
-                Some(lowest) => anyhow::Error::new(lowest).context(note),
-                None => err.context(note),
+                Some(lowest) if missing => anyhow::Error::new(lowest).context(note),
+                Some(lowest) => cause.context(lowest).context(note),
+                None => cause.context(note),
             })
         }
         OriginOutcome::NoneCan | OriginOutcome::Unread { .. } if missing && !round.holds_none => {
@@ -1924,10 +1968,6 @@ pub async fn resolve_or_end(
 }
 
 /// The ordered holder list plus what discovery learned about each holder.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is an independent fact of the round: pinned, unheard, holds none, last resort"
-)]
 pub struct ResolvedTargets {
     /// The candidates, in failover order (#1174).
     pub(crate) candidates: Vec<NodeCandidate>,
@@ -1980,10 +2020,9 @@ pub struct ResolvedTargets {
     /// The nodes above the payer's price limit: sources the fetch knows and
     /// never pays ([`crate::Holder::over_limit`]).
     pub(crate) over_limit: Vec<OverLimit>,
-    /// A node the round asked gave no answer, or shed the request
-    /// ([`crate::SourceProvider::unheard`]). `false` on every path that asked no
-    /// node.
-    pub(crate) unheard: bool,
+    /// How the asked nodes that answered as no source dropped out of the round,
+    /// before it returned. All zero on every path that asked no node.
+    pub(crate) dropouts: Dropouts,
     /// Every node that answered this round refused with a signed `NotFound`
     /// that names no held block ([`holders_or_end`]). `false` on every path
     /// that asked no node.
@@ -2022,7 +2061,7 @@ impl ResolvedTargets {
             pool_hints: HashMap::new(),
             refuted: Vec::new(),
             over_limit: Vec::new(),
-            unheard: false,
+            dropouts: Dropouts::default(),
             holds_none: false,
             last_resort: false,
         }
@@ -2296,7 +2335,8 @@ pub(crate) async fn open_pinned(
     };
     let mut targets = pinned_targets(pinned.node_id, operator);
     targets.size_hint = answered_size_hint(&outcome);
-    targets.unheard = outcome.unheard();
+    targets.dropouts.asked = 1;
+    targets.dropouts.count(&outcome);
     if let OpenOutcome::OverCeiling(node) = &outcome {
         targets.over_limit.push(*node);
     }

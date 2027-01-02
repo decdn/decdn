@@ -97,7 +97,9 @@ class _OwnFunds(GetError):
 
 class _PriceLimit(GetError):
     reason: str
-    def __init__(self, reason: str) -> None: ...
+    lowest_quote: int
+    limit: int
+    def __init__(self, reason: str, lowest_quote: int, limit: int) -> None: ...
 
 class _NoProgress(GetError):
     reason: str

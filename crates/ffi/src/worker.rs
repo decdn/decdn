@@ -740,9 +740,15 @@ impl GetError {
             Some(FundingNeeded::NewCapability { .. }) => Self::NewCapability { reason },
             Some(FundingNeeded::PublisherPool { .. }) => Self::PublisherPool { reason },
             _ if is_short => Self::OwnFunds { reason },
-            _ if err.downcast_ref::<PriceAboveLimit>().is_some() => Self::PriceLimit { reason },
-            _ if err.downcast_ref::<GaveUp>().is_some() => Self::NoProgress { reason },
-            _ => Self::Other { reason },
+            _ => match err.downcast_ref::<PriceAboveLimit>() {
+                Some(price) => Self::PriceLimit {
+                    reason,
+                    lowest_quote: price.lowest_quote,
+                    limit: price.limit,
+                },
+                None if err.downcast_ref::<GaveUp>().is_some() => Self::NoProgress { reason },
+                None => Self::Other { reason },
+            },
         }
     }
 }

@@ -540,6 +540,7 @@ async def a_client_pays_no_more_than_its_limit(_client):
     unpaid = client.get(SMALL["uri"], str(out / "dear.bin"), key.bytes, key.ample)
     error = await raises(decdn.GetError.PriceLimit, unpaid.wait())
     assert f"is {RATE} micro-USDC per MB" in str(error), error
+    assert (error.lowest_quote, error.limit) == (RATE, RATE - 1), error
     assert unpaid.progress().received == 0
     await client.shutdown()
     client = await open_client(out / "client", max_rate_per_mb=RATE)
