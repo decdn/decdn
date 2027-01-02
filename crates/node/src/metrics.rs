@@ -835,9 +835,10 @@ pub struct DecdnMetrics {
     /// redemption would pay nothing (`cap_to_payable`) is left out of the pass
     /// and stays in `unredeemed_usdc`: its signer has no cap room left, or the
     /// pool's larger claims take the whole balance.
-    /// Counted once per skipped lane per planning pass. A sustained non-zero
-    /// rate means real unredeemed value is stuck behind pools this node can no
-    /// longer collect from. Operator-visible name:
+    /// Counted once per skipped lane per planning pass. A lane already redeemed
+    /// in full counts too while its pool is drained, so a sustained rate alone
+    /// does not prove that value is stuck; `decdn node lanes` shows what each
+    /// lane still owes. Operator-visible name:
     /// `decdn_redemption_skipped_insolvent_total`.
     pub redemption_skipped_insolvent: Counter,
     /// Claims `PaymentPool` rejected as caller error in a `redeemMany` this
@@ -2596,7 +2597,8 @@ impl Metrics {
     /// Called once per redeemer sweep, beside [`Self::set_unredeemed_usdc`], so
     /// the two money gauges can be read against each other: `unredeemed` is what
     /// the node has earned and not yet cashed, and this is the ceiling the pools
-    /// that owe it can still pay.
+    /// that owe it can still pay. The comparison holds for the totals only: a
+    /// well-funded pool can hide a shortfall on another one.
     pub(crate) fn set_pool_deposit_usdc(&self, deployment: Deployment, remaining: Option<U256>) {
         // Held until the gauge is set, so two sweeps cannot publish out of order.
         let mut money = self.lock_pool_money();

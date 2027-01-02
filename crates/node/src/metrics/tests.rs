@@ -266,10 +266,15 @@ fn assert_gauge(metrics: &Metrics, name: &str, expected: u64) {
 
 /// Each settlement gauge is the sum of every deployment's latest figure:
 /// setting one deployment replaces its own share only, and the sum saturates.
+/// The two deployments share a contract address and differ by chain alone.
 #[test]
 fn settlement_gauges_sum_over_pools() {
     let metrics = Metrics::new();
-    let (a, b) = (deployment(0xAA), deployment(0xBB));
+    let a = deployment(0xAA);
+    let b = Deployment {
+        chain_id: a.chain_id + 1,
+        ..a
+    };
 
     metrics.set_unredeemed_usdc(a, U256::from(100u64));
     metrics.set_unredeemed_usdc(b, U256::ZERO);

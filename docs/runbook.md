@@ -1154,18 +1154,18 @@ window ends: after either, the voucher pays nothing.
    `decdn_unredeemed_usdc` may never reach 0. A floor of 1 µUSDC lowers both:
    the self-tick (`blockchain.redeem_interval_secs`) redeems every lane whose
    pool can still pay — accepting that dust redeems at a gas loss.
-2. Wait at least two `redeem_interval_secs` after the restart (the gauge
-   shows its initial 0 until the first sweep runs), then wait for
+2. Wait at least two `redeem_interval_secs` after the restart (an accepted
+   pool adds nothing to the gauge until its first sweep), then wait for
    `decdn_unredeemed_usdc` to read 0 — near-zero is enough on a node that is
-   still serving; the shutdown sweep is the final drain. Also check that
-   `decdn_redemption_skipped_insolvent_total` stays flat across a sweep:
-   lanes on a drained-but-`Open` pool are held, never enter the gauge, and
-   are only redeemable after the payer tops the pool up. The counter also
-   rises for a lane that a redemption would pay nothing, because its signer
-   has no cap room left or the pool's larger claims take the whole balance.
-   Such a lane stays in the gauge. While
-   the pool is not in the list the node does not redeem them, so decide about
-   them before proceeding. Then stop the node gracefully and confirm the log
+   still serving; the shutdown sweep is the final drain. Also run
+   `decdn node lanes`: its `UNREDEEMED` column shows what each lane still
+   owes, and its `POOL` column names the accepted pool. Lanes on a
+   drained-but-`Open` pool are held, never enter the gauge, and are only
+   redeemable after the payer tops the pool up. Do not decide from
+   `decdn_redemption_skipped_insolvent_total`: it also counts the lanes of a
+   drained pool that are already redeemed in full. While the pool is not in
+   the list the node does not redeem its lanes, so decide about the ones that
+   still owe before proceeding. Then stop the node gracefully and confirm the log
    has no `shutdown redeem deadline elapsed` warning; if it has one, start the
    node on the old config and stop it again.
 3. Update the config (new deployment, and restore
@@ -1193,7 +1193,9 @@ receipts for on boot, so do not move the file aside while a pool this node holds
 unredeemed vouchers on is closing. Wait at least two
 `blockchain.redeem_interval_secs` after the last restart, because an accepted
 pool adds nothing to `decdn_unredeemed_usdc` until its first sweep. Then wait
-until the gauge reads 0.
+until the gauge reads 0. If small lanes keep it above 0, lower the redemption
+floor as in step 1 of
+[Repointing at a redeployed PaymentPool](#repointing-at-a-redeployed-paymentpool).
 Then stop the node, move `settle.redb` aside and restart: the earnings history starts over, and
 `covered_from` reads that boot. `decdn node earnings --address` still has the
 chain's record.
