@@ -1,10 +1,10 @@
 //! Registry of deployment targets `decdn config init --chain <name>` can bake in.
 //!
 //! A deployment target is one **governance chain** (the protocol contracts:
-//! `OperatorRegistry`, `ContentBlacklist`, `CctpSweepReceiver`, …)
-//! and one or more **payment chains**, each running a `PaymentPool`. Each
-//! [`KnownChain`] pairs a small hand-written descriptor (name, label, chain
-//! ids, public RPC endpoints) with the deployment manifests embedded at compile
+//! `OperatorRegistry`, `ContentBlacklist`, `OriginAssignment`, …) and one or
+//! more **payment chains**, each running a `PaymentPool`. Each [`KnownChain`]
+//! pairs a small hand-written descriptor (name, label, chain ids, public RPC
+//! endpoints) with the deployment manifests embedded at compile
 //! time: the governance manifest `<chainId>.json` the Foundry `DeployProtocol`
 //! script writes, and one `<chainId>-payment.json` per payment chain from
 //! `DeployPaymentPool`. Contract addresses are never written here — they are
@@ -49,11 +49,6 @@ pub struct KnownChain {
     /// Where an operator gets this target's payment token, for a target that
     /// has a public faucet. `decdn setup` points an unfunded buyer wallet here.
     pub usdc_faucet: Option<&'static str>,
-    /// Base URL of Circle's CCTP attestation service (Iris) for this target:
-    /// the sandbox for a testnet, production for mainnet. `decdn node
-    /// receive-sweeps` reads it when the config sets no
-    /// `blockchain.cctp_iris_url`.
-    pub cctp_iris_url: &'static str,
     /// The embedded governance manifest `deployments/<chainId>.json`.
     pub(crate) governance_manifest: &'static str,
     /// The payment chains, in the order `config init` writes them.
@@ -70,8 +65,8 @@ pub struct KnownPaymentChain {
     /// The payment chain's public JSON-RPC endpoint.
     pub public_rpc: &'static str,
     /// The block the `PaymentPool` was created in: where a from-genesis log
-    /// scan of the pool starts (`decdn node earnings --address`, `decdn node
-    /// receive-sweeps`). Update it with the manifest on a redeploy.
+    /// scan of the pool starts (`decdn node earnings --address`). Update it
+    /// with the manifest on a redeploy.
     pub start_block: u64,
     /// The embedded payment manifest `deployments/<chainId>-payment.json`.
     pub(crate) manifest: &'static str,
@@ -101,8 +96,6 @@ pub struct ChainAddresses {
     pub origin_assignment: String,
     /// `blockchain.publisher_registry_address`.
     pub publisher_registry: String,
-    /// `blockchain.cctp_sweep_receiver_address`.
-    pub cctp_sweep_receiver: String,
 }
 
 /// One payment chain's coordinates, read from its payment manifest: a
@@ -174,7 +167,6 @@ pub(crate) fn parse_governance_manifest(
         content_blacklist: manifest.contract("ContentBlacklist", what)?,
         origin_assignment: manifest.contract("OriginAssignment", what)?,
         publisher_registry: manifest.contract("PublisherRegistry", what)?,
-        cctp_sweep_receiver: manifest.contract("CctpSweepReceiver", what)?,
     })
 }
 

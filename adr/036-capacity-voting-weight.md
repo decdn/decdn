@@ -155,7 +155,7 @@ The share cap (`voteCapBps`, launch 10%) is the concentration defense. The cap l
 ### Positive
 
 - **Weight comes from a fact the chain checks.** The registry records capacity and participation, so no off-chain claim enters a vote.
-- **The sweep path moves only USDC.** `FeeRouter` and `CctpSweepReceiver` move USDC to the fee recipient and carry no weight data.
+- **The sweep path moves only USDC.** A sweep and `FeeRouter` move USDC to the fee recipient and carry no weight data.
 - **Weight is stable.** A raise changes weight gradually. The first change comes when the epoch after the declaration has elapsed. A traffic week changes nothing. Governance proposers can rely on a slow-moving voting set.
 - **Small contract surface.** One aggregate, one `poke`, and one weight read.
 

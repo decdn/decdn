@@ -19,13 +19,13 @@ use decdn_common::admin::{
     EARNINGS_UNAVAILABLE_CODE, EarningsRequest,
 };
 use jsonrpsee::core::client::Error as JsonRpcClientError;
-use jsonrpsee_http_client::HttpClient;
 use reqwest::StatusCode;
 use url::Url;
 
 use super::super::activity;
 use super::super::chain_ctx;
-use super::super::node::{build_admin_client, classify_client_error, is_connection_refused};
+use super::super::node::admin_conn::{AdminConn, TokenSource};
+use super::super::node::is_connection_refused;
 use super::super::node_top::{Snapshot, SnapshotDelta, fetch_metrics, hit_rate, parse_openmetrics};
 use super::super::seat::{ChainTarget, SeatView, one_line};
 use super::status::{
@@ -70,6 +70,8 @@ pub(super) struct Targets {
     pub(super) gateway: Url,
     /// The node's admin base URL.
     pub(super) admin_url: String,
+    /// Where the token for the node's admin RPC comes from.
+    pub(super) admin_token: TokenSource,
     /// The node's `/metrics` URL.
     pub(super) metrics_url: String,
     /// The chain the seat is read from, or why the config names none.
@@ -115,8 +117,15 @@ pub(super) fn spawn(sources: &Arc<Sources>, targets: Targets) -> anyhow::Result<
         .gateway
         .join("_status")
         .map_err(|e| anyhow::anyhow!("--gateway {}: {e}", targets.gateway))?;
-    let fast = admin_client(&targets.admin_url, FAST_TIMEOUT)?;
-    let slow = admin_client(&targets.admin_url, SLOW_TIMEOUT)?;
+    let admin = |timeout| {
+        AdminConn::dial(
+            targets.admin_url.clone(),
+            timeout,
+            targets.admin_token.clone(),
+        )
+    };
+    let fast = admin(FAST_TIMEOUT)?;
+    let slow = admin(SLOW_TIMEOUT)?;
     if let Some(dir) = targets.pulls_dir {
         supervise("pull records", poll_pulls(Arc::clone(sources), dir));
     }
@@ -126,16 +135,11 @@ pub(super) fn spawn(sources: &Arc<Sources>, targets: Targets) -> anyhow::Result<
     );
     supervise(
         "node",
-        poll_node_fast(
-            Arc::clone(sources),
-            (fast, http),
-            targets.admin_url.clone(),
-            targets.metrics_url,
-        ),
+        poll_node_fast(Arc::clone(sources), (fast, http), targets.metrics_url),
     );
     supervise(
         "node ledgers",
-        poll_node_slow(Arc::clone(sources), slow, targets.admin_url, targets.chain),
+        poll_node_slow(Arc::clone(sources), slow, targets.chain),
     );
     Ok(())
 }
@@ -188,8 +192,7 @@ pub(super) async fn gateway_tick(sources: &Sources, http: &reqwest::Client, url:
 /// Read the node's health, status and `/metrics` every [`NODE_FAST_EVERY`].
 async fn poll_node_fast(
     sources: Arc<Sources>,
-    (admin, http): (HttpClient, reqwest::Client),
-    admin_url: String,
+    (mut admin, http): (AdminConn, reqwest::Client),
     metrics_url: String,
 ) {
     let mut interval = tokio::time::interval(NODE_FAST_EVERY);
@@ -197,8 +200,12 @@ async fn poll_node_fast(
     let mut last: Option<(Snapshot, Instant)> = None;
     loop {
         interval.tick().await;
-        let (health, status, metrics) =
-            tokio::join!(admin.health(), admin.status(), scrape(&http, &metrics_url),);
+        refresh(&mut admin);
+        let (health, status, metrics) = tokio::join!(
+            admin.client.health(),
+            admin.client.status(),
+            scrape(&http, &metrics_url),
+        );
         let metrics = metrics.map(|snapshot| {
             let now = Instant::now();
             let rates = last
@@ -215,11 +222,11 @@ async fn poll_node_fast(
             &health,
             Err(JsonRpcClientError::Transport(inner)) if is_connection_refused(inner.as_ref())
         );
-        let health = part(&admin_url, FAST_TIMEOUT, health);
+        let health = part(&admin, health);
         let mut node = write(&sources.node);
         node.state = node_state(&health, refused);
         node.health = health;
-        node.status = part(&admin_url, FAST_TIMEOUT, status);
+        node.status = part(&admin, status);
         node.metrics = Part::now(match metrics {
             Ok(value) => Read::Ok { value },
             Err(e) => Read::Error {
@@ -233,41 +240,44 @@ async fn poll_node_fast(
 /// on `chain`, every [`NODE_SLOW_EVERY`].
 async fn poll_node_slow(
     sources: Arc<Sources>,
-    admin: HttpClient,
-    admin_url: String,
+    mut admin: AdminConn,
     chain: Result<ChainTarget, String>,
 ) {
-    let chain = Arc::new(chain);
-    every(NODE_SLOW_EVERY, move || {
-        let sources = Arc::clone(&sources);
-        let admin = admin.clone();
-        let admin_url = admin_url.clone();
-        let chain = Arc::clone(&chain);
-        async move {
-            let (lanes, earnings, pools, seat) = tokio::join!(
-                admin.lanes(),
-                admin.earnings(EarningsRequest::default()),
-                admin.pools(),
-                // Boxed: the registry reads make a large future.
-                Box::pin(read_seat(&admin, &chain)),
-            );
-            let mut node = write(&sources.node);
-            node.lanes = part(&admin_url, SLOW_TIMEOUT, lanes);
-            node.earnings = part(&admin_url, SLOW_TIMEOUT, earnings);
-            node.pools = part(&admin_url, SLOW_TIMEOUT, pools);
-            if let Some(seat) = seat {
-                node.seat = Part::now(seat);
-            }
+    let mut interval = tokio::time::interval(NODE_SLOW_EVERY);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        refresh(&mut admin);
+        let (lanes, earnings, pools, seat) = tokio::join!(
+            admin.client.lanes(),
+            admin.client.earnings(EarningsRequest::default()),
+            admin.client.pools(),
+            // Boxed: the registry reads make a large future.
+            Box::pin(read_seat(&admin, &chain)),
+        );
+        let mut node = write(&sources.node);
+        node.lanes = part(&admin, lanes);
+        node.earnings = part(&admin, earnings);
+        node.pools = part(&admin, pools);
+        if let Some(seat) = seat {
+            node.seat = Part::now(seat);
         }
-    })
-    .await;
+    }
+}
+
+/// Read the node's token again before a round of reads, so the page survives
+/// a restart of the node, which makes a new one.
+fn refresh(admin: &mut AdminConn) {
+    if let Err(e) = admin.refresh() {
+        tracing::warn!("the dashboard keeps its last admin client: {e:#}");
+    }
 }
 
 /// The seat of the operator the node's status names, on `chain`. `None`
 /// while the node gives no status: the seat keeps its last read, and the
 /// node's own panels say why.
 async fn read_seat(
-    admin: &HttpClient,
+    admin: &AdminConn,
     chain: &Result<ChainTarget, String>,
 ) -> Option<Read<SeatView>> {
     let target = match chain {
@@ -278,7 +288,7 @@ async fn read_seat(
             });
         }
     };
-    let status = admin.status().await.ok()?;
+    let status = admin.client.status().await.ok()?;
     Some(seat_read(target, status.operator_address.as_deref()).await)
 }
 
@@ -321,11 +331,6 @@ pub(super) fn http_client() -> anyhow::Result<reqwest::Client> {
         .timeout(FAST_TIMEOUT)
         .build()
         .map_err(|e| anyhow::anyhow!("build the dashboard's HTTP client: {e}"))
-}
-
-fn admin_client(url: &str, timeout: Duration) -> anyhow::Result<HttpClient> {
-    build_admin_client(url, timeout)
-        .map_err(|e| anyhow::anyhow!("build an admin client for {url}: {e}"))
 }
 
 fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
@@ -412,12 +417,8 @@ async fn scrape(http: &reqwest::Client, url: &str) -> anyhow::Result<Snapshot> {
     Ok(Snapshot::from_metrics(&parse_openmetrics(&body)))
 }
 
-/// The part one admin read gives: what the node answered, or why not.
-pub(super) fn part<T>(
-    url: &str,
-    timeout: Duration,
-    result: Result<T, JsonRpcClientError>,
-) -> Part<T> {
+/// The part one read over `admin` gives: what the node answered, or why not.
+pub(super) fn part<T>(admin: &AdminConn, result: Result<T, JsonRpcClientError>) -> Part<T> {
     let read = match result {
         Ok(value) => Read::Ok { value },
         Err(JsonRpcClientError::Call(obj))
@@ -430,12 +431,9 @@ pub(super) fn part<T>(
                 message: obj.message().to_owned(),
             }
         }
-        Err(e) => {
-            let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-            Read::Error {
-                message: format!("{:#}", classify_client_error(url, timeout_ms, e)),
-            }
-        }
+        Err(e) => Read::Error {
+            message: format!("{:#}", admin.error(e)),
+        },
     };
     Part::now(read)
 }

@@ -47,6 +47,7 @@
 //! by hard link (or copy) with no download and no payment.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::num::NonZeroU64;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -911,17 +912,24 @@ impl PullRun {
 }
 
 /// `holders`, the ones a pass pays, unless all are standbys
-/// ([`crate::Holder::standby`]) and a holder is `routed_elsewhere`
-/// ([`PullCtx::routed_elsewhere`]).
+/// ([`crate::SourceRole::Standby`]) or above the price limit
+/// ([`crate::Holder::over_limit`]) and a holder is `routed_elsewhere`
+/// ([`PullCtx::routed_elsewhere`]). In the `last_pass`, no later pass asks a
+/// source above the limit that may have the blob, so its price ends the entry
+/// here.
 ///
 /// # Errors
 ///
 /// Every holder takes another pool: a standby is no holder.
 fn payable(
     holders: Vec<crate::Holder>,
+    last_pass: bool,
     routed_elsewhere: impl FnOnce() -> bool,
 ) -> anyhow::Result<Vec<crate::Holder>> {
-    if holders.iter().all(|h| h.standby) && routed_elsewhere() {
+    let unpaid = |h: &crate::Holder| h.role == crate::SourceRole::Standby || h.over_limit.is_some();
+    let priced = |h: &crate::Holder| h.over_limit.is_some() && !h.misses_above_limit();
+    let price_ends = last_pass && holders.iter().any(priced);
+    if holders.iter().all(unpaid) && !price_ends && routed_elsewhere() {
         return Err(anyhow!(
             "every holder of this entry takes payment through another pool; that pool's \
              pass fetches it"
@@ -1571,8 +1579,10 @@ pub(super) struct PullCtx<P: Provider + Clone> {
     /// sources, and a pinned node's dial address. An entry's first holders
     /// come from [`Self::nodes`].
     pub(super) discovery: DiscoveryOptions,
-    /// The most a lane pays per MiB; `0` sets no ceiling.
+    /// The most a lane pays per MiB, the payer's price limit.
     pub(super) max_rate_per_mb: u64,
+    /// The speed below which a source that runs alone gives its work away.
+    pub(super) min_throughput_bps: Option<NonZeroU64>,
     /// The largest blob one entry fetches.
     pub(super) max_blob_bytes: u64,
     /// How the run funds its pool.
@@ -1733,7 +1743,10 @@ impl<P: Provider + Clone> PullCtx<P> {
         hash: [u8; 32],
         first_leg: FirstLeg,
     ) -> anyhow::Result<ResolvedTargets> {
-        holders_or_none(self.resolve_entry_targets(hash, first_leg).await)
+        holders_or_none(
+            self.resolve_entry_targets(hash, first_leg).await,
+            self.chain.asks_origins(self.namespace_id, &self.discovery),
+        )
     }
 
     /// The context the run's discovery opens send
@@ -1887,7 +1900,8 @@ impl<P: Provider + Clone> PullCtx<P> {
         sources: &LaneSources<'_, P>,
         targets: &ResolvedTargets,
     ) -> anyhow::Result<Vec<crate::Holder>> {
-        payable(sources.holders_from(targets), || {
+        let last_pass = self.passes.next().is_none();
+        payable(sources.holders_from(targets), last_pass, || {
             self.routed_elsewhere(targets)
         })
     }
@@ -1953,6 +1967,7 @@ impl<P: Provider + Clone> PullCtx<P> {
                 .health(Arc::clone(&self.health))
                 .recovery(Arc::clone(&self.pass.recovery))
                 .max_lanes(self.discovery.max_sources)
+                .min_throughput_bps(self.min_throughput_bps)
                 .max_blob_bytes(max_blob_bytes)
                 .run_demand(Arc::clone(&self.demand));
             if let Some(slot) = sources.credentials() {
@@ -2105,6 +2120,8 @@ impl<P: Provider + Clone> PullCtx<P> {
         let left = std::mem::replace(&mut self.pass, pass);
         self.parked.insert(left.pool.deployment, left);
         self.passes.start(next);
+        // The pass that ended can have used up the no-progress limit.
+        self.stop.clock.tick();
         Ok(())
     }
 
@@ -2293,12 +2310,11 @@ impl<P: Provider + Clone> PullCtx<P> {
         self.restart_passes();
         let scratch = scratch.join(blake3::Hash::from_bytes(hash).to_hex().as_str());
         let stores = ScratchStores::new(&scratch);
-        let mut config = PullConfig::new();
-        if let Some(bytes) = read_ahead {
-            config = config.with_read_ahead_bytes(bytes);
-        }
-        let lanes = config.streamer_lane_cap.min(self.discovery.max_sources);
-        let config = config.with_streamer_lane_cap(lanes);
+        let config = stream_config(
+            read_ahead,
+            self.discovery.max_sources,
+            self.min_throughput_bps,
+        );
         let mut size = None;
         let mut rerun = None;
         let mut unanswered = None;
@@ -3769,6 +3785,23 @@ fn group_transfer(outcomes: &[EntryOutcome], bytes: Option<EntryBytes>) -> Trans
         }
         None => Transfer::default(),
     }
+}
+
+/// The tunables of a blob's stream: `read_ahead` bytes when given, the
+/// `Streamer`'s lane cap under `max_sources`, and the speed target.
+fn stream_config(
+    read_ahead: Option<u64>,
+    max_sources: usize,
+    target: Option<NonZeroU64>,
+) -> PullConfig {
+    let config = PullConfig::new();
+    let config = match read_ahead {
+        Some(bytes) => config.with_read_ahead_bytes(bytes),
+        None => config,
+    };
+    config
+        .with_streamer_lane_cap(config.streamer_lane_cap.min(max_sources))
+        .with_min_throughput_bps(target)
 }
 
 #[cfg(test)]

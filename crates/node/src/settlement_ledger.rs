@@ -4,8 +4,8 @@
 //!
 //! A `redeemMany` that paid anything pays the operator share in the same
 //! transaction: one USDC `Transfer` from the pool to the operator, the exact
-//! net income. The pool keeps the rest as the pending protocol share, which
-//! `PaymentPool.pending(operator)` reports until a sweep. Each pool group that
+//! net income. The pool keeps the rest as the protocol share, in the fee
+//! total `PaymentPool.unsweptFees()` reports until a sweep. Each pool group that
 //! paid emits one `PoolRedeemed` naming the provider and the bytes each lane
 //! paid for. A `redeemMany` that paid nothing (every voucher at or below its
 //! lane's watermark, as after a re-send of a batch that had already landed)

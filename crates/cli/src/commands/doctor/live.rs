@@ -4,15 +4,28 @@
 
 use std::time::Duration;
 
-use decdn_common::admin::{AdminRpcClient, BindingStatus};
+use decdn_common::admin::{AdminRpcClient, BindingStatus, HealthResponse};
 use decdn_common::config::ResolvedConfig;
 
 use super::{Finding, Report, Severity};
+use crate::commands::node::admin_conn::{AdminConn, TokenSource, is_unauthorized};
+
+/// Whether this node's daemon is running, as far as the admin RPC tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Daemon {
+    /// It answered a request that carried its token.
+    Running,
+    /// A server on the admin port refused the token. It can be the daemon, or
+    /// any other server that answers `401`.
+    Unverified,
+    /// No daemon answered, or none was asked.
+    Offline,
+}
 
 /// What the live probe learned, threaded back into other groups.
 pub(crate) struct LiveInfo {
-    /// True when a running daemon answered the admin RPC health check.
-    pub(crate) daemon_running: bool,
+    /// Whether this node's daemon is running.
+    pub(crate) daemon: Daemon,
     /// The daemon's reported `decdn_cache_bytes` gauge, when scraped.
     pub(crate) cache_bytes: Option<u64>,
     /// The operator address the daemon's `admin_v1_status` reports.
@@ -23,7 +36,7 @@ impl LiveInfo {
     /// No daemon answered, or none was asked.
     pub(crate) const fn offline() -> Self {
         Self {
-            daemon_running: false,
+            daemon: Daemon::Offline,
             cache_bytes: None,
             operator: None,
         }
@@ -93,7 +106,9 @@ pub(crate) async fn probe_live(
         return LiveInfo::offline();
     };
 
-    let Ok(client) = crate::commands::node::build_admin_client(&admin_url, dur) else {
+    // The config this run checks names the node's data directory.
+    let token = TokenSource::locate(Some(&cfg.identity.data_dir), None);
+    let Ok(admin) = AdminConn::dial(admin_url, dur, token) else {
         report.push(Finding {
             group: "Live",
             id: "live.health",
@@ -105,7 +120,24 @@ pub(crate) async fn probe_live(
         return LiveInfo::offline();
     };
 
-    let Ok(health) = client.health().await else {
+    let health = admin.client.health().await;
+    if health.as_ref().is_err_and(is_unauthorized) {
+        report.push(Finding {
+            group: "Live",
+            id: "live.health",
+            severity: Severity::Warn,
+            title: "the server on the admin port refused the admin token — live checks skipped"
+                .into(),
+            detail: None,
+            remediation: Some(admin.refusal()),
+        });
+        return LiveInfo {
+            daemon: Daemon::Unverified,
+            cache_bytes: scrape_cache_bytes(cfg, dur).await,
+            operator: None,
+        };
+    }
+    let Ok(health) = health else {
         // No daemon (or admin disabled) — not an error; the offline checks stand.
         report.push(Finding {
             group: "Live",
@@ -118,6 +150,29 @@ pub(crate) async fn probe_live(
         return LiveInfo::offline();
     };
 
+    report_health(report, &health);
+
+    // Scrape decdn_cache_bytes from the metrics endpoint (best-effort).
+    let cache_bytes = scrape_cache_bytes(cfg, dur).await;
+    // The operator the seat check reads (best-effort: a node without chain
+    // wiring reports none).
+    let operator = admin
+        .client
+        .status()
+        .await
+        .ok()
+        .and_then(|status| status.operator_address);
+
+    LiveInfo {
+        daemon: Daemon::Running,
+        cache_bytes,
+        operator,
+    }
+}
+
+/// Push the findings of a health answer: the daemon is up, its key is the
+/// bound one or not, and it is in the registry or not.
+fn report_health(report: &mut Report, health: &HealthResponse) {
     let mismatch = matches!(health.binding, BindingStatus::Mismatch);
     report.push(Finding {
         group: "Live",
@@ -154,22 +209,6 @@ pub(crate) async fn probe_live(
                     .into(),
             ),
         });
-    }
-
-    // Scrape decdn_cache_bytes from the metrics endpoint (best-effort).
-    let cache_bytes = scrape_cache_bytes(cfg, dur).await;
-    // The operator the seat check reads (best-effort: a node without chain
-    // wiring reports none).
-    let operator = client
-        .status()
-        .await
-        .ok()
-        .and_then(|status| status.operator_address);
-
-    LiveInfo {
-        daemon_running: true,
-        cache_bytes,
-        operator,
     }
 }
 

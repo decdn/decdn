@@ -1887,6 +1887,9 @@ impl BuyerPoolStore for ForgetFaults {
     ) -> Result<decdn_incentive::DepositOutcome, decdn_incentive::StoreError> {
         self.0.add_deposit(d, owner, pool_id, additional)
     }
+    fn confirm_writable(&self) -> Result<(), decdn_incentive::StoreError> {
+        self.0.confirm_writable()
+    }
     fn delegate_lanes(
         &self,
         deployment: Deployment,
@@ -2131,6 +2134,11 @@ impl BuyerPoolStore for WatchingStore {
         self.fault()?;
         self.inner.add_deposit(d, owner, pool_id, additional)
     }
+    fn confirm_writable(&self) -> Result<(), decdn_incentive::StoreError> {
+        self.note_write();
+        self.fault()?;
+        self.inner.confirm_writable()
+    }
     fn delegate_lanes(
         &self,
         deployment: Deployment,
@@ -2331,4 +2339,85 @@ async fn pool_top_up_whose_credit_fails_holds_the_escrow_untracked() {
         .expect_err("the credit does not land");
         holds_the_escrow_untracked(&err, &escrows);
     }
+}
+
+/// `pool assign` signs for no more hosts than a gateway takes.
+#[test]
+fn assign_refuses_more_hosts_than_a_gateway_takes() {
+    use clap::Parser as _;
+    use decdn_common::cli::{Cli, Command, PoolArgs, PoolCommand};
+    let pool = PoolId::repeat_byte(1).to_string();
+    let terms = |hosts: usize| {
+        let mut argv = vec!["decdn".to_owned(), "pool".to_owned(), "assign".to_owned()];
+        argv.extend(["--pool-id".to_owned(), pool.clone()]);
+        argv.extend(["--signer".to_owned(), Address::repeat_byte(2).to_string()]);
+        argv.extend(["--cap-micro-usdc", "5", "--expiry-secs", "60"].map(str::to_owned));
+        argv.extend((0..hosts).flat_map(|i| ["--host".to_owned(), format!("h{i}.example")]));
+        let Command::Pool(PoolArgs {
+            command: PoolCommand::Assign(assign),
+        }) = Cli::try_parse_from(argv).unwrap().command
+        else {
+            unreachable!("not an assign");
+        };
+        terms::Terms::from_args(&assign)
+    };
+    assert_eq!(terms(16).unwrap().hosts.len(), 16);
+    let refused = terms(17).unwrap_err().to_string();
+    assert!(refused.contains("at most 16 hosts"), "{refused}");
+}
+
+/// A daemon that refuses the admin token is the one failure of the `TRACKED`
+/// lookup with a remedy, so `pool list --all` names it. A daemon that is not
+/// there leaves the column unknown without a word.
+#[tokio::test]
+async fn a_refused_admin_token_is_named_beside_the_unknown_column() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    decdn_common::tls::install_crypto_provider();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = stream.read(&mut [0u8; 4096]).await;
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli::PoolListArgs {
+        all: true,
+        json: false,
+        admin_url: Some(format!("http://{addr}")),
+        timeout_ms: 5_000,
+        chain: cli::PoolChainArgs {
+            data_dir: Some(dir.path().to_path_buf()),
+            payment: cli::PoolSelectArgs::default(),
+            keystore: None,
+            keystore_password_file: None,
+        },
+    };
+
+    let token_file = dir.path().join("admin.token");
+    let token = TokenSource::File {
+        path: token_file.clone(),
+        given: true,
+    };
+    let mut warnings = Vec::new();
+    let tracked = daemon_pool_ids(&args, None, token.clone(), &mut warnings).await;
+    assert!(tracked.is_none());
+    let warnings = String::from_utf8(warnings).unwrap();
+    assert!(
+        warnings.contains(&format!("no token at {}", token_file.display())),
+        "{warnings}"
+    );
+    assert!(warnings.contains("TRACKED"), "{warnings}");
+
+    // The listener is gone, so the same lookup meets a closed port.
+    server.await.unwrap();
+    let mut warnings = Vec::new();
+    let tracked = daemon_pool_ids(&args, None, token, &mut warnings).await;
+    assert!(tracked.is_none());
+    assert_eq!(String::from_utf8(warnings).unwrap(), "");
 }

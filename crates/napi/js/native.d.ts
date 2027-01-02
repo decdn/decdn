@@ -77,10 +77,25 @@ export interface ClientConfig {
   paymentPool: string
   /** The iroh relays to dial nodes through. */
   relayUrls?: Array<string>
-  /** The most to pay a node for a MiB, in micro-USDC. */
+  /**
+   * The most to pay a node for a MiB, in micro-USDC, from 1 to 1000; 20 by
+   * default.
+   */
   maxRatePerMb?: number
+  /**
+   * The slowest node to stay with when it is the only one that delivers and
+   * another can take over, in bytes of content per second, at least 1; none
+   * by default.
+   */
+  minThroughputBps?: number
   /** What a download out of the key's own USDC deposits, in micro-USDC. */
   deposit?: number
+  /**
+   * The address of the `OriginAssignment` contract, on the chain the nodes
+   * are registered on. It lets a download ask a namespace's origins once no
+   * node serves it.
+   */
+  originAssignment?: string
 }
 
 /** One file of a bundle that could not be downloaded. */

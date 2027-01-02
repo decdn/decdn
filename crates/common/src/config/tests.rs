@@ -541,18 +541,6 @@ fn expand_env_per_field_error_context() -> anyhow::Result<()> {
                 ..Default::default()
             });
         }),
-        ("blockchain.cctp_sweep_receiver_address", |c, v| {
-            c.blockchain = Some(types::BlockchainConfig {
-                cctp_sweep_receiver_address: Some(v.to_string()),
-                ..Default::default()
-            });
-        }),
-        ("blockchain.cctp_iris_url", |c, v| {
-            c.blockchain = Some(types::BlockchainConfig {
-                cctp_iris_url: Some(v.to_string()),
-                ..Default::default()
-            });
-        }),
         ("blockchain.operator_registry_address", |c, v| {
             c.blockchain = Some(types::BlockchainConfig {
                 origin_assignment_address: None,
@@ -994,6 +982,17 @@ fn resolve_cache_rejects_zero_pull_timeout() {
     );
 }
 
+/// A payer's default limit leaves room above the default node rate, and is one
+/// a payer can set.
+#[test]
+fn the_default_price_limit_is_twice_the_default_rate() {
+    assert_eq!(DEFAULT_MAX_RATE_PER_MB, 2 * DEFAULT_RATE_PER_MB);
+    assert_eq!(
+        check_max_rate_per_mb(DEFAULT_MAX_RATE_PER_MB),
+        Ok(DEFAULT_MAX_RATE_PER_MB)
+    );
+}
+
 /// ADR 041: with no `cache.max_rate_per_mb`, the buy ceiling is the resolved
 /// `payment.rate_per_mb`, whether that is the default, the file's or the flag's.
 #[test]
@@ -1186,8 +1185,7 @@ fn empty_blockchain_cli() -> BlockchainArgs {
 #[test]
 fn split_config_resolves_governance_and_payment_chains() -> anyhow::Result<()> {
     let resolved = resolve_blockchain_toml(&blockchain_toml(&format!(
-        "cctp_sweep_receiver_address = \"{ALT_ADDR_3}\"\n\
-         [[blockchain.payment_chains]]\n\
+        "[[blockchain.payment_chains]]\n\
          rpc_url = \"https://base.example/rpc\"\n\
          chain_id = 84532\n\
          payment_pools = [\"{ALT_ADDR_1}\", \"{ALT_ADDR_2}\"]\n\
@@ -1198,7 +1196,6 @@ fn split_config_resolves_governance_and_payment_chains() -> anyhow::Result<()> {
     )))?;
     anyhow::ensure!(resolved.rpc_url == "https://gov.example/rpc");
     anyhow::ensure!(resolved.chain_id == 11_155_111);
-    anyhow::ensure!(resolved.cctp_sweep_receiver_address.as_deref() == Some(ALT_ADDR_3));
     let one: Address = ALT_ADDR_1.parse()?;
     let two: Address = ALT_ADDR_2.parse()?;
     anyhow::ensure!(
@@ -6657,6 +6654,35 @@ fn load_file_config_errors_when_explicit_path_missing() {
         msg.contains("does-not-exist.toml"),
         "error should name the missing file: {msg}"
     );
+}
+
+/// [`load_data_dir`] expands its own field and reads no other one, also one
+/// that [`load_file_config`] refuses.
+#[test]
+fn load_data_dir_reads_that_field_alone() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("node.toml");
+    let load = |config: &str| {
+        std::fs::write(&path, config)?;
+        load_data_dir(&path)
+    };
+    let other = "[blockchain]\nrpc_url = '${DECDN_TEST_UNSET}'\n[no_such_section]\nx = 1\n";
+
+    assert_eq!(load(other)?, None);
+    assert_eq!(load(&format!("[identity]\nregion = 'DE'\n{other}"))?, None);
+    let set = format!("[identity]\ndata_dir = '/var/lib/decdn'\n{other}");
+    assert_eq!(load(&set)?, Some(PathBuf::from("/var/lib/decdn")));
+    assert!(load_file_config(Some(&path)).is_err());
+
+    let tilde = load("[identity]\ndata_dir = '~/node'\n")?;
+    assert!(tilde.is_some_and(|p| p.is_absolute() && p.ends_with("node")));
+
+    let err = load("[identity]\ndata_dir = '${DECDN_TEST_UNSET}'\n")
+        .expect_err("the field names an unset variable")
+        .to_string();
+    assert!(err.contains("identity.data_dir"), "{err}");
+    assert!(load("not toml at all").is_err());
+    Ok(())
 }
 
 #[test]

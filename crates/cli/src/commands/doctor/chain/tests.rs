@@ -33,27 +33,6 @@ fn payment_chain_id_mismatch_fails() {
     );
 }
 
-/// A pool sweeping to another receiver than the configured one fails: its
-/// sweeps would land where the governance chain's `FeeRouter` never sees them.
-#[test]
-fn sweep_recipient_mismatch_fails_and_match_passes() {
-    let configured = Address::repeat_byte(0xC5);
-    let pool = "eip155:84532:0xb0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
-    assert_eq!(
-        classify_sweep_recipient(pool, Some(configured), configured).severity,
-        Severity::Pass
-    );
-    let other = Address::repeat_byte(0x99);
-    let mismatch = classify_sweep_recipient(pool, Some(configured), other);
-    assert_eq!(mismatch.severity, Severity::Fail);
-    assert!(mismatch.detail.unwrap().contains(&other.to_string()));
-    // Nothing configured: report what the pool names, no verdict to give.
-    assert_eq!(
-        classify_sweep_recipient(pool, None, other).severity,
-        Severity::Pass
-    );
-}
-
 /// A contract that does not answer the pool's identity reads is not a
 /// `PaymentPool`.
 #[test]

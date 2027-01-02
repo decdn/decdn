@@ -91,8 +91,8 @@ log "USDC = $USDC"
 
 # --- Deploy loopback CCTP ----------------------------------------------------
 # The local chain is both the governance chain and the payment chain, so one
-# LoopbackCctp plays CCTP V2 on both sides (domain 0). Testnet-only: it checks
-# no attestation.
+# LoopbackCctp plays CCTP V2 on both sides (domain 0). Circle's CCTP refuses a
+# burn to its own chain. Local only: the loopback checks no attestation.
 log "deploying LoopbackCctp"
 CCTP=$(forge create testnet/LoopbackCctp.sol:LoopbackCctp \
   --rpc-url "$RPC_URL" --private-key "$ACC0_KEY" --broadcast --json \
@@ -113,8 +113,6 @@ log "deploying governance-chain suite (DeployProtocol)"
 # It requires LAUNCH_K (the burn share the operator budgets assume) and
 # FEE_RECIPIENT (never the Timelock); the local deployer receives the fees.
 USDC_ADDRESS="$USDC" \
-CCTP_MESSAGE_TRANSMITTER="$CCTP" \
-CCTP_TOKEN_MESSENGER="$CCTP" \
 EMERGENCY_MULTISIG="$ACC1_ADDR" \
 FOUNDATION="$ACC0_ADDR" \
 INITIAL_TOKEN_HOLDER="$ACC0_ADDR" \
@@ -129,15 +127,16 @@ forge script script/DeployProtocol.s.sol:DeployProtocol \
 TOKEN=$(jq -r '.contracts.Token // empty' "$MANIFEST")
 [[ "$TOKEN" =~ ^0x[0-9a-fA-F]{40}$ ]] \
   || die "manifest $MANIFEST missing/invalid .contracts.Token (got: '${TOKEN:-<empty>}')"
-RECEIVER=$(jq -r '.contracts.CctpSweepReceiver // empty' "$MANIFEST")
-[[ "$RECEIVER" =~ ^0x[0-9a-fA-F]{40}$ ]] \
-  || die "manifest $MANIFEST missing/invalid .contracts.CctpSweepReceiver"
+ROUTER=$(jq -r '.contracts.FeeRouter // empty' "$MANIFEST")
+[[ "$ROUTER" =~ ^0x[0-9a-fA-F]{40}$ ]] \
+  || die "manifest $MANIFEST missing/invalid .contracts.FeeRouter"
 
 # --- Deploy the payment pool -------------------------------------------------
 log "deploying PaymentPool (DeployPaymentPool)"
 USDC_ADDRESS="$USDC" \
 CCTP_TOKEN_MESSENGER="$CCTP" \
-SWEEP_RECIPIENT="$RECEIVER" \
+SWEEP_RECIPIENT="$ROUTER" \
+GOV_MANIFEST="$MANIFEST" \
 PAUSER="$ACC1_ADDR" \
 forge script script/DeployPaymentPool.s.sol:DeployPaymentPool \
   --rpc-url "$RPC_URL" --sender "$ACC0_ADDR" --private-key "$ACC0_KEY" --broadcast

@@ -118,8 +118,8 @@ impl HashCensus {
     /// engages, then the holders nearest RTT first, or the non-holders
     /// nearest first as pull-through sources when no node holds the blob.
     /// Only the first node of each operator is kept, as the pull keeps one
-    /// lane per operator. A kept node above `ceiling` (micro-USDC per MiB;
-    /// `0` sets none) is then left out, as the pull refuses its stream at
+    /// lane per operator. A kept node above `ceiling` (micro-USDC per
+    /// MiB) is then left out, as the pull refuses its stream at
     /// open; the operator's other nodes do not take its place.
     #[must_use]
     pub fn serve_order(&self, ceiling: u64, warming: ProxyWarmingParams) -> Vec<&NodeAnswer> {
@@ -158,14 +158,9 @@ impl HashCensus {
         discovery::admit_sources(order, all)
             .iter()
             .filter_map(|c| by_node.get(&c.node_id).copied())
-            .filter(|a| within_ceiling(a.rate_per_mb, ceiling))
+            .filter(|a| a.rate_per_mb <= ceiling)
             .collect()
     }
-}
-
-/// Whether `rate` is at or below `ceiling`, where a `0` ceiling sets none.
-const fn within_ceiling(rate: u64, ceiling: u64) -> bool {
-    ceiling == 0 || rate <= ceiling
 }
 
 /// What a [`census`] learned: every answer for each hash it asked about.
@@ -278,14 +273,14 @@ pub async fn census(
         chain.governance.chain_id,
         chain.governance.operator_registry,
     );
-    // The whole blob, with no rate ceiling: the census keeps every answer,
+    // The whole blob, at any price: the census keeps every answer,
     // and `serve_order` applies the ceiling the pull would.
     let spec = OpenSpec {
         conns,
         ctx,
         namespace_id,
         span: (0, 0),
-        max_rate_per_mb: 0,
+        max_rate_per_mb: decdn_protocol::MAX_RATE_PER_MB,
     };
     let opens = hashes.iter().enumerate().flat_map(|(at, &hash)| {
         nodes
@@ -301,7 +296,7 @@ pub async fn census(
                 // clock, and a census can run longer. The open bounds its own
                 // dial and exchange.
                 let res = open_at(target, spec, stream_dom, hash).await;
-                let (outcome, stream) = classify_open(cand, res, 0);
+                let (outcome, stream) = classify_open(cand, res, spec.max_rate_per_mb);
                 if let Some(stream) = stream {
                     stream.cancel();
                 }
@@ -406,7 +401,7 @@ pub(crate) fn tally(
             OpenOutcome::Unusable
             | OpenOutcome::Refuted(_)
             | OpenOutcome::Declined
-            | OpenOutcome::OverCeiling => {
+            | OpenOutcome::OverCeiling(_) => {
                 entry.unusable += 1;
             }
         }
@@ -595,7 +590,7 @@ pub(crate) fn store_rate(
 }
 
 /// The rates of `hints`, in the order given, keeping the first hint of each
-/// operator and then leaving out those above `ceiling` (`0` sets none): the
+/// operator and then leaving out those above `ceiling`: the
 /// [`PricedBlob::rates`] of a pull that draws from them in that order, as
 /// [`HashCensus::serve_order`] ranks them.
 #[doc(hidden)]
@@ -605,7 +600,7 @@ pub fn hint_rates(hints: &[RateHint], ceiling: u64) -> Vec<u64> {
     hints
         .iter()
         .filter(|h| seen.insert(h.provider))
-        .filter(|h| within_ceiling(h.rate_per_mb, ceiling))
+        .filter(|h| h.rate_per_mb <= ceiling)
         .map(|h| h.rate_per_mb)
         .collect()
 }

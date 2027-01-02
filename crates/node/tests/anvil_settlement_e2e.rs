@@ -15,7 +15,7 @@
 //!      and the serve handler registers a lane from that capability and persists a
 //!      genuine client-signed voucher. The seller redeemer then submits `redeem`;
 //!      the contract's `ECDSA.recover` accepts the normalized voucher signature,
-//!      `getWatermark` advances, and the operator's `pending` sweep grows.
+//!      `getWatermark` advances, and the pool's unswept fee total grows.
 //!   2. **Live receipt decode.** The [`PoolSettlementService`] redeemer decodes
 //!      its own `redeemMany` receipt against a live RPC (`PoolRedeemed` drives
 //!      the paid watermark that gates redemption).
@@ -40,8 +40,8 @@
 //!    pointed at the anvil RPC.
 //! 4. Seller path — a buyer opens a pool on-chain, runs a real iroh paid-delivery
 //!    roundtrip carrying its self-capability so a genuine voucher is produced, and
-//!    the redeemer's `redeem` lands: `getWatermark` advances and the operator's
-//!    `pending` sweep grows.
+//!    the redeemer's `redeem` lands: `getWatermark` advances and the pool's
+//!    unswept fee total grows.
 //! 5. Buyer path — a [`BuyerPoolService`] opens a pool, delivers over the
 //!    service-produced context, tops the pool up, then closes + reclaims after the
 //!    grace window, asserting the full deposit refunds and the record drops.
@@ -131,7 +131,6 @@ const MIB: usize = 1024 * 1024;
 const REDEEM_THRESHOLD_MICRO_USDC: u64 = 10;
 
 const DEPOSIT_MICRO_USDC: u64 = 10_000_000; // 10 USDC (ADR 003 recommended minimum)
-const TOPUP_MICRO_USDC: u64 = 2_000_000; // 2 USDC added via topUp in the buyer path
 // Warp past any governable pool grace window so `reclaim` is permitted on-chain
 // in the buyer-path reclaim assertion.
 const GRACE_WINDOW_WARP_SECS: u64 = 60 * 24 * 60 * 60;
@@ -578,14 +577,14 @@ async fn run_e2e() -> anyhow::Result<()> {
     // pointed at it: the governance suite, then the payment pool.
     let usdc_addr = deploy_mock_usdc(&admin, &contracts).await?;
     let cctp = anvil_deploy::deploy_loopback_cctp(&admin, &contracts).await?;
-    run_deploy_script(&contracts, &rpc_url, (usdc_addr, cctp), node_addr).await?;
+    run_deploy_script(&contracts, &rpc_url, usdc_addr, node_addr).await?;
     let (operator_registry, token) = read_manifest(&manifest)?;
-    let receiver = anvil_deploy::manifest_contract(&manifest, "CctpSweepReceiver")?;
+    let fee_router = anvil_deploy::manifest_contract(&manifest, "FeeRouter")?;
     let payment_pool = anvil_deploy::deploy_payment_pool(
         &contracts,
         &rpc_url,
         (DEPLOYER_KEY, DEPLOYER_ADDR),
-        (usdc_addr, cctp, receiver),
+        (usdc_addr, cctp, fee_router),
         &payment_manifest,
     )
     .await?;
@@ -787,7 +786,7 @@ async fn run_e2e() -> anyhow::Result<()> {
     // SELLER PATH — the `client` account opens a pool, delivers one paid stream
     // carrying its self-capability (producing a genuine voucher), and the
     // redeemer redeems it. Assert the on-chain watermark advances and the byte
-    // delta is credited to the operator's pending sweep.
+    // delta is credited to the pool's unswept fee total.
     // ============================================================
     // `openPool` takes the pool's own `uint64` USDC width.
     let deposit = DEPOSIT_MICRO_USDC;
@@ -893,13 +892,13 @@ async fn run_e2e() -> anyhow::Result<()> {
     );
 
     // Protocol share: the redeem credited the protocol's USDC share to the
-    // operator's pending sweep (`pending(operator)`), which a sweep carries to
+    // pool's fee total (`unsweptFees()`), which a sweep carries to
     // the governance chain's `FeeRouter`. Which voucher the single redeem
     // lands on is timing-dependent, so assert it grew, not an exact value.
-    let pending = pool_read.pending(node_addr).call().await?;
+    let unswept = pool_read.unsweptFees().call().await?;
     anyhow::ensure!(
-        pending > U256::ZERO,
-        "PaymentPool.pending did not credit the operator's protocol share: {pending}"
+        unswept > U256::ZERO,
+        "PaymentPool.unsweptFees did not credit the protocol share: {unswept}"
     );
 
     // ------------------------------------------------------------
@@ -1355,44 +1354,62 @@ async fn run_e2e() -> anyhow::Result<()> {
         "buyer suffix delivery mismatch"
     );
 
-    // Top-up: add a margin to the pool and assert the on-chain deposit reflects it.
-    let deposit_before = U256::from(buyer_pool.getPool(buyer_pool_id).call().await?.deposit);
-    let landed = buyer_service
-        .top_up_pool_by(U256::from(TOPUP_MICRO_USDC))
-        .await?;
-    anyhow::ensure!(
-        U256::from(buyer_pool.getPool(buyer_pool_id).call().await?.deposit)
-            == deposit_before + U256::from(TOPUP_MICRO_USDC),
-        "topUp must raise the on-chain deposit by exactly the requested amount"
-    );
-    anyhow::ensure!(
-        landed.added == U256::from(TOPUP_MICRO_USDC),
-        "top_up_pool_by must report the requested amount as added, got {}",
-        landed.added
-    );
+    // A top-up adds what the pool lacks of the working deposit, so restart the
+    // service over the same store at twice that deposit, as an operator who
+    // raises it does.
+    drop(buyer_service);
+    let working_deposit = U256::from(DEPOSIT_MICRO_USDC) * U256::from(2u64);
+    let buyer_service = BuyerPoolService::bootstrap(
+        buyer_provider.clone(),
+        Deployment {
+            chain_id: CHAIN_ID,
+            payment_pool,
+        },
+        buyer_addr,
+        buyer_store.clone(),
+        Arc::clone(&buyer_signer),
+        working_deposit,
+        true,
+        Arc::new(Metrics::new()),
+        Arc::new(decdn_node::buyer_pool::BuyerWallet::new(true)),
+    )
+    .await?;
 
-    // Two concurrent recovery top-ups (#2012): the second joins the first's
-    // in-flight `topUp`, claims none of it, and funds its own amount after. The
-    // chain must hold BOTH escrows — one shared escrow counted by two pulls is the
-    // under-fund this guards — and never more than both.
+    // Two concurrent recovery top-ups: the second joins the first's in-flight
+    // `topUp` and shares it. The chain must hold what the pool lacked exactly
+    // once, and both calls report the deposit it reached.
+    let shortfall = {
+        let on_chain = buyer_pool.getPool(buyer_pool_id).call().await?;
+        let row = buyer_store
+            .get_by_pool_id(
+                Deployment {
+                    chain_id: CHAIN_ID,
+                    payment_pool,
+                },
+                buyer_pool_id,
+            )?
+            .ok_or_else(|| anyhow::anyhow!("the buyer pool has no row"))?;
+        let spent = row.pool_spend().max(U256::from(on_chain.totalRedeemed));
+        (working_deposit + spent).saturating_sub(U256::from(on_chain.deposit))
+    };
     let deposit_before = U256::from(buyer_pool.getPool(buyer_pool_id).call().await?.deposit);
-    let (first, second) = tokio::join!(
-        buyer_service.top_up_pool_by(U256::from(TOPUP_MICRO_USDC)),
-        buyer_service.top_up_pool_by(U256::from(TOPUP_MICRO_USDC / 2)),
-    );
+    let (first, second) = tokio::join!(buyer_service.top_up_pool(), buyer_service.top_up_pool());
     let (first, second) = (first?, second?);
     anyhow::ensure!(
-        first.added == U256::from(TOPUP_MICRO_USDC)
-            && second.added == U256::from(TOPUP_MICRO_USDC / 2),
-        "each concurrent recovery top-up must report its own amount as added: \
-         first {}, second {}",
-        first.added,
-        second.added
+        first == second && first.added == shortfall,
+        "both recovery top-ups must report the one shortfall {shortfall}: {first:?}, {second:?}"
     );
     anyhow::ensure!(
         U256::from(buyer_pool.getPool(buyer_pool_id).call().await?.deposit)
-            == deposit_before + U256::from(TOPUP_MICRO_USDC + TOPUP_MICRO_USDC / 2),
-        "concurrent recovery top-ups must escrow both amounts exactly once"
+            == deposit_before + shortfall,
+        "concurrent recovery top-ups must escrow the shortfall exactly once"
+    );
+
+    // A third finds the pool full and sends nothing.
+    let full = buyer_service.top_up_pool().await?;
+    anyhow::ensure!(
+        full.added.is_zero() && full.new_deposit == deposit_before + shortfall,
+        "a full pool takes no topUp: {full:?}"
     );
 
     // Reclaim: the buyer closes its own pool, the chain is warped past the grace
@@ -1565,7 +1582,7 @@ async fn deploy_mock_usdc<P: Provider>(provider: &P, contracts: &Path) -> anyhow
 async fn run_deploy_script(
     contracts: &Path,
     rpc_url: &str,
-    (usdc, cctp): (Address, Address),
+    usdc: Address,
     initial_token_holder: Address,
 ) -> anyhow::Result<()> {
     for attempt in 1..=DEPLOY_ATTEMPTS {
@@ -1583,8 +1600,6 @@ async fn run_deploy_script(
                 DEPLOYER_ADDR,
             ])
             .env("USDC_ADDRESS", usdc.to_string())
-            .env("CCTP_MESSAGE_TRANSMITTER", cctp.to_string())
-            .env("CCTP_TOKEN_MESSENGER", cctp.to_string())
             .env("INITIAL_TOKEN_HOLDER", initial_token_holder.to_string())
             .env("EMERGENCY_MULTISIG", DEPLOYER_ADDR)
             .env("FOUNDATION", DEPLOYER_ADDR)

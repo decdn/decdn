@@ -66,11 +66,21 @@ pub(super) struct Job {
     pub(super) writer: DuplexStream,
     /// The pull's result, sent once `writer` is closed. A caller that drops
     /// its receiver cancels the pull: it leaves the queue, or ends if it runs.
-    pub(super) done: oneshot::Sender<anyhow::Result<()>>,
+    pub(super) done: oneshot::Sender<anyhow::Result<Ended>>,
     /// What lists the pull as in flight. The worker drops it when the pull
     /// ends, before it sends `done`, so a caller that has the result no
     /// longer counts the pull.
     pub(super) listing: Box<dyn Send>,
+}
+
+/// How a pull that wrote every byte asked for ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Ended {
+    /// Whether its payer paid a node for bytes while it ran. A pull out of
+    /// the cache, or from nodes that charge nothing, pays none. Pulls that
+    /// overlap under one capability share its payer, so each of them also
+    /// sees what the others paid.
+    pub(super) paid: bool,
 }
 
 /// How many pulls the worker holds.
@@ -244,6 +254,13 @@ pub(super) trait Backend: Send + 'static {
         Vec::new()
     }
 
+    /// The bytes `payer`'s pulls paid for so far. A backend that pays
+    /// nothing answers zero.
+    fn paid_bytes(&self, payer: &Self::Payer) -> U256 {
+        let _ = payer;
+        U256::ZERO
+    }
+
     /// Shut the host down once every pull has ended.
     async fn close(&self, host: Self::Host);
 }
@@ -299,6 +316,10 @@ impl Backend for FetchBackend {
 
     fn live_lanes(&self, payer: &Payer) -> Vec<(LaneKey, Cumulative)> {
         payer.committed_lanes()
+    }
+
+    fn paid_bytes(&self, payer: &Payer) -> U256 {
+        payer.paid_bytes()
     }
 
     async fn close(&self, host: Self::Host) {
@@ -611,6 +632,7 @@ async fn pull<B: Backend>(
         }
     };
     let mut sink = Sink::Writer(Box::new(StallLimit::new(writer, stall, blob.hash)));
+    let paid_before = backend.paid_bytes(&payer);
     // A fetch dropped mid-stream queues its lanes' watermark writes on drop.
     let result = tokio::select! {
         result = backend.pull(&host, &payer, &blob, &mut sink) => Some(result),
@@ -618,11 +640,12 @@ async fn pull<B: Backend>(
     };
     // The gateway reads the pipe to its end before it waits for the result.
     drop(sink);
+    let paid = backend.paid_bytes(&payer) > paid_before;
     release(&payers, id, &payer);
     drop(payer);
     drop(admission);
     if let Some(result) = result {
-        let _ = done.send(result);
+        let _ = done.send(result.map(|()| Ended { paid }));
     }
 }
 

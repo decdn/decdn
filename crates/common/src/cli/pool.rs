@@ -159,9 +159,9 @@ pub struct PoolAssignArgs {
 
     /// Limit the capability, on a public `decdn gateway`, to requests on
     /// this host (repeatable): a custom host, or `<ns>.<gateway host>`, as a
-    /// lowercase DNS name. The command then also signs a scope with the same
-    /// keystore and prints the `PUT /_capability` body that registers the
-    /// capability with it.
+    /// lowercase DNS name. The command then also signs these terms with the
+    /// same keystore and prints the `PUT /_capability` body that registers
+    /// the capability with them.
     #[arg(long = "host", value_name = "NAME")]
     pub hosts: Vec<String>,
 
@@ -449,7 +449,8 @@ pub struct PoolListArgs {
     /// Base URL of the daemon's admin HTTP surface, used only when the data
     /// dir turns out to be a node's. Also read from `DECDN_ADMIN_URL`; if
     /// unset, the port is derived from `observability.admin_port` in the
-    /// config file, then the built-in default.
+    /// config file, then the built-in default. The admin token comes from the
+    /// data dir, or from `DECDN_ADMIN_TOKEN` when set.
     #[arg(long, value_name = "URL", env = "DECDN_ADMIN_URL")]
     pub admin_url: Option<String>,
 

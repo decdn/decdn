@@ -35,8 +35,9 @@ pub struct DashboardArgs {
     #[arg(long, value_name = "URL", env = "DECDN_METRICS_URL")]
     pub metrics_url: Option<String>,
 
-    /// The node's TOML config file, read for its admin and metrics ports when
-    /// no URL names them. Takes precedence over the top-level
+    /// The node's TOML config file, read for the data directory that holds the
+    /// node's admin token, and for its admin and metrics ports when no URL
+    /// names them. Takes precedence over the top-level
     /// `decdn --config`; if neither is set, `~/.decdn/node.toml`, then the
     /// built-in default ports.
     #[arg(long, value_name = "PATH")]

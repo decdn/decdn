@@ -1305,7 +1305,6 @@ impl RuntimeReloadState {
                     payment_pools: vec![alloy::primitives::Address::with_last_byte(1)],
                     redeem_idle_floor_micro_usdc: 10_000,
                 }],
-                cctp_sweep_receiver_address: None,
                 operator_registry_address: "0x0000000000000000000000000000000000000002".into(),
                 rpc_watchdog_interval_sec: 30,
                 receipt_poll_interval_ms: 7000,

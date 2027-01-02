@@ -291,6 +291,7 @@ forge build --sizes --deny warnings     # build + report sizes; fail on warnings
 forge test                              # default profile: 256 fuzz, 32-depth invariants
 FOUNDRY_PROFILE=ci forge test           # 1024 fuzz, 256/50-depth (matches CI)
 FOUNDRY_PROFILE=fuzz forge test         # 10k fuzz, 1024/100-depth (nightly/manual)
+FOUNDRY_PROFILE=fork forge test         # test/fork/ only: deployed contracts on public RPCs (manual, needs the network)
 FOUNDRY_PROFILE=coverage forge coverage --report lcov --no-match-coverage 'test/'
 FOUNDRY_PROFILE=ci forge snapshot --diff .gas-snapshot   # current gas vs committed baseline
 ```
@@ -350,7 +351,7 @@ CI (`.github/workflows/ci.yml`) runs Solidity jobs that fail on warnings local `
 
 ### Local deployment (Anvil)
 
-`script/DeployProtocol.s.sol` deploys the governance-chain suite (including `FeeRouter` and the `CctpSweepReceiver`), hands all governance roles to the `TimelockController`, and writes a `deployments/<chainId>.json` manifest. `script/DeployPaymentPool.s.sol` deploys one `PaymentPool` on a payment chain and writes `deployments/<chainId>-payment.json`. Neither script deploys USDC or CCTP — they wrap existing contracts — so a local deploy first stands up the `MintableUSDC` mock from `test/mocks/` and the testnet-only `LoopbackCctp` from `testnet/`, which plays CCTP V2 on both sides of one chain.
+`script/DeployProtocol.s.sol` deploys the governance-chain suite (including `FeeRouter`), hands all governance roles to the `TimelockController`, and writes a `deployments/<chainId>.json` manifest. `script/DeployPaymentPool.s.sol` deploys one `PaymentPool` on a payment chain and writes `deployments/<chainId>-payment.json`. Neither script deploys USDC or CCTP — they wrap existing contracts — so a local deploy first stands up the `MintableUSDC` mock from `test/mocks/` and the local-only `LoopbackCctp` from `testnet/`, which plays CCTP V2 on both sides of one chain. Circle's CCTP refuses a burn to its own chain, so a one-chain deployment works only with the loopback.
 
 **One-command setup:** from `contracts/`, run [`./dev-deploy.sh`](contracts/dev-deploy.sh). It boots Anvil, deploys the USDC mock, the loopback CCTP, the governance suite, a payment pool and a TOKEN budget for three operator accounts, prints the deployed addresses, and stays in the foreground (Ctrl-C tears it all down). The manual steps below show what it does end to end.
 
@@ -366,7 +367,7 @@ USDC=$(forge create test/mocks/MintableUSDC.sol:MintableUSDC \
   --private-key 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80 \
   --broadcast --json | jq -r .deployedTo)
 
-# 3. Deploy the loopback CCTP (domain 0). Testnet-only: it checks no attestation.
+# 3. Deploy the loopback CCTP (domain 0). Local only: it checks no attestation.
 CCTP=$(forge create testnet/LoopbackCctp.sol:LoopbackCctp \
   --rpc-url http://127.0.0.1:8545 \
   --private-key 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80 \
@@ -377,7 +378,7 @@ CCTP=$(forge create testnet/LoopbackCctp.sol:LoopbackCctp \
 #    deployer (account #0, the `--sender`) so it holds the genesis TOKEN and can
 #    later send operator budgets. LAUNCH_K is the burn share per Mbps per epoch
 #    (18 decimals; 1e9 burns 1 TOKEN per Mbps per epoch at 1B supply). FEE_RECIPIENT
-#    is the address FeeRouter pays every deposit — required, and never the
+#    is the address FeeRouter forwards the fees to — required, and never the
 #    Timelock the script deploys; the deployer receives the fees locally.
 #    INITIAL_VETTER is the genesis VETTER_ROLE holder on ManualVettingPolicy —
 #    required, because a deploy with no vetter can vet no publisher;
@@ -391,8 +392,6 @@ CCTP=$(forge create testnet/LoopbackCctp.sol:LoopbackCctp \
 LAUNCH_K=1000000000 \
 FEE_RECIPIENT=0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 \
 USDC_ADDRESS=$USDC \
-CCTP_MESSAGE_TRANSMITTER=$CCTP \
-CCTP_TOKEN_MESSENGER=$CCTP \
 EMERGENCY_MULTISIG=0x70997970C51812dc3A010C7d01b50e0d17dc79C8 \
 INITIAL_TOKEN_HOLDER=0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 \
 INITIAL_VETTER=0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 \
@@ -404,10 +403,13 @@ forge script script/DeployProtocol.s.sol:DeployProtocol \
   --private-key 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80 \
   --broadcast
 
-# 5. Deploy the payment pool, sweeping to the receiver step 4 deployed.
+# 5. Deploy the payment pool, sweeping to the FeeRouter step 4 deployed.
+#    GOV_MANIFEST makes the script check SWEEP_RECIPIENT and the governance
+#    chain against that manifest.
 USDC_ADDRESS=$USDC \
 CCTP_TOKEN_MESSENGER=$CCTP \
-SWEEP_RECIPIENT=$(jq -r .contracts.CctpSweepReceiver deployments/31337.json) \
+SWEEP_RECIPIENT=$(jq -r .contracts.FeeRouter deployments/31337.json) \
+GOV_MANIFEST=deployments/31337.json \
 PAUSER=0x70997970C51812dc3A010C7d01b50e0d17dc79C8 \
 forge script script/DeployPaymentPool.s.sol:DeployPaymentPool \
   --rpc-url http://127.0.0.1:8545 \
@@ -421,19 +423,21 @@ jq . deployments/31337.json deployments/31337-payment.json
 
 Notes and common snags:
 
+- **A testnet deployment uses two chains and Circle's own CCTP.** Governance goes on Ethereum Sepolia (chain id 11155111, CCTP domain 0) and the pool on Arbitrum Sepolia (421614). Run `DeployProtocol` against Ethereum Sepolia first. Then run `DeployPaymentPool` against Arbitrum Sepolia with `GOV_MANIFEST=deployments/11155111.json`, `SWEEP_RECIPIENT` set to the `FeeRouter` in that manifest, `SWEEP_DOMAIN=0` (the default), and Arbitrum Sepolia's own `USDC_ADDRESS` and `CCTP_TOKEN_MESSENGER`. Always set `GOV_MANIFEST`: USDC that a sweep sends to a wrong recipient or a wrong chain is lost, and the pool cannot be changed. With it, the script checks `SWEEP_RECIPIENT` against the manifest's `FeeRouter` and refuses a manifest from the wrong network: a production payment chain takes only the Ethereum mainnet manifest (`chainId` 1), and a test chain takes any other. For a suite on Ethereum or Ethereum Sepolia it also requires `SWEEP_DOMAIN=0`. Every chain that the script does not list as a test chain is a production chain. With or without a manifest, the script reads the payment chain's own CCTP domain from `CCTP_TOKEN_MESSENGER` and refuses it as `SWEEP_DOMAIN`, because CCTP refuses a burn to its own chain; a messenger that names no domain, such as `LoopbackCctp`, deploys only on a local anvil chain. Without `GOV_MANIFEST`, a test-chain deploy only logs a warning that names the unchecked recipient and domain, and a production deploy reverts.
+- **`MIN_SWEEP` is immutable.** It is the smallest fee total `sweep()` sends, in USDC base units (default 25000000, 25 USDC). The contract rejects zero, and the deploy script rejects a value above 1,000 USDC. Set a lower value on a testnet with little traffic.
 - **Drop `--broadcast` for a dry run** — the script simulates against the fork and prints addresses without sending transactions.
-- **Required env vars:** `DeployProtocol` needs `USDC_ADDRESS`, `CCTP_MESSAGE_TRANSMITTER`, `CCTP_TOKEN_MESSENGER`, `EMERGENCY_MULTISIG`, `INITIAL_TOKEN_HOLDER`, `INITIAL_VETTER`, `FOUNDATION`, `CURRENT_TERMS_HASH`, `LAUNCH_K`, `FEE_RECIPIENT` (never the Timelock), and takes `BETA_TOKEN`; `DeployPaymentPool` needs `USDC_ADDRESS`, `CCTP_TOKEN_MESSENGER`, `SWEEP_RECIPIENT`, `PAUSER`, and takes `OPERATOR_BPS` (default 9000), `DISPUTE_WINDOW`, `MIN_DEPOSIT`, `SWEEP_DOMAIN` with reference defaults. Every other governance-chain parameter (`TIMELOCK_DELAY`, …) has a production-shaped default and is overridable via env var — see `_readConfig` in `DeployProtocol.s.sol` for the full list and defaults.
+- **Required env vars:** `DeployProtocol` needs `USDC_ADDRESS`, `EMERGENCY_MULTISIG`, `INITIAL_TOKEN_HOLDER`, `INITIAL_VETTER`, `FOUNDATION`, `CURRENT_TERMS_HASH`, `LAUNCH_K`, `FEE_RECIPIENT` (never the Timelock), and takes `BETA_TOKEN`; `DeployPaymentPool` needs `USDC_ADDRESS`, `CCTP_TOKEN_MESSENGER`, `SWEEP_RECIPIENT`, `PAUSER`, and takes `OPERATOR_BPS` (default 9000), `DISPUTE_WINDOW`, `MIN_DEPOSIT`, `MIN_SWEEP`, `SWEEP_DOMAIN` with reference defaults, and `GOV_MANIFEST`. Every other governance-chain parameter (`TIMELOCK_DELAY`, …) has a production-shaped default and is overridable via env var — see `_readConfig` in `DeployProtocol.s.sol` for the full list and defaults.
 - **`--sender` becomes the deployer.** The script reverts (`DeployerIsForgeDefaultSender`) if you let forge use its default sender, so always pass `--sender`. The deployer's roles are granted to the Timelock and then revoked as the final step; the script reverts if any privileged role is left on the deployer.
 - **Re-running on the same chain reverts** with `ManifestAlreadyExists` (the guard fires before any gas is spent). Either `rm deployments/31337.json`, restart Anvil for a clean slate, or set `FORCE_OVERWRITE_MANIFEST=true`.
-- **The split is set on each payment chain.** `PaymentPool` pays the operator `operatorBps` (9000) at redemption and sweeps the other 10% to `FeeRouter`, which pays all of it to the fee recipient. Governance changes the recipient with `FeeRouter.setFeeRecipient`, a sensitive proposal.
-- **A real-network deploy is mirrored into the CLI.** `decdn config init --chain <name>` bakes contract addresses read from the manifests of a `KNOWN_CHAINS` entry in `crates/cli/src/known_chains.rs`: the governance manifest `<chainId>.json` and one `<chainId>-payment.json` per payment chain, embedded at compile time from `crates/cli/deployments/`. That directory is a copy, because `include_str!` cannot reach outside the crate and the published `decdn-cli` would otherwise not build; `contracts/deployments/` stays canonical. After a deploy of a target the CLI knows about, `cp` its manifests across and set the scan start blocks in its entry: `l2_start_block` for the governance chain and `start_block` for each payment chain, the earliest contract creation block from the explorer (a manifest's `deployBlock` can be an L1 number on an L2, and `decdn node earnings --address` and `decdn node receive-sweeps` scan `eth_getLogs` from these fields). The `packaging` CI job and the `deployment-manifest-mirror` pre-commit hook fail on drift, so this cannot be forgotten silently. Local chain ids (31337) are not mirrored. `KNOWN_CHAINS` is empty until the next testnet deploy, so `config init` writes a template with every address left to fill in.
+- **The split is set on each payment chain.** `PaymentPool` pays the operator `operatorBps` (9000) at redemption and sweeps the other 10% to `FeeRouter`, whose `forward()` pays its whole balance to the fee recipient. Governance changes the recipient with `FeeRouter.setFeeRecipient`, a sensitive proposal.
+- **A real-network deploy is mirrored into the CLI.** `decdn config init --chain <name>` bakes contract addresses read from the manifests of a `KNOWN_CHAINS` entry in `crates/cli/src/known_chains.rs`: the governance manifest `<chainId>.json` and one `<chainId>-payment.json` per payment chain, embedded at compile time from `crates/cli/deployments/`. That directory is a copy, because `include_str!` cannot reach outside the crate and the published `decdn-cli` would otherwise not build; `contracts/deployments/` stays canonical. After a deploy of a target the CLI knows about, `cp` its manifests across and set the scan start blocks in its entry: `l2_start_block` for the governance chain and `start_block` for each payment chain, the earliest contract creation block from the explorer (a manifest's `deployBlock` can be an L1 number on an L2, and `decdn node earnings --address` scans `eth_getLogs` from `start_block`). The `packaging` CI job and the `deployment-manifest-mirror` pre-commit hook fail on drift, so this cannot be forgotten silently. Local chain ids (31337) are not mirrored. `KNOWN_CHAINS` is empty until the next testnet deploy, so `config init` writes a template with every address left to fill in.
 - **Operator TOKEN budgets:** `script/DistributeToken.s.sol:DistributeToken` sends each listed operator one budget, a 100 Mbps seat for `EPOCHS` epochs at `K_WAD` plus `BUFFER_BPS` (default 2500), from the `--sender`, which holds the TOKEN. It reads `TOKEN_ADDRESS`, `OPERATORS` (comma-separated), `K_WAD` and `EPOCHS`; `BETA_LIST=true` lists each operator on a `BetaToken` first.
 
 ## Rust Toolchain
 
 `rust-toolchain.toml` pins an exact stable release (currently `1.100.1`); CI uses the same pin via the `toolchain: 1.100.1` input of every `dtolnay/rust-toolchain` step (the action itself is pinned by commit SHA) so pre-commit's `cargo clippy` runs the identical lint *rules* as CI. Identical rules, not identical coverage: the hook runs one invocation over the default-feature workspace, while the `clippy` job runs four (see [Build and Test](#build-and-test)). Under a rustup-managed `cargo`, the pinned toolchain auto-installs and is selected on first `cargo` invocation; other setups need to install `1.100.1` manually.
 
-A toolchain bump touches three kinds of site: `rust-toolchain.toml`, `Cargo.toml`'s `rust-version` and the workflows' `toolchain:` inputs. `.github/scripts/check-toolchain-pin.sh` (the `toolchain-pin` hook and the `packaging` CI job) refuses them to differ, so they move in the same PR. All carry the same `X.Y.Z`; a two-part `rust-version` is refused for that reason, and a `with: toolchain:` input on a `dtolnay/rust-toolchain` step counts as that step's version. `.github/scripts/check-toolchain-pin.sh --set X.Y.Z` moves every site, and each exact mention of the old version in CONTRIBUTING.md and CLAUDE.md, then runs the same check. The weekly `toolchain-bump` workflow runs it for each new stable release and opens the PR. That workflow pushes and opens the PR with the `TOOLCHAIN_BUMP_TOKEN` repository secret, because a PR opened with the default `GITHUB_TOKEN` starts no CI. The secret is a fine-grained token with Contents, Pull requests and Workflows write: a bump edits files under `.github/workflows/`, and GitHub rejects that push without Workflows write.
+A toolchain bump touches three kinds of site: `rust-toolchain.toml`, `Cargo.toml`'s `rust-version` and the workflows' `toolchain:` inputs. `.github/scripts/check-toolchain-pin.sh` (the `toolchain-pin` hook and the `packaging` CI job) refuses them to differ, so they move in the same PR. All carry the same `X.Y.Z`; a two-part `rust-version` is refused for that reason, and a `with: toolchain:` input on a `dtolnay/rust-toolchain` step counts as that step's version. `.github/scripts/check-toolchain-pin.sh --set X.Y.Z` moves every site, and each exact mention of the old version in CONTRIBUTING.md and CLAUDE.md, then runs the same check. Run it on a branch for a new stable release, and open the PR by hand.
 
 MSRV (`rust-version.workspace = true` → 1.100.1) is the lower bound the workspace must compile under. It equals the stable lint pin, so there is no separate MSRV job: every Rust job compiles on that toolchain (only the `Semver` workflow's cargo-semver-checks step builds rustdoc JSON on `stable`), and the pin check keeps the two from drifting apart. If MSRV is ever lowered below the pinned toolchain, add a dedicated `cargo check` job on the older floor and relax the pin check to a floor comparison.
 

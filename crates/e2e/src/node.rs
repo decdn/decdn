@@ -23,8 +23,9 @@ use alloy::signers::local::PrivateKeySigner;
 use anyhow::Context;
 use decdn_cache::Hash;
 use decdn_common::admin::{AdminRpcClient, BindingStatus, HealthResponse};
+use decdn_common::admin_token::{AdminToken, TOKEN_HEADER};
 use decdn_common::identity;
-use jsonrpsee_http_client::{HttpClient, HttpClientBuilder};
+use jsonrpsee_http_client::{HeaderMap, HttpClient, HttpClientBuilder};
 
 use crate::chain::{ChainFixture, ContractAddrs};
 use crate::ports::{PortReservation, UdpPortClaim};
@@ -940,10 +941,21 @@ impl NodeFixture {
         Ok(total)
     }
 
-    /// Build a loopback admin JSON-RPC client for this node.
+    /// Build a loopback admin JSON-RPC client for this node, with the token
+    /// its daemon wrote at its last start. A client does not outlive a
+    /// [`Self::restart`]: the daemon then asks for a new token.
     pub fn admin_client(&self) -> anyhow::Result<HttpClient> {
+        let token_file = AdminToken::path_in(self.data_dir.path());
+        let token = AdminToken::read_from(&token_file)
+            .with_context(|| format!("read the admin token at {}", token_file.display()))?;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            TOKEN_HEADER,
+            token.expose().parse().context("admin token header")?,
+        );
         HttpClientBuilder::default()
             .request_timeout(Duration::from_secs(5))
+            .set_headers(headers)
             .build(&self.admin_url)
             .with_context(|| format!("build admin client for {}", self.admin_url))
     }
@@ -1405,7 +1417,7 @@ impl DaemonLog {
 /// `bytes` as text with every ANSI CSI sequence (`ESC [` … final byte in
 /// `0x40..=0x7E`) removed. Any other ESC is removed on its own, and a CSI left
 /// unterminated at a newline ends there, keeping the newline.
-fn strip_ansi(bytes: &[u8]) -> String {
+pub(crate) fn strip_ansi(bytes: &[u8]) -> String {
     let mut plain = Vec::with_capacity(bytes.len());
     let mut rest = bytes.iter().copied().peekable();
     while let Some(byte) = rest.next() {

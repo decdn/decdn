@@ -31,6 +31,7 @@ fn governance() -> crate::session::GovernanceChain {
         rpc_url: "http://127.0.0.1:1".to_owned(),
         chain_id: c.chain_id,
         operator_registry: c.operator_registry,
+        origin_assignment: None,
     }
 }
 

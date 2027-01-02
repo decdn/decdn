@@ -45,6 +45,16 @@ impl Lookup for Names {
     }
 }
 
+/// What `host`, which no held capability names, resolves to at `now`.
+async fn find(hosts: &CustomHosts, host: &str, now: u64) -> Resolved {
+    hosts.resolve(host, now, |_| false).await
+}
+
+/// What `host`, which a held capability names, resolves to at `now`.
+async fn find_backed(hosts: &CustomHosts, host: &str, now: u64) -> Resolved {
+    hosts.resolve(host, now, |_| true).await
+}
+
 #[test]
 fn a_host_header_becomes_its_dns_name() {
     for (host, name) in [
@@ -144,16 +154,14 @@ fn a_record_can_name_a_routes_root() {
 async fn an_answer_is_kept_for_its_lifetime() {
     let names = Names::of(&[("www.example.com", &["ns=54"])]);
     let hosts = CustomHosts::new(names.clone());
-    assert_eq!(hosts.resolve("www.example.com", NOW).await, www(54));
+    assert_eq!(find(&hosts, "www.example.com", NOW).await, www(54));
     assert_eq!(
-        hosts
-            .resolve("WWW.example.com:443", NOW + NAMED_SECS - 1)
-            .await,
+        find(&hosts, "WWW.example.com:443", NOW + NAMED_SECS - 1).await,
         www(54)
     );
     assert_eq!(names.lookups.load(Ordering::SeqCst), 1);
     assert_eq!(
-        hosts.resolve("www.example.com", NOW + NAMED_SECS).await,
+        find(&hosts, "www.example.com", NOW + NAMED_SECS).await,
         www(54)
     );
     assert_eq!(names.lookups.load(Ordering::SeqCst), 2);
@@ -164,16 +172,14 @@ async fn a_host_with_no_record_is_kept_unnamed_for_less_time() {
     let names = Names::of(&[("other.example.com", &["v=spf1 -all"])]);
     let hosts = CustomHosts::new(names.clone());
     for host in ["missing.example.com", "other.example.com"] {
-        assert_eq!(hosts.resolve(host, NOW).await, Resolved::Unnamed, "{host}");
+        assert_eq!(find(&hosts, host, NOW).await, Resolved::Unnamed, "{host}");
         assert_eq!(
-            hosts.resolve(host, NOW + UNNAMED_SECS - 1).await,
+            find(&hosts, host, NOW + UNNAMED_SECS - 1).await,
             Resolved::Unnamed
         );
     }
     assert_eq!(names.lookups.load(Ordering::SeqCst), 2);
-    hosts
-        .resolve("missing.example.com", NOW + UNNAMED_SECS)
-        .await;
+    find(&hosts, "missing.example.com", NOW + UNNAMED_SECS).await;
     assert_eq!(names.lookups.load(Ordering::SeqCst), 3);
 }
 
@@ -188,7 +194,7 @@ async fn a_failed_lookup_is_kept_as_unnamed() {
         (NOW + UNNAMED_SECS, 2),
     ] {
         assert_eq!(
-            hosts.resolve("www.example.com", now).await,
+            find(&hosts, "www.example.com", now).await,
             Resolved::Unnamed
         );
         assert_eq!(names.lookups.load(Ordering::SeqCst), lookups);
@@ -200,7 +206,7 @@ async fn a_name_that_cannot_be_looked_up_costs_no_lookup() {
     let names = Names::of(&[]);
     let hosts = CustomHosts::new(names.clone());
     for host in ["localhost", "10.0.0.1", "[::1]"] {
-        assert_eq!(hosts.resolve(host, NOW).await, Resolved::Unnamed, "{host}");
+        assert_eq!(find(&hosts, host, NOW).await, Resolved::Unnamed, "{host}");
     }
     assert_eq!(names.lookups.load(Ordering::SeqCst), 0);
 }
@@ -211,20 +217,20 @@ async fn lookups_past_the_budget_wait_for_the_next_minute() {
     let hosts = CustomHosts::new(names.clone());
     for n in 0..LOOKUPS_PER_MINUTE {
         assert_eq!(
-            hosts.resolve(&format!("h{n}.example.com"), NOW).await,
+            find(&hosts, &format!("h{n}.example.com"), NOW).await,
             Resolved::Unnamed
         );
     }
     assert_eq!(
-        hosts.resolve("www.example.com", NOW + 15).await,
+        find(&hosts, "www.example.com", NOW + 15).await,
         Resolved::Busy(45)
     );
     // A cached answer needs no budget.
     assert_eq!(
-        hosts.resolve("h0.example.com", NOW + 15).await,
+        find(&hosts, "h0.example.com", NOW + 15).await,
         Resolved::Unnamed
     );
-    assert_eq!(hosts.resolve("www.example.com", NOW + 60).await, www(54));
+    assert_eq!(find(&hosts, "www.example.com", NOW + 60).await, www(54));
 }
 
 /// [`Lookup`] whose `n`th lookup, from 0, is `answer(n)`.
@@ -264,20 +270,20 @@ fn spend(budget: &Budget, now: u64) {
 async fn strangers_cannot_spend_a_known_hosts_refresh() {
     let names = Names::of(&[("www.example.com", &["ns=54"])]);
     let hosts = CustomHosts::new(names.clone());
-    assert_eq!(hosts.resolve("www.example.com", NOW).await, www(54));
+    assert_eq!(find(&hosts, "www.example.com", NOW).await, www(54));
     let expired = NOW + NAMED_SECS;
     for n in 0..LOOKUPS_PER_MINUTE {
         assert_eq!(
-            hosts.resolve(&format!("h{n}.example.com"), expired).await,
+            find(&hosts, &format!("h{n}.example.com"), expired).await,
             Resolved::Unnamed
         );
     }
     assert_eq!(
-        hosts.resolve("one-more.example.com", expired).await,
+        find(&hosts, "one-more.example.com", expired).await,
         Resolved::Busy(60)
     );
     let before = names.lookups.load(Ordering::SeqCst);
-    assert_eq!(hosts.resolve("www.example.com", expired).await, www(54));
+    assert_eq!(find(&hosts, "www.example.com", expired).await, www(54));
     assert_eq!(names.lookups.load(Ordering::SeqCst), before + 1);
 }
 
@@ -285,11 +291,11 @@ async fn strangers_cannot_spend_a_known_hosts_refresh() {
 async fn a_known_host_serves_its_expired_answer_when_refreshes_are_spent() {
     let names = Names::of(&[("www.example.com", &["ns=54"])]);
     let hosts = CustomHosts::new(names.clone());
-    assert_eq!(hosts.resolve("www.example.com", NOW).await, www(54));
+    assert_eq!(find(&hosts, "www.example.com", NOW).await, www(54));
     let expired = NOW + NAMED_SECS;
     for now in [expired, expired + STALE_SECS - 1] {
         spend(&hosts.refreshes, now);
-        assert_eq!(hosts.resolve("www.example.com", now).await, www(54));
+        assert_eq!(find(&hosts, "www.example.com", now).await, www(54));
         assert_eq!(names.lookups.load(Ordering::SeqCst), 1, "no lookup");
     }
     // Past its stale time it is unknown: the refreshes, whole again in this
@@ -297,10 +303,10 @@ async fn a_known_host_serves_its_expired_answer_when_refreshes_are_spent() {
     let gone = expired + STALE_SECS;
     spend(&hosts.budget, gone);
     assert_eq!(
-        hosts.resolve("www.example.com", gone).await,
+        find(&hosts, "www.example.com", gone).await,
         Resolved::Busy(60)
     );
-    assert_eq!(hosts.resolve("www.example.com", gone + 60).await, www(54));
+    assert_eq!(find(&hosts, "www.example.com", gone + 60).await, www(54));
     assert_eq!(names.lookups.load(Ordering::SeqCst), 2);
 }
 
@@ -316,19 +322,19 @@ async fn one_refresh_runs_at_a_time_for_a_host() {
         })
     });
     let hosts = CustomHosts::new(names.clone());
-    assert_eq!(hosts.resolve("www.example.com", NOW).await, www(54));
+    assert_eq!(find(&hosts, "www.example.com", NOW).await, www(54));
     let expired = NOW + NAMED_SECS;
-    let mut refresh = Box::pin(hosts.resolve("www.example.com", expired));
+    let mut refresh = Box::pin(find(&hosts, "www.example.com", expired));
     start(refresh.as_mut());
     assert_eq!(names.lookups.load(Ordering::SeqCst), 2);
 
     let leased = expired + REFRESH_LEASE_SECS - 1;
-    assert_eq!(hosts.resolve("www.example.com", leased).await, www(54));
+    assert_eq!(find(&hosts, "www.example.com", leased).await, www(54));
     assert_eq!(names.lookups.load(Ordering::SeqCst), 2, "no second refresh");
 
     // A refresh with no result yet holds the host only for its lease.
     drop(refresh);
-    assert_eq!(hosts.resolve("www.example.com", leased + 1).await, www(55));
+    assert_eq!(find(&hosts, "www.example.com", leased + 1).await, www(55));
     assert_eq!(names.lookups.load(Ordering::SeqCst), 3);
 }
 
@@ -344,16 +350,16 @@ async fn a_refresh_outlives_the_request_that_started_it() {
         })
     });
     let hosts = CustomHosts::new(names.clone());
-    assert_eq!(hosts.resolve("www.example.com", NOW).await, www(54));
+    assert_eq!(find(&hosts, "www.example.com", NOW).await, www(54));
     let expired = NOW + NAMED_SECS;
-    let mut refresh = Box::pin(hosts.resolve("www.example.com", expired));
+    let mut refresh = Box::pin(find(&hosts, "www.example.com", expired));
     start(refresh.as_mut());
     // The client disconnects.
     drop(refresh);
     for _ in 0..5 {
         tokio::task::yield_now().await;
     }
-    assert_eq!(hosts.resolve("www.example.com", expired).await, www(55));
+    assert_eq!(find(&hosts, "www.example.com", expired).await, www(55));
     assert_eq!(names.lookups.load(Ordering::SeqCst), 2);
 }
 
@@ -361,7 +367,7 @@ async fn a_refresh_outlives_the_request_that_started_it() {
 async fn a_lookup_ends_before_a_refresh_lease_does() {
     let hosts = CustomHosts::new(Turns::of(|_| Box::pin(std::future::pending())));
     let lease = Duration::from_secs(REFRESH_LEASE_SECS);
-    let answer = tokio::time::timeout(lease, hosts.resolve("www.example.com", NOW)).await;
+    let answer = tokio::time::timeout(lease, find(&hosts, "www.example.com", NOW)).await;
     assert_eq!(answer.unwrap(), Resolved::Unnamed);
 }
 
@@ -369,18 +375,12 @@ async fn a_lookup_ends_before_a_refresh_lease_does() {
 async fn a_host_refreshes_once_the_budget_is_whole_again() {
     let names = Names::of(&[("www.example.com", &["ns=54"])]);
     let hosts = CustomHosts::new(names.clone());
-    assert_eq!(hosts.resolve("www.example.com", NOW).await, www(54));
+    assert_eq!(find(&hosts, "www.example.com", NOW).await, www(54));
     let expired = NOW + NAMED_SECS;
     spend(&hosts.refreshes, expired);
-    assert_eq!(
-        hosts.resolve("www.example.com", expired + 15).await,
-        www(54)
-    );
+    assert_eq!(find(&hosts, "www.example.com", expired + 15).await, www(54));
     assert_eq!(names.lookups.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        hosts.resolve("www.example.com", expired + 60).await,
-        www(54)
-    );
+    assert_eq!(find(&hosts, "www.example.com", expired + 60).await, www(54));
     assert_eq!(names.lookups.load(Ordering::SeqCst), 2);
 }
 
@@ -397,35 +397,36 @@ async fn an_answer_from_the_cache_spends_no_refresh() {
     });
     let hosts = CustomHosts::new(names.clone());
     let expired = NOW + NAMED_SECS;
-    hosts.resolve("other.example.com", NOW).await;
-    hosts.resolve("fresh.example.com", expired).await;
+    find(&hosts, "other.example.com", NOW).await;
+    find(&hosts, "fresh.example.com", expired).await;
     remember(
         &mut hosts.known.lock().unwrap(),
         "www.example.com".into(),
         Some(ns(54)),
         NOW,
+        false,
     );
-    let mut refresh = Box::pin(hosts.resolve("www.example.com", expired));
+    let mut refresh = Box::pin(find(&hosts, "www.example.com", expired));
     start(refresh.as_mut());
     // One host is fresh, and the other's refresh runs.
     for _ in 0..=REFRESHES_PER_MINUTE {
-        hosts.resolve("fresh.example.com", expired).await;
-        assert_eq!(hosts.resolve("www.example.com", expired).await, www(54));
+        find(&hosts, "fresh.example.com", expired).await;
+        assert_eq!(find(&hosts, "www.example.com", expired).await, www(54));
     }
     let before = names.lookups.load(Ordering::SeqCst);
-    hosts.resolve("other.example.com", expired).await;
+    find(&hosts, "other.example.com", expired).await;
     assert_eq!(names.lookups.load(Ordering::SeqCst), before + 1);
 }
 
 #[tokio::test]
 async fn an_expired_unnamed_answer_takes_no_refresh() {
     let hosts = CustomHosts::new(Names::of(&[]));
-    let unnamed = hosts.resolve("missing.example.com", NOW).await;
+    let unnamed = find(&hosts, "missing.example.com", NOW).await;
     assert_eq!(unnamed, Resolved::Unnamed);
     let expired = NOW + UNNAMED_SECS;
     spend(&hosts.budget, expired);
     assert_eq!(
-        hosts.resolve("missing.example.com", expired).await,
+        find(&hosts, "missing.example.com", expired).await,
         Resolved::Busy(60)
     );
 }
@@ -442,11 +443,11 @@ async fn a_refresh_that_finds_no_record_unnames_the_host() {
         })
     });
     let hosts = CustomHosts::new(names.clone());
-    assert_eq!(hosts.resolve("www.example.com", NOW).await, www(54));
+    assert_eq!(find(&hosts, "www.example.com", NOW).await, www(54));
     let expired = NOW + NAMED_SECS;
     for now in [expired, expired + 1, expired + UNNAMED_SECS] {
         assert_eq!(
-            hosts.resolve("www.example.com", now).await,
+            find(&hosts, "www.example.com", now).await,
             Resolved::Unnamed
         );
     }
@@ -462,18 +463,18 @@ async fn a_failed_refresh_keeps_the_answer_and_waits_to_retry() {
         })
     });
     let hosts = CustomHosts::new(names.clone());
-    assert_eq!(hosts.resolve("www.example.com", NOW).await, www(54));
+    assert_eq!(find(&hosts, "www.example.com", NOW).await, www(54));
     let expired = NOW + NAMED_SECS;
     for (now, lookups) in [
         (expired, 2),
         (expired + REFRESH_RETRY_SECS - 1, 2),
         (expired + REFRESH_RETRY_SECS, 3),
     ] {
-        assert_eq!(hosts.resolve("www.example.com", now).await, www(54));
+        assert_eq!(find(&hosts, "www.example.com", now).await, www(54));
         assert_eq!(names.lookups.load(Ordering::SeqCst), lookups);
     }
     assert_eq!(
-        hosts.resolve("www.example.com", expired + STALE_SECS).await,
+        find(&hosts, "www.example.com", expired + STALE_SECS).await,
         Resolved::Unnamed,
         "a failure does not extend the stale time"
     );
@@ -484,9 +485,9 @@ async fn a_refresh_that_panics_serves_the_expired_answer() {
     let hosts = CustomHosts::new(Turns::of(|n| {
         Box::pin(async move { Ok(vec![(n == 0).then(|| "ns=54".to_owned()).unwrap()]) })
     }));
-    assert_eq!(hosts.resolve("www.example.com", NOW).await, www(54));
+    assert_eq!(find(&hosts, "www.example.com", NOW).await, www(54));
     assert_eq!(
-        hosts.resolve("www.example.com", NOW + NAMED_SECS).await,
+        find(&hosts, "www.example.com", NOW + NAMED_SECS).await,
         www(54)
     );
 }
@@ -504,12 +505,12 @@ async fn a_failed_lookup_does_not_replace_another_requests_answer() {
     });
     let hosts = CustomHosts::new(names.clone());
     let answers = tokio::join!(
-        hosts.resolve("www.example.com", NOW),
-        hosts.resolve("www.example.com", NOW)
+        find(&hosts, "www.example.com", NOW),
+        find(&hosts, "www.example.com", NOW)
     );
     assert_eq!(answers, (www(54), www(54)));
     let fresh = NOW + NAMED_SECS - 1;
-    assert_eq!(hosts.resolve("www.example.com", fresh).await, www(54));
+    assert_eq!(find(&hosts, "www.example.com", fresh).await, www(54));
     assert_eq!(names.lookups.load(Ordering::SeqCst), 2, "still fresh");
 }
 
@@ -532,9 +533,9 @@ async fn a_warning_tells_when_a_failing_host_stops_serving() {
     }));
     let gone = NOW + NAMED_SECS + STALE_SECS;
     for now in [NOW, gone, gone + UNNAMED_SECS] {
-        hosts.resolve("www.example.com", now).await;
+        find(&hosts, "www.example.com", now).await;
     }
-    hosts.resolve("stranger.example.com", NOW).await;
+    find(&hosts, "stranger.example.com", NOW).await;
     let stopped = lines(&log, "too old to serve");
     assert_eq!(stopped.len(), 1, "once for each outage: {stopped:?}");
     assert!(stopped[0].contains(" WARN "), "{stopped:?}");
@@ -549,9 +550,9 @@ async fn a_log_line_tells_when_a_host_loses_its_record() {
         Box::pin(async move { Ok(vec![if n == 0 { "ns=54" } else { "ns=x" }.to_owned()]) })
     }));
     for now in [NOW, NOW + NAMED_SECS, NOW + NAMED_SECS + UNNAMED_SECS] {
-        hosts.resolve("www.example.com", now).await;
+        find(&hosts, "www.example.com", now).await;
     }
-    hosts.resolve("stranger.example.com", NOW).await;
+    find(&hosts, "stranger.example.com", NOW).await;
     let lost = lines(&log, "no longer names a namespace");
     assert_eq!(lost.len(), 1, "{lost:?}");
     assert!(lost[0].contains(" INFO "), "{lost:?}");
@@ -567,13 +568,13 @@ async fn a_spent_budget_warns_once_a_minute() {
         ("a.example.com", &["ns=1"]),
         ("b.example.com", &["ns=2"]),
     ]));
-    hosts.resolve("a.example.com", NOW).await;
-    hosts.resolve("b.example.com", NOW).await;
+    find(&hosts, "a.example.com", NOW).await;
+    find(&hosts, "b.example.com", NOW).await;
     for now in [NOW + NAMED_SECS, NOW + NAMED_SECS + 60] {
         spend(&hosts.budget, now);
         spend(&hosts.refreshes, now);
         for host in ["a", "b", "c", "d"] {
-            hosts.resolve(&format!("{host}.example.com"), now).await;
+            find(&hosts, &format!("{host}.example.com"), now).await;
         }
     }
     for text in ["custom host refreshes", "lookups of unknown hosts"] {
@@ -647,7 +648,7 @@ async fn dns_tells_a_record_from_none_and_from_a_fault() {
 async fn a_full_cache_drops_answers_that_cannot_serve_first() {
     let hosts = CustomHosts::new(Names::of(&[]));
     let kept = |name: &str| {
-        let known = hosts.known.lock().unwrap();
+        let known = &hosts.known.lock().unwrap().by_name;
         known.get(name).map(|k| k.record.clone())
     };
     let keep = |name: &str, record, now| {
@@ -656,6 +657,7 @@ async fn a_full_cache_drops_answers_that_cannot_serve_first() {
             name.to_owned(),
             record,
             now,
+            false,
         );
     };
     let later = NOW + UNNAMED_SECS;
@@ -683,5 +685,156 @@ async fn a_full_cache_drops_answers_that_cannot_serve_first() {
     assert_eq!(kept("new.example.com"), Some(Some(ns(7))));
     assert!(kept("stale.example.com").is_some(), "it can still serve");
     assert_eq!(kept("gone.example.com"), None);
-    assert_eq!(hosts.known.lock().unwrap().len(), 2);
+    assert_eq!(hosts.known.lock().unwrap().by_name.len(), 2);
+}
+
+/// A host that a held capability names resolves and refreshes with both
+/// budgets spent, and takes nothing from either.
+#[tokio::test]
+async fn a_backed_host_takes_from_no_budget() {
+    let names = Names::of(&[("www.example.com", &["ns=54"])]);
+    let hosts = CustomHosts::new(names.clone());
+    let asked = |now| hosts.resolve("WWW.example.com:443", now, |name| name == "www.example.com");
+    spend(&hosts.budget, NOW);
+    assert_eq!(
+        find(&hosts, "www.example.com", NOW).await,
+        Resolved::Busy(60)
+    );
+    assert_eq!(asked(NOW).await, www(54));
+    let expired = NOW + NAMED_SECS;
+    spend(&hosts.refreshes, expired);
+    assert_eq!(asked(expired).await, www(54));
+    assert_eq!(names.lookups.load(Ordering::SeqCst), 2, "a refresh");
+    let gone = expired + NAMED_SECS + STALE_SECS;
+    assert_eq!(asked(gone).await, www(54));
+    for budget in [&hosts.budget, &hosts.refreshes] {
+        for _ in 0..budget.per_minute {
+            assert_eq!(budget.take(gone), Ok(()));
+        }
+    }
+}
+
+/// Requests for a backed host that arrive together share one lookup, and a
+/// client that disconnects leaves it running for the others.
+#[tokio::test]
+async fn one_first_lookup_runs_at_a_time_for_a_backed_host() {
+    // Every lookup answers on its third poll.
+    let names = Turns::of(|_| {
+        Box::pin(async {
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            Ok(vec!["ns=54".to_owned()])
+        })
+    });
+    let hosts = CustomHosts::new(names.clone());
+    let mut gone = Box::pin(find_backed(&hosts, "www.example.com", NOW));
+    start(gone.as_mut());
+    drop(gone);
+    let answers = tokio::join!(
+        find_backed(&hosts, "www.example.com", NOW),
+        find_backed(&hosts, "www.example.com", NOW)
+    );
+    assert_eq!(answers, (www(54), www(54)));
+    assert_eq!(names.lookups.load(Ordering::SeqCst), 1);
+}
+
+/// A backed host whose lookup fails waits as long as any other before the
+/// next one.
+#[tokio::test]
+async fn a_failed_lookup_of_a_backed_host_is_kept() {
+    let names =
+        Turns::of(|_| Box::pin(async { Err(anyhow::anyhow!("the nameserver does not answer")) }));
+    let hosts = CustomHosts::new(names.clone());
+    for (now, lookups) in [
+        (NOW, 1),
+        (NOW + UNNAMED_SECS - 1, 1),
+        (NOW + UNNAMED_SECS, 2),
+    ] {
+        assert_eq!(
+            find_backed(&hosts, "www.example.com", now).await,
+            Resolved::Unnamed
+        );
+        assert_eq!(names.lookups.load(Ordering::SeqCst), lookups);
+    }
+}
+
+/// A cache full of other hosts' answers still keeps a backed host's, and a
+/// backed host's answer takes no other host's place.
+#[tokio::test]
+async fn a_full_cache_still_keeps_a_backed_hosts_answer() {
+    let names = Names::of(&[("www.example.com", &["ns=54"])]);
+    let hosts = CustomHosts::new(names.clone());
+    let keep = |name: String| {
+        let mut known = hosts.known.lock().unwrap();
+        remember(&mut known, name, None, NOW, false);
+    };
+    for n in 1..MAX_HOSTS {
+        keep(format!("h{n}.example.com"));
+    }
+    for _ in 0..2 {
+        assert_eq!(find_backed(&hosts, "www.example.com", NOW).await, www(54));
+    }
+    assert_eq!(names.lookups.load(Ordering::SeqCst), 1);
+    keep("last.example.com".to_owned());
+    keep("past.example.com".to_owned());
+    for n in 0..2 {
+        find_backed(&hosts, &format!("b{n}.example.com"), NOW).await;
+    }
+    let known = &hosts.known.lock().unwrap().by_name;
+    assert!(known.contains_key("last.example.com"), "one place was left");
+    assert!(!known.contains_key("past.example.com"), "none was left");
+    assert!(known.contains_key("b0.example.com"));
+    assert!(known.contains_key("b1.example.com"));
+}
+
+/// A backed host's refresh that is still out when its stale time ends is the
+/// one lookup of the name: a request that comes then waits for it.
+#[tokio::test]
+async fn a_backed_hosts_refresh_and_first_lookup_take_turns() {
+    // Every lookup but the first answers on its third poll.
+    let names = Turns::of(|n| {
+        Box::pin(async move {
+            if n > 0 {
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+            }
+            Ok(vec![if n == 0 { "ns=54" } else { "ns=55" }.to_owned()])
+        })
+    });
+    let hosts = CustomHosts::new(names.clone());
+    assert_eq!(find_backed(&hosts, "www.example.com", NOW).await, www(54));
+    let gone = NOW + NAMED_SECS + STALE_SECS;
+    let mut refresh = Box::pin(find_backed(&hosts, "www.example.com", gone - 1));
+    start(refresh.as_mut());
+    let answers = tokio::join!(refresh, find_backed(&hosts, "www.example.com", gone));
+    assert_eq!(answers, (www(55), www(55)));
+    assert_eq!(names.lookups.load(Ordering::SeqCst), 2);
+}
+
+/// Backed answers past the cache's size walk it once per interval, and those
+/// that can no longer serve are gone after the next walk.
+#[test]
+fn backed_answers_walk_a_full_cache_once_per_interval() {
+    let mut answers = Answers::default();
+    let mut keep = |name: String, now| {
+        remember(&mut answers, name, None, now, true);
+        (answers.swept, answers.by_name.len())
+    };
+    for n in 0..MAX_HOSTS {
+        assert_eq!(keep(format!("h{n}.example.com"), NOW), (0, n + 1));
+    }
+    assert_eq!(
+        keep("a.example.com".to_owned(), NOW + 1),
+        (NOW + 1, MAX_HOSTS + 1)
+    );
+    // The first answers expire here, and the walk is not due yet.
+    let expired = NOW + UNNAMED_SECS;
+    assert_eq!(
+        keep("b.example.com".to_owned(), expired),
+        (NOW + 1, MAX_HOSTS + 2)
+    );
+    assert_eq!(
+        keep("c.example.com".to_owned(), expired + 1),
+        (expired + 1, 2)
+    );
 }

@@ -512,48 +512,29 @@ fn signer_authorization_is_raised_field_by_field() {
     );
 }
 
-/// Pins the sweep and deposit events to `contracts/src/PaymentPoolBase.sol`,
-/// `FeeRouter.sol` and `CctpSweepReceiver.sol`, so a drift fails here instead
-/// of matching no logs.
+/// Pins the sweep event and error to `contracts/src/PaymentPoolBase.sol`, so a
+/// drift fails here instead of matching no logs.
 #[test]
 fn sweep_event_signatures_match_contracts() {
-    assert_eq!(PaymentPool::Swept::SIGNATURE, "Swept(address,uint256)");
     assert_eq!(
         PaymentPool::SweepSent::SIGNATURE,
         "SweepSent(uint256,uint256)"
     );
-    assert_eq!(PaymentPool::NothingToSweep::SIGNATURE, "NothingToSweep()");
     assert_eq!(
-        PaymentPool::BadSweepBatch::SIGNATURE,
-        "BadSweepBatch(uint256)"
-    );
-    assert_eq!(
-        super::FeeRouter::Deposited::SIGNATURE,
-        "Deposited(address,uint256)"
-    );
-    assert_eq!(
-        super::CctpSweepReceiver::SweepReceived::SIGNATURE,
-        "SweepReceived(uint32,address,address,uint256)"
+        PaymentPool::BelowMinSweep::SIGNATURE,
+        "BelowMinSweep(uint256,uint256)"
     );
 }
 
 /// Pins the immutables a node reads to tell a `PaymentPool` from another
-/// contract and to size its sweep.
+/// contract, and the sweep surface.
 #[test]
 fn pool_immutable_selectors_match_contract() {
     assert_eq!(PaymentPool::operatorBpsCall::SIGNATURE, "operatorBps()");
     assert_eq!(PaymentPool::sweepDomainCall::SIGNATURE, "sweepDomain()");
-    assert_eq!(PaymentPool::pendingCall::SIGNATURE, "pending(address)");
-    assert_eq!(PaymentPool::sweepCall::SIGNATURE, "sweep(address[])");
-    assert_eq!(
-        PaymentPool::MAX_SWEEP_BATCHCall::SIGNATURE,
-        "MAX_SWEEP_BATCH()"
-    );
-    assert_eq!(
-        super::CctpSweepReceiver::receiveSweepCall::SIGNATURE,
-        "receiveSweep(bytes,bytes)"
-    );
-    assert_eq!(super::FeeRouter::depositCall::SIGNATURE, "deposit(uint256)");
+    assert_eq!(PaymentPool::MIN_SWEEPCall::SIGNATURE, "MIN_SWEEP()");
+    assert_eq!(PaymentPool::unsweptFeesCall::SIGNATURE, "unsweptFees()");
+    assert_eq!(PaymentPool::sweepCall::SIGNATURE, "sweep()");
 }
 
 /// Pins the ERC-20 `Transfer` signature the settlement ledger reads the

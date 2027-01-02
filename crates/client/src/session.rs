@@ -27,6 +27,10 @@ pub struct GovernanceChain {
     /// of the domain every discovery answer, stream response and client
     /// identity binding signs under.
     pub operator_registry: Address,
+    /// The `OriginAssignment` that seats each namespace's origins. A pull that
+    /// no participating node serves asks them last (ADR 012 § Origin
+    /// fallback). `None` leaves that fallback out.
+    pub origin_assignment: Option<Address>,
 }
 
 /// One `PaymentPool` contract a pull can pay through, and the RPC endpoint of
@@ -55,6 +59,8 @@ pub struct ChainConfig {
     /// Whether [`ChainConfig::verify`] passed. Clones share it, so a config
     /// handed to several entry points reads each RPC's chain id once.
     verified: Verified,
+    /// The origins read lately, by namespace. Clones share it.
+    pub(crate) origins: crate::origins::OriginLookup,
 }
 
 /// The outcome of [`ChainConfig::verify`], shared by every clone of one
@@ -99,6 +105,7 @@ impl ChainConfig {
             governance,
             payment_pools,
             verified: Verified::default(),
+            origins: crate::origins::OriginLookup::default(),
         })
     }
 
@@ -160,6 +167,17 @@ impl ChainConfig {
             )?;
         }
         Ok(())
+    }
+
+    /// Whether a fetch of `namespace_id` asks the namespace's origins once no
+    /// participating node serves it (ADR 012 § Origin fallback): it names a
+    /// namespace, `discovery` pins no node, and
+    /// [`GovernanceChain::origin_assignment`] is set.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn asks_origins(&self, namespace_id: [u8; 32], discovery: &DiscoveryOptions) -> bool {
+        self.governance.origin_assignment.is_some()
+            && crate::origins::wanted(namespace_id, discovery.pinned.is_some())
     }
 
     /// The first configured payment pool: the pool a node with no

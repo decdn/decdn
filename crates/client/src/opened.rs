@@ -215,14 +215,15 @@ impl OpenedStream {
     /// Adopt the stream as a paid pull on `ctx`'s lane, paying through
     /// `ledger`. The answer was verified when the stream opened; this checks
     /// what the payer decides: the refusal, the rate ceiling
-    /// `max_rate_per_mb` (`0` for none), and the cap `max_blob_size_bytes`
+    /// `max_rate_per_mb`, and the cap `max_blob_size_bytes`
     /// (`0` for none) on the stream's wire. Nothing is paid before the checks
     /// pass. `deadlines` sets the pull's throughput floor.
     ///
     /// # Errors
     ///
     /// - [`UpstreamRefused`] for a signed refusal;
-    /// - [`crate::RateAboveCeiling`] for a quote above `max_rate_per_mb`;
+    /// - [`crate::RateAboveCeiling`] for a quote above `max_rate_per_mb`, in an
+    ///   answer that serves or in an `Unfunded` refusal;
     /// - [`crate::ResumeOffsetPastEnd`] or a range-alignment fault for a span
     ///   past the proven size;
     /// - [`BlobTooLarge`] for a stream whose wire runs past the cap;
@@ -292,6 +293,14 @@ impl OpenedStream {
             ..
         } = self;
         let Some(proven) = proven_size.filter(|_| resp.body.ok) else {
+            // No top-up makes the payer buy above its limit, so the price comes
+            // before the node's request for funds.
+            if matches!(
+                resp_ext.error(),
+                Some(decdn_protocol::client::StreamError::Unfunded)
+            ) {
+                rate_ceiling.within_limit(resp.body.rate_per_mb)?;
+            }
             return Err(UpstreamRefused::open(resp, &resp_ext));
         };
         // A quote above the lane's ceiling is refused unpaid.

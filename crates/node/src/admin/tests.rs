@@ -1472,6 +1472,38 @@ async fn bind_accepts_loopback_and_warns_on_non_loopback() {
     drop(listener);
 }
 
+/// Each start writes a new token, and a daemon that cannot have the port
+/// leaves the token of the one that holds it in place.
+#[tokio::test]
+async fn each_bind_writes_a_new_token_and_a_refused_bind_writes_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = AdminToken::path_in(dir.path());
+    let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
+
+    let (first, first_token) = bind_with_token(any_port, dir.path()).unwrap();
+    assert_eq!(AdminToken::read_from(&path).unwrap(), first_token);
+
+    let held = first.local_addr().unwrap();
+    bind_with_token(held, dir.path()).expect_err("the port is held");
+    assert_eq!(AdminToken::read_from(&path).unwrap(), first_token);
+
+    drop(first);
+    let (_second, second_token) = bind_with_token(any_port, dir.path()).unwrap();
+    assert_ne!(second_token, first_token);
+    assert_eq!(AdminToken::read_from(&path).unwrap(), second_token);
+}
+
+/// A daemon that cannot write its token does not start: no CLI could reach
+/// it.
+#[tokio::test]
+async fn a_token_that_cannot_be_written_fails_the_bind() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let err = bind_with_token(SocketAddr::from(([127, 0, 0, 1], 0)), &missing)
+        .expect_err("no directory to write to");
+    assert!(format!("{err:#}").contains("admin RPC's token"), "{err:#}");
+}
+
 /// `unredeemed_micro_usdc` is `owed − paid_cumulative`, saturating at 0 when a
 /// replayed watermark exceeds the claim, and never above the outstanding
 /// figure.
@@ -1563,10 +1595,9 @@ mod earnings {
         )
     }
 
-    /// Each pool gets its own settled sum and its pending protocol share; a
-    /// pool whose share read failed reports none.
+    /// Each pool gets its own settled sum, and the totals span every pool.
     #[test]
-    fn each_pool_reports_its_settlements_and_protocol_share() {
+    fn each_pool_reports_its_settlements() {
         let first = decdn_incentive::Deployment {
             chain_id: 31_337,
             payment_pool: Address::repeat_byte(0x9c),
@@ -1579,9 +1610,6 @@ mod earnings {
         other.deployment = second;
         let mut all = rows();
         all.push(other);
-        let share = ProtocolShare {
-            pending_micro_usdc: 30,
-        };
         let resp = build_earnings_response(
             &all,
             &[],
@@ -1590,7 +1618,7 @@ mod earnings {
             None,
             &[RedeemSchedule::default()],
             STARTED,
-            &[(first, Some(share.clone())), (second, None)],
+            &[first, second],
         );
         let pools: Vec<_> = resp
             .pools
@@ -1601,7 +1629,6 @@ mod earnings {
                     p.settled.settlements,
                     p.settled.net_micro_usdc,
                     p.settled.gross_micro_usdc,
-                    p.protocol_share.clone(),
                 )
             })
             .collect();
@@ -1612,15 +1639,13 @@ mod earnings {
                     "eip155:31337:0x9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c",
                     3,
                     70,
-                    140,
-                    Some(share)
+                    140
                 ),
                 (
                     "eip155:421614:0x9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d",
                     1,
                     5,
-                    9,
-                    None
+                    9
                 ),
             ]
         );

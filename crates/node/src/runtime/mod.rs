@@ -914,9 +914,8 @@ struct ChainHandlers<P: Provider + Clone + 'static> {
     /// cache, then its own `getPool` reads (never the serve path's
     /// negative-caching resolver).
     admin_pools: Vec<admin::AdminPool>,
-    /// Per pool, the reader of the operator's pending protocol share for
-    /// `admin_v1_earnings`.
-    earnings_pools: Vec<admin::EarningsPool>,
+    /// The pools `admin_v1_earnings` reports, in configuration order.
+    earnings_pools: Vec<decdn_incentive::Deployment>,
     blacklist_ready_rx: oneshot::Receiver<crate::blacklist_watcher::InitialSyncResult>,
     /// Bring-up node-id binding self-check (#1034), carried through to
     /// `AdminState` so `admin_v1_health` can report it. A plain value, not a
@@ -1317,15 +1316,7 @@ async fn build_chain_and_handlers(
                 ))),
             ),
         });
-        earnings_pools.push(admin::EarningsPool {
-            deployment: pool.deployment,
-            share: Some(Arc::new(admin::protocol_share::ChainProtocolShare::new(
-                decdn_incentive::payment_pool::PaymentPool::new(
-                    pool.deployment.payment_pool,
-                    wallet_provider.clone(),
-                ),
-            ))),
-        });
+        earnings_pools.push(pool.deployment);
         let mut route = crate::handlers::client::PoolRoute::new(pool.deployment, pool.lane_store());
         route.pool_view =
             Some(Arc::clone(&resolving_pool_view) as Arc<dyn crate::pool_view::PoolView>);
@@ -2012,10 +2003,14 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     // Admin HTTP surface (`appendix-binaries.md` § Admin surface). Bind here so startup fails fast on a port
     // collision rather than after side-effectful subscriptions have
     // registered. The `serve` task itself is spawned later, once the rest of
-    // the runtime state it reads is wired.
+    // the runtime state it reads is wired. The bind also puts this start's
+    // token in the data directory, for the CLI to read.
     let admin_listener = if let Some(admin_port) = cfg.observability.admin_port {
         let admin_addr = std::net::SocketAddr::from(([127, 0, 0, 1], admin_port));
-        Some(admin::bind(admin_addr).context("failed to bind admin listener")?)
+        Some(
+            admin::bind_with_token(admin_addr, &cfg.identity.data_dir)
+                .context("failed to start the admin listener")?,
+        )
     } else {
         tracing::info!("admin server disabled (observability.admin_port = 0)");
         None
@@ -2206,7 +2201,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     // Spawn the admin serve task with the full state. Bind happened
     // earlier (see `admin_listener` above) so a port collision would
     // have failed startup before any side-effectful subscribes ran.
-    let admin_stop_tx = if let Some(listener) = admin_listener {
+    let admin_stop_tx = if let Some((listener, token)) = admin_listener {
         let (tx, rx) = oneshot::channel::<()>();
         // Build the reload hook only when a config file path was passed
         // (CLI-only invocation has nothing on disk to re-read). The
@@ -2285,7 +2280,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         // `decdn setup` sees `registry_active` flip without a restart.
         .with_participating_set(Arc::clone(&ch.participating_set));
         tasks.spawn(async move {
-            if let Err(err) = admin::serve(listener, state, rx).await {
+            if let Err(err) = admin::serve(listener, state, token, rx).await {
                 tracing::error!(error = %err, "admin server exited with error");
             }
         });
@@ -3865,8 +3860,7 @@ const DEPLOYMENT_PREFLIGHT_BUDGET: Duration = Duration::from_mins(1);
 /// configured address must have code, and that code must answer
 /// `PaymentPool.operatorBps()` and `PaymentPool.sweepDomain()` — a
 /// code-presence check alone would pass a sibling contract pasted from a
-/// deploy manifest (`OperatorRegistry`, `FeeRouter`, `CctpSweepReceiver`, the USDC
-/// token), and that is the likeliest wrong-address typo. The two views are the
+/// deploy manifest (`OperatorRegistry`, `FeeRouter`, the USDC token), and that is the likeliest wrong-address typo. The two views are the
 /// probe because only a `PaymentPool` declares them. The
 /// `deployment_preflight_guard` e2e boots against every contract in the deploy
 /// manifest to catch a collision. Runs BEFORE the lane store opens, so a typo

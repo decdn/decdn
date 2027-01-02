@@ -1258,3 +1258,167 @@ fn lane_salt_is_written_once() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// The write-probe table's name and key are frozen on-disk identifiers, as the
+/// other tables' are.
+#[test]
+fn write_probe_table_is_frozen() {
+    use redb::TableHandle;
+    assert_eq!(WRITE_PROBE_TABLE.name(), "buyer_write_probe_v1");
+    assert_eq!(WRITE_PROBE_KEY, "probes");
+}
+
+/// How many probes `db` committed.
+fn probes(db: &Database) -> anyhow::Result<Option<u64>> {
+    let table = db.begin_read()?.open_table(WRITE_PROBE_TABLE)?;
+    Ok(table.get(WRITE_PROBE_KEY)?.map(|guard| guard.value()))
+}
+
+/// Each `confirm_writable` commits a changed value, so no probe is a commit
+/// with nothing to write, and it leaves the pool rows and the owner index as
+/// they are.
+#[test]
+fn confirm_writable_commits_a_change_and_no_row() -> anyhow::Result<()> {
+    let (_dir, db) = db()?;
+    let table = tbl(&db);
+    table.confirm_writable()?;
+    anyhow::ensure!(probes(&db)? == Some(1), "the first probe committed");
+    anyhow::ensure!(table.load_all()? == BuyerLoad::default(), "no row appears");
+
+    let row = sample_state();
+    table.record(&row)?;
+    table.confirm_writable()?;
+    anyhow::ensure!(probes(&db)? == Some(2), "the second probe committed");
+    anyhow::ensure!(
+        table.get_by_owner(DEPLOYMENT, row.owner)? == Some(row),
+        "the row is unchanged"
+    );
+    Ok(())
+}
+
+/// A `redb` backend in memory that refuses every write once `full` is set, as
+/// a full disk does. Reads keep answering.
+#[derive(Debug)]
+struct FillingBackend {
+    inner: redb::backends::InMemoryBackend,
+    full: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FillingBackend {
+    fn refuse_if_full(&self) -> Result<(), redb::BackendError> {
+        if self.full.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
+        }
+        Ok(())
+    }
+}
+
+impl redb::StorageBackend for FillingBackend {
+    fn len(&self) -> Result<u64, redb::BackendError> {
+        self.inner.len()
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
+        self.inner.read(offset, out)
+    }
+    fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
+        self.refuse_if_full()?;
+        self.inner.set_len(len)
+    }
+    fn sync_data(&self) -> Result<(), redb::BackendError> {
+        self.refuse_if_full()?;
+        self.inner.sync_data()
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
+        self.refuse_if_full()?;
+        self.inner.write(offset, data)
+    }
+}
+
+/// A `redb` database on a [`FillingBackend`], and the switch that fills it.
+fn filling_db() -> anyhow::Result<(Database, std::sync::Arc<std::sync::atomic::AtomicBool>)> {
+    let full = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let db = Database::builder().create_with_backend(FillingBackend {
+        inner: redb::backends::InMemoryBackend::new(),
+        full: std::sync::Arc::clone(&full),
+    })?;
+    Ok((db, full))
+}
+
+/// An `add_deposit` of zero is the first write on a disk that is full, and it
+/// fails: it reaches the disk although the row does not change.
+#[test]
+fn a_zero_credit_alone_fails_on_a_full_disk() -> anyhow::Result<()> {
+    let (db, full) = filling_db()?;
+    let table = tbl(&db);
+    let row = sample_state();
+    table.record(&row)?;
+    full.store(true, std::sync::atomic::Ordering::SeqCst);
+    anyhow::ensure!(matches!(
+        table.add_deposit(DEPLOYMENT, row.owner, row.pool_id, U256::ZERO),
+        Err(StoreError::Backend(_))
+    ));
+    Ok(())
+}
+
+/// A file whose pool table or owner index does not open could not record an
+/// opened pool, so `confirm_writable` fails on it and commits no probe.
+#[test]
+fn confirm_writable_fails_when_a_pool_table_does_not_open() -> anyhow::Result<()> {
+    use redb::TableHandle;
+
+    for name in [BUYER_POOL_TABLE.name(), BUYER_OWNER_INDEX_TABLE.name()] {
+        let (_dir, db) = db()?;
+        // The same name with other types: `redb` refuses to open it as ours.
+        let other: TableDefinition<'_, u64, u64> = TableDefinition::new(name);
+        let write_txn = db.begin_write()?;
+        write_txn.open_table(other)?.insert(1, 1)?;
+        write_txn.commit()?;
+        anyhow::ensure!(
+            matches!(tbl(&db).confirm_writable(), Err(StoreError::Backend(_))),
+            "{name}: the probe must fail"
+        );
+        anyhow::ensure!(
+            matches!(
+                db.begin_read()?.open_table(WRITE_PROBE_TABLE),
+                Err(redb::TableError::TableDoesNotExist(_))
+            ),
+            "{name}: nothing was committed"
+        );
+    }
+    Ok(())
+}
+
+/// On a disk that fills up, reads keep answering with the last committed row
+/// while both writes a caller checks before it sends a transaction fail:
+/// `confirm_writable`, and an `add_deposit` of zero. They keep failing after
+/// space returns, until the file is opened again, so a caller that checks
+/// before each send sends nothing in between.
+#[test]
+fn a_full_disk_fails_the_writes_that_precede_a_send() -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let (db, full) = filling_db()?;
+    let table = tbl(&db);
+    let row = sample_state();
+    table.record(&row)?;
+
+    for is_full in [true, false] {
+        full.store(is_full, Ordering::SeqCst);
+        anyhow::ensure!(
+            matches!(table.confirm_writable(), Err(StoreError::Backend(_))),
+            "full={is_full}: the probe must fail"
+        );
+        anyhow::ensure!(
+            matches!(
+                table.add_deposit(DEPLOYMENT, row.owner, row.pool_id, U256::ZERO),
+                Err(StoreError::Backend(_))
+            ),
+            "full={is_full}: a zero credit must fail"
+        );
+        anyhow::ensure!(
+            table.get_by_owner(DEPLOYMENT, row.owner)?.as_ref() == Some(&row),
+            "full={is_full}: the committed row still reads"
+        );
+    }
+    Ok(())
+}

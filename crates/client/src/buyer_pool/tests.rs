@@ -1,7 +1,7 @@
 use super::{
     AllowanceShortfall, EscrowUnconfirmed, EscrowUntracked, LOW_WATER_DIVISOR, NonceFloor,
-    OpenUnconfirmed, OwnedPayer, PaymentPool, TopUpUnconfirmed, UnconfirmedEscrows, approval_floor,
-    approve_decision, ensure_allowance, escrowed_but_untracked, floored_nonce,
+    OpenUnconfirmed, OwnedPayer, PaymentPool, PoolNotOpen, TopUpUnconfirmed, UnconfirmedEscrows,
+    approval_floor, approve_decision, ensure_allowance, escrowed_but_untracked, floored_nonce,
     grade_deposit_credit, issue_self_capability, open_pool, pool_accepts_funds, recovery_amount,
     refill_amount, self_owned_lane_ctx, send_open_pool, send_top_up_at, top_up,
     top_up_unless_ended, topped_up_from_receipt,
@@ -1686,6 +1686,43 @@ fn progress_write_advances_past_the_seed() {
     assert_eq!(
         super::ProgressWrite::of(&progress),
         Some(super::ProgressWrite::new(lane_progress(600, 65)))
+    );
+}
+
+/// A `topUp` that reverts `PoolNotOpen` carries the [`PoolNotOpen`] marker, and
+/// its error names the revert: the marker alone says only that the pool accepts
+/// no funds.
+#[tokio::test]
+async fn a_refused_top_up_names_the_revert() {
+    use alloy::sol_types::SolError;
+
+    let revert = decdn_incentive::pool_open_error::PoolNotOpen::SELECTOR;
+    let asserter = alloy::providers::mock::Asserter::new();
+    asserter.push_failure(
+        serde_json::from_value::<alloy_json_rpc::ErrorPayload>(serde_json::json!({
+            "code": 3,
+            "message": "execution reverted",
+            "data": alloy::primitives::hex::encode_prefixed(revert),
+        }))
+        .unwrap(),
+    );
+    let contract = mocked_pool(asserter);
+    let err = send_top_up_at(
+        &contract,
+        Address::repeat_byte(1),
+        B256::repeat_byte(2),
+        U256::from(5u64),
+        7,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.downcast_ref::<PoolNotOpen>().is_some(), "{err:#}");
+    let text = format!("{err:#}");
+    assert!(
+        text.starts_with(
+            "the pool accepts no funds: topUp reverted PoolNotOpen: re-send topUp at nonce 7: "
+        ),
+        "{text}"
     );
 }
 

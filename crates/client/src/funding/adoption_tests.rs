@@ -2395,6 +2395,7 @@ async fn delegated_ctx(
         rpc_url: "http://config:8545".to_string(),
         chain_id: DEPLOYMENT.chain_id,
         operator_registry: Address::repeat_byte(0x44),
+        origin_assignment: None,
     };
     let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
         .relay_mode(iroh::RelayMode::Disabled)
@@ -2482,6 +2483,9 @@ impl BuyerPoolStore for UnreadableDelegateLanes {
         additional: U256,
     ) -> Result<decdn_incentive::DepositOutcome, decdn_incentive::StoreError> {
         self.0.add_deposit(d, owner, pool_id, additional)
+    }
+    fn confirm_writable(&self) -> Result<(), decdn_incentive::StoreError> {
+        self.0.confirm_writable()
     }
     fn delegate_lanes(
         &self,
@@ -3179,6 +3183,10 @@ impl BuyerPoolStore for StoreFaults {
                 credited
             }
         }
+    }
+    fn confirm_writable(&self) -> Result<(), decdn_incentive::StoreError> {
+        self.note_write();
+        self.inner.confirm_writable()
     }
     fn delegate_lanes(
         &self,

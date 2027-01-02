@@ -9,7 +9,7 @@ use decdn_common::cli::PoolAssignArgs;
 use decdn_incentive::{Capability, CapabilityGrant, Deployment, PoolId};
 
 use super::super::gateway::RegisterRequest;
-use super::super::gateway::scope::{Scope, SignedScope, check_hosts, scope_domain};
+use super::super::gateway::terms::{Hosts, Limits, SignedTerms, check_hosts, terms_domain};
 use super::parse_pool_id;
 
 /// The terms of every capability one `assign` signs, the delegate key and the
@@ -20,14 +20,12 @@ pub(super) struct Terms {
     pub(super) pool_id: PoolId,
     /// The capability's cap, in micro-USDC.
     pub(super) cap: u64,
-    /// The hosts its scope names; empty for no host scope.
+    /// The hosts it pays for; empty when the flags name none.
     pub(super) hosts: Vec<String>,
     /// Whether it pays for any content.
     any_host: bool,
-    /// The largest object it pays for, in MiB.
-    max_blob_mb: Option<u64>,
-    /// The size in MiB above which it pays only for a cleared client.
-    challenge_above_mb: Option<u64>,
+    /// Its size limits.
+    limits: Limits,
 }
 
 /// A capability signed for one delegate key.
@@ -57,8 +55,10 @@ impl Terms {
             cap: args.cap_micro_usdc,
             hosts: args.hosts.clone(),
             any_host: args.any_host,
-            max_blob_mb: args.max_blob_mb,
-            challenge_above_mb: args.challenge_above_mb,
+            limits: Limits {
+                max_blob_mb: args.max_blob_mb,
+                challenge_above_mb: args.challenge_above_mb,
+            },
         })
     }
 
@@ -78,13 +78,14 @@ impl Terms {
         expiry: u64,
     ) -> anyhow::Result<Issued> {
         let domain = deployment.voucher_domain();
-        let signed = Capability {
+        let capability = Capability {
             signer: delegate,
             spending_cap: self.cap,
             pool_id: self.pool_id,
             expiry,
-        }
-        .sign(keystore, &domain)?;
+        };
+        let capability_hash = capability.signing_hash(&domain);
+        let signed = capability.sign(keystore, &domain)?;
         let token = CapabilityGrant::from_signed_capability(&signed).to_token();
         // The key the node will recover from the token is the keystore that
         // just signed it, so decoding the token doubles as a codec round-trip
@@ -95,32 +96,28 @@ impl Terms {
             .map_err(|e| {
                 anyhow::anyhow!("re-recovering the owner from the fresh token failed: {e}")
             })?;
-        let scope = if self.any_host {
-            Some(Scope::Any)
+        let hosts = if self.any_host {
+            Some(Hosts::Any)
         } else if self.hosts.is_empty() {
             None
         } else {
-            let domain = scope_domain(deployment.chain_id, deployment.payment_pool);
-            Some(Scope::Hosts(
-                SignedScope::sign(
-                    keystore,
-                    delegate,
-                    self.pool_id,
-                    self.hosts.clone(),
-                    &domain,
-                )
-                .context("sign the capability's scope")?,
-            ))
+            Some(Hosts::Named(self.hosts.clone()))
         };
+        let domain = terms_domain(deployment.chain_id, deployment.payment_pool);
+        let registration = hosts
+            .map(|hosts| {
+                SignedTerms::sign(keystore, capability_hash, hosts, self.limits, &domain)
+                    .context("sign the capability's terms")
+                    .map(|terms| RegisterRequest {
+                        capability: token.clone(),
+                        terms,
+                    })
+            })
+            .transpose()?;
         Ok(Issued {
-            registration: scope.map(|scope| RegisterRequest {
-                capability: token.clone(),
-                scope,
-                max_blob_mb: self.max_blob_mb,
-                challenge_above_mb: self.challenge_above_mb,
-            }),
             token,
             signed_by,
+            registration,
         })
     }
 }

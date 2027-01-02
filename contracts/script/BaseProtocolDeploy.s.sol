@@ -13,9 +13,6 @@ import { FeeRouter } from "../src/FeeRouter.sol";
 import { ContentBlacklist } from "../src/ContentBlacklist.sol";
 import { PublisherRegistry } from "../src/PublisherRegistry.sol";
 import { DecdnGovernor } from "../src/DecdnGovernor.sol";
-import { CctpSweepReceiver } from "../src/CctpSweepReceiver.sol";
-import { IMessageTransmitterV2 } from "../src/interfaces/ICctpV2.sol";
-import { IFeeRouter } from "../src/interfaces/IFeeRouter.sol";
 import { IOperatorRegistry } from "../src/interfaces/IOperatorRegistry.sol";
 import { OriginAssignment } from "../src/OriginAssignment.sol";
 import { ManualVettingPolicy } from "../src/ManualVettingPolicy.sol";
@@ -53,9 +50,9 @@ import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistr
 ///                                         of every target.
 ///           2. `_deployTargets`         — Token or BetaToken, OperatorRegistry,
 ///                                         FeeRouter (paying the fee recipient),
-///                                         CctpSweepReceiver, ContentBlacklist,
-///                                         PublisherRegistry, ManualVettingPolicy,
-///                                         OriginAssignment. Deployer is admin of
+///                                         ContentBlacklist, PublisherRegistry,
+///                                         ManualVettingPolicy, OriginAssignment.
+///                                         Deployer is admin of
 ///                                         every AccessControl-bearing target.
 ///                                         This is the governance-chain set; each
 ///                                         payment chain deploys its PaymentPool
@@ -86,9 +83,7 @@ import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistr
 ///                                          last role op per target, and reversing
 ///                                          the GOVERNANCE_ROLE grant/revoke strands
 ///                                          the contract ungoverned mid-tx.
-///           6. `_assertNoBackDoors`      — reverts if the immutable payment path
-///                                          (`CctpSweepReceiver.feeRouter →
-///                                          FeeRouter → OperatorRegistry`) or the
+///           6. `_assertNoBackDoors`      — reverts if the router's USDC or its
 ///                                          fee recipient is mis-wired, if the
 ///                                          deployer still holds
 ///                                          GOVERNANCE_ROLE (or, when it is not the
@@ -138,7 +133,7 @@ abstract contract BaseProtocolDeploy is Script {
         address initialTokenHolder;
         // Deploy a `BetaToken` (the closed beta) instead of `Token`.
         bool betaToken;
-        // The address `FeeRouter` pays every deposit (ADR 016 § Contract:
+        // The address `FeeRouter` pays every fee (ADR 016 § Contract:
         // FeeRouter). Required, and never the TimelockController this
         // script deploys.
         address feeRecipient;
@@ -166,9 +161,6 @@ abstract contract BaseProtocolDeploy is Script {
         // (keccak256 of the shipped TERMS.md). The foundation swaps it post-deploy
         // via OperatorRegistry.setCurrentTermsHash.
         bytes32 currentTermsHash;
-        // Governance-chain CCTP V2 contracts the `CctpSweepReceiver` binds.
-        IMessageTransmitterV2 cctpMessageTransmitter;
-        address cctpTokenMessenger;
     }
 
     struct Deployment {
@@ -179,7 +171,6 @@ abstract contract BaseProtocolDeploy is Script {
         PublisherRegistry registry;
         TimelockController timelock;
         DecdnGovernor governor;
-        CctpSweepReceiver sweepReceiver;
         OriginAssignment originAssignment;
         ManualVettingPolicy vettingPolicy;
     }
@@ -273,7 +264,7 @@ abstract contract BaseProtocolDeploy is Script {
     ///         no live pauser or no namespace suspension.
     error PeerRoleNotWired(address target, bytes32 role, address grantee);
     /// @notice Post-deploy invariant — an address binding (such as
-    ///         `OriginAssignment.vettingPolicy` or `CctpSweepReceiver.feeRouter`)
+    ///         `OriginAssignment.vettingPolicy` or `FeeRouter.usdc`)
     ///         does not match the intended deployment target. Catches a setter or
     ///         constructor binding error that would silently leave a security
     ///         check unwired.
@@ -352,7 +343,7 @@ abstract contract BaseProtocolDeploy is Script {
         if (cfg.betaToken && cfg.initialTokenHolder != cfg.deployer) {
             revert BetaDistributorNotDeployer(cfg.initialTokenHolder);
         }
-        // No protocol contract holds the service fee (ADR 009 § Other protocol
+        // The service fee never rests with governance (ADR 009 § Other protocol
         // parameters). An ordinary proposal could spend fees the Timelock
         // held, below the sensitive bar a fee-recipient change carries.
         if (cfg.feeRecipient == address(0)) revert FeeRecipientRequired();
@@ -368,17 +359,6 @@ abstract contract BaseProtocolDeploy is Script {
         if (cfg.betaToken) BetaToken(address(d.token)).setRegistry(address(d.operatorRegistry));
 
         d.router = new FeeRouter({ usdc_: cfg.usdc, feeRecipient_: cfg.feeRecipient, admin: cfg.deployer });
-
-        // CctpSweepReceiver (ADR 016 § Bridge adapters): the CCTP V2 adapter
-        // every payment-chain PaymentPool sweeps to. Stateless, no roles.
-        if (address(cfg.cctpMessageTransmitter) == address(0)) revert ZeroAddress("cctpMessageTransmitter");
-        if (cfg.cctpTokenMessenger == address(0)) revert ZeroAddress("cctpTokenMessenger");
-        d.sweepReceiver = new CctpSweepReceiver({
-            usdc_: cfg.usdc,
-            messageTransmitter_: cfg.cctpMessageTransmitter,
-            tokenMessenger_: cfg.cctpTokenMessenger,
-            feeRouter_: IFeeRouter(address(d.router))
-        });
 
         // PublisherRegistry — consumed by `OriginAssignment` below, which binds
         // it as a constructor immutable. Needs only `admin`.
@@ -589,13 +569,13 @@ abstract contract BaseProtocolDeploy is Script {
         IAccessControl[6] memory targets = _governedTargets(d);
         address tl = address(d.timelock);
 
-        // The immutable payment path: every CCTP sweep lands through the
-        // receiver into this router, which pays the named fee recipient. Each
-        // pointer is immutable except the recipient, which only a sensitive
-        // proposal moves. Every payment chain's `PaymentPool.sweepRecipient`
-        // names the receiver (`DeployPaymentPool` checks it against this
-        // deploy's manifest, `GOV_MANIFEST`).
-        _requireBinding(address(d.sweepReceiver), address(d.router), address(d.sweepReceiver.feeRouter()));
+        // The payment path: every sweep mints USDC to this router, which
+        // forwards it to the named fee recipient. The router's token is
+        // immutable, and only a sensitive proposal moves the recipient. Every
+        // payment chain's `PaymentPool.sweepRecipient` names the router
+        // (`DeployPaymentPool` checks it against this deploy's manifest,
+        // `GOV_MANIFEST`).
+        _requireBinding(address(d.router), address(cfg.usdc), address(d.router.usdc()));
         _requireBinding(address(d.router), cfg.feeRecipient, d.router.feeRecipient());
         _requireBinding(address(d.governor), address(d.operatorRegistry), address(d.governor.operatorRegistry()));
         _requireBinding(address(d.operatorRegistry), address(d.token), address(d.operatorRegistry.token()));
@@ -666,7 +646,7 @@ abstract contract BaseProtocolDeploy is Script {
     // `_assertNoBackDoors` covers only the GOVERNANCE_ROLE/DEFAULT_ADMIN_ROLE
     // handoff. The peer grants and address bindings wired in `_wireCrossContractRoles`
     // are security-critical (the namespace suspension, the live pausers, the
-    // vetting-policy binding, the receiver's router binding) yet none are reverting:
+    // vetting-policy binding, the router's USDC binding) yet none are reverting:
     // OZ `grantRole` to the wrong address is a silent no-op of the intended
     // property. This phase re-reads each one so a dropped or mis-targeted grant
     // fails the deploy loudly instead of shipping a half-wired protocol.

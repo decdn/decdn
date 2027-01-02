@@ -12,8 +12,7 @@
 //! settlement USDC. Each boot exits nonzero with the matching verdict. The
 //! sweep also pins that the identity probe
 //! (`operatorBps()` and `sweepDomain()`) tells `PaymentPool` apart from every
-//! sibling, the `FeeRouter` and the `CctpSweepReceiver` the pool's sweeps reach
-//! included. With the config reverted, the node boots on the original
+//! sibling, the `FeeRouter` the pool's sweeps reach included. With the config reverted, the node boots on the original
 //! deployment and the same pool session pays for and redeems another blob.
 //!
 //! Gated behind the `anvil-e2e` feature (off by default). Requires `anvil` +
@@ -138,15 +137,12 @@ async fn run() -> anyhow::Result<()> {
         .cloned()
         .collect();
     siblings.push(("USDC".to_string(), chain.usdc()));
-    // The settlement contracts nearest the pool are the likeliest typo; a
-    // renamed manifest key must not drop them from the sweep silently.
-    for must_cover in ["FeeRouter", "CctpSweepReceiver"] {
-        anyhow::ensure!(
-            siblings.iter().any(|(name, _)| name == must_cover),
-            "the deploy manifest lists no {must_cover}; the sweep would not cover it: \
-             {siblings:?}"
-        );
-    }
+    // The router is the contract nearest the pool and the likeliest typo; a
+    // renamed manifest key must not drop it from the sweep silently.
+    anyhow::ensure!(
+        siblings.iter().any(|(name, _)| name == "FeeRouter"),
+        "the deploy manifest lists no FeeRouter; the sweep would not cover it: {siblings:?}"
+    );
     for (name, sibling) in siblings {
         node.set_payment_pool_address(sibling)?;
         let status = node

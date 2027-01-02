@@ -11,11 +11,16 @@
 //! the fetch ends when every known source declined it, or on a unanimous
 //! verdict after a fresh discovery found nothing new: every known source is
 //! priced out (funding needed), or every one says it does not hold the blob,
-//! declined it, or is barred from the only work left (not-found).
+//! declined it, or is barred from the only work left (not-found). When no known
+//! source can serve and one above the payer's price limit may have the blob, the
+//! fetch ends with its price ([`crate::PriceAboveLimit`]) instead, after at most
+//! two looks.
 //!
 //! A node that answered discovery with `NotFound` or `Unfunded` while another
-//! node holds the blob is a standby ([`Holder::standby`]): a source that
-//! starts only when no holder can.
+//! node within the price limit holds the blob is a standby ([`SourceRole::Standby`]): a source that
+//! starts only when no holder can. An origin of the blob's namespace
+//! ([`SourceRole::Origin`]) starts only when no node can, and a fetch that can
+//! ask origins does not end before it asked them.
 //!
 //! The state is synchronous. The acquire loop runs the `connect` and `discover`
 //! futures itself, so lanes keep streaming while a lane builds or discovery
@@ -60,7 +65,7 @@ pub struct Holder {
     /// `None` for the whole blob.
     pub coverage: Option<Coverage>,
     /// The holder's place in the start order: lower starts first, among the
-    /// ordinary sources and among the standbys ([`Self::standby`]). The caller
+    /// ordinary sources and among the standbys ([`SourceRole::Standby`]). The caller
     /// ranks: the CLI passes the measured round-trip time in milliseconds,
     /// raised where needed so the holders start in failover order, and the
     /// node passes its admission order: the handshake's holder first, then
@@ -74,18 +79,41 @@ pub struct Holder {
     /// barring it from pull-through (outside it), each for a while. A provider discovery did not report as a holder (a
     /// pull-through or proxy-warming target) counts as absent after
     /// [`ABSENT_AFTER_NOT_FOUND`] such answers with no verified byte between
-    /// them.
+    /// them. On a provider above the payer's price limit ([`Self::over_limit`]),
+    /// `false` says that its answer names no block of the blob, so its price
+    /// gets the payer nothing.
     pub discovered_holder: bool,
-    /// Whether the provider is a standby: a node whose answer names no block of
-    /// the blob (`NotFound`, or `Unfunded`, which does not say), known beside a
-    /// node that holds it. It serves by pull-through, which makes one more
-    /// copy, so it starts only when no other source runs, builds, can start,
-    /// or waits for a stream permit, a build retry or funds, one standby at a
-    /// time (ADR 039 § Failure handling). Once started it is paid as any
-    /// source is. A later answer that makes the provider an ordinary source
-    /// replaces its standby record, and a standby record never replaces an
-    /// ordinary one.
-    pub standby: bool,
+    /// What the provider is to the fetch, which says when it may start.
+    pub role: SourceRole,
+    /// The price a discovery answer of this provider signed, when it is above
+    /// the payer's limit: a source the fetch knows and never pays. It starts
+    /// only after a later discovery answer within the limit. Once every source
+    /// has left, the fetch names the lowest such price of those that may have
+    /// the blob ([`crate::PriceAboveLimit`]).
+    pub over_limit: Option<crate::PriceAboveLimit>,
+}
+
+/// What a source is to the fetch: the order in which the set starts it (ADR
+/// 039 § Failure handling, ADR 012 § Origin fallback).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceRole {
+    /// An ordinary node: it starts first.
+    Node,
+    /// A node whose answer names no block of the blob (`NotFound`, or
+    /// `Unfunded`, which does not say), known beside a node that holds it. It
+    /// serves by pull-through, which makes one more copy, so it starts only
+    /// when no other node runs, builds, can start, or waits for a stream
+    /// permit or a build retry, one standby at a time. A node that waits for
+    /// funds holds it back too, once the fetch can add them. Once started it
+    /// is paid as any source is. A later answer that makes the provider a
+    /// [`Self::Node`] replaces this record, and a standby record never
+    /// replaces another one.
+    Standby,
+    /// An origin of the blob's namespace, asked because no participating node
+    /// serves the blob. It starts only while no node can take the work, a
+    /// standby included. An operator the fetch already knows as a node stays
+    /// one.
+    Origin,
 }
 
 /// The range a lane held when it faulted ([`SourceSet::record_fault`]).
@@ -128,9 +156,9 @@ pub struct LaneRange {
     pub past_end: bool,
     /// The range as the lane picked it holds a chunk outside the coverage of
     /// the lane: the lane took it for its node to serve that part by
-    /// pull-through, as a pending chunk no running lane covers or as a slow-victim steal's
-    /// tail. A `NotFound` for such a range from a discovered partial holder
-    /// counts toward barring that holder from pull-through
+    /// pull-through, as a pending chunk no running lane covers or as what a
+    /// slow source had left. A `NotFound` for such a range from a discovered
+    /// partial holder counts toward barring that holder from pull-through
     /// ([`SourceSet::no_pull_through`]).
     ///
     /// Only a lane built with measured coverage can hold an uncovered range.
@@ -155,6 +183,14 @@ pub const ABSENT_AFTER_NOT_FOUND: u32 = 3;
 /// block's count of covered refusals starts again.
 pub(crate) const PULL_THROUGH_BAR: Duration = crate::health::COOL_CAP;
 
+impl Holder {
+    /// Whether the provider is above the payer's price limit and lacks the blob:
+    /// no price gets the blob from it.
+    pub(crate) const fn misses_above_limit(&self) -> bool {
+        self.over_limit.is_some() && !self.discovered_holder
+    }
+}
+
 /// Where a [`SourceSet`] finds holders and builds their lanes.
 #[doc(hidden)]
 pub trait SourceProvider: Send + Sync {
@@ -163,6 +199,54 @@ pub trait SourceProvider: Send + Sync {
 
     /// Find the current holders of `hash` and open them.
     fn discover(&self, hash: [u8; 32]) -> SourceFuture<'_, Vec<Holder>>;
+
+    /// Whether the set may ask the origins of the blob's namespace once no
+    /// other source can serve it ([`Self::discover_origins`]). `false`, the
+    /// default, is a provider with no such fallback.
+    fn has_origins(&self) -> bool {
+        false
+    }
+
+    /// Find the origins of the blob's namespace and open them. The set takes
+    /// each returned holder as a [`SourceRole::Origin`]. Origins that were
+    /// asked and do not serve are an empty list. An error says that they could
+    /// not be asked: the set asks again after its next discovery.
+    fn discover_origins(&self, _hash: [u8; 32]) -> SourceFuture<'_, Vec<Holder>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// What a failed fetch says about the origins: what the last origin round
+    /// found, or why none ran. `None` adds nothing.
+    fn origins_note(&self) -> Option<crate::OriginsNote> {
+        None
+    }
+
+    /// Whether a node, or an origin, that the last completed round asked gave no
+    /// answer: a round of [`Self::discover`] or [`Self::discover_origins`] that
+    /// returned `Ok`. A round that returns before every asked node answered
+    /// leaves the rest to [`Self::arrivals`], and this says what those did once
+    /// that stream ends. Such a node may hold the blob at a price within the
+    /// payer's limit, so a fetch whose known sources are all above the limit
+    /// looks once more before it ends. `false`, the default, is a provider that
+    /// hears from every node it asks.
+    fn unheard(&self) -> bool {
+        false
+    }
+
+    /// What a price error says of the nodes that the last round of
+    /// [`Self::discover`] asked and that gave neither a price nor a miss, late
+    /// ones included. `None`, the default, adds nothing.
+    fn round_note(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether a source this provider found is paid through another payment
+    /// pool, in a pass of the fetch still to come. A set that no source can
+    /// serve then ends, so that pass starts. `false`, the default, is a
+    /// provider with one pass.
+    fn routed_elsewhere(&self) -> bool {
+        false
+    }
 
     /// Holders found after the set started, pushed as they are found. The
     /// stream ends when no more will come. The first open and the acquire loop
@@ -261,6 +345,30 @@ impl<P: SourceProvider> SourceProvider for &P {
         (**self).discover(hash)
     }
 
+    fn has_origins(&self) -> bool {
+        (**self).has_origins()
+    }
+
+    fn discover_origins(&self, hash: [u8; 32]) -> SourceFuture<'_, Vec<Holder>> {
+        (**self).discover_origins(hash)
+    }
+
+    fn origins_note(&self) -> Option<crate::OriginsNote> {
+        (**self).origins_note()
+    }
+
+    fn unheard(&self) -> bool {
+        (**self).unheard()
+    }
+
+    fn round_note(&self) -> Option<String> {
+        (**self).round_note()
+    }
+
+    fn routed_elsewhere(&self) -> bool {
+        (**self).routed_elsewhere()
+    }
+
     fn arrivals(&self) -> Option<SourceStream<'_, Holder>> {
         (**self).arrivals()
     }
@@ -313,16 +421,62 @@ pub enum DeclineReason {
     /// (`APP_ERR_TIMESTAMP_SKEW`): its clock and this machine's differ by more
     /// than 30 seconds.
     ClockSkew,
-    /// The node quoted a stream above its rate ceiling in this fetch: its
-    /// first verified quote, or the payer's `max_rate_per_mb`
-    /// ([`crate::RateCeiling`]). The client refused the stream unpaid.
-    RateAboveCeiling,
+    /// The node asks for more than the payer's price limit. The client refused
+    /// it unpaid, and a higher `max_rate_per_mb` admits it.
+    AboveLimit {
+        /// The price per MB the node signed.
+        quoted: u64,
+        /// The payer's price limit.
+        limit: u64,
+    },
+    /// The node quoted a stream above its first verified quote in this fetch,
+    /// though within the payer's price limit ([`crate::RateCeiling`]). The
+    /// client refused the stream unpaid. A new fetch takes the new price.
+    AboveFirstQuote {
+        /// The price per MB the node signed.
+        quoted: u64,
+        /// The node's first quote in the fetch.
+        first_quote: u64,
+    },
+}
+
+impl DeclineReason {
+    /// Why the client refused a stream with `refused`.
+    const fn of_rate(refused: &crate::RateAboveCeiling) -> Self {
+        let quoted = refused.quoted_rate_per_mb();
+        if refused.is_above_limit() {
+            Self::AboveLimit {
+                quoted,
+                limit: refused.ceiling_rate_per_mb(),
+            }
+        } else {
+            Self::AboveFirstQuote {
+                quoted,
+                first_quote: refused.ceiling_rate_per_mb(),
+            }
+        }
+    }
+
+    /// The price of a node above the payer's limit.
+    const fn above_limit(self) -> Option<crate::PriceAboveLimit> {
+        match self {
+            Self::AboveLimit { quoted, limit } => Some(crate::PriceAboveLimit {
+                lowest_quote: quoted,
+                limit,
+            }),
+            Self::Refused | Self::Voucher(_) | Self::ClockSkew | Self::AboveFirstQuote { .. } => {
+                None
+            }
+        }
+    }
 }
 
 /// Every known source declined this fetch (ADR 039 §Failure handling), the
-/// standbys that lack the blob left out ([`Holder::standby`]). With no such
-/// standby the fetch ends at once, without a fresh discovery. `reasons` are
-/// the reasons the client collected, each once, in the order it first saw them.
+/// standbys and origins that lack the blob left out ([`SourceRole`]). With no
+/// such source and no origin to ask, the fetch ends at once, without a fresh
+/// discovery, unless a source asks for more than the payer's price limit
+/// ([`crate::PriceAboveLimit`], which the error then carries as context).
+/// `reasons` are the reasons the client collected, each once, in the order it first saw them.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[cfg_attr(not(feature = "test-util"), non_exhaustive)]
 pub struct NoNodeWillServe {
@@ -355,9 +509,18 @@ impl std::fmt::Display for SourcesDeclined {
                 DeclineReason::ClockSkew => f.write_str(
                     "one refused this machine's request timestamp; check this machine's clock",
                 )?,
-                DeclineReason::RateAboveCeiling => {
-                    f.write_str("one quoted a stream above its rate ceiling")?;
-                }
+                DeclineReason::AboveLimit { quoted, limit } => write!(
+                    f,
+                    "one asks for {quoted} micro-USDC per MB, above max_rate_per_mb of {limit}"
+                )?,
+                DeclineReason::AboveFirstQuote {
+                    quoted,
+                    first_quote,
+                } => write!(
+                    f,
+                    "one raised its price from {first_quote} to {quoted} micro-USDC per MB \
+                     during the fetch"
+                )?,
             }
         }
         Ok(())
@@ -373,19 +536,33 @@ impl std::fmt::Display for NoNodeWillServe {
                 DeclineReason::Voucher(reason) => Some(format!("{reason:?}")),
                 DeclineReason::Refused
                 | DeclineReason::ClockSkew
-                | DeclineReason::RateAboveCeiling => None,
+                | DeclineReason::AboveLimit { .. }
+                | DeclineReason::AboveFirstQuote { .. } => None,
             })
             .collect();
         let refused = self.reasons.contains(&DeclineReason::Refused);
         let clock = self.reasons.contains(&DeclineReason::ClockSkew);
-        let repriced = self.reasons.contains(&DeclineReason::RateAboveCeiling);
-        if repriced && !clock && !refused && vouchers.is_empty() {
+        let over_limit = self.reasons.iter().any(|r| r.above_limit().is_some());
+        let repriced = self
+            .reasons
+            .iter()
+            .any(|r| matches!(r, DeclineReason::AboveFirstQuote { .. }));
+        let only_price = !clock && !refused && vouchers.is_empty();
+        if only_price && repriced && !over_limit {
             return f.write_str(
-                "no node will serve this: every node quoted a stream above its rate ceiling for \
-                 this fetch (its first quote, or --max-rate-per-mb)",
+                "no node will serve this at the price it first quoted: every node raised its \
+                 price during the fetch; fetch again to take the new prices",
             );
         }
-        if clock && !refused && vouchers.is_empty() {
+        if only_price && over_limit {
+            return f.write_str(if repriced {
+                "no node will serve this: every node asks for more than max_rate_per_mb, or \
+                 raised its price during the fetch"
+            } else {
+                "no node will serve this: every node asks for more than max_rate_per_mb"
+            });
+        }
+        if clock && !refused && !over_limit && !repriced && vouchers.is_empty() {
             return f.write_str(
                 "no node will serve this: every node refused this machine's request timestamp \
                  as more than 30 seconds from its clock; check this machine's clock",
@@ -412,8 +589,11 @@ impl std::fmt::Display for NoNodeWillServe {
                 "; some refused this machine's request timestamp, so check this machine's clock",
             )?;
         }
+        if over_limit {
+            f.write_str("; some ask for more than max_rate_per_mb")?;
+        }
         if repriced {
-            f.write_str("; some quoted a stream above their rate ceiling for this fetch")?;
+            f.write_str("; some raised their price during the fetch")?;
         }
         Ok(())
     }
@@ -451,8 +631,25 @@ impl Backoff {
     }
 }
 
+/// Whether the last discovery leaves the origins to ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OriginTurn {
+    /// No discovery ended since the last origin round, or a source served
+    /// since.
+    Waits,
+    /// A discovery ended, and no origin round ran since.
+    Due,
+    /// The last origin round could not ask the origins. They wait for the next
+    /// discovery.
+    Unread,
+}
+
 /// The sources of one blob.
 #[doc(hidden)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent fact of the last looks"
+)]
 pub struct SourceSet<'p, P: SourceProvider> {
     provider: &'p P,
     hash: [u8; 32],
@@ -545,6 +742,33 @@ pub struct SourceSet<'p, P: SourceProvider> {
     /// failure. Gates the unanimous-stop bypass in [`Self::wants_discovery`]
     /// so a failing discovery still backs off instead of spinning.
     looked_at: Option<(U256, u64)>,
+    /// A discovery ended and nothing ran since: if it left the set with no
+    /// source that can serve, the origins are asked next
+    /// ([`Self::wants_origins`]).
+    origin_turn: OriginTurn,
+    /// An origin round has asked the origins.
+    origins_asked: bool,
+    /// The configuration fault the last discovery ended with
+    /// ([`crate::targets::ResolveConfigFault`]). It ends a set with no holder
+    /// once the origins were asked and do not serve either: one node can cause
+    /// the fault.
+    config_fault: Option<String>,
+    /// Why the last discovery failed, when it was neither a round that no node
+    /// can serve nor a configuration fault: it asked no node. It is the cause of
+    /// a price that ends the fetch.
+    failed_look: Option<String>,
+    /// The last look left open whether a source sells within the price limit: a
+    /// node or an origin gave no answer, or the discovery or the origin round
+    /// failed. A look is a discovery, its late answers and the origin round
+    /// after it.
+    look_open: bool,
+    /// The last look is the one more that the set takes, a backoff later, after
+    /// a look left that open with a price above the limit known. Whatever it
+    /// finds, the price can end the fetch. The two looks are at one mark epoch,
+    /// with no verified byte between them.
+    second_look: bool,
+    /// A source served a verified byte since the last look.
+    served_since_look: bool,
 }
 
 impl<P: SourceProvider> std::fmt::Debug for SourceSet<'_, P> {
@@ -593,6 +817,13 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             mark_epoch: 0,
             discovered_at: None,
             looked_at: None,
+            origin_turn: OriginTurn::Waits,
+            origins_asked: false,
+            config_fault: None,
+            failed_look: None,
+            look_open: false,
+            second_look: false,
+            served_since_look: false,
         };
         set.merge(holders);
         set
@@ -653,8 +884,10 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     }
 
     /// The nearest source that may start now and is not already `running`,
-    /// standbys left out ([`Self::next_standby`]). A source that declined this
-    /// fetch never starts again.
+    /// every node before any origin of last resort, and standbys left out
+    /// ([`Self::next_standby`]). A caller that gets an origin starts it only
+    /// when no standby can start. A source that declined this fetch never
+    /// starts again.
     #[must_use]
     pub fn next_to_start(
         &self,
@@ -665,32 +898,43 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
         self.nearest(false, now, deposit, running)
     }
 
-    /// The nearest standby ([`Holder::standby`]) that may start now and is not
-    /// in `held_off`, or `None` while another source comes before every
+    /// The nearest standby ([`SourceRole::Standby`]) that may start now and is not
+    /// in `held_off`, or `None` while another node comes before every
     /// standby: one that has work (`has_work`), did not leave the fetch, and
-    /// does not cool after a fault. So a source that waits to build or start
+    /// does not cool after a fault. So a node that waits to build or start
     /// its lane again comes first, and so does one that waits for the node to
     /// see a new deposit. One that waits for a higher deposit comes first too,
-    /// unless another source with work cools: the funding recovery step comes
-    /// only once every such source is priced out ([`Self::top_up_first`]), so
-    /// the standby would wait for a step that cannot come. The caller asks
-    /// only while no source runs or builds.
+    /// unless no funding recovery step can come: the step comes only once
+    /// every such source is priced out ([`Self::top_up_first`]) and the
+    /// origins were asked, so the standby would wait for nothing. An origin
+    /// of last resort never comes before a standby, nor does a source in
+    /// `resting`, which gave its work away below the speed target. That one can
+    /// serve, so no funding recovery step comes while it rests. The caller
+    /// asks only while no source runs or builds.
     pub(crate) fn next_standby(
         &self,
         now: Instant,
         deposit: U256,
         held_off: &HashSet<Address>,
+        resting: &HashSet<Address>,
         has_work: impl Fn(&Holder) -> bool,
     ) -> Option<Holder> {
         let ordinary = || {
-            self.holders
-                .iter()
-                .filter(|h| !h.standby && !self.left_fetch(h.provider) && has_work(h))
+            self.holders.iter().filter(|h| {
+                h.role != SourceRole::Standby && !self.left_fetch(h.provider) && has_work(h)
+            })
         };
         let cools = |h: &Holder| self.health.cools(h.provider, now);
-        let one_cools = ordinary().any(cools);
-        let comes_first =
-            |h: &Holder| !(cools(h) || one_cools && self.is_unaffordable(h.provider, deposit));
+        let priced_out = |h: &Holder| self.is_unaffordable(h.provider, deposit);
+        let rests = |h: &Holder| resting.contains(&h.provider);
+        let no_step = (self.provider.has_origins() && !self.origins_asked)
+            || ordinary().any(|h| match h.role {
+                SourceRole::Origin => !cools(h) && !priced_out(h),
+                SourceRole::Node | SourceRole::Standby => cools(h) || rests(h),
+            });
+        let comes_first = |h: &Holder| {
+            !(h.role == SourceRole::Origin || rests(h) || cools(h) || no_step && priced_out(h))
+        };
         if ordinary().any(comes_first) {
             return None;
         }
@@ -706,25 +950,176 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
         deposit: U256,
         busy: &HashSet<Address>,
     ) -> Option<Holder> {
+        self.startable(now, deposit, busy)
+            .filter(|h| (h.role == SourceRole::Standby) == standby)
+            .min_by(|a, b| {
+                let is_origin = |h: &Holder| h.role == SourceRole::Origin;
+                is_origin(a)
+                    .cmp(&is_origin(b))
+                    .then(a.rank.total_cmp(&b.rank))
+            })
+            .cloned()
+    }
+
+    /// Every source that may start now and is not `busy`.
+    pub(crate) fn startable(
+        &self,
+        now: Instant,
+        deposit: U256,
+        busy: &HashSet<Address>,
+    ) -> impl Iterator<Item = &Holder> {
         self.holders
             .iter()
-            .filter(|h| h.standby == standby)
             .filter(|h| !busy.contains(&h.provider))
+            .filter(|h| h.over_limit.is_none())
             .filter(|h| !self.declined.contains(&h.provider))
             .filter(|h| !self.dropped.contains(&h.provider))
-            .filter(|h| {
+            .filter(move |h| {
                 self.build_retry
                     .get(&h.provider)
                     .is_none_or(|b| now >= b.next_at)
             })
-            .filter(|h| {
+            .filter(move |h| {
                 self.start_retry
                     .get(&h.provider)
                     .is_none_or(|at| now >= *at)
             })
-            .filter(|h| self.health.usable(h.provider, now, deposit))
-            .min_by(|a, b| a.rank.total_cmp(&b.rank))
-            .cloned()
+            .filter(move |h| self.health.usable(h.provider, now, deposit))
+    }
+
+    /// Whether `provider` is an origin of last resort.
+    #[must_use]
+    pub fn is_last_resort(&self, provider: Address) -> bool {
+        self.holder(provider)
+            .is_some_and(|h| h.role == SourceRole::Origin)
+    }
+
+    /// Whether some node may still take any work, so an origin waits: it is
+    /// `active`, or it is usable and waits only on this side (a lane build to
+    /// retry, a stream permit). A standby counts as any node does. A node
+    /// barred from pull-through does not count: it may be unable to take the
+    /// work left.
+    #[must_use]
+    pub fn nodes_in_play(&self, now: Instant, deposit: U256, active: &HashSet<Address>) -> bool {
+        self.holders.iter().any(|h| {
+            h.role != SourceRole::Origin
+                && !self.no_pull_through(h.provider)
+                && (active.contains(&h.provider)
+                    || (self.retries_start(h.provider)
+                        && self.can_serve_now(h.provider, now, deposit)))
+        })
+    }
+
+    /// Whether `provider` is still in this fetch and neither cooling nor
+    /// priced out.
+    fn can_serve_now(&self, provider: Address, now: Instant, deposit: U256) -> bool {
+        !self.left_fetch(provider) && self.health.usable(provider, now, deposit)
+    }
+
+    /// Whether to ask the origins now (ADR 012 § Origin fallback). The caller
+    /// asks this only while no lane runs or builds and no discovery answer is
+    /// pending. It holds when no known source, standbys included, can serve
+    /// the work left, whatever each one's reason (it refused,
+    /// it cools after a fault or a stall, it is priced out), and a discovery
+    /// has just ended without changing that. A source that waits only on this
+    /// side can serve, and one in `no_work` cannot: none of the work left is
+    /// work it may take.
+    #[must_use]
+    pub fn wants_origins(
+        &mut self,
+        now: Instant,
+        deposit: U256,
+        only_uncovered_left: bool,
+        no_work: &HashSet<Address>,
+    ) -> bool {
+        if !self.provider.has_origins() {
+            return false;
+        }
+        let one_can_serve = self.holders.iter().any(|h| {
+            self.can_serve_now(h.provider, now, deposit) && !no_work.contains(&h.provider)
+        });
+        if one_can_serve {
+            self.origins_not_due();
+            return false;
+        }
+        // A price refusal waits for the discovery backoff at a deposit and mark
+        // epoch that already had a discovery.
+        self.origin_turn == OriginTurn::Due
+            || (!self.origins_asked
+                && self.origin_turn == OriginTurn::Waits
+                && self.discovered_at == Some((deposit, self.mark_epoch))
+                && (self.all_excluded(deposit, only_uncovered_left)
+                    || self.all_item_marked(only_uncovered_left)))
+    }
+
+    /// A lane runs or builds, so the last discovery no longer speaks for the
+    /// set: the origins wait for the next one.
+    pub const fn origins_not_due(&mut self) {
+        if matches!(self.origin_turn, OriginTurn::Due) {
+            self.origin_turn = OriginTurn::Waits;
+        }
+    }
+
+    /// Record an origin round's result. Its holders join as origins. An error
+    /// is a round that could not ask them, so they still wait to be asked
+    /// after the next discovery.
+    pub fn origins_done(&mut self, found: anyhow::Result<Vec<Holder>>) {
+        self.origin_turn = OriginTurn::Waits;
+        match found {
+            Ok(mut holders) => {
+                self.origins_asked = true;
+                for holder in &mut holders {
+                    holder.role = SourceRole::Origin;
+                }
+                self.merge(holders);
+                self.look_open |= self.provider.unheard();
+            }
+            Err(err) => {
+                self.look_open = true;
+                tracing::debug!(
+                    error = %decdn_common::redact::sanitize_err_chain(&err),
+                    "could not ask the origins; the fetch asks again after its next discovery"
+                );
+                self.origin_turn = OriginTurn::Unread;
+            }
+        }
+    }
+
+    /// Whether `provider` cools after a fault, or cooled and did not run since.
+    fn is_cooling(&self, provider: Address) -> bool {
+        matches!(
+            self.health.health(provider),
+            crate::health::Health::Cooling { .. }
+        )
+    }
+
+    /// Whether this pass ends for the pass of another payment pool
+    /// ([`SourceProvider::routed_elsewhere`]): a discovery found no holder this
+    /// pool pays, or only ones above the price limit, or the origins were asked
+    /// and every known source left the fetch or cools. A priced-out source keeps
+    /// the pass, whose funding recovery step can bring it back.
+    fn moves_on(&self) -> bool {
+        let none_serves = if self.holders.iter().all(|h| h.over_limit.is_some()) {
+            self.looked_at.is_some()
+        } else {
+            self.origins_asked
+                && self
+                    .holders
+                    .iter()
+                    .all(|h| self.left_fetch(h.provider) || self.is_cooling(h.provider))
+        };
+        none_serves && self.provider.routed_elsewhere()
+    }
+
+    /// `err`, a fetch's final error, with what its provider says about the
+    /// origins ([`SourceProvider::origins_note`]) as its outermost context
+    /// ([`crate::OriginsNote`]).
+    #[must_use]
+    pub fn with_origins_note(&self, err: anyhow::Error) -> anyhow::Error {
+        match self.provider.origins_note() {
+            Some(note) => err.context(note),
+            None => err,
+        }
     }
 
     /// The lane already built for `provider`.
@@ -817,6 +1212,12 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
         self.start_retry.remove(&provider);
     }
 
+    /// Whether `provider`'s last lane build or start failed, so nothing says
+    /// that its next one works.
+    pub(crate) fn retries_start(&self, provider: Address) -> bool {
+        self.build_retry.contains_key(&provider) || self.start_retry.contains_key(&provider)
+    }
+
     /// Record a refusal on an extra stream of `provider`'s lane
     /// ([`crate::LaneWiden`]) for `range`, given at `at`, while the lane's own
     /// worker runs or the node is already charged for this outage. The node
@@ -852,8 +1253,11 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     ///
     /// Each fault is logged where it is recorded, at warn for a fault an
     /// operator watches for ([`Fault::Source`], [`Fault::Fatal`]) and at info
-    /// for a deposit wait or a chain-side retry (see `Fault::warns`). The line
-    /// carries the provider, the blob, the lane's `range` when it held one
+    /// for a deposit wait or a chain-side retry (see `Fault::warns`). A source
+    /// that gave its work away below the speed target
+    /// ([`crate::Cause::BelowTarget`]) is not at fault: its end is logged at
+    /// debug without the range, and it is held for the base cooldown. The line
+    /// of a fault carries the provider, the blob, the lane's `range` when it held one
     /// (the held range after any steal, the bytes of it that landed and the
     /// bytes it re-queued, and the range as the lane picked it), the error,
     /// and the provider's record in the set when the fault is logged: `discovered_holder` and its
@@ -861,7 +1265,6 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     /// for a provider the set has no record of). A rediscovery can change the record after the lane
     /// started. A fetch that recovers reports no lane fault, so this line is
     /// the record of it.
-    #[allow(clippy::cognitive_complexity)] // Two log lines, each expanded at two levels.
     pub fn record_fault(
         &mut self,
         provider: Address,
@@ -882,6 +1285,92 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             self.provider
                 .on_outcome(holder, LaneOutcome::Failed { err, verdict })
         });
+        let below_target = verdict.cause == crate::Cause::BelowTarget;
+        if below_target {
+            // The loop logged the handover as the work moved.
+            tracing::debug!(
+                %provider,
+                hash = %blake3::Hash::from_bytes(self.hash).to_hex(),
+                error = %decdn_common::redact::sanitize_err_chain(err),
+                "a source stopped after it gave its work away"
+            );
+        } else {
+            self.log_fault(provider, err, range, fault);
+        }
+        let left_the_hash = match fault {
+            // This client's voucher, not the node's delivery: the node declines
+            // this fetch, and its peer-store record keeps no failure stamp.
+            // A clock refusal is no fault of the node's delivery either: the
+            // usual cause is this machine's clock, which makes every node refuse
+            // alike. The node leaves this hash, and its peer-store record keeps
+            // no failure stamp. A node sends the code only at admission, before
+            // it sends anything, so a refusal after verified bytes landed is a
+            // peer forging the code to dodge attribution: `verdict.cause` is
+            // then an ordinary source fault. A decline takes this handling
+            // whatever the provider asked, so a fetch that every node declines
+            // ends naming why.
+            Fault::Source if verdict.cause == crate::Cause::TimestampRejected => {
+                self.record_declined(provider, DeclineReason::ClockSkew, None)
+            }
+            // A stream quoted above the node's rate ceiling was refused unpaid.
+            // The node leaves this hash for the fetch, and the other sources
+            // take its ranges. Its quote is its policy, not a delivery fault,
+            // so its peer-store record keeps no failure stamp.
+            Fault::Source
+                if let Some(above) = err.downcast_ref::<crate::RateAboveCeiling>()
+                    && verdict.cause == crate::Cause::RateCeiling =>
+            {
+                self.record_declined(provider, DeclineReason::of_rate(above), None)
+            }
+            Fault::Source => match (crate::fault::declining_rejection(err), action) {
+                (Some(reason), _) => {
+                    self.record_declined(provider, DeclineReason::Voucher(reason), None)
+                }
+                // The provider dropped the source for this fetch: it leaves the
+                // hash, and a fresh discovery looks for other sources.
+                (None, OutcomeAction::Drop) => {
+                    if self.dropped.insert(provider) {
+                        self.mark_epoch = self.mark_epoch.saturating_add(1);
+                    }
+                    true
+                }
+                // The provider holds the source off for its own wait, in place
+                // of the cooldown a fault earns.
+                (None, OutcomeAction::Hold(wait)) => {
+                    self.health.hold(provider, now + wait);
+                    true
+                }
+                (None, OutcomeAction::Keep) => {
+                    self.record_source_fault(provider, err, range.as_ref(), now)
+                }
+            },
+            Fault::Fatal(_) | Fault::Unaffordable | Fault::Transient => false,
+        };
+        // A decline scopes to this hash (ADR 005 §Open-time refusal classes).
+        // The health is shared across a bundle's entries, so a node that left
+        // this hash does not cool for the others. A held source keeps the
+        // hold its provider set.
+        if !left_the_hash {
+            if below_target {
+                // No fault of the source: it can serve, so it must not read as
+                // one that cools, and its streak stays.
+                self.health.hold(provider, now + crate::health::COOL_BASE);
+            } else {
+                self.health.record(provider, fault, now, deposit);
+            }
+        }
+        fault
+    }
+
+    /// Log `fault`, which ended `provider`'s lane or its build
+    /// ([`Self::record_fault`]).
+    fn log_fault(
+        &self,
+        provider: Address,
+        err: &anyhow::Error,
+        range: Option<LaneRange>,
+        fault: Fault,
+    ) {
         let hash = blake3::Hash::from_bytes(self.hash).to_hex();
         let (discovered_holder, coverage) = self.holder(provider).map_or_else(
             || (false, "unknown".to_owned()),
@@ -937,60 +1426,6 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
                 "a source faulted"
             );
         }
-        let left_the_hash = match fault {
-            // This client's voucher, not the node's delivery: the node declines
-            // this fetch, and its peer-store record keeps no failure stamp.
-            // A clock refusal is no fault of the node's delivery either: the
-            // usual cause is this machine's clock, which makes every node refuse
-            // alike. The node leaves this hash, and its peer-store record keeps
-            // no failure stamp. A node sends the code only at admission, before
-            // it sends anything, so a refusal after verified bytes landed is a
-            // peer forging the code to dodge attribution: `verdict.cause` is
-            // then an ordinary source fault. A decline takes this handling
-            // whatever the provider asked, so a fetch that every node declines
-            // ends naming why.
-            Fault::Source if verdict.cause == crate::Cause::TimestampRejected => {
-                self.record_declined(provider, DeclineReason::ClockSkew, None)
-            }
-            // A stream quoted above the node's rate ceiling was refused unpaid.
-            // The node leaves this hash for the fetch, and the other sources
-            // take its ranges. Its quote is its policy, not a delivery fault,
-            // so its peer-store record keeps no failure stamp.
-            Fault::Source if verdict.cause == crate::Cause::RateCeiling => {
-                self.record_declined(provider, DeclineReason::RateAboveCeiling, None)
-            }
-            Fault::Source => match (crate::fault::declining_rejection(err), action) {
-                (Some(reason), _) => {
-                    self.record_declined(provider, DeclineReason::Voucher(reason), None)
-                }
-                // The provider dropped the source for this fetch: it leaves the
-                // hash, and a fresh discovery looks for other sources.
-                (None, OutcomeAction::Drop) => {
-                    if self.dropped.insert(provider) {
-                        self.mark_epoch = self.mark_epoch.saturating_add(1);
-                    }
-                    true
-                }
-                // The provider holds the source off for its own wait, in place
-                // of the cooldown a fault earns.
-                (None, OutcomeAction::Hold(wait)) => {
-                    self.health.hold(provider, now + wait);
-                    true
-                }
-                (None, OutcomeAction::Keep) => {
-                    self.record_source_fault(provider, err, range.as_ref(), now)
-                }
-            },
-            Fault::Fatal(_) | Fault::Unaffordable | Fault::Transient => false,
-        };
-        // A decline scopes to this hash (ADR 005 §Open-time refusal classes).
-        // The health is shared across a bundle's entries, so a node that left
-        // this hash does not cool for the others. A held source keeps the
-        // hold its provider set.
-        if !left_the_hash {
-            self.health.record(provider, fault, now, deposit);
-        }
-        fault
     }
 
     /// Hold `provider` off briefly instead of pricing it out, when `err` is a
@@ -1342,9 +1777,16 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     /// A bar from pull-through stays: a partial holder serves the blocks it
     /// covers whether or not it serves the others.
     pub fn record_progress(&mut self, provider: Address) {
+        self.record_holds(provider);
+        self.health.record_progress(provider);
+    }
+
+    /// As [`Self::record_progress`], for a source that gave its work away for
+    /// its speed: its health stays, so the byte ends no cooldown.
+    pub(crate) fn record_holds(&mut self, provider: Address) {
         self.absent.remove(&provider);
         self.not_found.remove(&provider);
-        self.health.record_progress(provider);
+        self.served_since_look = true;
     }
 
     /// Record a byte from `provider` verified at `at` on a range outside its
@@ -1418,7 +1860,9 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
         let none = HashSet::new();
         let starved = running == 0
             && self.next_to_start(now, deposit, &none).is_none()
-            && self.next_standby(now, deposit, &none, |_| true).is_none();
+            && self
+                .next_standby(now, deposit, &none, &none, |_| true)
+                .is_none();
         if !(starved || uncovered) {
             return false;
         }
@@ -1427,20 +1871,42 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
 
     /// Record a discovery's result. New holders join; known ones update their
     /// coverage and RTT. An error keeps every known holder and backs off.
-    /// Bringing in at least one genuinely new ordinary source resets the
-    /// backoff, so the set looks again soon rather than waiting out the doubled
+    /// Bringing in at least one genuinely new ordinary source within the price
+    /// limit resets the backoff, so the set looks again soon rather than waiting out the doubled
     /// wait; any other outcome (an error, or a discovery that found nothing new
     /// but standbys) doubles it as usual.
+    ///
+    /// A discovery in which no asked node can serve is an error that names the
+    /// nodes above the price limit, and they join. Once the set knows a source
+    /// above the limit, such a discovery counts for [`Self::exhausted`] when
+    /// every asked node answered, or when it is the second look. Every
+    /// discovery, a failed one too, counts as a look for the price that ends the
+    /// fetch ([`Self::price_settled`]).
     pub fn discovery_done(
         &mut self,
         found: anyhow::Result<Vec<Holder>>,
         now: Instant,
         deposit: U256,
     ) {
+        self.config_fault = found.as_ref().err().and_then(|err| {
+            err.downcast_ref::<crate::targets::ResolveConfigFault>()
+                .map(|fault| fault.0.clone())
+        });
+        self.failed_look = None;
+        self.second_look = self.look_open
+            && !self.served_since_look
+            && self.looked_at.is_some_and(|(_, at)| at == self.mark_epoch)
+            && self.knows_over_limit();
+        self.served_since_look = false;
         match found {
             Ok(holders) => {
+                self.look_open = self.provider.unheard();
                 let brought_new = holders.iter().any(|h| {
-                    !h.standby && self.holder(h.provider).is_none_or(|known| known.standby)
+                    h.role != SourceRole::Standby
+                        && h.over_limit.is_none()
+                        && self
+                            .holder(h.provider)
+                            .is_none_or(|known| known.role != SourceRole::Node)
                 });
                 self.merge(holders);
                 self.discovered_at = Some((deposit, self.mark_epoch));
@@ -1452,10 +1918,29 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             }
             Err(err) => {
                 tracing::debug!(error = %decdn_common::redact::sanitize_err_chain(&err), "discovery failed");
+                if let Some(round) = err.downcast_ref::<crate::targets::NoServeTarget>() {
+                    self.merge(
+                        round
+                            .over_limit
+                            .iter()
+                            .map(crate::targets::OverLimit::holder)
+                            .collect(),
+                    );
+                    self.look_open = round.dropouts.unheard();
+                    if self.knows_over_limit() && (!self.look_open || self.second_look) {
+                        self.discovered_at = Some((deposit, self.mark_epoch));
+                    }
+                } else {
+                    self.look_open = true;
+                    if self.config_fault.is_none() {
+                        self.failed_look = Some(decdn_common::redact::sanitize_err_chain(&err));
+                    }
+                }
                 self.discovery = Some(self.next_discovery_backoff(now));
             }
         }
         self.looked_at = Some((deposit, self.mark_epoch));
+        self.origin_turn = OriginTurn::Due;
     }
 
     /// Merge holders the provider pushed ([`SourceProvider::arrivals`]). New
@@ -1464,6 +1949,14 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     /// so the discovery backoff is unchanged.
     pub fn holders_arrived(&mut self, holders: Vec<Holder>) {
         self.merge(holders);
+    }
+
+    /// The stream of late answers ended ([`SourceProvider::arrivals`]), so each
+    /// node of the last round answered or gave no answer
+    /// ([`SourceProvider::unheard`]). The next discovery forgets the answers that
+    /// were pending before the first one: they belong to no look of this set.
+    pub(crate) fn arrivals_ended(&mut self) {
+        self.look_open |= self.provider.unheard();
     }
 
     /// The next discovery backoff after an attempt at `now`.
@@ -1496,8 +1989,9 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     /// The stop for an exhausted candidate set (ADR 039 §Failure handling), by
     /// the first rule that applies:
     ///
-    /// 1. Every known source declined this fetch: [`NoNodeWillServe`] at once,
-    ///    with no fresh discovery.
+    /// 1. Every known source declined this fetch, and none for its price above
+    ///    the limit: [`NoNodeWillServe`], at once when the provider has no
+    ///    origins, with no fresh discovery.
     /// 2. After a discovery at this deposit and mark epoch, every known source
     ///    is priced out or can serve none of the work left, with at least one
     ///    priced out: [`NoAffordableSource`]. Standbys do not count while the
@@ -1506,8 +2000,26 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     ///    the fetch "funding needed".
     /// 3. After such a discovery, every known source can serve none of the
     ///    work left: [`NoSourceHasBlob`], not-found, or [`NoNodeWillServe`]
-    ///    when every source but the standbys declined. A standby that lacks
-    ///    the blob says nothing of why the holders did not serve it.
+    ///    when every ordinary node declined. A standby or an origin that lacks
+    ///    the blob says nothing of why the nodes did not serve it, and neither
+    ///    does a node above the price limit that lacks it.
+    ///
+    /// With a source above the price limit that may have the blob among sources
+    /// that can serve none of the work left, no rule applies. The set ends with
+    /// [`crate::PriceAboveLimit`] once it has looked enough
+    /// ([`Self::price_settled`]), whatever the others said: a higher limit can
+    /// get the blob. One that lacks the blob counts under rule 3 as a standby
+    /// that lacks it does. A set that knows only such ones has no price to end
+    /// with, so while its looks fail it looks on, as one with no holder does.
+    ///
+    /// No rule applies before the origins were asked, when the provider has
+    /// any ([`SourceProvider::has_origins`]): rule 1 needs one origin round,
+    /// and rules 2 and 3 need one after the last discovery. A set with no
+    /// holder, or only ones above the limit that lack the blob, ends with the
+    /// configuration fault of its last discovery, once the
+    /// origins were asked. Before every rule, a set no source of this payment
+    /// pool can serve ends for the pass of another pool
+    /// ([`SourceProvider::routed_elsewhere`]).
     ///
     /// A source can serve none of the work left when it says the blob is
     /// absent, when it declined this fetch, or when it is barred from
@@ -1515,15 +2027,50 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     /// no work left lies inside the coverage of a barred holder.
     #[must_use]
     pub fn exhausted(&self, deposit: U256, only_uncovered_left: bool) -> Option<anyhow::Error> {
+        self.verdict(deposit, only_uncovered_left)
+            .map(|err| self.with_origins_note(err))
+    }
+
+    /// [`Self::exhausted`] before the origins' note is added.
+    fn verdict(&self, deposit: U256, only_uncovered_left: bool) -> Option<anyhow::Error> {
+        if self.moves_on() {
+            return Some(anyhow::anyhow!(
+                "every source that can serve the blob takes payment through another pool; that \
+                 pool's pass fetches it"
+            ));
+        }
+        let over_limit = self.lowest_over_limit();
+        if let Some(price) = over_limit
+            && self.all_item_marked(only_uncovered_left)
+        {
+            return self.price_settled(deposit).then(|| self.price_error(price));
+        }
+        if self.provider.has_origins() && !self.origins_asked {
+            return None;
+        }
+        if self.holders.iter().all(Holder::misses_above_limit)
+            && let Some(fault) = &self.config_fault
+            && self.origins_asked
+            && self.origin_turn == OriginTurn::Waits
+        {
+            return Some(anyhow::Error::new(crate::targets::ResolveConfigFault(
+                fault.clone(),
+            )));
+        }
+        if self.holders.is_empty() {
+            return None;
+        }
         let no_node_will_serve = || {
             anyhow::Error::new(NoNodeWillServe {
                 reasons: self.decline_reasons.clone(),
             })
         };
-        if self.all_declined(self.holders.iter(), only_uncovered_left) {
+        if over_limit.is_none() && self.all_declined(self.holders.iter(), only_uncovered_left) {
             return Some(no_node_will_serve());
         }
-        if self.holders.is_empty() || self.discovered_at != Some((deposit, self.mark_epoch)) {
+        if self.discovered_at != Some((deposit, self.mark_epoch))
+            || (self.provider.has_origins() && self.origin_turn != OriginTurn::Waits)
+        {
             return None;
         }
         if self.top_up_first(deposit, only_uncovered_left)
@@ -1532,8 +2079,11 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             return Some(anyhow::Error::new(NoAffordableSource { deposit }));
         }
         if self.all_item_marked(only_uncovered_left) {
-            let ordinary = self.holders.iter().filter(|h| !h.standby);
-            if self.all_declined(ordinary, only_uncovered_left) {
+            let nodes = self
+                .holders
+                .iter()
+                .filter(|h| h.role == SourceRole::Node && !h.misses_above_limit());
+            if self.all_declined(nodes, only_uncovered_left) {
                 return Some(no_node_will_serve());
             }
             return Some(match &self.last_absent {
@@ -1542,6 +2092,72 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             });
         }
         None
+    }
+
+    /// Whether the set has looked enough for a price above the limit to end it,
+    /// when no known source can serve: it looked at this deposit and mark epoch,
+    /// with the origins asked last when the provider has any, and that look left
+    /// nothing open ([`Self::look_open`]) or was the second one. So a discovery
+    /// or an origin read that always fails ends the fetch too.
+    fn price_settled(&self, deposit: U256) -> bool {
+        let origins_had_their_turn = !self.provider.has_origins()
+            || match self.origin_turn {
+                OriginTurn::Waits => self.origins_asked,
+                OriginTurn::Due => false,
+                OriginTurn::Unread => true,
+            };
+        self.looked_at == Some((deposit, self.mark_epoch))
+            && origins_had_their_turn
+            && (!self.look_open || self.second_look)
+    }
+
+    /// The error of a set that `price` ends. Its causes are what else stands
+    /// between the user and the blob: why other sources declined, what became of
+    /// the other nodes that discovery asked ([`SourceProvider::round_note`]), and
+    /// the fault that kept the last discovery from finding any.
+    fn price_error(&self, price: crate::PriceAboveLimit) -> anyhow::Error {
+        let fault = match (&self.config_fault, &self.failed_look) {
+            (Some(fault), _) => Some(anyhow::Error::new(crate::targets::ResolveConfigFault(
+                fault.clone(),
+            ))),
+            (None, Some(said)) => Some(anyhow::anyhow!("the last discovery failed: {said}")),
+            (None, None) => None,
+        };
+        let declined = self
+            .decline_reasons
+            .iter()
+            .any(|r| r.above_limit().is_none())
+            .then(|| NoNodeWillServe {
+                reasons: self.decline_reasons.clone(),
+            });
+        let cause = match (fault, self.provider.round_note()) {
+            (Some(fault), Some(note)) => Some(fault.context(note)),
+            (None, Some(note)) => Some(anyhow::Error::msg(note)),
+            (fault, None) => fault,
+        };
+        match (cause, declined) {
+            (Some(cause), Some(declined)) => cause.context(declined).context(price),
+            (Some(cause), None) => cause.context(price),
+            (None, Some(declined)) => anyhow::Error::new(declined).context(price),
+            (None, None) => anyhow::Error::new(price),
+        }
+    }
+
+    /// Whether the set knows a source above the payer's limit, one that lacks
+    /// the blob included.
+    fn knows_over_limit(&self) -> bool {
+        self.holders.iter().any(|h| h.over_limit.is_some()) || self.lowest_over_limit().is_some()
+    }
+
+    /// The lowest price of a source above the payer's limit that may have the
+    /// blob, in a discovery answer or on a stream.
+    fn lowest_over_limit(&self) -> Option<crate::PriceAboveLimit> {
+        self.holders
+            .iter()
+            .filter(|h| !h.misses_above_limit())
+            .filter_map(|h| h.over_limit)
+            .chain(self.decline_reasons.iter().filter_map(|r| r.above_limit()))
+            .reduce(crate::PriceAboveLimit::lower)
     }
 
     /// Whether `sources` has a source and each one declined this fetch: a
@@ -1562,15 +2178,25 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     }
 
     /// The error of a fetch the stop policy ended: `gave_up`, with the reasons
-    /// sources declined the fetch for, if any did ([`SourcesDeclined`]).
+    /// sources declined the fetch for, if any did ([`SourcesDeclined`]), and
+    /// what the origins did ([`Self::with_origins_note`]).
     pub(crate) fn gave_up(&self, gave_up: crate::GaveUp) -> anyhow::Error {
-        let err = anyhow::Error::new(gave_up);
-        if self.decline_reasons.is_empty() {
-            return err;
+        let mut err = anyhow::Error::new(gave_up);
+        let mut reasons = self.decline_reasons.clone();
+        let may_have_it = self.holders.iter().filter(|h| !h.misses_above_limit());
+        for price in may_have_it.filter_map(|h| h.over_limit) {
+            let reason = DeclineReason::AboveLimit {
+                quoted: price.lowest_quote,
+                limit: price.limit,
+            };
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
         }
-        err.context(SourcesDeclined {
-            reasons: self.decline_reasons.clone(),
-        })
+        if !reasons.is_empty() {
+            err = err.context(SourcesDeclined { reasons });
+        }
+        self.with_origins_note(err)
     }
 
     /// Log that `standby` starts ([`Self::next_standby`]).
@@ -1579,7 +2205,7 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             provider = %standby.provider,
             hash = %blake3::Hash::from_bytes(self.hash).to_hex(),
             rtt_ms = standby.rank,
-            "no holder can serve now; a standby starts"
+            "no holder takes the work now; a standby starts"
         );
     }
 
@@ -1606,33 +2232,52 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
 
     /// [`Self::all_excluded`] over the ordinary sources alone: a higher deposit
     /// brings one back, so the funding recovery step comes before any standby
-    /// ([`Holder::standby`]).
+    /// ([`SourceRole::Standby`]).
     fn top_up_first(&self, deposit: U256, only_uncovered_left: bool) -> bool {
-        let ordinary = self.holders.iter().filter(|h| !h.standby);
+        let ordinary = self
+            .holders
+            .iter()
+            .filter(|h| h.role != SourceRole::Standby);
         self.excluded(ordinary, deposit, only_uncovered_left)
     }
 
     /// Whether each of `sources` is priced out at `deposit` or can serve none
-    /// of the work left, with at least one priced out that could serve it.
+    /// of the work left, with at least one priced out that could serve it. An
+    /// origin that cools after it was asked counts as one that can serve
+    /// nothing: it must not hold back the step that brings the nodes back.
     fn excluded<'h>(
         &self,
         mut sources: impl Iterator<Item = &'h Holder> + Clone,
         deposit: U256,
         only_uncovered_left: bool,
     ) -> bool {
-        let useless = |h: &Holder| self.cannot_serve(h.provider, only_uncovered_left);
+        let useless = |h: &Holder| {
+            self.cannot_serve(h.provider, only_uncovered_left)
+                || (self.origins_asked
+                    && h.role == SourceRole::Origin
+                    && self.is_cooling(h.provider))
+        };
         let priced_out = |h: &Holder| self.is_unaffordable(h.provider, deposit);
         sources.clone().any(|h| priced_out(h) && !useless(h))
             && sources.all(|h| useless(h) || priced_out(h))
     }
 
     /// Whether `provider` left this fetch whatever work is left: it says the
-    /// blob is absent, its provider dropped it ([`OutcomeAction::Drop`]), or
-    /// it declined this fetch.
+    /// blob is absent, its provider dropped it ([`OutcomeAction::Drop`]),
+    /// it declined this fetch, or its last answer asks for more than the
+    /// payer's price limit ([`Holder::over_limit`]).
     pub(crate) fn left_fetch(&self, provider: Address) -> bool {
         self.absent.contains(&provider)
             || self.dropped.contains(&provider)
             || self.declined.contains(&provider)
+            || self.is_over_limit(provider)
+    }
+
+    /// Whether `provider`'s last discovery answer asks for more than the
+    /// payer's price limit.
+    fn is_over_limit(&self, provider: Address) -> bool {
+        self.holder(provider)
+            .is_some_and(|h| h.over_limit.is_some())
     }
 
     /// Whether `provider` can serve none of the work left: it says the blob is
@@ -1676,12 +2321,42 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     /// A discovery answer that reports a holder as whole replaces its partial record, so
     /// it also ends every block drop and count of covered refusals it had.
     ///
-    /// A standby ([`Holder::standby`]) never replaces an ordinary source.
+    /// A standby ([`SourceRole::Standby`]) never replaces an ordinary source. An
+    /// origin round's answer from a known node leaves it a node, and a standby
+    /// that still does not hold the blob stays a standby.
+    ///
+    /// An answer above the price limit ([`Holder::over_limit`]) takes a known
+    /// source out of the fetch. It can report the source as a holder, and a
+    /// miss does not take that back ([`Holder::discovered_holder`]). It changes
+    /// nothing else of the record. A later answer within the limit brings the
+    /// source back, unless it left on a stream.
     fn merge(&mut self, holders: Vec<Holder>) {
         let blob = Coverage::full(self.blocks);
         for mut holder in holders {
+            if let Some(price) = holder.over_limit {
+                let known = self
+                    .holders
+                    .iter_mut()
+                    .find(|h| h.provider == holder.provider);
+                // A usable source that leaves calls for a fresh look; one that
+                // joins above the limit changes nothing the last look found.
+                match known {
+                    Some(known) => {
+                        known.discovered_holder |= holder.discovered_holder;
+                        if known.over_limit.replace(price).is_none() {
+                            self.mark_epoch = self.mark_epoch.saturating_add(1);
+                        }
+                    }
+                    None => self.holders.push(holder),
+                }
+                continue;
+            }
             let known = self.holder(holder.provider);
-            if holder.standby && known.is_some_and(|known| !known.standby) {
+            if holder.role == SourceRole::Standby
+                && known.is_some_and(|known| {
+                    known.role != SourceRole::Standby && known.over_limit.is_none()
+                })
+            {
                 continue;
             }
             holder.coverage = holder.coverage.map(|c| c.intersection(&blob));
@@ -1718,7 +2393,17 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
                 .iter_mut()
                 .find(|h| h.provider == holder.provider)
             {
-                Some(known) => *known = holder,
+                Some(known) => {
+                    holder.role = match (known.role, holder.role) {
+                        (SourceRole::Node, SourceRole::Origin) => SourceRole::Node,
+                        (SourceRole::Standby, SourceRole::Origin) if holder.discovered_holder => {
+                            SourceRole::Node
+                        }
+                        (SourceRole::Standby, SourceRole::Origin) => SourceRole::Standby,
+                        (_, role) => role,
+                    };
+                    *known = holder;
+                }
                 None => self.holders.push(holder),
             }
         }
@@ -1779,7 +2464,8 @@ impl<S> StaticSources<S> {
                 coverage: candidate.coverage.clone(),
                 rank: f64::from(u32::try_from(rank).unwrap_or(u32::MAX)),
                 discovered_holder: true,
-                standby: false,
+                role: SourceRole::Node,
+                over_limit: None,
             });
             anyhow::ensure!(
                 lanes.insert(provider, candidate).is_none(),

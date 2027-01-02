@@ -473,6 +473,7 @@ fn only_our_own_fault_may_withhold_a_not_found() {
         Cause::RateCeiling,
         Cause::OfferRefused,
         Cause::OurDeadline,
+        Cause::BelowTarget,
         Cause::Stalled,
         Cause::DeadLane(reason),
         Cause::VoucherRetryable(reason),

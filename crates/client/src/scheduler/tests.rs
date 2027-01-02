@@ -1,3 +1,5 @@
+mod slow_sources;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -178,6 +180,7 @@ async fn run_acquire_with<S: BlobSource>(
             pacing: knobs.pacing,
             max_blob_bytes: knobs.max_blob_bytes,
             run: None,
+            min_throughput_bps: None,
         },
     )
     .await
@@ -977,6 +980,8 @@ fn one_victim_work(total: u64, coverage: &Coverage) -> super::Work {
         in_flight: vec![Some((0, total)), None, None],
         live: (0..3).map(|_| Arc::new(Unit::new())).collect(),
         rates: vec![None; 3],
+        paces: (0..3).map(|_| super::LanePace::default()).collect(),
+        counted: vec![(Duration::ZERO, 0); 3],
         alive: vec![true, true, true],
         coverage: vec![coverage.clone(), coverage.clone(), coverage.clone()],
         measured: vec![true; 3],
@@ -984,6 +989,8 @@ fn one_victim_work(total: u64, coverage: &Coverage) -> super::Work {
         extra: vec![false; 3],
         providers: vec![None; 3],
         no_uncovered: vec![false; 3],
+        last_resort: vec![false; 3],
+        held: vec![false; 3],
         front_first: false,
         hash: [0; 32],
     }
@@ -1092,10 +1099,7 @@ async fn a_units_rate_runs_from_its_first_byte_and_skips_parked_time() {
     );
     // 3 s parked on the consumer, then 1 s more streaming 10 MiB.
     tokio::time::advance(Duration::from_secs(3)).await;
-    unit.parked.store(
-        u64::try_from(Duration::from_secs(3).as_nanos()).unwrap_or(u64::MAX),
-        Ordering::Relaxed,
-    );
+    unit.clock().paused = Duration::from_secs(3);
     tokio::time::advance(Duration::from_secs(1)).await;
     unit.progress.verified.store(20 * MIB, Ordering::Relaxed);
     assert_eq!(
@@ -1106,7 +1110,7 @@ async fn a_units_rate_runs_from_its_first_byte_and_skips_parked_time() {
 }
 
 /// A fast stealer takes a share of the victim's missing remainder in
-/// proportion to the two rates, so a slow victim keeps only what it can
+/// proportion to the two rates, so a slower victim keeps only what it can
 /// fetch while the stealer fetches the rest.
 #[tokio::test(start_paused = true)]
 async fn a_steal_splits_by_the_two_lanes_rates() -> anyhow::Result<()> {
@@ -1149,11 +1153,11 @@ async fn a_partial_holder_steals_the_covered_tail_of_a_busy_leg() -> anyhow::Res
     let all = [(0, total)];
 
     let front_only = cov(3, &[0, 1]);
-    assert!(!work.has_work_for(&front_only, total, false));
+    assert!(!work.has_work_for(None, &front_only, total, false));
     assert!(work.pick(2, total, &front_only, true, &all)?.is_none());
 
     let tail_only = cov(3, &[1, 2]);
-    assert!(work.has_work_for(&tail_only, total, false));
+    assert!(work.has_work_for(None, &tail_only, total, false));
     let picked = work
         .pick(1, total, &tail_only, true, &all)?
         .ok_or_else(|| anyhow::anyhow!("worker 1 covers the victim's tail and must steal"))?;
@@ -1193,15 +1197,17 @@ async fn slow_victim_work(
         unit.progress.verified.store(verified, Ordering::Relaxed);
         unit.progress.frontier.store(verified, Ordering::Release);
     }
-    work.record_rate(1, stealer_mib_s.map(|r| r * MIB));
+    if let (Some(rate), Some(pace)) = (stealer_mib_s, work.paces.get_mut(1)) {
+        (pace.time, pace.bytes) = (Duration::from_secs(1), rate * MIB);
+    }
     (work, cov(3, &[0, 1]), verified)
 }
 
 /// #2348: a lane that covers no block of a busy range's covered suffix
-/// steals that range's tail when the range's lane runs at a quarter of
-/// its rate or less. The split is by the two rates, past the victim's
-/// frontier; the victim is trimmed and stops at the split; and the tail
-/// is marked uncovered, for the stealer's node to serve by pull-through.
+/// takes that range's whole remainder when the range's lane runs at a
+/// quarter of its rate or less. The victim is trimmed to what it verified,
+/// stops there, and ends as too slow; and the tail is marked uncovered, for
+/// the stealer's node to serve by pull-through.
 #[tokio::test(start_paused = true)]
 async fn a_slow_victim_outside_the_covered_suffix_is_stolen_by_pull_through() -> anyhow::Result<()>
 {
@@ -1211,7 +1217,7 @@ async fn a_slow_victim_outside_the_covered_suffix_is_stolen_by_pull_through() ->
     let (mut work, stealer, frontier) = slow_victim_work(1, Duration::from_secs(40), Some(8)).await;
     let missing = [(frontier, total - frontier)];
     assert!(
-        !work.has_work_for(&stealer, total, true),
+        !work.has_work_for(None, &stealer, total, true),
         "a lane that is not running has no rate, so it starts on no slow victim"
     );
     assert!(work.steal_due(1, total, &stealer, &missing)?);
@@ -1223,13 +1229,10 @@ async fn a_slow_victim_outside_the_covered_suffix_is_stolen_by_pull_through() ->
         "the tail lies outside the stealer's coverage"
     );
     assert_eq!(picked.range.fetch_end(), total);
-    // The victim keeps a ninth of its missing remainder (1 : 8), rounded
-    // down to a group.
-    let group = decdn_bao_range::CHUNK_GROUP_BYTES;
-    let keep = (total - frontier) / 9;
     assert_eq!(
         picked.range.fetch_start(),
-        (frontier + keep) / group * group
+        frontier,
+        "the victim keeps none"
     );
     let split = picked.range.fetch_start();
     assert_eq!(work.in_flight.first().copied().flatten(), Some((0, split)));
@@ -1239,6 +1242,11 @@ async fn a_slow_victim_outside_the_covered_suffix_is_stolen_by_pull_through() ->
             .map(|unit| unit.stop_at.load(Ordering::Acquire)),
         Some(split),
         "the victim stops at the split"
+    );
+    assert!(work.gave_way(0), "and its lane ends");
+    assert!(
+        work.past_frontier(0, total).is_none(),
+        "nothing of it is left to take"
     );
     Ok(())
 }
@@ -1256,9 +1264,9 @@ async fn a_barred_lane_does_not_steal_a_slow_victim() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// #2348: a victim is slow only at [`super::SLOW_VICTIM_FACTOR`] times
+/// #2348: a victim is slow only at [`super::SLOW_SOURCE_FACTOR`] times
 /// slower than the stealer or more, over at least
-/// [`super::SLOW_VICTIM_EVIDENCE`] of rate, and only against a stealer
+/// [`crate::pace::PACE_WINDOW`] of rate, and only against a stealer
 /// with a rate.
 #[tokio::test(start_paused = true)]
 async fn a_slow_victim_steal_needs_the_rate_gap_and_the_evidence() -> anyhow::Result<()> {
@@ -1292,19 +1300,16 @@ async fn a_slow_victim_steal_needs_the_rate_gap_and_the_evidence() -> anyhow::Re
 /// does, so a long park does not stretch a short rate into evidence.
 #[tokio::test(start_paused = true)]
 async fn a_victim_parked_on_the_consumer_now_is_not_a_slow_victim() -> anyhow::Result<()> {
-    use std::sync::atomic::Ordering;
-
     let total = 3 * DISCOVERY_BLOCK_BYTES;
     // 10 MiB/s for 5 s, then parked on the consumer for 60 s and counting.
     let (mut work, stealer, frontier) = slow_victim_work(10, Duration::from_secs(5), Some(8)).await;
     if let Some(unit) = work.live.first() {
-        let at = u64::try_from(Duration::from_secs(5).as_nanos()).unwrap_or(u64::MAX);
-        unit.park_open_at.store(at, Ordering::Relaxed);
+        unit.stop_clock();
     }
     tokio::time::advance(Duration::from_mins(1)).await;
-    let sample = work.live.first().and_then(|unit| unit.rate_sample());
+    let pace = work.lane_pace(0);
     assert_eq!(
-        sample,
+        pace.map(|pace| (pace.bytes_per_sec, pace.over)),
         Some((10 * MIB, Duration::from_secs(5))),
         "the open park stays out of the rate"
     );
@@ -1332,18 +1337,473 @@ async fn a_lane_does_not_steal_from_its_own_extra_as_a_slow_victim() -> anyhow::
     Ok(())
 }
 
-/// #2348: a covered-suffix steal comes first. With a slow victim and a
-/// range the stealer covers at its end both in flight, the stealer takes
-/// the covered one, inside its coverage.
+/// A lane that waits for the consumer now is not slow, whatever it did before:
+/// the consumer does not wait for it.
 #[tokio::test(start_paused = true)]
-async fn a_covered_suffix_steal_is_preferred_over_a_slow_victim() -> anyhow::Result<()> {
+async fn a_slow_victim_parked_on_the_consumer_now_keeps_its_range() -> anyhow::Result<()> {
+    let total = 3 * DISCOVERY_BLOCK_BYTES;
+    let (mut work, stealer, frontier) = slow_victim_work(1, Duration::from_secs(40), Some(8)).await;
+    if let Some(unit) = work.live.first() {
+        unit.stop_clock();
+    }
+    let missing = [(frontier, total - frontier)];
+    assert!(work.pick(1, total, &stealer, true, &missing)?.is_none());
+    Ok(())
+}
+
+/// The victim verifies past a planned split before the trim: the tail starts
+/// at what it verified, so no byte belongs to both lanes or to none. When it
+/// verified the whole tail, nothing moves.
+#[test]
+fn a_trim_starts_the_tail_at_what_the_victim_verified() -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let total = DISCOVERY_BLOCK_BYTES;
+    for (verified, left) in [(MIB, 2 * MIB), (3 * MIB, 3 * MIB), (total, total)] {
+        let mut work = one_victim_work(total, &cov(1, &[0]));
+        if let Some(unit) = work.live.first() {
+            unit.progress.frontier.store(verified, Ordering::SeqCst);
+        }
+        let tail = decdn_bao_range::align_range(2 * MIB, total - 2 * MIB, total)?;
+        let moved = work.trim(0, tail, total)?;
+        let moved = moved.map(|(tail, ..)| (tail.fetch_start(), tail.fetch_end()));
+        assert_eq!(moved, (left < total).then_some((left, total)));
+        assert_eq!(work.in_flight.first().copied().flatten(), Some((0, left)));
+    }
+    Ok(())
+}
+
+/// A source with two streams is judged on both together: two streams at an
+/// eighth of the stealer's rate each are slow together, and a sibling at three
+/// eighths lifts the source above a quarter.
+#[tokio::test(start_paused = true)]
+async fn a_source_is_slow_by_all_its_streams_together() -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let total = 3 * DISCOVERY_BLOCK_BYTES;
+    for (sibling_mib_s, slow) in [(1, true), (3, false)] {
+        let (mut work, stealer, frontier) =
+            slow_victim_work(1, Duration::from_secs(40), Some(8)).await;
+        // Slot 2 is an extra stream of lane 0.
+        if let (Some(lane), Some(extra), Some(held)) = (
+            work.lane_of.get_mut(2),
+            work.extra.get_mut(2),
+            work.in_flight.get_mut(2),
+        ) {
+            (*lane, *extra, *held) = (0, true, Some((2 * DISCOVERY_BLOCK_BYTES, MIB)));
+        }
+        if let (Some(own), Some(sibling)) = (work.live.first(), work.live.get(2)) {
+            let first = own.progress.first_byte.get().copied();
+            let _ = first.map(|at| sibling.progress.first_byte.set(at));
+            let verified = sibling_mib_s * MIB * 40;
+            sibling.progress.verified.store(verified, Ordering::Relaxed);
+        }
+        let missing = [(frontier, total - frontier)];
+        let picked = work.pick(1, total, &stealer, true, &missing)?;
+        assert_eq!(picked.is_some(), slow, "a sibling at {sibling_mib_s} MiB/s");
+    }
+    Ok(())
+}
+
+/// A source's speed counts the streams that ended within the window, for the
+/// source that is judged and for the one that would take over alike.
+#[tokio::test(start_paused = true)]
+async fn a_source_keeps_the_speed_of_its_ended_streams() -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let total = 3 * DISCOVERY_BLOCK_BYTES;
+    // The lane whose extra stream ended, the stealer's speed without it, the
+    // speed of that stream, the lane's speed with it, and whether the stealer
+    // takes over.
+    for (lane, stealer_mib_s, extra_mib_s, mib_s, takes) in
+        [(0, Some(8), 3, 4, false), (1, None, 8, 8, true)]
+    {
+        let (mut work, stealer, frontier) =
+            slow_victim_work(1, Duration::from_secs(40), stealer_mib_s).await;
+        if let (Some(of), Some(extra)) = (work.lane_of.get_mut(2), work.extra.get_mut(2)) {
+            (*of, *extra) = (lane, true);
+        }
+        if let (Some(victim), Some(sibling)) = (work.live.first(), work.live.get(2)) {
+            let first = victim.progress.first_byte.get().copied();
+            let _ = first.map(|at| sibling.progress.first_byte.set(at));
+            let verified = extra_mib_s * MIB * 40;
+            sibling.progress.verified.store(verified, Ordering::Relaxed);
+        }
+        work.end_unit(2);
+        assert_eq!(work.source_rate(lane), Some(mib_s * MIB));
+        let missing = [(frontier, total - frontier)];
+        let picked = work.pick(1, total, &stealer, true, &missing)?;
+        assert_eq!(picked.is_some(), takes, "lane {lane}");
+    }
+    Ok(())
+}
+
+/// A slow source that starts again in the same acquire is known to be slow: a
+/// faster one takes over as soon as the slow one verified a byte of its new
+/// range, with no second window.
+#[tokio::test(start_paused = true)]
+async fn a_slow_source_that_returns_is_known_to_be_slow() -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+
+    const B: u64 = DISCOVERY_BLOCK_BYTES;
+    let total = 3 * B;
+    let (mut work, stealer, _) = slow_victim_work(1, Duration::from_secs(40), Some(8)).await;
+    work.end_unit(0);
+    work.clear(0)?;
+    work.park(0);
+    tokio::time::advance(Duration::from_mins(5)).await;
+    work.revive(0);
+    work.pending
+        .push_back(decdn_bao_range::align_range(2 * B, B, total)?);
+    let all = [(0, total)];
+    let again = work
+        .pick(0, total, &cov(3, &[0, 1, 2]), false, &all)?
+        .ok_or_else(|| anyhow::anyhow!("the slow lane takes the queued range"))?;
+    assert!(work.pick(1, total, &stealer, true, &all)?.is_none());
+    let progress = &again.unit.progress;
+    let _ = progress.first_byte.set(tokio::time::Instant::now());
+    progress.verified.store(MIB, Ordering::Relaxed);
+    progress.frontier.store(2 * B + MIB, Ordering::SeqCst);
+    let taken = work.pick(1, total, &stealer, true, &all)?;
+    assert_eq!(taken.map(|p| p.range.fetch_start()), Some(2 * B + MIB));
+    Ok(())
+}
+
+/// The speed a source has shown splits its new range before the first byte of
+/// it: a slow source that returns gets a slow source's share, and no lane when
+/// that share is too small for a stream.
+#[tokio::test(start_paused = true)]
+async fn a_range_with_no_byte_yet_splits_by_the_known_speed() -> anyhow::Result<()> {
+    const B: u64 = DISCOVERY_BLOCK_BYTES;
+    let full = cov(3, &[0, 1, 2]);
+    let (a, b) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    // What the faster source just took over, and what the slow one that returns
+    // takes of it at a ninth of the two speeds.
+    for (total, share) in [(3 * B, Some(B / 3)), (B / 2, None)] {
+        let mut work = one_victim_work(total, &full);
+        work.providers = vec![Some(a), Some(b), None];
+        work.rates = vec![Some(8 * MIB), Some(MIB), None];
+        for (pace, rate) in work.paces.iter_mut().zip([8, 1]) {
+            (pace.time, pace.bytes) = (Duration::from_secs(40), 40 * rate * MIB);
+        }
+        let missing = [(0, total)];
+        let taken = work.pick(1, total, &full, true, &missing)?;
+        let len = taken.map(|picked| picked.range.fetch_len());
+        let near = |len: u64| share.is_some_and(|share| len.abs_diff(share) < MIB);
+        assert_eq!(len.is_some(), share.is_some(), "{len:?} of {total}");
+        assert!(len.is_none_or(near), "{len:?} of {total}");
+        work.clear(1)?;
+        if share.is_none() {
+            work.park(1);
+            let source = ScriptedSource::new(vec![0; 1])?;
+            let ledger = Arc::new(PoolLedger::new(Cumulative::default()));
+            let lanes = StaticSources::new(vec![candidate(source, ledger, 0xB2, None)])?;
+            let back = holder_of(&lanes, 0xB2)?;
+            let set = SourceSet::new(&lanes, [0; 32], Arc::default(), vec![back.clone()]);
+            assert!(
+                !super::has_work(&set, &work, &back, total),
+                "no lane for a share it will not take"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A lane starts again to relieve a slow source of a remainder that is too
+/// short to split, when it covers all of it.
+#[tokio::test(start_paused = true)]
+async fn a_lane_starts_again_to_relieve_a_slow_source_of_a_short_remainder() {
+    let total = 3 * DISCOVERY_BLOCK_BYTES;
+    for (rate, starts) in [(8, true), (2, false)] {
+        let (mut work, _, frontier) =
+            slow_victim_work(1, Duration::from_secs(40), Some(rate)).await;
+        // 12 s of work is left at the slow source's speed.
+        let end = frontier + 12 * MIB;
+        work.in_flight = vec![Some((0, end)), None, None];
+        if let Some(unit) = work.live.first() {
+            unit.stop_at
+                .store(end, std::sync::atomic::Ordering::Release);
+        }
+        let has = |slot, blocks: &[u64]| work.has_work_for(slot, &cov(3, blocks), total, false);
+        assert_eq!(has(Some(1), &[0, 1, 2]), starts, "{rate} MiB/s");
+        assert!(!has(Some(1), &[1]), "it does not cover the remainder");
+        assert!(!has(None, &[0, 1, 2]), "its speed is not known");
+    }
+}
+
+/// A source takes nothing over after a fault of its own until it completes a
+/// range. One that holds a range under pacing, and waits for the consumer, may
+/// not complete it for long: it may take over once it delivered
+/// [`super::MIN_STOLEN`] since the fault.
+#[tokio::test(start_paused = true)]
+async fn a_source_takes_nothing_over_until_it_served_since_its_fault() -> anyhow::Result<()> {
+    let total = 3 * DISCOVERY_BLOCK_BYTES;
+    let (mut work, stealer, _) = slow_victim_work(1, Duration::from_secs(40), Some(8)).await;
+    let takes = |work: &super::Work| -> anyhow::Result<bool> {
+        let plan = work.plan_takeover(1, total, &stealer)?;
+        Ok(plan.is_some())
+    };
+    assert!(takes(&work)?);
+    work.set_broke(1, true);
+    assert!(!takes(&work)?);
+    work.set_broke(1, false);
+    assert!(takes(&work)?);
+    work.set_broke(1, true);
+    for (more, may) in [(super::MIN_STOLEN - 1, false), (1, true)] {
+        if let Some(pace) = work.paces.get_mut(1) {
+            pace.bytes += more;
+        }
+        assert_eq!(takes(&work)?, may, "{more}");
+    }
+    Ok(())
+}
+
+/// A lane whose streams ran less than a second has no speed to speak of: a
+/// range it ends then keeps its own rate for the next split. After that the
+/// rate is never more than the speed the source has now.
+#[tokio::test(start_paused = true)]
+async fn a_short_range_keeps_its_own_rate() -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let total = 3 * DISCOVERY_BLOCK_BYTES;
+    for (millis, expected) in [(250, 128 * MIB), (2000, 16 * MIB)] {
+        let mut work = one_victim_work(total, &cov(3, &[0, 1, 2]));
+        if let Some(unit) = work.live.first() {
+            let _ = unit.progress.first_byte.set(tokio::time::Instant::now());
+            unit.progress.verified.store(32 * MIB, Ordering::Relaxed);
+        }
+        tokio::time::advance(Duration::from_millis(millis)).await;
+        work.end_unit(0);
+        assert_eq!(work.rates.first(), Some(&Some(expected)), "{millis} ms");
+    }
+    Ok(())
+}
+
+/// An origin that leaves the work to a node does not hide a queued range that
+/// the node does not take: under pacing, a node that waits for the consumer
+/// gives its range back only for one it covers.
+#[tokio::test(start_paused = true)]
+async fn an_origin_that_stands_aside_hides_no_stranded_range() -> anyhow::Result<()> {
+    const B: u64 = DISCOVERY_BLOCK_BYTES;
+    let total = 3 * B;
+    let mut work = one_victim_work(total, &cov(3, &[0, 1, 2]));
+    work.front_first = true;
+    // The node holds block 2 and covers no other. The source that rests and the
+    // origin wait with nothing.
+    work.in_flight = vec![Some((2 * B, B)), None, None];
+    if let Some(coverage) = work.coverage.first_mut() {
+        *coverage = cov(3, &[2]);
+    }
+    work.held = vec![false, true, false];
+    work.last_resort = vec![false, false, true];
+    work.pending
+        .push_back(decdn_bao_range::align_range(0, B, total)?);
+    assert!(work.stands_aside(2) && work.stranded(total));
+    // With no node in front of it, the origin takes the range.
+    work.alive = vec![false, false, true];
+    work.in_flight = vec![None; 3];
+    assert!(!work.stranded(total));
+    Ok(())
+}
+
+/// A worker under pacing that could take a slow lane's remainder takes a queued
+/// range before it first, in front of a later one it covers better: the
+/// consumer waits for the earliest byte.
+#[tokio::test(start_paused = true)]
+async fn an_earlier_queued_range_comes_before_a_takeover() -> anyhow::Result<()> {
+    const B: u64 = DISCOVERY_BLOCK_BYTES;
+    let total = 3 * B;
+    let (mut work, _, _) = slow_victim_work(1, Duration::from_secs(40), Some(8)).await;
+    work.front_first = true;
+    // The slow lane holds block 1. Block 0 is queued, which no running lane
+    // covers, and block 2, which the stealer covers.
+    if let (Some(slot), Some(unit)) = (work.in_flight.first_mut(), work.live.first()) {
+        *slot = Some((B, B));
+        unit.progress
+            .frontier
+            .store(B + 40 * MIB, std::sync::atomic::Ordering::SeqCst);
+    }
+    for c in &mut work.coverage {
+        *c = cov(3, &[2]);
+    }
+    for start in [2 * B, 0] {
+        work.pending
+            .push_back(decdn_bao_range::align_range(start, B, total)?);
+    }
+    let stealer = cov(3, &[2]);
+    let all = [(0, total)];
+    let mut order = Vec::new();
+    for _ in 0..3 {
+        let picked = work.pick(1, total, &stealer, true, &all)?;
+        order.push(picked.map(|p| p.range.fetch_start()));
+        work.clear(1)?;
+    }
+    assert_eq!(order, [Some(0), Some(B + 40 * MIB), Some(2 * B)]);
+    Ok(())
+}
+
+/// A source with two streams gives way with both: what each has left goes back
+/// in the queue, and both streams end. While one of them has verified nothing
+/// of its range, the source is not judged.
+#[tokio::test(start_paused = true)]
+async fn a_source_gives_way_with_all_its_streams() -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+
+    const B: u64 = DISCOVERY_BLOCK_BYTES;
+    let total = 3 * B;
+    let (mut work, _, frontier) = slow_victim_work(1, Duration::from_secs(40), None).await;
+    if let (Some(lane), Some(extra), Some(held), Some(own)) = (
+        work.lane_of.get_mut(2),
+        work.extra.get_mut(2),
+        work.in_flight.get_mut(2),
+        work.live.get(2),
+    ) {
+        (*lane, *extra, *held) = (0, true, Some((2 * B, B)));
+        own.progress.frontier.store(2 * B, Ordering::SeqCst);
+    }
+    if let Some(slot) = work.in_flight.first_mut() {
+        *slot = Some((0, 2 * B));
+    }
+    assert!(work.sole_runner(total).is_none(), "slot 2 verified nothing");
+    if let Some(unit) = work.live.get(2) {
+        unit.progress.frontier.store(2 * B + MIB, Ordering::SeqCst);
+    }
+    let slow = work
+        .sole_runner(total)
+        .ok_or_else(|| anyhow::anyhow!("lane 0 runs alone"))?;
+    assert_eq!((slow.lane, slow.rate), (0, MIB));
+    let why = super::SourceTooSlow::BelowTarget {
+        rate: MIB,
+        target: 2 * MIB,
+    };
+    let moved = work.give_way(slow, why, total)?;
+    let queued: Vec<_> = work
+        .pending
+        .iter()
+        .map(|seg| (seg.fetch_start(), seg.fetch_end()))
+        .collect();
+    assert_eq!(queued, [(frontier, 2 * B), (2 * B + MIB, total)]);
+    assert_eq!(moved, work.queued());
+    assert!(work.gave_way(0) && work.gave_way(2));
+    Ok(())
+}
+
+/// A source that received its whole range before it gave way moves nothing,
+/// and its worker does not end.
+#[tokio::test(start_paused = true)]
+async fn a_finished_range_does_not_give_way() -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let total = 3 * DISCOVERY_BLOCK_BYTES;
+    let (mut work, ..) = slow_victim_work(1, Duration::from_secs(40), None).await;
+    let slow = work
+        .sole_runner(total)
+        .ok_or_else(|| anyhow::anyhow!("lane 0 runs alone"))?;
+    if let Some(unit) = work.live.first() {
+        unit.progress.frontier.store(total, Ordering::SeqCst);
+    }
+    let why = super::SourceTooSlow::BelowTarget { rate: 1, target: 2 };
+    assert_eq!(work.give_way(slow, why, total)?, 0);
+    assert!(work.pending.is_empty() && !work.gave_way(0));
+    Ok(())
+}
+
+/// A unit whose remainder moved ends its lane as too slow, whether its leg
+/// completed or was given back. A fault of its own stays, and so does the end
+/// of a lane that did not give way.
+#[test]
+fn a_unit_that_gave_way_ends_its_lane_as_too_slow() {
+    use super::{UnitOutcome, ended_too_slow};
+
+    let why = super::SourceTooSlow::BelowTarget { rate: 1, target: 2 };
+    let slow = |end: &Option<UnitOutcome>| match end {
+        Some(UnitOutcome::Faulted(Some(err))) => err.is::<super::SourceTooSlow>(),
+        _ => false,
+    };
+    for end in [
+        None,
+        Some(UnitOutcome::Completed),
+        Some(UnitOutcome::Cancelled),
+    ] {
+        assert!(slow(&ended_too_slow(end, Some(why))));
+    }
+    let reset = UnitOutcome::Faulted(Some(anyhow::anyhow!("reset")));
+    assert!(!slow(&ended_too_slow(Some(reset), Some(why))));
+    assert!(matches!(
+        ended_too_slow(Some(UnitOutcome::Faulted(None)), Some(why)),
+        Some(UnitOutcome::Faulted(None))
+    ));
+    assert!(matches!(
+        ended_too_slow(Some(UnitOutcome::Cancelled), None),
+        Some(UnitOutcome::Cancelled)
+    ));
+}
+
+/// The time a worker waits for the consumer stays out of its source's speed,
+/// while the wait lasts, after it ends, and when it is dropped half way.
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_the_consumer_is_no_time_of_the_source() {
+    use crate::driver::{PacingWait, WaitReason};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A consumer that reads again after a minute.
+    struct Minute;
+    impl PacingWait for Minute {
+        fn wait(
+            &self,
+            _observed: crate::pacer::DownstreamFrontier,
+            _reason: WaitReason,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            Box::pin(tokio::time::sleep(Duration::from_mins(1)))
+        }
+    }
+
+    let total = DISCOVERY_BLOCK_BYTES;
+    let work = one_victim_work(total, &cov(1, &[0]));
+    let Some(unit) = work.live.first() else {
+        return;
+    };
+    let (parked, wake) = (AtomicBool::new(false), tokio::sync::Notify::new());
+    let wait = super::ParkedWait {
+        inner: &Minute,
+        parked: &parked,
+        parked_wake: &wake,
+        unit,
+    };
+    let observed = crate::pacer::DownstreamFrontier {
+        served_paid: 0,
+        serve_demand: 0,
+    };
+    let _ = unit.progress.first_byte.set(tokio::time::Instant::now());
+    let mut seconds = 0;
+    for patience in [Duration::from_hours(1), Duration::from_secs(30)] {
+        tokio::time::advance(Duration::from_secs(4)).await;
+        seconds += 4;
+        unit.progress
+            .verified
+            .store(seconds * MIB, Ordering::Relaxed);
+        let waited = wait.wait(observed, WaitReason::WindowFull);
+        let _ = tokio::time::timeout(patience, waited).await;
+        assert!(unit.is_running());
+        let pace = work.lane_pace(0);
+        assert_eq!(
+            pace.map(|pace| (pace.bytes_per_sec, pace.over)),
+            Some((MIB, Duration::from_secs(seconds)))
+        );
+    }
+}
+
+/// A slow lane's remainder comes before a covered-suffix steal: the healthy
+/// lane keeps its range, and no size floor holds the slow one's back.
+#[tokio::test(start_paused = true)]
+async fn a_slow_victim_comes_before_a_covered_suffix_steal() -> anyhow::Result<()> {
     const B: u64 = DISCOVERY_BLOCK_BYTES;
     let total = 3 * B;
     let (mut work, _, frontier) = slow_victim_work(1, Duration::from_secs(40), Some(8)).await;
-    // Lane 0 (slow) now holds blocks 0-1; lane 2 holds block 2, which the
-    // stealer covers.
+    // Lane 0 (slow) holds 11 MiB past its frontier, 11 s of work; lane 2 holds
+    // block 2, which the stealer covers.
     if let Some(slot) = work.in_flight.first_mut() {
-        *slot = Some((0, 2 * B));
+        *slot = Some((0, frontier + 11 * MIB));
     }
     if let Some(slot) = work.in_flight.get_mut(2) {
         *slot = Some((2 * B, B));
@@ -1352,14 +1812,14 @@ async fn a_covered_suffix_steal_is_preferred_over_a_slow_victim() -> anyhow::Res
     let missing = [(frontier, total - frontier)];
     let picked = work
         .pick(1, total, &stealer, true, &missing)?
-        .ok_or_else(|| anyhow::anyhow!("worker 1 must steal block 2's tail"))?;
-    assert!(!picked.uncovered);
-    assert!(picked.range.fetch_start() >= 2 * B);
-    assert_eq!(picked.range.fetch_end(), total);
+        .ok_or_else(|| anyhow::anyhow!("worker 1 must take the slow lane's remainder"))?;
+    assert!(picked.uncovered, "block 0 is outside its coverage");
+    assert_eq!(picked.range.fetch_start(), frontier);
+    assert_eq!(picked.range.fetch_len(), 11 * MIB);
     assert_eq!(
-        work.in_flight.first().copied().flatten(),
-        Some((0, 2 * B)),
-        "the slow victim keeps its range"
+        work.in_flight.get(2).copied().flatten(),
+        Some((2 * B, B)),
+        "the healthy lane keeps its range"
     );
     Ok(())
 }
@@ -1423,15 +1883,15 @@ async fn a_tail_holder_has_work_only_while_its_covered_suffix_is_stealable() -> 
     let total = 3 * B;
     let work = one_victim_work(total, &cov(3, &[0, 1, 2]));
     let last_only = cov(3, &[2]);
-    assert!(work.has_work_for(&last_only, total, false));
-    assert!(!work.has_work_for(&cov(3, &[0, 1]), total, false));
+    assert!(work.has_work_for(None, &last_only, total, false));
+    assert!(!work.has_work_for(None, &cov(3, &[0, 1]), total, false));
     // The victim received all but 12 MiB: below the floor, nothing to steal.
     if let Some(unit) = work.live.first() {
         unit.progress.frontier.store(180 * MIB, Ordering::Release);
     }
-    assert!(!work.has_work_for(&last_only, total, false));
+    assert!(!work.has_work_for(None, &last_only, total, false));
     assert!(
-        !work.has_work_for(&cov(3, &[0, 1, 2]), total, false),
+        !work.has_work_for(None, &cov(3, &[0, 1, 2]), total, false),
         "the floor holds for a full holder too"
     );
     Ok(())
@@ -1775,7 +2235,7 @@ fn slow_leg_fixture(
 
 /// #2348: a parked lane steals a slow leg's tail outside its own
 /// coverage, by pull-through, once the slow leg's rate holds over
-/// `SLOW_VICTIM_EVIDENCE`. Its parked worker finds the steal on the
+/// `PACE_WINDOW`. Its parked worker finds the steal on the
 /// `STEAL_RECHECK` clock: no peer event wakes it. The slow lane keeps its
 /// one stream and stops it at the split, and no byte is fetched twice.
 #[tokio::test(start_paused = true)]
@@ -1822,14 +2282,14 @@ async fn a_parked_lane_steals_a_slow_legs_tail_after_the_recheck() -> anyhow::Re
     );
     let steal_at = stolen.first().map(|&(_, opened, _)| opened);
     assert!(
-        steal_at.is_some_and(|at| at >= slow_first + super::SLOW_VICTIM_EVIDENCE),
+        steal_at.is_some_and(|at| at >= slow_first + crate::pace::PACE_WINDOW),
         "the steal waits for the slow leg's evidence"
     );
     assert_eq!(slow.opened_ranges().len(), 1, "S keeps its one stream");
     assert_eq!(slow.stopped_pulls(), 1, "S stops at the split");
     let delivered = fast.delivered_bytes() + slow.delivered_bytes();
     assert!(
-        delivered <= total + 2 * MIB,
+        delivered <= total + decdn_bao_range::CHUNK_GROUP_BYTES,
         "no byte is fetched twice: delivered {delivered} of {total}"
     );
     // S alone would take 128 MiB at its rate: 160 s.
@@ -3510,6 +3970,7 @@ async fn a_lane_build_that_may_have_escrowed_ends_the_acquire() -> anyhow::Resul
             pacing: None,
             max_blob_bytes: 0,
             run: None,
+            min_throughput_bps: None,
         },
     )
     .await
@@ -3567,6 +4028,7 @@ async fn acquire_among<P: crate::SourceProvider>(
             pacing: None,
             max_blob_bytes: 0,
             run: None,
+            min_throughput_bps: None,
         },
     )
     .await
@@ -3836,7 +4298,10 @@ fn a_barred_lane_takes_only_what_it_covers() -> anyhow::Result<()> {
     work.set_no_uncovered(a, true);
     let missing = [(0, total)];
 
-    assert!(work.has_work_for(&a_cov, total, false), "block 0 is a's");
+    assert!(
+        work.has_work_for(None, &a_cov, total, false),
+        "block 0 is a's"
+    );
     let first = work.pick(a, total, &a_cov, true, &missing)?;
     assert!(
         first.is_some_and(|p| p.range.fetch_start() == 0 && !p.uncovered),
@@ -3844,7 +4309,7 @@ fn a_barred_lane_takes_only_what_it_covers() -> anyhow::Result<()> {
     );
     work.clear(a)?;
     assert!(
-        !work.has_work_for(&a_cov, total, false),
+        !work.has_work_for(None, &a_cov, total, false),
         "only block 1 is left"
     );
     assert_eq!(
@@ -4057,6 +4522,7 @@ async fn a_partial_holder_refusing_an_uncovered_block_is_barred_from_it() -> any
             pacing: None,
             max_blob_bytes: 0,
             run: None,
+            min_throughput_bps: None,
         },
     )
     .await?;
@@ -4131,6 +4597,7 @@ async fn a_covered_only_set_never_asks_a_partial_holder_outside_its_coverage() -
             pacing: None,
             max_blob_bytes: 0,
             run: None,
+            min_throughput_bps: None,
         },
     )
     .await?;
@@ -4209,6 +4676,7 @@ async fn a_partial_holder_refusing_a_covered_block_loses_it_from_its_coverage() 
             pacing: None,
             max_blob_bytes: 0,
             run: None,
+            min_throughput_bps: None,
         },
     )
     .await?;
@@ -4614,6 +5082,7 @@ async fn acquire_with_late_builds_halted(
         pacing: None,
         max_blob_bytes: 0,
         run: None,
+        min_throughput_bps: None,
     };
     let target = AcquireTarget {
         store: &store,
@@ -4988,6 +5457,7 @@ async fn a_sibling_top_up_on_a_shared_lane_revives_a_priced_out_source() -> anyh
             pacing: None,
             max_blob_bytes: 0,
             run: None,
+            min_throughput_bps: None,
         },
     )
     .await?;
@@ -5050,6 +5520,7 @@ async fn a_refill_a_later_lane_build_made_raises_the_running_lanes() -> anyhow::
             pacing: None,
             max_blob_bytes: 0,
             run: None,
+            min_throughput_bps: None,
         },
     )
     .await?;
@@ -5112,6 +5583,7 @@ async fn a_lane_built_on_a_lower_deposit_never_lowers_the_running_lanes() -> any
             pacing: None,
             max_blob_bytes: 0,
             run: None,
+            min_throughput_bps: None,
         },
     )
     .await?;
@@ -5158,6 +5630,7 @@ async fn an_empty_set_discovers_its_holders_and_completes() -> anyhow::Result<()
             pacing: None,
             max_blob_bytes: 0,
             run: None,
+            min_throughput_bps: None,
         },
     )
     .await?;
@@ -5198,6 +5671,7 @@ async fn only_the_listed_ranges_are_fetched() -> anyhow::Result<()> {
             pacing: None,
             max_blob_bytes: 0,
             run: None,
+            min_throughput_bps: None,
         },
     )
     .await?;
@@ -5463,6 +5937,7 @@ async fn acquire_capped_into(
             pacing: None,
             max_blob_bytes: cap,
             run: None,
+            min_throughput_bps: None,
         },
     )
     .await;
@@ -5786,6 +6261,274 @@ async fn a_late_holder_takes_a_free_lane() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Static lanes: discovery finds nothing new, and an origin round finds
+/// `origins`.
+struct OriginsBehind<'a> {
+    inner: &'a StaticSources<ScriptedSource>,
+    origins: Vec<crate::Holder>,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::SourceProvider for OriginsBehind<'_> {
+    type Source = ScriptedSource;
+
+    fn discover(&self, _hash: [u8; 32]) -> crate::SourceFuture<'_, Vec<crate::Holder>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn has_origins(&self) -> bool {
+        true
+    }
+
+    fn discover_origins(&self, _hash: [u8; 32]) -> crate::SourceFuture<'_, Vec<crate::Holder>> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let found = self.origins.clone();
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn connect<'b>(
+        &'b self,
+        holder: &'b crate::Holder,
+        ended: &'b tokio_util::sync::CancellationToken,
+    ) -> crate::SourceFuture<'b, StreamCandidate<ScriptedSource>> {
+        self.inner.connect(holder, ended)
+    }
+}
+
+/// `holder` as an origin of last resort.
+fn as_origin(holder: crate::Holder) -> crate::Holder {
+    crate::Holder {
+        role: crate::SourceRole::Origin,
+        ..holder
+    }
+}
+
+/// A download loses its only node midway. The origin finishes it, from the
+/// bytes the node did not deliver.
+#[tokio::test(start_paused = true)]
+async fn an_origin_finishes_a_download_its_nodes_left() -> anyhow::Result<()> {
+    let data = blob(8 * MIB as usize);
+    let (la, lb) = (
+        Arc::new(PoolLedger::new(Cumulative::default())),
+        Arc::new(PoolLedger::new(Cumulative::default())),
+    );
+    let node = dead_after_first_mib(&data, &la)?;
+    let origin = ScriptedSource::new(data.clone())?.paying(Arc::clone(&lb));
+    let (root, total) = (node.root(), node.total_bytes());
+    let lanes = StaticSources::new(vec![
+        candidate(node, la, 0xA1, None),
+        candidate(origin.clone(), lb, 0xB2, None),
+    ])?;
+    let provider = OriginsBehind {
+        inner: &lanes,
+        origins: vec![as_origin(holder_of(&lanes, 0xB2)?)],
+        asked: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let (store, dir) = fresh_store(root, total);
+    acquire_over(&store, &provider, vec![holder_of(&lanes, 0xA1)?], root, 4).await?;
+    store.finalize().await?;
+    assert_eq!(std::fs::read(dir.path().join("b"))?, data);
+    assert_eq!(provider.asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        (1..total).contains(&origin.delivered_bytes()),
+        "the origin delivers only the rest: {}",
+        origin.delivered_bytes()
+    );
+    Ok(())
+}
+
+/// A download loses its only holder midway, with a standby and an origin
+/// known. The standby finishes it, and the nearer origin is paid nothing.
+#[tokio::test(start_paused = true)]
+async fn a_standby_finishes_a_download_before_an_origin() -> anyhow::Result<()> {
+    let data = blob(8 * MIB as usize);
+    let ledger = || Arc::new(PoolLedger::new(Cumulative::default()));
+    let (la, lb, lc) = (ledger(), ledger(), ledger());
+    let node = dead_after_first_mib(&data, &la)?;
+    let stands_by = ScriptedSource::new(data.clone())?.paying(Arc::clone(&lb));
+    let origin = ScriptedSource::new(data.clone())?.paying(Arc::clone(&lc));
+    let (root, total) = (node.root(), node.total_bytes());
+    let lanes = StaticSources::new(vec![
+        candidate(node, la, 0xA1, None),
+        candidate(origin.clone(), lc, 0xC3, None),
+        candidate(stands_by.clone(), lb, 0xB2, None),
+    ])?;
+    let provider = OriginsBehind {
+        inner: &lanes,
+        origins: Vec::new(),
+        asked: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let start = vec![
+        holder_of(&lanes, 0xA1)?,
+        as_origin(holder_of(&lanes, 0xC3)?),
+        crate::Holder {
+            role: crate::SourceRole::Standby,
+            ..holder_of(&lanes, 0xB2)?
+        },
+    ];
+    let (store, dir) = fresh_store(root, total);
+    acquire_over(&store, &provider, start, root, 4).await?;
+    store.finalize().await?;
+    assert_eq!(std::fs::read(dir.path().join("b"))?, data);
+    assert!(stands_by.delivered_bytes() > 0, "the standby delivered");
+    assert_eq!(origin.delivered_bytes(), 0, "the origin stays out");
+    assert_eq!(provider.asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    Ok(())
+}
+
+/// A node joins while an origin serves the whole blob. The origin's lane does
+/// not use up the one lane the fetch may run, and the node takes over work.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_returns_takes_work_from_an_origin() -> anyhow::Result<()> {
+    let data = blob(32 * MIB as usize);
+    let (la, lb) = (
+        Arc::new(PoolLedger::new(Cumulative::default())),
+        Arc::new(PoolLedger::new(Cumulative::default())),
+    );
+    let origin = busy(&data, &la)?;
+    let node = ScriptedSource::new(data.clone())?.paying(Arc::clone(&lb));
+    let (root, total) = (origin.root(), origin.total_bytes());
+    let lanes = StaticSources::new(vec![
+        candidate(origin, la, 0xA1, None),
+        candidate(node.clone(), lb, 0xB2, None),
+    ])?;
+    let provider = Arriving::new(
+        &lanes,
+        vec![(Duration::from_secs(1), holder_of(&lanes, 0xB2)?)],
+        Vec::new(),
+    );
+    let (store, dir) = fresh_store(root, total);
+    let start = vec![as_origin(holder_of(&lanes, 0xA1)?)];
+    acquire_over(&store, &provider, start, root, 1).await?;
+    store.finalize().await?;
+    assert_eq!(std::fs::read(dir.path().join("b"))?, data);
+    assert!(node.delivered_bytes() > 0, "the node delivered");
+    Ok(())
+}
+
+/// A node joins while an origin serves. From then on the origin finishes the
+/// range it has and opens no other one while the node works. When the node
+/// dies, the origin works again.
+#[tokio::test(start_paused = true)]
+async fn an_origin_opens_no_range_while_a_node_works() -> anyhow::Result<()> {
+    for node_dies in [false, true] {
+        let data = blob(64 * MIB as usize);
+        let ledger = || Arc::new(PoolLedger::new(Cumulative::default()));
+        let (la, lb) = (ledger(), ledger());
+        let origin = busy(&data, &la)?;
+        let node = if node_dies {
+            dead_after_first_mib(&data, &lb)?
+        } else {
+            busy(&data, &lb)?
+        };
+        let (root, total) = (origin.root(), origin.total_bytes());
+        let lanes = StaticSources::new(vec![
+            candidate(origin.clone(), la, 0xA1, None),
+            candidate(node.clone(), lb, 0xB2, None),
+        ])?;
+        let provider = Arriving::new(
+            &lanes,
+            vec![(Duration::from_secs(1), holder_of(&lanes, 0xB2)?)],
+            Vec::new(),
+        );
+        let (store, dir) = fresh_store(root, total);
+        let start = vec![as_origin(holder_of(&lanes, 0xA1)?)];
+        acquire_over(&store, &provider, start, root, 2).await?;
+        store.finalize().await?;
+        assert_eq!(std::fs::read(dir.path().join("b"))?, data);
+        assert!(node.delivered_bytes() > 0, "the node delivered");
+        let opened = origin.opened_ranges();
+        if node_dies {
+            assert!(opened.len() > 1, "the origin takes the rest: {opened:?}");
+        } else {
+            assert_eq!(opened, vec![(0, total)]);
+        }
+    }
+    Ok(())
+}
+
+/// A download whose node refuses the pool's funds asks the origins before the
+/// funding step, which sends a transaction. An origin that serves saves the
+/// step.
+#[tokio::test(start_paused = true)]
+async fn a_download_asks_the_origins_before_a_funding_step() -> anyhow::Result<()> {
+    let unfunded = || {
+        anyhow::Error::new(crate::UpstreamRefused::mid_stream(
+            decdn_protocol::client::StreamError::Unfunded,
+        ))
+    };
+    let data = blob(2 * MIB as usize);
+    for origin_serves in [true, false] {
+        let ledger = || Arc::new(PoolLedger::new(Cumulative::default()));
+        let (la, lb) = (ledger(), ledger());
+        let node = ScriptedSource::new(data.clone())?
+            .refusing_opens_from(0, unfunded)
+            .paying(Arc::clone(&la));
+        let origin = ScriptedSource::new(data.clone())?.paying(Arc::clone(&lb));
+        let origin = if origin_serves {
+            origin
+        } else {
+            origin.refusing_opens_from(0, unfunded)
+        };
+        let (root, total) = (node.root(), node.total_bytes());
+        let lanes = StaticSources::new(vec![
+            candidate(node, la, 0xA1, None),
+            candidate(origin.clone(), lb, 0xB2, None),
+        ])?;
+        let provider = OriginsBehind {
+            inner: &lanes,
+            origins: vec![as_origin(holder_of(&lanes, 0xB2)?)],
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let (store, _dir) = fresh_store(root, total);
+        let funder = FakeFunder::new(Recovery::Unavailable);
+        let holders = vec![holder_of(&lanes, 0xA1)?];
+        let gate = recovery_gate();
+        let ended = acquire_among(&store, &provider, holders, root, &funder, &gate).await;
+        assert_eq!(ended.is_ok(), origin_serves, "{ended:?}");
+        assert!(provider.asked.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        assert_eq!(funder.calls().len(), usize::from(!origin_serves));
+    }
+    Ok(())
+}
+
+/// While a node's lane runs, an origin's lane takes no queued range and no
+/// steal, and what only it covers counts as uncovered, so the node takes it.
+/// Beside a node barred from pull-through, the origin works as any lane.
+#[test]
+fn an_origin_lane_stands_aside_for_a_node() -> anyhow::Result<()> {
+    use decdn_bao_range::align_range;
+
+    let total = 2 * DISCOVERY_BLOCK_BYTES;
+    let queued = align_range(DISCOVERY_BLOCK_BYTES, 0, total)?;
+    let mut work = super::Work::new([queued.clone()].into(), [0; 32], false);
+    let origin = work.add_lane(None, total);
+    let node = work.add_lane(Some(cov(2, &[0])), total);
+    work.set_last_resort(origin, true);
+    let whole = cov(2, &[0, 1]);
+    let all = [(0, total)];
+
+    assert!(work.pick(origin, total, &whole, true, &all)?.is_none());
+    assert!(!work.steal_due(origin, total, &whole, &all)?);
+    assert!(work.uncovered(total));
+    let picked = work.pick(node, total, &cov(2, &[0]), true, &all)?;
+    assert!(picked.is_some_and(|p| p.uncovered));
+
+    // The node ends, so the origin works again.
+    work.clear(node)?;
+    work.pending.push_back(queued.clone());
+    work.park(node);
+    assert!(work.pick(origin, total, &whole, true, &all)?.is_some());
+
+    // A node that may serve only its own blocks cannot take the queue.
+    work.clear(origin)?;
+    work.pending.push_back(queued);
+    work.revive(node);
+    work.set_no_uncovered(node, true);
+    assert!(work.pick(origin, total, &whole, true, &all)?.is_some());
+    Ok(())
+}
+
 /// #2303: a holder of only the last block arrives while the full holder
 /// streams the whole blob as one range. It steals from inside its block,
 /// and the stolen part is fetched once.
@@ -5941,12 +6684,74 @@ async fn a_declined_fetch_ends_once_the_answers_are_in() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The only holder raises its price above the limit: the running fetch looks
+/// for another source, finds none, and ends with the price.
+#[tokio::test(start_paused = true)]
+async fn a_price_raised_above_the_limit_ends_the_fetch() -> anyhow::Result<()> {
+    let data = blob(8 * MIB as usize);
+    let la = Arc::new(PoolLedger::new(Cumulative::default()));
+    let a = ScriptedSource::new(data)?
+        .refusing_opens_from(0, || {
+            anyhow::Error::new(crate::RateAboveCeiling::above_limit(21, 20))
+        })
+        .paying(Arc::clone(&la));
+    let (root, total) = (a.root(), a.total_bytes());
+    let lanes = StaticSources::new(vec![candidate(a, Arc::clone(&la), 0xA1, None)])?;
+    let sole = holder_of(&lanes, 0xA1)?;
+    let provider = Arriving::new(&lanes, Vec::new(), Vec::new());
+    let (store, _dir) = fresh_store(root, total);
+    let fetch = acquire_over(&store, &provider, vec![sole], root, 1);
+    let err = tokio::time::timeout(Duration::from_mins(1), fetch)
+        .await?
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("no node serves"))?;
+    let price = err.downcast_ref::<crate::PriceAboveLimit>();
+    assert_eq!(price.map(|p| (p.lowest_quote, p.limit)), Some((21, 20)));
+    assert_eq!(provider.discovers(), 1, "one fresh look");
+    assert_eq!(la.committed().bytes, U256::ZERO, "nothing was paid");
+    Ok(())
+}
+
+/// The only holder serves a part of the blob, then asks for more than the limit
+/// on its next stream. The fetch ends with the price, and the store keeps the
+/// verified part for a fetch under a higher limit.
+#[tokio::test(start_paused = true)]
+async fn a_price_raised_mid_fetch_keeps_the_verified_bytes() -> anyhow::Result<()> {
+    let data = blob(8 * MIB as usize);
+    let la = Arc::new(PoolLedger::new(Cumulative::default()));
+    let a = ScriptedSource::new(data)?
+        .with_fault_after(MIB as usize, || anyhow::anyhow!("scripted reset"))
+        .refusing_opens_from(1, || {
+            anyhow::Error::new(crate::RateAboveCeiling::above_limit(21, 20))
+        })
+        .paying(Arc::clone(&la));
+    let (root, total) = (a.root(), a.total_bytes());
+    let lanes = StaticSources::new(vec![candidate(a, Arc::clone(&la), 0xA1, None)])?;
+    let sole = holder_of(&lanes, 0xA1)?;
+    let provider = Arriving::new(&lanes, Vec::new(), Vec::new());
+    let (store, _dir) = fresh_store(root, total);
+    let fetch = acquire_over(&store, &provider, vec![sole], root, 1);
+    let err = tokio::time::timeout(Duration::from_mins(5), fetch)
+        .await?
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("no node serves"))?;
+    let price = err.downcast_ref::<crate::PriceAboveLimit>();
+    assert_eq!(price.map(|p| (p.lowest_quote, p.limit)), Some((21, 20)));
+    let gaps = crate::driver::contiguous_byte_ranges(&store.missing_ranges(0, total).await?, total);
+    let missing: u64 = gaps.iter().map(|&(_, len)| len).sum();
+    assert!(
+        (1..=total - MIB / 2).contains(&missing),
+        "{missing} bytes of {total} are missing"
+    );
+    Ok(())
+}
+
 /// [`holder_of`], as the nearest source, standing by.
 fn standby_of(provider: &StaticSources<ScriptedSource>, byte: u8) -> anyhow::Result<crate::Holder> {
     Ok(crate::Holder {
         rank: -1.0,
         discovered_holder: false,
-        standby: true,
+        role: crate::SourceRole::Standby,
         ..holder_of(provider, byte)?
     })
 }
@@ -6402,6 +7207,7 @@ async fn acquire_over<P: crate::SourceProvider>(
             pacing: None,
             max_blob_bytes: 0,
             run: None,
+            min_throughput_bps: None,
         },
     )
     .await
@@ -6934,6 +7740,7 @@ async fn a_queue_one_lane_drains_grows_an_extra_stream() -> anyhow::Result<()> {
             pacing: None,
             max_blob_bytes: 0,
             run: None,
+            min_throughput_bps: None,
         },
     )
     .await?;
@@ -7440,6 +8247,7 @@ async fn a_store_read_error_in_the_watchdog_is_our_fault() -> anyhow::Result<()>
         pacing: None,
         max_blob_bytes: 0,
         run: None,
+        min_throughput_bps: None,
     };
     let fetch = acquire(
         AcquireTarget {
@@ -7528,7 +8336,8 @@ impl SlotSources {
             coverage: None,
             rank: 0.0,
             discovered_holder: true,
-            standby: false,
+            role: crate::SourceRole::Node,
+            over_limit: None,
         }
     }
 
@@ -7690,6 +8499,7 @@ async fn acquire_delegated_on(
             pacing: None,
             max_blob_bytes: 0,
             run,
+            min_throughput_bps: None,
         },
     )
     .await
@@ -8494,7 +9304,8 @@ async fn a_size_opens_lane_adopts_its_primed_pull_beside_a_lane_that_builds_at_o
         coverage: None,
         rank: 0.0,
         discovered_holder: true,
-        standby: false,
+        role: crate::SourceRole::Node,
+        over_limit: None,
     }];
     holders.extend(inner.holders().into_iter().map(|holder| crate::Holder {
         rank: 1.0,
@@ -8678,7 +9489,7 @@ impl crate::SourceProvider for SlowStandbys {
         ended: &'a tokio_util::sync::CancellationToken,
     ) -> crate::SourceFuture<'a, StreamCandidate<ScriptedSource>> {
         Box::pin(async move {
-            if holder.standby {
+            if holder.role == crate::SourceRole::Standby {
                 self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_secs(20)).await;
             }
@@ -8781,5 +9592,87 @@ async fn a_give_up_names_why_the_holder_declined() -> anyhow::Result<()> {
     };
     assert!(err.downcast_ref::<crate::GaveUp>().is_some(), "{err:#}");
     assert!(format!("{err:#}").contains("BadSignature"), "{err:#}");
+    Ok(())
+}
+
+/// Each discovery finds one node, at 21 under a limit of 20, and returns before
+/// the other node it asked: that one stays silent for a second more.
+#[derive(Default)]
+struct SilentTail {
+    discoveries: std::sync::atomic::AtomicU32,
+    tail: std::sync::atomic::AtomicBool,
+    unheard: std::sync::atomic::AtomicBool,
+}
+
+impl crate::SourceProvider for SilentTail {
+    type Source = ScriptedSource;
+
+    fn discover(&self, _hash: [u8; 32]) -> crate::SourceFuture<'_, Vec<crate::Holder>> {
+        use std::sync::atomic::Ordering;
+        self.discoveries.fetch_add(1, Ordering::SeqCst);
+        self.tail.store(true, Ordering::SeqCst);
+        self.unheard.store(false, Ordering::SeqCst);
+        let found = crate::Holder {
+            provider: Address::repeat_byte(0xA1),
+            coverage: None,
+            rank: 1.0,
+            discovered_holder: true,
+            role: crate::SourceRole::Node,
+            over_limit: Some(crate::PriceAboveLimit {
+                lowest_quote: 21,
+                limit: 20,
+            }),
+        };
+        Box::pin(async move { Ok(vec![found]) })
+    }
+
+    fn unheard(&self) -> bool {
+        self.unheard.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn arrivals(&self) -> Option<crate::SourceStream<'_, crate::Holder>> {
+        use std::sync::atomic::Ordering;
+        self.tail
+            .swap(false, Ordering::SeqCst)
+            .then(|| {
+                Box::pin(futures_util::stream::once(async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    self.unheard.store(true, Ordering::SeqCst);
+                }))
+            })
+            .map(|ended| -> crate::SourceStream<'_, crate::Holder> {
+                use futures_util::StreamExt as _;
+                Box::pin(ended.filter_map(|()| std::future::ready(None)))
+            })
+    }
+
+    fn connect<'a>(
+        &'a self,
+        _holder: &'a crate::Holder,
+        _ended: &'a tokio_util::sync::CancellationToken,
+    ) -> crate::SourceFuture<'a, StreamCandidate<ScriptedSource>> {
+        Box::pin(async { anyhow::bail!("a source above the limit gets no lane") })
+    }
+}
+
+/// A node that is silent after its round returned may sell within the limit: the
+/// fetch looks once more before the price ends it.
+#[tokio::test(start_paused = true)]
+async fn a_silent_late_node_gets_the_fetch_one_more_look() -> anyhow::Result<()> {
+    let provider = SilentTail::default();
+    let source = ScriptedSource::new(blob(8 * MIB as usize))?;
+    let (root, total) = (source.root(), source.total_bytes());
+    let (store, _dir) = fresh_store(root, total);
+    let fetch = acquire_over(&store, &provider, Vec::new(), root, 1);
+    let err = tokio::time::timeout(Duration::from_mins(5), fetch)
+        .await?
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("nothing serves"))?;
+    let price = err.downcast_ref::<crate::PriceAboveLimit>();
+    assert!(price.is_some(), "{err:#}");
+    let looks = provider
+        .discoveries
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(looks, 2);
     Ok(())
 }

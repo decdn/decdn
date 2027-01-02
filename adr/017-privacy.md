@@ -18,7 +18,7 @@ Organized by adversary capability. Each tier subsumes the tier below it.
 | Tier | Adversary | Capabilities | Real-World Examples |
 |------|-----------|-------------|---------------------|
 | T1 | Passive network observer | Observes QUIC connection metadata (IP pairs, timing, volume), on-chain transactions and events | ISP, nation-state passive surveillance, blockchain analytics firm |
-| T2 | Active protocol participant | All of T1 plus: operates participating nodes, sends discovery opens, opens payment pools, observes discovery answers | Competing CDN, curious node operator, researcher |
+| T2 | Active protocol participant | All of T1 plus: operates participating nodes or seated origins, sends discovery opens, opens payment pools, observes discovery answers | Competing CDN, curious node operator, researcher |
 | T3 | Infrastructure operator | All of T2 plus: operates an RPC endpoint or iroh relay | RPC provider (Alchemy, Infura), relay operator |
 | T4 | Compromised endpoint | Has memory or disk access to a specific client or node | Device theft, malware, law enforcement with warrant |
 

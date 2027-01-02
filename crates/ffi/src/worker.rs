@@ -4,6 +4,7 @@
 //! It owns the client's runtime, payment store and endpoint. A pull's future
 //! is not `Send`, so every one runs on this thread, under `block_on`.
 
+use std::num::NonZeroU64;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,7 +26,9 @@ use decdn_client::session::{
     ChainAdoption, ChainConfig, DepositPolicy, DiscoveryOptions, PoolOpen, PullSite,
 };
 use decdn_client::uri::{DecdnUri, UriTarget};
-use decdn_client::{FundingEvent, FundingNeeded, GaveUp, NoAffordableSource, endpoint};
+use decdn_client::{
+    FundingEvent, FundingNeeded, GaveUp, NoAffordableSource, PriceAboveLimit, endpoint,
+};
 use decdn_common::config::ResolvedDiscovery;
 use decdn_incentive::buyer_pool::BuyerPoolStore;
 use decdn_incentive::buyer_pool_redb::RedbBuyerPoolStore;
@@ -74,6 +77,7 @@ pub(crate) struct Settings {
     pub(crate) data_dir: PathBuf,
     pub(crate) relays: Vec<RelayUrl>,
     pub(crate) max_rate_per_mb: u64,
+    pub(crate) min_throughput_bps: Option<NonZeroU64>,
     pub(crate) deposit: U256,
 }
 
@@ -369,6 +373,7 @@ impl Worker {
         .relays(settings.relays.clone())
         .namespace(job.uri.namespace)
         .max_rate_per_mb(settings.max_rate_per_mb)
+        .min_throughput_bps(settings.min_throughput_bps)
         .observer(Arc::new(Observer::of(job)))
         .build()
         .await
@@ -738,8 +743,15 @@ impl GetError {
             Some(FundingNeeded::NewCapability { .. }) => Self::NewCapability { reason },
             Some(FundingNeeded::PublisherPool { .. }) => Self::PublisherPool { reason },
             _ if is_short => Self::OwnFunds { reason },
-            _ if err.downcast_ref::<GaveUp>().is_some() => Self::NoProgress { reason },
-            _ => Self::Other { reason },
+            _ => match err.downcast_ref::<PriceAboveLimit>() {
+                Some(price) => Self::PriceLimit {
+                    reason,
+                    lowest_quote: price.lowest_quote,
+                    limit: price.limit,
+                },
+                None if err.downcast_ref::<GaveUp>().is_some() => Self::NoProgress { reason },
+                None => Self::Other { reason },
+            },
         }
     }
 }

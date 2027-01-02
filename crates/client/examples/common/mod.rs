@@ -192,6 +192,8 @@ impl Buyer {
             rpc_url: self.env.rpc_url.clone(),
             chain_id: self.env.chain_id,
             operator_registry: self.env.operator_registry,
+            // These lanes come from one discovery round, with no fallback.
+            origin_assignment: None,
         };
         let deployment = Deployment {
             chain_id: self.env.chain_id,
@@ -303,7 +305,10 @@ impl Buyer {
                 0,
                 // Refuse a stream quote above the rate the node signed in its
                 // discovery answer.
-                decdn_client::RateCeiling::quoted(0, holder.rate_per_mb),
+                decdn_client::RateCeiling::quoted(
+                    decdn_common::config::DEFAULT_MAX_RATE_PER_MB,
+                    holder.rate_per_mb,
+                ),
                 deadlines,
                 None,
             );

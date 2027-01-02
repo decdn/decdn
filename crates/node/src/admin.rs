@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -22,17 +22,17 @@ use decdn_common::admin::{
     BuyerPoolsResponse, CACHE_ERROR_CODE, CONFIG_PATH_UNSET_CODE, DHT_POISONED_CODE,
     DHT_UNAVAILABLE_CODE, DrainRequest, DrainResponse, EARNINGS_UNAVAILABLE_CODE, EarningsRequest,
     EarningsResponse, EvictPreview, EvictRequest, EvictResponse, HealthResponse, LaneSnapshot,
-    LanesResponse, POOL_STORE_ERROR_CODE, PendingRedeem, PoolEarnings, ProtocolShare,
-    RELOAD_ERROR_CODE, RecordStoreHealth, ReloadResponse, RepublishHealth, RoutingHealth,
-    StatusResponse, parse_hash_arg,
+    LanesResponse, POOL_STORE_ERROR_CODE, PendingRedeem, PoolEarnings, RELOAD_ERROR_CODE,
+    RecordStoreHealth, ReloadResponse, RepublishHealth, RoutingHealth, StatusResponse,
+    parse_hash_arg,
 };
+use decdn_common::admin_token::AdminToken;
 use decdn_incentive::buyer_pool::BuyerPoolStore;
 use decdn_incentive::earnings::{last_settlement, sum_period};
 use decdn_incentive::{LaneKey, LaneState, PoolStateStore, SettlementLedger, SettlementRecord};
 
 pub use crate::handlers::client::LaneActivityClock;
 use jsonrpsee::core::{RpcResult, async_trait};
-use jsonrpsee::server::middleware::http::HostFilterLayer;
 use jsonrpsee::server::{BatchRequestConfig, Server, ServerConfig};
 use jsonrpsee::types::ErrorObjectOwned;
 use tokio::net::TcpListener;
@@ -51,9 +51,8 @@ use crate::payment_settlement::{RedeemSchedule, capability_expired, unix_now};
 
 use crate::runtime::RuntimeReloadState;
 
-mod origin_guard;
 pub mod pool_owners;
-pub mod protocol_share;
+mod token_guard;
 
 /// Cap concurrent admin connections. The surface is local-operator-only,
 /// but an errant operator script looping requests must not be able to
@@ -176,28 +175,8 @@ pub struct EarningsHandles {
     /// (`PersistentPoolStateStore::ledger_started_at_unix`): the ledger records
     /// every settlement landed from this time on.
     pub ledger_started_at_unix: u64,
-    /// Every accepted pool, in configuration order, with the source of its
-    /// pending protocol share.
-    pub pools: Vec<EarningsPool>,
-}
-
-/// One accepted pool for `admin_v1_earnings`.
-#[derive(Clone)]
-pub struct EarningsPool {
-    /// The pool.
-    pub deployment: decdn_incentive::Deployment,
-    /// Reads the operator's pending protocol share in the pool. `None` (unit
-    /// tests, hand-built admin states) reports no share.
-    pub share: Option<Arc<dyn protocol_share::ProtocolShareSource>>,
-}
-
-// The trait-object source carries no `Debug` bound; name the pool only.
-impl std::fmt::Debug for EarningsPool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EarningsPool")
-            .field("deployment", &self.deployment)
-            .finish_non_exhaustive()
-    }
+    /// Every accepted pool, in configuration order.
+    pub pools: Vec<decdn_incentive::Deployment>,
 }
 
 // `AdminState` derives `Debug`; the trait objects carry no `Debug` bound, so
@@ -1032,7 +1011,6 @@ impl AdminRpcServer for AdminRpcImpl {
             tracing::error!(error = %message, "admin_v1_earnings load failed");
             ErrorObjectOwned::owned(POOL_STORE_ERROR_CODE, message, None::<()>)
         })?;
-        let shares = protocol_shares(&h.pools, self.state.operator_address).await;
         Ok(build_earnings_response(
             &rows,
             &lanes,
@@ -1041,36 +1019,9 @@ impl AdminRpcServer for AdminRpcImpl {
             req.since_unix,
             &h.schedules,
             h.ledger_started_at_unix,
-            &shares,
+            &h.pools,
         ))
     }
-}
-
-/// Each pool's deployment with `operator`'s pending protocol share, read
-/// concurrently. A pool with no source, no operator, or a failed read reports
-/// no share; the failure is logged, and the rest of the response stands.
-async fn protocol_shares(
-    pools: &[EarningsPool],
-    operator: Option<Address>,
-) -> Vec<(decdn_incentive::Deployment, Option<ProtocolShare>)> {
-    let reads = pools.iter().map(|pool| async move {
-        let share = match (&pool.share, operator) {
-            (Some(source), Some(operator)) => match source.share(operator).await {
-                Ok(share) => Some(share),
-                Err(err) => {
-                    tracing::warn!(
-                        error = %decdn_common::redact::sanitize_err_chain(&err),
-                        pool = %pool.deployment.pool_account(),
-                        "admin_v1_earnings could not read the pending protocol share"
-                    );
-                    None
-                }
-            },
-            _ => None,
-        };
-        (pool.deployment, share)
-    });
-    futures_util::future::join_all(reads).await
 }
 
 /// Seconds in the two fixed `admin_v1_earnings` periods.
@@ -1088,7 +1039,7 @@ const WEEK_SECS: u64 = 7 * DAY_SECS;
 /// landed before this ledger's first open, or by clock skew (the start is
 /// wall-clock time, a row's is block time). The pending section is
 /// [`pending_redeem`]. Each of `pools` gets one [`PoolEarnings`]: the rows of
-/// its deployment summed, and its pending protocol share.
+/// its deployment summed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_earnings_response(
     rows: &[SettlementRecord],
@@ -1098,7 +1049,7 @@ pub(crate) fn build_earnings_response(
     since_unix: Option<u64>,
     schedules: &[RedeemSchedule],
     ledger_started_at_unix: u64,
-    pools: &[(decdn_incentive::Deployment, Option<ProtocolShare>)],
+    pools: &[decdn_incentive::Deployment],
 ) -> EarningsResponse {
     // Only this operator's rows: the ledger outlives an Ethereum key rotation
     // that kept the data directory. With no operator (a hand-built admin
@@ -1129,7 +1080,7 @@ pub(crate) fn build_earnings_response(
         pending: Some(pending_redeem(lanes, operator, now_unix, schedules)),
         pools: pools
             .iter()
-            .map(|(deployment, share)| PoolEarnings {
+            .map(|deployment| PoolEarnings {
                 pool: deployment.pool_account().to_string(),
                 settled: sum_period(
                     covered_from_unix,
@@ -1137,7 +1088,6 @@ pub(crate) fn build_earnings_response(
                         .copied()
                         .filter(|row| row.deployment == *deployment),
                 ),
-                protocol_share: share.clone(),
             })
             .collect(),
     }
@@ -1277,25 +1227,26 @@ pub fn bind(addr: SocketAddr) -> anyhow::Result<TcpListener> {
     // racing a `TIME_WAIT` remnant from the prior process (see `crate::net`).
     let listener = crate::net::bind_reuseaddr(addr)
         .map_err(|e| anyhow::anyhow!("admin bind {addr} failed: {e}"))?;
-    // Defense-in-depth for the unauthenticated admin RPC surface (#845),
-    // mirroring `metrics::bind` (#579). `to_canonical()` unwraps IPv4-mapped
-    // IPv6 (e.g. `::ffff:127.0.0.1`) so the dual-stack loopback form doesn't
-    // trip a false warning; `Ipv6Addr::is_loopback()` only matches `::1`.
+    // Defense-in-depth for the admin RPC surface (#845), which is plain HTTP
+    // and so shows its token on the wire, mirroring `metrics::bind` (#579).
+    // `to_canonical()` unwraps IPv4-mapped IPv6 (e.g. `::ffff:127.0.0.1`) so
+    // the dual-stack loopback form doesn't trip a false warning;
+    // `Ipv6Addr::is_loopback()` only matches `::1`.
     let ip = addr.ip().to_canonical();
     if !ip.is_loopback() {
         if ip.is_unspecified() {
             tracing::warn!(
                 %addr,
-                "admin server is binding all interfaces (non-loopback); the admin RPC is \
-                 unauthenticated and can drain lanes, trigger announces, and read peer \
-                 state — gate it behind loopback or a private network"
+                "admin server is binding all interfaces (non-loopback); the admin RPC \
+                 sends its token in clear text and can drain lanes, trigger announces, and \
+                 read peer state — gate it behind loopback or a private network"
             );
         } else {
             tracing::warn!(
                 %addr,
-                "admin server is binding a non-loopback address; the admin RPC is \
-                 unauthenticated and can drain lanes, trigger announces, and read peer \
-                 state — restrict reachability to trusted operators"
+                "admin server is binding a non-loopback address; the admin RPC \
+                 sends its token in clear text and can drain lanes, trigger announces, and \
+                 read peer state — restrict reachability to trusted operators"
             );
         }
     }
@@ -1303,19 +1254,32 @@ pub fn bind(addr: SocketAddr) -> anyhow::Result<TcpListener> {
     Ok(listener)
 }
 
-/// The `Host` values the admin server answers: the loopback names, on any port.
-/// A DNS-rebinding page reaches the loopback listener under its own domain,
-/// which it cannot make one of these. Any port, so an SSH tunnel or a container
-/// port mapping onto another local port still reaches the server.
-const ADMIN_ALLOWED_HOSTS: [&str; 2] = ["127.0.0.1:*", "localhost:*"];
+/// [`bind`] the admin listener, then write this start's token to `data_dir`.
+///
+/// In this order, a daemon that cannot have the port leaves the token of the
+/// one that holds it in place. Nothing is answered before [`serve`] runs, so
+/// a client that reaches the listener finds the new token in the file.
+///
+/// # Errors
+/// The bind fails, or the token file cannot be written.
+pub fn bind_with_token(
+    addr: SocketAddr,
+    data_dir: &Path,
+) -> anyhow::Result<(TcpListener, AdminToken)> {
+    let listener = bind(addr)?;
+    let token = AdminToken::generate();
+    token
+        .write_to(data_dir)
+        .map_err(|e| e.context("write the admin RPC's token"))?;
+    Ok((listener, token))
+}
 
 /// Serve admin RPC methods on `listener` until `shutdown` fires.
 ///
-/// The server answers a request only when its `Host` is a loopback name
-/// (`ADMIN_ALLOWED_HOSTS`) and it carries no `Origin` header
-/// (`origin_guard`), so a web page the operator opens cannot drive it, by
-/// DNS rebinding or otherwise. It accepts no batch requests: every admin
-/// client sends one call per request.
+/// The server answers a request only when it carries `token`
+/// (`token_guard`), so neither another local user nor a web page the operator
+/// opens can drive it. It accepts no batch requests: every admin client sends
+/// one call per request.
 ///
 /// Concurrency is capped via `ServerConfig::max_connections`; shutdown
 /// is signalled by calling `ServerHandle::stop()`, then we await
@@ -1325,6 +1289,7 @@ const ADMIN_ALLOWED_HOSTS: [&str; 2] = ["127.0.0.1:*", "localhost:*"];
 pub async fn serve(
     listener: TcpListener,
     state: AdminState,
+    token: AdminToken,
     mut shutdown: oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
     // jsonrpsee's `build_from_tcp` expects a `std::net::TcpListener` in
@@ -1340,15 +1305,11 @@ pub async fn serve(
         .set_batch_request_config(BatchRequestConfig::Disabled)
         .http_only()
         .build();
-    let host_filter = HostFilterLayer::new(ADMIN_ALLOWED_HOSTS)
-        .map_err(|e| anyhow::anyhow!("build admin RPC host filter: {e}"))?;
 
     let server = Server::builder()
         .set_config(config)
         .set_http_middleware(
-            tower::ServiceBuilder::new()
-                .layer(host_filter)
-                .layer(origin_guard::RejectOriginLayer),
+            tower::ServiceBuilder::new().layer(token_guard::RequireTokenLayer::new(token)),
         )
         .build_from_tcp(std_listener)
         .map_err(|e| anyhow::anyhow!("build admin RPC server: {e}"))?;

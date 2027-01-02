@@ -204,6 +204,41 @@ pub(crate) fn refuses_capability(err: &anyhow::Error) -> bool {
     })
 }
 
+/// Why a source's work moved to another source while it still delivered: it
+/// was too slow (ADR 039 § Slow sources).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum SourceTooSlow {
+    /// It ran at a small fraction of another source's speed in the same fetch.
+    #[error("the source delivers {rate} bytes/s beside one that delivers {faster} bytes/s")]
+    BesideFaster {
+        /// Its speed, in bytes per second.
+        rate: u64,
+        /// The faster source's speed, in bytes per second.
+        faster: u64,
+    },
+    /// It ran alone below the caller's speed target. This side's own link may
+    /// be the slow part, so this says nothing about the source.
+    #[error("the source delivers {rate} bytes/s, below the target of {target} bytes/s")]
+    BelowTarget {
+        /// Its speed, in bytes per second.
+        rate: u64,
+        /// The target, in bytes per second.
+        target: u64,
+    },
+}
+
+/// The cause of a source that went silent or ran too slow, or `None` for any
+/// other error.
+fn slow_cause(err: &anyhow::Error) -> Option<Cause> {
+    if err.downcast_ref::<crate::PullStalled>().is_some() {
+        return Some(Cause::Stalled);
+    }
+    Some(match err.downcast_ref::<SourceTooSlow>()? {
+        SourceTooSlow::BesideFaster { .. } => Cause::Stalled,
+        SourceTooSlow::BelowTarget { .. } => Cause::BelowTarget,
+    })
+}
+
 /// The caller's own policy refused what a source offered, such as an origin
 /// attestation the caller does not accept. The source answered; it is not at
 /// fault, and another source may offer what the policy accepts.
@@ -242,8 +277,12 @@ pub enum Cause {
     OfferRefused,
     /// This side's open deadline fired ([`crate::PullTimeout`]).
     OurDeadline,
-    /// The source went silent mid-stream ([`crate::PullStalled`]).
+    /// The source went silent mid-stream ([`crate::PullStalled`]), or ran far
+    /// slower than another source of the same fetch.
     Stalled,
+    /// The source delivered below this side's speed target. This side's own
+    /// link may be the slow part.
+    BelowTarget,
     /// The source shed the stream at the transport (`APP_ERR_RATE_LIMITED`).
     RateLimited,
     /// The source refused this side's request timestamp. The usual cause is
@@ -300,6 +339,7 @@ impl Cause {
             Self::OfferRefused => "offer_refused",
             Self::OurDeadline => "our_deadline",
             Self::Stalled => "stalled",
+            Self::BelowTarget => "below_target",
             Self::RateLimited => "rate_limited",
             Self::TimestampRejected => "timestamp_rejected",
             Self::DeadLane(_) => "dead_lane",
@@ -412,6 +452,7 @@ pub fn verdict(err: &anyhow::Error) -> Verdict {
         || err
             .downcast_ref::<crate::source_set::NoNodeWillServe>()
             .is_some()
+        || err.downcast_ref::<crate::PriceAboveLimit>().is_some()
     {
         return Verdict::new(Fatal(FatalScope::Item), Cause::Stopped);
     }
@@ -488,8 +529,8 @@ pub fn verdict(err: &anyhow::Error) -> Verdict {
         Cause::LegNoProgress
     } else if err.downcast_ref::<crate::PullTimeout>().is_some() {
         Cause::OurDeadline
-    } else if err.downcast_ref::<crate::PullStalled>().is_some() {
-        Cause::Stalled
+    } else if let Some(cause) = slow_cause(err) {
+        cause
     } else if err.downcast_ref::<crate::UpstreamRateLimited>().is_some() {
         Cause::RateLimited
     } else if refuses_timestamp(err) {

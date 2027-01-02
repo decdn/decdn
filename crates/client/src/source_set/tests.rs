@@ -1,4 +1,4 @@
-use super::{DISCOVERY_BASE, Holder, NoAffordableSource, SourceProvider, SourceSet};
+use super::{DISCOVERY_BASE, DISCOVERY_CAP, Holder, NoAffordableSource, SourceProvider, SourceSet};
 use crate::fault::{Fault, LaneBuildFault};
 use crate::health::{COOL_BASE, PeerHealth};
 use crate::source::{ScriptedSource, SourceFuture, ctx_with};
@@ -18,7 +18,8 @@ fn holder(provider: Address, rtt_ms: f64) -> Holder {
         coverage: None,
         rank: rtt_ms,
         discovered_holder: true,
-        standby: false,
+        role: crate::SourceRole::Node,
+        over_limit: None,
     }
 }
 
@@ -631,27 +632,83 @@ async fn every_holder_declining_ends_the_item_with_its_reasons() -> anyhow::Resu
     Ok(())
 }
 
-/// A stream quoted above its node's rate ceiling is refused unpaid, and the
-/// node leaves the fetch with no failure stamp, as a decline does. Once every
-/// holder did, the item ends naming the ceiling.
+/// `provider` as a discovery answer above a limit of 20 makes it.
+fn dear(provider: Address, quoted: u64) -> Holder {
+    Holder {
+        over_limit: Some(crate::PriceAboveLimit {
+            lowest_quote: quoted,
+            limit: 20,
+        }),
+        ..holder(provider, 10.0)
+    }
+}
+
+/// [`dear`], from an answer that says the node lacks the blob.
+fn dear_miss(provider: Address, quoted: u64) -> Holder {
+    Holder {
+        discovered_holder: false,
+        ..dear(provider, quoted)
+    }
+}
+
+/// The refusal of a stream at `quote` from a node that first quoted `first`,
+/// under a limit of 20.
+fn repriced(first: u64, quote: u64) -> anyhow::Result<anyhow::Error> {
+    crate::RateCeiling::quoted(20, first)
+        .admit(quote)
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("{quote} is refused"))
+}
+
+/// A discovery error that names `found`, nodes above a limit of 20, and says
+/// whether another asked node gave no answer.
+fn only_dear(found: &[(Address, u64)], silent: usize) -> anyhow::Error {
+    above_limit_round(found, silent, false)
+}
+
+/// [`only_dear`], with nodes that each say they lack the blob.
+fn only_misses(found: &[(Address, u64)], silent: usize) -> anyhow::Error {
+    above_limit_round(found, silent, true)
+}
+
+fn above_limit_round(found: &[(Address, u64)], silent: usize, lacks: bool) -> anyhow::Error {
+    use crate::targets::{Dropouts, NoServeTarget, OverLimit, no_serve_target_error};
+    let round = no_serve_target_error(Dropouts {
+        asked: found.len() + silent,
+        over_ceiling: found.len(),
+        unreachable: silent,
+        ..Dropouts::default()
+    });
+    let found = found.iter().map(|&(operator, quoted)| OverLimit {
+        node_id: iroh::SecretKey::from_bytes(&[7; 32]).public(),
+        operator,
+        rtt_ms: 10.0,
+        price: crate::PriceAboveLimit {
+            lowest_quote: quoted,
+            limit: 20,
+        },
+        lacks,
+    });
+    NoServeTarget::with_over_limit(round, found.collect())
+}
+
+/// The lowest price and the limit `err` names.
+fn named_price(err: &anyhow::Error) -> Option<(u64, u64)> {
+    err.downcast_ref::<crate::PriceAboveLimit>()
+        .map(|p| (p.lowest_quote, p.limit))
+}
+
+/// A node that raises its price above its first quote, within the limit, is
+/// refused unpaid and leaves the fetch with no failure stamp, as a decline
+/// does. Once every holder did, the item ends and says that a new fetch takes
+/// the new prices: a higher limit would change nothing.
 #[tokio::test(start_paused = true)]
-async fn a_rate_above_the_ceiling_leaves_the_fetch() -> anyhow::Result<()> {
+async fn a_rate_above_the_first_quote_leaves_the_fetch() -> anyhow::Result<()> {
     let p = provider(vec![]);
-    let mut set = SourceSet::new(
-        &p,
-        [0; 32],
-        Arc::default(),
-        vec![holder(A, 10.0), holder(B, 20.0)],
-    );
+    let holders = vec![holder(A, 10.0), holder(B, 20.0)];
+    let mut set = SourceSet::new(&p, [0; 32], Arc::default(), holders);
     let now = Instant::now();
-    let above = || {
-        let ceiling = crate::RateCeiling::quoted(0, 5);
-        ceiling
-            .admit(6)
-            .err()
-            .ok_or_else(|| anyhow::anyhow!("6 is above 5"))
-    };
-    let fault = set.record_fault(A, &above()?, None, now, U256::ZERO);
+    let fault = set.record_fault(A, &repriced(5, 6)?, None, now, U256::ZERO);
     assert_eq!(fault, Fault::Source);
     assert!(
         p.faults.lock().is_ok_and(|f| f.is_empty()),
@@ -663,15 +720,638 @@ async fn a_rate_above_the_ceiling_leaves_the_fetch() -> anyhow::Result<()> {
             .map(|h| h.provider),
         Some(B)
     );
-    set.record_fault(B, &above()?, None, now, U256::ZERO);
+    set.record_fault(B, &repriced(5, 6)?, None, now, U256::ZERO);
     let err = set
         .exhausted(U256::ZERO, false)
         .ok_or_else(|| anyhow::anyhow!("every holder left"))?;
     let stop = err
         .downcast_ref::<super::NoNodeWillServe>()
         .ok_or_else(|| anyhow::anyhow!("expected NoNodeWillServe, got {err:#}"))?;
-    assert_eq!(stop.reasons, vec![super::DeclineReason::RateAboveCeiling]);
-    assert!(err.to_string().contains("above its rate ceiling"), "{err}");
+    assert_eq!(
+        stop.reasons,
+        vec![super::DeclineReason::AboveFirstQuote {
+            quoted: 6,
+            first_quote: 5
+        }]
+    );
+    assert_eq!(named_price(&err), None);
+    assert!(err.to_string().contains("fetch again"), "{err}");
+    assert!(!err.to_string().contains("max_rate_per_mb"), "{err}");
+    Ok(())
+}
+
+/// A node that raises its price above the limit during the fetch is a source
+/// above the limit. The set looks for another source before the price ends it.
+#[tokio::test(start_paused = true)]
+async fn a_rate_above_the_limit_mid_fetch_ends_with_the_price() -> anyhow::Result<()> {
+    let p = provider(vec![]);
+    let mut set = SourceSet::new(&p, [0; 32], Arc::default(), vec![holder(A, 10.0)]);
+    let now = Instant::now();
+    set.record_fault(A, &repriced(5, 21)?, None, now, U256::ZERO);
+    assert!(set.exhausted(U256::ZERO, false).is_none(), "looks first");
+    assert!(set.wants_discovery(now, U256::ZERO, 0, false), "at once");
+    set.discovery_done(Err(only_dear(&[(A, 22)], 0)), now, U256::ZERO);
+    let err = set
+        .exhausted(U256::ZERO, false)
+        .ok_or_else(|| anyhow::anyhow!("no source within the limit is left"))?;
+    assert_eq!(named_price(&err), Some((21, 20)), "the lowest price seen");
+    assert_eq!(crate::classify(&err), Fault::Fatal(crate::FatalScope::Item));
+    Ok(())
+}
+
+/// The same node then gives no answer at all: two looks end the fetch, which
+/// has no source left to wait for.
+#[tokio::test(start_paused = true)]
+async fn a_silent_node_above_the_limit_does_not_hold_the_fetch() -> anyhow::Result<()> {
+    let p = provider(vec![]);
+    let mut set = SourceSet::new(&p, [0; 32], Arc::default(), vec![holder(A, 10.0)]);
+    let now = Instant::now();
+    set.record_fault(A, &repriced(5, 21)?, None, now, U256::ZERO);
+    set.discovery_done(Err(only_dear(&[], 1)), now, U256::ZERO);
+    assert!(set.exhausted(U256::ZERO, false).is_none());
+    set.discovery_done(Err(only_dear(&[], 1)), now + DISCOVERY_BASE, U256::ZERO);
+    let err = set
+        .exhausted(U256::ZERO, false)
+        .ok_or_else(|| anyhow::anyhow!("the second look ends it"))?;
+    assert_eq!(named_price(&err), Some((21, 20)));
+    Ok(())
+}
+
+/// A source above the limit never starts, and its price is the error
+/// whatever the others said: a missing blob would send the user to check the
+/// hash.
+#[tokio::test(start_paused = true)]
+async fn a_price_above_the_limit_outranks_a_missing_blob() -> anyhow::Result<()> {
+    use decdn_protocol::client::StreamError;
+    for error in [StreamError::NotFound, StreamError::Declined] {
+        let p = provider(vec![]);
+        let holders = vec![dear(A, 21), non_holder(B, 20.0)];
+        let mut set = SourceSet::new(&p, [0; 32], Arc::default(), holders.clone());
+        let now = Instant::now();
+        let next = set.next_to_start(now, U256::ZERO, &HashSet::new());
+        assert_eq!(next.map(|h| h.provider), Some(B), "never the dear one");
+        for _ in 0..super::ABSENT_AFTER_NOT_FOUND {
+            set.record_fault(B, &refused(error.clone()), None, now, U256::ZERO);
+        }
+        set.discovery_done(Ok(vec![dear(A, 21)]), now, U256::ZERO);
+        let err = set
+            .exhausted(U256::ZERO, false)
+            .ok_or_else(|| anyhow::anyhow!("{error:?}: no source is left"))?;
+        assert_eq!(named_price(&err), Some((21, 20)), "{err:#}");
+        assert!(err.downcast_ref::<super::NoSourceHasBlob>().is_none());
+    }
+    Ok(())
+}
+
+/// A source within the limit that cools after a fault keeps the fetch, as
+/// does one that waits to build its lane again.
+#[tokio::test(start_paused = true)]
+async fn a_source_within_the_limit_that_waits_keeps_the_fetch() {
+    let now = Instant::now();
+    let p = provider(vec![]);
+    let holders = || vec![dear(A, 21), holder(B, 20.0)];
+    let mut cools = SourceSet::new(&p, [0; 32], Arc::default(), holders());
+    cools.record_fault(B, &anyhow::anyhow!("reset"), None, now, U256::ZERO);
+    let mut builds = SourceSet::new(&p, [0; 32], Arc::default(), holders());
+    let fault = anyhow::Error::new(LaneBuildFault(anyhow::anyhow!("rpc down")));
+    builds.record_fault(B, &fault, None, now, U256::ZERO);
+    for set in [&mut cools, &mut builds] {
+        for _ in 0..3 {
+            set.discovery_done(Err(only_dear(&[(A, 21)], 1)), now, U256::ZERO);
+            assert!(set.exhausted(U256::ZERO, false).is_none());
+        }
+    }
+}
+
+/// A round in which a node gave no answer does not end the fetch: that node
+/// may sell within the limit, so the set looks again, a backoff later.
+#[tokio::test(start_paused = true)]
+async fn a_silent_node_gets_a_second_look() -> anyhow::Result<()> {
+    let p = provider(vec![]);
+    let mut set = SourceSet::new(&p, [0; 32], Arc::default(), vec![dear(A, 21)]);
+    let now = Instant::now();
+    set.discovery_done(Err(only_dear(&[(A, 21)], 1)), now, U256::ZERO);
+    assert!(set.exhausted(U256::ZERO, false).is_none());
+    assert!(!set.wants_discovery(now, U256::ZERO, 0, false));
+    let later = now + DISCOVERY_BASE;
+    assert!(set.wants_discovery(later, U256::ZERO, 0, false));
+    set.discovery_done(Err(only_dear(&[(A, 21)], 1)), later, U256::ZERO);
+    let err = set
+        .exhausted(U256::ZERO, false)
+        .ok_or_else(|| anyhow::anyhow!("the second look ends it"))?;
+    assert_eq!(named_price(&err), Some((21, 20)));
+    Ok(())
+}
+
+/// What a failed discovery says, and its error.
+type FailedLook = (&'static str, fn() -> anyhow::Error);
+
+/// Discoveries that fail for another reason than the price, one fault each.
+fn failed_looks() -> [FailedLook; 2] {
+    [
+        ("the answers did not verify", || {
+            anyhow::Error::new(crate::targets::ResolveConfigFault(
+                "the answers did not verify".into(),
+            ))
+        }),
+        ("the registry read failed", || {
+            anyhow::anyhow!("the registry read failed")
+        }),
+    ]
+}
+
+/// The only known source is above the limit, and no discovery can find
+/// another: each one fails. The second one ends the fetch. The error is the
+/// price, and its cause is the fault, since either may be the one to fix.
+#[tokio::test(start_paused = true)]
+async fn a_failed_discovery_does_not_hold_a_fetch_over_the_limit() -> anyhow::Result<()> {
+    for (said, fault) in failed_looks() {
+        let p = provider(vec![]);
+        let mut set = SourceSet::new(&p, [0; 32], Arc::default(), vec![dear(A, 21)]);
+        let now = Instant::now();
+        set.discovery_done(Err(fault()), now, U256::ZERO);
+        assert!(set.exhausted(U256::ZERO, false).is_none(), "one more look");
+        let later = now + DISCOVERY_BASE;
+        assert!(set.wants_discovery(later, U256::ZERO, 0, false));
+        set.discovery_done(Err(fault()), later, U256::ZERO);
+        let err = set
+            .exhausted(U256::ZERO, false)
+            .ok_or_else(|| anyhow::anyhow!("{said}: the second look ends it"))?;
+        assert_eq!(named_price(&err), Some((21, 20)));
+        assert!(err.to_string().contains("max_rate_per_mb is 20"), "{err}");
+        assert!(format!("{err:#}").contains(said), "{err:#}");
+        let config = err.downcast_ref::<crate::targets::ResolveConfigFault>();
+        assert_eq!(config.is_some(), said.contains("verify"), "{err:#}");
+        assert_eq!(crate::classify(&err), Fault::Fatal(crate::FatalScope::Item));
+    }
+    Ok(())
+}
+
+/// The same with no node at all and one origin above the limit, which joined
+/// after the first look: one look more ends the fetch, not two.
+#[tokio::test(start_paused = true)]
+async fn a_failed_discovery_does_not_hold_an_origin_over_the_limit() -> anyhow::Result<()> {
+    for (said, fault) in failed_looks() {
+        let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), Vec::new());
+        let now = Instant::now();
+        for (at, ends) in [(now, false), (now + DISCOVERY_BASE, true)] {
+            assert!(set.wants_discovery(at, U256::ZERO, 0, false));
+            set.discovery_done(Err(fault()), at, U256::ZERO);
+            assert!(set.exhausted(U256::ZERO, false).is_none(), "origins first");
+            assert!(set.wants_origins(at, U256::ZERO, false, &HashSet::new()));
+            set.origins_done(Ok(vec![dear(O, 21)]));
+            let ended = set.exhausted(U256::ZERO, false);
+            assert_eq!(ended.is_some(), ends, "{said}");
+            if let Some(err) = ended {
+                assert_eq!(named_price(&err), Some((21, 20)));
+                assert!(format!("{err:#}").contains(said), "{err:#}");
+                assert!(err.downcast_ref::<crate::OriginsNote>().is_some());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Beside a source above the limit, one within it is priced out, and a
+/// discovery hears every node and finds none that serves: the top-up that
+/// brings that one back runs.
+#[tokio::test(start_paused = true)]
+async fn a_price_above_the_limit_leaves_the_other_source_its_top_up() {
+    let p = provider(vec![]);
+    let holders = vec![dear(A, 21), holder(B, 1.0)];
+    let mut set = SourceSet::new(&p, [0; 32], Arc::default(), holders);
+    let now = Instant::now();
+    set.record_fault(B, &unfunded(), None, now, U256::ZERO);
+    set.discovery_done(Err(only_dear(&[(A, 21)], 0)), now, U256::ZERO);
+    let err = set.exhausted(U256::ZERO, false);
+    assert!(err.is_some_and(|e| e.downcast_ref::<NoAffordableSource>().is_some()));
+}
+
+/// The one look more follows the look that found the price: an earlier look,
+/// with no price known, does not stand in for it.
+#[tokio::test(start_paused = true)]
+async fn the_second_look_follows_the_first_price() {
+    let p = provider(vec![]);
+    let mut set = SourceSet::new(&p, [0; 32], Arc::default(), Vec::new());
+    let mut at = Instant::now();
+    set.discovery_done(Err(anyhow::anyhow!("rpc down")), at, U256::ZERO);
+    for ends in [false, true] {
+        at += Duration::from_mins(5);
+        set.discovery_done(Err(only_dear(&[(A, 21)], 1)), at, U256::ZERO);
+        assert_eq!(set.exhausted(U256::ZERO, false).is_some(), ends);
+    }
+}
+
+/// Whether `err` is not-found, with no price for the user to accept.
+fn is_missing(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<super::NoSourceHasBlob>().is_some() && named_price(err).is_none()
+}
+
+/// Every node that answered lacks the blob at a price above the limit: a higher
+/// limit gets nothing, so the fetch ends as not-found. A silent node gets a
+/// second look first, as it does for a price.
+#[tokio::test(start_paused = true)]
+async fn misses_above_the_limit_end_as_not_found() {
+    for (silent, looks) in [(0, vec![true]), (1, vec![false, true])] {
+        let p = provider(vec![]);
+        let mut set = SourceSet::new(&p, [0; 32], Arc::default(), Vec::new());
+        let mut at = Instant::now();
+        for ends in looks {
+            assert!(set.wants_discovery(at, U256::ZERO, 0, false));
+            set.discovery_done(Err(only_misses(&[(A, 30)], silent)), at, U256::ZERO);
+            let err = set.exhausted(U256::ZERO, false);
+            assert_eq!(err.as_ref().is_some_and(is_missing), ends, "{err:?}");
+            assert_eq!(err.is_some(), ends);
+            at += DISCOVERY_BASE;
+        }
+        let none = HashSet::new();
+        assert!(set.next_to_start(at, U256::ZERO, &none).is_none());
+        let gave_up = set.gave_up(crate::GaveUp {
+            idle: DISCOVERY_BASE,
+        });
+        assert!(
+            gave_up.downcast_ref::<super::SourcesDeclined>().is_none(),
+            "a miss is no price: {gave_up:#}"
+        );
+    }
+}
+
+/// The origins are asked before a miss above the limit ends the fetch, and an
+/// origin above the limit that lacks the blob ends it the same way.
+#[tokio::test(start_paused = true)]
+async fn misses_above_the_limit_wait_for_the_origins() {
+    for (found, price) in [
+        (Vec::new(), None),
+        (vec![dear_miss(O, 30)], None),
+        (vec![dear(O, 40)], Some((40, 20))),
+    ] {
+        let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), Vec::new());
+        let now = Instant::now();
+        set.discovery_done(Err(only_misses(&[(A, 30)], 0)), now, U256::ZERO);
+        assert!(set.exhausted(U256::ZERO, false).is_none(), "origins first");
+        assert!(set.wants_origins(now, U256::ZERO, false, &HashSet::new()));
+        set.origins_done(Ok(found));
+        let err = set.exhausted(U256::ZERO, false);
+        assert_eq!(err.as_ref().and_then(named_price), price, "{err:?}");
+        assert_eq!(err.as_ref().is_some_and(is_missing), price.is_none());
+    }
+}
+
+/// A node above the limit that may have the blob names the price, and a cheaper
+/// one that lacks it does not.
+#[tokio::test(start_paused = true)]
+async fn the_lowest_price_is_of_a_source_that_may_have_the_blob() {
+    let p = provider(vec![]);
+    let holders = vec![dear_miss(A, 21), dear(B, 25)];
+    let mut set = SourceSet::new(&p, [0; 32], Arc::default(), holders);
+    set.discovery_done(Err(only_misses(&[(A, 21)], 0)), Instant::now(), U256::ZERO);
+    let err = set.exhausted(U256::ZERO, false);
+    assert_eq!(err.as_ref().and_then(named_price), Some((25, 20)));
+}
+
+/// A `NotFound` also means load shed, so a source that an answer reported as a
+/// holder keeps its price when it refuses later. A pull-through target that
+/// refuses above the limit never had the blob.
+#[tokio::test(start_paused = true)]
+async fn a_later_miss_keeps_the_price_of_a_known_holder() {
+    for (known, price) in [
+        (dear(A, 25), Some((30, 20))),
+        (holder(A, 1.0), Some((30, 20))),
+        (dear_miss(A, 25), None),
+        (non_holder(A, 1.0), None),
+    ] {
+        let p = provider(vec![]);
+        let mut set = SourceSet::new(&p, [0; 32], Arc::default(), vec![known.clone()]);
+        let now = Instant::now();
+        set.discovery_done(Err(only_misses(&[(A, 30)], 0)), now, U256::ZERO);
+        let err = set.exhausted(U256::ZERO, false);
+        assert_eq!(err.as_ref().and_then(named_price), price, "{known:?}");
+        assert_eq!(err.as_ref().is_some_and(is_missing), price.is_none());
+    }
+    // A miss first, and then an answer that serves: the price is the error.
+    let p = provider(vec![]);
+    let mut set = SourceSet::new(&p, [0; 32], Arc::default(), vec![dear_miss(A, 30)]);
+    let now = Instant::now();
+    set.discovery_done(Err(only_dear(&[(A, 30)], 0)), now, U256::ZERO);
+    let err = set.exhausted(U256::ZERO, false);
+    assert_eq!(err.as_ref().and_then(named_price), Some((30, 20)));
+}
+
+/// The only node with the blob leaves the fetch on its stream, and another one
+/// lacks the blob at a price above the limit. That one says nothing of why the
+/// holder left, so the error gives the reason and not that the blob is missing.
+/// It makes no difference whether it answered at first or late.
+#[tokio::test(start_paused = true)]
+async fn a_miss_above_the_limit_does_not_hide_why_the_holder_left() -> anyhow::Result<()> {
+    use decdn_protocol::client::VoucherRejectReason;
+    let reasons = [
+        (
+            repriced(10, 15)?,
+            super::DeclineReason::AboveFirstQuote {
+                quoted: 15,
+                first_quote: 10,
+            },
+        ),
+        (
+            rejected(VoucherRejectReason::BadSignature),
+            super::DeclineReason::Voucher(VoucherRejectReason::BadSignature),
+        ),
+    ];
+    for (fault, reason) in reasons {
+        for late in [false, true] {
+            let p = provider(vec![]);
+            let (b, miss) = (holder(B, 1.0), dear_miss(A, 30));
+            let mut known = vec![b.clone()];
+            known.extend((!late).then(|| miss.clone()));
+            let mut set = SourceSet::new(&p, [0; 32], Arc::default(), known);
+            let now = Instant::now();
+            if late {
+                set.holders_arrived(vec![miss.clone()]);
+                set.arrivals_ended();
+            }
+            set.record_fault(B, &fault, None, now, U256::ZERO);
+            assert!(set.exhausted(U256::ZERO, false).is_none(), "looks first");
+            set.discovery_done(Ok(vec![b, miss]), now, U256::ZERO);
+            let err = set
+                .exhausted(U256::ZERO, false)
+                .ok_or_else(|| anyhow::anyhow!("no source is left"))?;
+            let stop = err
+                .downcast_ref::<super::NoNodeWillServe>()
+                .ok_or_else(|| anyhow::anyhow!("late: {late}: {err:#}"))?;
+            assert_eq!(stop.reasons, vec![reason]);
+            assert!(err.downcast_ref::<super::NoSourceHasBlob>().is_none());
+        }
+    }
+    Ok(())
+}
+
+/// A fetch that knows only misses above the limit has no price to name, so a
+/// failed look does not end it, and neither does the next one: it looks on, as a
+/// fetch that knows no source does. The first look that works ends it.
+#[tokio::test(start_paused = true)]
+async fn failed_looks_do_not_end_a_fetch_that_knows_only_misses() {
+    let p = provider(vec![]);
+    for (said, fault) in failed_looks() {
+        let known = vec![dear_miss(A, 30)];
+        let mut set = SourceSet::new(&p, [0; 32], Arc::default(), known);
+        let mut at = Instant::now();
+        for _ in 0..4 {
+            assert!(set.wants_discovery(at, U256::ZERO, 0, false));
+            set.discovery_done(Err(fault()), at, U256::ZERO);
+            assert!(set.exhausted(U256::ZERO, false).is_none(), "{said}");
+            at += DISCOVERY_CAP;
+        }
+        set.discovery_done(Err(only_misses(&[(A, 30)], 0)), at, U256::ZERO);
+        let err = set.exhausted(U256::ZERO, false);
+        assert!(err.as_ref().is_some_and(is_missing), "{said}: {err:?}");
+    }
+
+    // The same when the origins cannot be read.
+    let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), Vec::new());
+    let mut at = Instant::now();
+    for _ in 0..4 {
+        set.discovery_done(Err(only_misses(&[(A, 30)], 0)), at, U256::ZERO);
+        assert!(set.wants_origins(at, U256::ZERO, false, &HashSet::new()));
+        set.origins_done(Err(anyhow::anyhow!("rpc down")));
+        assert!(set.exhausted(U256::ZERO, false).is_none());
+        at += DISCOVERY_CAP;
+    }
+    set.discovery_done(Err(only_misses(&[(A, 30)], 0)), at, U256::ZERO);
+    set.origins_done(Ok(Vec::new()));
+    let err = set.exhausted(U256::ZERO, false);
+    assert!(err.as_ref().is_some_and(is_missing), "{err:?}");
+}
+
+/// The only node with the blob declined, and one above the limit lacks it. No
+/// failed look ends the fetch, a configuration fault included: it takes one look
+/// that works to say that no node will serve.
+#[tokio::test(start_paused = true)]
+async fn failed_looks_do_not_end_a_fetch_whose_holder_declined_beside_a_miss() {
+    let p = provider(vec![]);
+    let declined = refused(decdn_protocol::client::StreamError::Declined);
+    for (said, fault) in failed_looks() {
+        let known = vec![holder(B, 1.0), dear_miss(A, 30)];
+        let mut set = SourceSet::new(&p, [0; 32], Arc::default(), known);
+        let mut at = Instant::now();
+        set.record_fault(B, &declined, None, at, U256::ZERO);
+        let config = crate::targets::ResolveConfigFault("no registry".to_owned());
+        for err in [fault(), fault(), anyhow::Error::new(config)] {
+            set.discovery_done(Err(err), at, U256::ZERO);
+            assert!(set.exhausted(U256::ZERO, false).is_none(), "{said}");
+            at += DISCOVERY_CAP;
+        }
+        set.discovery_done(Err(only_misses(&[(A, 30)], 0)), at, U256::ZERO);
+        let err = set.exhausted(U256::ZERO, false);
+        assert!(
+            err.as_ref()
+                .is_some_and(|e| e.downcast_ref::<super::NoNodeWillServe>().is_some()),
+            "{said}: {err:?}"
+        );
+    }
+}
+
+/// A configuration fault ends a fetch that knows only misses above the limit as
+/// it ends one that knows no source: the user can fix it, and no price helps.
+#[tokio::test(start_paused = true)]
+async fn a_config_fault_ends_a_fetch_that_knows_only_misses() {
+    let fault = || {
+        anyhow::Error::new(crate::targets::ResolveConfigFault(
+            "the answers did not verify".into(),
+        ))
+    };
+    let known = vec![dear_miss(A, 30)];
+    let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), known);
+    let now = Instant::now();
+    set.discovery_done(Err(fault()), now, U256::ZERO);
+    assert!(set.exhausted(U256::ZERO, false).is_none(), "origins first");
+    set.origins_done(Ok(Vec::new()));
+    let err = set.exhausted(U256::ZERO, false);
+    let config = err
+        .as_ref()
+        .and_then(|e| e.downcast_ref::<crate::targets::ResolveConfigFault>());
+    assert!(config.is_some(), "{err:?}");
+    assert_eq!(err.as_ref().and_then(named_price), None);
+}
+
+/// A look that left open what a node sells counts as the first of two only
+/// until something changes: once a source served a byte, or left the fetch, the
+/// next look is a first one again.
+#[tokio::test(start_paused = true)]
+async fn an_old_look_is_not_the_first_of_two() {
+    for served in [true, false] {
+        let p = provider(vec![]);
+        let holders = vec![dear(A, 21), holder(B, 1.0)];
+        let mut set = SourceSet::new(&p, [0; 32], Arc::default(), holders);
+        let mut at = Instant::now();
+        set.discovery_done(Err(anyhow::anyhow!("rpc down")), at, U256::ZERO);
+        at += Duration::from_hours(1);
+        if served {
+            set.record_progress(B);
+            // B is still a source, so no look ends the fetch.
+            for second in [false, true] {
+                set.discovery_done(Err(only_dear(&[(A, 21)], 1)), at, U256::ZERO);
+                assert_eq!(set.second_look, second);
+                at += DISCOVERY_BASE;
+            }
+            continue;
+        }
+        let declined = rejected(decdn_protocol::client::VoucherRejectReason::BadSignature);
+        set.record_fault(B, &declined, None, at, U256::ZERO);
+        for ends in [false, true] {
+            set.discovery_done(Err(only_dear(&[(A, 21)], 1)), at, U256::ZERO);
+            assert_eq!(set.exhausted(U256::ZERO, false).is_some(), ends);
+            at += DISCOVERY_BASE;
+        }
+    }
+}
+
+/// The nodes' rounds return their holders, or the origins', and leave one node
+/// or origin unheard.
+struct SomeUnheard {
+    origins: bool,
+}
+
+impl SourceProvider for SomeUnheard {
+    type Source = ScriptedSource;
+    fn discover(&self, _hash: [u8; 32]) -> SourceFuture<'_, Vec<Holder>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn has_origins(&self) -> bool {
+        self.origins
+    }
+    fn unheard(&self) -> bool {
+        true
+    }
+    fn connect<'a>(
+        &'a self,
+        _holder: &'a Holder,
+        _ended: &'a tokio_util::sync::CancellationToken,
+    ) -> SourceFuture<'a, StreamCandidate<ScriptedSource>> {
+        Box::pin(async { anyhow::bail!("tests call lane_built directly") })
+    }
+}
+
+/// A round that another node answered, and an origin round, leave open what
+/// the silent one sells: the set looks once more, and only once.
+#[tokio::test(start_paused = true)]
+async fn an_unheard_node_or_origin_gets_one_more_look() {
+    let absent = refused(decdn_protocol::client::StreamError::NotFound);
+    for origins in [false, true] {
+        let p = SomeUnheard { origins };
+        let holders = vec![dear(A, 21), non_holder(B, 20.0)];
+        let mut set = SourceSet::new(&p, [0; 32], Arc::default(), holders);
+        let now = Instant::now();
+        for _ in 0..super::ABSENT_AFTER_NOT_FOUND {
+            set.record_fault(B, &absent, None, now, U256::ZERO);
+        }
+        for (at, ends) in [(now, false), (now + DISCOVERY_BASE, true)] {
+            assert!(set.wants_discovery(at, U256::ZERO, 0, false));
+            if origins {
+                // The nodes all answer, so the origin alone is unheard.
+                set.discovery_done(Err(only_dear(&[(A, 21)], 0)), at, U256::ZERO);
+                assert!(set.wants_origins(at, U256::ZERO, false, &HashSet::new()));
+                set.origins_done(Ok(Vec::new()));
+            } else {
+                set.discovery_done(Ok(vec![non_holder(B, 20.0)]), at, U256::ZERO);
+            }
+            let price = set
+                .exhausted(U256::ZERO, false)
+                .and_then(|err| named_price(&err));
+            assert_eq!(price, ends.then_some((21, 20)), "origins: {origins}");
+        }
+    }
+}
+
+/// The namespace's origins cannot be read. A node above the limit does not
+/// wait for them for ever: the second failed read ends the fetch.
+#[tokio::test(start_paused = true)]
+async fn unread_origins_do_not_hold_a_fetch_over_the_limit() {
+    let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), Vec::new());
+    let now = Instant::now();
+    for (at, ends) in [(now, false), (now + DISCOVERY_BASE, true)] {
+        set.discovery_done(Err(only_dear(&[(A, 21)], 0)), at, U256::ZERO);
+        assert!(set.wants_origins(at, U256::ZERO, false, &HashSet::new()));
+        set.origins_done(Err(anyhow::anyhow!("rpc down")));
+        let price = set
+            .exhausted(U256::ZERO, false)
+            .and_then(|err| named_price(&err));
+        assert_eq!(price, ends.then_some((21, 20)));
+    }
+}
+
+/// A node whose later answer is within the limit is a source again, and a
+/// known source whose later answer is above the limit stops being one.
+#[tokio::test(start_paused = true)]
+async fn the_latest_answer_decides_whether_a_node_is_within_the_limit() {
+    let p = provider(vec![]);
+    let mut set = SourceSet::new(&p, [0; 32], Arc::default(), vec![dear(A, 21)]);
+    let now = Instant::now();
+    let next = |set: &SourceSet<'_, FakeProvider>| {
+        set.next_to_start(now, U256::ZERO, &HashSet::new())
+            .map(|h| h.provider)
+    };
+    assert_eq!(next(&set), None);
+    set.discovery_done(Ok(vec![holder(A, 10.0)]), now, U256::ZERO);
+    assert_eq!(next(&set), Some(A));
+    assert_eq!(set.holders().len(), 1);
+    set.holders_arrived(vec![dear(A, 30)]);
+    assert_eq!(next(&set), None);
+    assert!(
+        set.wants_discovery(now, U256::ZERO, 0, false),
+        "the last usable source left, so the set looks at once"
+    );
+}
+
+/// The origins are asked before the price ends the fetch, and one above the
+/// limit counts as a source above it.
+#[tokio::test(start_paused = true)]
+async fn the_price_waits_for_the_origins() -> anyhow::Result<()> {
+    let now = Instant::now();
+    for (origin, lowest) in [(None, 25), (Some(21), 21)] {
+        let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), vec![dear(A, 25)]);
+        set.discovery_done(Err(only_dear(&[(A, 25)], 0)), now, U256::ZERO);
+        assert!(set.exhausted(U256::ZERO, false).is_none(), "not asked yet");
+        assert!(set.wants_origins(now, U256::ZERO, false, &HashSet::new()));
+        set.origins_done(Ok(origin.map(|q| dear(B, q)).into_iter().collect()));
+        let err = set
+            .exhausted(U256::ZERO, false)
+            .ok_or_else(|| anyhow::anyhow!("the origins do not serve either"))?;
+        assert_eq!(named_price(&err), Some((lowest, 20)));
+        assert!(err.downcast_ref::<crate::OriginsNote>().is_some());
+    }
+    // An origin within the limit serves.
+    let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), vec![dear(A, 25)]);
+    set.discovery_done(Err(only_dear(&[(A, 25)], 0)), now, U256::ZERO);
+    set.origins_done(Ok(vec![holder(B, 10.0)]));
+    assert!(set.exhausted(U256::ZERO, false).is_none());
+    let next = set.next_to_start(now, U256::ZERO, &HashSet::new());
+    assert_eq!(next.map(|h| h.provider), Some(B));
+    Ok(())
+}
+
+/// A higher deposit does not help a source above the limit, so a set of such
+/// sources asks for no top-up, and a give-up names the price.
+#[tokio::test(start_paused = true)]
+async fn a_price_above_the_limit_asks_for_no_top_up() -> anyhow::Result<()> {
+    let p = provider(vec![]);
+    let mut set = SourceSet::new(&p, [0; 32], Arc::default(), vec![holder(A, 10.0)]);
+    let now = Instant::now();
+    let unfunded = refused(decdn_protocol::client::StreamError::Unfunded);
+    set.record_fault(A, &unfunded, None, now, U256::ZERO);
+    set.discovery_done(Ok(vec![dear(A, 21)]), now, U256::ZERO);
+    let err = set
+        .exhausted(U256::ZERO, false)
+        .ok_or_else(|| anyhow::anyhow!("no source is left"))?;
+    assert!(err.downcast_ref::<NoAffordableSource>().is_none());
+    assert_eq!(named_price(&err), Some((21, 20)));
+    let gave_up = set.gave_up(crate::GaveUp {
+        idle: Duration::from_mins(10),
+    });
+    let declined = gave_up.downcast_ref::<super::SourcesDeclined>();
+    assert!(
+        declined.is_some_and(|d| d.to_string().contains("one asks for 21 micro-USDC per MB")),
+        "{gave_up:#}"
+    );
     Ok(())
 }
 
@@ -1775,10 +2455,601 @@ async fn a_timestamp_refusal_after_bytes_landed_is_an_ordinary_source_fault() {
     );
 }
 
+const O: Address = Address::repeat_byte(0x0F);
+const NOTE: &str = "1 origin(s) of namespace 7 were asked too";
+
+/// An origin the fetch asked as a last resort.
+fn origin(provider: Address, rtt_ms: f64) -> Holder {
+    Holder {
+        role: crate::SourceRole::Origin,
+        ..holder(provider, rtt_ms)
+    }
+}
+
+/// A provider whose fetch may ask origins.
+struct WithOrigins;
+
+impl SourceProvider for WithOrigins {
+    type Source = ScriptedSource;
+    fn discover(&self, _hash: [u8; 32]) -> SourceFuture<'_, Vec<Holder>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn has_origins(&self) -> bool {
+        true
+    }
+    fn origins_note(&self) -> Option<crate::OriginsNote> {
+        Some(crate::OriginsNote::Round(NOTE.to_owned()))
+    }
+    fn connect<'a>(
+        &'a self,
+        _holder: &'a Holder,
+        _ended: &'a tokio_util::sync::CancellationToken,
+    ) -> SourceFuture<'a, StreamCandidate<ScriptedSource>> {
+        Box::pin(async { anyhow::bail!("tests call lane_built directly") })
+    }
+}
+
+fn refused(error: decdn_protocol::client::StreamError) -> anyhow::Error {
+    anyhow::Error::new(crate::UpstreamRefused::mid_stream(error))
+}
+
+/// No refusal class blocks the origins, and neither does a stall or a dead
+/// node: each says only that this node will not serve. The set looks for
+/// other nodes first, and never ends before the origins were asked.
+#[test]
+fn every_way_a_node_fails_reaches_the_origins() {
+    use decdn_protocol::client::{StreamError, VoucherRejectReason};
+    let faults: Vec<(&str, anyhow::Error)> = vec![
+        ("not found", refused(StreamError::NotFound)),
+        (
+            "declined, as for a takedown",
+            refused(StreamError::Declined),
+        ),
+        ("unfunded", refused(StreamError::Unfunded)),
+        ("bad signature", rejected(VoucherRejectReason::BadSignature)),
+        (
+            "pool exhausted",
+            rejected(VoucherRejectReason::PoolExhausted),
+        ),
+        (
+            "clock skew",
+            anyhow::Error::new(crate::UpstreamTimestampRejected { label: None }),
+        ),
+        (
+            "over the ceiling",
+            anyhow::Error::new(crate::RateAboveCeiling::above_limit(9, 1)),
+        ),
+        (
+            "rate limited",
+            anyhow::Error::new(crate::UpstreamRateLimited { label: None }),
+        ),
+        (
+            "another operator",
+            anyhow::Error::new(crate::OperatorMismatch { lane: A, signed: B }),
+        ),
+        ("unverified", anyhow::Error::new(crate::UnverifiedAnswer)),
+        (
+            "stalled",
+            anyhow::Error::new(crate::PullStalled {
+                after: Duration::from_secs(10),
+                floor_bps: 1,
+            }),
+        ),
+        ("unreachable", anyhow::anyhow!("connection lost")),
+    ];
+    for (class, fault) in faults {
+        let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), vec![holder(A, 1.0)]);
+        let now = Instant::now();
+        set.record_fault(A, &fault, None, now, U256::ZERO);
+        assert!(
+            !set.wants_origins(now, U256::ZERO, false, &HashSet::new()),
+            "{class}: a fresh discovery comes first"
+        );
+        assert!(
+            set.exhausted(U256::ZERO, false).is_none(),
+            "{class}: the fetch goes on"
+        );
+        assert!(
+            set.wants_discovery(now, U256::ZERO, 0, false),
+            "{class}: the set looks for other nodes"
+        );
+        set.discovery_done(Ok(vec![holder(A, 1.0)]), now, U256::ZERO);
+        assert!(
+            set.wants_origins(now, U256::ZERO, false, &HashSet::new()),
+            "{class}"
+        );
+        assert!(set.exhausted(U256::ZERO, false).is_none(), "{class}");
+        set.origins_done(Ok(vec![origin(O, 90.0)]));
+        assert!(
+            set.next_to_start(now, U256::ZERO, &HashSet::new())
+                .is_some_and(|h| h.provider == O),
+            "{class}: the origin starts"
+        );
+    }
+}
+
+/// Nobody answered at all: the set has no holder, and the origins are asked
+/// after the discovery, whether it failed or found nothing.
+#[test]
+fn a_set_with_no_holder_asks_the_origins_after_a_discovery() {
+    for found in [Ok(Vec::new()), Err(anyhow::anyhow!("no node answered"))] {
+        let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), Vec::new());
+        let now = Instant::now();
+        assert!(!set.wants_origins(now, U256::ZERO, false, &HashSet::new()));
+        set.discovery_done(found, now, U256::ZERO);
+        assert!(set.wants_origins(now, U256::ZERO, false, &HashSet::new()));
+        // One round for each discovery: the next waits for its backoff.
+        set.origins_done(Ok(Vec::new()));
+        assert!(!set.wants_origins(now, U256::ZERO, false, &HashSet::new()));
+        assert!(!set.wants_discovery(now, U256::ZERO, 0, false));
+    }
+}
+
+/// A provider with no origins (no namespace, a pinned node, no contract
+/// address) never asks, and its exhausted set ends as it always does.
+#[test]
+fn a_provider_with_no_origins_ends_without_them() {
+    let p = provider(vec![]);
+    let mut set = SourceSet::new(&p, [0; 32], Arc::default(), vec![holder(A, 1.0)]);
+    let now = Instant::now();
+    let declined = refused(decdn_protocol::client::StreamError::Declined);
+    set.record_fault(A, &declined, None, now, U256::ZERO);
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    assert!(!set.wants_origins(now, U256::ZERO, false, &HashSet::new()));
+    assert!(
+        set.exhausted(U256::ZERO, false)
+            .is_some_and(|e| e.downcast_ref::<super::NoNodeWillServe>().is_some())
+    );
+}
+
+/// A node that can start keeps the origins out, and so does one that waits
+/// only on this side: a failed lane build says nothing of the node.
+#[test]
+fn a_usable_node_keeps_the_origins_out() {
+    let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), vec![holder(A, 1.0)]);
+    let now = Instant::now();
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    assert!(!set.wants_origins(now, U256::ZERO, false, &HashSet::new()));
+    let _ = set.lane_built(A, Err(anyhow::anyhow!("rpc timed out")), now);
+    assert!(
+        set.next_to_start(now, U256::ZERO, &HashSet::new())
+            .is_none()
+    );
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    assert!(!set.wants_origins(now, U256::ZERO, false, &HashSet::new()));
+    // A known origin waits for that node too.
+    set.origins_done(Ok(vec![origin(O, 1.0)]));
+    assert!(set.nodes_in_play(now, U256::ZERO, &HashSet::new()));
+}
+
+/// A node starts before any origin, however near the origin is. An operator
+/// the fetch knows as a node stays one when the origin round names it too.
+#[test]
+fn nodes_start_before_origins() {
+    let mut set = SourceSet::new(
+        &WithOrigins,
+        [0; 32],
+        Arc::default(),
+        vec![origin(O, 1.0), holder(A, 200.0)],
+    );
+    let now = Instant::now();
+    let first = set.next_to_start(now, U256::ZERO, &HashSet::new());
+    assert_eq!(first.map(|h| h.provider), Some(A));
+    set.origins_done(Ok(vec![origin(A, 5.0)]));
+    assert!(!set.is_last_resort(A));
+    // An origin a later discovery reports as a node becomes one.
+    set.discovery_done(Ok(vec![holder(O, 1.0)]), now, U256::ZERO);
+    assert!(!set.is_last_resort(O));
+}
+
+/// The origins refuse too: the fetch ends at once, naming the refusals and
+/// that the origins were asked.
+#[test]
+fn a_fetch_the_origins_refuse_too_says_so() -> anyhow::Result<()> {
+    let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), vec![holder(A, 1.0)]);
+    let now = Instant::now();
+    let declined = refused(decdn_protocol::client::StreamError::Declined);
+    set.record_fault(A, &declined, None, now, U256::ZERO);
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    set.origins_done(Ok(vec![origin(O, 1.0)]));
+    assert!(set.exhausted(U256::ZERO, false).is_none());
+    set.record_fault(O, &declined, None, now, U256::ZERO);
+    let err = set
+        .exhausted(U256::ZERO, false)
+        .ok_or_else(|| anyhow::anyhow!("every source declined"))?;
+    anyhow::ensure!(
+        err.downcast_ref::<super::NoNodeWillServe>().is_some(),
+        "{err:#}"
+    );
+    anyhow::ensure!(format!("{err:#}").starts_with(NOTE), "{err:#}");
+    Ok(())
+}
+
+/// With every node priced out, the origins are asked before the set reports
+/// it: the recovery step that follows sends a transaction.
+#[test]
+fn the_origins_are_asked_before_a_funding_step() {
+    let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), vec![holder(A, 1.0)]);
+    let now = Instant::now();
+    // The discovery ran while the node still served.
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    set.origins_not_due();
+    let unfunded = refused(decdn_protocol::client::StreamError::Unfunded);
+    set.record_fault(A, &unfunded, None, now, U256::ZERO);
+    assert!(set.exhausted(U256::ZERO, false).is_none());
+    assert!(set.wants_origins(now, U256::ZERO, false, &HashSet::new()));
+    set.origins_done(Ok(Vec::new()));
+    assert!(
+        set.exhausted(U256::ZERO, false)
+            .is_some_and(|e| e.downcast_ref::<NoAffordableSource>().is_some())
+    );
+}
+
+/// A configuration fault of the last discovery ends a set with no holder once
+/// the origins were asked and none serves, and no other set.
+#[test]
+fn a_config_fault_ends_only_a_set_with_no_holder() {
+    use crate::targets::ResolveConfigFault;
+    let fault = || {
+        Err(anyhow::Error::new(ResolveConfigFault(
+            "bad registry".into(),
+        )))
+    };
+    let ends = |set: &SourceSet<'_, WithOrigins>| {
+        set.exhausted(U256::ZERO, false)
+            .is_some_and(|e| e.downcast_ref::<ResolveConfigFault>().is_some())
+    };
+    let now = Instant::now();
+    let empty = || SourceSet::new(&WithOrigins, [0; 32], Arc::default(), Vec::new());
+    let mut set = empty();
+    set.discovery_done(fault(), now, U256::ZERO);
+    assert!(!ends(&set), "the origins come first");
+    set.origins_done(Err(anyhow::anyhow!("rpc down")));
+    assert!(!ends(&set), "the origins were not asked");
+    set.discovery_done(fault(), now, U256::ZERO);
+    set.origins_done(Ok(Vec::new()));
+    assert!(ends(&set));
+    // A later discovery without the fault clears it.
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    set.origins_done(Ok(Vec::new()));
+    assert!(!ends(&set));
+
+    let mut held = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), vec![holder(A, 1.0)]);
+    held.discovery_done(fault(), now, U256::ZERO);
+    held.origins_done(Ok(Vec::new()));
+    assert!(held.exhausted(U256::ZERO, false).is_none());
+    let mut served = empty();
+    served.discovery_done(fault(), now, U256::ZERO);
+    served.origins_done(Ok(vec![origin(O, 1.0)]));
+    assert!(served.exhausted(U256::ZERO, false).is_none());
+}
+
+/// A node declined, and the one origin lacks the blob: the fetch ends with why
+/// the node declined, and does not claim that nobody holds the blob.
+#[test]
+fn an_origin_that_lacks_the_blob_keeps_why_the_nodes_declined() -> anyhow::Result<()> {
+    let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), vec![holder(A, 1.0)]);
+    let now = Instant::now();
+    let declined = refused(decdn_protocol::client::StreamError::Declined);
+    set.record_fault(A, &declined, None, now, U256::ZERO);
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    set.origins_done(Ok(vec![Holder {
+        discovered_holder: false,
+        ..origin(O, 1.0)
+    }]));
+    let absent = refused(decdn_protocol::client::StreamError::NotFound);
+    for _ in 0..super::ABSENT_AFTER_NOT_FOUND {
+        set.record_fault(O, &absent, None, now, U256::ZERO);
+    }
+    // The absence mark asks for a fresh discovery, and an origin round after it.
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    set.origins_done(Ok(Vec::new()));
+    let err = set
+        .exhausted(U256::ZERO, false)
+        .ok_or_else(|| anyhow::anyhow!("no source serves"))?;
+    anyhow::ensure!(
+        err.downcast_ref::<super::NoNodeWillServe>().is_some(),
+        "{err:#}"
+    );
+    Ok(())
+}
+
+/// The node is priced out, and the origin answered and then stalled: the
+/// funding step that brings the node back runs. An origin that can serve holds
+/// the step back.
+#[test]
+fn a_cooling_origin_holds_no_funding_step_back() {
+    let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), vec![holder(A, 1.0)]);
+    let now = Instant::now();
+    let unfunded = refused(decdn_protocol::client::StreamError::Unfunded);
+    set.record_fault(A, &unfunded, None, now, U256::ZERO);
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    set.origins_done(Ok(vec![origin(O, 1.0)]));
+    assert!(set.exhausted(U256::ZERO, false).is_none(), "O can serve");
+    let stalled = anyhow::Error::new(crate::PullStalled {
+        after: Duration::from_secs(10),
+        floor_bps: 1,
+    });
+    set.record_fault(O, &stalled, None, now, U256::ZERO);
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    set.origins_done(Ok(Vec::new()));
+    assert!(
+        set.exhausted(U256::ZERO, false)
+            .is_some_and(|e| e.downcast_ref::<NoAffordableSource>().is_some())
+    );
+}
+
+/// A round that could not ask the origins does not count: the fetch goes on,
+/// and asks them after its next discovery.
+#[test]
+fn origins_that_could_not_be_asked_are_asked_again() {
+    use decdn_protocol::client::StreamError;
+    let now = Instant::now();
+    for fault in [
+        None,
+        Some(StreamError::Declined),
+        Some(StreamError::Unfunded),
+    ] {
+        let holders = fault.iter().map(|_| holder(A, 1.0)).collect();
+        let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), holders);
+        if let Some(error) = fault.clone() {
+            set.record_fault(A, &refused(error.clone()), None, now, U256::ZERO);
+        }
+        set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+        assert!(set.wants_origins(now, U256::ZERO, false, &HashSet::new()));
+        set.origins_done(Err(anyhow::anyhow!("rpc down")));
+        assert!(
+            !set.wants_origins(now, U256::ZERO, false, &HashSet::new()),
+            "{fault:?}: not before the next discovery"
+        );
+        assert!(set.exhausted(U256::ZERO, false).is_none(), "{fault:?}");
+        let later = now + Duration::from_mins(10);
+        assert!(
+            set.wants_discovery(later, U256::ZERO, 0, false),
+            "{fault:?}"
+        );
+        set.discovery_done(Ok(Vec::new()), later, U256::ZERO);
+        assert!(
+            set.wants_origins(later, U256::ZERO, false, &HashSet::new()),
+            "{fault:?}"
+        );
+    }
+}
+
+/// The origins answered once. A later round that could not ask them leaves open
+/// whether one has the blob since, so the fetch does not end as missing.
+#[test]
+fn an_unread_later_round_does_not_end_the_fetch_as_missing() {
+    let missing = |set: &SourceSet<'_, WithOrigins>| {
+        set.exhausted(U256::ZERO, false)
+            .is_some_and(|e| e.downcast_ref::<crate::NoSourceHasBlob>().is_some())
+    };
+    let now = Instant::now();
+    let node = non_holder(A, 1.0);
+    let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), vec![node]);
+    let absent = refused(decdn_protocol::client::StreamError::NotFound);
+    for _ in 0..super::ABSENT_AFTER_NOT_FOUND {
+        set.record_fault(A, &absent, None, now, U256::ZERO);
+    }
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    set.origins_done(Ok(Vec::new()));
+    assert!(missing(&set));
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    set.origins_done(Err(anyhow::anyhow!("rpc down")));
+    assert!(!missing(&set));
+}
+
+/// A usable node that may take none of the work left keeps no origin out.
+#[test]
+fn a_node_with_no_work_left_keeps_no_origin_out() {
+    let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), vec![holder(A, 1.0)]);
+    let now = Instant::now();
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    assert!(!set.wants_origins(now, U256::ZERO, false, &HashSet::new()));
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    assert!(set.wants_origins(now, U256::ZERO, false, &HashSet::from([A])));
+}
+
+/// A provider whose every other source is paid through another pool, in a pass
+/// still to come.
+struct RoutedAway;
+
+impl SourceProvider for RoutedAway {
+    type Source = ScriptedSource;
+    fn discover(&self, _hash: [u8; 32]) -> SourceFuture<'_, Vec<Holder>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn routed_elsewhere(&self) -> bool {
+        true
+    }
+    fn connect<'a>(
+        &'a self,
+        _holder: &'a Holder,
+        _ended: &'a tokio_util::sync::CancellationToken,
+    ) -> SourceFuture<'a, StreamCandidate<ScriptedSource>> {
+        Box::pin(async { anyhow::bail!("tests call lane_built directly") })
+    }
+}
+
+/// A set that no source of this pool serves ends once a discovery looked, so
+/// the pass of the other pool starts at once. One that a source of this pool
+/// can serve, or that a top-up can bring back, goes on.
+#[test]
+fn a_set_paid_only_through_another_pool_ends_its_pass() {
+    let now = Instant::now();
+    let set = |holders| SourceSet::new(&RoutedAway, [0; 32], Arc::default(), holders);
+    let mut empty = set(Vec::new());
+    assert!(empty.exhausted(U256::ZERO, false).is_none());
+    empty.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    assert!(
+        empty
+            .exhausted(U256::ZERO, false)
+            .is_some_and(|e| e.to_string().contains("another pool"))
+    );
+
+    // Sources above the limit are none this pass pays either, and a silent node
+    // gets its second look in the next pass.
+    for found in [dear(A, 21), dear_miss(A, 21)] {
+        let mut above = set(vec![found]);
+        assert!(above.exhausted(U256::ZERO, false).is_none());
+        above.discovery_done(Err(only_dear(&[(A, 21)], 1)), now, U256::ZERO);
+        assert!(
+            above
+                .exhausted(U256::ZERO, false)
+                .is_some_and(|e| e.to_string().contains("another pool"))
+        );
+    }
+
+    let mut asked = set(vec![holder(A, 1.0)]);
+    asked.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    asked.origins_done(Ok(Vec::new()));
+    assert!(asked.exhausted(U256::ZERO, false).is_none(), "A can serve");
+    asked.record_fault(A, &anyhow::anyhow!("reset"), None, now, U256::ZERO);
+    assert!(
+        asked
+            .exhausted(U256::ZERO, false)
+            .is_some_and(|e| e.to_string().contains("another pool"))
+    );
+
+    let mut priced_out = set(vec![holder(A, 1.0)]);
+    priced_out.record_fault(A, &unfunded(), None, now, U256::ZERO);
+    priced_out.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    priced_out.origins_done(Ok(Vec::new()));
+    assert!(
+        priced_out
+            .exhausted(U256::ZERO, false)
+            .is_some_and(|e| e.downcast_ref::<NoAffordableSource>().is_some())
+    );
+}
+
+/// A standby is a node: one that can serve keeps the origins out, one that
+/// waits for a lane build holds back a known origin, and a known origin never
+/// holds a standby back.
+#[test]
+fn a_standby_comes_before_every_origin() {
+    let mut set = SourceSet::new(
+        &WithOrigins,
+        [0; 32],
+        Arc::default(),
+        vec![holder(A, 1.0), standby(B, 90.0)],
+    );
+    let now = Instant::now();
+    let none = HashSet::new();
+    let next_standby = |set: &SourceSet<'_, WithOrigins>, at| {
+        set.next_standby(at, U256::ZERO, &HashSet::new(), &HashSet::new(), |_| true)
+            .map(|h| h.provider)
+    };
+    let declined = refused(decdn_protocol::client::StreamError::Declined);
+    set.record_fault(A, &declined, None, now, U256::ZERO);
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    assert!(
+        !set.wants_origins(now, U256::ZERO, false, &HashSet::new()),
+        "B can serve"
+    );
+    assert_eq!(next_standby(&set, now), Some(B));
+
+    set.record_fault(B, &anyhow::anyhow!("reset"), None, now, U256::ZERO);
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    assert!(
+        set.wants_origins(now, U256::ZERO, false, &HashSet::new()),
+        "B cools"
+    );
+    set.origins_done(Ok(vec![origin(O, 1.0)]));
+    assert_eq!(next_standby(&set, now), None);
+    assert!(!set.nodes_in_play(now, U256::ZERO, &none));
+
+    let cooled = now + COOL_BASE;
+    assert_eq!(next_standby(&set, cooled), Some(B), "O holds B back never");
+    let _ = set.lane_built(B, Err(anyhow::anyhow!("rpc down")), cooled);
+    assert!(set.nodes_in_play(cooled, U256::ZERO, &none), "O waits");
+}
+
+/// The funding step waits for the origins, so before they are asked a
+/// priced-out holder holds no standby back: the fetch would otherwise wait for
+/// a step that cannot come. Once they were asked and none serves, the step
+/// comes before the standby again.
+#[test]
+fn a_priced_out_holder_lets_a_standby_start_before_the_origins_are_asked() {
+    let mut set = SourceSet::new(
+        &WithOrigins,
+        [0; 32],
+        Arc::default(),
+        vec![holder(A, 1.0), standby(B, 90.0)],
+    );
+    let now = Instant::now();
+    let next_standby = |set: &SourceSet<'_, WithOrigins>| {
+        set.next_standby(now, U256::ZERO, &HashSet::new(), &HashSet::new(), |_| true)
+            .map(|h| h.provider)
+    };
+    set.record_fault(A, &unfunded(), None, now, U256::ZERO);
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    assert!(!set.wants_origins(now, U256::ZERO, false, &HashSet::new()));
+    assert!(set.exhausted(U256::ZERO, false).is_none());
+    assert_eq!(next_standby(&set), Some(B));
+
+    set.origins_done(Ok(vec![origin(O, 1.0)]));
+    assert_eq!(next_standby(&set), Some(B), "O can serve: no step comes");
+    let declined = refused(decdn_protocol::client::StreamError::Declined);
+    set.record_fault(O, &declined, None, now, U256::ZERO);
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    assert!(
+        !set.wants_origins(now, U256::ZERO, false, &HashSet::new()),
+        "B can serve"
+    );
+    assert_eq!(next_standby(&set), None);
+    assert!(
+        set.exhausted(U256::ZERO, false)
+            .is_some_and(|e| e.downcast_ref::<NoAffordableSource>().is_some())
+    );
+}
+
+/// The origin round names an operator the fetch knows as a standby: it stays a
+/// node, and a standby until an answer says it holds the blob.
+#[test]
+fn a_standby_the_origin_round_names_stays_a_node() {
+    let mut set = SourceSet::new(
+        &WithOrigins,
+        [0; 32],
+        Arc::default(),
+        vec![standby(A, 1.0), standby(B, 1.0)],
+    );
+    set.origins_done(Ok(vec![
+        origin(A, 5.0),
+        Holder {
+            role: crate::SourceRole::Origin,
+            ..non_holder(B, 5.0)
+        },
+    ]));
+    let tier = |p| {
+        set.holder(p).map(|h| {
+            (
+                (h.role == crate::SourceRole::Origin),
+                (h.role == crate::SourceRole::Standby),
+            )
+        })
+    };
+    assert_eq!(tier(A), Some((false, false)));
+    assert_eq!(tier(B), Some((false, true)));
+}
+
+/// A give-up names both why nodes declined and what the origins did.
+#[test]
+fn a_give_up_names_the_declines_and_the_origins() {
+    let mut set = SourceSet::new(&WithOrigins, [0; 32], Arc::default(), vec![holder(A, 1.0)]);
+    let declined = refused(decdn_protocol::client::StreamError::Declined);
+    set.record_fault(A, &declined, None, Instant::now(), U256::ZERO);
+    let err = set.gave_up(crate::GaveUp {
+        idle: Duration::from_mins(10),
+    });
+    assert!(err.downcast_ref::<crate::GaveUp>().is_some());
+    assert!(err.downcast_ref::<super::SourcesDeclined>().is_some());
+    assert!(err.downcast_ref::<crate::OriginsNote>().is_some());
+}
+
 /// A node that lacks the blob, known beside a holder.
 fn standby(provider: Address, rtt_ms: f64) -> Holder {
     Holder {
-        standby: true,
+        role: crate::SourceRole::Standby,
         ..non_holder(provider, rtt_ms)
     }
 }
@@ -1788,7 +3059,7 @@ const C: Address = Address::repeat_byte(0xC3);
 /// The provider of the standby `set` starts at `now`, when every source has
 /// work left.
 fn next_standby(set: &SourceSet<'_, FakeProvider>, now: Instant, deposit: U256) -> Option<Address> {
-    set.next_standby(now, deposit, &HashSet::new(), |_| true)
+    set.next_standby(now, deposit, &HashSet::new(), &HashSet::new(), |_| true)
         .map(|h| h.provider)
 }
 
@@ -1890,9 +3161,13 @@ fn a_holder_with_no_work_left_lets_a_standby_start() {
         Arc::default(),
         vec![holder(A, 90.0), standby(B, 1.0)],
     );
-    let next = set.next_standby(Instant::now(), U256::ZERO, &HashSet::new(), |h| {
-        h.provider != A
-    });
+    let next = set.next_standby(
+        Instant::now(),
+        U256::ZERO,
+        &HashSet::new(),
+        &HashSet::new(),
+        |h| h.provider != A,
+    );
     assert_eq!(next.map(|h| h.provider), Some(B));
 }
 
@@ -1947,7 +3222,10 @@ fn a_holder_answer_replaces_a_standby_and_not_the_reverse() {
         vec![holder(A, 10.0), standby(B, 20.0)],
     );
     set.holders_arrived(vec![standby(A, 1.0), holder(B, 5.0)]);
-    let rank = |provider| set.holder(provider).map(|h| (h.standby, h.rank));
+    let rank = |provider| {
+        set.holder(provider)
+            .map(|h| ((h.role == crate::SourceRole::Standby), h.rank))
+    };
     assert_eq!(rank(A), Some((false, 10.0)));
     assert_eq!(rank(B), Some((false, 5.0)));
     assert_eq!(set.holders().len(), 2);
@@ -2026,7 +3304,9 @@ fn a_priced_out_holder_beside_a_cooling_one_lets_a_standby_start() {
     assert_eq!(next_standby(&set, now, U256::ZERO), None, "A can start");
     set.record_fault(A, &anyhow::anyhow!("reset"), None, now, U256::ZERO);
     assert_eq!(next_standby(&set, now, U256::ZERO), Some(C));
-    let idle = set.next_standby(now, U256::ZERO, &HashSet::new(), |h| h.provider != A);
+    let idle = set.next_standby(now, U256::ZERO, &HashSet::new(), &HashSet::new(), |h| {
+        h.provider != A
+    });
     assert!(idle.is_none(), "A has no work left, so the top-up is next");
 
     let bad = rejected(decdn_protocol::client::VoucherRejectReason::BadSignature);
@@ -2083,12 +3363,45 @@ fn sources_declined_names_every_reason() {
         reasons: vec![
             DeclineReason::Voucher(decdn_protocol::client::VoucherRejectReason::BadSignature),
             DeclineReason::Refused,
-            DeclineReason::RateAboveCeiling,
+            DeclineReason::AboveLimit {
+                quoted: 21,
+                limit: 20,
+            },
+            DeclineReason::AboveFirstQuote {
+                quoted: 12,
+                first_quote: 10,
+            },
         ],
     };
     assert_eq!(
         declined.to_string(),
         "nodes left this fetch: one rejected this client's vouchers (BadSignature); one declined \
-         the blob; one quoted a stream above its rate ceiling"
+         the blob; one asks for 21 micro-USDC per MB, above max_rate_per_mb of 20; one raised \
+         its price from 10 to 12 micro-USDC per MB during the fetch"
     );
+}
+
+/// A source that gave its work away below the speed target holds no standby
+/// back while it rests, and is held rather than cooled. It can serve, so a
+/// priced-out holder still waits for no funding step: the standby starts.
+#[test]
+fn a_resting_source_holds_no_standby_back() {
+    let p = provider(vec![]);
+    let holders = vec![holder(A, 1.0), holder(C, 2.0), standby(B, 90.0)];
+    let mut set = SourceSet::new(&p, [0; 32], Arc::default(), holders);
+    let now = Instant::now();
+    let slow = anyhow::Error::new(crate::fault::SourceTooSlow::BelowTarget { rate: 1, target: 2 });
+    set.record_fault(A, &slow, None, now, U256::ZERO);
+    assert!(!set.health.cools(A, now), "the source is not at fault");
+    assert!(!set.health.usable(A, now, U256::ZERO));
+    assert!(set.health.usable(A, now + COOL_BASE, U256::ZERO));
+
+    set.record_fault(C, &unfunded(), None, now, U256::ZERO);
+    let next = |resting: &[Address]| {
+        let resting = resting.iter().copied().collect();
+        set.next_standby(now, U256::ZERO, &HashSet::new(), &resting, |_| true)
+            .map(|h| h.provider)
+    };
+    assert_eq!(next(&[]), None, "A can start");
+    assert_eq!(next(&[A]), Some(B));
 }

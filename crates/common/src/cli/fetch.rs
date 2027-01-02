@@ -17,10 +17,13 @@
 //! merges the config.
 
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Args;
+
+use crate::config::{DEFAULT_MAX_RATE_PER_MB, check_max_rate_per_mb};
 
 /// The `--max-blob-mb` a fetch runs with when the flag is unset: 1 TiB.
 pub const DEFAULT_MAX_BLOB_MB: u64 = 1_048_576;
@@ -40,6 +43,11 @@ fn parse_region_flag(raw: &str) -> Result<String, String> {
     decdn_protocol::Region::parse(raw)
         .map(|r| r.to_string())
         .ok_or_else(|| decdn_protocol::InvalidRegion.to_string())
+}
+
+/// Parse `--max-rate-per-mb` ([`check_max_rate_per_mb`]).
+fn parse_max_rate_per_mb(raw: &str) -> Result<u64, String> {
+    check_max_rate_per_mb(raw.parse::<u64>().map_err(|e| e.to_string())?)
 }
 
 /// The network, chain, target, and per-blob-limit flags of `decdn get`, for a
@@ -141,6 +149,18 @@ pub struct ClientFetchArgs {
     #[arg(long, value_name = "N", default_value_t = 4)]
     pub max_sources: usize,
 
+    /// The slowest node to stay with, in bytes of content per second. When only
+    /// one node still delivers, its last 30 seconds were below this, and another
+    /// one can take over, the rest of the blob moves to that one. A standby
+    /// node or an origin takes over only once the slow node was alone for 30
+    /// seconds. Each node gives way at most once per attempt at a blob, and with
+    /// no other node the fetch goes on. In a bundle this applies only while the
+    /// whole pull is below the value. A gateway judges each pull alone. By
+    /// default a slow node that is alone keeps the fetch. A node far slower than
+    /// another one in the same fetch gives way without this.
+    #[arg(long, value_name = "BYTES_PER_SEC")]
+    pub min_throughput_bps: Option<NonZeroU64>,
+
     /// Stop after this many seconds with no verified progress. Without it, a
     /// terminal waits until Ctrl-C and a script stops after 10 minutes. The
     /// gateway defaults it to 120, and also ends a pull whose response reads
@@ -207,13 +227,18 @@ pub struct ClientFetchArgs {
     #[arg(long, value_name = "MB")]
     pub max_blob_mb: Option<u64>,
 
-    /// Refuse a provider that quotes a per-MB stream rate above this many USDC
-    /// base units **before** paying any voucher (#1375). `0` (the default) = no
-    /// ceiling. For a bundle this applies per entry. Every stream answer carries
-    /// the node's signed quote, so the fetch sees the rate before it pays:
-    /// discovery leaves out a node that quotes above the ceiling, and a lane
-    /// refuses a stream whose quote is above it.
-    #[arg(long, value_name = "UNITS", default_value_t = 0)]
+    /// The most to pay a node per MB, in USDC base units, from 1 to 1000. The
+    /// default is about $0.019 per GB, twice the default node rate; 1000 accepts
+    /// any price. Every answer carries the node's signed price, so the fetch
+    /// sees it **before** it pays (#1375) and never pays a node that asks for
+    /// more. When every source asks for more, the fetch ends and names the
+    /// lowest price it saw. For a bundle this applies per entry.
+    #[arg(
+        long,
+        value_name = "UNITS",
+        default_value_t = DEFAULT_MAX_RATE_PER_MB,
+        value_parser = parse_max_rate_per_mb
+    )]
     pub max_rate_per_mb: u64,
 
     /// The most USDC (base units) this payer holds as credit at one node, across

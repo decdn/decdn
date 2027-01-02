@@ -10,13 +10,14 @@ import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { IFeeRouter } from "./interfaces/IFeeRouter.sol";
 
 /// @title FeeRouter
-/// @notice Governance-chain receiver of payment-chain sweeps (ADR 016 §
-///         Contract: FeeRouter). A bridge adapter receives a sweep and calls
-///         `deposit` with the USDC that arrived. The router pays the whole
-///         amount to the fee recipient in the same call and holds no USDC.
-/// @dev    Deposits earn no vote weight. Weight comes from declared capacity
-///         (ADR 036), so no caller can credit any operator through this
-///         contract.
+/// @notice Governance-chain recipient of payment-chain sweeps (ADR 016 §
+///         Contract: FeeRouter). A bridge mints each sweep's USDC straight to
+///         the router, with no call to it. `forward` then pays the whole
+///         balance to the fee recipient, so several sweeps need one `forward`.
+/// @dev    USDC arrives while the router is paused too, and waits for the
+///         unpause. A new fee recipient takes whatever is not forwarded yet.
+///         Fees earn no vote weight: weight comes from declared capacity (ADR
+///         036).
 contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, SunsettingPausable {
     using SafeERC20 for IERC20;
 
@@ -42,8 +43,8 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
     // Events
     // -----------------------------------------------------------------
 
-    /// @notice `depositor` paid `amount` USDC to the fee recipient.
-    event Deposited(address indexed depositor, uint256 amount);
+    /// @notice `forward` paid `amount` USDC to `recipient`.
+    event Forwarded(address indexed recipient, uint256 amount);
     /// @notice The fee recipient changed.
     event FeeRecipientUpdated(address indexed oldAddr, address indexed newAddr);
 
@@ -53,7 +54,7 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
 
     /// @notice A required address is zero.
     error ZeroAddress();
-    /// @notice A deposit moved no USDC.
+    /// @notice The router holds no USDC to forward.
     error ZeroAmount();
     /// @notice `setFeeRecipient` names its caller, the Timelock. Every proposal
     ///         executes through the Timelock, so an ordinary proposal could
@@ -65,7 +66,7 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
     // -----------------------------------------------------------------
 
     /// @param usdc_         USDC token address.
-    /// @param feeRecipient_ Receives every deposit.
+    /// @param feeRecipient_ Receives every forwarded fee.
     /// @param admin         `DEFAULT_ADMIN_ROLE` + `GOVERNANCE_ROLE` holder.
     constructor(IERC20 usdc_, address feeRecipient_, address admin) {
         if (address(usdc_) == address(0) || feeRecipient_ == address(0) || admin == address(0)) revert ZeroAddress();
@@ -82,21 +83,25 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
     }
 
     // -----------------------------------------------------------------
-    // Deposit
+    // Forward
     // -----------------------------------------------------------------
 
     /// @inheritdoc IFeeRouter
-    function deposit(uint256 amount) external override nonReentrant whenNotPaused {
+    function forward() external override nonReentrant whenNotPaused {
+        uint256 amount = usdc.balanceOf(address(this));
+        // A donation only raises `amount`, so nobody can hold the balance at 0.
+        // slither-disable-next-line incorrect-equality
         if (amount == 0) revert ZeroAmount();
-        usdc.safeTransferFrom(msg.sender, feeRecipient, amount);
-        emit Deposited(msg.sender, amount);
+        address recipient = feeRecipient;
+        emit Forwarded(recipient, amount);
+        usdc.safeTransfer(recipient, amount);
     }
 
     // -----------------------------------------------------------------
     // Governance
     // -----------------------------------------------------------------
 
-    /// @notice Set the address every deposit pays. A sensitive proposal in
+    /// @notice Set the address `forward` pays. A sensitive proposal in
     ///         `DecdnGovernor` (ADR 009 § Sensitive proposals). The caller
     ///         holds `GOVERNANCE_ROLE`, so it cannot name itself.
     function setFeeRecipient(address newAddr) external onlyRole(GOVERNANCE_ROLE) {
@@ -111,7 +116,7 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
     // Pause control
     // -----------------------------------------------------------------
 
-    /// @notice Block `deposit`. Bridge messages stay valid until unpause.
+    /// @notice Block `forward`. Sweeps still mint to the router and wait.
     function pause() external onlyRole(PAUSER_ROLE) {
         _requirePauseWindowOpen();
         _pause();

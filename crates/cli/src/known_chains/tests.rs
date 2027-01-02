@@ -6,7 +6,6 @@ const GOVERNANCE_MANIFEST: &str = r#"{
   "config": { "timelockDelay": 172800 },
   "contracts": {
     "OperatorRegistry": "0x0000000000000000000000000000000000000001",
-    "CctpSweepReceiver": "0x0000000000000000000000000000000000000002",
     "ContentBlacklist": "0x0000000000000000000000000000000000000003",
     "FeeRouter": "0x0000000000000000000000000000000000000004",
     "OriginAssignment": "0x0000000000000000000000000000000000000005",
@@ -28,7 +27,7 @@ const PAYMENT_MANIFEST: &str = r#"{
   "externalDeps": {
     "cctpTokenMessenger": "0x0000000000000000000000000000000000000011",
     "pauser": "0x0000000000000000000000000000000000000012",
-    "sweepRecipient": "0x0000000000000000000000000000000000000002",
+    "sweepRecipient": "0x0000000000000000000000000000000000000004",
     "usdc": "0x0000000000000000000000000000000000000013"
   }
 }"#;
@@ -50,7 +49,6 @@ pub(crate) static FIXTURE: KnownChain = KnownChain {
     public_rpc: "https://gov.example/rpc",
     l2_start_block: 1_000,
     usdc_faucet: Some("https://faucet.example"),
-    cctp_iris_url: "https://iris-api-sandbox.circle.com",
     governance_manifest: GOVERNANCE_MANIFEST,
     payment_chains: FIXTURE_PAYMENT,
 };
@@ -63,8 +61,8 @@ fn the_governance_manifest_yields_the_governance_set() -> anyhow::Result<()> {
         "0x0000000000000000000000000000000000000001"
     );
     assert_eq!(
-        a.cctp_sweep_receiver,
-        "0x0000000000000000000000000000000000000002"
+        a.origin_assignment,
+        "0x0000000000000000000000000000000000000005"
     );
     Ok(())
 }
@@ -86,15 +84,14 @@ fn the_payment_manifest_yields_its_pool_and_token() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A governance manifest carries no `PaymentPool` and needs none; one without
-/// the `CctpSweepReceiver` is from before the split and is refused.
+/// A governance manifest that lacks a contract the config names is refused.
 #[test]
-fn a_governance_manifest_without_the_sweep_receiver_is_refused() {
-    let stale = GOVERNANCE_MANIFEST.replace("CctpSweepReceiver", "Removed");
+fn a_governance_manifest_without_a_contract_is_refused() {
+    let stale = GOVERNANCE_MANIFEST.replace("OriginAssignment", "Removed");
     let err = parse_governance_manifest(&stale, 11_155_111, "fixture")
         .unwrap_err()
         .to_string();
-    assert!(err.contains("CctpSweepReceiver"), "{err}");
+    assert!(err.contains("OriginAssignment"), "{err}");
 }
 
 #[test]
@@ -138,7 +135,6 @@ fn every_known_chain_manifest_parses_and_matches() {
             ("content_blacklist", &addrs.content_blacklist),
             ("origin_assignment", &addrs.origin_assignment),
             ("publisher_registry", &addrs.publisher_registry),
-            ("cctp_sweep_receiver", &addrs.cctp_sweep_receiver),
         ] {
             decdn_common::config::parse_contract_address(field, value)
                 .expect("baked contract address must pass the EIP-55 check");

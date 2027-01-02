@@ -55,14 +55,15 @@ use decdn_client::session::{
     PoolOpen, ProxyWarmingParams, PullSite,
 };
 use decdn_client::targets::{
-    OpenOpts, OpenSpec, ResolveConfigFault, holders_or_end, holders_or_none, resolve_target_node,
+    OpenOpts, OpenSpec, ResolveConfigFault, holders_or_none, resolve_or_end, resolve_target_node,
 };
 use decdn_client::unseal::{KeySet, UnsealReader};
 use decdn_client::{
     Connections, CredentialSlot, DownloadTarget, Downloader, Holder, LaneLedgers,
-    NoAffordableSource, NoCache, PeerHealth, PeerStore, PoolContext, PoolReplaced,
-    ProgressCallback, ProgressClock, PullConfig, PullDeadlines, RecoveryGate, ScratchStores,
-    StopPolicy, StreamStores, Streamer, UpstreamRefused, UpstreamVoucherRejected,
+    NoAffordableSource, NoCache, OriginsNote, PeerHealth, PeerStore, PoolContext, PoolReplaced,
+    PriceAboveLimit, ProgressCallback, ProgressClock, PullConfig, PullDeadlines, RecoveryGate,
+    ScratchStores, SourceRole, StopPolicy, StreamStores, Streamer, UpstreamRefused,
+    UpstreamVoucherRejected,
 };
 use decdn_common::cli::{self, common::expand_tilde};
 use decdn_common::config::{FileConfig, load_file_config};
@@ -255,6 +256,12 @@ pub(crate) fn resolve_chain(
         })?;
     let operator_registry =
         super::chain_ctx::parse_nonzero_address(&cb_raw, "operator_registry_address")?;
+    // Optional: without it, a fetch that no node serves asks no origins.
+    let origin_assignment = bc
+        .and_then(|b| b.origin_assignment_address.as_deref())
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| chain_ctx::parse_nonzero_address(raw, "origin_assignment_address"))
+        .transpose()?;
 
     let region = args
         .region
@@ -306,6 +313,7 @@ pub(crate) fn resolve_chain(
                 rpc_url: governance_rpc_url,
                 chain_id: governance_chain_id,
                 operator_registry,
+                origin_assignment,
             },
             payment_pools,
         )?,
@@ -1507,6 +1515,20 @@ impl Payer {
         })
     }
 
+    /// The bytes the payer's fetches paid for since it was made, summed over
+    /// the lanes they share ([`LaneLedgers::paid_bytes`]); zero for a
+    /// keystore payer, whose lanes live only as long as each fetch.
+    pub(crate) fn paid_bytes(&self) -> alloy::primitives::U256 {
+        let zero = alloy::primitives::U256::ZERO;
+        self.ledgers.as_ref().map_or(zero, |ledgers| {
+            ledgers
+                .all()
+                .iter()
+                .map(|ledgers| ledgers.paid_bytes())
+                .fold(zero, alloy::primitives::U256::saturating_add)
+        })
+    }
+
     /// The route of a fetch this payer pays for. A keystore payer on its own
     /// pools prefers each contract `host`'s store records a pool of `owner`
     /// in ([`PoolRoute::for_buyer`]). A delegated payer pays through its
@@ -1696,12 +1718,9 @@ pub(crate) async fn fetch_on(
     // The pool the discovery opens name. A failed chain read starts the
     // fetch with no holder, and the acquire loop's discovery asks again.
     let open_ctx = discovery_pool(host, &signer, &keys, passes.route().first()).await;
-    let start_from = if args.end_without_holder {
-        holders_or_end
-    } else {
-        holders_or_none
-    };
-    let resolved = start_from(match &open_ctx {
+    let asks_origins = chain.config.asks_origins(namespace_id, &discovery);
+    let start = (&chain.config, &chain.site);
+    let resolved = match &open_ctx {
         Ok(ctx) => {
             // A size an earlier fetch on the host proved is the first size,
             // and a pinned node is not opened for it.
@@ -1716,12 +1735,24 @@ pub(crate) async fn fetch_on(
                     max_rate_per_mb: common.max_rate_per_mb,
                 },
             };
-            resolve_target_node(&discovery, (&chain.config, &chain.site), relays, hash, open).await
+            if args.end_without_holder {
+                resolve_or_end(&discovery, start, relays, hash, open).await?
+            } else {
+                holders_or_none(
+                    resolve_target_node(&discovery, start, relays, hash, open).await,
+                    asks_origins,
+                )?
+            }
         }
-        Err(err) => Err(anyhow::anyhow!(
-            "could not name the pool the discovery opens pay from: {err:#}"
-        )),
-    })?;
+        Err(err) => {
+            let err =
+                anyhow::anyhow!("could not name the pool the discovery opens pay from: {err:#}");
+            if args.end_without_holder {
+                return Err(err);
+            }
+            holders_or_none(Err(err), asks_origins)?
+        }
+    };
     timings.mark(Mark::Resolved);
     // Read before the pass loop: the holders' rates as this resolve and the
     // peer store know them, for the estimate the first pass prints.
@@ -1848,12 +1879,11 @@ pub(crate) async fn fetch_on(
         passes.start(pass_pool);
         let holders = sources.holders_from(&resolved);
         if first {
-            timings.set_holders_start(holders.iter().filter(|h| !h.standby).count());
+            let active = holders
+                .iter()
+                .filter(|h| h.role != SourceRole::Standby && h.over_limit.is_none());
+            timings.set_holders_start(active.count());
         }
-        // Set once no pass on another pool follows this one: the pass writes
-        // to a stream, whose bytes cannot be taken back, or the blob itself is
-        // the fault.
-        let last_pass = std::cell::Cell::new(false);
         // A fetch dropped by Ctrl-C queues every lane's vouchers for recording too.
         let on_drop = SettleOnDrop::new(|| sources.persist_watermarks_detached());
         let result = async {
@@ -1888,11 +1918,13 @@ pub(crate) async fn fetch_on(
             if args.unseal.is_some()
                 && let Err(err) = ensure_sealed_size(total_bytes.get())
             {
-                last_pass.set(true);
+                // The blob itself is the fault: no other pool helps.
+                passes.end_here();
                 return Err(err);
             }
             let landed = if streams {
-                last_pass.set(true);
+                // Bytes written to a stream cannot be taken back.
+                passes.end_here();
                 stream_out(
                     &deps,
                     &sources,
@@ -1901,7 +1933,8 @@ pub(crate) async fn fetch_on(
                     hash,
                     total_bytes,
                     stop.clone(),
-                    (common.max_sources, args.read_ahead, args.range, timings),
+                    common,
+                    (args.read_ahead, args.range, timings),
                     args.progress.as_deref(),
                     &mut *sink,
                     stream_cache.as_ref(),
@@ -1920,7 +1953,7 @@ pub(crate) async fn fetch_on(
                         dest: &args.output,
                     },
                     &stop,
-                    (common.max_sources, timings, args.progress.as_deref()),
+                    (common, timings, args.progress.as_deref()),
                 )
                 .await
             };
@@ -1943,7 +1976,7 @@ pub(crate) async fn fetch_on(
         }
         let result = result.map_err(|err| annotate(err, &sources.fault_context()));
         match next_pass(result, &mut replaced, streams) {
-            Some(Err(err)) if !last_pass.get() => match passes.next() {
+            Some(Err(err)) => match passes.next() {
                 // The nodes routed to another pool, and those that refused
                 // this one and named another, are paid in that pool's pass.
                 // A file pass resumes from the store beside the output.
@@ -1957,6 +1990,9 @@ pub(crate) async fn fetch_on(
                     );
                     pass_pool = next;
                     replaced = None;
+                    // The pass that ended can have used up the no-progress
+                    // limit.
+                    stop.clock.tick();
                 }
                 None => return Err(err),
             },
@@ -2106,11 +2142,30 @@ pub(crate) fn annotate_delegated_exhaustion(err: anyhow::Error) -> anyhow::Error
     }
 }
 
-/// Reconnect `err` to what the user can do about it: an underfunded cache
+/// What lets a fetch that has no `OriginAssignment` address
+/// ([`OriginsNote::NotConfigured`]) ask origins.
+pub(crate) const ORIGINS_HINT: &str = "to let a fetch ask the namespace's origins, set \
+     blockchain.origin_assignment_address in the client config";
+
+/// Reconnect `err` to what the user can do about it: origins that no setting
+/// lets the fetch ask ([`ORIGINS_HINT`]), sources that all ask for more than
+/// the price limit ([`PriceAboveLimit`]), an underfunded cache
 /// miss ([`annotate_cache_miss`]), and a pool no
 /// provider's voucher fits — the owner-side remedy on a delegated pool
 /// ([`annotate_delegated_exhaustion`]), else the top-up command.
 pub(crate) fn annotate(err: anyhow::Error, at: &FaultContext) -> anyhow::Error {
+    let err = match err.downcast_ref::<OriginsNote>() {
+        Some(OriginsNote::NotConfigured) => err.context(ORIGINS_HINT),
+        _ => err,
+    };
+    let price = err.downcast_ref::<PriceAboveLimit>().copied();
+    let err = match price {
+        Some(price) => err.context(format!(
+            "to accept this price, run again with --max-rate-per-mb {}",
+            price.lowest_quote
+        )),
+        None => err,
+    };
     let err = match &at.first_lane {
         Some(ctx) => annotate_with(err, ctx),
         None => err,
@@ -2247,9 +2302,9 @@ fn stream_read_ahead(read_ahead: Option<u64>) -> u64 {
 /// spend within one read-ahead window), and a source that faults mid-stream
 /// cools while another carries on, with no re-pull or re-pay.
 ///
-/// `max_sources` is the front lane cap. For stdout, progress draws on stderr,
-/// only when stderr is a terminal; stdout carries nothing but the verified
-/// bytes. The caller persists each lane's voucher watermark after the stream.
+/// `common` names the front lane cap and the speed target. For stdout, progress
+/// draws on stderr, only when stderr is a terminal; stdout carries nothing but
+/// the verified bytes. The caller persists each lane's voucher watermark after the stream.
 /// Returns the verified bytes streamed.
 ///
 /// The stream fills `stream_cache` when the host has one, so the bytes it
@@ -2267,12 +2322,8 @@ async fn stream_out<P>(
     hash: [u8; 32],
     total_bytes: ProvenSize,
     stop: StopPolicy,
-    (max_sources, read_ahead, range, timings): (
-        usize,
-        Option<u64>,
-        Option<(u64, u64)>,
-        &FetchTimings,
-    ),
+    common: &cli::ClientFetchArgs,
+    (read_ahead, range, timings): (Option<u64>, Option<(u64, u64)>, &FetchTimings),
     also: Option<&ProgressCallback>,
     sink: &mut Sink,
     stream_cache: Option<&CacheStores>,
@@ -2282,7 +2333,8 @@ where
     P: alloy::providers::Provider + Clone,
 {
     let pull_config = PullConfig::new()
-        .with_streamer_lane_cap(max_sources.max(1))
+        .with_streamer_lane_cap(common.max_sources.max(1))
+        .with_min_throughput_bps(common.min_throughput_bps)
         .with_read_ahead_bytes(stream_read_ahead(read_ahead));
     let what = (hash, total_bytes, range, stop);
     if let Some(stores) = stream_cache {
@@ -2416,7 +2468,7 @@ fn stream_error(read_err: anyhow::Error, fetch_err: Option<anyhow::Error>) -> an
 }
 
 /// Fetch `hash` to `output` via the [`Downloader`] consumption face (#1848 4c),
-/// striping across `holders` with at most `max_sources` lanes at once (a
+/// striping across `holders` with at most `--max-sources` lanes at once (a
 /// holder discovery adds later can take a free lane), and print the summary
 /// line. The store beside `output` (`<output>.decdn`) stays in place on a
 /// failure for a later resume. A store that holds a lost export of the blob
@@ -2430,7 +2482,11 @@ async fn download_to_file<P>(
     health: Arc<PeerHealth>,
     target: DownloadTarget<'_>,
     stop: &StopPolicy,
-    (max_sources, timings, also): (usize, &FetchTimings, Option<&ProgressCallback>),
+    (common, timings, also): (
+        &cli::ClientFetchArgs,
+        &FetchTimings,
+        Option<&ProgressCallback>,
+    ),
 ) -> anyhow::Result<u64>
 where
     P: alloy::providers::Provider + Clone,
@@ -2449,7 +2505,8 @@ where
         .holders(holders)
         .health(health)
         .recovery(Arc::clone(sources.recovery()))
-        .max_lanes(max_sources)
+        .max_lanes(common.max_sources)
+        .min_throughput_bps(common.min_throughput_bps)
         .max_blob_bytes(deps.max_blob_bytes);
     if let Some(slot) = sources.credentials() {
         downloader = downloader.credentials(slot);
@@ -2772,7 +2829,8 @@ pub(crate) async fn resolve_delegation(
              payment pool the capability was signed for (--pool, or \
              blockchain.payment_chains)"
         )
-    })?;
+    })?
+    .deployment;
     Ok(Some(Delegation { grant, pool }))
 }
 

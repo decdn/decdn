@@ -176,3 +176,41 @@ fn governance_and_pool_flags_parse_apart() {
 fn pool_rpc_url_requires_pool() {
     assert!(TestCli::try_parse_from(["test", "--pool-rpc-url", "http://pay"]).is_err());
 }
+
+/// A fetch has a price limit unless its user sets another: 20 by default. Zero
+/// does not turn it off, and the error names the value that does.
+#[test]
+fn a_price_limit_is_set_by_default_and_has_no_off_value() {
+    assert_eq!(parse(&[]).max_rate_per_mb, 20);
+    for set in ["1", "21", "1000"] {
+        let parsed = parse(&["--max-rate-per-mb", set]).max_rate_per_mb;
+        assert_eq!(parsed.to_string(), set);
+    }
+    for refused in ["0", "1001", "-1", "ten"] {
+        let flag = format!("--max-rate-per-mb={refused}");
+        let err = TestCli::try_parse_from(["test", &flag]).err();
+        assert!(err.is_some(), "{refused}");
+    }
+    let err = TestCli::try_parse_from(["test", "--max-rate-per-mb", "0"]).err();
+    let said = err.map_or_default(|e| e.to_string());
+    assert!(
+        said.contains("0 is not a price limit: use 1 to 1000"),
+        "{said}"
+    );
+    assert!(said.contains("1000 accepts any price"), "{said}");
+}
+
+/// No speed target is set by default, and 0 is not one.
+#[test]
+fn a_speed_target_is_optional_and_at_least_1() {
+    assert_eq!(parse(&[]).min_throughput_bps, None);
+    let set = parse(&["--min-throughput-bps", "1"]).min_throughput_bps;
+    assert_eq!(set, std::num::NonZeroU64::new(1));
+    for refused in ["0", "-1", "1.5", "fast"] {
+        let flag = format!("--min-throughput-bps={refused}");
+        assert!(
+            TestCli::try_parse_from(["test", &flag]).is_err(),
+            "{refused}"
+        );
+    }
+}

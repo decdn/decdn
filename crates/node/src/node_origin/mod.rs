@@ -1823,19 +1823,20 @@ impl PullMiss {
             // Every other cause is either about the peer (`Refused`, `Stalled`,
             // `RateLimited`, `Corruption`, `Unreachable`), about OUR configuration of
             // what we will accept from it (`Oversize`, `RateCeiling`, `OfferRefused`,
-            // `OurDeadline`), about one lane to one provider (the two voucher arms), or
-            // names no source (`Stopped`, `LaneBuild`). `TimestampRejected` is usually
-            // this node's clock, but a wrong clock does not make a `NotFound` false: it
-            // says nothing about the content. None of them is evidence that THIS node
-            // is broken for every client and every blob, so none earns a `Declined`: a
-            // node with one wedged lane is still a healthy node that simply cannot
-            // serve this blob right now.
+            // `OurDeadline`, `BelowTarget`), about one lane to one provider (the two
+            // voucher arms), or names no source (`Stopped`, `LaneBuild`).
+            // `TimestampRejected` is usually this node's clock, but a wrong clock does
+            // not make a `NotFound` false: it says nothing about the content. None of
+            // them is evidence that THIS node is broken for every client and every blob,
+            // so none earns a `Declined`: a node with one wedged lane is still a
+            // healthy node that simply cannot serve this blob right now.
             Cause::Stopped
             | Cause::LaneBuild
             | Cause::Oversize
             | Cause::RateCeiling
             | Cause::OfferRefused
             | Cause::OurDeadline
+            | Cause::BelowTarget
             | Cause::Stalled
             | Cause::RateLimited
             | Cause::TimestampRejected
@@ -1881,8 +1882,7 @@ impl PullMiss {
 /// The rate ceiling of a lane to `candidate`: its discovery quote, which
 /// [`open_candidate`] admits only at or below the node's buy ceiling
 /// (ADR 041). A later stream of the lane that quotes above it is refused
-/// before paying. The quote binds even at a buy ceiling of `0`, which
-/// [`decdn_client::RateCeiling`] alone reads as "none".
+/// before paying.
 fn lane_rate_ceiling(deps: &NodeOriginDeps, candidate: &Candidate) -> decdn_client::RateCeiling {
     decdn_client::RateCeiling::quoted(deps.config.max_rate_per_mb, candidate.rate_per_mb)
 }
@@ -2315,7 +2315,9 @@ fn classify_pull_failure(
         // silent one its permanent free lunch, without broadcasting a judgement about either.
         // That neutrality is what lets it be applied to a verdict we cannot attribute: we
         // are not saying the peer is bad, only that we will not keep waiting on it.
-        Cause::OurDeadline => {
+        // A miss pull sets no speed target (`AcquireEnv::min_throughput_bps`), so
+        // `BelowTarget` never reaches it; it is this side's own limit too.
+        Cause::OurDeadline | Cause::BelowTarget => {
             deps.metrics.node_pull_timeout();
             suppress(Some(REFUSAL_SUPPRESSION_TTL));
             debug!(%provider_addr, error = %err, "node-origin: pull hit our local deadline; suppressing briefly, not tarring upstream reputation");

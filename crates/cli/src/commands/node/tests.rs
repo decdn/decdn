@@ -222,7 +222,7 @@ fn is_admin_closed_transport_error_matches_close_like_kinds() {
 
 /// `is_connection_refused` keeps the original narrow semantics
 /// — only `ConnectionRefused` matches. Used by the non-wait
-/// `classify_client_error` path; the wider helper is only for
+/// [`AdminConn::error`] path; the wider helper is only for
 /// the `--wait` poll loop.
 #[test]
 fn is_connection_refused_only_matches_refused() {
@@ -1154,8 +1154,7 @@ mod earnings {
         }
     }
 
-    /// Each pool gets a line: what its settlements paid and the protocol
-    /// share waiting for `decdn node sweep`.
+    /// Each pool gets a line: what its settlements paid.
     #[test]
     fn write_earnings_renders_one_line_per_pool() {
         let mut resp = response();
@@ -1163,40 +1162,22 @@ mod earnings {
             decdn_common::admin::PoolEarnings {
                 pool: "eip155:84532:0xb0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0".to_owned(),
                 settled: period(COVERED_FROM, 600_000, 2),
-                protocol_share: Some(decdn_common::admin::ProtocolShare {
-                    pending_micro_usdc: 1_500_000,
-                }),
             },
             decdn_common::admin::PoolEarnings {
                 pool: "eip155:421614:0xc0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0".to_owned(),
                 settled: period(COVERED_FROM, 0, 0),
-                protocol_share: None,
-            },
-            decdn_common::admin::PoolEarnings {
-                pool: "eip155:8453:0xd0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0".to_owned(),
-                settled: period(COVERED_FROM, 0, 0),
-                protocol_share: Some(decdn_common::admin::ProtocolShare {
-                    pending_micro_usdc: 0,
-                }),
             },
         ];
         let s = render(&resp);
         let lines: Vec<&str> = s.lines().collect();
-        let first = lines.get(7).copied().unwrap_or_default();
-        assert!(
-            first.starts_with("pool eip155:84532:0xb0b0")
-                && first.contains("net 0.600000 USDC")
-                && first.contains("gross 1.000000 USDC")
-                && first.contains("protocol share 1.500000 USDC pending")
-                && first.contains("ready: decdn node sweep"),
-            "{first}"
-        );
-        let second = lines.get(8).copied().unwrap_or_default();
-        assert!(second.contains("protocol share unknown"), "{second}");
-        let third = lines.get(9).copied().unwrap_or_default();
-        assert!(
-            third.ends_with("protocol share 0.000000 USDC pending"),
-            "an empty share has nothing to sweep: {third}"
+        assert_eq!(
+            lines.get(7..).unwrap_or_default(),
+            [
+                "pool eip155:84532:0xb0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0: \
+                 net 0.600000 USDC, gross 1.000000 USDC over 2 settlements",
+                "pool eip155:421614:0xc0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0: \
+                 net 0.000000 USDC, gross 0.000000 USDC over 0 settlements",
+            ]
         );
     }
 
@@ -1396,7 +1377,13 @@ mod earnings {
             "settlement ledger load failed: corrupt record at block 7 log 2",
             None::<()>,
         ));
-        let reason = earnings_unavailable_reason("http://127.0.0.1:9191", 2_000, err);
+        let admin = AdminConn::dial(
+            "http://127.0.0.1:9191".to_owned(),
+            Duration::from_secs(2),
+            TokenSource::Env(None),
+        )
+        .expect("a client for a valid URL");
+        let reason = earnings_unavailable_reason(&admin, err);
         assert_eq!(
             reason,
             "admin at http://127.0.0.1:9191 returned JSON-RPC error -32010: \
@@ -1407,11 +1394,7 @@ mod earnings {
             earnings_summary_line(&EarningsLine::Unavailable(reason.clone())),
             format!("earnings=unavailable reason={reason:?}")
         );
-        let timeout = earnings_unavailable_reason(
-            "http://127.0.0.1:9191",
-            2_000,
-            JsonRpcClientError::RequestTimeout,
-        );
+        let timeout = earnings_unavailable_reason(&admin, JsonRpcClientError::RequestTimeout);
         assert!(
             timeout.starts_with("admin at http://127.0.0.1:9191 did not respond within 2000ms"),
             "{timeout}"
@@ -1430,7 +1413,7 @@ mod earnings {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
         std::fs::write(&path, format!("[observability]\nadmin_port = {port}\n"))?;
-        let reason = earned_so_far(Some(&path), Duration::from_millis(200))
+        let reason = earned_so_far(Some(&path), dir.path(), Duration::from_millis(200))
             .await
             .expect_err("a daemon that does not answer is reported");
         assert!(
@@ -1441,7 +1424,7 @@ mod earnings {
         );
         // Nothing listens on the port once the listener is gone.
         drop(listener);
-        let silent = earned_so_far(Some(&path), Duration::from_millis(200)).await;
+        let silent = earned_so_far(Some(&path), dir.path(), Duration::from_millis(200)).await;
         assert!(matches!(silent, Ok(None)), "{silent:?}");
         Ok(())
     }

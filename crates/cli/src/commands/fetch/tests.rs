@@ -24,13 +24,14 @@ fn common() -> cli::ClientFetchArgs {
         proxy_warming_rtt_threshold_ms: 150,
         proxy_warming_margin_ms: 30,
         max_sources: 4,
+        min_throughput_bps: None,
         give_up_after_secs: None,
         keystore: None,
         keystore_password_file: None,
         data_dir: Some(PathBuf::from("/tmp/d")),
         working_deposit_micro_usdc: None,
         max_blob_mb: Some(1024),
-        max_rate_per_mb: 0,
+        max_rate_per_mb: decdn_common::config::DEFAULT_MAX_RATE_PER_MB,
         pay_ahead_cap: 640,
         pay_ahead_divisor: 2,
         loss_weight: 20,
@@ -66,6 +67,34 @@ fn keystore_password_file_flows_through_and_defaults_to_none() {
     assert_eq!(
         resolve_chain(&a, &file).unwrap().keystore_password_file,
         Some(PathBuf::from("/abs/pw.txt"))
+    );
+}
+
+/// The origin fallback reads the config's `OriginAssignment`. It is optional:
+/// absent or empty leaves the fallback out, and a zero address is refused.
+#[test]
+fn the_origin_assignment_address_is_optional() {
+    let resolved = |line: &str| {
+        let file = config(&format!(
+            "[blockchain]\nrpc_url = \"http://config:8545\"\n\
+             payment_chains = [{{ rpc_url = \"http://config:8545\", payment_pools = [\"0x3333333333333333333333333333333333333333\"] }}]\n\
+             operator_registry_address = \"0x4444444444444444444444444444444444444444\"\n{line}\n"
+        ));
+        resolve_chain(&common(), &file).map(|r| r.config.governance.origin_assignment)
+    };
+    assert_eq!(resolved("").unwrap(), None);
+    assert_eq!(resolved("origin_assignment_address = \"\"").unwrap(), None);
+    assert_eq!(
+        resolved("origin_assignment_address = \"0x5555555555555555555555555555555555555555\"")
+            .unwrap(),
+        Some(Address::repeat_byte(0x55))
+    );
+    let zero =
+        resolved("origin_assignment_address = \"0x0000000000000000000000000000000000000000\"");
+    assert!(
+        zero.unwrap_err()
+            .to_string()
+            .contains("origin_assignment_address")
     );
 }
 
@@ -738,6 +767,29 @@ fn a_wallet_short_of_usdc_is_not_told_to_raise_the_working_deposit() {
     let hinted = format!("{:#}", with_top_up_hint(err, Some(pool)));
     assert!(hinted.contains("decdn pool top-up --pool-id"), "{hinted}");
     assert!(!hinted.contains("working-deposit"), "{hinted}");
+}
+
+/// A fetch that only the price limit stops names the flag and the value that
+/// lets it go on, whoever pays.
+#[test]
+fn a_price_above_the_limit_names_the_flag_that_accepts_it() {
+    for delegated in [false, true] {
+        let at = FaultContext {
+            first_lane: None,
+            pool_id: None,
+            delegated,
+        };
+        let price = PriceAboveLimit {
+            lowest_quote: 21,
+            limit: 20,
+        };
+        let err = annotate(anyhow::anyhow!("nobody").context(price), &at);
+        assert!(err.downcast_ref::<PriceAboveLimit>().is_some());
+        let hinted = format!("{err:#}");
+        assert!(hinted.contains("--max-rate-per-mb 21"), "{hinted}");
+        assert!(hinted.contains("the lowest price seen is 21"), "{hinted}");
+        assert!(hinted.contains("max_rate_per_mb is 20"), "{hinted}");
+    }
 }
 
 /// A delegated command that no node serves is sent to the pool owner. It can

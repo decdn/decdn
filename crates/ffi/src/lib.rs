@@ -23,6 +23,7 @@
 //! ```
 
 use std::fmt::Display;
+use std::num::NonZeroU64;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -31,7 +32,9 @@ use alloy::signers::local::PrivateKeySigner;
 use decdn_client::bundle::{BlobPart, BlobRead};
 use decdn_client::session::{ChainConfig, GovernanceChain, PaymentPoolChain};
 use decdn_client::uri::{DecdnUri, UriTarget};
-use decdn_common::config::DEFAULT_BUYER_WORKING_DEPOSIT_MICRO_USDC;
+use decdn_common::config::{
+    DEFAULT_BUYER_WORKING_DEPOSIT_MICRO_USDC, DEFAULT_MAX_RATE_PER_MB, check_max_rate_per_mb,
+};
 use decdn_incentive::{CapabilityGrant, Deployment, SignedCapability};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -81,9 +84,22 @@ pub struct ClientConfig {
     /// The iroh relays to dial nodes through. Empty uses iroh's own.
     #[uniffi(default = [])]
     pub relay_urls: Vec<String>,
-    /// The most to pay a node for a MiB, in micro-USDC. `0` sets no limit.
-    #[uniffi(default = 0)]
-    pub max_rate_per_mb: u64,
+    /// The most to pay a node for a MiB, in micro-USDC, from 1 to 1000. `None`
+    /// is 20, about 0.019 USDC for a GB and twice the default price of a node.
+    /// 1000 accepts any price. Content that every node sells for more fails
+    /// with [`GetError::PriceLimit`]. A file of a bundle that every node sells
+    /// for more is one of [`GetError::Files`], with the price in its reason.
+    #[uniffi(default = None)]
+    pub max_rate_per_mb: Option<u64>,
+    /// The slowest node to stay with, in bytes of content per second. 0 is an
+    /// error. When only one node still delivers, its last 30 seconds were below
+    /// this, and another one can take over, the rest of the content moves to
+    /// that one. A standby node or an origin takes over only once the slow node
+    /// was alone for 30 seconds. Each node gives way at most once per attempt at
+    /// a blob. In a bundle this applies only while the whole download is below
+    /// the value. `None` stays with a slow node that is alone.
+    #[uniffi(default = None)]
+    pub min_throughput_bps: Option<u64>,
     /// What a download that pays with [`Funds::Own`] deposits into its key's
     /// pool, in micro-USDC. `None` is 10 USDC. It tops the pool up to this as
     /// it spends, so this limits no download's cost. Keep it at least 1.25
@@ -92,6 +108,12 @@ pub struct ClientConfig {
     /// under a fifth of this deposit is not topped up.
     #[uniffi(default = None)]
     pub deposit: Option<u64>,
+    /// The address of the `OriginAssignment` contract, on the chain the nodes
+    /// are registered on. With it, a download whose URI names a namespace
+    /// asks that namespace's origins once no node serves it. `None` leaves
+    /// that fallback out.
+    #[uniffi(default = None)]
+    pub origin_assignment: Option<String>,
 }
 
 impl TryFrom<ClientConfig> for Settings {
@@ -107,6 +129,11 @@ impl TryFrom<ClientConfig> for Settings {
                 rpc_url: config.governance_rpc_url,
                 chain_id: config.governance_chain_id,
                 operator_registry: parse("operator_registry", &config.operator_registry)?,
+                origin_assignment: config
+                    .origin_assignment
+                    .as_deref()
+                    .map(|address| parse("origin_assignment", address))
+                    .transpose()?,
             },
             vec![PaymentPoolChain {
                 rpc_url: config.payment_rpc_url,
@@ -126,7 +153,22 @@ impl TryFrom<ClientConfig> for Settings {
                 .iter()
                 .map(|url| parse("relay_urls", url))
                 .collect::<Result<_, _>>()?,
-            max_rate_per_mb: config.max_rate_per_mb,
+            max_rate_per_mb: config
+                .max_rate_per_mb
+                .map_or(Ok(DEFAULT_MAX_RATE_PER_MB), |rate| {
+                    check_max_rate_per_mb(rate).map_err(|why| invalid("max_rate_per_mb", why))
+                })?,
+            min_throughput_bps: config
+                .min_throughput_bps
+                .map(|target| {
+                    NonZeroU64::new(target).ok_or_else(|| {
+                        invalid(
+                            "min_throughput_bps",
+                            "0 is not a speed; leave it out to keep a slow node",
+                        )
+                    })
+                })
+                .transpose()?,
             deposit: U256::from(
                 config
                     .deposit
@@ -233,6 +275,20 @@ pub enum GetError {
     OwnFunds {
         /// What the key lacks.
         reason: String,
+    },
+    /// Every node and origin that has the content asks for more than
+    /// [`ClientConfig::max_rate_per_mb`]. A client with a higher limit resumes
+    /// the download. A bundle fails with it only for its list of files: a file is
+    /// one of [`Self::Files`].
+    #[error("{reason}")]
+    PriceLimit {
+        /// The lowest price seen, the limit, and why other nodes did not serve.
+        reason: String,
+        /// The lowest price seen for a MiB, in micro-USDC. A limit of this much
+        /// accepts it.
+        lowest_quote: u64,
+        /// The client's limit for a MiB, in micro-USDC.
+        limit: u64,
     },
     /// No byte arrived for 10 minutes, as when no node has the content.
     /// Starting the download again resumes it, and the next read of a reader

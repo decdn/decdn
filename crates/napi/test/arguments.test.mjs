@@ -52,6 +52,7 @@ test("a count is a whole number", async (t) => {
     "governanceChainId",
     "paymentChainId",
     "maxRatePerMb",
+    "minThroughputBps",
     "deposit",
   ]) {
     for (const value of [NaN, -1, 1.5, Infinity, 2 ** 53]) {
@@ -60,7 +61,7 @@ test("a count is a whole number", async (t) => {
         invalid(new RegExp(`^${name}: .+ is not a whole number`)),
       );
     }
-    // `null` must not pass for a setting left out: no `maxRatePerMb` is no limit.
+    // `null` must not pass for a setting left out, which takes its default.
     for (const value of ["1", null]) {
       await assert.rejects(
         Client.open({ ...settings, [name]: value }),
@@ -70,11 +71,23 @@ test("a count is a whole number", async (t) => {
   }
 });
 
-test("no limit on the price is no setting, and not 0", async (t) => {
+test("a price limit is a price a node can ask for", async (t) => {
+  const settings = nowhere(join(scratch(t), "client"));
+  for (const limit of [0, 1001]) {
+    await assert.rejects(
+      Client.open({ ...settings, maxRatePerMb: limit }),
+      invalid(new RegExp(`^maxRatePerMb: ${limit} is not a price limit`)),
+    );
+  }
+});
+
+test("a speed target of 0 is refused", async (t) => {
   const settings = nowhere(join(scratch(t), "client"));
   await assert.rejects(
-    Client.open({ ...settings, maxRatePerMb: 0 }),
-    invalid(/^maxRatePerMb: 0 is no limit/),
+    Client.open({ ...settings, minThroughputBps: 0 }),
+    invalid(
+      /^minThroughputBps: 0 is not a speed; leave it out to keep a slow node$/,
+    ),
   );
 });
 
@@ -94,6 +107,10 @@ test("a setting that is missing or misspelt is named", async (t) => {
   await assert.rejects(
     Client.open({ ...settings, paymentPool: "0x1" }),
     invalid(/^paymentPool: /),
+  );
+  await assert.rejects(
+    Client.open({ ...settings, originAssignment: "0x1" }),
+    invalid(/^originAssignment: /),
   );
   await assert.rejects(
     Client.open({ ...settings, relayUrls: ["nope"] }),
@@ -172,8 +189,13 @@ test("an option that does nothing is refused", async (t) => {
     stream: (options) => client.stream(URI, options),
   };
   for (const [name, start] of Object.entries(starts)) {
-    // A `maxRatePerMb` here would be no limit.
-    for (const option of ["maxRatePerMb", "deposit", "readahead"]) {
+    // A `maxRatePerMb` here would limit nothing.
+    for (const option of [
+      "maxRatePerMb",
+      "minThroughputBps",
+      "deposit",
+      "readahead",
+    ]) {
       const message = new RegExp(`^${option}: no such option$`);
       assert.throws(() => start({ ...pays, [option]: 1 }), invalid(message));
       const defaults = Object.create({ [option]: 1 });

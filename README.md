@@ -141,8 +141,8 @@ newer release exists; `[self_update] check = false` in `node.toml` or
 
 The `decdn-node` image runs the daemon and also carries the CLI, so
 `docker exec <container> decdn node status` reaches the daemon's local admin
-port. The `decdn` image runs the CLI. Mount your key directory and a working
-directory:
+port, as the user that can read the daemon's admin token. The `decdn` image runs
+the CLI. Mount your key directory and a working directory:
 
 ```bash
 docker run --rm -it -v ~/.decdn:/home/decdn/.decdn -v "$PWD":/work -w /work \
@@ -242,7 +242,8 @@ nearest first, cancelling the rest. When none holds it, `get` tries
 participating non-holders nearest first. When a node holds it but no holder can serve, `get`
 uses the non-holders too, one at a time. Each fills the miss from its own origin, or from a peer
 if it has pull-through on. A node with neither answers not-found, and `get` moves to
-the next. One pool pays every provider, so there is no per-provider setup. Use
+the next. When no node serves a blob whose link names a namespace, `get` asks that
+namespace's origins, if `blockchain.origin_assignment_address` is set. One pool pays every provider, so there is no per-provider setup. Use
 `decdn pool {…}` to inspect, close, or reclaim a pool.
 
 </details>
@@ -265,6 +266,17 @@ decdn node health            # then: node status, node lanes, node earnings, nod
 `setup` generates the node key and keystore when neither exists, shows the operator terms,
 declares the capacity, funds the first deposit (26 epochs by default), registers the node,
 and prints a go/no-go summary ([ADR 019](adr/019-node-onboarding.md)).
+
+Run the `decdn node` commands that ask the daemon as the daemon's user: they read its admin
+token from `admin.token` in its data directory. They look for that directory in
+`DECDN_DATA_DIR`, then in `identity.data_dir` of the config (`--config`, else
+`~/.decdn/node.toml`), then in `~/.decdn` of the user who runs the command. They cannot see
+the `--data-dir` flag of a running `decdn-node run`. As root, or for a daemon started with
+that flag, set `DECDN_DATA_DIR` to the daemon's data directory, or pass the `--config` that
+names it. Where the file cannot be read, as through a tunnel or a port-forward, set
+`DECDN_ADMIN_TOKEN` to what it holds. An admin URL with any address other than `127.0.0.1` or
+`localhost` gets only the token of that variable. The token is new at each start of the daemon
+([Binaries § Admin surface](adr/appendix-binaries.md#admin-surface)).
 
 <details>
 <summary><b>Deposit, pull-through, IPv6, and serving your own content</b></summary>
@@ -406,9 +418,9 @@ The global `--config <path>` selects the config file, and every `decdn-node run`
 reads a `DECDN_*` environment variable (`decdn-node run --help`). Every chain endpoint and
 contract address comes from the config file, and each command also accepts it as a flag
 (`--rpc-url`, `--*-address`). The payment commands (`get`, `gateway`, `pool`, `node
-earnings`, `node sweep`, `node receive-sweeps`) name the governance chain with
-`--governance-rpc-url` / `--governance-chain-id` and one `PaymentPool` with
-`--pool eip155:<chainId>:<address>` and `--pool-rpc-url`. Operator terms accepted at registration live in
+earnings`) name the governance chain with `--governance-rpc-url` / `--governance-chain-id` and
+one `PaymentPool` with `--pool eip155:<chainId>:<address>` and `--pool-rpc-url`. Operator terms
+accepted at registration live in
 [`crates/cli/TERMS.md`](crates/cli/TERMS.md), embedded verbatim in the CLI.
 
 </details>
@@ -468,7 +480,7 @@ how they interact.
 | Area | Design | ADRs |
 |------|--------|------|
 | Content | Blobs are BLAKE3-addressed, and the receiver verifies every byte. The hash is a Merkle root, so any byte range verifies on its own, which makes resume and multi-source fetch safe. Publishers may encrypt content before upload; key distribution stays outside the protocol. | [002](adr/002-content-addressing.md), [038](adr/038-bao-verified-range-streaming.md) |
-| Discovery | Clients never query the DHT: they pick participating nodes from their peer store or the `OperatorRegistry` by measured RTT. Nodes find holders for a cache miss through the `cdn/dht/v1` Kademlia DHT; for a namespaced request, the on-chain origin set is the directory of last resort. Latency-driven proxy warming creates regional copies where demand is. | [012](adr/012-client.md), [022](adr/022-content-discovery.md), [037](adr/037-regional-proxy-warming.md) |
+| Discovery | Clients never query the DHT: they pick participating nodes from their peer store or the `OperatorRegistry` by measured RTT, and ask a namespace's origins when no node serves. Nodes find holders for a cache miss through the `cdn/dht/v1` Kademlia DHT; for a namespaced request, the on-chain origin set is the directory of last resort. Latency-driven proxy warming creates regional copies where demand is. | [012](adr/012-client.md), [022](adr/022-content-discovery.md), [037](adr/037-regional-proxy-warming.md) |
 | Delivery | A large fetch spreads disjoint byte ranges across several holders, at most one per operator, and reassigns ranges as sources finish or stall. Cache admission and eviction are node-local. On a cache miss a node pays an upstream no more than it charges, unless its operator sets a higher limit. | [039](adr/039-multi-source-parallel-fetch.md), [040](adr/040-cache-policy.md), [041](adr/041-refuse-to-serve.md) |
 | Payments | A client funds one shared `PaymentPool` and pays each provider with cumulative off-chain vouchers. Only the provider redeems its own vouchers, so a pool owner's close cannot understate what a node earned. A close starts a grace window in which nodes keep redeeming, and each node's periodic sweep redeems well inside it. | [003](adr/003-payments.md) |
 | Tokenomics | USDC pays for bytes: the operator keeps 90% of each redemption, and the 10% fee goes in full to the fee recipient. Each epoch, an operator burns `max(declaredMbps, floor) × k × totalSupply` TOKEN from its deposit, so TOKEN supply only falls. Participation (a paid epoch) gates the DHT and vote weight. Governance moves `k` by at most 50% down or 20% up per epoch. Origins register free. | [026](adr/026-tokenomics.md), [042](adr/042-participation-and-capacity-burn.md), [016](adr/016-contract-interactions.md) |

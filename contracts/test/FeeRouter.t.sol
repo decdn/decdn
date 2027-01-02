@@ -27,12 +27,11 @@ contract FeeRouterTest is Test {
     FeeRouter internal router;
 
     address internal admin = address(0xA11CE);
-    address internal adapter = address(0xCAFE);
     address internal stranger = address(0xB0B);
     address internal recipient = address(0xD7);
     address internal gov = address(0x60F);
 
-    event Deposited(address indexed depositor, uint256 amount);
+    event Forwarded(address indexed recipient, uint256 amount);
     event FeeRecipientUpdated(address indexed oldAddr, address indexed newAddr);
 
     function setUp() public {
@@ -43,15 +42,16 @@ contract FeeRouterTest is Test {
         router.grantRole(router.FOUNDATION_ROLE(), admin);
         router.grantRole(router.GOVERNANCE_ROLE(), gov);
         vm.stopPrank();
-
-        usdc.transfer(adapter, 1_000_000e6);
-        vm.prank(adapter);
-        usdc.approve(address(router), type(uint256).max);
     }
 
-    function _deposit(uint256 amount) internal {
-        vm.prank(adapter);
-        router.deposit(amount);
+    /// @dev USDC arrives the way a bridge mint does: with no call to the router.
+    function _arrive(uint256 amount) internal {
+        usdc.transfer(address(router), amount);
+    }
+
+    function _forward() internal {
+        vm.prank(stranger);
+        router.forward();
     }
 
     function _expectMissingRole(address caller, bytes32 role) internal {
@@ -80,60 +80,65 @@ contract FeeRouterTest is Test {
     }
 
     // -----------------------------------------------------------------
-    // deposit
+    // forward
     // -----------------------------------------------------------------
 
-    function test_deposit_wholeAmountLandsAtRecipient() public {
-        _deposit(100e6);
+    function test_forward_anyCallerPaysTheWholeBalanceToTheRecipient() public {
+        _arrive(100e6);
+        _forward();
         assertEq(usdc.balanceOf(recipient), 100e6, "recipient paid");
-        assertEq(usdc.balanceOf(address(router)), 0, "router holds nothing");
-        assertEq(usdc.balanceOf(adapter), 1_000_000e6 - 100e6, "depositor debited");
+        assertEq(usdc.balanceOf(address(router)), 0, "router is empty");
+        assertEq(usdc.balanceOf(stranger), 0, "caller gets nothing");
     }
 
-    function test_deposit_dustLandsAtRecipient() public {
-        _deposit(1);
+    function test_forward_dustLandsAtRecipient() public {
+        _arrive(1);
+        _forward();
         assertEq(usdc.balanceOf(recipient), 1);
         assertEq(usdc.balanceOf(address(router)), 0);
     }
 
-    function test_deposit_emitsDeposited() public {
+    function test_forward_paysSeveralArrivalsAtOnce() public {
+        _arrive(25e6);
+        _arrive(40_000_001);
+        _arrive(3);
+        _forward();
+        assertEq(usdc.balanceOf(recipient), 65_000_004);
+    }
+
+    function test_forward_emitsForwarded() public {
+        _arrive(7e6);
         vm.expectEmit(true, false, false, true, address(router));
-        emit Deposited(adapter, 7e6);
-        _deposit(7e6);
+        emit Forwarded(recipient, 7e6);
+        _forward();
     }
 
-    function test_deposit_anyCallerPaysTheRecipientAndNothingElseChanges() public {
-        usdc.transfer(stranger, 50e6);
-        vm.startPrank(stranger);
-        usdc.approve(address(router), type(uint256).max);
-        router.deposit(50e6);
-        vm.stopPrank();
-
-        assertEq(usdc.balanceOf(recipient), 50e6);
-        assertEq(usdc.balanceOf(stranger), 0);
-        assertEq(usdc.balanceOf(address(router)), 0);
-    }
-
-    function test_deposit_revertsOnZeroAmount() public {
-        vm.prank(adapter);
+    function test_forward_revertsOnZeroBalance() public {
         vm.expectRevert(FeeRouter.ZeroAmount.selector);
-        router.deposit(0);
+        router.forward();
+
+        _arrive(1e6);
+        _forward();
+        vm.expectRevert(FeeRouter.ZeroAmount.selector);
+        router.forward();
     }
 
-    function test_deposit_revertsWhenPaused() public {
+    /// USDC still arrives while the router is paused, and waits for the unpause.
+    function test_forward_waitsOutAPause() public {
         bytes32 pauserRole = router.PAUSER_ROLE();
         vm.startPrank(admin);
         router.grantRole(pauserRole, admin);
         router.pause();
         vm.stopPrank();
 
-        vm.prank(adapter);
+        _arrive(1e6);
         vm.expectRevert(Pausable.EnforcedPause.selector);
-        router.deposit(1e6);
+        router.forward();
+        assertEq(usdc.balanceOf(address(router)), 1e6, "held");
 
         vm.prank(admin);
         router.unpause();
-        _deposit(1e6);
+        _forward();
         assertEq(usdc.balanceOf(recipient), 1e6);
     }
 
@@ -141,15 +146,16 @@ contract FeeRouterTest is Test {
     // setFeeRecipient
     // -----------------------------------------------------------------
 
-    function test_setFeeRecipient_redirectsDeposits() public {
+    function test_setFeeRecipient_redirectsTheUnforwardedBalance() public {
         address next = address(0xFEE);
+        _arrive(5e6);
         vm.expectEmit(true, true, false, false, address(router));
         emit FeeRecipientUpdated(recipient, next);
         vm.prank(admin);
         router.setFeeRecipient(next);
         assertEq(router.feeRecipient(), next);
 
-        _deposit(5e6);
+        _forward();
         assertEq(usdc.balanceOf(next), 5e6, "new recipient paid");
         assertEq(usdc.balanceOf(recipient), 0, "old recipient unpaid");
     }

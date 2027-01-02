@@ -7,9 +7,10 @@ import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.s
 import { ITokenMessengerV2, IMessageTransmitterV2 } from "../src/interfaces/ICctpV2.sol";
 
 /// @title LoopbackCctp
-/// @notice TESTNET / LOCAL ONLY. Both CCTP V2 sides on one chain, for a local
-///         deployment where the governance chain and the payment chain are the
-///         same chain. `depositForBurnWithHook` escrows the USDC and emits
+/// @notice LOCAL ONLY. Both CCTP V2 sides on one chain, for a local deployment
+///         where the governance chain and the payment chain are the same chain.
+///         Circle's CCTP refuses a burn to its own chain, so a deployment with
+///         real CCTP puts the two on different chains. `depositForBurn` escrows the USDC and emits
 ///         `MessageSent` with a message in Circle's `MessageV2` /
 ///         `BurnMessageV2` layout; `receiveMessage` checks `destinationCaller`
 ///         and the nonce, accepts any non-empty attestation, and releases
@@ -41,15 +42,14 @@ contract LoopbackCctp is ITokenMessengerV2, IMessageTransmitterV2 {
     }
 
     /// @inheritdoc ITokenMessengerV2
-    function depositForBurnWithHook(
+    function depositForBurn(
         uint256 amount,
         uint32 destinationDomain,
         bytes32 mintRecipient,
         address burnToken,
         bytes32 destinationCaller,
         uint256 maxFee,
-        uint32 minFinalityThreshold,
-        bytes calldata hookData
+        uint32 minFinalityThreshold
     ) external {
         require(destinationDomain == localDomain, "LoopbackCctp: other domain");
         require(amount != 0 && maxFee < amount, "LoopbackCctp: bad amount");
@@ -63,8 +63,7 @@ contract LoopbackCctp is ITokenMessengerV2, IMessageTransmitterV2 {
             bytes32(uint256(uint160(msg.sender))),
             maxFee,
             uint256(0),
-            uint256(0),
-            hookData
+            uint256(0)
         );
         emit MessageSent(
             abi.encodePacked(

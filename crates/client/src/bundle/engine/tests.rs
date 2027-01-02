@@ -3550,16 +3550,66 @@ fn a_standby_is_no_payable_holder() {
         coverage: None,
         rank: 1.0,
         discovered_holder: !standby,
-        standby,
+        role: if standby {
+            crate::SourceRole::Standby
+        } else {
+            crate::SourceRole::Node
+        },
+        over_limit: None,
     };
-    let paid = |holders: Vec<crate::Holder>, elsewhere: bool| {
-        super::payable(holders, || elsewhere)
+    let in_pass = |last: bool, holders: Vec<crate::Holder>, elsewhere: bool| {
+        super::payable(holders, last, || elsewhere)
             .map(|paid| paid.len())
             .ok()
     };
+    let paid = |holders, elsewhere| in_pass(false, holders, elsewhere);
     assert_eq!(paid(vec![], true), None);
     assert_eq!(paid(vec![holder(true), holder(true)], true), None);
     assert_eq!(paid(vec![holder(true), holder(false)], true), Some(2));
+    // Neither does a node above the price limit.
+    let dear = || crate::Holder {
+        over_limit: Some(crate::PriceAboveLimit {
+            lowest_quote: 21,
+            limit: 20,
+        }),
+        ..holder(false)
+    };
+    assert_eq!(paid(vec![dear(), holder(true)], true), None);
+    assert_eq!(paid(vec![dear(), holder(false)], true), Some(2));
     // Nothing waits for another pass, so the standbys are asked.
     assert_eq!(paid(vec![holder(true)], false), Some(1));
+    // The price ends the entry, once its fetch has looked further.
+    assert_eq!(paid(vec![dear()], false), Some(1));
+    // So it does in the last pass, when the other holder took an earlier pool.
+    assert_eq!(in_pass(true, vec![dear()], true), Some(1));
+    assert_eq!(in_pass(true, vec![dear(), holder(true)], true), Some(2));
+    // With no price to end it, the entry has nothing to wait for there.
+    let dear_miss = || crate::Holder {
+        discovered_holder: false,
+        ..dear()
+    };
+    for known in [vec![], vec![dear_miss()], vec![holder(true)]] {
+        assert_eq!(in_pass(true, known, true), None);
+    }
+}
+
+/// A blob's stream takes the read-ahead and the speed target it is given, and
+/// no more lanes than the pull's sources.
+#[test]
+fn a_stream_takes_its_settings() {
+    let target = std::num::NonZeroU64::new(7);
+    let defaults = PullConfig::new();
+    let set = super::stream_config(Some(5), 1, target);
+    assert_eq!(
+        (
+            set.read_ahead_bytes,
+            set.streamer_lane_cap,
+            set.min_throughput_bps
+        ),
+        (5, 1, target)
+    );
+    let unset = super::stream_config(None, usize::MAX, None);
+    assert_eq!(unset.read_ahead_bytes, defaults.read_ahead_bytes);
+    assert_eq!(unset.streamer_lane_cap, defaults.streamer_lane_cap);
+    assert_eq!(unset.min_throughput_bps, None);
 }

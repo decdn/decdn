@@ -99,7 +99,8 @@ fn a_blob_quote_prices_its_holders() {
     );
 }
 
-/// A node above the ceiling is left out of the price and named in a note.
+/// A node above the ceiling is left out of the price, and a note names the flag
+/// that accepts the lowest such rate.
 #[test]
 fn a_node_above_the_ceiling_is_left_out() {
     let hash = [9; 32];
@@ -107,15 +108,25 @@ fn a_node_above_the_ceiling_is_left_out() {
         opened: 2,
         hashes: vec![hash_census(
             hash,
-            vec![answer(1, 10.0, 50, true, GB), answer(2, 20.0, 10, true, GB)],
+            vec![
+                answer(1, 10.0, 50, true, GB),
+                answer(2, 20.0, 20, true, GB),
+                answer(3, 30.0, 21, true, GB),
+            ],
         )],
         outage_fallback: false,
     };
     let view = view(&Plan::Blob(hash), &census, 20, no_warming(), 4).unwrap();
-    assert_eq!(view.rates, Some((10, 10)));
-    assert_eq!(view.above_ceiling, 1);
+    assert_eq!(view.rates, Some((20, 20)), "a rate at the ceiling counts");
+    assert_eq!(view.above_ceiling, 2);
     let out = text(&view);
-    assert!(out.contains("1 node(s) above the ceiling"), "{out}");
+    assert!(
+        out.contains(
+            "2 node(s) above the ceiling are left out; the pull refuses them. \
+             --max-rate-per-mb 21 accepts the lowest price, 21 micro-USDC per MB\n"
+        ),
+        "{out}"
+    );
 
     let all_above = view_all_above(hash);
     let out = text(&all_above);
@@ -123,6 +134,7 @@ fn a_node_above_the_ceiling_is_left_out() {
         out.contains("estimate none: every answering node is above the ceiling"),
         "{out}"
     );
+    assert!(out.contains("--max-rate-per-mb 50 accepts"), "{out}");
 }
 
 fn view_all_above(hash: [u8; 32]) -> QuoteView {
@@ -144,14 +156,14 @@ fn a_cold_blob_has_rates_but_no_size() {
         hashes: vec![hash_census(hash, vec![answer(1, 10.0, 10, false, 0)])],
         outage_fallback: false,
     };
-    let view = view(&Plan::Blob(hash), &census, 0, no_warming(), 4).unwrap();
+    let view = view(&Plan::Blob(hash), &census, 1000, no_warming(), 4).unwrap();
     assert_eq!(view.content_bytes, None);
     assert_eq!(view.price, None);
     assert_eq!(
         text(&view),
         "blob     size unknown\n\
          nodes    none of 3 hold it; they pull it through from origin   rates 0.0095 USDC/GB   \
-         (ceiling: none)\n\
+         (ceiling: 0.9537 USDC/GB)\n\
          estimate unknown: no holder reported the size\n"
     );
 }
@@ -181,7 +193,7 @@ fn a_bundle_quote_samples_its_largest_blobs() {
             .collect(),
         outage_fallback: false,
     };
-    let view = view(&plan, &census, 0, no_warming(), 4).unwrap();
+    let view = view(&plan, &census, 1000, no_warming(), 4).unwrap();
     assert_eq!(view.content_bytes, Some(21 * GB));
     assert_eq!(
         view.sample,
@@ -245,7 +257,7 @@ fn a_blob_with_no_usable_rate_is_priced_and_named() {
         ],
         outage_fallback: true,
     };
-    let view = view(&plan, &census, 0, no_warming(), 4).unwrap();
+    let view = view(&plan, &census, 1000, no_warming(), 4).unwrap();
     assert_eq!(view.unrated_blobs, 1);
     assert_eq!(view.holders, Some((0, 1)));
     let price = view.price.unwrap();
@@ -281,7 +293,7 @@ fn a_bundle_with_nothing_to_sample_makes_no_node_claim() {
     let no_sizes = BundleManifest::new([0xbb; 32], vec![entry("a", 1, None)]);
     let plan = Plan::bundle(&no_sizes, None).unwrap();
     assert!(plan.sample().is_empty());
-    let view = view(&plan, &empty, 0, no_warming(), 4).unwrap();
+    let view = view(&plan, &empty, 1000, no_warming(), 4).unwrap();
     assert_eq!(view.holders, None);
     assert_eq!(
         text(&view),
@@ -302,7 +314,7 @@ fn a_bundle_with_nothing_to_sample_makes_no_node_claim() {
 }
 
 fn view_of(plan: &Plan, census: &Census) -> QuoteView {
-    view(plan, census, 0, no_warming(), 4).unwrap()
+    view(plan, census, 1000, no_warming(), 4).unwrap()
 }
 
 /// An entry URI plans its one entry, and a missing entry is an error.
@@ -354,12 +366,12 @@ fn the_json_quote_is_exact() {
         hashes: vec![hash_census(hash, vec![answer(1, 10.0, 8, true, 1 << 20)])],
         outage_fallback: false,
     };
-    let view = view(&Plan::Blob(hash), &census, 0, no_warming(), 4).unwrap();
+    let view = view(&Plan::Blob(hash), &census, 1000, no_warming(), 4).unwrap();
     let json = json_quote("decdn:x", &view);
     assert_eq!(json["target"], "blob");
     assert_eq!(json["content_bytes"], 1 << 20);
     assert_eq!(json["rate_min_per_mib"], 8);
-    assert_eq!(json["ceiling_per_mib"], serde_json::Value::Null);
+    assert_eq!(json["ceiling_per_mib"], 1000);
     let wire = view.wire_bytes.unwrap();
     let low = decdn_incentive::rate::min_payment(wire, 8).to_string();
     assert_eq!(json["holders_min"], 1);

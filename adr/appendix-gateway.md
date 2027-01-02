@@ -30,25 +30,25 @@ key yet. `GET /_delegate` returns the address of the pending key, and makes
 the key when there is none. Thus two calls return the same address until a
 capability claims the key. The next call then makes a new pending key.
 
-`PUT /_capability` takes `{"capability": "dcap1:…", "scope": …}`. The
-`scope` is required. It is `"any"` for a capability that pays for any
-content, or a signed [host scope](#scope). Thus a capability pays for
-any content only when its registrant says so. The body can also carry
-`max_blob_mb` and `challenge_above_mb`, the capability's
-[size limits](#size-limits). The capability names a key
-that the gateway holds. Its owner signature must recover the on-chain owner
-of its pool on one of the configured `PaymentPool` contracts. The gateway
-tries each configured contract in order, under the capability domain of that
-contract. The first contract where the two agree is the pool's contract, and
-every pull the capability pays for pays through it. A pool is a pool id on
-one contract, because an owner's pool ids repeat across contracts. A key
-holds at most one capability per pool. The gateway answers:
+`PUT /_capability` takes `{"capability": "dcap1:…", "terms": …}`. The
+[terms](#scope) are required. The key that signs the capability signs them
+too. They state what the capability pays for: `"any"` content or the content
+of named hosts, and its [size limits](#size-limits). Thus a capability pays
+for any content only when its signer says so. The capability names a key
+that the gateway holds. Its signature must recover the on-chain owner of its
+pool, or an issuer of the pool, on one of the configured `PaymentPool`
+contracts. The gateway tries each configured contract in order, under the
+capability domain of that contract. The first contract where the two agree
+is the pool's contract, and every pull the capability pays for pays through
+it. A pool is a pool id on one contract, because an owner's pool ids repeat
+across contracts. A key holds at most one capability per pool. The gateway
+answers:
 
 | Status | When |
 |--------|------|
-| 201 | The capability is registered. The body names `expiry`, `pool` and `signer`, `hosts` for a scoped capability, and each size limit that the request sets. |
+| 201 | The capability is registered. The body names `expiry`, `pool` and `signer`, `hosts` for a scoped capability, and each size limit that the terms set. |
 | 409 | The gateway does not hold the key, or the key holds a capability from this pool. |
-| 422 | The body is not `{"capability", "scope"}` with optional size limits, the scope is not `"any"` or a host scope, the scope names no host or a host that is not a lowercase DNS name, the cap is zero, `max_blob_mb` is zero, the expiry is inside the expiry margin, or a signature does not recover the pool's owner. |
+| 422 | The body is not `{"capability", "terms"}`, the terms name no host, more than 16 hosts, or a host that is not a lowercase DNS name, `max_blob_mb` is zero, the cap is zero, the expiry is inside the expiry margin, a signature does not recover the key that it must, or the pool [holds too little](#what-a-gateway-holds). |
 | 502 | No configured contract matches, and the pool could not be read on-chain on one of them. |
 
 The gateway makes all checks that need no chain read before it reads the
@@ -57,26 +57,112 @@ nothing.
 
 `GET /_capability` lists the capabilities in the order of registration. Each
 entry has `cap`, `expiry`, `pool`, `signer` and `spent`. A scoped entry also
-has `hosts`, and an entry with a size limit has that limit. The gateway
-pays each pull with the first capability in that order that can pay, after
-the [scope](#scope) rule. A capability can pay when no funding stop retired
-it, when it is outside the expiry margin of the nodes
-([ADR 003 § Revocation](003-payments.md#revocation)), and when its
-[size limits](#size-limits) let it pay for the request. When a pull stops
-for funding before its first byte, the next capability takes the request,
-and the gateway reads the chain. It drops a capability that the chain shows
-cannot pay. The list thus holds only capabilities that can pay, each with
-`spent` false. An operator registers the next capability before the current
-one runs low, and the gateway does not stop.
+has `hosts`, and an entry with a size limit has that limit. The list holds
+no capability that the chain showed cannot pay, so each has `spent` false.
+An operator registers the next capability before the current one runs low,
+and the gateway does not stop.
 
 These routes need no credential. Nothing they do spends money without a
 pool owner's signature. An operator who wants authentication puts a proxy
 in front of the gateway. `GET /_capability` and [`/_status`](#state) carry
 public data: pools, caps, expiries and the spend of each key.
 
+### Order of payment
+
+The gateway pays each pull with the first capability in its order that can
+pay. The order starts as the order of registration, after the
+[scope](#scope) rule. A capability can pay when it is outside the expiry
+margin of the nodes ([ADR 003 § Revocation](003-payments.md#revocation)),
+and when its [size limits](#size-limits) let it pay for the request.
+
+When a pull fails, the gateway reads the chain, at most once per
+30 seconds for each capability. It drops a capability that the chain shows
+cannot pay. When the chain shows that a pool holds too little for any
+capability, the gateway drops all the capabilities of that pool.
+
+A node counts vouchers that the chain does not show yet, so the chain does
+not explain every funding stop. In that case the gateway keeps the
+capability, and the capability goes to the back of the order:
+
+- It pays after each capability that had no funding stop, scoped or not.
+- It pays after each capability that stopped before it. Thus the
+  capabilities at the back take turns.
+- It gets its place back when a pull that it pays for ends whole. The pull
+  must start after the funding stop. A response from the cache, a size lookup
+  and a pull that costs nothing do not give it its place back. One exception
+  applies: pulls that run at the same time on one capability share one count
+  of paid bytes, so a free pull can count what another pull paid.
+
+A funding stop before the first byte costs the client a retry inside the
+same request. The next request starts with another capability.
+
+Each host has its own order: each custom host, each `<ns>.<host>`, and the
+bare host when it serves a namespace. A payment on one host thus changes
+nothing on another host. All other requests share one order: the bare
+host's `/<hash>`, the site hosts, and the other content that a page on a
+host reads under `/_decdn/`. A loopback gateway has one order for all
+requests. A capability that is at the back on 16 hosts and stops for funding
+on one more goes to the back on every host. It gets its place back on all of
+them when a later pull on any host ends whole and is paid with it.
+
+The gateway does not try a capability at the back again while another
+capability pays. Thus a publisher who adds USDC to a pool after a funding
+stop can see the gateway pay with another capability first.
+
+### What a gateway holds
+
+Anyone can send `PUT /_capability`, so a capability registers only when money
+stands behind it. Its pool must then have 0.10 USDC left for it and for each
+one that the gateway holds from the pool, above 1 USDC. Nodes keep 1 USDC of
+a pool unspent by default, so a pool at that level pays no such node. The
+balance is the deposit less the amount redeemed, and zero when the pool is
+not open. The gateway answers 422 when the balance is too small, and the text
+names the balance, the necessary balance, and the missing amount.
+
+| Left in the pool | Capabilities that can register |
+|------------------|--------------------------------|
+| Below 1.10 USDC | 0 |
+| 1.10 USDC | 1 |
+| 2.00 USDC | 10 |
+| 11.00 USDC | 100 |
+
+The gateway reads each pool that it holds a capability from again every 10
+minutes, one time for all capabilities of the pool. Each payment contract has
+its own interval, so a slow RPC of one contract delays no check of another. The
+gateway drops all capabilities
+of a pool that is not open or that has less than 1.10 USDC left. A failed
+read drops nothing. A closed pool gives its USDC back only after the
+[grace window](003-payments.md#redemption-and-close), which each deployment
+sets above 24 hours. Thus the gateway drops the capabilities before the same
+USDC can fund another pool.
+
+The balance bounds how many capabilities can register. It does not bound how
+many the gateway holds: after the registration, the pool must only stay open
+with 1.10 USDC left. There is no limit that all funders share, so no party
+fills one and keeps others out. The terms of one capability name at most 16
+hosts.
+
+- The rule applies on a loopback gateway too. `decdn get --capability`
+  registers nothing and has no such rule.
+- A renewal needs a place of its own until the old capability expires. After
+  a gateway restart, no old capability takes a place. A small pool whose
+  funding command restarts often can thus get a 422 until an old capability
+  expires.
+- A pool that pays for content keeps all its capabilities while it has 1.10
+  USDC left. The gateway does not drop some of them as the balance falls.
+- USDC that a node redeems leaves the pool at once, with no grace window. The
+  gateway sees the lower balance at its next check, up to 10 minutes later.
+- An RPC backend that lags behind a top-up can show the old balance. When that
+  balance is below 1.10 USDC, the gateway drops the capabilities of the pool.
+  The funder must then register a new capability.
+- After a failed pull, the gateway reads the pool at once, and at most one
+  time in 30 seconds for each capability.
+
+### Funding from outside
+
 The keys and the capabilities live in memory only. A restart drops all of
 them. `decdn pool assign --gateway <URL>` funds a gateway from outside: it
-reads the pending key, signs a capability and its scope, and registers both.
+reads the pending key, signs a capability and its terms, and registers both.
 With `--watch` it keeps running, and it registers a new capability when one
 of these is true:
 
@@ -106,32 +192,48 @@ that capability. A compromised gateway and a restart loop both show as a
 high rate.
 
 A pool that cannot pay also shows as a high rate of `missing`. The gateway
-answers 422 when the pool is closing, when its deposit is spent, or when the
-issuer is revoked. The command then logs an error and tries again at each
-check, and `decdn_gateway_keeper_failures_total` rises at the same rate. A
-compromised gateway can send the same answer. Thus an operator reads the
-state of the pool on-chain to tell the two apart.
+answers 422 when the pool is closing, when it
+[holds too little](#what-a-gateway-holds), or when the issuer is revoked. The
+command then logs an error and tries again at each check, and
+`decdn_gateway_keeper_failures_total` rises at the same rate. A compromised
+gateway can send the same answer. Thus an operator reads the state of the
+pool on-chain to tell the two apart.
 
 ### Scope
 
 A publisher can fund a shared public gateway for its own hosts only. The
-pool owner signs a scope. The scope limits one capability to a list of
-hosts. It is an EIP-712 record:
+terms of a capability state its scope and its size limits. They are an
+EIP-712 record:
 
 ```text
-CapabilityScope(address signer,bytes32 poolId,string[] hosts)
+CapabilityTerms(bytes32 capability,bool anyHost,string[] hosts,uint64[] maxBlobMb,uint64[] challengeAboveMb)
 ```
 
-Each host is a lowercase DNS name, with no port and no wildcard: a
-[custom host](#custom-hosts) such as `www.example.com`, or a namespace host
-such as `54.decdn.link`.
+`capability` is the EIP-712 signing hash of the capability
+([ADR 003](003-payments.md#capability-delegation)): the digest that the capability's own signature
+is over. `anyHost` is true, with no `hosts`, for a capability that pays for any
+content. Otherwise the terms name 1 to 16 hosts. Each host is a lowercase DNS
+name, with no port and no wildcard: a [custom host](#custom-hosts) such as
+`www.example.com`, or a namespace host such as `54.decdn.link`. Each size
+limit is an array of one value, or an empty array when the terms set none.
 
-The domain is `decdn-capability-scope`, version `1`, with the payment chain
+The domain is `decdn-capability-terms`, version `1`, with the payment chain
 id and the `PaymentPool` address of the capability's pool as
-`verifyingContract`. `signer` and `poolId` name the capability, so a scope
-does not move to another capability. The scope signature must recover the
-pool's on-chain owner. `PUT /_capability` carries it as
-`"scope": {"hosts": ["www.example.com"], "signature": "0x…"}`.
+`verifyingContract`. The signing hash covers the key, the pool, the cap and the
+expiry of the capability, so the terms do not move to another capability, also
+not to one for the same key and pool. The signature must recover the key that
+signed the capability: the pool's on-chain owner, or an issuer.
+`PUT /_capability` carries the terms as JSON, and an absent field is an
+absent limit:
+
+```json
+{"hosts": ["www.example.com"], "max_blob_mb": 64, "challenge_above_mb": 0, "signature": "0x…"}
+```
+
+`"hosts": "any"` is the form for any content. It needs a signature too. Each
+node that a capability pays can read its token. The signature makes sure
+that a token registers on a gateway only under the terms that its signer
+chose.
 
 On a public gateway, a scoped capability pays only for a request on a host
 in its scope, and only on a host whose content one party chose:
@@ -151,12 +253,12 @@ serves the host's chosen content whoever asks.
 
 For a request on a host, the gateway pays with a capability scoped to that
 host first, and then with an `"any"` capability. For every other request, it
-pays with an `"any"` capability.
+pays with an `"any"` capability. A capability at the
+[back of the order](#order-of-payment) pays after all of these.
 
-A loopback gateway ignores the scope and pays with every capability in the
-order of registration. The user who reaches a loopback gateway holds its
-capabilities and can spend them through any client, so a scope there limits
-nothing.
+A loopback gateway ignores the scope and pays with every capability. The
+user who reaches a loopback gateway holds its capabilities and can spend them
+through any client, so a scope there limits nothing.
 
 The scope controls which hosts a capability pays for. It does not control
 which website asks. An `Origin` header proves nothing outside a browser, so
@@ -164,9 +266,9 @@ a public gateway stays readable by every origin.
 
 ### Size limits
 
-The pool owner pays for what a capability pulls, so the capability's
-registrant sets what sizes it pays for. Two optional fields of
-`PUT /_capability` set the limits, in MiB:
+The pool owner pays for what a capability pulls, so the
+[terms](#scope) set what sizes it pays for. Two optional fields of the terms
+set the limits, in MiB:
 
 - **`max_blob_mb`.** The capability pays for no object larger than this.
   The value is 1 or more.
@@ -183,10 +285,7 @@ that is not known yet costs one size lookup, which pays for one chunk group
 at most ([Payment](#payment)). The gateway learns a size only when a limit
 applies to the request.
 
-The fields need no signature. A registrant can already make a capability pay
-for any content with `"any"`, so a limit only narrows what the capability
-pays for. A loopback gateway has no challenge, so there only `max_blob_mb`
-applies.
+A loopback gateway has no challenge, so there only `max_blob_mb` applies.
 
 The gateway tries the capabilities in their order, as for a funding stop.
 When a capability's limits refuse a request, the next capability takes it.
@@ -196,7 +295,9 @@ that the cache answers spends no capability, so no limit applies to it.
 
 With the default threshold, each request with no clearance costs at most
 1 MiB. Thus 100,000 requests for different hashes cost about 100 GB of
-transfer.
+transfer. At the default node rate this is about 1 USDC. At the default price
+limit of the gateway ([ADR 005 § Rate self-enforcement](005-protocol.md#rate-self-enforcement))
+it is at most about 2 USDC.
 
 A capability's cap bounds its spend. When the cap is spent, every request
 that the capability pays for fails until the publisher registers a new one.
@@ -339,17 +440,34 @@ hostname that resolves to the gateway.
   an unknown name for 1 minute when its record names no namespace, when it has
   no record, or when DNS gives no answer. A request on the name gets 403, and
   `/_host` answers 404.
-- **Budget.** The gateway makes at most 60 lookups per minute for unknown
-  names, and at most 60 refreshes per minute for known hosts. `Host` values
-  and `/_host` queries for unknown names cannot spend the refreshes. An
-  unknown name past its budget gets 429 with `Retry-After`. A known host does
-  not. Thus a flood of made-up `Host` values gives the resolver a bounded
-  load, and takes no refresh from a known host.
-- **Limits of the refresh budget.** All known hosts share the refresh budget.
-  A party that controls many names with valid records can spend it. A known
-  host becomes an unknown name when a refresh finds no namespace. It also does
-  so when no refresh gets an answer from DNS in the 5 minutes after the
-  expiry. This includes a host that gets no request in that time.
+- **Funded names.** A name that the [terms](#scope) of a held capability
+  name is a funded name. Its lookups and its refreshes take from no budget,
+  so it never gets a 429, and strangers cannot keep it from its first lookup.
+  One lookup or refresh of a funded name runs at a time, and requests that arrive
+  together wait for the same one. The gateway keeps each answer as it keeps
+  any other, so a funded name costs at most one lookup per minute. A name
+  becomes a funded name only with USDC behind it: a capability names at most
+  16 hosts, and its pool must have 0.10 USDC left for it when it registers.
+  After that, the pool must only stay open with 1.10 USDC left
+  ([What a gateway holds](#what-a-gateway-holds)). The gateway must also hold
+  the capability for 1 minute more. In the last minute before the gateway drops
+  an expiring capability, its hosts use the budgets. Thus capabilities with a
+  short life give no more lookups without a budget than capabilities with a
+  long life. A host that only an
+  `"any"` capability pays for is not a funded name, because nothing signed
+  tells it from a made-up name.
+- **Budget.** The gateway makes at most 60 lookups per minute for other
+  unknown names, and at most 60 refreshes per minute for other known hosts.
+  `Host` values and `/_host` queries for unknown names cannot spend the
+  refreshes. Such an unknown name past the budget gets 429 with
+  `Retry-After`. A known host does not. Thus a flood of made-up `Host` values
+  gives the resolver a bounded load, and takes no refresh from a known host.
+- **Limits of the refresh budget.** All known hosts that are not funded
+  names share the refresh budget. A party that controls many names with valid
+  records can spend it. A known host becomes an unknown name when a refresh
+  finds no namespace. It also does so when no refresh gets an answer from DNS
+  in the 5 minutes after the expiry. This includes a host that gets no
+  request in that time.
 - **Payment.** A capability scoped to the host pays for every request on
   it: a path's [route](#routes), or the bundle that the namespace's pointer
   names. The namespace is a routing hint for the pull. It authorizes
@@ -410,17 +528,36 @@ after `--give-up-after-secs` with no verified byte, or when its response
 does not read for that time. A public gateway sees its proxy, not the
 client, so a limit per client belongs on the proxy.
 
+`--min-throughput-bps` sets the speed target of each pull, in bytes of
+content per second. When only one node still delivers, its last 30 s were below
+it, and another one can take over, the rest of the blob moves to that one
+([ADR 039 § Slow sources](039-multi-source-parallel-fetch.md#slow-sources)).
+The gateway judges each pull alone, although its pulls share one link. It has
+no default.
+
 A blob that no node holds ends its pull in the first discovery round. The
 pull ends when every node that answers refuses with a signed `NotFound`. A
 node sends `NotFound` only when it does not hold the blob and its own
 upstream lookup finds no provider
-([ADR 005](005-protocol.md#adr-005-wire-protocol)). The answer
-is 404, and the pull frees its slot at once. A discovery that fails ends the
-pull with its failure. A round with an `Unfunded`, `Declined` or other
-refusal does not end the pull, because a node in that round can hold the
-blob. The gateway keeps the hash and the namespace of a missing blob for 30
-seconds, up to 1024 entries, oldest first out. A repeat request in that time
-answers 404 and starts no pull. A cache hit is served before this check.
+([ADR 005](005-protocol.md#adr-005-wire-protocol)). The answer is 404, and
+the pull frees its slot at once. A discovery that fails ends the pull with
+its failure, and so does a round in which no node within the price limit is
+a source: each one declined, gave no answer or gave one that did not verify.
+When a node above the limit can have the blob, that failure is the price
+error. The answer is 502, and the log has the lowest price and the limit.
+The gateway does not look a second time, as a client does
+([ADR 039 § Failure handling](039-multi-source-parallel-fetch.md#failure-handling-reassign-only-tail)).
+A request that names a namespace asks the namespace's origins once before
+each of these ends
+([ADR 012 § Origin fallback](012-client.md#origin-fallback)). An origin
+above the limit that can have the blob also makes the failure the price
+error. A round does not end the pull when a node within the limit holds the
+blob or answers `Unfunded`. A `NotFound` within the limit also keeps the
+pull when another node declined, or is above the limit and can have the
+blob, because a node in that round can hold the blob. The gateway keeps the
+hash and the namespace of a missing blob for 30 seconds, up to 1024 entries,
+oldest first out. A repeat request in that time answers 404 and starts no
+pull. A cache hit is served before this check.
 
 The answers:
 
@@ -991,7 +1128,7 @@ answers 403. A public gateway's `/_status` is readable by every origin.
 - A keystore, a pool or a daily allowance on the gateway. An operator funds
   a gateway from outside, with capabilities, and the caps bound its spend.
 - A capability chosen per page or per host. The gateway pays every pull with
-  the capabilities it holds, in the order of registration.
+  the capabilities it holds, in the [order of payment](#order-of-payment).
 - Keys that outlive a restart. `decdn pool assign --gateway --watch` funds
   the new key.
 - Authentication of the API. A proxy in front of the gateway gives it.

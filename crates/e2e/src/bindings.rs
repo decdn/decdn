@@ -138,15 +138,26 @@ alloy::sol! {
         error AddressMigrated(address operator);
     }
 
-    /// `FeeRouter`: the direct deposit that pays the fee recipient, and the
-    /// governed setter the fixture and the governance journeys send.
+    /// `FeeRouter`: the forward that pays the fee recipient, and the governed
+    /// setter the governance journeys send.
     #[sol(rpc)]
     contract FeeRouter {
         function feeRecipient() external view returns (address);
-        function deposit(uint256 amount) external;
+        function forward() external;
         function setFeeRecipient(address newAddr) external;
-        /// One deposit landed: `amount` went to the fee recipient.
-        event Deposited(address indexed depositor, uint256 amount);
+        /// The router's whole balance, `amount`, went to `recipient`.
+        event Forwarded(address indexed recipient, uint256 amount);
+    }
+
+    /// The two sides of CCTP V2 a sweep crosses, which `LoopbackCctp` plays on
+    /// one chain.
+    #[sol(rpc)]
+    contract MessageTransmitterV2 {
+        function receiveMessage(bytes calldata message, bytes calldata attestation)
+            external
+            returns (bool success);
+        /// A message left this chain. A sweep's transaction carries one.
+        event MessageSent(bytes message);
     }
 
     /// `DecdnGovernor`: the capacity-weighted Governor that proposes
@@ -269,6 +280,7 @@ alloy::sol! {
         function disputeWindow() external view returns (uint32);
         function operatorBps() external view returns (uint256);
         function minDeposit() external view returns (uint64);
+        function MIN_SWEEP() external view returns (uint256);
         function pauser() external view returns (address);
     }
 }

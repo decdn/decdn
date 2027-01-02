@@ -36,8 +36,7 @@ fn sample_manifest_json() -> String {
                 "Token": "{}",
                 "DecdnGovernor": "{}", "TimelockController": "{}",
                 "PublisherRegistry": "{}", "OriginAssignment": "{}",
-                "ManualVettingPolicy": "{}", "ContentBlacklist": "{}",
-                "CctpSweepReceiver": "{}"
+                "ManualVettingPolicy": "{}", "ContentBlacklist": "{}"
               }},
               "externalDeps": {{ "usdc": "{}" }}
             }}"#,
@@ -50,14 +49,18 @@ fn sample_manifest_json() -> String {
         addr(10),
         addr(11),
         addr(12),
-        addr(13),
         addr(0xff),
     )
 }
 
-/// A minimal payment-chain deploy manifest: its `PaymentPool`.
+/// A minimal payment-chain deploy manifest: its `PaymentPool` and the CCTP
+/// messenger it sweeps through.
 fn sample_payment_json() -> String {
-    format!(r#"{{ "contracts": {{ "PaymentPool": "0x{:0>40x}" }} }}"#, 2)
+    format!(
+        r#"{{ "contracts": {{ "PaymentPool": "0x{:0>40x}" }},
+              "externalDeps": {{ "cctpTokenMessenger": "0x{:0>40x}" }} }}"#,
+        2, 13
+    )
 }
 
 #[test]
@@ -109,10 +112,11 @@ fn read_manifest_parses_contracts_and_usdc() {
         manifest.addrs.content_blacklist,
         Address::with_last_byte(12)
     );
+    assert_eq!(manifest.addrs.cctp, Address::with_last_byte(13));
     assert_eq!(manifest.usdc, Address::with_last_byte(0xff));
     // Every `contracts` entry of both manifests, name-sorted, including those
     // with no typed field.
-    assert_eq!(manifest.contracts.len(), 11);
+    assert_eq!(manifest.contracts.len(), 10);
     assert!(
         manifest
             .contracts
@@ -120,7 +124,7 @@ fn read_manifest_parses_contracts_and_usdc() {
     );
     assert_eq!(
         manifest.contracts.first(),
-        Some(&("CctpSweepReceiver".to_string(), Address::with_last_byte(13)))
+        Some(&("ContentBlacklist".to_string(), Address::with_last_byte(12)))
     );
     assert!(
         manifest.contracts.is_sorted_by(|a, b| a.0 < b.0),

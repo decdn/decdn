@@ -1,6 +1,6 @@
 //! Live anvil-backed e2e for `decdn pool assign --gateway`: a keystore that is
 //! only an issuer of the pool, with no ETH and no USDC, funds a real `decdn
-//! gateway`. Once, it registers one capability with its scope and size limits
+//! gateway`. Once, it registers one capability with its hosts and size limits
 //! and exits. With `--watch`, it funds the gateway again after a restart,
 //! reports each registration on `/metrics`, and exits cleanly on SIGTERM.
 //!
@@ -27,6 +27,8 @@ use tokio::process::{Child, Command};
 
 const KEYSTORE_PASSWORD: &str = "cli-pool-assign-gateway-e2e-password";
 const DEPOSIT: u64 = 10_000_000;
+/// The deposit of a pool too small for the gateway to hold a capability from.
+const SHORT_DEPOSIT: u64 = 1_050_000;
 const CAP: u64 = 5_000_000;
 const HOST: &str = "www.example.com";
 const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::STANDARD;
@@ -135,7 +137,9 @@ async fn run() -> anyhow::Result<()> {
 
     let owner = Wallet::new("owner")?;
     chain.fund_eth(owner.address, 100).await?;
-    chain.mint_usdc(owner.address, U256::from(DEPOSIT)).await?;
+    chain
+        .mint_usdc(owner.address, U256::from(DEPOSIT + SHORT_DEPOSIT))
+        .await?;
     let opened = stdout_of(owner.pool(
         &chain,
         &["open", "--deposit-micro-usdc", &DEPOSIT.to_string()],
@@ -207,6 +211,28 @@ async fn run() -> anyhow::Result<()> {
     ] {
         anyhow::ensure!(first.get(field) == Some(&want), "{field}: {body}");
     }
+
+    // A pool below the gateway's floor registers nothing, and the command
+    // passes on what the pool needs.
+    let opened = stdout_of(owner.pool(
+        &chain,
+        &["open", "--deposit-micro-usdc", &SHORT_DEPOSIT.to_string()],
+    )?)
+    .await?;
+    let opened: Value = serde_json::from_str(&opened)?;
+    let short_pool = opened
+        .get("poolId")
+        .and_then(Value::as_str)
+        .context("the second poolId in `pool open` output")?;
+    let short = assign.map(|arg| if arg == pool_id { short_pool } else { arg });
+    let refused = owner.pool(&chain, &short)?.output().await?;
+    let said = String::from_utf8_lossy(&refused.stderr);
+    anyhow::ensure!(
+        !refused.status.success() && said.contains("add 0.050000 USDC"),
+        "{said}"
+    );
+    let body = reqwest::get(&capabilities).await?.text().await?;
+    anyhow::ensure!(listed(&body).len() == 1, "{body}");
 
     // Watching: the process registers one of its own at its first check.
     let watch = [

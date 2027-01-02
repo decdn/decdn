@@ -48,6 +48,10 @@ compilation_restrictions = [{ paths = "src/PaymentPool.sol", via_ir = true, opti
 # the call moves the test contract's nonce.
 isolate = false
 
+# `test/fork/` reads public networks, so only the `fork` profile runs it. Every
+# other profile inherits this filter.
+no_match_path = "test/fork/**"
+
 # `script/DeployProtocol.s.sol` writes the deploy manifest to
 # `deployments/<chainId>.json` so downstream tooling (Arbiscan verification,
 # website address injection, ops dashboards) has a deterministic source of
@@ -75,6 +79,15 @@ optimizer = false
 via_ir = false
 additional_compiler_profiles = []
 compilation_restrictions = []
+
+# Tests against deployed contracts on pinned public blocks:
+# `FOUNDRY_PROFILE=fork forge test`. `isolate` makes a logged gas figure the
+# cost of a whole transaction. `no_match_path` replaces the inherited filter
+# with one that matches no test, because an empty value matches every file.
+[profile.fork]
+no_match_path = "src/**"
+match_path = "test/fork/**"
+isolate = true
 
 [fmt]
 line_length = 120

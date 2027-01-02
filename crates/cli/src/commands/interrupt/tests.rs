@@ -107,6 +107,28 @@ fn a_command_with_no_dropped_open_ends_as_it_did() {
     assert_eq!(stop_exit(&err), Some(GAVE_UP_EXIT));
 }
 
+/// A give-up says what the namespace's origins did, beside its re-run advice.
+#[test]
+fn a_give_up_names_the_origins() {
+    let err = gave_up().context(OriginsNote::Round("2 origin(s) were asked too".to_owned()));
+    assert_eq!(
+        stop_message(&err).unwrap(),
+        "no progress for 10m; rerun to resume\n2 origin(s) were asked too"
+    );
+    assert_eq!(stop_exit(&err), Some(GAVE_UP_EXIT));
+}
+
+/// A fetch with no `OriginAssignment` address names the setting to add.
+#[test]
+fn a_give_up_names_the_missing_origin_setting() {
+    let err = gave_up().context(OriginsNote::NotConfigured);
+    let said = stop_message(&err).unwrap();
+    assert!(
+        said.contains("blockchain.origin_assignment_address"),
+        "{said}"
+    );
+}
+
 /// A `decdn get` run without `-o` names the directory to run it again from,
 /// which its relative destination and `.partial` state resolve against, so a
 /// re-run from elsewhere does not start over and pay again.
@@ -503,19 +525,44 @@ fn the_immediate_exit_names_untracked_escrows() {
     assert!(exit_lines(&UnconfirmedEscrows::default()).is_empty());
 }
 
-/// A give-up names why nodes left the fetch, below the advice to run it again,
-/// and keeps its exit status.
+/// A give-up names why nodes left the fetch, then what the origins did, below
+/// the advice to run it again, and keeps its exit status.
 #[test]
 fn a_give_up_names_why_nodes_declined() {
     let declined = decdn_client::SourcesDeclined {
         reasons: vec![decdn_client::source_set::DeclineReason::ClockSkew],
     };
-    let err =
-        name_resume_dir::<()>(Err(gave_up().context(declined)), Path::new("/abs/dir")).unwrap_err();
+    let err = gave_up()
+        .context(declined)
+        .context(OriginsNote::Round("1 origin(s) were asked too".to_owned()));
+    let err = name_resume_dir::<()>(Err(err), Path::new("/abs/dir")).unwrap_err();
     assert_eq!(
         stop_message(&err).unwrap(),
         "no progress for 10m; rerun from /abs/dir to resume\nnodes left this fetch: one refused \
-         this machine's request timestamp; check this machine's clock"
+         this machine's request timestamp; check this machine's clock\n1 origin(s) were asked too"
     );
     assert_eq!(stop_exit(&err), Some(GAVE_UP_EXIT));
+}
+
+/// A give-up that nodes above the price limit left names the flag that accepts
+/// the lowest of their prices. No other reason brings it.
+#[test]
+fn a_give_up_names_the_flag_that_accepts_the_lowest_price() {
+    use decdn_client::source_set::DeclineReason;
+    let above = |quoted| DeclineReason::AboveLimit { quoted, limit: 20 };
+    let said = |reasons| {
+        let declined = decdn_client::SourcesDeclined { reasons };
+        stop_message(&gave_up().context(declined)).unwrap()
+    };
+    let lines = said(vec![DeclineReason::ClockSkew, above(50), above(21)]);
+    assert_eq!(
+        lines.lines().last(),
+        Some("--max-rate-per-mb 21 accepts the lowest price, 21 micro-USDC per MB")
+    );
+    let raised = DeclineReason::AboveFirstQuote {
+        quoted: 15,
+        first_quote: 10,
+    };
+    let lines = said(vec![raised]);
+    assert!(!lines.contains("--max-rate-per-mb"), "{lines}");
 }

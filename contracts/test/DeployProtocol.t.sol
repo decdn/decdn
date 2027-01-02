@@ -11,11 +11,9 @@ import { TimelockController } from "@openzeppelin/contracts/governance/TimelockC
 
 import { BaseProtocolDeploy } from "../script/BaseProtocolDeploy.s.sol";
 import { TransitionToGovernor } from "../script/TransitionToGovernor.s.sol";
-import { IMessageTransmitterV2 } from "../src/interfaces/ICctpV2.sol";
 import { FeeRouter } from "../src/FeeRouter.sol";
 import { IFeeRouter } from "../src/interfaces/IFeeRouter.sol";
 import { IOperatorRegistry } from "../src/interfaces/IOperatorRegistry.sol";
-import { LoopbackCctp } from "../testnet/LoopbackCctp.sol";
 import { Token } from "../src/Token.sol";
 import { BetaToken } from "../src/BetaToken.sol";
 import { DecdnGovernor } from "../src/DecdnGovernor.sol";
@@ -79,7 +77,6 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
 
     function _testConfig() internal returns (DeployConfig memory) {
         DeployUSDC usdc = new DeployUSDC();
-        LoopbackCctp cctp = new LoopbackCctp(0);
         return DeployConfig({
             usdc: usdc,
             deployer: address(this),
@@ -93,9 +90,7 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
             // Direct-to-Timelock handoff; the ADR 009 bootstrap phase is opt-in.
             bootstrapMultisig: address(0),
             launchK: LAUNCH_K,
-            currentTermsHash: keccak256("decdn operator terms v1"),
-            cctpMessageTransmitter: IMessageTransmitterV2(address(cctp)),
-            cctpTokenMessenger: address(cctp)
+            currentTermsHash: keccak256("decdn operator terms v1")
         });
     }
 
@@ -230,17 +225,10 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
     // -----------------------------------------------------------------
 
     function test_crossContractWiring_peerBindings() public view {
-        assertEq(address(d.sweepReceiver.feeRouter()), address(d.router), "sweepReceiver deposits into router");
-        assertEq(address(d.sweepReceiver.usdc()), address(cfg.usdc), "sweepReceiver usdc binding");
+        assertEq(address(d.router.usdc()), address(cfg.usdc), "router usdc binding");
         assertEq(address(d.operatorRegistry.token()), address(d.token), "operatorRegistry token binding");
         assertEq(address(d.governor.operatorRegistry()), address(d.operatorRegistry), "governor operatorRegistry");
         assertEq(address(d.originAssignment.operatorRegistry()), address(d.operatorRegistry), "origin registry");
-        assertEq(
-            address(d.sweepReceiver.messageTransmitter()),
-            address(cfg.cctpMessageTransmitter),
-            "sweepReceiver messageTransmitter binding"
-        );
-        assertEq(d.sweepReceiver.tokenMessenger(), cfg.cctpTokenMessenger, "sweepReceiver tokenMessenger binding");
         assertEq(
             address(d.originAssignment.vettingPolicy()),
             address(d.vettingPolicy),
@@ -439,7 +427,7 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         _assertNoBackDoors(cfg2, d2);
     }
 
-    // The payment path: `CctpSweepReceiver → FeeRouter → fee recipient`, the
+    // The payment path: `FeeRouter` and the USDC it forwards to the fee recipient, the
     // registry's TOKEN, and the Governor's vote-weight source. Each binding is immutable but the recipient, so a mis-wire cannot be
     // fixed after the deploy; `_assertNoBackDoors` re-reads every one. Each
     // test below breaks exactly one pointer (with `vm.mockCall`, the only way
@@ -454,13 +442,11 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         this.externalAssertNoBackDoors(cfg, d);
     }
 
-    function test_assertNoBackDoors_revertsWhenReceiverPaysAnotherRouter() public {
-        vm.mockCall(
-            address(d.sweepReceiver),
-            abi.encodeWithSelector(d.sweepReceiver.feeRouter.selector),
-            abi.encode(address(0xBAD))
-        );
-        _expectBindingNotWired(address(d.sweepReceiver), address(d.router), address(0xBAD));
+    /// @notice A router bound to another token cannot forward the USDC that
+    ///         CCTP mints to it.
+    function test_assertNoBackDoors_revertsWhenRouterForwardsAnotherToken() public {
+        vm.mockCall(address(d.router), abi.encodeWithSelector(d.router.usdc.selector), abi.encode(address(0xBAD)));
+        _expectBindingNotWired(address(d.router), address(cfg.usdc), address(0xBAD));
     }
 
     function test_assertNoBackDoors_revertsWhenRouterPaysAnotherRecipient() public {
@@ -1287,17 +1273,5 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         DeployConfig memory bad = _testConfig();
         bad.initialTokenHolder = address(0);
         _expectZeroAddressRevert(bad, "initialTokenHolder");
-    }
-
-    function test_deployTargets_revertsOnZeroCctpMessageTransmitter() public {
-        DeployConfig memory bad = _testConfig();
-        bad.cctpMessageTransmitter = IMessageTransmitterV2(address(0));
-        _expectZeroAddressRevert(bad, "cctpMessageTransmitter");
-    }
-
-    function test_deployTargets_revertsOnZeroCctpTokenMessenger() public {
-        DeployConfig memory bad = _testConfig();
-        bad.cctpTokenMessenger = address(0);
-        _expectZeroAddressRevert(bad, "cctpTokenMessenger");
     }
 }

@@ -267,6 +267,46 @@ decrypt.
   on-chain identity changes with the key. Follow
   [Rotating operator keys](#rotating-operator-keys) instead.
 
+## The admin RPC refuses a command
+
+**Symptoms:** a `decdn node` command, or `decdn pool list` on the node's data
+dir, ends with `admin at <url> refused the request`. `decdn node doctor` warns
+that the server on the admin port refused the admin token. Doctor cannot tell
+that server from another program that answers `401`, so it also warns about each
+port in use.
+
+The daemon writes a new token to `admin.token` in `identity.data_dir` at each
+start (mode `0600`) and answers only a caller that sends it
+([Binaries § Admin surface](../adr/appendix-binaries.md#admin-surface)). The
+message names what is wrong.
+
+**Remediate:**
+
+- `permission denied`: run the command as root or as the node's user, for
+  example
+  `sudo -u decdn decdn node health --config /etc/decdn/node.toml`.
+- `there is no token at <path>`: the command looked in another data directory.
+  Run it as the node's user, set `DECDN_DATA_DIR` to the node's data directory,
+  or pass the `--config` that names that directory. `sudo` looks in root's home
+  when the config does not set `identity.data_dir`. The CLI cannot see the
+  `--data-dir` flag of a running `decdn-node run`, so a node started with that
+  flag needs `DECDN_DATA_DIR`. `sudo` drops the variable unless it stands after
+  `sudo`: `sudo DECDN_DATA_DIR=<dir> decdn node health`. `decdn setup`, `decdn pool list` and
+  `decdn node doctor` also take `--data-dir`.
+- `is not this node's`: the node started again while the command ran, or
+  `--admin-url` names another node. Run the command again, or correct the URL.
+- `does not name 127.0.0.1`: the node listens on no other address, so the CLI
+  does not send the token of the file. For a node on this host, use `127.0.0.1`
+  or `localhost` in the admin URL. For another one, set `DECDN_ADMIN_TOKEN` to
+  what the file on that node holds.
+- The CLI cannot read the file, because it reaches the port through a tunnel or
+  a port-forward: set `DECDN_ADMIN_TOKEN` to what the file holds. Set it again
+  after each restart of the node.
+
+Set an admin port other than the default in the config
+(`observability.admin_port`), not only in the daemon's environment. The CLI then
+dials the node's own port.
+
 ## ContentBlacklist compliance
 
 **Symptoms:** a regional body has listed a content tag in its region's
@@ -533,15 +573,21 @@ diagnostic.
    Absence of that warning only means "nothing stranded" **if the sweep
    completed**. A failed enumeration logs `could not enumerate this node's
    on-chain pools`, an unreadable individual pool logs `could not read an owned
-   pool's state`, and an unreadable buyer store skips reconciliation entirely
-   (`buyer pool store read failed before on-chain reconciliation`). Any of the
-   three means the answer is unknown, not clean — fix the cause and restart to
-   re-run the sweep.
+   pool's state`, a tracked pool that the chain does not list logs `could not
+   read the tracked buyer pool's on-chain status`, and an unreadable buyer store
+   skips reconciliation entirely (`buyer pool store read failed before on-chain
+   reconciliation`). Any of them means the answer is unknown, not clean — fix
+   the cause and restart to re-run the sweep.
 3. Recover those with `decdn pool close --pool-id <poolId>`, then
    `decdn pool reclaim --pool-id <poolId>` once the pool's `disputeWindow` has
    elapsed (48-72h, governance-set). Both commands run their on-chain leg
    normally from a node host but leave the daemon's row alone — they cannot
    write a store the daemon holds — and say so.
+
+   The daemon's own reclaim sweep reads only the pool its store tracks. Once a
+   funding recovery step or a restart replaces a closing pool, run `reclaim` for
+   it yourself. The startup warning does not name it, because it is no longer
+   open: `pool list --all` does.
 
    If you closed the pool the daemon was using, restart `decdn-node`. Its
    bootstrap checks the tracked pool against the chain's open set, drops a row
@@ -557,8 +603,9 @@ diagnostic.
    individually — `pool list --config /etc/decdn/node.toml --all` is how you find their ids, and it is allowed
    there because it sends no transaction and writes no pool record.
 5. Lanes on an adopted pool resume from their on-chain watermark, so a provider
-   still holding an unredeemed voucher is briefly ahead of the node and rejects
-   its first vouchers. That clears on the provider's next redemption; no action.
+   still holding an unredeemed voucher is ahead of the node and rejects its next
+   voucher. The rejection carries the last voucher the provider holds, and the
+   node checks its own signature on it and resumes from there; no action.
 
 **`decdn_buyer_pool_open_unresolved` at 1 means the node holds its pool open for
 an `openPool` it could not confirm.** The submit returned no tx hash (the send
@@ -578,7 +625,8 @@ nonce fails because the wallet cannot fund the deposit or the gas, or the
 contract refuses the open. Read `last` in the repeating warning, then fix the
 RPC, let that transaction mine, or fund the wallet. Do not restart to clear it:
 a restart forgets the wait, and a transaction that mines after the restart is a
-deposit the node does not track until the next restart adopts or reports it.
+deposit the node does not track. The next restart adopts or reports it, unless
+the store tracks a pool that the chain does not list.
 
 **`decdn_buyer_topup_unresolved` at 1 means the node holds its top-up slot for a
 `topUp` it could not confirm.** The submit returned no tx hash (a transport
@@ -592,20 +640,75 @@ all refuse it `Unfunded` fails fast instead of waiting out its deadline. A step
 that joined the `topUp` before the settle began, during its receipt wait, still
 waits for the outcome. The node re-reads the chain every 5 s. A receipt, or the
 account's nonce passing the `topUp`'s, ends the wait and credits what escrowed.
-A re-send that shows the pool closed also ends it, and the recovery step then
-opens a new pool. A nonce that no transaction holds gets a fresh `topUp` at that
-same nonce, so at most one of them escrows. `still holding the top-up slot for an
+A re-send that the pool refuses also ends it, once one block shows the nonce
+unspent and the pool closing or closed. A recovery step then opens a new pool if
+another read still shows that. A nonce that no transaction holds gets a fresh
+`topUp` at that same nonce, so at most one of them escrows. `still holding the top-up slot for an
 unconfirmed topUp` repeats every minute with the elapsed time and the last thing
 the chain said. A gauge that stays at 1 means the RPC cannot answer, a pending
 transaction from this key holds the `topUp`'s nonce or an earlier one, or every
 re-send at that nonce fails because the wallet cannot fund the `topUp` amount or
 the gas. Read `last` in the repeating warning, then fix the RPC, let that
 transaction mine, or fund the wallet with USDC and gas. Do not restart to clear
-it: a restart forgets the settle, and a `topUp` that mines after it raises the
+it: a restart forgets the settle, and the node can send one more `topUp` while
+the first is still pending. A `topUp` that mines after the restart raises the
 pool's on-chain deposit without crediting the local row. `decdn pool list --config /etc/decdn/node.toml --all`
 then shows a larger `deposit` for the tracked pool than `decdn pool list --config /etc/decdn/node.toml`
-reports. A later settle that resolves through a spent nonce credits that surplus
-with its own `topUp`.
+reports. The next refill or recovery step reads the pool first, credits that
+surplus (`the chain held more than the pool row; credited the difference`), and
+sends only what is still missing.
+
+**`ESCROWED AND UNTRACKED` in the log means a deposit is, or may be, on chain and
+the buyer store did not record it.** Search for it before you fund an empty buyer
+wallet. The log line says `may have escrowed` when the node did not learn the
+outcome of a `topUp`. Compare `decdn pool list --config /etc/decdn/node.toml --all`,
+which reads the chain, with `decdn pool list --config /etc/decdn/node.toml`, which
+reads the store. If the chain holds no more, no deposit is untracked: fund the
+wallet.
+
+The usual cause is a store that stopped taking writes, for example on a full
+disk, and it refuses them until the node restarts. The node writes the store
+before it sends a `topUp` or an `openPool`, so it sends no further deposit
+meanwhile: a refill or a recovery step fails with `the buyer store refused a
+write, so no topUp is sent`, and a miss that needs a pool fails with `the buyer
+pool store refuses writes, so this node opens no pool`. Free the disk under
+`identity.data_dir`, then restart `decdn-node`. The next refill or recovery step
+credits an untracked `topUp` while the store still tracks its pool. If the store
+tracks another pool by then, close and reclaim the pool of that `topUp` by its id.
+The startup reconciliation adopts an untracked pool if the store tracks none, or
+one that the chain shows closing or closed. If the store tracks
+a pool that the chain does not list, nothing is adopted or named as stranded:
+find the untracked pool with
+`decdn pool list --config /etc/decdn/node.toml --all`, and move the buyer store
+aside as the next entry says. Fund the wallet after that, if it is still short.
+
+**`the chain shows no record of pool …, which this node knows as its own` means
+the RPC lags.** The node sends nothing and opens no second pool, and the next
+recovery step reads the pool again.
+
+If the chain really lost the pool, after a reorg or a reset of a development
+chain, the node does not recover by itself, and a restart does not help. Startup
+keeps the row of a pool that `getPools` does not list, every miss goes on with
+that row, and upstreams answer `NotFound`, which starts no recovery step. The only
+way out is to move the buyer store aside:
+
+1. Confirm that the pool is gone. Read `PaymentPool.getPool(poolId)` through
+   another RPC endpoint (for example with `cast call`): a lost pool has the zero
+   address as its owner. Do not go on while the RPC the node uses lags: a node
+   with no store that is not shown its pool opens a second one.
+2. Stop `decdn-node`, and move `buyer.redb` out of `identity.data_dir`. Move no
+   other file: `lanes.redb` and `settle.redb` hold what clients owe this node.
+3. Start `decdn-node`. It creates an empty store and adopts its newest open pool
+   that still has funds. With none, the next miss that needs a pool opens one.
+
+`buyer.redb` holds only the pools this node pays from, on every payment pool it
+has used, with what it signed away on each lane. The deposits and the redeemed
+amounts come back from the chain with the pool. What is lost is the record of
+vouchers that the providers have not redeemed yet: a lane resumes from its
+on-chain watermark, so such a provider rejects the next voucher. The rejection
+carries the last voucher it holds, and the node resumes from that. A node that
+accepts several payment pools also forgets which one it bought through, and can use another one. Its pool on the old one then stays
+unused, with its deposit.
 
 ## Refusing paying clients (insufficient deposit)
 
@@ -1200,125 +1303,132 @@ Then stop the node, move `settle.redb` aside and restart: the earnings history s
 `covered_from` reads that boot. `decdn node earnings --address` still has the
 chain's record.
 
-## Sweeping the protocol share
+## Sweeping the service fee
 
-Each `redeemMany` pays the operator share on the payment chain at once. The
-pool keeps the protocol share as `pending(operator)` until a sweep sends it
-over CCTP to the governance chain's `CctpSweepReceiver`, which deposits it into
-`FeeRouter`, which pays it to the fee recipient in the same call. A sweep
-earns no vote weight. `decdn node receive-sweeps` reports each received
-sweep's deposit.
+An operator has nothing to do here. Each `redeemMany` pays the operator share
+on the payment chain at once. The rest, the service fee, stays in the
+`PaymentPool` as one total over all operators, and it pays only the fee
+recipient. An operator earns nothing from a sweep, and no daemon and no `decdn`
+command sends one.
 
-The daemon does not sweep: run it by hand, about once per epoch.
+The party behind the fee recipient moves the fee. Any account can make each
+call, and it pays that call's gas. The fee waits safely in between, so choose a
+time when gas on the governance chain is cheap.
 
-One sweep is a batch of 1 to 32 operators (`MAX_SWEEP_BATCH()`): one CCTP
-transfer on the payment chain and one receive on the governance chain, whose
-cost the batch shares. The pool sets no minimum, and `decdn node sweep` sends
-any non-zero pending share. Run it when the share is worth the receive gas.
-Operators with small shares batch them to split that gas. If Circle sets a
-CCTP minimum fee, the messenger can refuse a total below it.
+Run the steps in one shell.
 
-1. Check what each pool holds: `decdn node earnings` prints one `pool …` line
-   per `PaymentPool` with the pending protocol share.
-2. Send it: `decdn node sweep` reads the operator's `pending` on every
-   configured pool and calls `sweep([operator])` where the share is non-zero.
-   To share the receive with other operators, list them with
-   `--with <address>` (repeat it for each). The command reads each listed
-   operator's `pending`, leaves out an operator with nothing pending (the
-   pool skips one too), and sends the batch when its total is non-zero:
+1. Set the addresses and endpoints. `SOURCE_DOMAIN` is the payment chain's CCTP
+   domain. `IRIS` is Circle's attestation service, and `TRANSMITTER` is Circle's
+   `MessageTransmitterV2` on the governance chain:
 
    ```bash
-   decdn node sweep --with 0xAbc… --with 0xDef…
+   POOL=0x...             # PaymentPool, on the payment chain
+   FEE_ROUTER=0x...       # FeeRouter, on the governance chain
+   PAYMENT_RPC=https://...
+   GOVERNANCE_RPC=https://...
+   KEYSTORE=/path/to/keystore
+   export ETH_PASSWORD=/path/to/password-file   # cast reads the keystore password here
+   SOURCE_DOMAIN=3        # Arbitrum
+   NETWORK=mainnet        # or testnet
+
+   if [ "$NETWORK" = mainnet ]; then
+     IRIS=https://iris-api.circle.com
+     TRANSMITTER=0x81D40F21F12A8F0E3252Bccb954D722d4c464B64
+   else
+     IRIS=https://iris-api-sandbox.circle.com
+     TRANSMITTER=0xE737e5cEBEEBa77EFE34D4aa090756590b1CE275
+   fi
    ```
 
-   The command reads and plans every pool before it sends anything, so a
-   failed read sends no transaction. For each pool with a share it prints the
-   batch total, the number of operators in the batch and any listed operator
-   it skipped. After the sweep it prints the transaction, the `SweepSent`
-   total and bridge fee, and one line per swept operator with its share.
-   `--json` gives the same data as JSON, with `pending` and
-   `batch` in place of the count and the skipped list.
-   `--pool eip155:<chainId>:<address>` sweeps one pool. The operator keystore
-   pays the gas on each payment chain.
+2. Read the fee total and the minimum. `sweep()` reverts with `BelowMinSweep`
+   while the total is below the minimum (25 USDC in the reference deployment):
 
-   `--dry-run` sends nothing. It simulates each pool's sweep. A sweep that the
-   pool or the CCTP messenger would refuse reads `would_revert` with the
-   reason, and the command exits non-zero.
+   ```bash
+   cast call "$POOL" 'unsweptFees()(uint256)' --rpc-url "$PAYMENT_RPC"
+   cast call "$POOL" 'MIN_SWEEP()(uint256)' --rpc-url "$PAYMENT_RPC"
+   ```
 
-   The command sends the pools' sweeps in turn and stops at the first sweep
-   that fails. That pool's line reads `failed` with the error. Each later pool
-   with a share reads `not_sent`. The command prints every line, then exits
-   non-zero. A line keeps the `tx` of each sweep that was broadcast: pass a
-   confirmed one to `receive-sweeps --tx`. A sweep whose receipt was not read
-   can still confirm, so check its `tx` before a re-run. A re-run reads a
-   share already swept as nothing pending.
+3. Sweep. The pool burns its whole fee total over CCTP. Keep the transaction
+   hash: the next step needs it, and it also resumes a sweep from another shell.
+   An empty hash means that the sweep failed or that `cast` got no receipt. Read
+   the fee total again before you retry:
 
-3. Complete it on the governance chain: `decdn node receive-sweeps` scans each
-   pool for the operator's `Swept` events (from the known deployment block, or
-   `--from-block`). A batch another operator sent is found too, since
-   `Swept` indexes each operator. For each sweep transaction the command reads
-   the message and attestation from Circle's attestation service once
-   (`blockchain.cctp_iris_url` or `--iris`; the sandbox
-   `https://iris-api-sandbox.circle.com` on testnets) and calls
-   `CctpSweepReceiver.receiveSweep` once for the whole batch. Each line names
-   the batch size and the operator's share. A standard transfer waits for
-   source-chain finality, so the attestation can stay pending for many
-   minutes: the command waits about half an hour, then reports `pending`, and
-   a re-run completes it. A sweep already received, by this operator or
-   another one of the batch, reports `already_received`. To complete one
-   known sweep, pass `--pool <caip10> --tx <sweep tx hash>`.
+   ```bash
+   SWEEP_TX=$(cast send "$POOL" 'sweep()' --json \
+     --rpc-url "$PAYMENT_RPC" --keystore "$KEYSTORE" \
+     | jq -r 'select(.status == "0x1") | .transactionHash')
+   echo "sweep: $SWEEP_TX"
+   ```
 
-The command needs `blockchain.cctp_sweep_receiver_address` (or
-`--cctp-sweep-receiver-address`). `decdn node doctor` checks that each pool's
-`sweepRecipient()` equals it: a mismatch means the pool belongs to another
-deployment, and its sweeps land where this governance chain never sees them.
+4. Wait for the message and its attestation. A standard transfer waits for
+   source-chain finality, so this takes about 15 to 20 minutes. Until then the
+   service answers `404` or a `status` that is not `complete`, and the loop asks
+   again. The message never expires, so you can stop and continue later:
+
+   ```bash
+   READY=
+   while [ -n "$SWEEP_TX" ] && [ -z "$READY" ]; do
+     sleep 30
+     READY=$(curl -sf "$IRIS/v2/messages/$SOURCE_DOMAIN?transactionHash=$SWEEP_TX" \
+       | jq -r '.messages[0] | select(.status == "complete") | "\(.message) \(.attestation)"')
+   done
+   MESSAGE=${READY% *}
+   ATTESTATION=${READY#* }
+   ```
+
+5. Receive it on the governance chain. The USDC is minted to `FeeRouter`.
+   `Nonce already used` means another account received the message first:
+
+   ```bash
+   cast send "$TRANSMITTER" 'receiveMessage(bytes,bytes)' "$MESSAGE" "$ATTESTATION" \
+     --rpc-url "$GOVERNANCE_RPC" --keystore "$KEYSTORE"
+   ```
+
+6. Forward. `FeeRouter` pays its whole USDC balance to the fee recipient, so
+   one forward serves every sweep received before it:
+
+   ```bash
+   cast send "$FEE_ROUTER" 'forward()' --rpc-url "$GOVERNANCE_RPC" --keystore "$KEYSTORE"
+   ```
+
+A local `dev-deploy.sh` chain has no attestation service. There, `MESSAGE` is the
+argument of the `MessageSent` event in the sweep's receipt, `TRANSMITTER` is the
+`LoopbackCctp` address, and any non-empty `ATTESTATION` works.
+
+### Limits
+
+- **A retired pool contract can hold less than the minimum.** Sweep a pool
+  contract before the nodes drop it. To recover a remainder later, any account
+  opens a pool in that contract, redeems its own voucher to raise the fee total
+  to `MIN_SWEEP`, and sweeps. It gets the operator share back, so the cost is gas
+  and the missing part of the fee. No `decdn` command does this. It does not
+  work while `openPool` and `topUp` are paused, or after CCTP leaves the chain.
+- **Circle caps one burn** (10,000,000 USDC on Arbitrum One). A sweep sends the
+  whole total, so a total above the cap reverts and stays in the pool until
+  Circle raises the cap. Sweep long before that.
+- **A paused `FeeRouter` still receives.** The receive mints the USDC, and
+  `forward()` reverts until the unpause. The USDC waits in the router.
+- **A new fee recipient gets the balance that is not forwarded.** Call
+  `forward()` before a `setFeeRecipient` proposal executes to pay the old one.
 
 ### CCTP outage
 
-The protocol share travels from each payment chain to the governance chain
-over CCTP standard transfers. An outage of CCTP delays the protocol share
-only. It does not stop serving, payment or governance.
+An outage of CCTP delays the service fee only. It does not stop serving,
+payment or governance: each redemption pays the operator on the payment chain
+with no bridge, and a sweep gives no vote weight.
 
-**What keeps working:**
-
-- Clients pay and nodes serve. Each redemption pays the operator its
-  `operatorBps` share on the payment chain, with no bridge.
-- Nothing is lost. A sweep that already burned waits for its attestation,
-  and standard CCTP messages never expire. A share not yet swept stays in the
-  pool's `pending`.
-- Governance keeps its quorum. Vote weight is declared capacity in
-  `OperatorRegistry`, and quorum is a fraction of the network capacity total.
-  A sweep gives no weight, so an outage changes neither.
-
-**Detect:**
-
-1. `decdn node receive-sweeps` reports attestations as `pending` for hours.
-2. Circle's status page confirms the outage.
-3. If Circle has paused the burn side, `decdn node sweep` reverts and the
-   share stays in `pending`. Nothing needs undoing.
-
-Governance needs no action during the outage.
-
-**Recover:**
-
-1. When attestations complete again, list the backlog with
-   `decdn node receive-sweeps --dry-run`.
-2. Receive the backlog with
-   `decdn node receive-sweeps --pool <caip10> --tx <sweep tx hash>`. Messages
-   never expire, so a later receive costs nothing.
-3. Resume normal batched sweeps (`decdn node sweep`, with `--with` for the
-   operators that share the receive).
+Nothing is lost. A sweep that already burned waits for its attestation. If
+Circle pauses the burn side, `sweep()` reverts and the total stays in the pool.
+When CCTP is back, continue at the step where the sweep stopped.
 
 **If CCTP leaves a payment chain for good:**
 
-1. Deploy a `PaymentPoolBase` variant on another bridge that authenticates
-   the source pool, and its governance-chain adapter (ADR 016 § Bridge
-   adapters). `FeeRouter` does not change.
+1. Deploy a `PaymentPoolBase` variant on another bridge (ADR 016 § Bridge
+   variants). `FeeRouter` does not change.
 2. Nodes replace the old pool with the new one in
    `[[blockchain.payment_chains]].payment_pools`. Clients open pools on the
    new contract.
-3. A share still unswept in the old pool stays there. Frequent batched sweeps
-   keep that amount small.
+3. A fee total still unswept in the old pool contract stays there.
 
 ## Rotating operator keys
 
@@ -1372,8 +1482,6 @@ reports `phase=complete` and moves any seat that is left.
 
 1. Drain, then stop the node.
 2. Redeem every lane that pays the old address, watching `decdn_lanes_open`.
-   Then run `decdn node sweep` and `decdn node receive-sweeps` so the old
-   address's protocol share is not left behind.
 3. Create the new keystore and give the new address a small ETH float. It
    needs no TOKEN: the deposit moves with the call.
 4. Run the command. Check the `Migrated` and `NodeIdBound` events. Each entry

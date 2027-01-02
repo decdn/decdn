@@ -13,7 +13,7 @@
 //! The server reads every source itself (`sources`) and answers the page's
 //! one same-origin `GET /_status` from what it last read. The page so reads
 //! nothing from another origin: the gateway grants no cross-origin read, and
-//! the node's unauthenticated admin port never meets a browser.
+//! the token of the node's admin RPC never reaches a browser.
 //!
 //! `/_status` takes the dashboard's own token, in `token` under `--data-dir`
 //! (by default `~/.decdn/dashboard/token`):
@@ -39,6 +39,7 @@ use tokio::net::TcpListener;
 use super::local_http::{
     Body, allowed_hosts, carries_token, host_header, json, load_or_create_token, private_dir, text,
 };
+use super::node::admin_conn::TokenSource;
 use super::node::resolve_admin_url;
 use super::node_top::{append_metrics_path, resolve_metrics_url};
 
@@ -76,6 +77,7 @@ pub async fn dashboard(args: &DashboardArgs, config_path: Option<&Path>) -> anyh
         pulls_dir: super::activity::pulls_dir(),
         gateway: args.gateway.clone(),
         admin_url,
+        admin_token: TokenSource::locate(None, config_path),
         metrics_url,
         chain,
     };

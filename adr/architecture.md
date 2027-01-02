@@ -42,7 +42,7 @@ graph TD
     N2 -.->|opaque fetch| S3
 ```
 
-Clients send discovery opens (`cdn/client/v1` streams with no voucher) to candidate nodes from the on-chain registry (or skip them with a fresh persisted peer store), decide each answer as it arrives ([ADR 005 § Discovery opens](005-protocol.md#discovery-opens)), stream from the first node that serves over that same `cdn/client/v1` stream, and pay via off-chain payment vouchers (denominated in the payment token). On a cache miss, a node performs a DHT FIND_VALUE lookup (`cdn/dht/v1`), sends the returned candidates discovery opens, pays the first that serves, and pulls via `cdn/client/v1` (paid). When DHT returns no providers, or the holders that answer do not cover every block of the blob, the on-chain origin directory ([ADR 022](022-content-discovery.md#adr-022--content-discovery-at-scale)) is the deterministic last-resort fallback. Every byte delivered, client to node or node to node, is paid.
+Clients send discovery opens (`cdn/client/v1` streams with no voucher) to candidate nodes from the on-chain registry (or skip them with a fresh persisted peer store), decide each answer as it arrives ([ADR 005 § Discovery opens](005-protocol.md#discovery-opens)), stream from the first node that serves over that same `cdn/client/v1` stream, and pay via off-chain payment vouchers (denominated in the payment token). When no participating node serves, a client asks the origins of the content's namespace last ([ADR 012 § Origin fallback](012-client.md#origin-fallback)). On a cache miss, a node performs a DHT FIND_VALUE lookup (`cdn/dht/v1`), sends the returned candidates discovery opens, pays the first that serves, and pulls via `cdn/client/v1` (paid). When DHT returns no providers, or the holders that answer do not cover every block of the blob, the on-chain origin directory ([ADR 022](022-content-discovery.md#adr-022--content-discovery-at-scale)) is the deterministic last-resort fallback. Every byte delivered, client to node or node to node, is paid.
 
 ## Reading Order
 
@@ -158,7 +158,7 @@ Numeric per-ADR index.
 - A node enters the DHT only in an epoch its operator participates in: the operator's deposit paid that epoch's burn ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates))
 - An operator holds vote weight only while it participates, and the weight is the capacity it pays the burn for ([ADR 036 § Formula](036-capacity-voting-weight.md#formula))
 - An origin registers with no deposit, and burns nothing while it does not participate; as an origin, it serves only the namespaces that seat it
-- The fee path is immutable: `PaymentPool.sweepRecipient` → `CctpSweepReceiver.feeRouter` → `FeeRouter`. Each pool pays `operatorBps` (9000 at launch) to the operator, and `FeeRouter` pays the whole swept fee to the fee recipient in the same call and holds no USDC
+- The fee path is immutable: `PaymentPool.sweepRecipient` names `FeeRouter`. Each pool pays `operatorBps` (9000 at launch) to the operator and sweeps the rest as one total. CCTP mints it to `FeeRouter`, and `forward`, which any account can call, pays the whole balance to the fee recipient
 - A proposal that changes the fee recipient or who may act on the protocol is sensitive ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals))
 - A signed response is attributable without a chain read: the requester pays the address that `operator_sig` recovers to ([ADR 005 § Signer binding](005-protocol.md#signer-binding))
 - A NodeId claim needs no key proof. A claimant without the NodeId key gets no traffic, no payment and no DHT record under that NodeId, because the iroh handshake authenticates the key ([ADR 003 § NodeId Claims](003-payments.md#operatorregistry-and-nodeid-claims))
@@ -200,7 +200,7 @@ Two things shape how a defense reads in its home ADR. First: most defenses are *
 
 | Attack | Bounded by | Home |
 |---|---|---|
-| Eclipse | On-chain registry as the sole discovery source, with a persisted peer store as the outage fallback | [ADR 012 § Bootstrap Procedure](012-client.md#bootstrap-procedure) |
+| Eclipse | On-chain contracts as the sole discovery source (the registry, and `OriginAssignment` for the origins), with a persisted peer store as the outage fallback | [ADR 012 § Bootstrap Procedure](012-client.md#bootstrap-procedure) |
 | DHT poisoning / flooding | Holder bound to its QUIC NodeId + origin attestation on every record + DHT rate limiting + a routing table of participating operators only (protocol + node policy) | [ADR 022 § DHT Rate Limiting](022-content-discovery.md#dht-rate-limiting), [§ Routing Table](022-content-discovery.md#routing-table), [§ Origin Attestation](022-content-discovery.md#origin-attestation) |
 | Voucher replay | Cumulative watermark pays `0` on a re-submitted voucher (protocol) | [ADR 003 § Replay attack on vouchers](003-payments.md#replay-attack-on-vouchers) |
 

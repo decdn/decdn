@@ -1,9 +1,9 @@
 //! The payment-chain half of the anvil e2e deploys: one anvil chain is both
 //! the governance chain and the payment chain, as `contracts/dev-deploy.sh`
-//! sets it up. A `LoopbackCctp` plays CCTP V2 on both sides (domain 0),
-//! `DeployProtocol` takes it as its messenger and transmitter, and
-//! `DeployPaymentPool` deploys the `PaymentPool` that sweeps through it to the
-//! governance suite's `CctpSweepReceiver`.
+//! sets it up. A `LoopbackCctp` plays CCTP V2 on both sides (domain 0).
+//! `DeployProtocol` deploys the governance suite and needs no CCTP address, and
+//! `DeployPaymentPool` deploys the `PaymentPool` that sweeps through the
+//! loopback to the suite's `FeeRouter`.
 //!
 //! Included with `mod anvil_deploy;` by each anvil test binary; a directory
 //! under `tests/` is not compiled as its own test binary.
@@ -84,12 +84,12 @@ pub(crate) fn manifest_contract(path: &Path, name: &str) -> anyhow::Result<Addre
 
 /// Run `forge script DeployPaymentPool.s.sol` from `deployer` (`deployer_key`)
 /// against `rpc_url`: one `PaymentPool` settling in `usdc` and sweeping
-/// through `cctp` to `receiver`. Returns the pool `payment_manifest` records.
+/// through `cctp` to `fee_router`. Returns the pool `payment_manifest` records.
 pub(crate) async fn deploy_payment_pool(
     contracts: &Path,
     rpc_url: &str,
     (deployer_key, deployer): (&str, &str),
-    (usdc, cctp, receiver): (Address, Address, Address),
+    (usdc, cctp, fee_router): (Address, Address, Address),
     payment_manifest: &Path,
 ) -> anyhow::Result<Address> {
     let mut cmd = tokio::process::Command::new("forge");
@@ -107,7 +107,7 @@ pub(crate) async fn deploy_payment_pool(
         ])
         .env("USDC_ADDRESS", usdc.to_string())
         .env("CCTP_TOKEN_MESSENGER", cctp.to_string())
-        .env("SWEEP_RECIPIENT", receiver.to_string())
+        .env("SWEEP_RECIPIENT", fee_router.to_string())
         .env("PAUSER", deployer)
         .env("FORCE_OVERWRITE_MANIFEST", "true")
         .kill_on_drop(true);

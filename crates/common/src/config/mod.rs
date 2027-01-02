@@ -95,6 +95,11 @@ pub const DEFAULT_DISK_HEADROOM_MB: u64 = 8192;
 const DEFAULT_MAX_BLOB_SIZE_MB: u64 = 51_200;
 /// Default rate per MB in USDC base units ($0.00001/MB).
 const DEFAULT_RATE_PER_MB: u64 = 10;
+/// Default price limit of a payer, in USDC base units per MB: about $0.019 per
+/// GB, twice the default node rate. `decdn get`, the gateway and the client
+/// libraries refuse a node that quotes more, unless their user sets another
+/// limit. A node's own buying limit is [`ResolvedCache::max_rate_per_mb`].
+pub const DEFAULT_MAX_RATE_PER_MB: u64 = 20;
 /// Default Prometheus metrics port. Exposed publicly so `decdn node top`
 /// (issue #275) can fall back to the same number the daemon binds on
 /// without duplicating the constant.
@@ -1312,40 +1317,6 @@ fn resolve_blockchain_into(
 
     let payment_chains = resolve_payment_chains(file.map_or(&[], |b| &b.payment_chains), bag);
 
-    // Optional: only the CLI's sweep-receipt command reads it. Present-but-zero
-    // is rejected like every other contract address.
-    let cctp_sweep_receiver_address = file
-        .and_then(|b| b.cctp_sweep_receiver_address.clone())
-        .filter(|s| !s.is_empty())
-        .and_then(|v| {
-            bag.try_with(
-                "blockchain.cctp_sweep_receiver_address",
-                parse_contract_address("cctp_sweep_receiver_address", &v),
-            )
-        });
-    if let Some(addr) = cctp_sweep_receiver_address.as_deref() {
-        bag.check(
-            addr.trim_start_matches("0x").bytes().any(|b| b != b'0'),
-            "blockchain.cctp_sweep_receiver_address",
-            "blockchain.cctp_sweep_receiver_address must not be the zero address — \
-             set it to the deployed CctpSweepReceiver contract",
-        );
-    }
-
-    // Optional, CLI-only like the receiver address; checked here so `decdn
-    // config validate` reports a malformed value.
-    if let Some(iris) = file
-        .and_then(|b| b.cctp_iris_url.as_deref())
-        .filter(|s| !s.is_empty())
-    {
-        bag.check(
-            url::Url::parse(iris).is_ok_and(|u| matches!(u.scheme(), "http" | "https")),
-            "blockchain.cctp_iris_url",
-            "blockchain.cctp_iris_url must be an http(s) URL, such as \
-             https://iris-api.circle.com",
-        );
-    }
-
     let operator_registry_address = resolve_contract_address(
         "blockchain.operator_registry_address",
         "operator_registry_address",
@@ -1637,7 +1608,6 @@ fn resolve_blockchain_into(
         eth_keystore,
         keystore_password_file,
         payment_chains,
-        cctp_sweep_receiver_address,
         operator_registry_address,
         origin_assignment_address,
         publisher_registry_address,
@@ -2676,6 +2646,25 @@ fn resolve_content_into(
     }
 }
 
+/// Check `rate` as a payer's price limit, in USDC base units per MB. A limit of
+/// 0 would refuse every paid node, so it is an error rather than a way to turn
+/// the limit off.
+///
+/// # Errors
+///
+/// `rate` is 0 or above [`decdn_protocol::MAX_RATE_PER_MB`], the highest price a
+/// node can quote. The text names no setting.
+pub fn check_max_rate_per_mb(rate: u64) -> Result<u64, String> {
+    let max = decdn_protocol::MAX_RATE_PER_MB;
+    if (1..=max).contains(&rate) {
+        return Ok(rate);
+    }
+    Err(format!(
+        "{rate} is not a price limit: use 1 to {max} (USDC base units per MB); {max} accepts any \
+         price"
+    ))
+}
+
 /// Resolve payment fields.
 ///
 /// Rejects `rate_per_mb == 0`: the value is the public quote, and it
@@ -3213,15 +3202,44 @@ pub fn load_file_config(explicit_path: Option<&Path>) -> anyhow::Result<FileConf
         },
     };
 
-    let contents = std::fs::read_to_string(&path)
-        .map_err(|e| anyhow::anyhow!("failed to read config file {}: {e}", path.display()))?;
-
-    let mut config: FileConfig = toml::from_str(&contents)
-        .map_err(|e| anyhow::anyhow!("failed to parse config file {}: {e}", path.display()))?;
+    let mut config: FileConfig = read_toml(&path)?;
 
     expand_env(&mut config)?;
 
     Ok(config)
+}
+
+/// Read `identity.data_dir` alone from the config file at `path`, with its
+/// `${VAR}` and leading `~` expanded. Nothing else in the file is checked or
+/// expanded, so a `${VAR}` of another field can be unset. `None` when the file
+/// does not set the field.
+///
+/// # Errors
+///
+/// The file cannot be read or is not TOML, the field is not a string, or it
+/// names an unset `${VAR}`.
+pub fn load_data_dir(path: &Path) -> anyhow::Result<Option<PathBuf>> {
+    #[derive(serde::Deserialize)]
+    struct Config {
+        identity: Option<Identity>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Identity {
+        data_dir: Option<PathBuf>,
+    }
+
+    let config: Config = read_toml(path)?;
+    let mut data_dir = config.identity.and_then(|identity| identity.data_dir);
+    expand_path(&mut data_dir, "identity.data_dir")?;
+    Ok(data_dir)
+}
+
+/// Read the TOML file at `path` into a `T`.
+fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
+    let contents = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("failed to read config file {}: {e}", path.display()))?;
+    toml::from_str(&contents)
+        .map_err(|e| anyhow::anyhow!("failed to parse config file {}: {e}", path.display()))
 }
 
 /// Expand `${VAR}` and a leading `~` in the TOML config fields listed
@@ -3300,11 +3318,6 @@ fn expand_env(cfg: &mut FileConfig) -> anyhow::Result<()> {
                 )?;
             }
         }
-        expand_str(
-            &mut b.cctp_sweep_receiver_address,
-            "blockchain.cctp_sweep_receiver_address",
-        )?;
-        expand_str(&mut b.cctp_iris_url, "blockchain.cctp_iris_url")?;
         expand_str(
             &mut b.operator_registry_address,
             "blockchain.operator_registry_address",

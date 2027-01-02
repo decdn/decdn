@@ -10,6 +10,7 @@ fn dashboard() -> Dashboard {
         pulls_dir: None,
         gateway: Url::parse("http://127.0.0.1:8484").unwrap(),
         admin_url: "http://127.0.0.1:9191".to_owned(),
+        admin_token: super::super::node::admin_conn::TokenSource::Unlocated("a test".to_owned()),
         metrics_url: "http://127.0.0.1:9090/metrics".to_owned(),
         chain: Err("no chain".to_owned()),
     };

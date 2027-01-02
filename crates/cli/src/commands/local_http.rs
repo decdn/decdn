@@ -10,6 +10,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Context as _;
+pub(crate) use decdn_common::admin_token::TOKEN_HEADER;
+use decdn_common::admin_token::token_matches;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Bytes, Incoming};
@@ -19,9 +21,6 @@ use hyper::{Request, Response, StatusCode, header};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-
-/// The request header carrying a loopback server's token.
-pub(crate) const TOKEN_HEADER: &str = "x-decdn-token";
 
 /// The body of every response these servers build.
 pub(crate) type Body = BoxBody<Bytes, std::io::Error>;
@@ -80,16 +79,6 @@ pub(crate) fn load_or_create_token(path: &Path) -> anyhow::Result<String> {
             .with_context(|| format!("restrict {}", path.display()))?;
     }
     Ok(token)
-}
-
-/// Compare `given` with `token` without leaking where they differ.
-pub(crate) fn token_matches(token: &str, given: &str) -> bool {
-    token.len() == given.len()
-        && token
-            .bytes()
-            .zip(given.bytes())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0
 }
 
 /// Whether `headers` carry `token` in [`TOKEN_HEADER`].

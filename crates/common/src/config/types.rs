@@ -186,20 +186,14 @@ pub struct BlockchainConfig {
     /// one entry, each with at least one pool; no pool appears twice.
     #[serde(default)]
     pub payment_chains: Vec<PaymentChainConfig>,
-    /// `CctpSweepReceiver` contract address on the governance chain: where a
-    /// payment pool's CCTP sweep lands. Optional; read only by the CLI command
-    /// that submits attested sweeps.
-    pub cctp_sweep_receiver_address: Option<String>,
-    /// Base URL of Circle's CCTP attestation service (Iris), such as
-    /// `https://iris-api.circle.com`. Optional; read only by the CLI command
-    /// that submits attested sweeps, which defaults to the known target's.
-    pub cctp_iris_url: Option<String>,
     /// `OperatorRegistry` contract address. Also the EIP-712 `verifyingContract`
     /// for `StreamResponse` `operator_sig` signatures and origin attestations
     /// (ADR 005 § Signer binding). Required: a wrong address silently produces
     /// signatures no verifier accepts.
     pub operator_registry_address: Option<String>,
-    /// `OriginAssignment` contract address. Optional: when set, the node runs the
+    /// `OriginAssignment` contract address. Optional: when set, a client asks a
+    /// namespace's origins once no node serves a blob (ADR 012 § Origin
+    /// fallback), and the node runs the
     /// chain-backed origin directory for node-to-node routing, resolving a
     /// request's namespace to its seated origins (`getOrigins`, ADR 022) for
     /// the `FIND_VALUE` fallback. Unset => the origin directory is empty, so that
@@ -289,11 +283,10 @@ pub struct BlockchainConfig {
     /// `10_000_000`). Must be nonzero (the pool's `openPool` reverts on a zero
     /// deposit).
     ///
-    /// Size a client's to at least 1.25 times what a node needs to serve, which
-    /// is the sum of its refundable floor `M` and the price of one chunk: a
-    /// client's recovery step tops up only a shortfall of at least a fifth of
-    /// this deposit (ADR 003 § Deposit Economics). The daemon's step tops up
-    /// any shortfall.
+    /// Size it to at least 1.25 times what a node needs to serve, which is the
+    /// sum of its refundable floor `M` and the price of one chunk: the recovery
+    /// step of both binaries tops up only a shortfall of at least a fifth of
+    /// this deposit (ADR 003 § Deposit Economics).
     pub buyer_working_deposit_micro_usdc: Option<u64>,
     /// Whether to issue an unlimited (max) USDC approval for the
     /// `PaymentPool` contract so the buyer path can join a pool (#744).

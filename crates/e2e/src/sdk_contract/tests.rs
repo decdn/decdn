@@ -160,15 +160,20 @@ fn public_fixture_carries_two_namespaces() {
 }
 
 /// Each client flavour registers its own capability: the loaders pick
-/// `capabilities[i]` for flavour `i`.
+/// `capabilities[i]` for flavour `i`, a `PUT /_capability` body as it is.
 #[test]
-fn loopback_fixture_carries_two_capabilities() {
-    let grants = ["dcap1:first", "dcap1:second"];
+fn loopback_fixture_carries_two_registrations() {
+    let registrations = ["first", "second"].map(|name| {
+        json!({
+            "capability": format!("dcap1:{name}"),
+            "terms": { "hosts": "any", "signature": "0x01" },
+        })
+    });
     let fixture = loopback_fixture(
         &Content::new(),
         "http://127.0.0.1:8484",
         "127.0.0.1:8484",
-        &grants,
+        &registrations.each_ref().map(ToString::to_string),
     )
     .unwrap();
     assert_eq!(fixture.get("mode"), Some(&json!("loopback")));
@@ -178,19 +183,14 @@ fn loopback_fixture_carries_two_capabilities() {
     );
     assert_eq!(fixture.get("connect"), Some(&json!("127.0.0.1:8484")));
     assert!(fixture.get("token").is_none());
-    assert_eq!(
-        fixture.get("capabilities"),
-        Some(&json!([
-            { "capability": "dcap1:first" },
-            { "capability": "dcap1:second" },
-        ]))
-    );
+    assert_eq!(fixture.get("capabilities"), Some(&json!(registrations)));
     assert!(fixture.get("host").is_none());
     assert!(fixture.get("capability").is_none());
 }
 
-/// A fixture with no namespace or no capability runs no client flavour, so
-/// the helpers refuse it.
+/// A fixture with no namespace or no registration runs no client flavour, so
+/// the helpers refuse it. A registration without signed terms is refused too:
+/// the gateway would not take it.
 #[test]
 fn fixtures_refuse_no_flavour() {
     let public = public_fixture(
@@ -204,8 +204,11 @@ fn fixtures_refuse_no_flavour() {
         },
     );
     assert!(public.is_err());
-    let loopback = loopback_fixture(&Content::new(), "http://x", "x", &[]);
-    assert!(loopback.is_err());
+    let bare = json!({ "capability": "dcap1:first" }).to_string();
+    for registrations in [&[][..], &[bare][..]] {
+        let loopback = loopback_fixture(&Content::new(), "http://x", "x", registrations);
+        assert!(loopback.is_err(), "{registrations:?}");
+    }
 }
 
 /// A suite that runs nothing and reports a fixed outcome.

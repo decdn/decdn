@@ -24,6 +24,7 @@ use alloy::signers::local::PrivateKeySigner;
 use decdn_incentive::SignedCapability;
 
 use crate::PoolContext;
+use crate::pace::RunSpeed;
 
 /// How long a delegated fetch, at the exhausted candidate set, waits for the
 /// application to swap in a new credential before it ends with
@@ -373,6 +374,8 @@ pub struct RunDemand {
     pub(crate) outstanding: AtomicU64,
     /// The highest rate and voucher interval any lane of the run was quoted.
     pub(crate) quotes: QuoteMax,
+    /// How fast the run's fetches verify bytes together.
+    pub(crate) speed: RunSpeed,
 }
 
 impl RunDemand {

@@ -3035,7 +3035,7 @@ async fn empty_blob_delivery(max_blob_size_bytes: u64) -> anyhow::Result<()> {
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(20)),
         max_blob_size_bytes,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         &mut VoucherProgress::default(),
     )
     .await?;
@@ -3145,7 +3145,7 @@ async fn tracked_watermark_survives_post_ack_error() -> anyhow::Result<()> {
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(20)),
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         &mut progress,
     )
     .await;
@@ -4159,7 +4159,7 @@ async fn a_process_that_exits_before_its_last_persist_heals_in_one_rejection() -
             ts,
             deadlines,
             0,
-            0,
+            decdn_protocol::MAX_RATE_PER_MB,
         )
     };
     fetch_shared(hash_a, now_us())
@@ -6504,7 +6504,7 @@ async fn a_mid_stream_pool_exhausted_keeps_the_proofs_the_node_accepted() -> any
             ts,
             deadlines,
             0,
-            0,
+            decdn_protocol::MAX_RATE_PER_MB,
         )
     };
 
@@ -6669,7 +6669,7 @@ async fn a_pool_exhausted_between_root_voucher_and_reveal_resumes_without_heal()
             ts,
             deadlines,
             0,
-            0,
+            decdn_protocol::MAX_RATE_PER_MB,
         )
     };
 
@@ -6748,7 +6748,7 @@ async fn a_payer_that_leaves_mid_stream_books_no_loss_and_the_lane_resumes() -> 
         0,
         now_us(),
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         generous,
         0,
     )
@@ -6796,7 +6796,7 @@ async fn a_payer_that_leaves_mid_stream_books_no_loss_and_the_lane_resumes() -> 
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(30)),
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
     )
     .await
     .map_err(|e| anyhow::anyhow!("follow-up fetch after the drop: {e:#}"))?;
@@ -6847,7 +6847,7 @@ async fn a_mere_disconnect_is_not_a_write_off() -> anyhow::Result<()> {
         0,
         now_us(),
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         deadlines,
         0,
     )
@@ -6879,7 +6879,7 @@ async fn a_mere_disconnect_is_not_a_write_off() -> anyhow::Result<()> {
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(30)),
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
     )
     .await
     .map_err(|e| anyhow::anyhow!("resumed fetch after the disconnect: {e:#}"))?;
@@ -7343,7 +7343,7 @@ async fn buyer_refuses_an_oversized_small_blob_without_paying() -> anyhow::Resul
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(10)),
         16 * 1024,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         &mut progress,
     )
     .await
@@ -7453,7 +7453,7 @@ async fn buyer_accepts_blob_at_exact_ceiling() -> anyhow::Result<()> {
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(10)),
         u64::try_from(payload.len())?,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         &mut progress,
     )
     .await?;
@@ -7691,6 +7691,73 @@ async fn a_stolen_leg_pays_to_the_split_and_the_stealer_pays_for_the_tail() -> a
     Ok(())
 }
 
+/// A slow source's handover lowers its leg's end to what the leg verified,
+/// which can lie behind what it received. The leg pays for at most two chunk
+/// groups past its received bytes from then on, and for nothing when it paid
+/// further ahead before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leg_whose_end_falls_behind_its_received_bytes_stops_paying_ahead() -> anyhow::Result<()>
+{
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use decdn_client::PeerSource;
+    use decdn_client::source::BlobSource as _;
+
+    let group = decdn_bao_range::CHUNK_GROUP_BYTES;
+    let mib: u64 = 1024 * 1024;
+    let payload = vec![0x4Bu8; 8 * 1024 * 1024];
+    let total = u64::try_from(payload.len())?;
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    let (store, signer, deposit) = seeded_store()?;
+    let (target, _server_eth, server_ep, server_task) =
+        spawn_handler_server(cache, store, RATE_PER_MB, 16).await?;
+
+    let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
+    let ctx = pool_context(&client_ep, signer, deposit);
+    let ledger = Arc::new(ctx.new_ledger());
+    let stream_dom = stream_domain();
+    let source = PeerSource::new(
+        &client_ep,
+        target,
+        Arc::new(std::sync::Mutex::new(ctx)),
+        Arc::clone(&ledger),
+        &stream_dom,
+        decdn_protocol::client::NO_NAMESPACE,
+        0,
+        decdn_client::RateCeiling::new(u64::MAX),
+        PullDeadlines::new(Duration::from_secs(10), Duration::from_secs(10), 0)?,
+        None,
+    );
+
+    let range = decdn_bao_range::align_range(0, 4 * mib, total)?;
+    let wire_len = support::bao_wire_len(total, 0, 4 * mib);
+    let end = Arc::new(AtomicU64::new(u64::MAX));
+    let (header, mut reader) = source.open(*hash.as_bytes(), range.clone()).await?;
+    source.stop_at(&mut reader, Arc::clone(&end), &range, header.total_bytes);
+    let read = read_groups(&mut reader, wire_len, mib).await?;
+    let paid_before = ledger.paid_bytes();
+    end.store(read - 128 * 1024, Ordering::SeqCst);
+    // The leg reads on for a while, as one that has not seen its end yet.
+    let more = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_groups(&mut reader, wire_len - read, 4 * group),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("the leg stalled past its lowered end"))??;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    source.stop(reader).await?;
+    let paid = ledger.paid_bytes();
+    anyhow::ensure!(
+        paid <= paid_before.max(U256::from(read + more + 2 * group)),
+        "the leg pays for at most two groups past the {read} + {more} bytes it received: \
+         {paid} after {paid_before}"
+    );
+
+    drop(source);
+    shutdown([server_task], [&client_ep, &server_ep]).await?;
+    Ok(())
+}
+
 /// The per-stream bound on a GAP-scoped leg (`byte_len > 0`), the shape the
 /// gap-driven driver opens through `PeerSource`. One stream carries at most the
 /// cap's worth of content from its own offset, so (a) a leg that starts past the
@@ -7852,8 +7919,8 @@ async fn progress_callback_reports_monotonic_delivery() -> anyhow::Result<()> {
         0,
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(10)),
-        0, // unlimited buyer blob-size ceiling
-        0, // unlimited buyer rate ceiling
+        0,                               // unlimited buyer blob-size ceiling
+        decdn_protocol::MAX_RATE_PER_MB, // any price
         &mut progress,
         Some(&record),
     )
@@ -9028,7 +9095,7 @@ impl CapabilityClient {
             now_us(),
             PullDeadlines::whole_transfer(Duration::from_secs(15)),
             0,
-            0,
+            decdn_protocol::MAX_RATE_PER_MB,
         )
         .await
         .map_err(|e| anyhow::anyhow!("fetch: {e:#}"))?;
@@ -9310,7 +9377,7 @@ async fn client_concurrent_same_lane_both_succeed() -> anyhow::Result<()> {
             now_us(),
             PullDeadlines::whole_transfer(Duration::from_secs(15)),
             0,
-            0,
+            decdn_protocol::MAX_RATE_PER_MB,
         ),
         stream_fetch_shared(
             &client_ep,
@@ -9323,7 +9390,7 @@ async fn client_concurrent_same_lane_both_succeed() -> anyhow::Result<()> {
             now_us(),
             PullDeadlines::whole_transfer(Duration::from_secs(15)),
             0,
-            0,
+            decdn_protocol::MAX_RATE_PER_MB,
         ),
     );
     // BOTH succeed: the shared ledger serialized voucher issuance, so no voucher
@@ -9419,7 +9486,7 @@ async fn honest_concurrent_rollovers_draw_no_voucher_rejection() -> anyhow::Resu
                 now_us() + round,
                 PullDeadlines::whole_transfer(Duration::from_secs(20)),
                 0,
-                0,
+                decdn_protocol::MAX_RATE_PER_MB,
             ),
             stream_fetch_shared(
                 &client_ep,
@@ -9434,7 +9501,7 @@ async fn honest_concurrent_rollovers_draw_no_voucher_rejection() -> anyhow::Resu
                 now_us() + round + 1,
                 PullDeadlines::whole_transfer(Duration::from_secs(20)),
                 0,
-                0,
+                decdn_protocol::MAX_RATE_PER_MB,
             ),
         );
         let bytes_a = ra.map_err(|e| anyhow::anyhow!("round {round} pull A failed: {e:?}"))?;
@@ -9494,7 +9561,7 @@ async fn a_sub_chunk_stream_on_a_live_chain_sends_only_its_closing_voucher() -> 
             request_id,
             PullDeadlines::whole_transfer(Duration::from_secs(30)),
             0,
-            0,
+            decdn_protocol::MAX_RATE_PER_MB,
         )
     };
 
@@ -12940,7 +13007,7 @@ async fn a_zero_byte_stream_end_against_held_credit_is_written_off() -> anyhow::
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(20)),
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
     )
     .await
     .err()
@@ -13021,7 +13088,7 @@ async fn a_partial_delivery_before_an_early_stream_end_writes_off_the_unverified
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(20)),
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
     )
     .await
     .err()
@@ -13182,7 +13249,7 @@ async fn client_rejects_a_frame_that_straddles_the_promised_length() -> anyhow::
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(20)),
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         &mut progress,
     )
     .await
@@ -13361,7 +13428,7 @@ async fn fetch_inflated_garbage(frame: usize) -> anyhow::Result<(anyhow::Error, 
         // No buyer-side size ceiling: the bound under test is verification, not
         // `max_blob_size_bytes`.
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         &mut progress,
     )
     .await
@@ -13436,7 +13503,7 @@ async fn client_refuses_an_oversized_stream_response_on_its_prefix() -> anyhow::
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(20)),
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         &mut progress,
     )
     .await
@@ -13564,7 +13631,7 @@ async fn client_pays_for_an_honest_prefix_and_stops_at_the_first_bad_group() -> 
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(20)),
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         &mut progress,
     )
     .await
@@ -14917,7 +14984,7 @@ async fn a_discovery_open_past_the_end_asks_for_the_whole_blob() -> anyhow::Resu
             ctx: &ctx,
             namespace_id: decdn_protocol::client::NO_NAMESPACE,
             span: (total + (1 << 20), 1024),
-            max_rate_per_mb: 0,
+            max_rate_per_mb: decdn_protocol::MAX_RATE_PER_MB,
         },
         decdn_client::session::ProxyWarmingParams {
             enabled: false,
@@ -16109,7 +16176,7 @@ impl HoldFixture {
             now_us(),
             PullDeadlines::whole_transfer(Duration::from_secs(8)),
             0,
-            0,
+            decdn_protocol::MAX_RATE_PER_MB,
         )
         .await
     }
@@ -17524,11 +17591,15 @@ fn peer_lane<'a>(
 /// blob's one holder. The holder is gone when the fetch starts, and the blob
 /// is in the node's origin by then, so the fetch completes from the standby and
 /// pays it alone.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture: two nodes and their lanes"
+)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_that_missed_serves_as_a_standby() -> anyhow::Result<()> {
     use decdn_client::{
-        AcquireEnv, AcquireTarget, BudgetPacer, ClientRangedStore, FakeFunder, Holder,
-        RangedStore as _, Recovery, RecoveryGate, SourceSet, StaticSources, StopPolicy,
+        AcquireEnv, AcquireTarget, BudgetPacer, ClientRangedStore, FakeFunder, RangedStore as _,
+        Recovery, RecoveryGate, SourceRole, SourceSet, StaticSources, StopPolicy,
     };
 
     let payload = vec![0x4Fu8; 3 * 1024 * 1024];
@@ -17582,10 +17653,12 @@ async fn a_node_that_missed_serves_as_a_standby() -> anyhow::Result<()> {
     let holders = lanes
         .holders()
         .into_iter()
-        .map(|holder| Holder {
-            standby: holder.provider == standby_operator,
-            discovered_holder: holder.provider != standby_operator,
-            ..holder
+        .map(|mut holder| {
+            holder.discovered_holder = holder.provider != standby_operator;
+            if !holder.discovered_holder {
+                holder.role = SourceRole::Standby;
+            }
+            holder
         })
         .collect();
     let provider = UndiscoverableSources(lanes);
@@ -17617,6 +17690,7 @@ async fn a_node_that_missed_serves_as_a_standby() -> anyhow::Result<()> {
             pacing: None,
             max_blob_bytes: 0,
             run: None,
+            min_throughput_bps: None,
         },
     )
     .await?;

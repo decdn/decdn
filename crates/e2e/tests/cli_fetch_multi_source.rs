@@ -30,6 +30,7 @@
 //!      cumulative watermark against BOTH node operators, on the SAME pool id
 //!      — the ADR 039 payment model (one pool, one lane per provider), not two
 //!      separate pools.
+//!   4. The speed target of the run reaches the fetch.
 //!
 //! Gated behind the `anvil-e2e` feature (off by default). Requires `anvil` +
 //! `forge` on `PATH` and a prior build of both `decdn` and `decdn-node`:
@@ -57,7 +58,7 @@ use anyhow::Context;
 use decdn_cache::Hash;
 use decdn_common::admin::AdminRpcClient;
 use decdn_e2e::chain::ChainFixture;
-use decdn_e2e::cli::{decdn_command, ensure_decdn_cli_built};
+use decdn_e2e::cli::{CLIENT_DEBUG_LOG, check_speed_target, decdn_command, ensure_decdn_cli_built};
 use decdn_e2e::node::NodeFixture;
 use decdn_e2e::poll;
 use decdn_incentive::buyer_pool::BuyerPoolStore;
@@ -70,6 +71,9 @@ const KEYSTORE_PASSWORD: &str = "multi-source-e2e-password";
 /// Standard journey tier (see [`decdn_e2e::timeout`] for the tier rule): two
 /// daemons plus a chain, but no long internal poll ladder.
 const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::STANDARD;
+
+/// The speed target of the run, in bytes per second.
+const SPEED_TARGET: u64 = 123_457;
 
 /// Bytes per bao chunk group (matches `decdn_bao_range::IROH_BLOCK_SIZE`,
 /// chunk-log 4 == 16 KiB chunk groups).
@@ -327,6 +331,7 @@ async fn run_fetch_until_both_lanes_bill(
         let before_b = billed_bytes(data_dir, op_b)?;
 
         let output = tokio::process::Command::from(decdn_command(data_dir, KEYSTORE_PASSWORD)?)
+            .env("RUST_LOG", CLIENT_DEBUG_LOG)
             .arg("get")
             .args(args)
             .output()
@@ -336,6 +341,7 @@ async fn run_fetch_until_both_lanes_bill(
             let billed_a = billed_bytes(data_dir, op_a)?.saturating_sub(before_a);
             let billed_b = billed_bytes(data_dir, op_b)?.saturating_sub(before_b);
             if billed_a > 0 && billed_b > 0 {
+                check_speed_target(&String::from_utf8_lossy(&output.stderr), SPEED_TARGET)?;
                 return Ok((before_a, before_b));
             }
             tracing::debug!(
@@ -422,5 +428,7 @@ fn fetch_argv(
         DEPOSIT_MICRO_USDC.to_string(),
         "--max-sources".into(),
         "4".into(),
+        "--min-throughput-bps".into(),
+        SPEED_TARGET.to_string(),
     ]
 }

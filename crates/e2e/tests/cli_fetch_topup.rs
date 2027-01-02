@@ -324,6 +324,9 @@ fn topup_fetch_argv_with_deposits(
         keystore.display().to_string(),
         "--working-deposit-micro-usdc".into(),
         working_deposit_micro_usdc.to_string(),
+        // These journeys price the node at the wire cap.
+        "--max-rate-per-mb".into(),
+        decdn_protocol::MAX_RATE_PER_MB.to_string(),
     ]
 }
 

@@ -20,7 +20,7 @@
 //! | Buyer bookkeeping | [`buyer_pool`] (the buyer's pools and lanes), `buyer_pool_table` and `buyer_pool_redb` (an on-disk `redb` store, behind the `buyer-store-core` and `redb` features) |
 //! | Response signatures | [`stream_sig`] (the `operator_sig` on stream responses), [`origin_attestation`] (origin attestations), [`bind_sig`] (client bindings and the shared `OperatorRegistry` domain), [`sig_canon`] (canonical `s`) |
 //! | Keys | [`eth_identity`] (Web3 Secret Storage keystores and the `PrivateKeySigner` they load) |
-//! | Contract bindings | [`payment_pool`] (`PaymentPool`, `FeeRouter`, `CctpSweepReceiver`),[`operator_registry`], [`node_register`], [`erc20`], [`origin_assignment`], [`publisher_registry`], [`content_blacklist`] |
+//! | Contract bindings | [`payment_pool`] (`PaymentPool`), [`operator_registry`], [`node_register`], [`erc20`], [`origin_assignment`], [`publisher_registry`], [`content_blacklist`] |
 //! | Transactions | [`tx`] (send, await the receipt, fail on a revert), [`pool_open_error`] (`PaymentPool` revert decoding), [`log_scan`] (bounded `eth_getLogs` windows that learn a provider's range cap) |
 //!
 //! # Sign and verify a voucher

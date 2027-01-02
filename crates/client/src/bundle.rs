@@ -28,6 +28,7 @@
 //! awaits it. Await it in place, or on a `tokio::task::LocalSet`.
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -840,7 +841,8 @@ pub struct BundleReport {
 pub struct EntryFailure {
     /// The entry's path.
     pub path: String,
-    /// Why, with secrets redacted.
+    /// Why, with secrets redacted. For an entry whose every source asks for more
+    /// than the price limit, it holds the text of [`crate::PriceAboveLimit`].
     pub error: String,
 }
 
@@ -877,6 +879,7 @@ pub struct BundlePullerBuilder {
     jobs: usize,
     max_lane_streams: usize,
     max_rate_per_mb: u64,
+    min_throughput_bps: Option<NonZeroU64>,
     max_blob_bytes: u64,
     interactive: bool,
     give_up_after: Option<Duration>,
@@ -923,7 +926,8 @@ impl BundlePuller {
             namespace: None,
             jobs: 4,
             max_lane_streams: 4,
-            max_rate_per_mb: 0,
+            max_rate_per_mb: decdn_common::config::DEFAULT_MAX_RATE_PER_MB,
+            min_throughput_bps: None,
             max_blob_bytes: 1 << 40,
             interactive: false,
             give_up_after: None,
@@ -1123,10 +1127,26 @@ impl BundlePullerBuilder {
         self
     }
 
-    /// The most a lane pays per MiB: a lane refuses a stream whose signed
-    /// quote is above it. `0`, the default, sets no ceiling.
+    /// The most to pay a node per MiB, in micro-USDC, from 1 to 1000: a node
+    /// whose signed price is above it is never paid. The default is
+    /// [`decdn_common::config::DEFAULT_MAX_RATE_PER_MB`], and 1000 accepts any
+    /// price. A blob whose every source asks for more fails with
+    /// [`crate::PriceAboveLimit`]. An entry of a bundle is one of the report's
+    /// failures ([`EntryFailure`]) with the text of that error.
     pub const fn max_rate_per_mb(mut self, rate: u64) -> Self {
         self.max_rate_per_mb = rate;
+        self
+    }
+
+    /// The slowest source to stay with, in content bytes per second. A source
+    /// that runs alone, with less than that over its last 30 s, gives its work
+    /// to another source that can take it, at most once per attempt at a blob.
+    /// A standby or an origin takes it only once the slow source was alone for
+    /// 30 s. It keeps the work when there is none. While the pull as a whole reaches the
+    /// target, this rule is off: the entries of a bundle share one link. A
+    /// stream of one blob is judged alone. None by default.
+    pub const fn min_throughput_bps(mut self, target: Option<NonZeroU64>) -> Self {
+        self.min_throughput_bps = target;
         self
     }
 
@@ -1190,10 +1210,14 @@ impl BundlePullerBuilder {
     ///
     /// # Errors
     ///
-    /// An RPC serves another chain, the RPC URL is malformed, the capability
+    /// The price limit is not one
+    /// ([`decdn_common::config::check_max_rate_per_mb`]), an RPC serves another
+    /// chain, the RPC URL is malformed, the capability
     /// does not decode, the buyer store cannot read or record its lane salt (a
     /// self-owned run), or the `PaymentPool` token read fails.
     pub async fn build(self) -> anyhow::Result<BundlePuller> {
+        decdn_common::config::check_max_rate_per_mb(self.max_rate_per_mb)
+            .map_err(|why| anyhow::anyhow!("max_rate_per_mb: {why}"))?;
         self.chain.verify().await?;
         // The first pass pays through the first pool of the buyer's route,
         // and pays only the nodes routed to it; each later pass pays through
@@ -1272,6 +1296,7 @@ impl BundlePullerBuilder {
             nodes: self.nodes,
             discovery,
             max_rate_per_mb: self.max_rate_per_mb,
+            min_throughput_bps: self.min_throughput_bps,
             max_blob_bytes: self.max_blob_bytes,
             deposit,
             namespace_id: namespace_id(self.namespace),
