@@ -379,7 +379,7 @@ pub(crate) struct QuoteView {
     /// The lowest and highest rate of the nodes the pull would draw from,
     /// in micro-USDC per MiB.
     pub(crate) rates: Option<(u64, u64)>,
-    /// The `--max-rate-per-mb` ceiling; `0` sets none.
+    /// The `--max-rate-per-mb` limit.
     pub(crate) ceiling: u64,
     /// Answering nodes above the ceiling, which the pull refuses.
     pub(crate) above_ceiling: usize,
@@ -451,7 +451,7 @@ pub(crate) fn view(
         unanswered = unanswered.max(asked.unreachable + asked.clock_skewed);
         rate_limited = rate_limited.max(asked.rate_limited);
         for answer in &asked.answers {
-            if ceiling != 0 && answer.rate_per_mb > ceiling {
+            if answer.rate_per_mb > ceiling {
                 above.insert(answer.candidate.node_id);
             }
         }
@@ -556,12 +556,11 @@ pub(crate) fn write_quote(w: &mut impl Write, view: &QuoteView) -> std::io::Resu
             || "no usable rate".to_owned(),
             |(lo, hi)| format!("rates {} USDC/GB", rate_range(lo, hi)),
         );
-        let ceiling = if view.ceiling == 0 {
-            "ceiling: none".to_owned()
-        } else {
-            format!("ceiling: {} USDC/GB", usdc_per_gb(view.ceiling))
-        };
-        writeln!(w, "nodes    {held}{silent}   {rates}   ({ceiling})")?;
+        let ceiling = usdc_per_gb(view.ceiling);
+        writeln!(
+            w,
+            "nodes    {held}{silent}   {rates}   (ceiling: {ceiling} USDC/GB)"
+        )?;
     }
     match (&view.price, view.content_bytes) {
         (Some(price), _) => writeln!(
@@ -647,7 +646,7 @@ pub(crate) fn json_quote(uri: &str, view: &QuoteView) -> serde_json::Value {
         "outage_fallback": view.outage_fallback,
         "rate_min_per_mib": view.rates.map(|r| r.0),
         "rate_max_per_mib": view.rates.map(|r| r.1),
-        "ceiling_per_mib": (view.ceiling != 0).then_some(view.ceiling),
+        "ceiling_per_mib": view.ceiling,
         "above_ceiling": view.above_ceiling,
         "price_micro_usdc": view.price.map(|p| serde_json::json!({
             "low": p.low.to_string(),

@@ -25,7 +25,9 @@ use decdn_client::session::{
     ChainAdoption, ChainConfig, DepositPolicy, DiscoveryOptions, PoolOpen, PullSite,
 };
 use decdn_client::uri::{DecdnUri, UriTarget};
-use decdn_client::{FundingEvent, FundingNeeded, GaveUp, NoAffordableSource, endpoint};
+use decdn_client::{
+    FundingEvent, FundingNeeded, GaveUp, NoAffordableSource, PriceAboveLimit, endpoint,
+};
 use decdn_common::config::ResolvedDiscovery;
 use decdn_incentive::buyer_pool::BuyerPoolStore;
 use decdn_incentive::buyer_pool_redb::RedbBuyerPoolStore;
@@ -738,6 +740,7 @@ impl GetError {
             Some(FundingNeeded::NewCapability { .. }) => Self::NewCapability { reason },
             Some(FundingNeeded::PublisherPool { .. }) => Self::PublisherPool { reason },
             _ if is_short => Self::OwnFunds { reason },
+            _ if err.downcast_ref::<PriceAboveLimit>().is_some() => Self::PriceLimit { reason },
             _ if err.downcast_ref::<GaveUp>().is_some() => Self::NoProgress { reason },
             _ => Self::Other { reason },
         }

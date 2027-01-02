@@ -95,6 +95,11 @@ pub const DEFAULT_DISK_HEADROOM_MB: u64 = 8192;
 const DEFAULT_MAX_BLOB_SIZE_MB: u64 = 51_200;
 /// Default rate per MB in USDC base units ($0.00001/MB).
 const DEFAULT_RATE_PER_MB: u64 = 10;
+/// Default price limit of a payer, in USDC base units per MB: about $0.019 per
+/// GB, twice the default node rate. `decdn get`, the gateway and the client
+/// libraries refuse a node that quotes more, unless their user sets another
+/// limit. A node's own buying limit is [`ResolvedCache::max_rate_per_mb`].
+pub const DEFAULT_MAX_RATE_PER_MB: u64 = 20;
 /// Default Prometheus metrics port. Exposed publicly so `decdn node top`
 /// (issue #275) can fall back to the same number the daemon binds on
 /// without duplicating the constant.
@@ -2674,6 +2679,25 @@ fn resolve_content_into(
         denied_hashes,
         regions,
     }
+}
+
+/// Check `rate` as a payer's price limit, in USDC base units per MB. A limit of
+/// 0 would refuse every paid node, so it is an error rather than a way to turn
+/// the limit off.
+///
+/// # Errors
+///
+/// `rate` is 0 or above [`decdn_protocol::MAX_RATE_PER_MB`], the highest price a
+/// node can quote. The text names no setting.
+pub fn check_max_rate_per_mb(rate: u64) -> Result<u64, String> {
+    let max = decdn_protocol::MAX_RATE_PER_MB;
+    if (1..=max).contains(&rate) {
+        return Ok(rate);
+    }
+    Err(format!(
+        "{rate} is not a price limit: use 1 to {max} (USDC base units per MB); {max} accepts any \
+         price"
+    ))
 }
 
 /// Resolve payment fields.

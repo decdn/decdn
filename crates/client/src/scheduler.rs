@@ -3267,8 +3267,9 @@ fn settle_lost_extras(extras_running: &mut usize, workers_empty: bool, hash: [u8
 ///   byte;
 /// - a halt, once a sibling bundle entry ends the pull: the acquire returns
 ///   it after its drain, and the pull ends with the sibling's error instead;
-/// - [`crate::NoAffordableSource`] or [`crate::NoSourceHasBlob`] on a
-///   unanimous verdict of the sources, the former once no recovery step can
+/// - [`crate::NoAffordableSource`], [`crate::NoSourceHasBlob`] or
+///   [`crate::PriceAboveLimit`] on a
+///   unanimous verdict of the sources, the first once no recovery step can
 ///   raise the deposit;
 /// - [`crate::PoolReplaced`] when the recovery step opened a new pool: the
 ///   caller runs the remaining work again against it;
@@ -4102,19 +4103,19 @@ where
                     }
                 }
                 arrived = next_opt(&mut arrivals), if arrivals.is_some() => {
-                    match arrived {
-                        Some(holder) => {
-                            tracing::debug!(
-                                provider = %holder.provider,
-                                rank = holder.rank,
-                                discovered_holder = holder.discovered_holder,
-                                role = ?holder.role,
-                                "a late answer joined"
-                            );
-                            sources.holders_arrived(vec![holder]);
-                            growth.wanted = true;
-                        }
-                        None => arrivals = None,
+                    if let Some(holder) = arrived {
+                        tracing::debug!(
+                            provider = %holder.provider,
+                            rank = holder.rank,
+                            discovered_holder = holder.discovered_holder,
+                            role = ?holder.role,
+                            "a late answer joined"
+                        );
+                        sources.holders_arrived(vec![holder]);
+                        growth.wanted = true;
+                    } else {
+                        arrivals = None;
+                        sources.arrivals_ended();
                     }
                 }
                 () = sleep_until_opt(wake) => {}

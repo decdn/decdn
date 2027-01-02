@@ -118,8 +118,8 @@ fn a_round_tallies_a_timestamp_refusal_apart_from_silence() {
 }
 
 /// A round holds none only when a node answered and every verified answer
-/// was a signed `NotFound`: silence says nothing of the blob, and a holder,
-/// an `Unfunded` or a `Declined` answer is not a miss.
+/// was a signed `NotFound`, at any price: silence says nothing of the blob, and
+/// a holder, an `Unfunded` or a `Declined` answer is not a miss.
 #[test]
 fn a_round_holds_none_only_when_every_answer_is_not_found() {
     let sample = (harvest_key(7), 5.0, 1, Address::repeat_byte(7));
@@ -140,18 +140,132 @@ fn a_round_holds_none_only_when_every_answer_is_not_found() {
         OpenOutcome::Unreachable,
         OpenOutcome::Unverifiable,
     ]));
+    let dear_miss = || {
+        OpenOutcome::OverCeiling(OverLimit {
+            lacks: true,
+            ..dear(8, 21)
+        })
+    };
+    assert!(holds_none(vec![dear_miss(), OpenOutcome::Unreachable]));
+    assert!(holds_none(vec![
+        OpenOutcome::NonHolder(miss(), sample),
+        dear_miss()
+    ]));
     assert!(!holds_none(vec![OpenOutcome::Unreachable]));
     for other in [
         OpenOutcome::Unfunded(miss(), sample),
         OpenOutcome::Holder(holder(8, 5.0), sample),
         OpenOutcome::Declined,
-        OpenOutcome::OverCeiling,
+        OpenOutcome::OverCeiling(dear(8, 21)),
         OpenOutcome::Unusable,
     ] {
         assert!(!holds_none(vec![
             OpenOutcome::NonHolder(miss(), sample),
             other
         ]));
+    }
+}
+
+/// The node of operator `b` above a limit of 20, at `quoted`.
+fn dear(b: u8, quoted: u64) -> OverLimit {
+    OverLimit {
+        node_id: harvest_key(b),
+        operator: Address::repeat_byte(b),
+        rtt_ms: 5.0,
+        price: crate::PriceAboveLimit {
+            lowest_quote: quoted,
+            limit: 20,
+        },
+        lacks: false,
+    }
+}
+
+/// [`dear`], from an answer that says the node lacks the blob.
+fn dear_miss(b: u8, quoted: u64) -> OverLimit {
+    OverLimit {
+        lacks: true,
+        ..dear(b, quoted)
+    }
+}
+
+/// The error of a round names the price of a node that may have the blob, and
+/// none when each node above the limit lacks it. A caller that keeps none of
+/// the nodes leaves none in the error, and no price.
+#[test]
+fn a_rounds_price_is_of_a_node_that_may_have_the_blob() {
+    let round = |found| {
+        let said = Dropouts {
+            asked: 2,
+            over_ceiling: 2,
+            ..Dropouts::default()
+        };
+        NoServeTarget::with_over_limit(no_serve_target_error(said), found)
+    };
+    let price = |err: &anyhow::Error| {
+        err.downcast_ref::<crate::PriceAboveLimit>()
+            .map(|p| p.lowest_quote)
+    };
+    let mixed = round(vec![dear_miss(1, 21), dear(2, 30)]);
+    assert_eq!(price(&mixed), Some(30));
+    let misses = round(vec![dear_miss(1, 21)]);
+    assert_eq!(price(&misses), None);
+    assert_eq!(NoServeTarget::over_limit_of(&misses).len(), 1);
+    let none_kept = NoServeTarget::with_over_limit(mixed, Vec::new());
+    assert_eq!(price(&none_kept), None);
+    assert!(NoServeTarget::over_limit_of(&none_kept).is_empty());
+}
+
+/// The error of a round that met `dear` nodes names the lowest of their
+/// prices, and says whether a node gave no answer. A verified answer above the
+/// limit shows that the configuration is right, so an unverifiable answer
+/// beside it is no configuration fault.
+#[test]
+fn a_round_above_the_limit_names_the_lowest_price() {
+    let of = |d: Dropouts| {
+        let found = vec![dear(1, 30), dear(2, 21)];
+        NoServeTarget::with_over_limit(no_serve_target_error(d), found)
+    };
+    let counts = Dropouts {
+        asked: 3,
+        over_ceiling: 2,
+        ..Dropouts::default()
+    };
+    for (round, unheard) in [
+        (
+            Dropouts {
+                unreachable: 1,
+                ..counts
+            },
+            true,
+        ),
+        (
+            Dropouts {
+                rate_limited: 1,
+                ..counts
+            },
+            true,
+        ),
+        (
+            Dropouts {
+                declined: 1,
+                ..counts
+            },
+            false,
+        ),
+        (
+            Dropouts {
+                unverifiable: 1,
+                ..counts
+            },
+            false,
+        ),
+    ] {
+        let err = of(round);
+        let price = err.downcast_ref::<crate::PriceAboveLimit>();
+        assert_eq!(price.map(|p| (p.lowest_quote, p.limit)), Some((21, 20)));
+        let round = err.downcast_ref::<NoServeTarget>();
+        assert_eq!(round.map(|r| r.unheard), Some(unheard), "{err:#}");
+        assert!(err.downcast_ref::<ResolveConfigFault>().is_none());
     }
 }
 
@@ -355,7 +469,7 @@ async fn a_pinned_node_that_sheds_its_open_names_no_operator() {
     let open = OpenOpts {
         marks: None,
         known_size: None,
-        spec: spec(&conns, &ctx, 0),
+        spec: spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
     };
     let targets = open_pinned(&offline_chain(), None, pinned, Address::ZERO, [7; 32], open).await;
 
@@ -391,7 +505,7 @@ async fn a_pinned_reopen_that_sheds_keeps_the_known_operator() {
     let open = OpenOpts {
         marks: None,
         known_size: None,
-        spec: spec(&conns, &ctx, 0),
+        spec: spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
     };
     let known = Address::repeat_byte(0x42);
     let targets = open_pinned(&offline_chain(), None, pinned, known, [7; 32], open).await;
@@ -433,7 +547,7 @@ async fn a_pinned_fetch_with_a_known_size_opens_the_node_and_keeps_the_size() {
     let open = OpenOpts {
         marks: None,
         known_size: Some(ProvenSize::assume_for_tests(4096)),
-        spec: spec(&conns, &ctx, 0),
+        spec: spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
     };
 
     let targets = resolve_target_node(&opts, (&offline_chain(), &site), &[], [7; 32], open)
@@ -635,11 +749,15 @@ fn a_pinned_open_hints_only_a_verified_holder_size() {
         OpenOutcome::Refuted(Address::repeat_byte(8)),
         OpenOutcome::Unusable,
         OpenOutcome::Declined,
-        OpenOutcome::OverCeiling,
+        OpenOutcome::OverCeiling(dear(8, 21)),
     ] {
         assert_eq!(answered_size_hint(&outcome), None);
     }
 }
+
+/// The price limit of the peer-store fast path tests: each stored rate is
+/// within it.
+const LIMIT: u64 = 20;
 
 /// `store_fast_path` ranks selectable records by latency and excludes a
 /// suppressed one, and refuses to engage below `min_fresh_candidates`. It
@@ -663,8 +781,8 @@ fn fast_path_needs_min_fresh_and_ranks_by_latency() -> anyhow::Result<()> {
     store.record_sample(harvest_operator(9), &harvest_key(9), 5.0, 1, now, &cfg)?;
     store.record_failure(&harvest_operator(9), now)?;
 
-    let targets =
-        store_fast_path(&store, &cfg, 4, now).ok_or_else(|| anyhow::anyhow!("expected Some"))?;
+    let targets = store_fast_path(&store, &cfg, 4, LIMIT, now)
+        .ok_or_else(|| anyhow::anyhow!("expected Some"))?;
     assert_eq!(targets.candidates.len(), 3);
     assert_eq!(targets.candidates[0].node_id, harvest_key(2)); // lowest latency first
     assert_eq!(targets.candidates[1].node_id, harvest_key(3));
@@ -684,7 +802,74 @@ fn fast_path_needs_min_fresh_and_ranks_by_latency() -> anyhow::Result<()> {
         s2.upsert_identity(&harvest_candidate(b), now)?;
         s2.record_sample(harvest_operator(b), &harvest_key(b), 30.0, 1, now, &cfg)?;
     }
-    assert!(store_fast_path(&s2, &cfg, 4, now).is_none());
+    assert!(store_fast_path(&s2, &cfg, 4, LIMIT, now).is_none());
+    Ok(())
+}
+
+/// The fast path asks no node, so it leaves out one whose stored price is above
+/// the limit: a discovery asks that node again. With too few others, there is no
+/// fast path.
+#[test]
+fn fast_path_leaves_out_a_stored_price_above_the_limit() -> anyhow::Result<()> {
+    let cfg = crate::StoreConfig::default();
+    let dir = tempfile::tempdir()?;
+    let store = crate::PeerStore::open(dir.path());
+    let now = 10_000;
+    for (b, rate) in [(1u8, 20), (2, 21), (3, 1), (4, 1)] {
+        store.upsert_identity(&harvest_candidate(b), now)?;
+        store.record_sample(harvest_operator(b), &harvest_key(b), 5.0, rate, now, &cfg)?;
+    }
+    let nodes = |limit| {
+        store_fast_path(&store, &cfg, 4, limit, now).map(|targets| {
+            let mut ids: Vec<_> = targets.candidates.iter().map(|c| c.node_id).collect();
+            ids.sort();
+            ids
+        })
+    };
+    let of = |seeds: &[u8]| {
+        let mut ids: Vec<_> = seeds.iter().map(|b| harvest_key(*b)).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(nodes(21), Some(of(&[1, 2, 3, 4])));
+    assert_eq!(nodes(20), Some(of(&[1, 3, 4])));
+    assert_eq!(nodes(19), None);
+    Ok(())
+}
+
+/// A resolve that starts on the fast path applies the fetch's own price limit.
+#[tokio::test]
+async fn a_resolve_on_the_fast_path_applies_the_price_limit() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = crate::PeerStore::open(dir.path());
+    let (now, cfg) = (now_secs(), crate::StoreConfig::default());
+    for (b, rate) in [(1u8, 20), (2, 21), (3, 1), (4, 1)] {
+        store.upsert_identity(&harvest_candidate(b), now)?;
+        store.record_sample(harvest_operator(b), &harvest_key(b), 5.0, rate, now, &cfg)?;
+    }
+    let site = PullSite {
+        data_dir: dir.path().to_path_buf(),
+        region: None,
+        region_allowlist: Vec::new(),
+    };
+    let client = client_endpoint().await;
+    let (conns, ctx, chain) = (
+        Connections::new(client.clone()),
+        open_ctx(),
+        offline_chain(),
+    );
+    for (limit, sources) in [(21, 4), (20, 3)] {
+        let open = OpenOpts {
+            marks: None,
+            known_size: None,
+            spec: spec(&conns, &ctx, limit),
+        };
+        let opts = DiscoveryOptions::default();
+        let targets = resolve_target_node(&opts, (&chain, &site), &[], [7; 32], open).await?;
+        anyhow::ensure!(targets.candidates.len() == sources, "under {limit}");
+        anyhow::ensure!(targets.samples.is_empty(), "no node was asked");
+    }
+    client.close().await;
     Ok(())
 }
 
@@ -716,8 +901,8 @@ fn stream_opens_do_not_rank_near_nodes_behind_the_origin() -> anyhow::Result<()>
         .ok_or_else(|| anyhow::anyhow!("missing"))?;
     assert_eq!(near.latency_ms, Some(57.0));
     assert_eq!(near.rate_per_mb, Some(4));
-    let targets =
-        store_fast_path(&store, &cfg, 4, now).ok_or_else(|| anyhow::anyhow!("expected Some"))?;
+    let targets = store_fast_path(&store, &cfg, 4, LIMIT, now)
+        .ok_or_else(|| anyhow::anyhow!("expected Some"))?;
     let order: Vec<_> = targets.candidates.iter().map(|c| c.node_id).collect();
     assert_eq!(order, [harvest_key(1), harvest_key(2), harvest_key(3)]);
     Ok(())
@@ -743,8 +928,8 @@ fn failed_first_open_suppresses_the_peer() -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("missing"))?;
     assert!(failed.last_failure_at_secs.is_some());
     assert_eq!(failed.latency_ms, Some(57.0));
-    let targets =
-        store_fast_path(&store, &cfg, 4, now).ok_or_else(|| anyhow::anyhow!("expected Some"))?;
+    let targets = store_fast_path(&store, &cfg, 4, LIMIT, now)
+        .ok_or_else(|| anyhow::anyhow!("expected Some"))?;
     let order: Vec<_> = targets.candidates.iter().map(|c| c.node_id).collect();
     assert_eq!(order, [harvest_key(2), harvest_key(3), harvest_key(4)]);
     Ok(())
@@ -1052,7 +1237,7 @@ fn classify_open_types_each_failure() {
     ];
     for (err, is) in cases {
         let what = format!("{err:#}");
-        let (outcome, stream) = classify_open(&cand, Err(err), 0);
+        let (outcome, stream) = classify_open(&cand, Err(err), decdn_protocol::MAX_RATE_PER_MB);
         assert!(is(&outcome), "{what}");
         assert!(stream.is_none());
     }
@@ -1080,7 +1265,7 @@ async fn a_not_found_answer_is_a_warming_candidate() -> anyhow::Result<()> {
         std::slice::from_ref(&cand),
         None,
         [7; 32],
-        spec(&conns, &ctx, 0),
+        spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
         no_warming(),
         &open_domain(),
     )
@@ -1113,9 +1298,9 @@ async fn a_not_found_answer_is_a_warming_candidate() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A holder that quotes above `--max-rate-per-mb` is left out and its stream
-/// reset; a holder under the ceiling stays. With every holder over it, the
-/// terminal error names the ceiling.
+/// A holder that quotes above the price limit is left out and its stream
+/// reset; a holder within it stays. The round names the one left out. With
+/// every holder above it, the terminal error names the lowest price.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_over_max_quote_is_excluded() -> anyhow::Result<()> {
     use crate::opened::fake_node::{Answer, FakeNode, Seen};
@@ -1168,9 +1353,21 @@ async fn an_over_max_quote_is_excluded() -> anyhow::Result<()> {
     .ok_or_else(|| anyhow::anyhow!("no holder under the ceiling"))?;
     assert!(
         err.to_string()
-            .contains("1 quoted above the --max-rate-per-mb ceiling"),
+            .contains("the lowest price seen is 50 micro-USDC per MB"),
         "{err:#}"
     );
+    assert_eq!(
+        err.downcast_ref::<crate::PriceAboveLimit>().copied(),
+        Some(crate::PriceAboveLimit {
+            lowest_quote: 50,
+            limit: 10
+        })
+    );
+    let round = err
+        .downcast_ref::<NoServeTarget>()
+        .ok_or_else(|| anyhow::anyhow!("no round: {err:#}"))?;
+    assert_eq!(round.over_limit[0].operator, dear.operator_address());
+    assert!(!round.unheard, "every asked node answered");
     client.close().await;
     Ok(())
 }
@@ -1187,15 +1384,22 @@ async fn a_coverage_inconsistent_answer_is_unverifiable() -> anyhow::Result<()> 
     let conns = Connections::new(client.clone());
     let ctx = open_ctx();
     let cand = node.candidate()?;
-    let res = open_candidate(&cand, None, spec(&conns, &ctx, 0), &open_domain(), hash).await;
-    let (outcome, stream) = classify_open(&cand, res, 0);
+    let res = open_candidate(
+        &cand,
+        None,
+        spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
+        &open_domain(),
+        hash,
+    )
+    .await;
+    let (outcome, stream) = classify_open(&cand, res, decdn_protocol::MAX_RATE_PER_MB);
     assert!(matches!(outcome, OpenOutcome::Unverifiable));
     assert!(stream.is_none());
     let err = open_and_order(
         std::slice::from_ref(&cand),
         None,
         hash,
-        spec(&conns, &ctx, 0),
+        spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
         no_warming(),
         &open_domain(),
     )
@@ -1206,6 +1410,103 @@ async fn a_coverage_inconsistent_answer_is_unverifiable() -> anyhow::Result<()> 
         err.downcast_ref::<ResolveConfigFault>().is_some(),
         "{err:#}"
     );
+    client.close().await;
+    Ok(())
+}
+
+/// A node whose refusal quotes above the limit is a source the fetch never
+/// pays, whether it lacks the blob or asks for funds. At the limit it stays a
+/// serve target, and a `Declined` is a decline at any price.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_above_the_limit_is_no_serve_target() -> anyhow::Result<()> {
+    use crate::opened::fake_node::{Answer, FakeNode};
+    use decdn_protocol::client::StreamError;
+    let client = client_endpoint().await;
+    let conns = Connections::new(client.clone());
+    let ctx = open_ctx();
+    for (error, limit, over) in [
+        (StreamError::NotFound, 29, true),
+        (StreamError::Unfunded, 29, true),
+        (StreamError::Declined, 29, false),
+        (StreamError::NotFound, 30, false),
+        (StreamError::Unfunded, 30, false),
+    ] {
+        let answer = Answer::Refuse {
+            error: error.clone(),
+            rate: 30,
+        };
+        let node = FakeNode::spawn(answer, open_domain()).await?;
+        let cand = node.candidate()?;
+        let spec = spec(&conns, &ctx, limit);
+        let res = open_candidate(&cand, None, spec, &open_domain(), [7; 32]).await;
+        let (outcome, stream) = classify_open(&cand, res, limit);
+        assert!(stream.is_none());
+        let price = match &outcome {
+            OpenOutcome::OverCeiling(node) => Some((node.operator, node.price.lowest_quote)),
+            _ => None,
+        };
+        let named = over.then_some((node.operator_address(), 30));
+        assert_eq!(price, named, "{error:?} under {limit}");
+        assert_eq!(
+            matches!(outcome, OpenOutcome::Declined),
+            error == StreamError::Declined
+        );
+    }
+    client.close().await;
+    Ok(())
+}
+
+/// A round in which a node answers `NotFound` and another gives no answer says
+/// that one went unheard, and so does a pinned node's. A round that every node
+/// answered does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_round_says_whether_a_node_went_unheard() -> anyhow::Result<()> {
+    use crate::opened::fake_node::{Answer, FakeNode};
+    let miss = Answer::Refuse {
+        error: decdn_protocol::client::StreamError::NotFound,
+        rate: 6,
+    };
+    let node = FakeNode::spawn(miss, open_domain()).await?;
+    let client = client_endpoint().await;
+    let conns = Connections::new(client.clone());
+    let ctx = open_ctx();
+    // A socket that is bound and never answers.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let port = silent.local_addr()?.port();
+    let silent_row = NodeCandidate {
+        node_id: harvest_key(9),
+        multiaddrs: decdn_incentive::node_register::pack_multiaddrs(&[format!(
+            "/ip4/127.0.0.1/udp/{port}/quic-v1"
+        )])?
+        .into(),
+        ..node.candidate()?
+    };
+    for (rows, unheard) in [
+        (vec![node.candidate()?], false),
+        (vec![node.candidate()?, silent_row], true),
+    ] {
+        let spec = spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB);
+        let round =
+            open_and_order(&rows, None, [7; 32], spec, no_warming(), &open_domain()).await?;
+        assert_eq!(round.unheard, unheard);
+    }
+    for (pinned, unheard) in [
+        ((node.addr.id, node.addr.ip_addrs().next().copied()), false),
+        ((harvest_key(9), Some(silent.local_addr()?)), true),
+    ] {
+        let open = OpenOpts {
+            marks: None,
+            known_size: None,
+            spec: spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
+        };
+        let pin = PinnedNode {
+            node_id: pinned.0,
+            addr: pinned.1,
+        };
+        let chain = offline_chain();
+        let round = open_pinned(&chain, None, pin, Address::ZERO, [7; 32], open).await;
+        assert_eq!(round.unheard, unheard);
+    }
     client.close().await;
     Ok(())
 }
@@ -1229,7 +1530,7 @@ async fn a_declined_answer_is_named_in_the_terminal_error() -> anyhow::Result<()
         &[node.candidate()?],
         None,
         [7; 32],
-        spec(&conns, &ctx, 0),
+        spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
         no_warming(),
         &open_domain(),
     )
@@ -1260,8 +1561,15 @@ async fn an_answer_routes_its_node_by_its_hint() -> anyhow::Result<()> {
     let conns = Connections::new(client.clone());
     let ctx = open_ctx();
     let cand = node.candidate()?;
-    let res = open_candidate(&cand, None, spec(&conns, &ctx, 0), &open_domain(), [7; 32]).await;
-    let (outcome, stream) = classify_open(&cand, res, 0);
+    let res = open_candidate(
+        &cand,
+        None,
+        spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
+        &open_domain(),
+        [7; 32],
+    )
+    .await;
+    let (outcome, stream) = classify_open(&cand, res, decdn_protocol::MAX_RATE_PER_MB);
     match outcome {
         OpenOutcome::NonHolder(candidate, _) => {
             assert_eq!(candidate.payment_pools.as_ref(), Some(&accepted));
@@ -1273,7 +1581,7 @@ async fn an_answer_routes_its_node_by_its_hint() -> anyhow::Result<()> {
         std::slice::from_ref(&cand),
         None,
         [7; 32],
-        spec(&conns, &ctx, 0),
+        spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
         no_warming(),
         &open_domain(),
     )
@@ -1310,6 +1618,7 @@ async fn a_caller_that_ends_without_a_holder_asks_the_origins_first() -> anyhow:
         error: decdn_protocol::client::StreamError::NotFound,
         rate: 1,
     };
+    let refuse_at_30 = |error| Answer::Refuse { error, rate: 30 };
     let node = FakeNode::spawn(refuse(), open_domain()).await?;
     let serving = FakeNode::spawn(Answer::Serve { blob, rate: 1 }, open_domain()).await?;
     let refusing = FakeNode::spawn(refuse(), open_domain()).await?;
@@ -1331,6 +1640,7 @@ async fn a_caller_that_ends_without_a_holder_asks_the_origins_first() -> anyhow:
     let mut chain = offline_chain();
     chain.governance.origin_assignment = Some(Address::repeat_byte(0x55));
     let (served, refused) = (U256::from(7), U256::from(8));
+    let mut dear_origins = Vec::new();
     let (unusable, unread) = (U256::from(9), U256::from(10));
     let bad_blob = served_blob();
     let inconsistent =
@@ -1348,6 +1658,53 @@ async fn a_caller_that_ends_without_a_holder_asks_the_origins_first() -> anyhow:
         .origins
         .keep(refused, vec![refusing.candidate()?])
         .await?;
+    // Above the limit of 20: one origin lacks the blob, one asks for funds.
+    let (dear_miss, dear_funds) = (U256::from(11), U256::from(12));
+    for (namespace, error) in [
+        (dear_miss, decdn_protocol::client::StreamError::NotFound),
+        (dear_funds, decdn_protocol::client::StreamError::Unfunded),
+    ] {
+        let origin = FakeNode::spawn(refuse_at_30(error), open_domain()).await?;
+        chain
+            .origins
+            .keep(namespace, vec![origin.candidate()?])
+            .await?;
+        dear_origins.push(origin);
+    }
+    // One origin above the limit lacks the blob, and the other declines it.
+    let miss_and_declined = U256::from(13);
+    let declining = Answer::Refuse {
+        error: decdn_protocol::client::StreamError::Declined,
+        rate: 1,
+    };
+    let declining = FakeNode::spawn(declining, open_domain()).await?;
+    let dear_miss_origin = dear_origins.first().context("one origin")?;
+    chain
+        .origins
+        .keep(
+            miss_and_declined,
+            vec![dear_miss_origin.candidate()?, declining.candidate()?],
+        )
+        .await?;
+    // The other refuses for a reason no open may give, so its answer does not
+    // verify and counts as none.
+    let miss_and_unverified = U256::from(14);
+    let reason = decdn_protocol::client::VoucherRejectReason::BadSignature;
+    let baffling = Answer::Refuse {
+        error: decdn_protocol::client::StreamError::VoucherRejected {
+            reason,
+            bundle: None,
+        },
+        rate: 1,
+    };
+    let baffling = FakeNode::spawn(baffling, open_domain()).await?;
+    chain
+        .origins
+        .keep(
+            miss_and_unverified,
+            vec![dear_miss_origin.candidate()?, baffling.candidate()?],
+        )
+        .await?;
     let site = PullSite {
         data_dir: dir.path().to_path_buf(),
         region: None,
@@ -1362,7 +1719,7 @@ async fn a_caller_that_ends_without_a_holder_asks_the_origins_first() -> anyhow:
             known_size: None,
             spec: OpenSpec {
                 namespace_id: namespace.to_be_bytes(),
-                ..spec(&conns, &ctx, 0)
+                ..spec(&conns, &ctx, 20)
             },
         };
         let opts = DiscoveryOptions::default();
@@ -1375,8 +1732,15 @@ async fn a_caller_that_ends_without_a_holder_asks_the_origins_first() -> anyhow:
         targets.candidates.first().map(|c| c.operator),
         Some(serving.operator_address())
     );
-    for (namespace, names_origins) in [(refused, true), (U256::ZERO, false)] {
+    for (namespace, names_origins) in [
+        (refused, true),
+        (dear_miss, true),
+        (miss_and_declined, true),
+        (miss_and_unverified, true),
+        (U256::ZERO, false),
+    ] {
         let err = resolve(namespace).await.err().context("nobody serves")?;
+        assert!(err.downcast_ref::<crate::PriceAboveLimit>().is_none());
         assert!(
             err.downcast_ref::<crate::NoSourceHasBlob>().is_some(),
             "{err:#}"
@@ -1387,6 +1751,10 @@ async fn a_caller_that_ends_without_a_holder_asks_the_origins_first() -> anyhow:
             "{err:#}"
         );
     }
+    // An origin that asks for funds may hold the blob, so its price is the error.
+    let err = resolve(dear_funds).await.err().context("nobody serves")?;
+    let price = err.downcast_ref::<crate::PriceAboveLimit>();
+    assert_eq!(price.map(|p| p.lowest_quote), Some(30), "{err:#}");
     // An origin that may hold the blob and cannot serve it now, and origins
     // that could not be read, leave open whether the blob exists.
     for (namespace, said) in [
@@ -1398,9 +1766,36 @@ async fn a_caller_that_ends_without_a_holder_asks_the_origins_first() -> anyhow:
             err.downcast_ref::<crate::NoSourceHasBlob>().is_none(),
             "{err:#}"
         );
+        assert!(err.downcast_ref::<crate::PriceAboveLimit>().is_none());
         assert!(format!("{err:#}").contains(said), "{err:#}");
     }
     drop(targets);
+
+    // No node holds the blob and the origin's price is above the limit: the
+    // blob exists, so the error is the price.
+    let open = OpenOpts {
+        marks: None,
+        known_size: None,
+        spec: OpenSpec {
+            namespace_id: served.to_be_bytes(),
+            ..spec(&conns, &ctx, 0)
+        },
+    };
+    let opts = DiscoveryOptions::default();
+    let err = resolve_or_end(&opts, (&chain, &site), &[], hash, open)
+        .await
+        .err()
+        .context("the origin is above the limit")?;
+    assert_eq!(
+        err.downcast_ref::<crate::PriceAboveLimit>().copied(),
+        Some(crate::PriceAboveLimit {
+            lowest_quote: 1,
+            limit: 0
+        }),
+        "{err:#}"
+    );
+    assert!(err.downcast_ref::<crate::NoSourceHasBlob>().is_none());
+    assert!(err.downcast_ref::<crate::OriginsNote>().is_some());
 
     chain.governance.origin_assignment = None;
     let open = OpenOpts {
@@ -1408,7 +1803,7 @@ async fn a_caller_that_ends_without_a_holder_asks_the_origins_first() -> anyhow:
         known_size: None,
         spec: OpenSpec {
             namespace_id: served.to_be_bytes(),
-            ..spec(&conns, &ctx, 0)
+            ..spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB)
         },
     };
     let opts = DiscoveryOptions::default();
@@ -1474,8 +1869,15 @@ async fn a_row_the_answer_refutes_makes_no_holder() -> anyhow::Result<()> {
         operator: Address::repeat_byte(0x5A),
         ..node.candidate()?
     };
-    let res = open_candidate(&squatter, None, spec(&conns, &ctx, 0), &open_domain(), hash).await;
-    let (outcome, stream) = classify_open(&squatter, res, 0);
+    let res = open_candidate(
+        &squatter,
+        None,
+        spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
+        &open_domain(),
+        hash,
+    )
+    .await;
+    let (outcome, stream) = classify_open(&squatter, res, decdn_protocol::MAX_RATE_PER_MB);
     assert!(matches!(outcome, OpenOutcome::Refuted(op) if op == squatter.operator));
     assert!(outcome.sample().is_none());
     assert!(stream.is_none(), "a refuted row's stream is cancelled");
@@ -1484,7 +1886,7 @@ async fn a_row_the_answer_refutes_makes_no_holder() -> anyhow::Result<()> {
         &[squatter.clone(), real.clone()],
         None,
         hash,
-        spec(&conns, &ctx, 0),
+        spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
         no_warming(),
         &open_domain(),
     )
@@ -1528,7 +1930,7 @@ async fn a_round_keeps_each_holders_stream_until_the_targets_drop() -> anyhow::R
         &[node.candidate()?],
         None,
         hash,
-        spec(&conns, &ctx, 0),
+        spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
         no_warming(),
         &open_domain(),
     )
@@ -1569,9 +1971,16 @@ async fn a_late_answer_keeps_its_facts_and_cancels_its_stream() -> anyhow::Resul
     let conns = Connections::new(client.clone());
     let ctx = open_ctx();
     let cand = node.candidate()?;
-    let res = open_candidate(&cand, None, spec(&conns, &ctx, 0), &open_domain(), hash).await;
+    let res = open_candidate(
+        &cand,
+        None,
+        spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
+        &open_domain(),
+        hash,
+    )
+    .await;
     let conn = res.as_ref().ok().map(OpenedStream::connection);
-    let (outcome, stream) = classify_open(&cand, res, 0);
+    let (outcome, stream) = classify_open(&cand, res, decdn_protocol::MAX_RATE_PER_MB);
     let tail: futures_util::stream::FuturesUnordered<_> =
         std::iter::once(std::future::ready((cand.node_id, outcome, stream, conn))).collect();
     let slot = late_slot(tail, &[], no_warming());
@@ -1625,7 +2034,7 @@ async fn a_pinned_open_keeps_its_stream() -> anyhow::Result<()> {
     let open = OpenOpts {
         marks: None,
         known_size: None,
-        spec: spec(&conns, &ctx, 0),
+        spec: spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
     };
     let targets = open_pinned(&chain, None, pinned, Address::ZERO, hash, open).await;
     assert!(targets.pinned);
@@ -1677,12 +2086,12 @@ async fn a_not_found_with_held_blocks_is_a_partial_holder() -> anyhow::Result<()
     let res = open_candidate(
         &partial_cand,
         None,
-        spec(&conns, &ctx, 0),
+        spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
         &open_domain(),
         hash,
     )
     .await;
-    match classify_open(&partial_cand, res, 0) {
+    match classify_open(&partial_cand, res, decdn_protocol::MAX_RATE_PER_MB) {
         (OpenOutcome::Holder(discovered, _), None) => {
             assert_eq!(discovered.coverage, held);
             assert!(discovered.total_bytes.is_none(), "a refusal proves no size");
@@ -1695,7 +2104,7 @@ async fn a_not_found_with_held_blocks_is_a_partial_holder() -> anyhow::Result<()
         &[full_cand.clone(), partial_cand.clone()],
         None,
         hash,
-        spec(&conns, &ctx, 0),
+        spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
         no_warming(),
         &open_domain(),
     )
@@ -1718,7 +2127,7 @@ async fn a_not_found_with_held_blocks_is_a_partial_holder() -> anyhow::Result<()
         std::slice::from_ref(&partial_cand),
         None,
         hash,
-        spec(&conns, &ctx, 0),
+        spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
         no_warming(),
         &open_domain(),
     )
@@ -1771,7 +2180,7 @@ async fn an_answer_names_the_provider_its_lane_pays() -> anyhow::Result<()> {
         std::slice::from_ref(&cand),
         None,
         hash,
-        spec(&conns, &ctx, 0),
+        spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
         no_warming(),
         &open_domain(),
     )
@@ -1829,7 +2238,7 @@ async fn two_nodes_of_one_operator_leave_one_lane() -> anyhow::Result<()> {
         &candidates,
         None,
         hash,
-        spec(&conns, &ctx, 0),
+        spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
         no_warming(),
         &open_domain(),
     )
@@ -1930,7 +2339,7 @@ async fn a_round_keeps_a_non_holder_as_a_standby() -> anyhow::Result<()> {
         &[partial.candidate()?, miss.candidate()?],
         None,
         hash,
-        spec(&conns, &ctx, 0),
+        spec(&conns, &ctx, decdn_protocol::MAX_RATE_PER_MB),
         no_warming(),
         &open_domain(),
     )

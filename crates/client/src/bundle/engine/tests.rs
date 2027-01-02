@@ -3555,6 +3555,7 @@ fn a_standby_is_no_payable_holder() {
         } else {
             crate::SourceRole::Node
         },
+        over_limit: None,
     };
     let paid = |holders: Vec<crate::Holder>, elsewhere: bool| {
         super::payable(holders, || elsewhere)
@@ -3564,6 +3565,18 @@ fn a_standby_is_no_payable_holder() {
     assert_eq!(paid(vec![], true), None);
     assert_eq!(paid(vec![holder(true), holder(true)], true), None);
     assert_eq!(paid(vec![holder(true), holder(false)], true), Some(2));
+    // Neither does a node above the price limit.
+    let dear = || crate::Holder {
+        over_limit: Some(crate::PriceAboveLimit {
+            lowest_quote: 21,
+            limit: 20,
+        }),
+        ..holder(false)
+    };
+    assert_eq!(paid(vec![dear(), holder(true)], true), None);
+    assert_eq!(paid(vec![dear(), holder(false)], true), Some(2));
     // Nothing waits for another pass, so the standbys are asked.
     assert_eq!(paid(vec![holder(true)], false), Some(1));
+    // The price ends the entry, once its fetch has looked further.
+    assert_eq!(paid(vec![dear()], false), Some(1));
 }

@@ -144,14 +144,14 @@ fn a_cold_blob_has_rates_but_no_size() {
         hashes: vec![hash_census(hash, vec![answer(1, 10.0, 10, false, 0)])],
         outage_fallback: false,
     };
-    let view = view(&Plan::Blob(hash), &census, 0, no_warming(), 4).unwrap();
+    let view = view(&Plan::Blob(hash), &census, 1000, no_warming(), 4).unwrap();
     assert_eq!(view.content_bytes, None);
     assert_eq!(view.price, None);
     assert_eq!(
         text(&view),
         "blob     size unknown\n\
          nodes    none of 3 hold it; they pull it through from origin   rates 0.0095 USDC/GB   \
-         (ceiling: none)\n\
+         (ceiling: 0.9537 USDC/GB)\n\
          estimate unknown: no holder reported the size\n"
     );
 }
@@ -181,7 +181,7 @@ fn a_bundle_quote_samples_its_largest_blobs() {
             .collect(),
         outage_fallback: false,
     };
-    let view = view(&plan, &census, 0, no_warming(), 4).unwrap();
+    let view = view(&plan, &census, 1000, no_warming(), 4).unwrap();
     assert_eq!(view.content_bytes, Some(21 * GB));
     assert_eq!(
         view.sample,
@@ -245,7 +245,7 @@ fn a_blob_with_no_usable_rate_is_priced_and_named() {
         ],
         outage_fallback: true,
     };
-    let view = view(&plan, &census, 0, no_warming(), 4).unwrap();
+    let view = view(&plan, &census, 1000, no_warming(), 4).unwrap();
     assert_eq!(view.unrated_blobs, 1);
     assert_eq!(view.holders, Some((0, 1)));
     let price = view.price.unwrap();
@@ -281,7 +281,7 @@ fn a_bundle_with_nothing_to_sample_makes_no_node_claim() {
     let no_sizes = BundleManifest::new([0xbb; 32], vec![entry("a", 1, None)]);
     let plan = Plan::bundle(&no_sizes, None).unwrap();
     assert!(plan.sample().is_empty());
-    let view = view(&plan, &empty, 0, no_warming(), 4).unwrap();
+    let view = view(&plan, &empty, 1000, no_warming(), 4).unwrap();
     assert_eq!(view.holders, None);
     assert_eq!(
         text(&view),
@@ -302,7 +302,7 @@ fn a_bundle_with_nothing_to_sample_makes_no_node_claim() {
 }
 
 fn view_of(plan: &Plan, census: &Census) -> QuoteView {
-    view(plan, census, 0, no_warming(), 4).unwrap()
+    view(plan, census, 1000, no_warming(), 4).unwrap()
 }
 
 /// An entry URI plans its one entry, and a missing entry is an error.
@@ -354,12 +354,12 @@ fn the_json_quote_is_exact() {
         hashes: vec![hash_census(hash, vec![answer(1, 10.0, 8, true, 1 << 20)])],
         outage_fallback: false,
     };
-    let view = view(&Plan::Blob(hash), &census, 0, no_warming(), 4).unwrap();
+    let view = view(&Plan::Blob(hash), &census, 1000, no_warming(), 4).unwrap();
     let json = json_quote("decdn:x", &view);
     assert_eq!(json["target"], "blob");
     assert_eq!(json["content_bytes"], 1 << 20);
     assert_eq!(json["rate_min_per_mib"], 8);
-    assert_eq!(json["ceiling_per_mib"], serde_json::Value::Null);
+    assert_eq!(json["ceiling_per_mib"], 1000);
     let wire = view.wire_bytes.unwrap();
     let low = decdn_incentive::rate::min_payment(wire, 8).to_string();
     assert_eq!(json["holders_min"], 1);

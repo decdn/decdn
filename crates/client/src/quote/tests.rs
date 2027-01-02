@@ -169,7 +169,7 @@ fn serve_order_is_holders_by_rtt_within_the_ceiling() {
     ]);
     let order = census.serve_order(50, no_warming());
     assert_eq!(order_seeds(&order), vec![node_key(3), node_key(1)]);
-    let all = census.serve_order(0, no_warming());
+    let all = census.serve_order(decdn_protocol::MAX_RATE_PER_MB, no_warming());
     assert_eq!(
         order_seeds(&all),
         vec![node_key(2), node_key(3), node_key(1)]
@@ -198,7 +198,7 @@ fn serve_order_falls_back_to_pull_through_sources() {
         answer(1, 1, 30.0, 10, false),
         answer(2, 2, 10.0, 20, false),
     ]);
-    let order = census.serve_order(0, no_warming());
+    let order = census.serve_order(decdn_protocol::MAX_RATE_PER_MB, no_warming());
     assert_eq!(order_seeds(&order), vec![node_key(2), node_key(1)]);
     assert_eq!(census.holders(), 0);
     assert_eq!(census.size_hint(), None);
@@ -217,7 +217,7 @@ fn serve_order_leads_with_a_warming_proxy() {
         rtt_threshold_ms: 150.0,
         margin_ms: 30.0,
     };
-    let order = census.serve_order(0, warming);
+    let order = census.serve_order(decdn_protocol::MAX_RATE_PER_MB, warming);
     assert_eq!(order_seeds(&order), vec![node_key(2), node_key(1)]);
 }
 
@@ -447,7 +447,10 @@ fn hint_rates_filter_like_the_pull() {
     };
     let hints = [hint(1, 30), hint(2, 90), hint(1, 5), hint(3, 10)];
     assert_eq!(hint_rates(&hints, 50), vec![30, 10]);
-    assert_eq!(hint_rates(&hints, 0), vec![30, 90, 10]);
+    assert_eq!(
+        hint_rates(&hints, decdn_protocol::MAX_RATE_PER_MB),
+        vec![30, 90, 10]
+    );
     // The operator's first hint is above the ceiling: its cheaper second
     // hint does not take its place.
     assert_eq!(

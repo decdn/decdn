@@ -139,6 +139,8 @@ fn a_node_with_no_answered_operator_is_no_holder() {
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
+        over_limit: Vec::new(),
+        unheard: false,
         holds_none: false,
         last_resort: false,
     };
@@ -171,6 +173,8 @@ fn one_operator_yields_one_holder_the_nearer_by_rank() {
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
+        over_limit: Vec::new(),
+        unheard: false,
         holds_none: false,
         last_resort: false,
     };
@@ -245,6 +249,8 @@ fn a_holder_with_a_stream_starts_first() {
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
+        over_limit: Vec::new(),
+        unheard: false,
         holds_none: false,
         last_resort: false,
     };
@@ -470,6 +476,151 @@ fn a_late_node_joins_only_for_a_new_operator() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Node `node` of operator `operator`, at 21 under a limit of 20.
+fn above_limit(node: u8, operator: u8) -> crate::targets::OverLimit {
+    crate::targets::OverLimit {
+        node_id: iroh::SecretKey::from_bytes(&[node; 32]).public(),
+        operator: Address::repeat_byte(operator),
+        rtt_ms: 5.0,
+        price: crate::PriceAboveLimit {
+            lowest_quote: 21,
+            limit: 20,
+        },
+        lacks: false,
+    }
+}
+
+/// A late answer within the limit brings back an operator whose known node is
+/// above it: a holder, a pull-through target or a standby, of the same node or of
+/// another one. The next lane dials the node that answered.
+#[test]
+fn a_late_answer_within_the_limit_replaces_a_node_above_it() -> anyhow::Result<()> {
+    let role_of = |known: u8, stood_by: bool, answer, warm| {
+        let mut nodes = super::Nodes::default();
+        let node = crate::discovery::NodeCandidate {
+            node_id: iroh::SecretKey::from_bytes(&[known; 32]).public(),
+            operator: Address::repeat_byte(7),
+            region_hint: None,
+            multiaddrs: alloy::primitives::Bytes::new(),
+        };
+        if stood_by {
+            nodes.insert_standby(node);
+        } else {
+            nodes.insert(node);
+        }
+        super::over_limit_holders(&[above_limit(known, 7)], &mut nodes);
+        let mut best = 500.0;
+        let join = super::late_join(answer, &mut best, warming(warm))?;
+        let holder = super::admit_late(&mut nodes, join, false)?;
+        // The late answers are of the node with seed 7.
+        let node = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let dialled = nodes.get(&holder.provider).map(|n| n.node_id);
+        (dialled == Some(node) && nodes.operator_of(node) == Some(holder.provider))
+            .then_some((holder.role, holder.over_limit))
+    };
+    for (known, stood_by) in [(7, false), (70, false), (7, true), (70, true)] {
+        for (answer, warm, role) in [
+            (late_holder(7, 90.0), false, crate::SourceRole::Node),
+            (late_non_holder(7, 90.0), true, crate::SourceRole::Node),
+            (late_non_holder(7, 90.0), false, crate::SourceRole::Standby),
+        ] {
+            let joined = role_of(known, stood_by, answer, warm);
+            anyhow::ensure!(joined == Some((role, None)), "{known}: {joined:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A failed rediscovery names the nodes above the limit. One whose operator has
+/// another node in the fetch does not speak for it, so neither the node nor its
+/// price stays in the error. A source that the round found above the limit is
+/// one to the next answers too.
+#[tokio::test]
+async fn a_failed_rediscovery_keeps_only_an_operators_own_price() -> anyhow::Result<()> {
+    use crate::targets::{Dropouts, NoServeTarget, no_serve_target_error};
+    let fx = LaneFixture::delegated(0).await?;
+    let deps = fx.deps(20)?;
+    for (known, kept) in [(70, vec![Address::repeat_byte(7)]), (71, Vec::new())] {
+        let sources = fx.sources(&deps);
+        let dear = above_limit(70, 7);
+        let node = crate::discovery::NodeCandidate {
+            node_id: iroh::SecretKey::from_bytes(&[known; 32]).public(),
+            operator: dear.operator,
+            region_hint: None,
+            multiaddrs: alloy::primitives::Bytes::new(),
+        };
+        sources.lock_nodes().insert(node.clone());
+        let round = no_serve_target_error(Dropouts {
+            asked: 1,
+            over_ceiling: 1,
+            ..Dropouts::default()
+        });
+        let err = sources.keep_own_prices(NoServeTarget::with_over_limit(round, vec![dear]));
+        let named: Vec<_> = NoServeTarget::over_limit_of(&err)
+            .iter()
+            .map(|node| node.operator)
+            .collect();
+        anyhow::ensure!(named == kept, "{known}: {named:?}");
+        let price = err.downcast_ref::<crate::PriceAboveLimit>();
+        anyhow::ensure!(price.is_some() != kept.is_empty(), "{err:#}");
+        let within = sources.lock_nodes().operator_of(node.node_id);
+        anyhow::ensure!(within.is_some() == kept.is_empty(), "{known}: {within:?}");
+    }
+    fx.ep.close().await;
+    Ok(())
+}
+
+/// The same through a rediscovery: the node it asks is above the limit, and
+/// another node of its operator is a source of the fetch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rediscovery_passes_on_only_an_operators_own_price() -> anyhow::Result<()> {
+    use crate::SourceProvider as _;
+    use crate::opened::fake_node::{Answer, FakeNode};
+    let blob = served_blob();
+    let hash = *blake3::hash(&blob).as_bytes();
+    for another_node in [false, true] {
+        let mut fx = LaneFixture::delegated(0).await?;
+        // The registry cannot be read, so the peer store names the nodes to ask.
+        // A URL that does not parse fails at once, with no retry.
+        fx.chain.governance.rpc_url = "not a url".to_owned();
+        let answer = Answer::Serve {
+            blob: blob.clone(),
+            rate: 30,
+        };
+        let node = FakeNode::spawn(answer, fx.stream_dom.clone()).await?;
+        let row = crate::discovery::NodeCandidate {
+            operator: node.operator_address(),
+            ..node.candidate()?
+        };
+        let store = crate::PeerStore::open(&fx.site.data_dir);
+        store.upsert_identity(&row, crate::targets::now_secs())?;
+        let deps = fx.deps(20)?;
+        let sources = fx.sources(&deps);
+        if another_node {
+            sources
+                .lock_nodes()
+                .insert(crate::discovery::NodeCandidate {
+                    node_id: iroh::SecretKey::from_bytes(&[9; 32]).public(),
+                    ..row
+                });
+        }
+        let err = sources
+            .discover(hash)
+            .await
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("no node within the limit"))?;
+        let price = err.downcast_ref::<crate::PriceAboveLimit>();
+        anyhow::ensure!(price.is_some() != another_node, "{err:#}");
+        let found = crate::targets::NoServeTarget::over_limit_of(&err);
+        anyhow::ensure!(found.is_empty() == another_node, "{found:?}");
+        let opens = crate::opened::fake_node::Seen::count(&node.seen.opens);
+        anyhow::ensure!(opens == 1, "the node was asked: {opens}");
+        drop(sources);
+        fx.ep.close().await;
+    }
+    Ok(())
+}
+
 /// Failed outcomes never join.
 #[test]
 fn late_join_ignores_failed_outcomes() {
@@ -483,7 +634,7 @@ fn late_join_ignores_failed_outcomes() {
         OpenOutcome::Unverifiable,
         OpenOutcome::Unusable,
         OpenOutcome::Declined,
-        OpenOutcome::OverCeiling,
+        OpenOutcome::OverCeiling(above_limit(7, 7)),
     ] {
         assert!(late_join(outcome, &mut best, warming(true)).is_none());
     }
@@ -511,6 +662,8 @@ fn a_rediscovery_refreshes_an_operators_node() {
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
+        over_limit: Vec::new(),
+        unheard: false,
         holds_none: false,
         last_resort: false,
     };
@@ -718,7 +871,7 @@ async fn a_delegated_slot_counts_its_keys_earlier_spend_from_the_delegate_lanes(
             open: PoolOpen::Allowed,
         },
         namespace_id: decdn_protocol::client::NO_NAMESPACE,
-        max_rate_per_mb: 0,
+        max_rate_per_mb: decdn_protocol::MAX_RATE_PER_MB,
         max_blob_bytes: 0,
         deadlines: crate::PullDeadlines::new(Duration::from_secs(5), Duration::from_secs(5), 0)?,
         connections: &connections,
@@ -1004,6 +1157,8 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
             (node(5).node_id, vec![pool_b.deployment.pool_account()]),
         ]),
         refuted: Vec::new(),
+        over_limit: Vec::new(),
+        unheard: false,
         holds_none: false,
         last_resort: false,
     };
@@ -1014,6 +1169,7 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
         rank: 1.0,
         discovered_holder: false,
         role: crate::SourceRole::Standby,
+        over_limit: None,
     };
     let b_hint = [pool_b.deployment.pool_account()];
     assert_eq!(targets.first_pass(&passes), pool_a.deployment);
@@ -1043,7 +1199,7 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
                 open: PoolOpen::Allowed,
             },
             namespace_id: alloy::primitives::U256::from(NAMESPACE).to_be_bytes(),
-            max_rate_per_mb: 0,
+            max_rate_per_mb: decdn_protocol::MAX_RATE_PER_MB,
             max_blob_bytes: 0,
             deadlines: crate::PullDeadlines::new(
                 Duration::from_secs(5),
@@ -1336,7 +1492,7 @@ async fn discover_on<'a>(
             ctx: &ctx,
             namespace_id: decdn_protocol::client::NO_NAMESPACE,
             span: super::discovery_span(hash, first_leg, 0),
-            max_rate_per_mb: 0,
+            max_rate_per_mb: decdn_protocol::MAX_RATE_PER_MB,
         },
         warming(false),
         &fx.stream_dom,
@@ -1364,7 +1520,7 @@ async fn the_first_claim_adopts_the_winners_stream_with_no_second_open() -> anyh
     use crate::opened::fake_node::{Answer, FakeNode, Seen};
 
     let fx = LaneFixture::delegated(1).await?;
-    let deps = fx.deps(0)?;
+    let deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
     let sources = fx.sources(&deps);
     let blob = served_blob();
     let hash = *blake3::hash(&blob).as_bytes();
@@ -1439,7 +1595,7 @@ async fn a_stream_opened_before_a_swap_is_not_adopted_after_it() -> anyhow::Resu
 
     for (before_claim, after_claim) in [(false, false), (true, false), (false, true)] {
         let fx = LaneFixture::delegated(1).await?;
-        let deps = fx.deps(0)?;
+        let deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
         let sources = fx.sources(&deps);
         let blob = served_blob();
         let hash = *blake3::hash(&blob).as_bytes();
@@ -1522,7 +1678,7 @@ async fn losers_are_cancelled_with_their_connections_kept() -> anyhow::Result<()
     use crate::opened::fake_node::{Answer, FakeNode, Seen};
 
     let fx = LaneFixture::delegated(1).await?;
-    let deps = fx.deps(0)?;
+    let deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
     let sources = fx.sources(&deps);
     let blob = served_blob();
     let hash = *blake3::hash(&blob).as_bytes();
@@ -1585,7 +1741,7 @@ async fn a_multi_holder_download_adopts_the_winners_stream() -> anyhow::Result<(
     use crate::opened::fake_node::{Answer, FakeNode, Seen};
 
     let fx = LaneFixture::delegated(1).await?;
-    let deps = fx.deps(0)?;
+    let deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
     let sources = fx.sources(&deps);
     let blob = served_blob();
     let hash = *blake3::hash(&blob).as_bytes();
@@ -1670,7 +1826,7 @@ async fn a_leg_quoted_above_the_first_quote_is_refused_unpaid_and_fails_over() -
     use crate::opened::fake_node::{Answer, FakeNode, Seen};
 
     let fx = LaneFixture::delegated(1).await?;
-    let deps = fx.deps(0)?;
+    let deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
     let sources = fx.sources(&deps);
     let blob = served_blob();
     let hash = *blake3::hash(&blob).as_bytes();
@@ -1711,7 +1867,7 @@ async fn a_leg_quoted_above_the_first_quote_is_refused_unpaid_and_fails_over() -
     let other = discover_on(&sources, &fx, &[&honest], hash, super::FirstLeg::Whole).await?;
     crate::targets::cancel_all(other.opened.take());
     claim.holders.extend(sources.holders_from(&other));
-    anyhow::ensure!(lane.source.inner().rate_ceiling().bound() == Some(5));
+    anyhow::ensure!(lane.source.inner().rate_ceiling().bound() == 5);
 
     // The lane's next leg: the node now quotes 50.
     let err = lane
@@ -1759,7 +1915,7 @@ async fn a_size_lookup_takes_the_answers_size_with_no_lane() -> anyhow::Result<(
 
     // No lane build: the mocked chain answers no read.
     let fx = LaneFixture::delegated(0).await?;
-    let deps = fx.deps(0)?;
+    let deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
     let sources = fx.sources(&deps);
     let blob = served_blob();
     let hash = *blake3::hash(&blob).as_bytes();
@@ -1804,7 +1960,7 @@ async fn a_late_holder_joins_with_its_answered_coverage() -> anyhow::Result<()> 
     use crate::SourceProvider as _;
 
     let fx = LaneFixture::delegated(0).await?;
-    let deps = fx.deps(0)?;
+    let deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
     let sources = fx.sources(&deps);
     *sources
         .late
@@ -1843,7 +1999,7 @@ async fn answers_left_by_one_reader_reach_the_next() -> anyhow::Result<()> {
     use crate::SourceProvider as _;
 
     let fx = LaneFixture::delegated(0).await?;
-    let deps = fx.deps(0)?;
+    let deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
     let sources = fx.sources(&deps);
     *sources
         .late
@@ -1910,6 +2066,8 @@ async fn a_built_lane_carries_the_fetch_rate_ceiling() -> anyhow::Result<()> {
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
+        over_limit: Vec::new(),
+        unheard: false,
         holds_none: false,
         last_resort: false,
     };
@@ -1921,7 +2079,7 @@ async fn a_built_lane_carries_the_fetch_rate_ceiling() -> anyhow::Result<()> {
     let lane = sources.connect(holder, &ended).await?;
     let ceiling = lane.source.inner().rate_ceiling();
     anyhow::ensure!(
-        ceiling.max_rate_per_mb() == 25 && ceiling.bound() == Some(7),
+        ceiling.max_rate_per_mb() == 25 && ceiling.bound() == 7,
         "the lane's ceiling is the discovery quote under the fetch's cap: {ceiling:?}"
     );
     drop(lane);
@@ -1958,7 +2116,7 @@ async fn a_built_lane_seeds_from_the_watermark_writes_queued_before_it() -> anyh
         let _ = store.advance_delegate_progress(deployment, lane_key, written);
     });
 
-    let deps = fx.deps(0)?;
+    let deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
     let sources = fx.sources(&deps);
     let candidate = crate::discovery::NodeCandidate {
         node_id: iroh::SecretKey::from_bytes(&[5; 32]).public(),
@@ -1978,6 +2136,8 @@ async fn a_built_lane_seeds_from_the_watermark_writes_queued_before_it() -> anyh
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
+        over_limit: Vec::new(),
+        unheard: false,
         holds_none: false,
         last_resort: false,
     };
@@ -2050,7 +2210,7 @@ async fn a_first_claim_counts_what_the_run_spent_at_other_nodes() -> anyhow::Res
             ctx: Arc::new(Mutex::new(spent)),
         },
     );
-    let deps = fx.deps(0)?;
+    let deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
     let sources = super::LaneSources::new(
         &deps,
         &fx.discovery,
@@ -2129,7 +2289,7 @@ async fn a_lane_built_on_the_runs_context_presents_the_swapped_capability() -> a
     )?;
     fx.slot.swap(Arc::clone(&held.signer), raised)?;
 
-    let deps = fx.deps(0)?;
+    let deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
     let sources = super::LaneSources::new(
         &deps,
         &fx.discovery,
@@ -2159,6 +2319,8 @@ async fn a_lane_built_on_the_runs_context_presents_the_swapped_capability() -> a
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
         refuted: Vec::new(),
+        over_limit: Vec::new(),
+        unheard: false,
         holds_none: false,
         last_resort: false,
     };
@@ -2218,7 +2380,7 @@ async fn an_origin_joins_last_and_stays_out_of_the_peer_store() -> anyhow::Resul
     )
     .await?;
     seating(&[&node], &mut fx).await?;
-    let mut deps = fx.deps(0)?;
+    let mut deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
     deps.namespace_id = alloy::primitives::U256::from(NAMESPACE).to_be_bytes();
     let sources = fx.sources(&deps);
     anyhow::ensure!(sources.has_origins());
@@ -2256,7 +2418,7 @@ async fn a_late_origin_joins_last() -> anyhow::Result<()> {
     use crate::SourceProvider as _;
     use futures_util::StreamExt as _;
     let fx = LaneFixture::delegated(0).await?;
-    let deps = fx.deps(0)?;
+    let deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
     let sources = fx.sources(&deps);
     let round = crate::targets::ResolvedTargets {
         late: crate::targets::LateSlot::new(crate::targets::LateOpens {
@@ -2320,7 +2482,7 @@ async fn a_held_config_fault_ends_only_a_fetch_no_origin_serves() -> anyhow::Res
         let mut fx = LaneFixture::delegated(0).await?;
         let node = FakeNode::spawn(answer, fx.stream_dom.clone()).await?;
         seating(&[&node], &mut fx).await?;
-        let mut deps = fx.deps(0)?;
+        let mut deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
         deps.namespace_id = alloy::primitives::U256::from(NAMESPACE).to_be_bytes();
         let sources = fx.sources(&deps);
         let fault = || -> anyhow::Result<ResolvedTargets> {
@@ -2369,7 +2531,7 @@ async fn a_fetch_with_no_origins_to_ask_says_why() -> anyhow::Result<()> {
     let mut fx = LaneFixture::delegated(0).await?;
     let ns = alloy::primitives::U256::from(NAMESPACE).to_be_bytes();
     {
-        let mut deps = fx.deps(0)?;
+        let mut deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
         deps.namespace_id = ns;
         let sources = fx.sources(&deps);
         anyhow::ensure!(!sources.has_origins());
@@ -2381,7 +2543,7 @@ async fn a_fetch_with_no_origins_to_ask_says_why() -> anyhow::Result<()> {
     }
     seating(&[], &mut fx).await?;
     {
-        let deps = fx.deps(0)?;
+        let deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
         let sources = fx.sources(&deps);
         anyhow::ensure!(!sources.has_origins() && sources.origins_note().is_none());
     }
@@ -2389,7 +2551,7 @@ async fn a_fetch_with_no_origins_to_ask_says_why() -> anyhow::Result<()> {
         node_id: iroh::SecretKey::from_bytes(&[9; 32]).public(),
         addr: None,
     });
-    let mut deps = fx.deps(0)?;
+    let mut deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
     deps.namespace_id = ns;
     let sources = fx.sources(&deps);
     anyhow::ensure!(!sources.has_origins() && sources.origins_note().is_none());
@@ -2407,7 +2569,7 @@ async fn an_unreachable_node_does_not_end_the_round() -> anyhow::Result<()> {
     use crate::SourceProvider as _;
 
     let fx = LaneFixture::delegated(0).await?;
-    let deps = fx.deps(0)?;
+    let deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
     let sources = fx.sources(&deps);
     *sources.lock_late() = Some(crate::targets::LateOpens {
         tail: Box::pin(futures_util::stream::iter(vec![
@@ -2438,7 +2600,7 @@ async fn a_late_non_holders_quote_is_its_ceiling() -> anyhow::Result<()> {
     use crate::SourceProvider as _;
 
     let fx = LaneFixture::delegated(0).await?;
-    let deps = fx.deps(0)?;
+    let deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
     let sources = fx.sources(&deps);
     *sources.lock_late() = Some(crate::targets::LateOpens {
         tail: Box::pin(futures_util::stream::iter(vec![
@@ -2477,7 +2639,7 @@ async fn an_origins_bad_answer_is_no_config_fault() -> anyhow::Result<()> {
     let mut fx = LaneFixture::delegated(0).await?;
     let node = FakeNode::spawn(Answer::Inconsistent { blob }, fx.stream_dom.clone()).await?;
     seating(&[&node], &mut fx).await?;
-    let mut deps = fx.deps(0)?;
+    let mut deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
     deps.namespace_id = alloy::primitives::U256::from(NAMESPACE).to_be_bytes();
     let sources = fx.sources(&deps);
     let (now, deposit) = (tokio::time::Instant::now(), alloy::primitives::U256::ZERO);
@@ -2504,7 +2666,7 @@ async fn a_failed_origin_read_is_no_answer() -> anyhow::Result<()> {
             .origins
             .keep_failure(alloy::primitives::U256::from(NAMESPACE), permanent)
             .await;
-        let mut deps = fx.deps(0)?;
+        let mut deps = fx.deps(decdn_protocol::MAX_RATE_PER_MB)?;
         deps.namespace_id = alloy::primitives::U256::from(NAMESPACE).to_be_bytes();
         let sources = fx.sources(&deps);
         let asked = sources.discover_origins([7; 32]).await;
@@ -2519,5 +2681,386 @@ async fn a_failed_origin_read_is_no_answer() -> anyhow::Result<()> {
         drop(sources);
         fx.ep.close().await;
     }
+    Ok(())
+}
+
+/// A late answer above the price limit joins as a source the fetch never pays,
+/// unless another node of its operator is a source: that one may sell within
+/// the limit.
+#[tokio::test]
+async fn a_late_price_above_the_limit_joins_unless_another_node_speaks() -> anyhow::Result<()> {
+    use crate::SourceProvider as _;
+    use crate::targets::OpenOutcome;
+    use futures_util::StreamExt as _;
+
+    let fx = LaneFixture::delegated(0).await?;
+    let deps = fx.deps(20)?;
+    let sources = fx.sources(&deps);
+    *sources.lock_late() = Some(crate::targets::LateOpens {
+        tail: Box::pin(futures_util::stream::iter(vec![
+            (late_holder(7, 90.0), None),
+            (OpenOutcome::OverCeiling(above_limit(70, 7)), None),
+            (OpenOutcome::OverCeiling(above_limit(80, 8)), None),
+        ])),
+        best_holder_rtt_ms: 200.0,
+        warming: warming(false),
+        last_resort: false,
+    });
+    let joined: Vec<_> = sources
+        .arrivals()
+        .ok_or_else(|| anyhow::anyhow!("a round"))?
+        .map(|holder| (holder.provider, holder.over_limit.map(|p| p.lowest_quote)))
+        .collect()
+        .await;
+    let (within, above) = (Address::repeat_byte(7), Address::repeat_byte(8));
+    anyhow::ensure!(joined == [(within, None), (above, Some(21))], "{joined:?}");
+    drop(sources);
+    fx.ep.close().await;
+    Ok(())
+}
+
+/// The fetch's first claim over `node`, pinned, in a terminal and under
+/// `limit`: its size, or why it ended.
+async fn claim_under(
+    limit: u64,
+    node: &crate::opened::fake_node::FakeNode,
+    hash: [u8; 32],
+) -> anyhow::Result<u64> {
+    let mut fx = LaneFixture::delegated(1).await?;
+    fx.discovery.pinned = Some(crate::session::PinnedNode {
+        node_id: node.addr.id,
+        addr: node.addr.ip_addrs().next().copied(),
+    });
+    let deps = fx.deps(limit)?;
+    let sources = fx.sources(&deps);
+    let stop = crate::StopPolicy::new(true, None, std::sync::Arc::new(crate::ProgressClock::new()));
+    let health = std::sync::Arc::default();
+    let claim = sources.first_claim(hash, Vec::new(), super::FirstLeg::Whole, &health, &stop);
+    let claim = tokio::time::timeout(std::time::Duration::from_secs(30), claim).await;
+    drop(sources);
+    fx.ep.close().await;
+    Ok(claim??.total_bytes.get())
+}
+
+/// A node at 21 fails a fetch under the default limit, with the typed price
+/// error and before any payment, and serves one under a limit of 21.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_above_the_default_limit_serves_once_the_limit_is_raised() -> anyhow::Result<()> {
+    use crate::opened::fake_node::{Answer, FakeNode};
+    let blob = served_blob();
+    let hash = *blake3::hash(&blob).as_bytes();
+    let size = u64::try_from(blob.len())?;
+    let fx = LaneFixture::delegated(0).await?;
+    let node = FakeNode::spawn(Answer::Serve { blob, rate: 21 }, fx.stream_dom.clone()).await?;
+    let limit = decdn_common::config::DEFAULT_MAX_RATE_PER_MB;
+    let err = claim_under(limit, &node, hash)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("21 is above the default limit"))?;
+    let price = err.downcast_ref::<crate::PriceAboveLimit>();
+    anyhow::ensure!(
+        price.is_some_and(|p| (p.lowest_quote, p.limit) == (21, 20)),
+        "{err:#}"
+    );
+    anyhow::ensure!(claim_under(21, &node, hash).await? == size);
+    fx.ep.close().await;
+    Ok(())
+}
+
+/// The refusals at 30 of a node above the limit, each with the price that ends
+/// a fetch whose only node it is. One that asks for funds does not say whether
+/// it has the blob, so the price is the error. One that lacks the blob does not
+/// have it at any price.
+fn refusals_above_the_limit() -> [(crate::opened::fake_node::Answer, Option<u64>); 2] {
+    use decdn_protocol::client::StreamError;
+    [
+        (StreamError::Unfunded, Some(30)),
+        (StreamError::NotFound, None),
+    ]
+    .map(|(error, price)| {
+        let answer = crate::opened::fake_node::Answer::Refuse { error, rate: 30 };
+        (answer, price)
+    })
+}
+
+/// Check that `err` names `price`, or is not-found when there is none.
+fn ends_with(err: &anyhow::Error, price: Option<u64>) -> anyhow::Result<()> {
+    let named = err.downcast_ref::<crate::PriceAboveLimit>();
+    anyhow::ensure!(named.map(|p| p.lowest_quote) == price, "{err:#}");
+    let missing = err.downcast_ref::<crate::NoSourceHasBlob>().is_some();
+    anyhow::ensure!(missing == price.is_none(), "{err:#}");
+    Ok(())
+}
+
+/// A delegated payer whose only node is above the limit gets the price, or
+/// not-found, whatever the node says of funds: a new capability would not help.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delegated_payer_hears_the_price_and_not_the_funds() -> anyhow::Result<()> {
+    let fx = LaneFixture::delegated(0).await?;
+    for (answer, price) in refusals_above_the_limit() {
+        let node = crate::opened::fake_node::FakeNode::spawn(answer, fx.stream_dom.clone()).await?;
+        let err = claim_under(20, &node, [7; 32])
+            .await
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("30 is above the limit"))?;
+        ends_with(&err, price)?;
+        anyhow::ensure!(err.downcast_ref::<crate::FundingNeeded>().is_none());
+        anyhow::ensure!(err.downcast_ref::<crate::NoAffordableSource>().is_none());
+        let opens = crate::opened::fake_node::Seen::count(&node.seen.opens);
+        anyhow::ensure!(opens == 1, "no lane opens on it: {opens} opens");
+    }
+    fx.ep.close().await;
+    Ok(())
+}
+
+/// A payer with no pool, and a node above the limit that lacks the blob or
+/// asks for funds: the fetch ends, and makes no chain call but the nonce read
+/// that names the pool, so it opens none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_price_above_the_limit_opens_no_pool() -> anyhow::Result<()> {
+    use std::sync::Arc;
+    for (answer, price) in refusals_above_the_limit() {
+        let mut fx = LaneFixture::delegated(0).await?;
+        let node = crate::opened::fake_node::FakeNode::spawn(answer, fx.stream_dom.clone()).await?;
+        fx.discovery.pinned = Some(crate::session::PinnedNode {
+            node_id: node.addr.id,
+            addr: node.addr.ip_addrs().next().copied(),
+        });
+        let asserter = alloy::providers::mock::Asserter::new();
+        asserter.push_success(&alloy::primitives::Bytes::from(vec![0; 32]));
+        fx.rpc = alloy::providers::ProviderBuilder::default().connect_mocked_client(asserter);
+        fx.contract = decdn_incentive::payment_pool::PaymentPool::new(
+            fx.pool.deployment.payment_pool,
+            fx.rpc.clone(),
+        );
+        let owner = Arc::new(alloy::signers::local::PrivateKeySigner::random());
+        let payer = crate::buyer_pool::OwnedPayer::for_store(owner, fx.store.as_ref())?;
+        let deps = fx.deps(20)?;
+        let sources = super::LaneSources::new(
+            &deps,
+            &fx.discovery,
+            &[],
+            crate::lanes::LanePayer::Owned(&payer),
+            &fx.voucher_dom,
+            None,
+            None,
+            None,
+            &fx.recovery,
+        );
+        let stop = crate::StopPolicy::new(true, None, Arc::new(crate::ProgressClock::new()));
+        let health = Arc::default();
+        let claim =
+            sources.first_claim([7; 32], Vec::new(), super::FirstLeg::Whole, &health, &stop);
+        let err = tokio::time::timeout(std::time::Duration::from_secs(20), claim)
+            .await?
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("30 is above the limit"))?;
+        ends_with(&err, price)?;
+        anyhow::ensure!(fx.funding.pool_id().is_none(), "no pool");
+        drop(sources);
+        fx.ep.close().await;
+    }
+    Ok(())
+}
+
+/// A round says to the set whether it left a node unheard.
+#[tokio::test]
+async fn a_round_passes_on_whether_a_node_is_unheard() -> anyhow::Result<()> {
+    use crate::SourceProvider as _;
+    let fx = LaneFixture::delegated(0).await?;
+    let deps = fx.deps(20)?;
+    let sources = fx.sources(&deps);
+    for unheard in [true, false] {
+        let round = crate::targets::ResolvedTargets {
+            unheard,
+            ..crate::targets::ResolvedTargets::none()
+        };
+        sources.holders_from(&round);
+        anyhow::ensure!(sources.unheard() == unheard);
+    }
+    drop(sources);
+    fx.ep.close().await;
+    Ok(())
+}
+
+/// A node that gives no answer after its round returned is as unheard as one
+/// that gave none before it. Any answer, late or not, is heard.
+#[tokio::test]
+async fn a_node_that_stays_silent_after_its_round_is_unheard() -> anyhow::Result<()> {
+    use crate::SourceProvider as _;
+    use crate::targets::OpenOutcome;
+    use futures_util::StreamExt as _;
+    let fx = LaneFixture::delegated(0).await?;
+    let deps = fx.deps(20)?;
+    for (late, unheard) in [
+        (OpenOutcome::Unreachable, true),
+        (OpenOutcome::RateLimited, true),
+        (OpenOutcome::Declined, false),
+        (OpenOutcome::OverCeiling(above_limit(70, 7)), false),
+    ] {
+        let sources = fx.sources(&deps);
+        sources.holders_from(&crate::targets::ResolvedTargets::none());
+        *sources.lock_late() = Some(crate::targets::LateOpens {
+            tail: Box::pin(futures_util::stream::iter(vec![
+                (late, None),
+                (late_holder(6, 90.0), None),
+            ])),
+            best_holder_rtt_ms: 200.0,
+            warming: warming(false),
+            last_resort: false,
+        });
+        let arrivals = sources
+            .arrivals()
+            .ok_or_else(|| anyhow::anyhow!("a tail"))?;
+        arrivals.for_each(|_| std::future::ready(())).await;
+        anyhow::ensure!(sources.unheard() == unheard);
+    }
+    fx.ep.close().await;
+    Ok(())
+}
+
+/// An origin that gives no answer, or one that does not verify, says nothing of
+/// its price. One that refuses the blob does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_origin_with_no_usable_answer_is_unheard() -> anyhow::Result<()> {
+    use crate::SourceProvider as _;
+    use crate::opened::fake_node::{Answer, FakeNode};
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let port = silent.local_addr()?.port();
+    let declined = Answer::Refuse {
+        error: decdn_protocol::client::StreamError::Declined,
+        rate: 5,
+    };
+    let blob = served_blob();
+    let garbled = Answer::Inconsistent { blob };
+    for (answer, is_silent, unheard) in [
+        (declined.clone(), true, true),
+        (garbled, false, true),
+        (declined, false, false),
+    ] {
+        let mut fx = LaneFixture::delegated(0).await?;
+        let node = FakeNode::spawn(answer, fx.stream_dom.clone()).await?;
+        let mut row = node.candidate()?;
+        if is_silent {
+            row.node_id = iroh::SecretKey::from_bytes(&[9; 32]).public();
+            row.multiaddrs = decdn_incentive::node_register::pack_multiaddrs(&[format!(
+                "/ip4/127.0.0.1/udp/{port}/quic-v1"
+            )])?
+            .into();
+        }
+        fx.chain.governance.origin_assignment = Some(Address::repeat_byte(0x55));
+        let namespace = alloy::primitives::U256::from(NAMESPACE);
+        fx.chain.origins.keep(namespace, vec![row]).await?;
+        let mut deps = fx.deps(20)?;
+        deps.namespace_id = namespace.to_be_bytes();
+        let sources = fx.sources(&deps);
+        anyhow::ensure!(sources.discover_origins([7; 32]).await?.is_empty());
+        anyhow::ensure!(sources.unheard() == unheard);
+        drop(sources);
+        fx.ep.close().await;
+    }
+    Ok(())
+}
+
+/// A known source above the limit that then refuses the blob, or asks for
+/// funds, at a price above the limit stays one the fetch never pays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_above_the_limit_keeps_a_source_above_it() -> anyhow::Result<()> {
+    use crate::SourceProvider as _;
+    for (answer, _) in refusals_above_the_limit() {
+        let mut fx = LaneFixture::delegated(0).await?;
+        let node = crate::opened::fake_node::FakeNode::spawn(answer, fx.stream_dom.clone()).await?;
+        fx.discovery.pinned = Some(crate::session::PinnedNode {
+            node_id: node.addr.id,
+            addr: node.addr.ip_addrs().next().copied(),
+        });
+        let deps = fx.deps(20)?;
+        let sources = fx.sources(&deps);
+        let known = crate::Holder {
+            provider: node.operator_address(),
+            coverage: None,
+            rank: 1.0,
+            discovered_holder: true,
+            role: crate::SourceRole::Node,
+            over_limit: Some(crate::PriceAboveLimit {
+                lowest_quote: 21,
+                limit: 20,
+            }),
+        };
+        let (now, deposit) = (tokio::time::Instant::now(), alloy::primitives::U256::ZERO);
+        let health = std::sync::Arc::default();
+        let mut set = crate::SourceSet::new(&sources, [7; 32], health, vec![known]);
+        set.discovery_done(sources.discover([7; 32]).await, now, deposit);
+        let prices: Vec<_> = set
+            .holders()
+            .iter()
+            .map(|h| h.over_limit.map(|p| p.lowest_quote))
+            .collect();
+        anyhow::ensure!(prices == [Some(30)], "{prices:?}");
+        drop(set);
+        drop(sources);
+        fx.ep.close().await;
+    }
+    Ok(())
+}
+
+/// A node known above the limit gives no operator to a later open that gets no
+/// answer: silence would otherwise bring it back as a source within the limit.
+/// Its next answer within the limit does.
+#[tokio::test]
+async fn a_node_above_the_limit_stays_above_it_while_silent() -> anyhow::Result<()> {
+    let fx = LaneFixture::delegated(0).await?;
+    let deps = fx.deps(20)?;
+    let sources = fx.sources(&deps);
+    let dear = above_limit(70, 7);
+    let within = crate::targets::pinned_targets(dear.node_id, dear.operator);
+    let above = crate::targets::ResolvedTargets {
+        over_limit: vec![dear],
+        ..crate::targets::pinned_targets(dear.node_id, Address::ZERO)
+    };
+    for (round, known) in [
+        (&within, Some(dear.operator)),
+        (&above, None),
+        (&within, Some(dear.operator)),
+    ] {
+        sources.holders_from(round);
+        anyhow::ensure!(sources.lock_nodes().operator_of(dear.node_id) == known);
+    }
+    drop(sources);
+    fx.ep.close().await;
+    Ok(())
+}
+
+/// An origin above the limit is a source the fetch knows and never pays, and
+/// the note says what it asks for.
+#[tokio::test]
+async fn an_origin_above_the_limit_is_named_and_never_paid() -> anyhow::Result<()> {
+    use crate::SourceProvider as _;
+    use crate::opened::fake_node::{Answer, FakeNode};
+    let blob = served_blob();
+    let hash = *blake3::hash(&blob).as_bytes();
+    let mut fx = LaneFixture::delegated(0).await?;
+    let node = FakeNode::spawn(Answer::Serve { blob, rate: 21 }, fx.stream_dom.clone()).await?;
+    seating(&[&node], &mut fx).await?;
+    let mut deps = fx.deps(20)?;
+    deps.namespace_id = alloy::primitives::U256::from(NAMESPACE).to_be_bytes();
+    let sources = fx.sources(&deps);
+    let (now, deposit) = (tokio::time::Instant::now(), alloy::primitives::U256::ZERO);
+    let mut set = crate::SourceSet::new(&sources, hash, std::sync::Arc::default(), Vec::new());
+    set.discovery_done(Ok(Vec::new()), now, deposit);
+    set.origins_done(sources.discover_origins(hash).await);
+    let price = set.holders().first().and_then(|h| h.over_limit);
+    anyhow::ensure!(price.is_some_and(|p| p.lowest_quote == 21), "{price:?}");
+    let err = set
+        .exhausted(deposit, false)
+        .ok_or_else(|| anyhow::anyhow!("no source within the limit"))?;
+    anyhow::ensure!(err.downcast_ref::<crate::PriceAboveLimit>().is_some());
+    let said = err
+        .downcast_ref::<crate::OriginsNote>()
+        .map_or_default(ToString::to_string);
+    anyhow::ensure!(said.contains("21 micro-USDC per MB"), "{said}");
+    drop(set);
+    drop(sources);
+    fx.ep.close().await;
     Ok(())
 }

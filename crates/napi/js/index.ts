@@ -43,8 +43,10 @@ export interface ClientConfig {
   /** The iroh relays to dial nodes through. Empty uses iroh's own. */
   relayUrls?: string[];
   /**
-   * The most to pay a node for a MiB, in micro-USDC. Leave it out for no limit:
-   * `0` is an error, so that a price that rounds down to it does not lift one.
+   * The most to pay a node for a MiB, in micro-USDC, from 1 to 1000: 20 by
+   * default, about 0.019 USDC for a GB and twice the default price of a node.
+   * 1000 accepts any price. Content that every node sells for more fails with
+   * the code `PRICE_LIMIT`.
    */
   maxRatePerMb?: number;
   /**
@@ -141,6 +143,9 @@ export interface FileFailure {
  * - `PUBLISHER_POOL`: the publisher's pool cannot pay. The publisher tops it up.
  * - `OWN_FUNDS`: the key lacks USDC or ETH, or the nodes refuse its pool, as
  *   when `deposit` is too small for them. The message says which.
+ * - `PRICE_LIMIT`: every node that has the content asks for more than
+ *   `maxRatePerMb`. The message names the lowest price. A client with a higher
+ *   limit resumes the download.
  * - `NO_PROGRESS`: no byte arrived for 10 minutes, as when no node has the content.
  * - `DEPOSIT_UNCONFIRMED`: a deposit of the key's own USDC was sent and is not
  *   known to have arrived. The content can be in place. Start the download again
@@ -159,6 +164,7 @@ export type ErrorCode =
   | "NEW_CAPABILITY"
   | "PUBLISHER_POOL"
   | "OWN_FUNDS"
+  | "PRICE_LIMIT"
   | "NO_PROGRESS"
   | "DEPOSIT_UNCONFIRMED"
   | "FILES"

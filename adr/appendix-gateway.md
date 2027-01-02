@@ -295,7 +295,9 @@ that the cache answers spends no capability, so no limit applies to it.
 
 With the default threshold, each request with no clearance costs at most
 1 MiB. Thus 100,000 requests for different hashes cost about 100 GB of
-transfer.
+transfer. At the default node rate this is about 1 USDC. At the default price
+limit of the gateway ([ADR 005 § Rate self-enforcement](005-protocol.md#rate-self-enforcement))
+it is at most about 2 USDC.
 
 A capability's cap bounds its spend. When the cap is spent, every request
 that the capability pays for fails until the publisher registers a new one.

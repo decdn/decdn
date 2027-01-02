@@ -6035,6 +6035,28 @@ async fn a_failed_pull_hides_the_rpc_url() {
     }
 }
 
+/// A blob whose every source asks for more than the gateway's price limit is
+/// not missing. A public gateway tells its visitor nothing of the price, which
+/// only its operator can accept; a loopback gateway tells its own user.
+#[tokio::test]
+async fn a_price_above_the_limit_is_an_upstream_failure() {
+    let uri = DecdnUri::new([1; 32], UriTarget::Blob, None);
+    for (public, named) in [(true, false), (false, true)] {
+        let price = decdn_client::PriceAboveLimit {
+            lowest_quote: 21,
+            limit: 20,
+        };
+        let e = classify(anyhow::anyhow!("nobody").context(price));
+        assert!(matches!(e, PullError::Other(_)));
+        let answer = pull_failed(e, &uri, public);
+        assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
+        let body = answer.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert_eq!(body.contains("21 micro-USDC per MB"), named, "{body}");
+        assert_eq!(body == "the upstream pull failed\n", public, "{body}");
+    }
+}
+
 /// A token that does not decode is the caller's fault, and the answer names it.
 #[tokio::test]
 async fn a_malformed_token_is_refused_with_its_fault() {

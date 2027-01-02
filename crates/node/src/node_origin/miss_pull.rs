@@ -170,6 +170,7 @@ impl Terms {
             rank,
             discovered_holder: true,
             role: decdn_client::SourceRole::Node,
+            over_limit: None,
         }
     }
 }

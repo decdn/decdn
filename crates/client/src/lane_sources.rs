@@ -35,8 +35,9 @@ use crate::source::{PrimedSource, SourceFuture, SourceStream};
 use crate::stream_cap::LaneStreamCap;
 use crate::streamer::stream_pacer;
 use crate::targets::{
-    Answer, LateOpens, OpenOpts, OpenOutcome, OpenSpec, OpenedSlot, ResolvedTargets, cancel_all,
-    now_secs, open_pinned, pull_through_node, resolve_target_node, spawn_harvest,
+    Answer, LateOpens, NoServeTarget, OpenOpts, OpenOutcome, OpenSpec, OpenedSlot, OverLimit,
+    ResolvedTargets, cancel_all, now_secs, open_pinned, pull_through_node, resolve_target_node,
+    spawn_harvest,
 };
 use crate::{
     CredentialSlot, Holder, LaneLease, LaneLedgers, OpenedStream, PeerHealth, PeerSource,
@@ -278,6 +279,9 @@ pub struct LaneSources<'a, P> {
     /// An answer came from a source that another payment pool pays
     /// ([`SourceProvider::routed_elsewhere`]).
     routed_away: AtomicBool,
+    /// The last round left a node or an origin unheard
+    /// ([`SourceProvider::unheard`]).
+    unheard: AtomicBool,
 }
 
 impl<P> std::fmt::Debug for LaneSources<'_, P> {
@@ -328,6 +332,7 @@ where
             ceilings: Mutex::new(HashMap::new()),
             origins_note: Mutex::new(None),
             routed_away: AtomicBool::new(false),
+            unheard: AtomicBool::new(false),
         }
     }
 
@@ -350,8 +355,10 @@ where
     /// Each registry row an answer refuted gets a failure in the peer store.
     /// An origin round's answers ([`ResolvedTargets::last_resort`]) never go
     /// there: the store's fast path would then pick an origin before a node.
-    /// The nodes that stand by come last ([`SourceRole::Standby`]).
+    /// The nodes that stand by come next ([`SourceRole::Standby`]), and those
+    /// above the price limit last ([`Holder::over_limit`]).
     pub fn holders_from(&self, targets: &ResolvedTargets) -> Vec<Holder> {
+        self.unheard.store(targets.unheard, Ordering::Relaxed);
         if let Some(hint) = targets.size_hint {
             *self
                 .size_hint
@@ -381,6 +388,10 @@ where
             holders_from(targets, &served, &mut nodes)
                 .into_iter()
                 .filter(|holder| {
+                    // No pass pays it, so none waits for another to.
+                    if holder.over_limit.is_some() {
+                        return true;
+                    }
                     let hint = nodes
                         .get(&holder.provider)
                         .and_then(|node| targets.pool_hints.get(&node.node_id));
@@ -458,7 +469,13 @@ where
             }
             OriginOutcome::NoneWill
             | OriginOutcome::NoneCan
-            | OriginOutcome::Unread { permanent: true } => Ok(Vec::new()),
+            | OriginOutcome::Unread { permanent: true } => {
+                self.unheard.store(round.unheard, Ordering::Relaxed);
+                Ok(over_limit_holders(
+                    &round.over_limit,
+                    &mut self.lock_nodes(),
+                ))
+            }
             OriginOutcome::Unread { permanent: false } => {
                 anyhow::bail!("could not read the namespace's origins")
             }
@@ -978,9 +995,10 @@ where
 
     /// The next holder among the late answers ([`SourceProvider::arrivals`]).
     /// The pending opens stay in [`Self::late`] until the last one has
-    /// answered, so a reader that stops early leaves the rest for the next. An
-    /// origin round's answers never go to the peer store, as in
-    /// [`Self::holders_from`].
+    /// answered, so a reader that stops early leaves the rest for the next. One
+    /// that gives no answer leaves the round with a node unheard
+    /// ([`SourceProvider::unheard`]). An origin round's answers never go to the
+    /// peer store, as in [`Self::holders_from`].
     fn poll_late(&self, cx: &mut Context<'_>) -> Poll<Option<Holder>> {
         let mut slot = self.lock_late();
         while let Some(late) = slot.as_mut() {
@@ -988,11 +1006,24 @@ where
                 *slot = None;
                 break;
             };
+            if outcome.unheard() {
+                self.unheard.store(true, Ordering::Relaxed);
+            }
             if let Some(operator) = outcome.refuted() {
                 self.file(PeerEvent::Failure {
                     operator,
                     at_secs: now_secs(),
                 });
+            }
+            if let OpenOutcome::OverCeiling(node) = &outcome {
+                let joined = over_limit_holders(&[*node], &mut self.lock_nodes()).pop();
+                if let Some(mut holder) = joined {
+                    if late.last_resort {
+                        holder.role = SourceRole::Origin;
+                    }
+                    return Poll::Ready(Some(holder));
+                }
+                continue;
             }
             let sample = outcome.sample();
             let last_resort = late.last_resort;
@@ -1013,6 +1044,16 @@ where
             }
         }
         Poll::Ready(None)
+    }
+
+    /// The error `err` of a rediscovery, with only those of its nodes above the
+    /// price limit that speak for their operator ([`over_limit_holders`]).
+    fn keep_own_prices(&self, err: anyhow::Error) -> anyhow::Error {
+        let mut found = NoServeTarget::over_limit_of(&err);
+        let mut nodes = self.lock_nodes();
+        nodes.mark_over_limit(&found);
+        found.retain(|node| nodes.speaks_for(node));
+        NoServeTarget::with_over_limit(err, found)
     }
 
     fn lock_nodes(&self) -> std::sync::MutexGuard<'_, Nodes> {
@@ -1223,7 +1264,8 @@ where
                 hash,
                 open,
             )
-            .await?;
+            .await
+            .map_err(|err| self.keep_own_prices(err))?;
             // A rediscovery adopts no stream: each lane opens its own legs.
             cancel_all(targets.opened.take());
             Ok(self.holders_from(&targets))
@@ -1251,6 +1293,10 @@ where
                 && !self.asks_origins())
             .then_some(OriginsNote::NotConfigured)
         })
+    }
+
+    fn unheard(&self) -> bool {
+        self.unheard.load(Ordering::Relaxed)
     }
 
     fn routed_elsewhere(&self) -> bool {
@@ -1365,6 +1411,8 @@ pub(crate) struct Nodes {
     /// The standbys' nodes ([`SourceRole::Standby`]). An operator in `sources`
     /// has none.
     standbys: HashMap<Address, NodeCandidate>,
+    /// The nodes whose last answer is above the price limit.
+    over_limit: std::collections::HashSet<iroh::PublicKey>,
 }
 
 impl Nodes {
@@ -1375,8 +1423,13 @@ impl Nodes {
             .or_else(|| self.standbys.get(provider))
     }
 
-    /// The operator the node `node_id` answered for.
+    /// The operator the node `node_id` answered for, or `None` when its last
+    /// answer is above the price limit: a later open that gets no answer does
+    /// not bring the node back within it.
     fn operator_of(&self, node_id: iroh::PublicKey) -> Option<Address> {
+        if self.over_limit.contains(&node_id) {
+            return None;
+        }
         self.sources
             .values()
             .chain(self.standbys.values())
@@ -1384,18 +1437,47 @@ impl Nodes {
             .map(|n| n.operator)
     }
 
+    /// Keep that the last answer of each of `found` is above the price limit.
+    fn mark_over_limit(&mut self, found: &[OverLimit]) {
+        self.over_limit
+            .extend(found.iter().map(|node| node.node_id));
+    }
+
+    /// Whether `role_nodes`, one of the two maps, has a node of `provider` whose
+    /// last answer is not above the price limit. An answer within the limit
+    /// takes the place of a node above it.
+    fn has_within_limit(
+        &self,
+        role_nodes: &HashMap<Address, NodeCandidate>,
+        provider: &Address,
+    ) -> bool {
+        role_nodes
+            .get(provider)
+            .is_some_and(|node| !self.over_limit.contains(&node.node_id))
+    }
+
+    /// Whether `node`'s price is its operator's: no other node of the operator
+    /// is a source. Another one may sell within the limit.
+    fn speaks_for(&self, node: &OverLimit) -> bool {
+        self.get(&node.operator)
+            .is_none_or(|known| known.node_id == node.node_id)
+    }
+
     /// Index `node` as its operator's ordinary source, in place of the
     /// operator's earlier node, standby or not.
     pub(crate) fn insert(&mut self, node: NodeCandidate) {
+        self.over_limit.remove(&node.node_id);
         self.standbys.remove(&node.operator);
         self.sources.insert(node.operator, node);
     }
 
     /// Index `node` as its operator's standby, unless the operator has an
-    /// ordinary source. Returns whether it is one.
+    /// ordinary source within the price limit. Returns whether it is one.
     fn insert_standby(&mut self, node: NodeCandidate) -> bool {
-        let stands_by = !self.sources.contains_key(&node.operator);
+        let stands_by = !self.has_within_limit(&self.sources, &node.operator);
         if stands_by {
+            self.sources.remove(&node.operator);
+            self.over_limit.remove(&node.node_id);
             self.standbys.insert(node.operator, node);
         }
         stands_by
@@ -1455,15 +1537,16 @@ pub(crate) fn late_join(
         | OpenOutcome::Refuted(_)
         | OpenOutcome::Unusable
         | OpenOutcome::Declined
-        | OpenOutcome::OverCeiling => None,
+        | OpenOutcome::OverCeiling(_) => None,
     }
 }
 
 /// The [`Holder`] for a late `join`, its node indexed in `nodes` for
 /// `connect`, or `None` when `nodes` already has a node of the operator the
 /// join's answer recovered to: one node per operator, and the node the set
-/// already has answered first, as in [`holders_from`]. A standby's node gives
-/// way to a holder or a proxy of its operator. A holder carries its answered
+/// already has answered first, as in [`holders_from`]. A node above the price
+/// limit gives way to any join of its operator, and a standby's node to a holder
+/// or a proxy. A holder carries its answered
 /// coverage; a warming proxy and a standby carry none and are not discovered
 /// holders. `last_resort` says the answer is an origin round's
 /// ([`SourceRole::Origin`]); a round's origins that lack the blob beside one
@@ -1489,13 +1572,11 @@ pub(crate) fn admit_late(nodes: &mut Nodes, join: LateJoin, last_resort: bool) -
             (false, true) => SourceRole::Origin,
             (false, false) => SourceRole::Node,
         },
+        over_limit: None,
     };
-    let known = if standby {
-        nodes.get(&holder.provider)
-    } else {
-        nodes.sources.get(&holder.provider)
-    };
-    if known.is_some() {
+    let known = nodes.has_within_limit(&nodes.sources, &holder.provider)
+        || (standby && nodes.has_within_limit(&nodes.standbys, &holder.provider));
+    if known {
         return None;
     }
     if standby {
@@ -1531,7 +1612,7 @@ pub(crate) fn admit_late(nodes: &mut Nodes, join: LateJoin, last_resort: bool) -
 ///
 /// The nodes that stand by follow, each a [`SourceRole::Standby`] at its RTT. An
 /// operator with a holder, from this resolve or an earlier one, has no
-/// standby.
+/// standby. The nodes above the price limit come last ([`Holder::over_limit`]).
 pub(crate) fn holders_from(
     targets: &ResolvedTargets,
     served: &std::collections::HashSet<iroh::PublicKey>,
@@ -1580,6 +1661,7 @@ pub(crate) fn holders_from(
             } else {
                 SourceRole::Node
             },
+            over_limit: None,
         });
         nodes.insert(candidate.clone());
     }
@@ -1592,10 +1674,28 @@ pub(crate) fn holders_from(
                 rank: rtt_of(rank, node),
                 discovered_holder: false,
                 role: SourceRole::Standby,
+                over_limit: None,
             });
         }
     }
+    for holder in over_limit_holders(&targets.over_limit, nodes) {
+        if holders.iter().all(|h| h.provider != holder.provider) {
+            holders.push(holder);
+        }
+    }
     holders
+}
+
+/// Each of `found`, nodes above the price limit, as a source the fetch never
+/// pays ([`Holder::over_limit`]), but for one whose operator has another node
+/// in `nodes` ([`Nodes::speaks_for`]). `nodes` keeps which ones they are.
+fn over_limit_holders(found: &[OverLimit], nodes: &mut Nodes) -> Vec<Holder> {
+    nodes.mark_over_limit(found);
+    found
+        .iter()
+        .filter(|node| nodes.speaks_for(node))
+        .map(OverLimit::holder)
+        .collect()
 }
 
 #[cfg(test)]

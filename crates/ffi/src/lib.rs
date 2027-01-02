@@ -31,7 +31,9 @@ use alloy::signers::local::PrivateKeySigner;
 use decdn_client::bundle::{BlobPart, BlobRead};
 use decdn_client::session::{ChainConfig, GovernanceChain, PaymentPoolChain};
 use decdn_client::uri::{DecdnUri, UriTarget};
-use decdn_common::config::DEFAULT_BUYER_WORKING_DEPOSIT_MICRO_USDC;
+use decdn_common::config::{
+    DEFAULT_BUYER_WORKING_DEPOSIT_MICRO_USDC, DEFAULT_MAX_RATE_PER_MB, check_max_rate_per_mb,
+};
 use decdn_incentive::{CapabilityGrant, Deployment, SignedCapability};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -81,9 +83,12 @@ pub struct ClientConfig {
     /// The iroh relays to dial nodes through. Empty uses iroh's own.
     #[uniffi(default = [])]
     pub relay_urls: Vec<String>,
-    /// The most to pay a node for a MiB, in micro-USDC. `0` sets no limit.
-    #[uniffi(default = 0)]
-    pub max_rate_per_mb: u64,
+    /// The most to pay a node for a MiB, in micro-USDC, from 1 to 1000. `None`
+    /// is 20, about 0.019 USDC for a GB and twice the default price of a node.
+    /// 1000 accepts any price. Content that every node sells for more fails
+    /// with [`GetError::PriceLimit`].
+    #[uniffi(default = None)]
+    pub max_rate_per_mb: Option<u64>,
     /// What a download that pays with [`Funds::Own`] deposits into its key's
     /// pool, in micro-USDC. `None` is 10 USDC. It tops the pool up to this as
     /// it spends, so this limits no download's cost. Keep it at least 1.25
@@ -137,7 +142,11 @@ impl TryFrom<ClientConfig> for Settings {
                 .iter()
                 .map(|url| parse("relay_urls", url))
                 .collect::<Result<_, _>>()?,
-            max_rate_per_mb: config.max_rate_per_mb,
+            max_rate_per_mb: config
+                .max_rate_per_mb
+                .map_or(Ok(DEFAULT_MAX_RATE_PER_MB), |rate| {
+                    check_max_rate_per_mb(rate).map_err(|why| invalid("max_rate_per_mb", why))
+                })?,
             deposit: U256::from(
                 config
                     .deposit
@@ -243,6 +252,14 @@ pub enum GetError {
     #[error("{reason}")]
     OwnFunds {
         /// What the key lacks.
+        reason: String,
+    },
+    /// Every node and origin that has the content asks for more than
+    /// [`ClientConfig::max_rate_per_mb`]. The reason names the lowest price. A
+    /// client with a higher limit resumes the download.
+    #[error("{reason}")]
+    PriceLimit {
+        /// The lowest price seen, and the limit.
         reason: String,
     },
     /// No byte arrived for 10 minutes, as when no node has the content.

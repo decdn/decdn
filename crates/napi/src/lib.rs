@@ -39,6 +39,7 @@ fn failed(err: &GetError) -> Error {
         GetError::NewCapability { .. } => "NEW_CAPABILITY",
         GetError::PublisherPool { .. } => "PUBLISHER_POOL",
         GetError::OwnFunds { .. } => "OWN_FUNDS",
+        GetError::PriceLimit { .. } => "PRICE_LIMIT",
         GetError::NoProgress { .. } => "NO_PROGRESS",
         GetError::DepositUnconfirmed { .. } => "DEPOSIT_UNCONFIRMED",
         GetError::Files { .. } => "FILES",
@@ -64,19 +65,6 @@ fn whole(name: &str, value: f64) -> Result<u64> {
         reason = "a whole number in the range of a u64, as checked above"
     )]
     Ok(value as u64)
-}
-
-/// `value` as the most to pay for a MiB, which is 0 for no limit. A price that
-/// an application works out and that rounds down to 0 must not lift the limit,
-/// so leaving it out is the only way to ask for none.
-fn max_rate(value: Option<f64>) -> Result<u64> {
-    match value.map(|rate| whole("maxRatePerMb", rate)).transpose()? {
-        Some(0) => Err(error(
-            "INVALID_ARGUMENT",
-            "maxRatePerMb: 0 is no limit to set: leave it out to pay any price",
-        )),
-        rate => Ok(rate.unwrap_or(0)),
-    }
 }
 
 /// `count` as a JavaScript number.
@@ -108,7 +96,8 @@ pub struct ClientConfig {
     pub payment_pool: String,
     /// The iroh relays to dial nodes through.
     pub relay_urls: Option<Vec<String>>,
-    /// The most to pay a node for a MiB, in micro-USDC.
+    /// The most to pay a node for a MiB, in micro-USDC, from 1 to 1000; 20 by
+    /// default.
     pub max_rate_per_mb: Option<f64>,
     /// What a download out of the key's own USDC deposits, in micro-USDC.
     pub deposit: Option<f64>,
@@ -131,7 +120,10 @@ impl TryFrom<ClientConfig> for decdn_ffi::ClientConfig {
             payment_chain_id: whole("paymentChainId", config.payment_chain_id)?,
             payment_pool: config.payment_pool,
             relay_urls: config.relay_urls.unwrap_or_default(),
-            max_rate_per_mb: max_rate(config.max_rate_per_mb)?,
+            max_rate_per_mb: config
+                .max_rate_per_mb
+                .map(|rate| whole("maxRatePerMb", rate))
+                .transpose()?,
             deposit: config
                 .deposit
                 .map(|deposit| whole("deposit", deposit))

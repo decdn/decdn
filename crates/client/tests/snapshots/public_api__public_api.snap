@@ -650,8 +650,13 @@ pub fn decdn_client::source::Funder::pool_spent(&self) -> core::option::Option<a
 pub fn decdn_client::source::Funder::recover(&self, alloy_primitives::aliases::U256) -> decdn_bao_range::ingest::SourceFuture<'_, decdn_client::source::Recovery>
 pub mod decdn_client::source_set
 pub enum decdn_client::source_set::DeclineReason
+pub decdn_client::source_set::DeclineReason::AboveFirstQuote
+pub decdn_client::source_set::DeclineReason::AboveFirstQuote::first_quote: u64
+pub decdn_client::source_set::DeclineReason::AboveFirstQuote::quoted: u64
+pub decdn_client::source_set::DeclineReason::AboveLimit
+pub decdn_client::source_set::DeclineReason::AboveLimit::limit: u64
+pub decdn_client::source_set::DeclineReason::AboveLimit::quoted: u64
 pub decdn_client::source_set::DeclineReason::ClockSkew
-pub decdn_client::source_set::DeclineReason::RateAboveCeiling
 pub decdn_client::source_set::DeclineReason::Refused
 pub decdn_client::source_set::DeclineReason::Voucher(decdn_protocol::client::VoucherRejectReason)
 pub enum decdn_client::source_set::SourceRole
@@ -661,6 +666,7 @@ pub decdn_client::source_set::SourceRole::Standby
 pub struct decdn_client::source_set::Holder
 pub decdn_client::source_set::Holder::coverage: core::option::Option<decdn_protocol::coverage::Coverage>
 pub decdn_client::source_set::Holder::discovered_holder: bool
+pub decdn_client::source_set::Holder::over_limit: core::option::Option<decdn_client::PriceAboveLimit>
 pub decdn_client::source_set::Holder::provider: alloy_primitives::bits::address::Address
 pub decdn_client::source_set::Holder::rank: f64
 pub decdn_client::source_set::Holder::role: decdn_client::source_set::SourceRole
@@ -904,6 +910,7 @@ pub fn decdn_client::stop::GaveUp::fmt(&self, &mut core::fmt::Formatter<'_>) -> 
 pub struct decdn_client::Holder
 pub decdn_client::Holder::coverage: core::option::Option<decdn_protocol::coverage::Coverage>
 pub decdn_client::Holder::discovered_holder: bool
+pub decdn_client::Holder::over_limit: core::option::Option<decdn_client::PriceAboveLimit>
 pub decdn_client::Holder::provider: alloy_primitives::bits::address::Address
 pub decdn_client::Holder::rank: f64
 pub decdn_client::Holder::role: decdn_client::source_set::SourceRole
@@ -990,6 +997,9 @@ pub fn decdn_client::PoolLedger::wire_bytes(&self) -> u64
 pub struct decdn_client::PoolReplaced
 pub decdn_client::PoolReplaced::closed: decdn_incentive::lane::PoolId
 pub decdn_client::PoolReplaced::opened: decdn_incentive::lane::PoolId
+#[non_exhaustive] pub struct decdn_client::PriceAboveLimit
+pub decdn_client::PriceAboveLimit::limit: u64
+pub decdn_client::PriceAboveLimit::lowest_quote: u64
 pub struct decdn_client::ProgressClock
 impl decdn_client::stop::ProgressClock
 pub fn decdn_client::stop::ProgressClock::hold(&self) -> decdn_client::stop::ClockHold<'_>
@@ -1031,10 +1041,11 @@ pub decdn_client::PullTimeout::after: core::time::Duration
 pub struct decdn_client::RateAboveCeiling
 impl decdn_client::RateAboveCeiling
 pub const fn decdn_client::RateAboveCeiling::ceiling_rate_per_mb(&self) -> u64
+pub const fn decdn_client::RateAboveCeiling::is_above_limit(&self) -> bool
 pub const fn decdn_client::RateAboveCeiling::quoted_rate_per_mb(&self) -> u64
 pub struct decdn_client::RateCeiling
 impl decdn_client::RateCeiling
-pub fn decdn_client::RateCeiling::bound(&self) -> core::option::Option<u64>
+pub fn decdn_client::RateCeiling::bound(&self) -> u64
 pub fn decdn_client::RateCeiling::first_quote(&self) -> core::option::Option<u64>
 pub const fn decdn_client::RateCeiling::max_rate_per_mb(&self) -> u64
 pub fn decdn_client::RateCeiling::new(u64) -> Self

@@ -410,10 +410,8 @@ const PARTS = {
     const pays = { key, funds: ample };
     const dear = await open("limit", { maxRatePerMb: RATE - 1 });
     const unpaid = dear.get(SMALL.uri, join(SCRATCH, "dear.bin"), pays);
-    await sleep(3000);
+    await fails("PRICE_LIMIT", unpaid.wait());
     assert.equal(unpaid.progress().received, 0);
-    unpaid.cancel();
-    await fails("CANCELLED", unpaid.wait());
     await dear.shutdown();
     const client = await open("limit", { maxRatePerMb: RATE });
     const out = join(SCRATCH, "cheap.bin");

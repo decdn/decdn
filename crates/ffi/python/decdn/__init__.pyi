@@ -64,6 +64,7 @@ class GetError(Exception):
     NewCapability: TypeAlias = _NewCapability
     PublisherPool: TypeAlias = _PublisherPool
     OwnFunds: TypeAlias = _OwnFunds
+    PriceLimit: TypeAlias = _PriceLimit
     NoProgress: TypeAlias = _NoProgress
     DepositUnconfirmed: TypeAlias = _DepositUnconfirmed
     Files: TypeAlias = _Files
@@ -91,6 +92,10 @@ class _PublisherPool(GetError):
     def __init__(self, reason: str) -> None: ...
 
 class _OwnFunds(GetError):
+    reason: str
+    def __init__(self, reason: str) -> None: ...
+
+class _PriceLimit(GetError):
     reason: str
     def __init__(self, reason: str) -> None: ...
 

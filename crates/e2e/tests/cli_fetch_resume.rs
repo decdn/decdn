@@ -17,7 +17,7 @@
 //! These journeys build a real resumable state in it with
 //! [`ClientRangedStore::seed_download_prefix`] (the `test-util` fixture seam).
 //!
-//! Six journeys, sharing one node and one funded buyer:
+//! Seven journeys, sharing one node and one funded buyer:
 //!
 //! 0. **A linked store.** A symbolic link at the store's path ends the fetch
 //!    before it opens a pool: the buyer's USDC does not move.
@@ -44,6 +44,10 @@
 //!    `drive` sees an empty `missing_ranges`, pulls NOTHING, and `finalize`
 //!    exports the blob — the fetch finishes for FREE (#1622). Any positive
 //!    billed cost means the store re-downloaded a blob already fully on disk.
+//! 6. **A price above the limit.** The node asks for 21 per MB, one above the
+//!    default limit, and a verified prefix is in the store. The fetch ends
+//!    promptly, names the price and the flag, and pays nothing. The same
+//!    command under `--max-rate-per-mb 21` resumes from the prefix.
 //!
 //! Gated behind the `anvil-e2e` feature (off by default). Requires `anvil` +
 //! `forge` on `PATH` and a prior build of the `decdn` binary:
@@ -70,6 +74,7 @@ use alloy::primitives::U256;
 use anyhow::Context;
 use decdn_cache::Hash;
 use decdn_client::ClientRangedStore;
+use decdn_common::config::DEFAULT_MAX_RATE_PER_MB;
 use decdn_e2e::chain::ChainFixture;
 use decdn_e2e::cli::{decdn_command, ensure_decdn_cli_built};
 use decdn_e2e::node::NodeFixture;
@@ -432,6 +437,52 @@ async fn run() -> anyhow::Result<()> {
         complete_cost == 0,
         "a complete partial must cost nothing to finish: billed {complete_cost} extra bytes for a \
          blob already fully on disk (the aligned-size re-pay bug)"
+    );
+
+    // ---- Journey 6: a price above the limit, then a higher limit ----
+    std::fs::remove_file(&out).context("remove output before journey 6")?;
+    ClientRangedStore::seed_download_prefix(&out, &blob, seeded as u64)
+        .await
+        .context("seed a verified prefix before the price rises")?;
+    node.set_rate_per_mb(DEFAULT_MAX_RATE_PER_MB + 1).await?;
+    let args = fetch_argv(
+        &chain,
+        &node,
+        &blob_hash,
+        client_dir.path(),
+        &keystore,
+        &out,
+    );
+    let before_dear = billed_bytes(client_dir.path(), node.operator_addr())?;
+    let refused =
+        tokio::process::Command::from(decdn_command(client_dir.path(), KEYSTORE_PASSWORD)?)
+            .arg("get")
+            .args(&args)
+            .output();
+    let refused = tokio::time::timeout(Duration::from_secs(60), refused)
+        .await
+        .context("a fetch above the price limit must end promptly")?
+        .context("run a fetch above the price limit")?;
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    anyhow::ensure!(
+        !refused.status.success()
+            && stderr.contains("the lowest price seen is 21")
+            && stderr.contains("--max-rate-per-mb 21"),
+        "the error must name the price and the flag: {stderr}"
+    );
+    anyhow::ensure!(!out.exists() && partial.exists(), "the prefix must stay");
+    anyhow::ensure!(
+        billed_bytes(client_dir.path(), node.operator_addr())? == before_dear,
+        "nothing is paid above the limit"
+    );
+    let raised = [args, vec!["--max-rate-per-mb".into(), "21".into()]].concat();
+    run_fetch_until_ready(client_dir.path(), &raised).await?;
+    anyhow::ensure!(std::fs::read(&out).context("read the output")? == blob);
+    let raised_cost =
+        billed_bytes(client_dir.path(), node.operator_addr())?.saturating_sub(before_dear);
+    anyhow::ensure!(
+        raised_cost > 0 && raised_cost < clean_cost,
+        "the raised limit must resume: billed {raised_cost}, a clean fetch {clean_cost}"
     );
 
     // `NodeFixture` tears the daemon down on drop; there is nothing to await.

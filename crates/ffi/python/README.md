@@ -67,7 +67,7 @@ Keep the `Download` until it ends: dropping it cancels the download. `download.p
 Each download names its funds. There is no default, so a missing token is an error and never a payment.
 
 - `Funds.CAPABILITY(token)`: a publisher pays. Its backend signs a token for your key's address, with a spending cap and an expiry ([how to sign one](https://github.com/decdn/decdn/blob/main/docs/sponsor.md)).
-- `Funds.OWN()`: your key pays with its own USDC, and with ETH for gas. The download deposits `ClientConfig.deposit` micro-USDC, 10 USDC by default, and tops that up as it spends. What it does not spend stays in the key's pool for later downloads. The deposit is no limit on the cost: `ClientConfig.max_rate_per_mb` caps what a node may charge for a MiB.
+- `Funds.OWN()`: your key pays with its own USDC, and with ETH for gas. The download deposits `ClientConfig.deposit` micro-USDC, 10 USDC by default, and tops that up as it spends. What it does not spend stays in the key's pool for later downloads. The deposit is no limit on the cost: `ClientConfig.max_rate_per_mb` caps what a node may charge for a MiB, 20 micro-USDC by default (about 0.019 USDC for a GB). 1000 accepts any price.
 
 Keep a key for as long as its capability or pool is in use, and keep `data_dir` with it: it records what each key has spent.
 
@@ -164,6 +164,7 @@ async def finish(download: decdn.Download) -> bool:
 | `NewCapability` | The capability is spent, expired or refused. Get a new one. |
 | `PublisherPool` | The publisher's pool cannot pay. The publisher tops it up. |
 | `OwnFunds` | The key lacks USDC or ETH, or the nodes refuse its pool. `error.reason` says which. If the pool holds most of its deposit and the nodes still refuse it, set a larger `deposit`: more USDC in the wallet does not help. |
+| `PriceLimit` | Every node that has the content asks for more than `max_rate_per_mb`. `error.reason` names the lowest price. A client with a higher limit resumes the download. |
 | `NoProgress` | No byte arrived for 10 minutes, as when no node has the content. |
 | `DepositUnconfirmed` | A deposit of the key's own USDC was sent and is not known to have arrived. The content can be in place. Start the download again with the same client: it waits up to a minute for that deposit. It deposits again only once that deposit has arrived or is lost, and otherwise fails the same way. A client opened anew does not know of the deposit. |
 | `KeyInUse` | Another download or reader pays with the key of a swap. |

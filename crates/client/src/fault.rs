@@ -412,6 +412,7 @@ pub fn verdict(err: &anyhow::Error) -> Verdict {
         || err
             .downcast_ref::<crate::source_set::NoNodeWillServe>()
             .is_some()
+        || err.downcast_ref::<crate::PriceAboveLimit>().is_some()
     {
         return Verdict::new(Fatal(FatalScope::Item), Cause::Stopped);
     }

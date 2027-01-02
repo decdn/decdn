@@ -219,7 +219,13 @@ async fn into_pull_adopts_the_stream_for_its_own_lane_only() -> anyhow::Result<(
     let other = open_on(&node, &conns, &ctx, hash_of(&blob)).await?;
     let wrong = self::ctx(2);
     let err = other
-        .into_pull(&wrong, Arc::new(wrong.new_ledger()), 0, 0, deadlines)
+        .into_pull(
+            &wrong,
+            Arc::new(wrong.new_ledger()),
+            0,
+            decdn_protocol::MAX_RATE_PER_MB,
+            deadlines,
+        )
         .err()
         .ok_or_else(|| anyhow::anyhow!("another pool's context must not adopt"))?;
     anyhow::ensure!(err.to_string().contains("not the lane's pool"), "{err:#}");
@@ -237,7 +243,7 @@ async fn into_pull_adopts_the_stream_for_its_own_lane_only() -> anyhow::Result<(
             &elsewhere,
             Arc::new(elsewhere.new_ledger()),
             0,
-            0,
+            decdn_protocol::MAX_RATE_PER_MB,
             deadlines,
         )
         .err()
@@ -251,7 +257,13 @@ async fn into_pull_adopts_the_stream_for_its_own_lane_only() -> anyhow::Result<(
     );
 
     let opened = open_on(&node, &conns, &ctx, hash_of(&blob)).await?;
-    let (header, pull) = opened.into_pull(&ctx, Arc::new(ctx.new_ledger()), 0, 0, deadlines)?;
+    let (header, pull) = opened.into_pull(
+        &ctx,
+        Arc::new(ctx.new_ledger()),
+        0,
+        decdn_protocol::MAX_RATE_PER_MB,
+        deadlines,
+    )?;
     anyhow::ensure!(header.total_bytes == u64::try_from(blob.len())?);
     anyhow::ensure!(header.rate_per_mb == 7);
     anyhow::ensure!(Seen::count(&node.seen.opens) == 3, "no further open");
@@ -292,7 +304,13 @@ async fn a_stream_is_not_paid_under_another_capability() -> anyhow::Result<()> {
     anyhow::ensure!(!opened.paid_by(&new) && !opened.paid_by(&base));
     let deadlines = PullDeadlines::new(OPEN, OPEN, 0)?;
     let err = opened
-        .into_pull(&new, Arc::new(new.new_ledger()), 0, 0, deadlines)
+        .into_pull(
+            &new,
+            Arc::new(new.new_ledger()),
+            0,
+            decdn_protocol::MAX_RATE_PER_MB,
+            deadlines,
+        )
         .err()
         .ok_or_else(|| anyhow::anyhow!("another capability must not adopt"))?;
     anyhow::ensure!(err.to_string().contains("capability"), "{err:#}");
@@ -320,7 +338,13 @@ async fn into_pull_refuses_a_refusal_and_an_over_ceiling_quote() -> anyhow::Resu
     let refused = open_on(&refusing, &conns, &ctx, hash_of(&blob)).await?;
     anyhow::ensure!(!refused.served());
     let err = refused
-        .into_pull(&ctx, Arc::new(ctx.new_ledger()), 0, 0, deadlines)
+        .into_pull(
+            &ctx,
+            Arc::new(ctx.new_ledger()),
+            0,
+            decdn_protocol::MAX_RATE_PER_MB,
+            deadlines,
+        )
         .err()
         .ok_or_else(|| anyhow::anyhow!("a refusal is no pull"))?;
     anyhow::ensure!(
@@ -347,6 +371,43 @@ async fn into_pull_refuses_a_refusal_and_an_over_ceiling_quote() -> anyhow::Resu
         .ok_or_else(|| anyhow::anyhow!("typed: {err:#}"))?;
     anyhow::ensure!(over.quoted_rate_per_mb() == 50 && over.ceiling_rate_per_mb() == 10);
     anyhow::ensure!(Seen::count(&dear.seen.paid) == 0, "nothing paid");
+    ep.close().await;
+    Ok(())
+}
+
+/// A node that asks for funds at a price above the limit is refused for the
+/// price: a top-up would not make the payer buy from it. Within the limit its
+/// refusal stands, and so does a `Declined` at any price.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_funding_refusal_above_the_limit_is_a_price_refusal() -> anyhow::Result<()> {
+    let deadlines = PullDeadlines::new(OPEN, OPEN, 0)?;
+    let ctx = ctx(1);
+    let (ep, conns) = client().await?;
+    for (error, limit, over) in [
+        (StreamError::Unfunded, 29, true),
+        (StreamError::Unfunded, 30, false),
+        (StreamError::Declined, 29, false),
+    ] {
+        let refuse = Answer::Refuse {
+            error: error.clone(),
+            rate: 30,
+        };
+        let node = spawn_node(refuse, domain()).await?;
+        let refused = open_on(&node, &conns, &ctx, [7; 32]).await?;
+        let err = refused
+            .into_pull(&ctx, Arc::new(ctx.new_ledger()), 0, limit, deadlines)
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("a refusal is no pull"))?;
+        let price = err.downcast_ref::<RateAboveCeiling>();
+        anyhow::ensure!(
+            price.is_some_and(RateAboveCeiling::is_above_limit) == over,
+            "{error:?} under {limit}: {err:#}"
+        );
+        let class = err
+            .downcast_ref::<UpstreamRefused>()
+            .map(UpstreamRefused::error);
+        anyhow::ensure!((class == Some(&error)) != over, "{err:#}");
+    }
     ep.close().await;
     Ok(())
 }
@@ -381,7 +442,7 @@ async fn a_one_shot_dial_beside_a_pooled_connection_answers() -> anyhow::Result<
             0,
             crate::targets::micros_now(),
             0,
-            0,
+            decdn_protocol::MAX_RATE_PER_MB,
             PullDeadlines::new(OPEN, OPEN, 0)?,
             0,
         ),
@@ -439,7 +500,13 @@ async fn a_stolen_pull_pays_only_up_to_the_split() -> anyhow::Result<()> {
 
     let end = Arc::new(AtomicU64::new(u64::MAX));
     let opened = open_on(&node, &conns, &ctx, hash_of(&blob)).await?;
-    let (_, mut pull) = opened.into_pull(&ctx, Arc::new(ctx.new_ledger()), 0, 0, deadlines)?;
+    let (_, mut pull) = opened.into_pull(
+        &ctx,
+        Arc::new(ctx.new_ledger()),
+        0,
+        decdn_protocol::MAX_RATE_PER_MB,
+        deadlines,
+    )?;
     pull.stop_at(Arc::clone(&end), &range, total);
     anyhow::ensure!(
         paid(pull.pay_ahead_due()) == range.wire_len(),
@@ -542,7 +609,13 @@ async fn a_stolen_pull_maps_the_split_from_its_own_start() -> anyhow::Result<()>
     };
     let end = Arc::new(AtomicU64::new(group));
     let opened = open_on_at(&node, &conns, &ctx, hash_of(&blob), group).await?;
-    let (_, mut pull) = opened.into_pull(&ctx, Arc::new(ctx.new_ledger()), 0, 0, deadlines)?;
+    let (_, mut pull) = opened.into_pull(
+        &ctx,
+        Arc::new(ctx.new_ledger()),
+        0,
+        decdn_protocol::MAX_RATE_PER_MB,
+        deadlines,
+    )?;
     pull.stop_at(Arc::clone(&end), &tail, total);
     anyhow::ensure!(
         paid(pull.pay_ahead_due()) == 2 * group,
@@ -587,7 +660,13 @@ async fn a_narrowed_pull_pays_only_up_to_its_prefix() -> anyhow::Result<()> {
 
     let whole = decdn_bao_range::align_range(0, 0, total)?.wire_len();
     let opened = open_on(&node, &conns, &ctx, hash_of(&blob)).await?;
-    let (_, pull) = opened.into_pull(&ctx, Arc::new(ctx.new_ledger()), 0, 0, deadlines)?;
+    let (_, pull) = opened.into_pull(
+        &ctx,
+        Arc::new(ctx.new_ledger()),
+        0,
+        decdn_protocol::MAX_RATE_PER_MB,
+        deadlines,
+    )?;
     anyhow::ensure!(
         paid(pull.pay_ahead_due()) == whole,
         "a whole pull pays for its whole range: {:?}",
@@ -597,7 +676,13 @@ async fn a_narrowed_pull_pays_only_up_to_its_prefix() -> anyhow::Result<()> {
 
     let stripe = decdn_bao_range::align_range(0, 2 * 16 * 1024, total)?;
     let opened = open_on(&node, &conns, &ctx, hash_of(&blob)).await?;
-    let (_, mut pull) = opened.into_pull(&ctx, Arc::new(ctx.new_ledger()), 0, 0, deadlines)?;
+    let (_, mut pull) = opened.into_pull(
+        &ctx,
+        Arc::new(ctx.new_ledger()),
+        0,
+        decdn_protocol::MAX_RATE_PER_MB,
+        deadlines,
+    )?;
     pull.narrow(stripe.wire_len());
     anyhow::ensure!(stripe.wire_len() < whole);
     anyhow::ensure!(

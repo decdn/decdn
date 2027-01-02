@@ -3035,7 +3035,7 @@ async fn empty_blob_delivery(max_blob_size_bytes: u64) -> anyhow::Result<()> {
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(20)),
         max_blob_size_bytes,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         &mut VoucherProgress::default(),
     )
     .await?;
@@ -3145,7 +3145,7 @@ async fn tracked_watermark_survives_post_ack_error() -> anyhow::Result<()> {
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(20)),
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         &mut progress,
     )
     .await;
@@ -4159,7 +4159,7 @@ async fn a_process_that_exits_before_its_last_persist_heals_in_one_rejection() -
             ts,
             deadlines,
             0,
-            0,
+            decdn_protocol::MAX_RATE_PER_MB,
         )
     };
     fetch_shared(hash_a, now_us())
@@ -6504,7 +6504,7 @@ async fn a_mid_stream_pool_exhausted_keeps_the_proofs_the_node_accepted() -> any
             ts,
             deadlines,
             0,
-            0,
+            decdn_protocol::MAX_RATE_PER_MB,
         )
     };
 
@@ -6669,7 +6669,7 @@ async fn a_pool_exhausted_between_root_voucher_and_reveal_resumes_without_heal()
             ts,
             deadlines,
             0,
-            0,
+            decdn_protocol::MAX_RATE_PER_MB,
         )
     };
 
@@ -6748,7 +6748,7 @@ async fn a_payer_that_leaves_mid_stream_books_no_loss_and_the_lane_resumes() -> 
         0,
         now_us(),
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         generous,
         0,
     )
@@ -6796,7 +6796,7 @@ async fn a_payer_that_leaves_mid_stream_books_no_loss_and_the_lane_resumes() -> 
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(30)),
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
     )
     .await
     .map_err(|e| anyhow::anyhow!("follow-up fetch after the drop: {e:#}"))?;
@@ -6847,7 +6847,7 @@ async fn a_mere_disconnect_is_not_a_write_off() -> anyhow::Result<()> {
         0,
         now_us(),
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         deadlines,
         0,
     )
@@ -6879,7 +6879,7 @@ async fn a_mere_disconnect_is_not_a_write_off() -> anyhow::Result<()> {
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(30)),
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
     )
     .await
     .map_err(|e| anyhow::anyhow!("resumed fetch after the disconnect: {e:#}"))?;
@@ -7343,7 +7343,7 @@ async fn buyer_refuses_an_oversized_small_blob_without_paying() -> anyhow::Resul
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(10)),
         16 * 1024,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         &mut progress,
     )
     .await
@@ -7453,7 +7453,7 @@ async fn buyer_accepts_blob_at_exact_ceiling() -> anyhow::Result<()> {
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(10)),
         u64::try_from(payload.len())?,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         &mut progress,
     )
     .await?;
@@ -7852,8 +7852,8 @@ async fn progress_callback_reports_monotonic_delivery() -> anyhow::Result<()> {
         0,
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(10)),
-        0, // unlimited buyer blob-size ceiling
-        0, // unlimited buyer rate ceiling
+        0,                               // unlimited buyer blob-size ceiling
+        decdn_protocol::MAX_RATE_PER_MB, // any price
         &mut progress,
         Some(&record),
     )
@@ -9028,7 +9028,7 @@ impl CapabilityClient {
             now_us(),
             PullDeadlines::whole_transfer(Duration::from_secs(15)),
             0,
-            0,
+            decdn_protocol::MAX_RATE_PER_MB,
         )
         .await
         .map_err(|e| anyhow::anyhow!("fetch: {e:#}"))?;
@@ -9310,7 +9310,7 @@ async fn client_concurrent_same_lane_both_succeed() -> anyhow::Result<()> {
             now_us(),
             PullDeadlines::whole_transfer(Duration::from_secs(15)),
             0,
-            0,
+            decdn_protocol::MAX_RATE_PER_MB,
         ),
         stream_fetch_shared(
             &client_ep,
@@ -9323,7 +9323,7 @@ async fn client_concurrent_same_lane_both_succeed() -> anyhow::Result<()> {
             now_us(),
             PullDeadlines::whole_transfer(Duration::from_secs(15)),
             0,
-            0,
+            decdn_protocol::MAX_RATE_PER_MB,
         ),
     );
     // BOTH succeed: the shared ledger serialized voucher issuance, so no voucher
@@ -9419,7 +9419,7 @@ async fn honest_concurrent_rollovers_draw_no_voucher_rejection() -> anyhow::Resu
                 now_us() + round,
                 PullDeadlines::whole_transfer(Duration::from_secs(20)),
                 0,
-                0,
+                decdn_protocol::MAX_RATE_PER_MB,
             ),
             stream_fetch_shared(
                 &client_ep,
@@ -9434,7 +9434,7 @@ async fn honest_concurrent_rollovers_draw_no_voucher_rejection() -> anyhow::Resu
                 now_us() + round + 1,
                 PullDeadlines::whole_transfer(Duration::from_secs(20)),
                 0,
-                0,
+                decdn_protocol::MAX_RATE_PER_MB,
             ),
         );
         let bytes_a = ra.map_err(|e| anyhow::anyhow!("round {round} pull A failed: {e:?}"))?;
@@ -9494,7 +9494,7 @@ async fn a_sub_chunk_stream_on_a_live_chain_sends_only_its_closing_voucher() -> 
             request_id,
             PullDeadlines::whole_transfer(Duration::from_secs(30)),
             0,
-            0,
+            decdn_protocol::MAX_RATE_PER_MB,
         )
     };
 
@@ -12940,7 +12940,7 @@ async fn a_zero_byte_stream_end_against_held_credit_is_written_off() -> anyhow::
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(20)),
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
     )
     .await
     .err()
@@ -13021,7 +13021,7 @@ async fn a_partial_delivery_before_an_early_stream_end_writes_off_the_unverified
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(20)),
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
     )
     .await
     .err()
@@ -13182,7 +13182,7 @@ async fn client_rejects_a_frame_that_straddles_the_promised_length() -> anyhow::
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(20)),
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         &mut progress,
     )
     .await
@@ -13361,7 +13361,7 @@ async fn fetch_inflated_garbage(frame: usize) -> anyhow::Result<(anyhow::Error, 
         // No buyer-side size ceiling: the bound under test is verification, not
         // `max_blob_size_bytes`.
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         &mut progress,
     )
     .await
@@ -13436,7 +13436,7 @@ async fn client_refuses_an_oversized_stream_response_on_its_prefix() -> anyhow::
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(20)),
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         &mut progress,
     )
     .await
@@ -13564,7 +13564,7 @@ async fn client_pays_for_an_honest_prefix_and_stops_at_the_first_bad_group() -> 
         now_us(),
         PullDeadlines::whole_transfer(Duration::from_secs(20)),
         0,
-        0,
+        decdn_protocol::MAX_RATE_PER_MB,
         &mut progress,
     )
     .await
@@ -14917,7 +14917,7 @@ async fn a_discovery_open_past_the_end_asks_for_the_whole_blob() -> anyhow::Resu
             ctx: &ctx,
             namespace_id: decdn_protocol::client::NO_NAMESPACE,
             span: (total + (1 << 20), 1024),
-            max_rate_per_mb: 0,
+            max_rate_per_mb: decdn_protocol::MAX_RATE_PER_MB,
         },
         decdn_client::session::ProxyWarmingParams {
             enabled: false,
@@ -16109,7 +16109,7 @@ impl HoldFixture {
             now_us(),
             PullDeadlines::whole_transfer(Duration::from_secs(8)),
             0,
-            0,
+            decdn_protocol::MAX_RATE_PER_MB,
         )
         .await
     }

@@ -911,7 +911,8 @@ impl PullRun {
 }
 
 /// `holders`, the ones a pass pays, unless all are standbys
-/// ([`crate::SourceRole::Standby`]) and a holder is `routed_elsewhere`
+/// ([`crate::SourceRole::Standby`]) or above the price limit
+/// ([`crate::Holder::over_limit`]) and a holder is `routed_elsewhere`
 /// ([`PullCtx::routed_elsewhere`]).
 ///
 /// # Errors
@@ -921,7 +922,8 @@ fn payable(
     holders: Vec<crate::Holder>,
     routed_elsewhere: impl FnOnce() -> bool,
 ) -> anyhow::Result<Vec<crate::Holder>> {
-    if holders.iter().all(|h| h.role == crate::SourceRole::Standby) && routed_elsewhere() {
+    let unpaid = |h: &crate::Holder| h.role == crate::SourceRole::Standby || h.over_limit.is_some();
+    if holders.iter().all(unpaid) && routed_elsewhere() {
         return Err(anyhow!(
             "every holder of this entry takes payment through another pool; that pool's \
              pass fetches it"
@@ -1571,7 +1573,7 @@ pub(super) struct PullCtx<P: Provider + Clone> {
     /// sources, and a pinned node's dial address. An entry's first holders
     /// come from [`Self::nodes`].
     pub(super) discovery: DiscoveryOptions,
-    /// The most a lane pays per MiB; `0` sets no ceiling.
+    /// The most a lane pays per MiB, the payer's price limit.
     pub(super) max_rate_per_mb: u64,
     /// The largest blob one entry fetches.
     pub(super) max_blob_bytes: u64,

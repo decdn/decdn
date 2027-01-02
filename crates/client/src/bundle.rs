@@ -923,7 +923,7 @@ impl BundlePuller {
             namespace: None,
             jobs: 4,
             max_lane_streams: 4,
-            max_rate_per_mb: 0,
+            max_rate_per_mb: decdn_common::config::DEFAULT_MAX_RATE_PER_MB,
             max_blob_bytes: 1 << 40,
             interactive: false,
             give_up_after: None,
@@ -1123,8 +1123,11 @@ impl BundlePullerBuilder {
         self
     }
 
-    /// The most a lane pays per MiB: a lane refuses a stream whose signed
-    /// quote is above it. `0`, the default, sets no ceiling.
+    /// The most to pay a node per MiB, in micro-USDC, from 1 to 1000: a node
+    /// whose signed price is above it is never paid. The default is
+    /// [`decdn_common::config::DEFAULT_MAX_RATE_PER_MB`], and 1000 accepts any
+    /// price. An entry whose every source asks for more fails with
+    /// [`crate::PriceAboveLimit`].
     pub const fn max_rate_per_mb(mut self, rate: u64) -> Self {
         self.max_rate_per_mb = rate;
         self
@@ -1190,10 +1193,14 @@ impl BundlePullerBuilder {
     ///
     /// # Errors
     ///
-    /// An RPC serves another chain, the RPC URL is malformed, the capability
+    /// The price limit is not one
+    /// ([`decdn_common::config::check_max_rate_per_mb`]), an RPC serves another
+    /// chain, the RPC URL is malformed, the capability
     /// does not decode, the buyer store cannot read or record its lane salt (a
     /// self-owned run), or the `PaymentPool` token read fails.
     pub async fn build(self) -> anyhow::Result<BundlePuller> {
+        decdn_common::config::check_max_rate_per_mb(self.max_rate_per_mb)
+            .map_err(|why| anyhow::anyhow!("max_rate_per_mb: {why}"))?;
         self.chain.verify().await?;
         // The first pass pays through the first pool of the buyer's route,
         // and pays only the nodes routed to it; each later pass pays through
